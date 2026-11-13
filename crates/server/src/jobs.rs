@@ -39,10 +39,11 @@ pub const CONTINUING: &str = "Each place where you are asked (a channel's thread
 /// The longest step shown, in characters.
 const STEP_LENGTH: usize = 120;
 
-/// A place's session, as kept: Claude Code's id for it, and the newest message it has read.
+/// A place's session, as kept: Claude Code's id for it, the newest message it has read, and when it read them.
 pub struct Session {
     pub id: String,
     pub seen: Id,
+    pub seen_at: i64,
 }
 
 /// The session kept for a place, if any.
@@ -50,23 +51,23 @@ pub async fn session(db: &crate::db::Db, place: Place) -> Option<Session> {
     let conn = db.conn().await;
     let mut rows = conn
         .query(
-            "SELECT session_id, seen FROM agent_sessions WHERE channel_id = ?1 AND thread_root = ?2",
+            "SELECT session_id, seen, seen_at FROM agent_sessions WHERE channel_id = ?1 AND thread_root = ?2",
             (place.0, place.1.unwrap_or(0)),
         )
         .await
         .ok()?;
     let row = rows.next().await.ok()??;
-    Some(Session { id: row.get(0).ok()?, seen: row.get(1).ok()? })
+    Some(Session { id: row.get(0).ok()?, seen: row.get(1).ok()?, seen_at: row.get(2).ok()? })
 }
 
-/// Keeps a place's session, read up to the message `seen`.
-pub async fn keep(db: &crate::db::Db, place: Place, id: &str, seen: Id) {
+/// Keeps a place's session, read up to the message `seen` at the time `seen_at`.
+pub async fn keep(db: &crate::db::Db, place: Place, id: &str, seen: Id, seen_at: i64) {
     let conn = db.conn().await;
     let kept = conn
         .execute(
-            "INSERT OR REPLACE INTO agent_sessions (channel_id, thread_root, session_id, seen, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            (place.0, place.1.unwrap_or(0), id, seen, crate::db::now()),
+            "INSERT OR REPLACE INTO agent_sessions (channel_id, thread_root, session_id, seen, seen_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            (place.0, place.1.unwrap_or(0), id, seen, seen_at, crate::db::now()),
         )
         .await;
     if let Err(e) = kept {

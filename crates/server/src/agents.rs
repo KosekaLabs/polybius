@@ -683,12 +683,7 @@ pub async fn transcript_since(
     after: Option<Id>,
     inbox: Option<&mut crate::inbox::Inbox>,
 ) -> Result<(String, Id), String> {
-    let users = crate::auth::all_users(&state.db).await.map_err(|e| e.to_string())?;
-    let name = |id: Id| users.iter().find(|u| u.id == id).map_or("Someone".to_owned(), |u| u.display_name.clone());
-    let mut messages = match message.thread_root {
-        Some(root) => crate::chat::thread_messages(&state.db, root).await.map_err(|e| e.to_string())?,
-        None => crate::chat::recent_messages(&state.db, channel.id, CONTEXT_MESSAGES).await.map_err(|e| e.to_string())?,
-    };
+    let mut messages = place_messages(state, channel, message).await?;
     // Up to the request itself: what came after it is the next piece of work's, read then (a request waiting its turn
     // must not act on a later message, someone else's maybe, with this asker's rights).
     messages.retain(|m| after.is_none_or(|after| m.id > after) && m.id <= message.id);
@@ -697,6 +692,45 @@ pub async fn transcript_since(
         *inbox = crate::inbox::Inbox::plan(&state.data, &messages);
         &*inbox
     });
+    Ok((render(state, &messages, inbox).await?, newest))
+}
+
+/// The messages of the place a message is in, up to `seen`, edited after `seen_at`: what a session read there and
+/// has changed since, rendered as `transcript_since` renders them, each after a line saying so. Empty when none was.
+pub async fn edited_since(
+    state: &AppState,
+    channel: &Channel,
+    message: &Message,
+    seen: Id,
+    seen_at: i64,
+) -> Result<String, String> {
+    let mut messages = place_messages(state, channel, message).await?;
+    messages.retain(|m| edited(m, seen, seen_at));
+    let mut out = String::new();
+    for m in messages {
+        out.push_str("Edited since you read it:\n");
+        out.push_str(&render(state, std::slice::from_ref(&m), None).await?);
+    }
+    Ok(out)
+}
+
+/// Whether a message was read up to `seen` and edited after `seen_at`.
+fn edited(message: &Message, seen: Id, seen_at: i64) -> bool {
+    message.id <= seen && message.edited_at.is_some_and(|at| at > seen_at)
+}
+
+/// The messages of the place a message is in: its thread, or the channel's latest outside threads.
+async fn place_messages(state: &AppState, channel: &Channel, message: &Message) -> Result<Vec<Message>, String> {
+    match message.thread_root {
+        Some(root) => crate::chat::thread_messages(&state.db, root).await.map_err(|e| e.to_string()),
+        None => crate::chat::recent_messages(&state.db, channel.id, CONTEXT_MESSAGES).await.map_err(|e| e.to_string()),
+    }
+}
+
+/// Messages as the agent reads them, one line each: who, when, and what they said or attached.
+async fn render(state: &AppState, messages: &[Message], inbox: Option<&crate::inbox::Inbox>) -> Result<String, String> {
+    let users = crate::auth::all_users(&state.db).await.map_err(|e| e.to_string())?;
+    let name = |id: Id| users.iter().find(|u| u.id == id).map_or("Someone".to_owned(), |u| u.display_name.clone());
     let mut out = String::new();
     for m in messages {
         let seconds = m.created_at / 1000;
@@ -720,7 +754,7 @@ pub async fn transcript_since(
         }
         out.push('\n');
     }
-    Ok((out, newest))
+    Ok(out)
 }
 
 /// What a comment on a line of a pull request's changes is about, as the agent reads it: the file, the line, and the
@@ -1012,5 +1046,30 @@ mod tests {
         assert_eq!(local.backend, Backend::OpenAi { url: "http://127.0.0.1:8000/v1".into(), key: None, model: "qwen".into() });
         assert_eq!(local.username, "aria");
         assert_eq!(configured_from(env(&[("POLYBIUS_AGENT", "something-else")])), None);
+    }
+
+    #[test]
+    fn edited_messages_are_read_again() {
+        let message = |id: Id, edited_at: Option<i64>| Message {
+            id,
+            channel_id: 1,
+            author_id: 1,
+            thread_root: None,
+            body: "Hello".into(),
+            created_at: 1_000,
+            edited_at,
+            reply_count: 0,
+            attachments: Vec::new(),
+            push: None,
+            pull: None,
+            anchor: None,
+            permission: None,
+        };
+        // Read up to message 5 at the time 2,000.
+        assert!(edited(&message(5, Some(2_001)), 5, 2_000));
+        assert!(!edited(&message(5, Some(2_000)), 5, 2_000));
+        assert!(!edited(&message(5, None), 5, 2_000));
+        // A newer message is in the transcript itself.
+        assert!(!edited(&message(6, Some(2_001)), 5, 2_000));
     }
 }

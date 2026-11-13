@@ -253,6 +253,12 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX agent_requests_by_request ON agent_requests(request_id);
     ",
+    // 13: when each of the agent's sessions last read its place, so a message edited since is read again. A session
+    // kept before counts as read when it was last kept.
+    "
+    ALTER TABLE agent_sessions ADD COLUMN seen_at INTEGER NOT NULL DEFAULT 0;
+    UPDATE agent_sessions SET seen_at = updated_at;
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:
