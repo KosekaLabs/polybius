@@ -850,7 +850,16 @@ pub async fn work(
         let since = session.as_ref().map(|s| s.seen.min(message.id - 1));
         // The files attached to what it reads are given to it in its inbox (made anew for each run).
         let mut inbox = crate::inbox::Inbox::default();
+        // The time it reads them: a message edited after it is read again next time.
+        let seen_at = crate::db::now();
         let (conversation, seen) = crate::agents::transcript_since(state, channel, message, since, Some(&mut inbox)).await?;
+        // What it read before and was edited since comes first.
+        let edited = match (&session, since) {
+            (Some(session), Some(since)) => {
+                crate::agents::edited_since(state, channel, message, since, session.seen_at).await?
+            }
+            _ => String::new(),
+        };
         inbox.fill(state).await?;
         let (id, resuming) = match &session {
             Some(session) => (session.id.clone(), true),
@@ -859,7 +868,7 @@ pub async fn work(
         let prompt = if resuming {
             format!(
                 "This is {place} again. What was said there since you last read it, oldest first (your own answers as \
-                 they were posted):\n\n{conversation}\n{ask}"
+                 they were posted):\n\n{edited}{conversation}\n{ask}"
             )
         } else {
             format!("This is {place}. The conversation so far, oldest first:\n\n{conversation}\n{ask}")
@@ -906,7 +915,7 @@ pub async fn work(
         // The session is kept once it began (a new one that never did is not: the one before stays, if any), with
         // what it has read. Pieces of work take turns, so nothing else changes it meanwhile.
         if run.began {
-            crate::jobs::keep(&state.db, job.place(), &id, seen).await;
+            crate::jobs::keep(&state.db, job.place(), &id, seen, seen_at).await;
         }
         break run;
     };
