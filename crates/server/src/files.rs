@@ -1,0 +1,440 @@
+//! Attachments: files, images and voice messages sent with messages. A file is uploaded first (`POST /api/uploads`,
+//! the raw bytes as the body), kept on disk under the data folder's `files/`, named by its id, and posted with its
+//! message. It is served at `GET /api/files/{id}` to whoever may read that message (with byte ranges, which audio
+//! players need). Only images and recordings of known types are shown in the page; anything else is served as plain
+//! bytes to download, under a sandbox policy, so no uploaded file ever runs as a page on our origin.
+
+use std::path::{Path as FsPath, PathBuf};
+
+use axum::{
+    Json,
+    body::Body,
+    extract::{Path, Query, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use futures_util::StreamExt;
+use polybius_protocol::{Attachment, AttachmentKind, EditTranscript, Event, Id, Message};
+use serde::Deserialize;
+use tokio::io::AsyncWriteExt;
+use tower::ServiceExt;
+use tower_http::services::ServeFile;
+
+use crate::{
+    AppState,
+    auth::CurrentUser,
+    db::{Db, now},
+    error::{ApiError, ApiResult},
+};
+
+/// The largest upload accepted.
+pub const MAX_UPLOAD: usize = 100 * 1024 * 1024;
+
+/// The image types shown in the conversation (never SVG, which can carry scripts).
+const IMAGE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"];
+/// The audio types a voice message may have (what browsers record, and common recordings).
+const VOICE_TYPES: &[&str] =
+    &["audio/webm", "audio/ogg", "audio/mp4", "audio/mpeg", "audio/aac", "audio/wav", "audio/x-wav", "audio/x-m4a"];
+
+/// The policy sent with every stored file: whatever it is, it runs nothing and loads nothing.
+pub const SANDBOX: &str = "sandbox; default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'";
+
+/// A media type reduced to its essence: lowercase, without parameters (`Audio/WebM; codecs=opus` is `audio/webm`).
+fn essence(mime: &str) -> String {
+    mime.split(';').next().unwrap_or_default().trim().to_ascii_lowercase()
+}
+
+/// A `Content-Disposition` value that is always a valid header: an ASCII fallback name, and the real name encoded
+/// (RFC 6266 and 5987).
+pub fn disposition(inline: bool, name: &str) -> HeaderValue {
+    let fallback: String =
+        name.chars().map(|c| if c.is_ascii_graphic() && c != '"' && c != '\\' || c == ' ' { c } else { '_' }).collect();
+    let mut encoded = String::new();
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    let kind = if inline { "inline" } else { "attachment" };
+    HeaderValue::from_str(&format!("{kind}; filename=\"{fallback}\"; filename*=UTF-8''{encoded}"))
+        .unwrap_or_else(|_| HeaderValue::from_static("attachment"))
+}
+
+/// A temporary file that removes itself when dropped, unless it is kept (renamed into place). An upload whose client
+/// hangs up mid-way (its handler dropped) leaves nothing behind.
+pub struct TempFile {
+    path: PathBuf,
+    kept: bool,
+}
+
+impl TempFile {
+    pub fn path(&self) -> &FsPath {
+        &self.path
+    }
+
+    /// Moves the file into place and keeps it.
+    pub async fn persist(mut self, to: &FsPath) -> std::io::Result<()> {
+        tokio::fs::rename(&self.path, to).await?;
+        self.kept = true;
+        Ok(())
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if !self.kept {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Streams a request body into a new temporary file at `path`, refusing more than `limit` bytes. Returns its size and
+/// the file, which removes itself unless it is persisted.
+pub async fn store_body(body: Body, path: &FsPath, limit: usize) -> ApiResult<(usize, TempFile)> {
+    let mut file = tokio::fs::File::create(path).await.map_err(|e| {
+        tracing::error!("Could not create {}: {e}", path.display());
+        ApiError::Internal
+    })?;
+    let temporary = TempFile { path: path.to_owned(), kept: false };
+    let mut size = 0usize;
+    let mut stream = body.into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else {
+            return Err(ApiError::BadRequest("The upload was interrupted.".into()));
+        };
+        size += chunk.len();
+        if size > limit {
+            return Err(ApiError::BadRequest(format!("A file is at most {} MB.", limit / 1024 / 1024)));
+        }
+        if let Err(e) = file.write_all(&chunk).await {
+            tracing::error!("Could not write {}: {e}", path.display());
+            return Err(ApiError::Internal);
+        }
+    }
+    if let Err(e) = file.flush().await {
+        tracing::error!("Could not write {}: {e}", path.display());
+        return Err(ApiError::Internal);
+    }
+    Ok((size, temporary))
+}
+
+/// The audio type of a recording, from its first bytes, when the browser did not say it (some record without a type).
+async fn sniff_audio(path: &FsPath) -> Option<&'static str> {
+    use tokio::io::AsyncReadExt;
+    let mut head = [0u8; 12];
+    let mut file = tokio::fs::File::open(path).await.ok()?;
+    let read = file.read(&mut head).await.ok()?;
+    let head = &head[..read];
+    if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        Some("audio/webm")
+    } else if head.starts_with(b"OggS") {
+        Some("audio/ogg")
+    } else if head.len() >= 8 && &head[4..8] == b"ftyp" {
+        Some("audio/mp4")
+    } else if head.starts_with(b"RIFF") && head.len() >= 12 && &head[8..12] == b"WAVE" {
+        Some("audio/wav")
+    } else if head.starts_with(b"ID3") || head.starts_with(&[0xFF, 0xFB]) || head.starts_with(&[0xFF, 0xF3]) {
+        Some("audio/mpeg")
+    } else {
+        None
+    }
+}
+
+/// A name for a temporary file no one else uses at the same time.
+pub fn temporary_name(prefix: &str) -> String {
+    let mut bytes = [0u8; 12];
+    let _ = getrandom::fill(&mut bytes);
+    let suffix: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!(".{prefix}.{suffix}.part")
+}
+
+const ATTACHMENT_COLUMNS: &str = "id, name, mime, size, kind, duration_ms, transcript";
+
+fn kind_from(text: &str) -> AttachmentKind {
+    match text {
+        "image" => AttachmentKind::Image,
+        "voice" => AttachmentKind::Voice,
+        _ => AttachmentKind::File,
+    }
+}
+
+fn kind_name(kind: AttachmentKind) -> &'static str {
+    match kind {
+        AttachmentKind::File => "file",
+        AttachmentKind::Image => "image",
+        AttachmentKind::Voice => "voice",
+    }
+}
+
+fn attachment_from(row: &turso::Row) -> turso::Result<Attachment> {
+    Ok(Attachment {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        mime: row.get(2)?,
+        size: row.get(3)?,
+        kind: kind_from(&row.get::<String>(4)?),
+        duration_ms: row.get(5)?,
+        transcript: row.get(6)?,
+    })
+}
+
+/// Where an attachment's bytes live.
+pub fn file_path(files: &FsPath, id: Id) -> PathBuf {
+    files.join(id.to_string())
+}
+
+/// Fills in the attachments of `messages`, read in one query.
+pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
+    if messages.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<Id> = messages.iter().map(|m| m.id).collect();
+    let placeholders = vec!["?"; ids.len()].join(", ");
+    let conn = db.conn().await;
+    let mut rows = conn
+        .query(
+            format!(
+                "SELECT {ATTACHMENT_COLUMNS}, message_id FROM attachments WHERE message_id IN ({placeholders}) ORDER BY id"
+            ),
+            turso::params_from_iter(ids),
+        )
+        .await?;
+    while let Some(row) = rows.next().await? {
+        let message_id: Id = row.get(7)?;
+        let attachment = attachment_from(&row)?;
+        if let Some(message) = messages.iter_mut().find(|m| m.id == message_id) {
+            message.attachments.push(attachment);
+        }
+    }
+    Ok(())
+}
+
+/// Checks, before a message is posted, that its attachments are the uploader's own and not sent yet.
+pub async fn check_unsent(db: &Db, uploader: Id, attachments: &[Id]) -> ApiResult<()> {
+    let conn = db.conn().await;
+    for id in attachments {
+        let mut rows = conn
+            .query("SELECT 1 FROM attachments WHERE id = ?1 AND uploader_id = ?2 AND message_id IS NULL", (*id, uploader))
+            .await?;
+        if rows.next().await?.is_none() {
+            return Err(ApiError::BadRequest("An attachment was already sent, or is not yours.".into()));
+        }
+    }
+    Ok(())
+}
+
+/// Ties uploaded attachments to the message just posted. Only the uploader's own attachments, not yet sent, are taken;
+/// if one was taken meanwhile (the same file sent twice at once), none stays tied and the caller deletes the message.
+pub async fn link(db: &Db, message_id: Id, uploader: Id, attachments: &[Id]) -> ApiResult<()> {
+    let conn = db.conn().await;
+    for id in attachments {
+        let changed = conn
+            .execute(
+                "UPDATE attachments SET message_id = ?1 WHERE id = ?2 AND uploader_id = ?3 AND message_id IS NULL",
+                (message_id, *id, uploader),
+            )
+            .await?;
+        if changed == 0 {
+            conn.execute("UPDATE attachments SET message_id = NULL WHERE message_id = ?1", [message_id]).await?;
+            return Err(ApiError::BadRequest("An attachment was already sent, or is not yours.".into()));
+        }
+    }
+    Ok(())
+}
+
+/// Deletes the attachments of the messages in `message_ids`, rows and files.
+pub async fn delete_for(db: &Db, files: &FsPath, message_ids: &[Id]) -> ApiResult<()> {
+    if message_ids.is_empty() {
+        return Ok(());
+    }
+    let placeholders = vec!["?"; message_ids.len()].join(", ");
+    let mut ids = Vec::new();
+    {
+        let conn = db.conn().await;
+        let mut rows = conn
+            .query(
+                format!("SELECT id FROM attachments WHERE message_id IN ({placeholders})"),
+                turso::params_from_iter(message_ids.to_vec()),
+            )
+            .await?;
+        while let Some(row) = rows.next().await? {
+            ids.push(row.get::<Id>(0)?);
+        }
+        drop(rows);
+        conn.execute(
+            format!("DELETE FROM attachments WHERE message_id IN ({placeholders})"),
+            turso::params_from_iter(message_ids.to_vec()),
+        )
+        .await?;
+    }
+    for id in ids {
+        let _ = tokio::fs::remove_file(file_path(files, id)).await;
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub struct UploadQuery {
+    name: String,
+    /// `voice` for a voice message; otherwise an image or a file, by its type.
+    kind: Option<String>,
+    duration_ms: Option<i64>,
+}
+
+/// A file name safe to show and to send back in a header: no path, no control characters, at most 200 characters.
+fn clean_name(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or_default();
+    let name: String = base.chars().filter(|c| !c.is_control() && *c != '"').take(200).collect();
+    if name.trim().is_empty() { "file".into() } else { name.trim().to_owned() }
+}
+
+/// `POST /api/uploads?name=&kind=&duration_ms=`: stores a file (the body, streamed to disk) to send with a message.
+pub async fn upload(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Query(query): Query<UploadQuery>,
+    headers: HeaderMap,
+    body: Body,
+) -> ApiResult<(StatusCode, Json<Attachment>)> {
+    let name = clean_name(&query.name);
+    let declared = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(essence).unwrap_or_default();
+    let (stored, temporary) = store_body(body, &state.files.join(temporary_name("upload")), MAX_UPLOAD).await?;
+    if stored == 0 {
+        return Err(ApiError::BadRequest("The file is empty.".into()));
+    }
+    let (kind, mime) = match query.kind.as_deref() {
+        Some("voice") if VOICE_TYPES.contains(&declared.as_str()) => (AttachmentKind::Voice, declared),
+        Some("voice") => match sniff_audio(temporary.path()).await {
+            Some(audio) => (AttachmentKind::Voice, audio.to_owned()),
+            None => return Err(ApiError::BadRequest("A voice message must be an audio recording.".into())),
+        },
+        _ if IMAGE_TYPES.contains(&declared.as_str()) => (AttachmentKind::Image, declared),
+        // Anything else is a file to download, whatever it claims to be.
+        _ => (AttachmentKind::File, "application/octet-stream".to_owned()),
+    };
+    let size = i64::try_from(stored).unwrap_or(i64::MAX);
+    let duration_ms = if kind == AttachmentKind::Voice { query.duration_ms.map(|ms| ms.clamp(0, 86_400_000)) } else { None };
+
+    let inserted = {
+        let conn = state.db.conn().await;
+        match conn
+            .execute(
+                "INSERT INTO attachments (uploader_id, name, mime, size, kind, duration_ms, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                (me.id, name.as_str(), mime.as_str(), size, kind_name(kind), duration_ms, now()),
+            )
+            .await
+        {
+            Ok(_) => Ok(conn.last_insert_rowid()),
+            Err(e) => Err(e),
+        }
+    };
+    let id = inserted?;
+    if let Err(e) = temporary.persist(&file_path(&state.files, id)).await {
+        tracing::error!("Could not store the upload {id}: {e}");
+        state.db.conn().await.execute("DELETE FROM attachments WHERE id = ?1", [id]).await?;
+        return Err(ApiError::Internal);
+    }
+    if kind == AttachmentKind::Voice {
+        crate::voice::transcribe_later(state.clone(), id);
+    }
+    let attachment = Attachment { id, name, mime, size, kind, duration_ms, transcript: None };
+    Ok((StatusCode::CREATED, Json(attachment)))
+}
+
+/// The attachment `id`, its uploader, and the message it was sent with.
+async fn attachment_by_id(db: &Db, id: Id) -> ApiResult<Option<(Attachment, Id, Option<Id>)>> {
+    let conn = db.conn().await;
+    let mut rows = conn
+        .query(format!("SELECT {ATTACHMENT_COLUMNS}, uploader_id, message_id FROM attachments WHERE id = ?1"), [id])
+        .await?;
+    Ok(match rows.next().await? {
+        Some(row) => Some((attachment_from(&row)?, row.get(7)?, row.get(8)?)),
+        None => None,
+    })
+}
+
+/// `GET /api/files/{id}`: an attachment's bytes, for whoever may read its message (or its uploader, before it is
+/// sent).
+pub async fn serve(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+    request: Request,
+) -> ApiResult<Response> {
+    let not_found = || ApiError::NotFound("This file does not exist.".into());
+    let (attachment, uploader, message) = attachment_by_id(&state.db, id).await?.ok_or_else(not_found)?;
+    match message {
+        Some(message_id) => {
+            crate::chat::accessible_message(&state.db, message_id, &me).await?;
+        }
+        None if uploader == me.id => {}
+        None => return Err(not_found()),
+    }
+    let mut response =
+        ServeFile::new(file_path(&state.files, id)).oneshot(request).await.map_err(|_| ApiError::Internal)?.map(Body::new);
+    let headers = response.headers_mut();
+    // Images and recordings of an allowed type show in the page; anything else downloads as plain bytes.
+    let essence = essence(&attachment.mime);
+    let shown = match attachment.kind {
+        AttachmentKind::Image => IMAGE_TYPES.contains(&essence.as_str()),
+        AttachmentKind::Voice => VOICE_TYPES.contains(&essence.as_str()),
+        AttachmentKind::File => false,
+    };
+    let content_type = if shown { essence.as_str() } else { "application/octet-stream" };
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(content_type).unwrap_or(HeaderValue::from_static("application/octet-stream")),
+    );
+    headers.insert(header::CONTENT_DISPOSITION, disposition(shown, &attachment.name));
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(SANDBOX));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
+    Ok(response.into_response())
+}
+
+/// `PATCH /api/attachments/{id}`: corrects a voice message's transcript. Its sender (or an admin) may.
+pub async fn edit_transcript(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+    Json(form): Json<EditTranscript>,
+) -> ApiResult<Json<Message>> {
+    let not_found = || ApiError::NotFound("This voice message does not exist.".into());
+    let (attachment, uploader, message) = attachment_by_id(&state.db, id).await?.ok_or_else(not_found)?;
+    let message_id = message.ok_or_else(not_found)?;
+    let (_, channel) = crate::chat::accessible_message(&state.db, message_id, &me).await?;
+    if attachment.kind != AttachmentKind::Voice {
+        return Err(ApiError::BadRequest("Only a voice message has a transcript.".into()));
+    }
+    if uploader != me.id && !me.is_admin {
+        return Err(ApiError::Forbidden("Only its sender can correct a transcript.".into()));
+    }
+    let transcript: String = form.transcript.trim().chars().take(20_000).collect();
+    state.db.conn().await.execute("UPDATE attachments SET transcript = ?1 WHERE id = ?2", (transcript.as_str(), id)).await?;
+    let message = crate::chat::message_by_id(&state.db, message_id).await?.ok_or(ApiError::Internal)?;
+    state.live.send(crate::chat::audience(&channel), Event::MessageEdited(message.clone()));
+    Ok(Json(message))
+}
+
+/// Sets a transcript produced by the server (the transcription), and tells the people concerned.
+pub async fn set_transcript(state: &AppState, id: Id, transcript: &str) -> ApiResult<()> {
+    let Some((_, _, message)) = attachment_by_id(&state.db, id).await? else {
+        return Ok(());
+    };
+    state
+        .db
+        .conn()
+        .await
+        .execute("UPDATE attachments SET transcript = ?1 WHERE id = ?2 AND transcript IS NULL", (transcript, id))
+        .await?;
+    if let Some(message_id) = message
+        && let Some(message) = crate::chat::message_by_id(&state.db, message_id).await?
+        && let Some(channel) = crate::chat::channel_by_id(&state.db, message.channel_id).await?
+    {
+        state.live.send(crate::chat::audience(&channel), Event::MessageEdited(message));
+    }
+    Ok(())
+}

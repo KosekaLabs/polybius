@@ -1,0 +1,478 @@
+//! The agent's pieces of work as they go. Each place where it is asked (a channel's thread, a direct conversation, or a
+//! thread in one) has its own Claude Code session, which every request there carries on (`--resume`), reading only what
+//! was said since it last read the conversation: so a long piece of work goes on over many messages, from any device,
+//! as it would in Claude Code itself. While it works, its members see what it is doing now ("Running cargo test") and
+//! for how long, as Claude Code's stream tells it; the one who asked, or an admin, may stop it.
+
+use std::{
+    path::Path as FsPath,
+    sync::{
+        LazyLock, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use axum::Json;
+use polybius_protocol::{AgentJob, Channel, Event, Id, StopAgent};
+use serde_json::Value;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    sync::watch,
+};
+
+use crate::{
+    AppState,
+    auth::CurrentUser,
+    error::{ApiError, ApiResult},
+};
+
+/// Where the agent is asked: the conversation, and the thread in it (none for a direct conversation's own flow).
+pub type Place = (Id, Option<Id>);
+
+/// What the agent is told of its sessions, besides its instructions.
+pub const CONTINUING: &str = "Each place where you are asked (a channel's thread, a direct conversation) is one session \
+     of yours that goes on: each new request there brings only what was said since you last read the conversation, your \
+     own answers included as they were posted (when someone stopped your work, or it failed, the answer posted in your \
+     name says so). Carry on from where you left off.";
+
+/// The longest step shown, in characters.
+const STEP_LENGTH: usize = 120;
+
+/// A place's session, as kept: Claude Code's id for it, and the newest message it has read.
+pub struct Session {
+    pub id: String,
+    pub seen: Id,
+}
+
+/// The session kept for a place, if any.
+pub async fn session(db: &crate::db::Db, place: Place) -> Option<Session> {
+    let conn = db.conn().await;
+    let mut rows = conn
+        .query(
+            "SELECT session_id, seen FROM agent_sessions WHERE channel_id = ?1 AND thread_root = ?2",
+            (place.0, place.1.unwrap_or(0)),
+        )
+        .await
+        .ok()?;
+    let row = rows.next().await.ok()??;
+    Some(Session { id: row.get(0).ok()?, seen: row.get(1).ok()? })
+}
+
+/// Keeps a place's session, read up to the message `seen`.
+pub async fn keep(db: &crate::db::Db, place: Place, id: &str, seen: Id) {
+    let conn = db.conn().await;
+    let kept = conn
+        .execute(
+            "INSERT OR REPLACE INTO agent_sessions (channel_id, thread_root, session_id, seen, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            (place.0, place.1.unwrap_or(0), id, seen, crate::db::now()),
+        )
+        .await;
+    if let Err(e) = kept {
+        tracing::error!("Could not keep the agent's session in channel {}: {e}", place.0);
+    }
+}
+
+/// A new session's id (a random UUID, as Claude Code takes it).
+pub fn new_session_id() -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::fill(&mut bytes).is_err() {
+        // (Never on a working system; the time still makes the id unique enough for one workspace.)
+        bytes[..16].copy_from_slice(&u128::try_from(crate::db::now()).unwrap_or(0).to_le_bytes());
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
+}
+
+/// A piece of work under way, as the server keeps it: what its members see, who they are, and how to stop it (the
+/// name of who stopped it, once someone has).
+struct Running {
+    id: u64,
+    job: AgentJob,
+    audience: Vec<Id>,
+    stop: watch::Sender<Option<String>>,
+}
+
+/// Every piece of work under way, waiting ones included.
+static RUNNING: LazyLock<Mutex<Vec<Running>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+static NEXT: AtomicU64 = AtomicU64::new(1);
+
+fn running() -> std::sync::MutexGuard<'static, Vec<Running>> {
+    RUNNING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A piece of work under way, held by whoever carries it out; it is no longer under way once dropped.
+pub struct Job {
+    id: u64,
+    place: Place,
+    state: AppState,
+    stop: watch::Receiver<Option<String>>,
+}
+
+impl Job {
+    /// Says that the agent `agent` begins working in `place` of `channel`, for `asker`.
+    pub fn begin(state: &AppState, channel: &Channel, place: Place, agent: Id, asker: Id) -> Self {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let (stop, stopped) = watch::channel(None);
+        let job = AgentJob {
+            channel_id: place.0,
+            thread_root: place.1,
+            user_id: agent,
+            asker_id: asker,
+            started_at: crate::db::now(),
+            step: String::new(),
+            waiting: false,
+        };
+        let audience = channel.members.clone();
+        state.live.send(Some(audience.clone()), Event::AgentJob(job.clone()));
+        running().push(Running { id, job, audience, stop });
+        Self { id, place, state: state.clone(), stop: stopped }
+    }
+
+    /// Where the work is.
+    pub fn place(&self) -> Place {
+        self.place
+    }
+
+    /// Changes what its members see of it, and tells them if that changed.
+    fn update(&self, change: impl FnOnce(&mut AgentJob)) {
+        let told = {
+            let mut list = running();
+            let Some(entry) = list.iter_mut().find(|r| r.id == self.id) else { return };
+            let before = entry.job.clone();
+            change(&mut entry.job);
+            (entry.job != before).then(|| (entry.audience.clone(), entry.job.clone()))
+        };
+        if let Some((audience, job)) = told {
+            self.state.live.send(Some(audience), Event::AgentJob(job));
+        }
+    }
+
+    /// What it is doing now, in words.
+    pub fn step(&self, step: &str) {
+        let step = shortened(step);
+        self.update(|job| job.step = step);
+    }
+
+    /// It waits for another piece of work to finish first.
+    pub fn waiting(&self) {
+        self.update(|job| job.waiting = true);
+    }
+
+    /// It starts, after waiting if it had to: then its clock starts now.
+    pub fn started(&self) {
+        self.update(|job| {
+            if job.waiting {
+                job.waiting = false;
+                job.started_at = crate::db::now();
+            }
+        });
+    }
+
+    /// What it was doing last.
+    pub fn last_step(&self) -> String {
+        running().iter().find(|r| r.id == self.id).map(|r| r.job.step.clone()).unwrap_or_default()
+    }
+
+    /// Waits until someone stops it; answers who.
+    pub async fn stopped(&self) -> String {
+        let mut stop = self.stop.clone();
+        let who = stop.wait_for(Option::is_some).await.ok().and_then(|who| who.clone());
+        match who {
+            Some(who) => who,
+            // (Never: the sender lives as long as the job.)
+            None => std::future::pending().await,
+        }
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        running().retain(|r| r.id != self.id);
+    }
+}
+
+/// `GET /api/agent/jobs`: the pieces of work under way in the conversations one is in.
+pub async fn list(CurrentUser(me): CurrentUser) -> Json<Vec<AgentJob>> {
+    Json(running().iter().filter(|r| r.audience.contains(&me.id)).map(|r| r.job.clone()).collect())
+}
+
+/// `POST /api/agent/stop`: stops the work under way in a place (the one who asked for it, or an admin). What it did so
+/// far comes in onto a branch of its own, and its answer says who stopped it.
+pub async fn stop(CurrentUser(me): CurrentUser, Json(form): Json<StopAgent>) -> ApiResult<()> {
+    let list = running();
+    let here: Vec<&Running> = list
+        .iter()
+        .filter(|r| (r.job.channel_id, r.job.thread_root) == (form.channel_id, form.thread_root))
+        .filter(|r| me.is_admin || r.audience.contains(&me.id))
+        .collect();
+    if here.is_empty() {
+        return Err(ApiError::NotFound("Nothing is under way there.".into()));
+    }
+    let mine: Vec<&&Running> = here.iter().filter(|r| me.is_admin || r.job.asker_id == me.id).collect();
+    if mine.is_empty() {
+        return Err(ApiError::Forbidden("Only the one who asked, or an admin, can stop it.".into()));
+    }
+    for entry in mine {
+        entry.stop.send_if_modified(|who| {
+            if who.is_some() {
+                return false;
+            }
+            *who = Some(me.display_name.clone());
+            true
+        });
+    }
+    tracing::info!("{} stopped the agent's work in channel {}", me.username, form.channel_id);
+    Ok(())
+}
+
+/// How a Claude Code run ended.
+pub enum Ended {
+    /// It finished on its own (well or not).
+    Exited,
+    /// Someone stopped it: their name.
+    Stopped(String),
+    /// It took longer than it may.
+    TimedOut,
+}
+
+/// What a Claude Code run came to, read from its stream.
+pub struct Run {
+    /// Its result, if it got that far.
+    pub result: Option<Value>,
+    /// Whether its session began: Claude Code says so first thing, once it has loaded (or made) the session.
+    pub began: bool,
+    /// The end of what it wrote on its error output.
+    pub stderr: String,
+    pub ended: Ended,
+}
+
+impl Run {
+    /// Whether it ended before its session began: one that could not be resumed (gone, or broken), or Claude Code
+    /// that could not start at all.
+    pub fn never_began(&self) -> bool {
+        matches!(self.ended, Ended::Exited) && !self.began
+    }
+
+    /// Its answer, or what went wrong (`limit`: how long it may take, in words).
+    pub fn answer(&self, limit: &str) -> Result<String, String> {
+        match (&self.ended, &self.result) {
+            (Ended::TimedOut, _) => Err(format!("the work took more than {limit}, so it was stopped")),
+            (Ended::Stopped(who), _) => Err(format!("{who} stopped me")),
+            (Ended::Exited, Some(result)) if result["is_error"] != true => {
+                Ok(result["result"].as_str().unwrap_or_default().trim().to_owned())
+            }
+            (Ended::Exited, Some(result)) => {
+                let errors: Vec<&str> =
+                    result["errors"].as_array().map(|e| e.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+                let said = result["result"].as_str().map(str::to_owned).unwrap_or_else(|| errors.join("; "));
+                Err(format!("Claude Code answered with an error: {}", if said.is_empty() { "unknown" } else { &said }))
+            }
+            (Ended::Exited, None) => Err(format!(
+                "Claude Code failed: {}",
+                self.stderr.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("no output")
+            )),
+        }
+    }
+
+    /// Who stopped it, if someone did.
+    pub fn stopped_by(&self) -> Option<&str> {
+        match &self.ended {
+            Ended::Stopped(who) => Some(who),
+            _ => None,
+        }
+    }
+}
+
+/// Follows a Claude Code run started with `--output-format stream-json --verbose`: reads its events as they come,
+/// tells `job`'s members each step it takes, and keeps its result. It is killed if someone stops `job`, or after
+/// `timeout`. `data` is the workspace's root, left out of the paths shown.
+pub async fn follow(mut child: tokio::process::Child, job: &Job, data: &FsPath, timeout: Duration) -> Run {
+    // What it says on its error output is read alongside (so it never waits on a full pipe), its end kept.
+    let stderr = child.stderr.take().map(|mut stream| {
+        tokio::spawn(async move {
+            let mut kept = Vec::new();
+            let mut buffer = [0u8; 4096];
+            while let Ok(n) = stream.read(&mut buffer).await {
+                if n == 0 {
+                    break;
+                }
+                kept.extend_from_slice(&buffer[..n]);
+                if kept.len() > 16 * 1024 {
+                    kept.drain(..kept.len() - 8 * 1024);
+                }
+            }
+            String::from_utf8_lossy(&kept).into_owned()
+        })
+    });
+    let mut result = None;
+    let mut began = false;
+    let stdout = child.stdout.take();
+    let reading = async {
+        let Some(stdout) = stdout else { return };
+        let mut lines = BufReader::new(stdout);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match lines.read_until(b'\n', &mut line).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            // (Anything that is not an event, a warning say, is not part of the stream.)
+            let Ok(event) = serde_json::from_slice::<Value>(&line) else { continue };
+            match event["type"].as_str() {
+                Some("system") if event["subtype"] == "init" => began = true,
+                Some("assistant") => {
+                    let blocks = event["message"]["content"].as_array().cloned().unwrap_or_default();
+                    for block in blocks.iter().filter(|b| b["type"] == "tool_use") {
+                        job.step(&step(block["name"].as_str().unwrap_or_default(), &block["input"], data));
+                    }
+                }
+                // The result is the last event: what comes after it (a command it left running that holds the
+                // output open, say) is not waited for.
+                Some("result") => {
+                    result = Some(event);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    };
+    let ended = tokio::select! {
+        () = reading => Ended::Exited,
+        who = job.stopped() => Ended::Stopped(who),
+        () = tokio::time::sleep(timeout) => Ended::TimedOut,
+    };
+    if !matches!(ended, Ended::Exited) {
+        let _ = child.start_kill();
+    }
+    // Its result came, or its output ended: it exits now (or is made to).
+    if tokio::time::timeout(Duration::from_secs(30), child.wait()).await.is_err() {
+        let _ = child.kill().await;
+    }
+    let stderr = match stderr {
+        Some(task) => tokio::time::timeout(Duration::from_secs(5), task).await.ok().and_then(Result::ok).unwrap_or_default(),
+        None => String::new(),
+    };
+    Run { result, began, stderr, ended }
+}
+
+/// A step, on one line and no longer than `STEP_LENGTH`.
+fn shortened(text: &str) -> String {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+    if line.chars().count() <= STEP_LENGTH {
+        return line.to_owned();
+    }
+    let kept: String = line.chars().take(STEP_LENGTH - 1).collect();
+    format!("{}…", kept.trim_end())
+}
+
+/// A path as people read it: within the agent's copies (`polybius/crates/…`), or the workspace's root.
+fn short_path(path: &str, data: &FsPath) -> String {
+    let root = data.to_string_lossy();
+    let root = root.trim_end_matches('/');
+    let copies = format!("{root}/agent/work/");
+    let path = path.strip_prefix(&copies).or_else(|| path.strip_prefix(&format!("{root}/"))).unwrap_or(path);
+    path.to_owned()
+}
+
+/// A command as people read it: its first line, without the folder it starts in or its `nice`.
+fn short_command(command: &str, data: &FsPath) -> String {
+    let mut text = command.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+    loop {
+        if let Some(rest) = text.strip_prefix("cd ").and_then(|r| r.split_once("&&").map(|(_, rest)| rest.trim_start())) {
+            text = rest;
+        } else if let Some(rest) = text.strip_prefix("nice ") {
+            let rest = rest.trim_start();
+            let rest =
+                rest.strip_prefix("-n").map_or(rest, |r| r.trim_start().trim_start_matches(|c: char| c.is_ascii_digit()));
+            text = rest.trim_start();
+        } else {
+            break;
+        }
+    }
+    let root = data.to_string_lossy();
+    text.replace(&format!("{}/agent/work/", root.trim_end_matches('/')), "")
+        .replace(&format!("{}/", root.trim_end_matches('/')), "")
+}
+
+/// What a tool use of Claude Code's is, in words: "Reading crates/server/src/work.rs", "Running cargo test".
+pub fn step(tool: &str, input: &Value, data: &FsPath) -> String {
+    let text = |key: &str| input[key].as_str().unwrap_or_default().trim().to_owned();
+    let or = |given: String, otherwise: &str| if given.is_empty() { otherwise.to_owned() } else { given };
+    let path = |key: &str| or(short_path(&text(key), data), "a file");
+    match tool {
+        "Read" => format!("Reading {}", path("file_path")),
+        "Edit" | "MultiEdit" => format!("Editing {}", path("file_path")),
+        "Write" => format!("Writing {}", path("file_path")),
+        "NotebookEdit" => format!("Editing {}", path("notebook_path")),
+        "Bash" => format!("Running {}", or(short_command(&text("command"), data), "a command")),
+        "Grep" => format!("Searching for {}", or(text("pattern"), "something")),
+        "Glob" => format!("Looking for {}", or(text("pattern"), "files")),
+        "WebFetch" => format!("Reading {}", or(text("url"), "a page")),
+        "WebSearch" => format!("Searching the web for {}", or(text("query"), "something")),
+        "Task" | "Agent" => format!("Handing work to a subagent: {}", or(text("description"), "a part of it")),
+        "TodoWrite" => input["todos"]
+            .as_array()
+            .and_then(|todos| todos.iter().find(|t| t["status"] == "in_progress"))
+            .and_then(|todo| todo["activeForm"].as_str().or_else(|| todo["content"].as_str()))
+            .map_or_else(|| "Planning the work".to_owned(), str::to_owned),
+        "BashOutput" | "Monitor" => "Watching a command".to_owned(),
+        "KillShell" | "KillBash" | "TaskStop" => "Stopping a command".to_owned(),
+        "Skill" => format!("Using the skill {}", or(text("skill"), "it has")),
+        "ToolSearch" => "Looking up its tools".to_owned(),
+        "" => "Working".to_owned(),
+        other => format!("Using {other}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn steps_in_words() {
+        let data = FsPath::new("/srv/space");
+        let read = step("Read", &json!({ "file_path": "/srv/space/agent/work/polybius/crates/server/src/work.rs" }), data);
+        assert_eq!(read, "Reading polybius/crates/server/src/work.rs");
+        let run = step("Bash", &json!({ "command": "cd /srv/space/agent/work/polybius && nice -n 19 cargo test -q" }), data);
+        assert_eq!(run, "Running cargo test -q");
+        assert_eq!(step("Bash", &json!({ "command": "git status\ngit log" }), data), "Running git status");
+        assert_eq!(step("Grep", &json!({ "pattern": "TURN" }), data), "Searching for TURN");
+        assert_eq!(step("Edit", &json!({}), data), "Editing a file");
+        let todos = json!({ "todos": [{ "status": "completed", "activeForm": "Reading" }, { "status": "in_progress", "activeForm": "Running the tests" }] });
+        assert_eq!(step("TodoWrite", &todos, data), "Running the tests");
+        assert_eq!(step("mcp__x__y", &json!({}), data), "Using mcp__x__y");
+        assert_eq!(shortened(&"a".repeat(300)).chars().count(), STEP_LENGTH);
+    }
+
+    #[test]
+    fn session_ids_are_uuids() {
+        let id = new_session_id();
+        assert_eq!(id.len(), 36);
+        assert_eq!(id.as_bytes()[14], b'4');
+        assert_ne!(id, new_session_id());
+    }
+
+    #[test]
+    fn runs_that_never_began() {
+        let run = |result: Option<Value>, began| Run { result, began, stderr: String::new(), ended: Ended::Exited };
+        // A session that is gone: an error, before the session began.
+        assert!(
+            run(Some(json!({ "type": "result", "is_error": true, "errors": ["No conversation found"] })), false).never_began()
+        );
+        assert!(run(None, false).never_began());
+        // Work that went wrong after it began (the service failing, say) is not done again in a new session.
+        assert!(!run(Some(json!({ "is_error": true })), true).never_began());
+        assert!(!run(Some(json!({ "is_error": false, "result": "ok" })), true).never_began());
+        // Nor is work someone stopped.
+        let stopped = Run { result: None, began: false, stderr: String::new(), ended: Ended::Stopped("Ada".into()) };
+        assert!(!stopped.never_began());
+        let gone = run(Some(json!({ "is_error": true, "errors": ["No conversation found"] })), false);
+        assert_eq!(gone.answer("3 hours").unwrap_err(), "Claude Code answered with an error: No conversation found");
+    }
+}

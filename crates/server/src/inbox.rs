@@ -1,0 +1,269 @@
+//! The agent's inbox: the files attached to the messages it reads with a request (the conversation it is shown),
+//! copied into its folder for that request (`agent/inbox/<message id>/<name>`), so it can open them: Claude Code reads
+//! images, PDFs and text. It only ever holds what that conversation shows, so the agent gets no file of a message it
+//! does not read anyway, and it is emptied when each piece of work begins and when it ends, so nothing of one
+//! conversation is left for the next. Voice messages are read by their transcripts instead.
+
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path as FsPath, PathBuf},
+};
+
+use polybius_protocol::{Attachment, AttachmentKind, Id, Message};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use crate::AppState;
+
+/// The largest file the agent is given.
+const MAX_FILE: i64 = 25 * 1024 * 1024;
+/// The most it is given with one request, the newest messages' files first.
+const MAX_TOTAL: i64 = 200 * 1024 * 1024;
+
+/// The inbox, in the agent's folder.
+pub fn folder(data: &FsPath) -> PathBuf {
+    crate::work::folder(data).join("inbox")
+}
+
+/// The files given to the agent with a request: where it finds each attachment of the conversation it reads, by the
+/// attachment's id (none: too large to be given).
+#[derive(Default)]
+pub struct Inbox {
+    places: HashMap<Id, Option<PathBuf>>,
+}
+
+impl Inbox {
+    /// Where the attachments of `messages` go, the newest messages' first while they fit.
+    pub fn plan(data: &FsPath, messages: &[Message]) -> Inbox {
+        let mut places = HashMap::new();
+        let mut total = 0;
+        for message in messages.iter().rev() {
+            let mut names = HashSet::new();
+            for attachment in message.attachments.iter().filter(|a| a.kind != AttachmentKind::Voice) {
+                // (Two files of one message with the same name each keep their own.)
+                let mut name = safe_name(attachment);
+                while !names.insert(name.clone()) {
+                    name = format!("{}-{name}", attachment.id);
+                }
+                let fits = (0..=MAX_FILE).contains(&attachment.size) && total + attachment.size <= MAX_TOTAL;
+                if fits {
+                    total += attachment.size;
+                }
+                places.insert(attachment.id, fits.then(|| folder(data).join(message.id.to_string()).join(name)));
+            }
+        }
+        Inbox { places }
+    }
+
+    /// Empties the inbox and copies the files in, from where the server keeps them. The agent's folder is its own, but
+    /// it runs only inside a container that ends with it, and never while this is done (one piece of work at a time):
+    /// the inbox is made anew and every file in it created new, so nothing the agent left there (a link) is followed.
+    pub async fn fill(&self, state: &AppState) -> Result<(), String> {
+        // (An inbox that had to be set aside is said in the log; the work goes on with a new one.)
+        if let Err(problem) = empty(&state.data) {
+            tracing::warn!("{problem}");
+        }
+        let given: Vec<(Id, &PathBuf)> = self.places.iter().filter_map(|(id, path)| Some((*id, path.as_ref()?))).collect();
+        if given.is_empty() {
+            return Ok(());
+        }
+        let inbox = folder(&state.data);
+        std::fs::create_dir(&inbox).map_err(|e| format!("could not make the inbox: {e}"))?;
+        for (id, path) in given {
+            if let Some(parent) = path.parent()
+                && let Err(e) = std::fs::create_dir(parent)
+                && e.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(format!("could not make {}: {e}", parent.display()));
+            }
+            if let Err(e) = copy(&crate::files::file_path(&state.files, id), path).await {
+                tracing::warn!("Attachment {id} could not be given to the agent: {e}");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How the transcript shows an attachment: where the agent finds it, or that it is not given (or, without an inbox,
+/// only its name).
+pub fn said(inbox: Option<&Inbox>, attachment: &Attachment) -> String {
+    match inbox.and_then(|inbox| inbox.places.get(&attachment.id)) {
+        Some(Some(path)) => format!(" [attached: {}, at {}]", attachment.name, path.display()),
+        Some(None) => format!(" [attached: {}, too large to be given to you]", attachment.name),
+        None => format!(" [attached: {}]", attachment.name),
+    }
+}
+
+/// Empties the inbox: removes it, and whatever the agent left in its place (a link is removed, never followed; nor
+/// does the removal follow one inside it).
+pub fn empty(data: &FsPath) -> Result<(), String> {
+    let inbox = folder(data);
+    let removed = match std::fs::symlink_metadata(&inbox) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => Err(e),
+        Ok(meta) if meta.is_dir() => {
+            // Folders the agent left locked (read only, or closed) are opened first, so they can be emptied.
+            let _ = open_up(&inbox);
+            std::fs::remove_dir_all(&inbox)
+        }
+        Ok(_) => std::fs::remove_file(&inbox),
+    };
+    match removed {
+        Ok(()) => Ok(()),
+        // Whatever could still not be removed is set aside, so the next piece of work gets an empty inbox all the same.
+        Err(e) => {
+            let aside = inbox.with_file_name(format!("inbox-left-{}", crate::db::now()));
+            std::fs::rename(&inbox, &aside).map_err(|_| format!("could not empty the inbox: {e}"))?;
+            Err(format!("the inbox could not be emptied ({e}), so it was set aside as {}", aside.display()))
+        }
+    }
+}
+
+/// Gives the server back every folder under `path` (a real folder each, never a link followed): read, write, enter.
+fn open_up(path: &FsPath) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    for entry in std::fs::read_dir(path)?.flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            let _ = open_up(&entry.path());
+        }
+    }
+    Ok(())
+}
+
+/// Copies a stored file into the inbox, as a new file (never through anything already there), up to the largest size.
+async fn copy(from: &FsPath, to: &FsPath) -> std::io::Result<()> {
+    let source = tokio::fs::File::open(from).await?;
+    let mut target = tokio::fs::OpenOptions::new().write(true).create_new(true).open(to).await?;
+    tokio::io::copy(&mut source.take(MAX_FILE.unsigned_abs()), &mut target).await?;
+    target.flush().await
+}
+
+/// The extensions an image of each type may have, the usual one first.
+const IMAGE_EXTENSIONS: [(&str, &[&str]); 5] = [
+    ("image/png", &["png"]),
+    ("image/jpeg", &["jpg", "jpeg"]),
+    ("image/gif", &["gif"]),
+    ("image/webp", &["webp"]),
+    ("image/avif", &["avif"]),
+];
+
+/// An attachment's name as a file in the inbox: letters, digits, `.`, `-` and `_` (anything else made `_`), never
+/// hidden, at most a hundred characters before its extension, and, for an image, the extension of its type (Claude
+/// Code tells an image by it).
+fn safe_name(attachment: &Attachment) -> String {
+    let plain: String =
+        attachment.name.chars().map(|c| if c.is_alphanumeric() || ".-_".contains(c) { c } else { '_' }).collect();
+    let plain = plain.trim_start_matches(['.', '-']);
+    let (stem, extension) = match plain.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() && (1..=10).contains(&extension.chars().count()) => {
+            (stem, Some(extension.to_owned()))
+        }
+        _ => (plain, None),
+    };
+    // (At most 150 bytes, whatever the script: a file's name holds 255, with the extension and a prefix to come.)
+    let source = stem;
+    let mut stem = String::new();
+    for c in source.chars() {
+        if stem.len() + c.len_utf8() > 150 {
+            break;
+        }
+        stem.push(c);
+    }
+    if stem.is_empty() {
+        stem = "file".into();
+    }
+    let wanted = IMAGE_EXTENSIONS.iter().find(|(mime, _)| *mime == attachment.mime).map(|(_, extensions)| *extensions);
+    let extension = match (attachment.kind, wanted, extension) {
+        (AttachmentKind::Image, Some(wanted), Some(extension)) if wanted.contains(&extension.to_lowercase().as_str()) => {
+            Some(extension.to_lowercase())
+        }
+        // (An image named otherwise keeps its name whole, and takes its type's extension after it.)
+        (AttachmentKind::Image, Some(wanted), extension) => {
+            if let Some(extension) = extension {
+                stem = format!("{stem}_{extension}");
+            }
+            Some(wanted[0].to_owned())
+        }
+        (_, _, extension) => extension,
+    };
+    match extension {
+        Some(extension) => format!("{stem}.{extension}"),
+        None => stem,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn attachment(id: Id, name: &str, kind: AttachmentKind, mime: &str, size: i64) -> Attachment {
+        Attachment { id, name: name.into(), mime: mime.into(), size, kind, duration_ms: None, transcript: None }
+    }
+
+    fn file(name: &str) -> String {
+        safe_name(&attachment(1, name, AttachmentKind::File, "application/octet-stream", 1))
+    }
+
+    fn image(name: &str, mime: &str) -> String {
+        safe_name(&attachment(1, name, AttachmentKind::Image, mime, 1))
+    }
+
+    #[test]
+    fn names_are_safe() {
+        assert_eq!(file("report.pdf"), "report.pdf");
+        assert_eq!(file("Compte rendu (v2).pdf"), "Compte_rendu__v2_.pdf");
+        assert_eq!(file("../../etc/passwd"), "_.._etc_passwd");
+        assert_eq!(file(".bashrc"), "bashrc");
+        assert_eq!(file("-rf"), "rf");
+        assert_eq!(file("..."), "file");
+        assert_eq!(file("résumé.txt"), "résumé.txt");
+        assert_eq!(file(&format!("{}.tar", "a".repeat(300))), format!("{}.tar", "a".repeat(150)));
+        // (Letters of several bytes are counted by their bytes, so a name never outgrows what a file name holds.)
+        assert!(file(&format!("{}.txt", "日".repeat(120))).len() <= 160);
+        assert_eq!(image("photo", "image/png"), "photo.png");
+        assert_eq!(image("IMG_1.JPG", "image/jpeg"), "IMG_1.jpg");
+        assert_eq!(image("shot.heic", "image/jpeg"), "shot_heic.jpg");
+    }
+
+    #[test]
+    fn the_newest_files_come_first() {
+        let data = FsPath::new("/data");
+        let message = |id: Id, attachments: Vec<Attachment>| Message {
+            id,
+            channel_id: 1,
+            author_id: 1,
+            thread_root: None,
+            body: String::new(),
+            created_at: 0,
+            edited_at: None,
+            reply_count: 0,
+            attachments,
+            push: None,
+            pull: None,
+            anchor: None,
+            permission: None,
+        };
+        let messages = vec![
+            message(1, vec![attachment(10, "old.pdf", AttachmentKind::File, "application/octet-stream", MAX_TOTAL)]),
+            message(2, vec![attachment(11, "big.bin", AttachmentKind::File, "application/octet-stream", MAX_FILE + 1)]),
+            message(
+                3,
+                vec![
+                    attachment(12, "a.png", AttachmentKind::Image, "image/png", 5),
+                    attachment(13, "a.png", AttachmentKind::Image, "image/png", 5),
+                    attachment(14, "voice", AttachmentKind::Voice, "audio/webm", 5),
+                ],
+            ),
+        ];
+        let inbox = Inbox::plan(data, &messages);
+        assert_eq!(inbox.places[&12].as_deref(), Some(FsPath::new("/data/agent/inbox/3/a.png")));
+        assert_eq!(inbox.places[&13].as_deref(), Some(FsPath::new("/data/agent/inbox/3/13-a.png")));
+        assert!(!inbox.places.contains_key(&14));
+        assert_eq!(inbox.places[&11], None);
+        // The oldest file no longer fits once the newer ones are in.
+        assert_eq!(inbox.places[&10], None);
+        let said = said(Some(&inbox), &messages[2].attachments[0]);
+        assert_eq!(said, " [attached: a.png, at /data/agent/inbox/3/a.png]");
+        assert_eq!(super::said(None, &messages[2].attachments[0]), " [attached: a.png]");
+    }
+}

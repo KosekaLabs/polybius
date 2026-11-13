@@ -1,0 +1,780 @@
+//! The conversations: the sidebar (the space, its channels and direct conversations, one's own profile), the
+//! conversation open (its header over a blur gradient, its messages, the composer floating at the bottom) and the
+//! thread, in a pane of its own.
+
+use polybius_protocol::{ChannelKind, EditMessage, Id, Message};
+use sycamore::prelude::*;
+use wasm_bindgen_futures::spawn_local;
+
+use crate::{
+    api,
+    composer::composer,
+    store::{Dialog, Pane, Screen, Store},
+    time,
+    ui::{avatar, channel_badge, icon},
+};
+
+/// Messages from the same person within this many milliseconds share one header.
+const GROUP_MS: i64 = 5 * 60 * 1000;
+
+/// A conversation in the sidebar: a pill with its icon (a channel's badge, the other person's picture), its name, and
+/// a drop when something new was posted.
+fn sidebar_row(store: Store, id: Id) -> View {
+    let shown = create_selector(move || {
+        store.channel(id).map(|c| {
+            let picture = match c.kind {
+                ChannelKind::Channel => None,
+                ChannelKind::Direct => Some(store.other_member(&c).unwrap_or_else(|| store.me_id())),
+            };
+            (store.title(&c), c.icon.clone(), picture)
+        })
+    });
+    let class = move || {
+        let active = store.current.get() == Some(id) && store.screen.get() == Screen::Chat;
+        let unread = store.unread.with(|u| u.contains(&id));
+        match (active, unread) {
+            (true, _) => "row-pill active",
+            (false, true) => "row-pill unread",
+            (false, false) => "row-pill",
+        }
+    };
+    view! {
+        button(
+            r#type="button",
+            class=class,
+            aria-current=move || if store.current.get() == Some(id) && store.screen.get() == Screen::Chat { "page" } else { "false" },
+            on:click=move |_| store.open(id),
+        ) {
+            (match shown.get_clone() {
+                Some((title, channel_icon, picture)) => {
+                    let lead = match picture {
+                        Some(user) => avatar(store, user, "h-6 w-6 text-[10px]"),
+                        None => channel_badge(channel_icon, "h-6 w-6", "h-3.5 w-3.5"),
+                    };
+                    view! {
+                        (lead)
+                        span(class="min-w-0 flex-1 truncate") { (title) }
+                    }
+                }
+                None => view! {},
+            })
+            (if store.unread.with(|u| u.contains(&id)) && store.current.get() != Some(id) {
+                view! { span(class="dot") }
+            } else {
+                view! {}
+            })
+        }
+    }
+}
+
+#[component]
+pub fn Sidebar() -> View {
+    let store = use_context::<Store>();
+    let me = store.me_id();
+    let channels = create_selector(move || {
+        store.channels.with(|cs| cs.iter().filter(|c| c.kind == ChannelKind::Channel).map(|c| c.id).collect::<Vec<_>>())
+    });
+    // Agents first (Claude is in everyone's sidebar), then people by name, notes to self last.
+    let directs = create_selector(move || {
+        let mut ds: Vec<(u8, String, Id)> = store.channels.with(|cs| {
+            cs.iter()
+                .filter(|c| c.kind == ChannelKind::Direct)
+                .map(|c| {
+                    let other = store.other_member(c);
+                    let rank = match other.and_then(|id| store.user(id)) {
+                        Some(u) if u.is_agent => 0,
+                        Some(_) => 1,
+                        None => 2,
+                    };
+                    (rank, store.title(c).to_lowercase(), c.id)
+                })
+                .collect()
+        });
+        ds.sort();
+        ds.into_iter().map(|(_, _, id)| id).collect::<Vec<_>>()
+    });
+    let space_name = create_selector(move || store.space.with(|s| s.name.clone()));
+    let profile = create_selector(move || store.me.with(|m| m.as_ref().map(|u| (u.display_name.clone(), u.username.clone()))));
+    let open_settings = move |_| {
+        store.screen.set(Screen::Settings);
+        store.sidebar_open.set(false);
+    };
+
+    view! {
+        div(class="flex items-center gap-1 px-2 pt-2 pb-1") {
+            span(class="grid h-9 w-9 flex-none place-items-center rounded-full glass-chip") {
+                img(src="/icons/icon.svg", alt="", class="h-5 w-5")
+            }
+            div(class="min-w-0 flex-1") {
+                p(class="truncate text-[15px] font-semibold tracking-tight") { (space_name.get_clone()) }
+                p(class="flex items-center gap-1/2 text-xs text-faint") {
+                    (if store.online.get() {
+                        view! { span(class="dot live h-1.5 w-1.5") span { "Connected" } }
+                    } else {
+                        view! { span(class="dot h-1.5 w-1.5 opacity-60") span { "Reconnecting…" } }
+                    })
+                }
+            }
+            button(
+                r#type="button",
+                class="btn btn-icon btn-small md:hidden",
+                aria-label="Close the menu",
+                on:click=move |_| store.sidebar_open.set(false),
+            ) { (icon("alt-arrow-left", "h-5 w-5")) }
+        }
+        nav(class="min-h-0 flex-1 overflow-y-auto px-1 pb-1", data-scroll-edges="fade") {
+            div(class="flex items-center justify-between pt-1 pb-1/2") {
+                span(class="section-label") { "Channels" }
+                // Making a channel is an admin's.
+                (if store.is_admin() {
+                    view! {
+                        button(
+                            r#type="button",
+                            class="btn btn-icon btn-small",
+                            aria-label="New channel",
+                            title="New channel",
+                            on:click=move |_| store.dialog.set(Some(Dialog::NewChannel)),
+                        ) { (icon("add-circle", "h-[18px] w-[18px]")) }
+                    }
+                } else {
+                    view! {}
+                })
+            }
+            div(class="space-y-1/5") {
+                Keyed(list=channels, view=move |id| sidebar_row(store, id), key=|id| *id)
+                (if channels.with(Vec::is_empty) {
+                    view! { p(class="px-1 py-1 text-xs text-faint") { "No channel yet: an admin makes them, and invites you in." } }
+                } else {
+                    view! {}
+                })
+            }
+            div(class="flex items-center justify-between pt-2 pb-1/2") {
+                span(class="section-label") { "Direct" }
+                button(
+                    r#type="button",
+                    class="btn btn-icon btn-small",
+                    aria-label="New direct conversation",
+                    title="New direct conversation",
+                    on:click=move |_| store.dialog.set(Some(Dialog::NewDirect)),
+                ) { (icon("add-circle", "h-[18px] w-[18px]")) }
+            }
+            div(class="space-y-1/5") {
+                Keyed(list=directs, view=move |id| sidebar_row(store, id), key=|id| *id)
+            }
+        }
+        div(class="p-1 pt-0") {
+            button(
+                r#type="button",
+                class=move || if store.screen.get() == Screen::Settings { "row-pill active h-12 pl-1/2" } else { "row-pill h-12 pl-1/2" },
+                on:click=open_settings,
+            ) {
+                (avatar(store, me, "h-9 w-9 text-xs"))
+                span(class="min-w-0 flex-1 leading-tight") {
+                    (match profile.get_clone() {
+                        Some((name, username)) => view! {
+                            span(class="block truncate text-sm font-medium text-text") { (name) }
+                            span(class="block truncate text-xs text-faint") { "@" (username) }
+                        },
+                        None => view! {},
+                    })
+                }
+                (icon("settings-minimalistic", "h-[18px] w-[18px]"))
+            }
+        }
+    }
+}
+
+/// The message being edited in a list (a conversation or a thread) and its text, which belongs to the list rather
+/// than to the row, so a row rebuilt during the edit (a message above deleted) keeps what was typed.
+#[derive(Clone, Copy)]
+struct Editing(Signal<Option<Id>>, Signal<String>);
+
+/// A message as it is now in the store (edits, reply counts, transcripts): from the thread open, or the conversation.
+fn find_message(store: Store, id: Id, in_thread: bool) -> Option<Message> {
+    if in_thread {
+        store.thread.with(|t| {
+            t.as_ref().and_then(|t| {
+                if t.root.id == id { Some(t.root.clone()) } else { t.replies.iter().find(|m| m.id == id).cloned() }
+            })
+        })
+    } else {
+        store.messages.with(|list| list.iter().find(|m| m.id == id).cloned())
+    }
+}
+
+/// One message, as a conversation or a thread shows it. `with_header` shows its author's picture, name and time (the
+/// first of a group). It is built once; each part reads only what it shows from the store, so a reply arriving does
+/// not reset an edit in progress, and a transcript arriving does not stop a voice message playing.
+fn message_view(store: Store, initial: Message, with_header: bool, in_thread: bool, editing: Editing) -> View {
+    let Editing(editing, draft) = editing;
+    let id = initial.id;
+    let author = initial.author_id;
+    let current = create_selector(move || find_message(store, id, in_thread));
+    let text = create_selector(move || current.with(|m| m.as_ref().map(|m| (m.body.clone(), m.edited_at.is_some()))));
+    let replies = create_selector(move || current.with(|m| m.as_ref().map_or(0, |m| m.reply_count)));
+    let name = create_selector(move || store.user(author).map_or_else(|| "Someone".to_owned(), |u| u.display_name));
+    let is_agent = store.users.with_untracked(|us| us.iter().any(|u| u.id == author && u.is_agent));
+    let mine = author == store.me.with_untracked(|me| me.as_ref().map_or(0, |u| u.id));
+    // A push is said by a card, and is not edited.
+    let push = initial.push.as_ref().map(|push| crate::code::push_card(store, push));
+    let editable = mine && push.is_none() && initial.pull.is_none();
+    let is_admin = store.me.with_untracked(|me| me.as_ref().is_some_and(|u| u.is_admin));
+    // A push is the channel's record of its code: only an admin removes it.
+    // A pull request's card holds its discussion: it is closed, never deleted.
+    let may_delete = if initial.pull.is_some() {
+        false
+    } else if initial.push.is_some() {
+        is_admin
+    } else {
+        mine || is_admin
+    };
+    let at = initial.created_at;
+    let usernames: Vec<String> = store.users.with_untracked(|users| users.iter().map(|u| u.username.clone()).collect());
+
+    let start_edit = move |_| {
+        draft.set(text.with_untracked(|t| t.as_ref().map(|t| t.0.clone()).unwrap_or_default()));
+        editing.set(Some(id));
+    };
+    let save = move || {
+        let form = EditMessage { body: draft.get_clone() };
+        editing.set(None);
+        spawn_local(async move {
+            if let Err(e) = api::patch::<Message>(&format!("/api/messages/{id}"), &form).await {
+                store.fail(e);
+            }
+        });
+    };
+    let delete = move |_| {
+        let confirmed = web_sys::window()
+            .and_then(|w| w.confirm_with_message("Delete this message? Its thread's replies go with it.").ok())
+            .unwrap_or(false);
+        if confirmed {
+            spawn_local(async move {
+                if let Err(e) = api::delete::<()>(&format!("/api/messages/{id}")).await {
+                    store.fail(e);
+                }
+            });
+        }
+    };
+    let on_edit_key = move |e: web_sys::KeyboardEvent| {
+        if e.key() == "Enter" && !e.shift_key() && !e.is_composing() {
+            e.prevent_default();
+            save();
+        } else if e.key() == "Escape" {
+            editing.set(None);
+        }
+    };
+    let attachments = untrack(|| crate::attachments::attachments_view(store, &initial, current));
+    // A comment on a line of a pull request's changes shows the lines it quotes, and leads to them.
+    let quote = match &initial.anchor {
+        Some(anchor) => {
+            let pull_id = anchor.pull_id;
+            let open: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
+                if crate::code::hosts_code(store) {
+                    store.code_focus.set(Some(id));
+                    // Where the thread covers the conversation (a phone, a narrow window), it makes way.
+                    let narrow = web_sys::window()
+                        .and_then(|w| w.match_media("(max-width: 1099px)").ok().flatten())
+                        .is_some_and(|q| q.matches());
+                    if narrow {
+                        store.thread.set(None);
+                    }
+                }
+                crate::code::open_code(store, crate::store::CodeView::Pull { id: pull_id }, None);
+            });
+            crate::review::quote(anchor, Some(open))
+        }
+        None => view! {},
+    };
+    // A pull request's card follows its pull request as it changes (reviewed, merged, closed).
+    let pull = create_selector(move || current.with(|m| m.as_ref().and_then(|m| m.pull.clone())));
+    // The card of what the agent asks follows the answer (approved, denied, expired).
+    let permission = create_selector(move || current.with(|m| m.as_ref().and_then(|m| m.permission.clone())));
+    let body_area = match push {
+        Some(card) => card,
+        None if initial.pull.is_some() => view! {
+            (match pull.get_clone() {
+                Some(pull) => crate::pulls::card(store, pull),
+                None => view! {},
+            })
+        },
+        None if initial.permission.is_some() => view! {
+            (match permission.get_clone() {
+                Some(request) => crate::approvals::card(store, request),
+                None => view! {},
+            })
+        },
+        None => view! {
+            (if editing.get() == Some(id) {
+                view! {
+                    div(class="space-y-1/2 py-1/3") {
+                        textarea(class="field text-[15px]", rows="3", bind:value=draft, on:keydown=on_edit_key)
+                        p(class="hint") { "Enter saves, Escape cancels." }
+                    }
+                }
+            } else {
+                let (body, edited) = text.get_clone().unwrap_or_default();
+                let html = if body.trim().is_empty() { String::new() } else { crate::markdown::render(&body, &usernames, None) };
+                let body_view = if html.is_empty() {
+                    view! {}
+                } else {
+                    view! { div(class="message-body break-words text-[15px] leading-relaxed text-text", dangerously_set_inner_html=html, on:click=crate::notes::follow_link) }
+                };
+                let edited_view = if edited { view! { span(class="text-xs text-faint") { "(edited)" } } } else { view! {} };
+                view! { (body_view) (edited_view) }
+            })
+        },
+    };
+    let lead = if with_header {
+        avatar(store, author, "h-9 w-9 text-xs")
+    } else {
+        view! { span(class="block w-9 pt-1/3 text-center text-[10px] tabular-nums text-faint opacity-0 transition-opacity group-hover:opacity-100") { (time::clock(at)) } }
+    };
+    let header = if with_header {
+        view! {
+            p(class="flex items-baseline gap-1") {
+                span(class="text-sm font-semibold text-text") { (name.get_clone()) }
+                (if is_agent { view! { span(class="rounded-full bg-[var(--mention)] px-1/2 py-1/5 text-[10px] font-semibold uppercase tracking-wide text-[var(--accent-strong)]") { "Agent" } } } else { view! {} })
+                span(class="text-xs text-faint") { (time::clock(at)) }
+            }
+        }
+    } else {
+        view! {}
+    };
+
+    view! {
+        div(class=if with_header { "msg group mt-1 flex gap-1 px-1 pt-1 pb-1/3" } else { "msg group flex gap-1 px-1 py-1/5" }, tabindex="-1") {
+            div(class="flex-none") { (lead) }
+            div(class="min-w-0 flex-1") {
+                (header)
+                (quote)
+                (body_area)
+                (attachments)
+                (if !in_thread && replies.get() > 0 {
+                    let count = replies.get();
+                    view! {
+                        button(
+                            r#type="button",
+                            class="btn btn-small mt-1/3 -ml-1 text-[var(--accent-strong)]",
+                            on:click=move |_| store.open_thread(id),
+                        ) {
+                            (icon("chat-round-line", "h-4 w-4"))
+                            (if count == 1 { "1 reply".to_string() } else { format!("{count} replies") })
+                        }
+                    }
+                } else {
+                    view! {}
+                })
+            }
+            div(class="msg-actions glass") {
+                (if in_thread { view! {} } else {
+                    view! {
+                        button(r#type="button", class="btn btn-icon btn-small", aria-label="Reply in a thread", title="Reply in a thread", on:click=move |_| store.open_thread(id)) {
+                            (icon("reply", "h-4 w-4"))
+                        }
+                    }
+                })
+                (if editable {
+                    view! {
+                        button(r#type="button", class="btn btn-icon btn-small", aria-label="Edit", title="Edit", on:click=start_edit) {
+                            (icon("pen", "h-4 w-4"))
+                        }
+                    }
+                } else {
+                    view! {}
+                })
+                (if may_delete {
+                    view! {
+                        button(r#type="button", class="btn btn-icon btn-small btn-danger", aria-label="Delete", title="Delete", on:click=delete) {
+                            (icon("trash-bin-minimalistic", "h-4 w-4"))
+                        }
+                    }
+                } else {
+                    view! {}
+                })
+            }
+        }
+    }
+}
+
+/// Messages laid out: a day pill at each new day, one header per group of messages from the same person.
+#[derive(Clone, PartialEq)]
+struct Row {
+    message: Message,
+    with_header: bool,
+    day: Option<String>,
+}
+
+fn rows(messages: &[Message]) -> Vec<Row> {
+    let mut rows = Vec::with_capacity(messages.len());
+    let mut previous: Option<&Message> = None;
+    for message in messages {
+        let new_day = previous.is_none_or(|p| !time::same_day(p.created_at, message.created_at));
+        let with_header = new_day
+            || previous.is_none_or(|p| p.author_id != message.author_id || message.created_at - p.created_at > GROUP_MS);
+        rows.push(Row { message: message.clone(), with_header, day: new_day.then(|| time::day(message.created_at)) });
+        previous = Some(message);
+    }
+    rows
+}
+
+fn row_view(store: Store, row: Row, in_thread: bool, editing: Editing) -> View {
+    // Built here, outside `view!`, so that nothing re-runs them: each part of the message updates itself.
+    let divider = match row.day {
+        Some(day) => view! { div(class="day-pill glass-chip") { (day) } },
+        None => view! {},
+    };
+    let message = message_view(store, row.message, row.with_header, in_thread, editing);
+    view! { (divider) (message) }
+}
+
+/// Scrolls the element to its end once the browser has laid out what was just added. The element is taken now, while
+/// its view is alive: by the next frame the view may be gone, and its `NodeRef` with it.
+fn scroll_to_end(node: NodeRef) {
+    use wasm_bindgen::JsCast;
+    let Some(element) = node.try_get().and_then(|n| n.dyn_into::<web_sys::Element>().ok()) else {
+        return;
+    };
+    let callback = wasm_bindgen::closure::Closure::once_into_js(move || {
+        element.set_scroll_top(element.scroll_height());
+    });
+    if let Some(window) = web_sys::window() {
+        let _ = window.request_animation_frame(callback.unchecked_ref());
+    }
+}
+
+/// Whether the element is scrolled to (near) its end, so new messages should keep it there.
+fn at_end(node: NodeRef) -> bool {
+    use wasm_bindgen::JsCast;
+    node.try_get()
+        .and_then(|n| n.dyn_into::<web_sys::Element>().ok())
+        .is_none_or(|e| e.scroll_height() - e.scroll_top() - e.client_height() < 160)
+}
+
+/// The panes a conversation offers, when it has more than its messages: a pill of segments, their names shown from
+/// tablets up (only their icons on a phone).
+fn pane_switch(store: Store, has_folder: bool, has_code: bool) -> View {
+    if !has_folder && !has_code {
+        return view! {};
+    }
+    let mut panes = vec![(Pane::Chat, "chat-round-line", "Chat")];
+    if has_folder {
+        panes.push((Pane::Folder, "folder-with-files", "Files"));
+    }
+    if has_code && !has_folder {
+        panes.push((Pane::Folder, "folder-with-files", "Files"));
+    }
+    let segments = panes
+        .into_iter()
+        .map(|(pane, glyph, label)| {
+            view! {
+                button(
+                    r#type="button",
+                    class="segment px-1 sm:px-1",
+                    aria-pressed=move || (store.pane.get() == pane).to_string(),
+                    aria-label=label,
+                    title=label,
+                    on:click=move |_| store.pane.set(pane),
+                ) {
+                    (icon(glyph, "h-4 w-4")) span(class="hidden sm:inline") { (label) }
+                }
+            }
+        })
+        .collect::<Vec<_>>();
+    view! { div(class="segmented glass-chip shrink-0") { (segments) } }
+}
+
+/// The conversation's header: not a floating pane, only its row over the top blur, through which the messages pass.
+fn conversation_header(store: Store) -> View {
+    let shown = create_selector(move || {
+        store.current.get().and_then(|id| store.channel(id)).map(|c| {
+            let other = (c.kind == ChannelKind::Direct).then(|| store.other_member(&c).unwrap_or_else(|| store.me_id()));
+            let code = c.kind == ChannelKind::Channel && c.repository.is_some();
+            (c.id, c.kind, store.title(&c), c.topic.clone(), c.icon.clone(), (c.has_folder, code), c.members.clone(), other)
+        })
+    });
+    view! {
+        header(class="absolute inset-x-0 top-0 z-30 px-[var(--space)] pt-[calc(var(--space)+env(safe-area-inset-top))] pb-1/3", data-size-var="--header-height") {
+            div(class="mx-auto flex h-12 w-full max-w-[60rem] items-center gap-1 pl-1/3") {
+                button(
+                    r#type="button",
+                    class="btn btn-icon btn-glass relative md:hidden",
+                    aria-label="Open the menu",
+                    on:click=move |_| store.sidebar_open.set(true),
+                ) {
+                    (icon("hamburger-menu", "h-5 w-5"))
+                    (if store.unread.with(|u| !u.is_empty()) { view! { span(class="dot absolute top-1/3 right-1/3") } } else { view! {} })
+                }
+                (match shown.get_clone() {
+                    Some((id, kind, title, topic, channel_icon, (has_folder, has_code), members, other)) => {
+                        let lead = match other {
+                            Some(user) => avatar(store, user, "h-9 w-9 text-xs"),
+                            None => channel_badge(channel_icon, "h-9 w-9", "h-[18px] w-[18px]"),
+                        };
+                        let subtitle = match (kind, other.and_then(|u| store.user(u))) {
+                            (ChannelKind::Direct, Some(u)) if u.is_agent => "Agent · answers every message here".to_owned(),
+                            (ChannelKind::Direct, Some(u)) => format!("@{}", u.username),
+                            _ => topic,
+                        };
+                        let people = members.iter().copied().take(3).collect::<Vec<_>>();
+                        let count = members.len();
+                        view! {
+                            (lead)
+                            button(
+                                r#type="button",
+                                class="min-w-0 flex-1 rounded-full px-1/3 text-left",
+                                disabled=kind == ChannelKind::Direct,
+                                on:click=move |_| store.dialog.set(Some(Dialog::Channel(id))),
+                            ) {
+                                h1(class="truncate text-[15px] font-semibold leading-tight tracking-tight") { (title) }
+                                (if subtitle.is_empty() { view! {} } else {
+                                    let subtitle = subtitle.clone();
+                                    view! { p(class="truncate text-xs text-muted") { (subtitle) } }
+                                })
+                            }
+                            (pane_switch(store, has_folder, has_code))
+                            (if kind == ChannelKind::Channel {
+                                view! {
+                                    button(
+                                        r#type="button",
+                                        class="btn btn-glass h-10 gap-1/3 rounded-full pr-1 pl-1/2",
+                                        aria-label="The channel's people and details",
+                                        on:click=move |_| store.dialog.set(Some(Dialog::Channel(id))),
+                                    ) {
+                                        span(class="flex -space-x-1") {
+                                            (people.iter().map(|user| {
+                                                let user = *user;
+                                                view! { span(class="rounded-full ring-2 ring-[var(--glass-rim)]") { (avatar(store, user, "h-7 w-7 text-[10px]")) } }
+                                            }).collect::<Vec<_>>())
+                                        }
+                                        span(class="pl-1/2 text-xs tabular-nums") { (count.to_string()) }
+                                    }
+                                }
+                            } else {
+                                view! {}
+                            })
+                        }
+                    }
+                    None => view! { div(class="flex-1") },
+                })
+            }
+        }
+    }
+}
+
+#[component]
+pub fn Conversation() -> View {
+    let store = use_context::<Store>();
+    let list = create_node_ref();
+    let editing = Editing(create_signal(None::<Id>), create_signal(String::new()));
+    let laid_out = create_memo(move || store.messages.with(|m| rows(m)));
+
+    // Keep the newest message in view as messages arrive, unless the person scrolled up to read.
+    let last_count = create_signal(0usize);
+    create_effect(move || {
+        let count = store.messages.with(Vec::len);
+        let grew_at_end = count > last_count.get_untracked();
+        let opened = last_count.get_untracked() == 0;
+        last_count.set(count);
+        if opened || (grew_at_end && at_end(list)) {
+            scroll_to_end(list);
+        }
+    });
+    create_effect(move || {
+        store.current.track();
+        last_count.set(0);
+    });
+
+    // Rebuilt only when another conversation opens, never when the space changes (someone joins, a channel is
+    // renamed), so the composer keeps what is being written.
+    let current = create_selector(move || (store.current.get(), store.pane.get()));
+    let body = move || {
+        let (current, pane) = current.get();
+        untrack(move || match pane {
+            Pane::Chat => conversation_body(store, current, list, editing, laid_out),
+            Pane::Folder if current.is_some() => view! {
+                div(class="absolute inset-x-0 bottom-0 top-[var(--header-height,64px)] flex") { crate::notes::Folder() }
+            },
+            Pane::Folder => view! {},
+        })
+    };
+
+    view! {
+        section(class="relative h-full min-w-0") {
+            // Messages scroll under the header, through its blur; the folder's panes sit below it and need none.
+            (if current.get().1 == Pane::Chat {
+                view! { div(class="menu-blur upper", data-blur="to top", aria-hidden="true") }
+            } else {
+                view! {}
+            })
+            (conversation_header(store))
+            (body())
+        }
+    }
+}
+
+fn conversation_body(
+    store: Store,
+    current: Option<Id>,
+    list: NodeRef,
+    editing: Editing,
+    laid_out: ReadSignal<Vec<Row>>,
+) -> View {
+    let Some(channel) = current.and_then(|id| store.channel(id)) else {
+        return view! {
+            div(class="grid h-full place-items-center p-3 text-center") {
+                div(class="max-w-xs space-y-1") {
+                    p(class="text-lg font-semibold tracking-tight") { "Nothing open" }
+                    p(class="text-sm text-muted") { "Pick a conversation in the menu, or start one." }
+                }
+            }
+        };
+    };
+    let placeholder = match channel.kind {
+        ChannelKind::Channel => format!("Message {}", channel.name),
+        ChannelKind::Direct => format!("Message {}", store.title(&channel)),
+    };
+    let hint = match channel.kind {
+        ChannelKind::Channel => "Say hello, or mention @claude to bring Claude in.".to_owned(),
+        ChannelKind::Direct => match store.other_member(&channel).and_then(|id| store.user(id)) {
+            Some(u) if u.is_agent => format!("Ask {} anything: it answers every message here.", u.display_name),
+            Some(u) => format!("This is the start of your conversation with {}.", u.display_name),
+            None => "Notes to yourself: only you see them.".to_owned(),
+        },
+    };
+    let composer_view = composer(store, channel.id, None, placeholder);
+    // Back from the files or the code, the conversation opens at its latest message, as it does at first.
+    let mounted = create_signal(());
+    on_mount(move || {
+        scroll_to_end(list);
+        // Again once cards, pictures and the composer's height have settled (if the view is still there).
+        gloo_timers::callback::Timeout::new(160, move || {
+            if mounted.is_alive() {
+                scroll_to_end(list);
+            }
+        })
+        .forget();
+    });
+    view! {
+        div(
+            r#ref=list,
+            class="absolute inset-0 overflow-y-auto overscroll-contain px-[var(--space)]",
+            style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--space-3) - var(--space));",
+        ) {
+            div(class="mx-auto w-full max-w-[60rem]") {
+                (if store.more_before.get() {
+                    view! {
+                        div(class="flex justify-center py-1") {
+                            button(r#type="button", class="btn btn-glass btn-small", on:click=move |_| store.load_older()) {
+                                "Load older messages"
+                            }
+                        }
+                    }
+                } else {
+                    view! {}
+                })
+                (if laid_out.with(Vec::is_empty) {
+                    let hint = hint.clone();
+                    view! {
+                        div(class="grid min-h-[40vh] place-items-center text-center") {
+                            div(class="space-y-1/3") {
+                                p(class="text-base font-semibold tracking-tight") { "No messages yet" }
+                                p(class="text-sm text-muted") { (hint) }
+                            }
+                        }
+                    }
+                } else {
+                    view! {}
+                })
+                Keyed(
+                    list=laid_out,
+                    view=move |row| row_view(store, row, false, editing),
+                    key=|row| (row.message.id, row.with_header, row.day.clone()),
+                )
+            }
+        }
+        div(class="menu-blur lower", data-blur="to bottom", aria-hidden="true")
+        (composer_view)
+    }
+}
+
+#[component]
+pub fn ThreadPanel() -> View {
+    let store = use_context::<Store>();
+    let editing = Editing(create_signal(None::<Id>), create_signal(String::new()));
+    let list = create_node_ref();
+    let replies = create_memo(move || store.thread.with(|t| t.as_ref().map(|t| rows(&t.replies)).unwrap_or_default()));
+    create_effect(move || {
+        replies.track();
+        if at_end(list) {
+            scroll_to_end(list);
+        }
+    });
+
+    // A selector, not a memo: it notifies only when another thread opens, not on every reply.
+    let root_id = create_selector(move || {
+        if store.pane.get() == Pane::Chat && store.screen.get() == Screen::Chat {
+            store.thread.with(|t| t.as_ref().map(|t| t.root.id))
+        } else {
+            None
+        }
+    });
+    let reply_count = create_selector(move || store.thread.with(|t| t.as_ref().map_or(0, |t| t.replies.len())));
+
+    // Rebuilt only when another thread opens, so the composer keeps what is being written as replies arrive.
+    let panel = move || {
+        let Some(root_id) = root_id.get() else {
+            return view! {};
+        };
+        let Some(root) = store.thread.with_untracked(|t| t.as_ref().map(|t| t.root.clone())) else {
+            return view! {};
+        };
+        let channel_id = root.channel_id;
+        untrack(move || {
+            let place = store.channel(channel_id).map(|c| store.title(&c)).unwrap_or_default();
+            let root_view = message_view(store, root.clone(), true, true, editing);
+            let composer_view = composer(store, channel_id, Some(root_id), "Reply".to_string());
+            view! {
+                aside(class="thread-pane glass pane") {
+                    div(class="relative z-30 flex items-center gap-1 px-2 pt-1 pb-1") {
+                        div(class="min-w-0 flex-1 pl-1/3") {
+                            h2(class="text-[15px] font-semibold tracking-tight") { "Thread" }
+                            p(class="truncate text-xs text-muted") { (place) }
+                        }
+                        button(
+                            r#type="button",
+                            class="btn btn-icon btn-small",
+                            aria-label="Close the thread",
+                            on:click=move |_| store.thread.set(None),
+                        ) { (icon("close-circle", "h-5 w-5")) }
+                    }
+                    div(class="relative min-h-0 flex-1") {
+                        div(
+                            r#ref=list,
+                            class="absolute inset-0 overflow-y-auto overscroll-contain px-1/2 pt-1/3",
+                            data-scroll-edges="fade",
+                            style="padding-bottom: calc(var(--composer-height, 90px) + var(--space-3) - var(--space));",
+                        ) {
+                            (root_view)
+                            div(class="day-pill glass-chip") {
+                                (match reply_count.get() {
+                                    0 => "No replies yet".to_string(),
+                                    1 => "1 reply".to_string(),
+                                    n => format!("{n} replies"),
+                                })
+                            }
+                            Keyed(
+                                list=replies,
+                                view=move |row| row_view(store, Row { day: None, ..row }, true, editing),
+                                key=|row| (row.message.id, row.with_header),
+                            )
+                        }
+                        div(class="menu-blur lower", data-blur="to bottom", aria-hidden="true")
+                        (composer_view)
+                    }
+                }
+            }
+        })
+    };
+    view! { (panel()) }
+}

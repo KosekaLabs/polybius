@@ -1,0 +1,1315 @@
+//! A channel's repository, beside its conversation: its folders and files at a branch or a tag (with its README), its
+//! history and each commit with what it changed, its pull requests, and bringing a project in. Also the card a change
+//! makes in the conversation.
+
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
+use polybius_protocol::{
+    ChangeKind, CommitDetail, CommitPage, CommitSummary, FileChange, Id, ImportRepository, Push, RefUpdate, Repository,
+    RepositoryKind, RepositoryView, Tree, TreeEntry, TreeEntryKind,
+};
+use sycamore::prelude::*;
+use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen_futures::{JsFuture, spawn_local};
+
+use crate::{
+    api, markdown,
+    store::{CodeView, Pane, Store},
+    time,
+    ui::icon,
+};
+
+/// Something loaded from the server: on its way, here, or the sentence saying why not.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Load<T> {
+    Loading,
+    Ready(T),
+    Failed(String),
+}
+
+/// The longest file shown as text, in lines (longer ones download).
+const MAX_LINES: usize = 20_000;
+
+pub(crate) fn short(id: &str) -> String {
+    id.chars().take(7).collect()
+}
+
+pub(crate) fn join(folder: &str, name: &str) -> String {
+    if folder.is_empty() { name.to_owned() } else { format!("{folder}/{name}") }
+}
+
+pub(crate) fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / 8);
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+#[allow(clippy::cast_precision_loss)]
+pub(crate) fn size_text(bytes: i64) -> String {
+    match bytes {
+        b if b < 1024 => format!("{b} B"),
+        b if b < 1024 * 1024 => format!("{:.1} kB", b as f64 / 1024.0),
+        b => format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)),
+    }
+}
+
+/// When something happened: the time today, else the day and the time.
+pub(crate) fn when(at: i64) -> String {
+    let day = time::day(at);
+    if day == "Today" { time::clock(at) } else { format!("{day}, {}", time::clock(at)) }
+}
+
+pub(crate) fn blob_url(channel: Id, rev: &str, path: &str) -> String {
+    format!("/api/channels/{channel}/repository/blob?rev={}&path={}", markdown::encode(rev), markdown::encode(path))
+}
+
+/// A file of the repository to download (one file: a repository is never copied whole).
+fn download_url(channel: Id, rev: &str, path: &str) -> String {
+    format!("{}&download=true", blob_url(channel, rev, path))
+}
+
+fn lower_ends(name: &str, endings: &[&str]) -> bool {
+    let lower = name.to_lowercase();
+    endings.iter().any(|e| lower.ends_with(e))
+}
+
+fn is_image(name: &str) -> bool {
+    lower_ends(name, &[".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".avif"])
+}
+
+pub(crate) fn is_markdown(name: &str) -> bool {
+    lower_ends(name, &[".md", ".markdown"])
+}
+
+fn is_readme(name: &str) -> bool {
+    matches!(name.to_lowercase().as_str(), "readme.md" | "readme.markdown" | "readme" | "readme.txt")
+}
+
+/// Copies text the old way: selected in a hidden text area, then the browser's copy command (for browsers that refuse
+/// the clipboard's interface).
+fn copy_by_selection(text: &str) -> bool {
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else { return false };
+    let (Ok(area), Some(body)) = (document.create_element("textarea"), document.body()) else { return false };
+    let Ok(area) = area.dyn_into::<web_sys::HtmlTextAreaElement>() else { return false };
+    area.set_value(text);
+    let _ = area.set_attribute("readonly", "");
+    let _ = area.set_attribute("style", "position:fixed;top:0;left:0;opacity:0;pointer-events:none");
+    if body.append_child(&area).is_err() {
+        return false;
+    }
+    area.select();
+    let copied = js_sys::Reflect::get(&document, &JsValue::from_str("execCommand"))
+        .ok()
+        .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
+        .and_then(|exec| exec.call1(&document, &JsValue::from_str("copy")).ok())
+        .and_then(|done| done.as_bool())
+        .unwrap_or(false);
+    area.remove();
+    copied
+}
+
+/// Copies text, and says so.
+pub fn copy(store: Store, text: String, what: &'static str) {
+    let said = move |copied: bool| {
+        store.notice.set(Some(if copied {
+            format!("{what} copied.")
+        } else {
+            "This browser would not copy it: select it and copy it instead.".to_owned()
+        }));
+    };
+    let Some(window) = web_sys::window() else { return };
+    let clipboard = js_sys::Reflect::get(&window.navigator(), &JsValue::from_str("clipboard")).ok().filter(JsValue::is_object);
+    let write = clipboard
+        .as_ref()
+        .and_then(|c| js_sys::Reflect::get(c, &JsValue::from_str("writeText")).ok())
+        .and_then(|f| f.dyn_into::<js_sys::Function>().ok());
+    let promise = match (clipboard, write) {
+        (Some(clipboard), Some(write)) => write.call1(&clipboard, &JsValue::from_str(&text)).ok(),
+        _ => None,
+    };
+    let Some(promise) = promise else {
+        said(copy_by_selection(&text));
+        return;
+    };
+    spawn_local(async move {
+        let copied = JsFuture::from(js_sys::Promise::from(promise)).await.is_ok();
+        said(copied || copy_by_selection(&text));
+    });
+}
+
+/// Opens the conversation's repository on `view` (at the branch `rev`, if given), if it still has one hosted here: a
+/// push's card outlives the repository it was made in.
+pub(crate) fn open_code(store: Store, view: CodeView, rev: Option<String>) {
+    if !hosts_code(store) {
+        store.notice.set(Some("This channel's repository was removed.".into()));
+        return;
+    }
+    if rev.is_some() {
+        store.code_rev.set(rev);
+    }
+    store.code_return.set(None);
+    store.code.set(view);
+    show_in_files(store);
+}
+
+/// Shows the repository (whatever `code` says) in the Files pane, in place of a note.
+pub(crate) fn show_in_files(store: Store) {
+    store.open_path.set(None);
+    store.files_repo.set(true);
+    store.pane.set(Pane::Folder);
+}
+
+/// Whether the open conversation still has a repository hosted here.
+pub(crate) fn hosts_code(store: Store) -> bool {
+    store
+        .current
+        .get_untracked()
+        .and_then(|id| store.channel(id))
+        .and_then(|c| c.repository)
+        .is_some_and(|r| r.kind == RepositoryKind::Hosted)
+}
+
+pub(crate) fn select_value(e: &web_sys::Event) -> String {
+    e.target()
+        .and_then(|t| js_sys::Reflect::get(&t, &JsValue::from_str("value")).ok())
+        .and_then(|v| v.as_string())
+        .unwrap_or_default()
+}
+
+/// Follows a link clicked in a repository's document: one to a file or a folder of the repository opens it here,
+/// any other as everywhere else.
+fn follow(store: Store, e: web_sys::MouseEvent) {
+    let href = e
+        .target()
+        .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+        .and_then(|el| el.closest("a").ok().flatten())
+        .and_then(|a| a.get_attribute("href"))
+        .unwrap_or_default();
+    let Some(target) = href.strip_prefix("#code:") else {
+        crate::notes::follow_link(e);
+        return;
+    };
+    e.prevent_default();
+    let target = js_sys::decode_uri_component(target).map(String::from).unwrap_or_else(|_| target.to_owned());
+    store.code.set(match target.strip_suffix('/') {
+        Some(folder) => CodeView::Files { path: folder.to_owned() },
+        None if target.is_empty() => CodeView::Files { path: String::new() },
+        None => CodeView::File { path: target },
+    });
+}
+
+/// What the pane shows, as a whole.
+#[derive(Clone, Debug, PartialEq)]
+enum Shape {
+    None,
+    Linked(Repository),
+    Loading,
+    Failed(String),
+    Empty,
+    Browse,
+}
+
+/// The conversation's repository, inside the Files pane's content: a code file, a folder of any branch, the history,
+/// a commit, the pull requests.
+pub fn repository(store: Store) -> View {
+    let channel = store.current.get_untracked().unwrap_or_default();
+    let repository = create_selector(move || store.channel(channel).and_then(|c| c.repository));
+    let info = create_signal(Load::<RepositoryView>::Loading);
+    // A note saves as one types: the repository is read again once this channel's files have been quiet a while, so
+    // the history open is not rebuilt at each keystroke.
+    let files_settled = create_signal(0u32);
+    {
+        let pending: Rc<RefCell<Option<gloo_timers::callback::Timeout>>> = Rc::default();
+        let seen = Cell::new(store.folder_changed.get_clone_untracked());
+        let seen_save = Cell::new(store.note_saved.get_clone_untracked());
+        create_effect(move || {
+            let (change, save) = (store.folder_changed.get_clone(), store.note_saved.get_clone());
+            let new_change = change != seen.replace(change.clone()) && change.is_some_and(|(id, _)| id == channel);
+            let new_save = save != seen_save.replace(save.clone()) && save.is_some_and(|(id, _)| id == channel);
+            if !new_change && !new_save {
+                return;
+            }
+            *pending.borrow_mut() = Some(gloo_timers::callback::Timeout::new(8_000, move || {
+                if files_settled.is_alive() {
+                    files_settled.update(|n| *n += 1);
+                }
+            }));
+        });
+    }
+    // Read when it opens, and again after each push; of answers that cross, only the latest request's counts.
+    let asked = create_signal(0u32);
+    create_effect(move || {
+        store.code_version.track();
+        // The Files pane's commits too (notes saved, files uploaded), once their saves have paused.
+        files_settled.track();
+        let hosted = repository.with(|r| r.as_ref().is_some_and(|r| r.kind == RepositoryKind::Hosted));
+        if !hosted {
+            return;
+        }
+        let request = asked.get_untracked() + 1;
+        asked.set(request);
+        spawn_local(async move {
+            let loaded = api::get::<RepositoryView>(&format!("/api/channels/{channel}/repository")).await;
+            if info.is_alive() && asked.get_untracked() == request {
+                info.set(match loaded {
+                    Ok(view) => Load::Ready(view),
+                    Err(e) => Load::Failed(e.message),
+                });
+            }
+        });
+    });
+    let shape = create_selector(move || match repository.get_clone() {
+        None => Shape::None,
+        Some(r) if r.kind == RepositoryKind::Linked => Shape::Linked(r),
+        Some(_) => info.with(|i| match i {
+            Load::Loading => Shape::Loading,
+            Load::Failed(m) => Shape::Failed(m.clone()),
+            Load::Ready(v) if v.branches.is_empty() && v.tags.is_empty() => Shape::Empty,
+            Load::Ready(_) => Shape::Browse,
+        }),
+    });
+    let body = move || match shape.get_clone() {
+        Shape::None => notice("No repository yet", "It is being made: open the channel again in a moment."),
+        Shape::Linked(repository) => untrack(|| linked(repository)),
+        Shape::Loading => view! { p(class="m-auto p-3 text-sm text-faint") { "Opening the repository…" } },
+        Shape::Failed(message) => notice("The repository could not be opened", &message),
+        Shape::Empty => untrack(|| empty(store, channel, info)),
+        Shape::Browse => untrack(|| browser(store, channel, info)),
+    };
+    view! {
+        div(class="flex min-h-0 flex-1 flex-col") {
+            button(r#type="button", class="btn btn-small m-1 mb-0 w-fit md:hidden", on:click=move |_| store.files_repo.set(false)) {
+                (icon("alt-arrow-left", "h-4 w-4")) "Files"
+            }
+            (body())
+        }
+    }
+}
+
+fn notice(title: &'static str, text: &str) -> View {
+    let text = text.to_owned();
+    view! {
+        div(class="m-auto max-w-sm space-y-1/3 p-3 text-center") {
+            p(class="text-base font-semibold tracking-tight") { (title) }
+            p(class="text-sm text-muted") { (text) }
+        }
+    }
+}
+
+fn linked(repository: Repository) -> View {
+    let remote = repository.remote.clone().unwrap_or_default();
+    let name = repository.name;
+    view! {
+        div(class="m-auto max-w-md space-y-2 p-3 text-center") {
+            span(class="channel-badge mx-auto h-14 w-14") { (icon("code-square", "h-7 w-7")) }
+            div(class="space-y-1/3") {
+                p(class="text-lg font-semibold tracking-tight") { (name) }
+                p(class="text-sm text-muted") {
+                    "This channel's code is on GitHub, where it stays. Reading its files and commits here comes with signing in with GitHub."
+                }
+            }
+            a(class="btn btn-primary mx-auto w-fit", href=remote, target="_blank", rel="noopener noreferrer") {
+                (icon("square-share-line", "h-[18px] w-[18px]")) "Open on GitHub"
+            }
+        }
+    }
+}
+
+fn empty(store: Store, channel: Id, info: Signal<Load<RepositoryView>>) -> View {
+    // Its first file is written from here, or a project kept elsewhere is brought in, once.
+    let writing = create_selector(move || store.code.with(|v| matches!(v, CodeView::Edit { .. })));
+    let body = move || {
+        if writing.get() {
+            return untrack(|| {
+                let editor = crate::edit::editor(store, channel, info, "dev".into(), None, String::new());
+                view! { div(class="mx-auto max-w-3xl pt-1") { (editor) } }
+            });
+        }
+        let import = untrack(|| import_form(store, channel, Some(info)));
+        view! {
+            div(class="mx-auto max-w-xl space-y-2") {
+                div(class="space-y-1/3") {
+                    h2(class="text-xl font-semibold tracking-tight") { "An empty repository" }
+                    p(class="text-sm text-muted") {
+                        "Write its first file here, or bring in a project kept elsewhere. It lives on this server only, and every change is said in the channel."
+                    }
+                }
+                button(r#type="button", class="btn btn-primary", on:click=move |_| store.code.set(CodeView::Edit { branch: "dev".into(), path: None, folder: String::new() })) {
+                    (icon("file-add", "h-[18px] w-[18px]")) "Write the first file"
+                }
+                (import)
+            }
+        }
+    };
+    view! {
+        div(class="min-h-0 flex-1 overflow-y-auto p-2 sm:p-4", data-scroll-edges="fade") {
+            (body())
+        }
+    }
+}
+
+/// A project kept elsewhere (on GitHub, say), brought into the empty repository once: its branches and tags with their
+/// history, from its HTTPS address, with a token if it is private (used for this import only, never kept).
+pub(crate) fn import_form(store: Store, channel: Id, info: Option<Signal<Load<RepositoryView>>>) -> View {
+    let url = create_signal(String::new());
+    let token = create_signal(String::new());
+    let busy = create_signal(false);
+    let error = create_signal(None::<String>);
+    let import = move |e: web_sys::SubmitEvent| {
+        e.prevent_default();
+        if busy.get_untracked() || url.with_untracked(|u| u.trim().is_empty()) {
+            return;
+        }
+        let secret = token.get_clone_untracked();
+        let form = ImportRepository { url: url.get_clone_untracked(), token: (!secret.trim().is_empty()).then_some(secret) };
+        busy.set(true);
+        error.set(None);
+        spawn_local(async move {
+            let done = api::post::<()>(&format!("/api/channels/{channel}/repository/import"), &form).await;
+            if !busy.is_alive() {
+                return;
+            }
+            busy.set(false);
+            match done {
+                Ok(()) => {
+                    token.set(String::new());
+                    store.notice.set(Some("Imported: what it brought is said in the channel.".into()));
+                    // The branches it brought: the repository is read again.
+                    if let Some(info) = info
+                        && let Ok(view) = api::get::<RepositoryView>(&format!("/api/channels/{channel}/repository")).await
+                        && info.is_alive()
+                    {
+                        info.set(Load::Ready(view));
+                    }
+                }
+                Err(e) => error.set(Some(e.message)),
+            }
+        });
+    };
+    let error_line = move || match error.get_clone() {
+        Some(message) => view! { p(class="merge-note conflict") { (icon("danger-triangle", "h-4 w-4 shrink-0")) (message) } },
+        None => view! {},
+    };
+    view! {
+        form(class="space-y-1 rounded bg-[var(--hover)] p-2", on:submit=import) {
+            div(class="space-y-1/3") {
+                h3(class="text-sm font-semibold") { "Import a project" }
+                p(class="text-xs text-muted") { "Its branches and their history come in once, from its address, with a token if it is private (used for this import only, never kept), beside what the channel already holds. From then on it lives here, not there." }
+            }
+            input(class="field", r#type="url", inputmode="url", autocapitalize="off", autocomplete="off", "spellcheck"="false", placeholder="https://github.com/team/project", aria-label="The repository's address", bind:value=url)
+            input(class="field", r#type="password", autocomplete="off", placeholder="Token (a private one only)", aria-label="A token for a private repository", bind:value=token)
+            (error_line)
+            div(class="flex flex-wrap items-center gap-1") {
+                button(r#type="submit", class="btn btn-primary", disabled=move || busy.get() || url.with(|u| u.trim().is_empty())) {
+                    (icon("import", "h-[18px] w-[18px]")) (move || if busy.get() { "Importing…" } else { "Import" })
+                }
+                (move || if busy.get() { view! { span(class="text-xs text-muted") { "A large repository takes a while." } } } else { view! {} })
+            }
+        }
+    }
+}
+
+fn browser(store: Store, channel: Id, info: Signal<Load<RepositoryView>>) -> View {
+    let refs = create_selector(move || {
+        info.with(|i| match i {
+            Load::Ready(v) => (
+                v.default_branch.clone(),
+                v.branches.iter().map(|b| (b.name.clone(), b.commit.clone())).collect::<Vec<_>>(),
+                v.tags.iter().map(|t| (t.name.clone(), t.commit.clone())).collect::<Vec<_>>(),
+            ),
+            _ => (None, Vec::new(), Vec::new()),
+        })
+    });
+    // The branch or tag shown: the one picked, else the default branch (else the latest tag).
+    // A picked one that no longer exists (deleted by a push) is let go.
+    let rev = create_selector(move || {
+        let picked = store.code_rev.get_clone();
+        refs.with(|(default, branches, tags)| {
+            picked
+                .filter(|p| branches.iter().chain(tags).any(|(n, _)| n == p))
+                .or_else(|| default.clone())
+                .or_else(|| tags.first().map(|t| t.0.clone()))
+        })
+        .unwrap_or_else(|| "HEAD".into())
+    });
+    // And the commit it points to: a push to it brings what shows up to date.
+    let tip = create_selector(move || {
+        let rev = rev.get_clone();
+        refs.with(|(_, branches, tags)| branches.iter().chain(tags).find(|(n, _)| *n == rev).map(|(_, c)| c.clone()))
+    });
+    let is_tag = create_selector(move || {
+        let rev = rev.get_clone();
+        refs.with(|(_, _, tags)| tags.iter().any(|(n, _)| *n == rev))
+    });
+    // Files are changed from here only on a branch (a tag stays where it is).
+    let is_branch = create_selector(move || {
+        let rev = rev.get_clone();
+        refs.with(|(_, branches, _)| branches.iter().any(|(n, _)| *n == rev))
+    });
+    // The repository is the channel: shown by the channel's name, as people write it.
+    let name = store.channel(channel).map(|c| c.name).unwrap_or_else(|| {
+        info.with_untracked(|i| match i {
+            Load::Ready(v) => v.repository.name.clone(),
+            _ => String::new(),
+        })
+    });
+
+    let picker = move || {
+        let shown = rev.get_clone();
+        // Read out first: no view is made while a signal is being read.
+        let (branches, tags) = refs.with(|(_, branches, tags)| (branches.clone(), tags.clone()));
+        {
+            let option = |name: &String| {
+                let (value, label, selected) = (name.clone(), name.clone(), *name == shown);
+                view! { option(value=value, selected=selected) { (label) } }
+            };
+            let branch_options = branches.iter().map(|(n, _)| option(n)).collect::<Vec<_>>();
+            let tag_options = tags.iter().map(|(n, _)| option(n)).collect::<Vec<_>>();
+            let tag_group = if tag_options.is_empty() {
+                view! {}
+            } else {
+                view! { optgroup(label="Tags") { (tag_options) } }
+            };
+            view! {
+                select(
+                    aria-label="Branch or tag",
+                    on:change=move |e| {
+                        store.code_rev.set(Some(select_value(&e)));
+                        match store.code.get_clone_untracked() {
+                            CodeView::Commit { .. } => store.code.set(CodeView::History),
+                            // A file being changed stays a draft on its branch; the other branch opens at the same folder.
+                            CodeView::Edit { folder, path, .. } => {
+                                let folder = path.as_deref().map_or(folder, crate::edit::parent);
+                                store.code.set(CodeView::Files { path: folder });
+                            }
+                            _ => {}
+                        }
+                    },
+                ) {
+                    optgroup(label="Branches") { (branch_options) }
+                    (tag_group)
+                }
+            }
+        }
+    };
+    // A commit opened from a pull request belongs to the pull requests; any other, to the history.
+    let from_pull = move || store.code_return.with(|r| matches!(r, Some(CodeView::Pull { .. })));
+    let in_history = move || {
+        store.code.with(|v| matches!(v, CodeView::History))
+            || (store.code.with(|v| matches!(v, CodeView::Commit { .. })) && !from_pull())
+    };
+    let in_pulls = move || {
+        store.code.with(|v| {
+            matches!(v, CodeView::Pulls | CodeView::Pull { .. } | CodeView::NewPull { .. } | CodeView::Resolve { .. })
+        }) || (store.code.with(|v| matches!(v, CodeView::Commit { .. })) && from_pull())
+    };
+    // A push to the branch shown brings the files and the history up to date; the other views read what they show on
+    // their own.
+    // (Folders and files read again in place, so what is being written there, an upload, a deletion asked, stays.)
+    let content = create_selector(move || {
+        let view = store.code.get_clone();
+        match view {
+            CodeView::History => (view, rev.get_clone(), tip.get_clone()),
+            CodeView::Files { .. } | CodeView::File { .. } => (view, rev.get_clone(), None),
+            _ => (view, String::new(), None),
+        }
+    });
+    let scroller = create_node_ref();
+    let last_view = create_signal(None::<CodeView>);
+    let pane = move || {
+        let (view, at, _) = content.get_clone();
+        let branch = untrack(|| is_branch.get()).then(|| at.clone());
+        let name = name.clone();
+        // Another view starts at its top (only a push to the branch shown keeps where one is).
+        if let Some(element) = scroller.try_get().and_then(|n| n.dyn_into::<web_sys::Element>().ok())
+            && untrack(|| last_view.with(|last| last.as_ref() != Some(&view)))
+        {
+            element.set_scroll_top(0);
+        }
+        last_view.set(Some(view.clone()));
+        untrack(move || match view {
+            CodeView::Files { path } => folder(store, channel, info, name, Place { rev: at, tip, branch }, path),
+            CodeView::File { path } => file(store, channel, info, name, Place { rev: at, tip, branch }, path),
+            CodeView::History => history(store, channel, at),
+            CodeView::Commit { id } => commit(store, channel, id),
+            CodeView::Pulls => crate::pulls::list(store, channel),
+            CodeView::Pull { id } => crate::pulls::pull(store, channel, id),
+            CodeView::NewPull { source, target } => {
+                crate::pulls::new_pull(store, channel, info, rev.get_clone_untracked(), source, target)
+            }
+            CodeView::Edit { branch, path, folder } => crate::edit::editor(store, channel, info, branch, path, folder),
+            CodeView::Resolve { id } => crate::resolve::resolver(store, id),
+        })
+    };
+
+    view! {
+        div(class="code-toolbar flex items-center gap-1 p-1 sm:px-2") {
+            label(class="ref-picker glass-chip min-w-0 flex-1 sm:flex-none") {
+                (if is_tag.get() { icon("tag", "h-4 w-4 shrink-0") } else { icon("git-branch", "h-4 w-4 shrink-0") })
+                (picker())
+                (icon("alt-arrow-down", "h-3.5 w-3.5 shrink-0 opacity-60"))
+            }
+            div(class="segmented glass-chip shrink-0") {
+                button(r#type="button", class="segment", aria-label="Files", aria-pressed=move || (!in_history() && !in_pulls()).to_string(), on:click=move |_| store.code.set(CodeView::Files { path: String::new() })) {
+                    (icon("folder", "h-4 w-4")) span(class="code-label") { "Files" }
+                }
+                button(r#type="button", class="segment", aria-label="History", aria-pressed=move || in_history().to_string(), on:click=move |_| store.code.set(CodeView::History)) {
+                    (icon("history", "h-4 w-4")) span(class="code-label") { "History" }
+                }
+                button(r#type="button", class="segment", aria-label="Pull requests", aria-pressed=move || in_pulls().to_string(), on:click=move |_| store.code.set(CodeView::Pulls)) {
+                    (icon("git-pull-request", "h-4 w-4")) span(class="code-label wide") { "Pull requests" }
+                }
+            }
+        }
+        div(r#ref=scroller, class="min-h-0 flex-1 overflow-y-auto overscroll-contain", data-scroll-edges="fade") {
+            (pane())
+        }
+    }
+}
+
+/// Where a folder or a file is: the repository's name, then each folder, each a way back.
+fn breadcrumb(store: Store, name: &str, path: &str) -> View {
+    let mut crumbs = vec![{
+        let name = name.to_owned();
+        let top = path.is_empty();
+        view! {
+            button(r#type="button", class=if top { "crumb current" } else { "crumb" }, on:click=move |_| store.code.set(CodeView::Files { path: String::new() })) {
+                (icon("code-square", "h-4 w-4")) (name)
+            }
+        }
+    }];
+    let parts: Vec<&str> = if path.is_empty() { Vec::new() } else { path.split('/').collect() };
+    for (index, part) in parts.iter().enumerate() {
+        let target = parts[..=index].join("/");
+        let last = index + 1 == parts.len();
+        let label = (*part).to_owned();
+        crumbs.push(view! { span(class="text-faint") { "/" } });
+        crumbs.push(view! {
+            button(r#type="button", class=if last { "crumb current" } else { "crumb" }, on:click=move |_| store.code.set(CodeView::Files { path: target.clone() })) {
+                (label)
+            }
+        });
+    }
+    view! { nav(class="flex min-w-0 flex-wrap items-center gap-1/5 px-1/3", aria-label="Where") { (crumbs) } }
+}
+
+/// A commit, as a row: its first line, who and when, and its short id.
+pub(crate) fn commit_row(store: Store, commit: CommitSummary) -> View {
+    let id = commit.id.clone();
+    let sha = short(&commit.id);
+    let meta = format!("{} · {}", commit.author, when(commit.time));
+    let summary = commit.summary;
+    view! {
+        button(r#type="button", class="commit-row", on:click=move |_| {
+            store.code_return.set(Some(store.code.get_clone_untracked()));
+            store.code.set(CodeView::Commit { id: id.clone() });
+        }) {
+            span(class="min-w-0 flex-1") {
+                span(class="block truncate text-sm font-medium text-text") { (summary) }
+                span(class="block truncate text-xs text-muted") { (meta) }
+            }
+            span(class="sha") { (sha) }
+        }
+    }
+}
+
+fn entry_row(store: Store, folder: &str, entry: &TreeEntry) -> View {
+    let path = join(folder, &entry.name);
+    let (glyph, target) = match entry.kind {
+        TreeEntryKind::Folder => ("folder", Some(CodeView::Files { path })),
+        TreeEntryKind::File => ("file-text", Some(CodeView::File { path })),
+        TreeEntryKind::Link => ("link", Some(CodeView::File { path })),
+        TreeEntryKind::Submodule => ("box", None),
+    };
+    let size = match (entry.kind, entry.size) {
+        (TreeEntryKind::File, Some(size)) => size_text(size),
+        (TreeEntryKind::Submodule, _) => "another repository".to_owned(),
+        _ => String::new(),
+    };
+    let name_class = if entry.kind == TreeEntryKind::Folder {
+        "min-w-0 flex-1 truncate font-medium text-text"
+    } else {
+        "min-w-0 flex-1 truncate text-text"
+    };
+    let name = entry.name.clone();
+    let inert = target.is_none();
+    view! {
+        button(r#type="button", class="row-pill h-10", disabled=inert, on:click=move |_| if let Some(target) = target.clone() { store.code.set(target) }) {
+            (icon(glyph, "h-[18px] w-[18px] shrink-0 opacity-70"))
+            span(class=name_class) { (name) }
+            span(class="shrink-0 text-xs tabular-nums text-faint") { (size) }
+        }
+    }
+}
+
+/// Where the files shown are: the branch or tag, the commit it points to (a push moves it, and what shows is read
+/// again), and the branch they may be changed on (none on a tag).
+struct Place {
+    rev: String,
+    tip: ReadSignal<Option<String>>,
+    branch: Option<String>,
+}
+
+fn folder(store: Store, channel: Id, info: Signal<Load<RepositoryView>>, name: String, place: Place, path: String) -> View {
+    let Place { rev, tip, branch } = place;
+    let tree = create_signal(Load::<Tree>::Loading);
+    let readme = create_signal(None::<String>);
+    // Read when it opens, and again when a push moves the branch; of answers that cross, only the latest counts.
+    let asked = create_signal(0u32);
+    {
+        let (rev, path) = (rev.clone(), path.clone());
+        create_effect(move || {
+            tip.track();
+            let request = asked.get_untracked() + 1;
+            asked.set(request);
+            let (rev, path) = (rev.clone(), path.clone());
+            spawn_local(async move {
+                let url = format!(
+                    "/api/channels/{channel}/repository/tree?rev={}&path={}",
+                    markdown::encode(&rev),
+                    markdown::encode(&path)
+                );
+                let loaded = api::get::<Tree>(&url).await;
+                let current = move || tree.is_alive() && asked.get_untracked() == request;
+                if !current() {
+                    return;
+                }
+                let readme_path = loaded.as_ref().ok().and_then(|t| {
+                    t.entries.iter().find(|e| e.kind == TreeEntryKind::File && is_readme(&e.name)).map(|e| join(&path, &e.name))
+                });
+                tree.set(match loaded {
+                    Ok(tree) => Load::Ready(tree),
+                    Err(e) => Load::Failed(e.message),
+                });
+                let Some(file) = readme_path else {
+                    readme.set(None);
+                    return;
+                };
+                if let Ok(bytes) = api::get_bytes(&blob_url(channel, &rev, &file)).await
+                    && current()
+                {
+                    let text = String::from_utf8_lossy(&bytes);
+                    readme.set(Some(if is_markdown(&file) {
+                        markdown::render_repo(&text, &markdown::RepoContext { channel_id: channel, rev: &rev, folder: &path })
+                    } else {
+                        format!("<pre>{}</pre>", escape(&text))
+                    }));
+                }
+            });
+        });
+    }
+    let crumbs = breadcrumb(store, &name, &path);
+    // On a branch: a file written new here, or files uploaded (each picked once, by name).
+    let picked = create_signal(Vec::<crate::edit::Picked>::new());
+    let has_picked = create_selector(move || picked.with(|p| !p.is_empty()));
+    let actions = match branch.clone() {
+        Some(branch) => {
+            let folder_path = path.clone();
+            view! {
+                div(class="flex shrink-0 items-center gap-1/2") {
+                    button(r#type="button", class="btn btn-small btn-glass", aria-label="New file", title="New file", on:click=move |_| {
+                        store.code.set(CodeView::Edit { branch: branch.clone(), path: None, folder: folder_path.clone() });
+                    }) {
+                        (icon("file-add", "h-4 w-4")) span(class="hidden sm:inline") { "New file" }
+                    }
+                    label(class="btn btn-small btn-glass cursor-pointer focus-within:bg-[var(--hover)]", title="Upload files") {
+                        (icon("upload-minimalistic", "h-4 w-4")) span(class="hidden sm:inline") { "Upload" }
+                        input(r#type="file", multiple=true, class="sr-only", aria-label="Upload files", on:change=move |e: web_sys::Event| {
+                            let Some(input) = e.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()) else { return };
+                            let names = tree.with_untracked(|t| match t {
+                                Load::Ready(t) => t.entries.iter().filter(|e| e.kind != TreeEntryKind::Folder).map(|e| e.name.clone()).collect(),
+                                _ => Vec::new(),
+                            });
+                            let more = crate::edit::picked_from(&input, &names);
+                            picked.update(|list| {
+                                for item in more {
+                                    list.retain(|old| old.name != item.name);
+                                    list.push(item);
+                                }
+                            });
+                        })
+                    }
+                }
+            }
+        }
+        None => view! {},
+    };
+    let upload_panel = {
+        let (branch, folder_path) = (branch.clone(), path.clone());
+        move || {
+            let Some(branch) = branch.clone().filter(|_| has_picked.get()) else { return view! {} };
+            let folder_path = folder_path.clone();
+            untrack(move || crate::edit::uploads(store, channel, info, branch, tip, folder_path, picked))
+        }
+    };
+    let listing = move || match tree.get_clone() {
+        Load::Loading => view! { p(class="px-1 py-2 text-sm text-faint") { "Loading…" } },
+        Load::Failed(message) => view! { p(class="px-1 py-2 text-sm text-muted") { (message) } },
+        Load::Ready(tree) => {
+            let last = match tree.last {
+                Some(commit) => {
+                    let row = commit_row(store, commit);
+                    view! { div(class="listing-head") { (row) } }
+                }
+                None => view! {},
+            };
+            let up = if tree.path.is_empty() {
+                view! {}
+            } else {
+                let parent = tree.path.rsplit_once('/').map(|(p, _)| p.to_owned()).unwrap_or_default();
+                view! {
+                    button(r#type="button", class="row-pill h-10", on:click=move |_| store.code.set(CodeView::Files { path: parent.clone() })) {
+                        (icon("alt-arrow-left", "h-[18px] w-[18px] shrink-0 opacity-70")) span(class="text-muted") { ".." }
+                    }
+                }
+            };
+            let rows = tree.entries.iter().map(|e| entry_row(store, &tree.path, e)).collect::<Vec<_>>();
+            view! {
+                div(class="listing") {
+                    (last)
+                    div(class="space-y-1/5 p-1/2") { (up) (rows) }
+                }
+            }
+        }
+    };
+    let readme_view = move || match readme.get_clone() {
+        Some(html) => view! {
+            article(class="readme note-body", dangerously_set_inner_html=html, on:click=move |e| follow(store, e))
+        },
+        None => view! {},
+    };
+    view! {
+        div(class="space-y-1 px-1 pb-2 sm:px-1") {
+            div(class="flex items-center gap-1") {
+                div(class="min-w-0 flex-1") { (crumbs) }
+                (actions)
+            }
+            (upload_panel())
+            (listing())
+            (readme_view())
+        }
+    }
+}
+
+/// What a file holds, once read.
+#[derive(Clone, Debug, PartialEq)]
+enum Content {
+    Text(String),
+    Binary,
+}
+
+fn file(store: Store, channel: Id, info: Signal<Load<RepositoryView>>, name: String, place: Place, path: String) -> View {
+    let Place { rev, tip, branch } = place;
+    let file_name = path.rsplit('/').next().unwrap_or(&path).to_owned();
+    let crumbs = breadcrumb(store, &name, &path);
+    // Whether it was read as text (only text is edited here), and whether its deletion is being asked.
+    let textual = create_signal(false);
+    let asking = create_signal(false);
+    let actions = match branch.clone() {
+        Some(branch) => {
+            let key = (channel, branch.clone(), path.clone());
+            let has_draft = create_selector(move || store.code_drafts.with(|d| d.contains_key(&key)));
+            let edit_path = path.clone();
+            let edit = move || {
+                if !textual.get() {
+                    return view! {};
+                }
+                let (branch, path) = (branch.clone(), edit_path.clone());
+                view! {
+                    button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| {
+                        let folder = crate::edit::parent(&path);
+                        store.code.set(CodeView::Edit { branch: branch.clone(), path: Some(path.clone()), folder });
+                    }) {
+                        (icon("pen", "h-4 w-4")) (if has_draft.get() { "Continue editing" } else { "Edit" })
+                    }
+                }
+            };
+            view! {
+                (edit())
+                button(r#type="button", class="btn btn-small btn-icon btn-glass", aria-label="Delete", title="Delete", aria-pressed=move || asking.get().to_string(), on:click=move |_| asking.set(!asking.get())) {
+                    (icon("trash-bin-minimalistic", "h-4 w-4"))
+                }
+            }
+        }
+        None => view! {},
+    };
+    let download = download_url(channel, &rev, &path);
+    let header = {
+        let file_name = file_name.clone();
+        view! {
+            div(class="flex flex-wrap items-center gap-1 px-1/3") {
+                (icon("file-text", "h-5 w-5 opacity-70"))
+                h2(class="min-w-0 flex-1 truncate text-base font-semibold tracking-tight") { (file_name) }
+                (actions)
+                a(class="btn btn-small btn-icon btn-glass", href=download, download="", aria-label="Download", title="Download") {
+                    (icon("download-minimalistic", "h-4 w-4"))
+                }
+            }
+        }
+    };
+    let deleting = {
+        let (branch, path) = (branch.clone(), path.clone());
+        move || {
+            let Some(branch) = branch.clone().filter(|_| asking.get()) else { return view! {} };
+            let path = path.clone();
+            untrack(move || crate::edit::deletion(store, channel, info, branch, tip, path, asking))
+        }
+    };
+    if is_image(&file_name) {
+        // At the commit shown, so a push that changes it shows the new one.
+        let src = move || blob_url(channel, &tip.get_clone().unwrap_or_else(|| rev.clone()), &path);
+        let alt = file_name.clone();
+        return view! {
+            div(class="space-y-1 px-1 pb-2 sm:px-1") {
+                (crumbs)
+                (header)
+                (deleting())
+                div(class="code-image") { img(src=src, alt=alt) }
+            }
+        };
+    }
+    let content = create_signal(Load::<Content>::Loading);
+    let rendered = create_signal(is_markdown(&file_name));
+    // Read when it opens, and again when a push moves the branch; of answers that cross, only the latest counts.
+    let asked = create_signal(0u32);
+    {
+        let (rev, path) = (rev.clone(), path.clone());
+        create_effect(move || {
+            tip.track();
+            let request = asked.get_untracked() + 1;
+            asked.set(request);
+            let url = blob_url(channel, &rev, &path);
+            let (folder_rev, folder_path) = (rev.clone(), path.clone());
+            spawn_local(async move {
+                let loaded = api::get_bytes(&url).await;
+                if !content.is_alive() || asked.get_untracked() != request {
+                    return;
+                }
+                if loaded.as_ref().is_err_and(|e| e.status == 404) {
+                    // A link may name a folder: if it is one, it opens as one.
+                    let tree = format!(
+                        "/api/channels/{channel}/repository/tree?rev={}&path={}",
+                        markdown::encode(&folder_rev),
+                        markdown::encode(&folder_path)
+                    );
+                    if api::get::<Tree>(&tree).await.is_ok() && content.is_alive() {
+                        store.code.set(CodeView::Files { path: folder_path });
+                        return;
+                    }
+                }
+                if content.is_alive() {
+                    let text = loaded.as_ref().is_ok_and(|bytes| !bytes[..bytes.len().min(8000)].contains(&0));
+                    textual.set(text);
+                    content.set(match loaded {
+                        Ok(_) if !text => Load::Ready(Content::Binary),
+                        Ok(bytes) => Load::Ready(Content::Text(String::from_utf8_lossy(&bytes).into_owned())),
+                        Err(e) => Load::Failed(e.message),
+                    });
+                }
+            });
+        });
+    }
+    let markdown_file = is_markdown(&file_name);
+    let toggle = if markdown_file {
+        view! {
+            div(class="segmented glass-chip") {
+                button(r#type="button", class="segment", aria-pressed=move || rendered.get().to_string(), on:click=move |_| rendered.set(true)) { "Rendered" }
+                button(r#type="button", class="segment", aria-pressed=move || (!rendered.get()).to_string(), on:click=move |_| rendered.set(false)) { "Source" }
+            }
+        }
+    } else {
+        view! {}
+    };
+    let body = move || match content.get_clone() {
+        Load::Loading => view! { p(class="px-1 py-2 text-sm text-faint") { "Loading…" } },
+        Load::Failed(message) => view! { p(class="px-1 py-2 text-sm text-muted") { (message) } },
+        Load::Ready(Content::Binary) => view! {
+            p(class="px-1 py-2 text-sm text-muted") { "A binary file: download it to open it." }
+        },
+        Load::Ready(Content::Text(text)) if markdown_file && rendered.get() => {
+            let folder = path.rsplit_once('/').map(|(folder, _)| folder).unwrap_or_default();
+            let html = markdown::render_repo(&text, &markdown::RepoContext { channel_id: channel, rev: &rev, folder });
+            view! { article(class="readme note-body", dangerously_set_inner_html=html, on:click=move |e| follow(store, e)) }
+        }
+        Load::Ready(Content::Text(text)) => source(&text),
+    };
+    view! {
+        div(class="space-y-1 px-1 pb-2 sm:px-1") {
+            (crumbs)
+            (header)
+            (deleting())
+            (toggle)
+            (body())
+        }
+    }
+}
+
+/// A text file with its line numbers.
+fn source(text: &str) -> View {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() > MAX_LINES {
+        return view! { p(class="px-1 py-2 text-sm text-muted") { "This file is too long to show here: download it to read it." } };
+    }
+    let numbers = (1..=lines.len().max(1)).map(|n| n.to_string()).collect::<Vec<_>>().join("\n");
+    let code = escape(&lines.join("\n"));
+    view! {
+        div(class="code-view") {
+            pre(class="numbers", aria-hidden="true") { (numbers) }
+            pre(class="lines", dangerously_set_inner_html=code)
+        }
+    }
+}
+
+fn history(store: Store, channel: Id, rev: String) -> View {
+    let commits = create_signal(Vec::<CommitSummary>::new());
+    let more = create_signal(false);
+    let state = create_signal(Load::<()>::Loading);
+    let load = move |skip: usize, rev: String| {
+        state.set(Load::Loading);
+        spawn_local(async move {
+            let url = format!("/api/channels/{channel}/repository/commits?rev={}&skip={skip}", markdown::encode(&rev));
+            let loaded = api::get::<CommitPage>(&url).await;
+            if !commits.is_alive() {
+                return;
+            }
+            match loaded {
+                Ok(page) => {
+                    more.set(page.more);
+                    commits.update(|list| list.extend(page.commits));
+                    state.set(Load::Ready(()));
+                }
+                Err(e) => state.set(Load::Failed(e.message)),
+            }
+        });
+    };
+    load(0, rev.clone());
+    let rows = move || {
+        let mut rows = Vec::new();
+        let mut last_day: Option<i64> = None;
+        for commit in commits.get_clone() {
+            if last_day.is_none_or(|day| !time::same_day(day, commit.time)) {
+                let label = time::day(commit.time);
+                rows.push(view! { p(class="day-pill glass-chip") { (label) } });
+                last_day = Some(commit.time);
+            }
+            rows.push(commit_row(store, commit));
+        }
+        rows
+    };
+    let footer = move || match state.get_clone() {
+        Load::Loading => view! { p(class="py-2 text-center text-sm text-faint") { "Loading…" } },
+        Load::Failed(message) => view! { p(class="py-2 text-center text-sm text-muted") { (message) } },
+        Load::Ready(()) if more.get() => {
+            let rev = rev.clone();
+            view! {
+                div(class="flex justify-center py-1") {
+                    button(r#type="button", class="btn btn-glass btn-small", on:click=move |_| load(commits.with_untracked(Vec::len), rev.clone())) {
+                        "Older commits"
+                    }
+                }
+            }
+        }
+        Load::Ready(()) => view! {},
+    };
+    view! {
+        div(class="space-y-1/5 px-1 pb-2 sm:px-1") {
+            (rows())
+            (footer())
+        }
+    }
+}
+
+fn commit(store: Store, channel: Id, id: String) -> View {
+    let detail = create_signal(Load::<CommitDetail>::Loading);
+    {
+        let id = id.clone();
+        spawn_local(async move {
+            let loaded = api::get::<CommitDetail>(&format!("/api/channels/{channel}/repository/commits/{id}")).await;
+            if detail.is_alive() {
+                detail.set(match loaded {
+                    Ok(commit) => Load::Ready(commit),
+                    Err(e) => Load::Failed(e.message),
+                });
+            }
+        });
+    }
+    let back = view! {
+        button(r#type="button", class="btn btn-small", on:click=move |_| {
+            let back = store.code_return.get_clone_untracked().filter(|v| !matches!(v, CodeView::Commit { .. }));
+            store.code.set(back.unwrap_or(CodeView::History));
+        }) {
+            (icon("alt-arrow-left", "h-4 w-4"))
+            (match store.code_return.get_clone_untracked() {
+                Some(CodeView::Pull { .. }) => "Pull request",
+                Some(CodeView::Files { .. } | CodeView::File { .. }) => "Files",
+                _ => "History",
+            })
+        }
+    };
+    let body = move || match detail.get_clone() {
+        Load::Loading => view! { p(class="px-1 py-2 text-sm text-faint") { "Loading…" } },
+        Load::Failed(message) => view! { p(class="px-1 py-2 text-sm text-muted") { (message) } },
+        Load::Ready(commit) => untrack(|| commit_body(store, commit)),
+    };
+    view! {
+        div(class="space-y-2 px-1 pb-3 sm:px-2") {
+            (back)
+            (body())
+        }
+    }
+}
+
+fn commit_body(store: Store, commit: CommitDetail) -> View {
+    let added: i64 = commit.files.iter().filter_map(|f| f.additions).sum();
+    let removed: i64 = commit.files.iter().filter_map(|f| f.deletions).sum();
+    let count = commit.files.len();
+    let stats = format!("{} {} changed", count, if count == 1 { "file" } else { "files" });
+    let meta = match &commit.committer {
+        Some(committer) => format!("{} · committed by {} · {}", commit.author, committer, when(commit.time)),
+        None => format!("{} · {}", commit.author, when(commit.time)),
+    };
+    let message = if commit.body.is_empty() {
+        view! {}
+    } else {
+        let body = commit.body.clone();
+        view! { p(class="whitespace-pre-wrap text-sm leading-relaxed text-muted") { (body) } }
+    };
+    let id = commit.id.clone();
+    let sha = short(&commit.id);
+    let parents = commit
+        .parents
+        .iter()
+        .map(|parent| {
+            let (target, label) = (parent.clone(), short(parent));
+            view! { button(r#type="button", class="sha", title="Its parent", on:click=move |_| store.code.set(CodeView::Commit { id: target.clone() })) { (label) } }
+        })
+        .collect::<Vec<_>>();
+    let parents_view = if parents.is_empty() {
+        view! { span(class="text-xs text-faint") { "The first commit" } }
+    } else {
+        view! { span(class="flex items-center gap-1/3 text-xs text-faint") { "after" (parents) } }
+    };
+    let truncated = if commit.truncated {
+        view! { p(class="hint mt-0") { "Some changes are too long to show here: clone the repository to see them all." } }
+    } else {
+        view! {}
+    };
+    let files = commit.files.into_iter().map(file_change).collect::<Vec<_>>();
+    let summary = commit.summary;
+    view! {
+        div(class="space-y-1") {
+            h2(class="text-lg font-semibold leading-snug tracking-tight") { (summary) }
+            (message)
+            div(class="flex flex-wrap items-center gap-x-1 gap-y-1/2") {
+                span(class="text-xs text-muted") { (meta) }
+                button(r#type="button", class="sha", title="Copy the commit's id", on:click=move |_| copy(store, id.clone(), "The commit's id was")) {
+                    (sha) (icon("copy", "h-3 w-3"))
+                }
+                (parents_view)
+            }
+        }
+        div(class="flex flex-wrap items-center gap-1 text-xs") {
+            span(class="text-muted") { (stats) }
+            span(class="diff-count add") { "+" (added.to_string()) }
+            span(class="diff-count del") { "−" (removed.to_string()) }
+        }
+        (truncated)
+        div(class="space-y-1") { (files) }
+    }
+}
+
+fn change_label(kind: ChangeKind) -> &'static str {
+    match kind {
+        ChangeKind::Added => "Added",
+        ChangeKind::Modified => "Changed",
+        ChangeKind::Deleted => "Deleted",
+        ChangeKind::Renamed => "Moved",
+        ChangeKind::Copied => "Copied",
+        ChangeKind::Retyped => "Retyped",
+    }
+}
+
+/// A file a commit changed: its name, how, its counts, and its patch (long ones folded).
+pub(crate) fn file_change(change: FileChange) -> View {
+    let lines = change.patch.as_deref().map_or(0, |p| p.lines().count());
+    let open = create_signal(lines > 0 && lines <= 400);
+    let has_patch = change.patch.is_some();
+    let head = file_head(&change, open, has_patch, view! {});
+    let html = change.patch.as_deref().map(crate::review::patch_html).unwrap_or_default();
+    let body = move || {
+        if !open.get() {
+            return view! {};
+        }
+        let html = html.clone();
+        view! { div(class="diff", dangerously_set_inner_html=html) }
+    };
+    view! {
+        section(class="diff-file") {
+            (head)
+            (body())
+        }
+    }
+}
+
+/// The head of a file changed: how it changed, its name, `badge` (its comments, say), its counts, and the button that
+/// folds its patch.
+pub(crate) fn file_head(change: &FileChange, open: Signal<bool>, has_patch: bool, badge: View) -> View {
+    let path = match &change.old_path {
+        Some(old) => format!("{old} → {}", change.path),
+        None => change.path.clone(),
+    };
+    let label = change_label(change.kind);
+    let counts = match (change.additions, change.deletions) {
+        (Some(a), Some(d)) => view! {
+            span(class="diff-count add") { "+" (a.to_string()) }
+            span(class="diff-count del") { "−" (d.to_string()) }
+        },
+        _ => view! { span(class="text-xs text-faint") { "binary" } },
+    };
+    let toggle = move |_| {
+        if has_patch {
+            open.set(!open.get());
+        }
+    };
+    view! {
+        button(r#type="button", class="diff-head", aria-expanded=move || open.get().to_string(), disabled=!has_patch, on:click=toggle) {
+            span(class="change-kind") { (label) }
+            span(class="min-w-0 flex-1 truncate text-left font-mono text-[13px]") { (path) }
+            (badge)
+            (counts)
+            (if has_patch {
+                view! { span(class=if open.get() { "chevron open" } else { "chevron" }) { (icon("alt-arrow-down", "h-4 w-4")) } }
+            } else {
+                view! {}
+            })
+        }
+    }
+}
+
+/// What one branch or tag of a push did, in words: what comes before its name, and after.
+fn update_words(update: &RefUpdate) -> (String, String) {
+    let commits = |n: i64| if n == 1 { "1 commit".to_owned() } else { format!("{n} commits") };
+    let (before, after) = match (&update.before, &update.after, update.tag) {
+        (_, None, true) => ("Deleted the tag".to_owned(), String::new()),
+        (_, None, false) => ("Deleted the branch".to_owned(), String::new()),
+        (_, Some(_), true) => ("Tagged".to_owned(), "at".to_owned()),
+        (None, Some(_), false) if update.total == 0 => ("Created the branch".to_owned(), String::new()),
+        (None, Some(_), false) => ("Created".to_owned(), format!("with {}", commits(update.total))),
+        (Some(_), Some(_), false) if update.forced && update.total == 0 => ("Force-pushed".to_owned(), "back to".to_owned()),
+        (Some(_), Some(_), false) if update.total == 0 => ("Moved".to_owned(), "to".to_owned()),
+        (Some(_), Some(_), false) if update.forced => (format!("Force-pushed {} to", commits(update.total)), String::new()),
+        (Some(_), Some(_), false) => (format!("Pushed {} to", commits(update.total)), String::new()),
+    };
+    (before, after)
+}
+
+/// How many of a push's commits its card lists (the rest are a tap away, in the history).
+const CARD_COMMITS: usize = 5;
+
+/// The card a push makes in its channel's conversation: per branch or tag, what happened and the commits it brought,
+/// each opening in the repository.
+pub fn push_card(store: Store, push: &Push) -> View {
+    let updates = push
+        .refs
+        .iter()
+        .map(|update| {
+            let (before, after) = match &push.merged {
+                Some(_) => ("Merged into".to_owned(), String::new()),
+                None => update_words(update),
+            };
+            let after = if after.is_empty() { view! {} } else { view! { span { (after) } } };
+            // A merge made in Polybius names its pull request, a way to it.
+            let merged = match &push.merged {
+                Some(pull) => {
+                    let (id, label) = (pull.id, format!("#{} {}", pull.number, pull.title));
+                    view! {
+                        button(r#type="button", class="push-pull", on:click=move |_| open_code(store, CodeView::Pull { id }, None)) {
+                            (icon("git-pull-request", "h-4 w-4 shrink-0")) span(class="truncate") { (label) }
+                        }
+                    }
+                }
+                None => view! {},
+            };
+            let name = update.name.clone();
+            let glyph = if update.tag { "tag" } else { "git-branch" };
+            // The branch the commits are on, for their history (none for a tag, or a branch deleted).
+            let rev = (update.after.is_some() && !update.tag).then(|| update.name.clone());
+            let at = match (&update.after, update.tag, update.total) {
+                (Some(after), true, _) | (Some(after), false, 0) if update.before.is_some() || update.tag => {
+                    let (target, label, rev) = (after.clone(), short(after), rev.clone());
+                    view! {
+                        button(r#type="button", class="sha", on:click=move |_| open_code(store, CodeView::Commit { id: target.clone() }, rev.clone())) {
+                            (label)
+                        }
+                    }
+                }
+                _ => view! {},
+            };
+            let commits = update
+                .commits
+                .iter()
+                .take(CARD_COMMITS)
+                .map(|commit| {
+                    let (target, sha, summary, rev) = (commit.id.clone(), short(&commit.id), commit.summary.clone(), rev.clone());
+                    view! {
+                        li {
+                            button(r#type="button", class="push-commit", on:click=move |_| open_code(store, CodeView::Commit { id: target.clone() }, rev.clone())) {
+                                span(class="sha") { (sha) }
+                                span(class="min-w-0 flex-1 truncate") { (summary) }
+                            }
+                        }
+                    }
+                })
+                .collect::<Vec<_>>();
+            let hidden = update.total - update.commits.len().min(CARD_COMMITS) as i64;
+            let more = if hidden > 0 && rev.is_some() {
+                let label = format!("and {hidden} more");
+                view! {
+                    li {
+                        button(r#type="button", class="push-commit text-muted", on:click=move |_| open_code(store, CodeView::History, rev.clone())) {
+                            (label)
+                        }
+                    }
+                }
+            } else {
+                view! {}
+            };
+            let list = if commits.is_empty() {
+                view! {}
+            } else {
+                view! { ul(class="space-y-1/5") { (commits) (more) } }
+            };
+            view! {
+                div(class="space-y-1/2") {
+                    (merged)
+                    p(class="flex flex-wrap items-center gap-1/2 text-sm text-text") {
+                        (icon(glyph, "h-4 w-4 opacity-70"))
+                        span { (before) }
+                        span(class="ref-name") { (name) }
+                        (after)
+                        (at)
+                    }
+                    (list)
+                }
+            }
+        })
+        .collect::<Vec<_>>();
+    let more = if push.more > 0 {
+        let label = format!("and {} more branches and tags", push.more);
+        view! { p(class="text-sm text-muted") { (label) } }
+    } else {
+        view! {}
+    };
+    view! { div(class="push-card") { (updates) (more) } }
+}

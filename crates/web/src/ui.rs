@@ -1,0 +1,131 @@
+//! The interface's small parts, shared by every screen: icons (Solar, drawn in the text's colour), people's pictures
+//! (their profile picture, or their initials on a gradient of the theme), channel badges, and the floating dialog.
+
+use polybius_protocol::Id;
+use sycamore::prelude::*;
+use wasm_bindgen::JsCast;
+
+use crate::store::Store;
+
+/// The address of a Solar icon: `style/name` (`linear/chat-round`), or a bare name in the linear style.
+pub fn icon_url(name: &str) -> String {
+    if name.contains('/') { format!("/icons/solar/{name}.svg") } else { format!("/icons/solar/linear/{name}.svg") }
+}
+
+/// An icon, as a mask filled with the text's colour, so it follows every theme. `class` sizes it (`h-5 w-5` is the
+/// default size).
+pub fn icon(name: impl AsRef<str>, class: &str) -> View {
+    let style = format!("--i:url({})", icon_url(name.as_ref()));
+    let class = format!("icon {class}");
+    view! { span(class=class, style=style, aria-hidden="true") }
+}
+
+/// Up to two initials of a name.
+fn initials(name: &str) -> String {
+    let mut letters = name.split_whitespace().filter_map(|w| w.chars().find(|c| c.is_alphanumeric()));
+    let first = letters.next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "?".into());
+    match letters.next() {
+        Some(second) => format!("{first}{}", second.to_uppercase()),
+        None => first,
+    }
+}
+
+/// Someone's picture: their profile picture, or their initials on one of the theme's gradients (an agent's: a star on
+/// the accent). It follows their profile as it changes. `size` gives its classes (`h-9 w-9 text-xs`).
+pub fn avatar(store: Store, user_id: Id, size: &'static str) -> View {
+    let who = create_selector(move || store.user(user_id).map(|u| (u.display_name, u.avatar, u.is_agent)));
+    view! {
+        (match who.get_clone() {
+            Some((name, Some(version), _)) => {
+                let src = format!("/api/users/{user_id}/avatar?v={version}");
+                view! { img(class=format!("avatar {size}"), src=src, alt=name, loading="lazy", draggable="false") }
+            }
+            Some((name, None, true)) => view! {
+                span(class=format!("avatar agent {size}"), title=name) { (icon("stars-minimalistic", "h-[55%] w-[55%]")) }
+            },
+            Some((name, None, false)) => {
+                let class = format!("avatar g{} {size}", user_id.rem_euclid(3));
+                let letters = initials(&name);
+                view! { span(class=class, title=name) { (letters) } }
+            }
+            None => view! { span(class=format!("avatar g0 {size}")) { "?" } },
+        })
+    }
+}
+
+/// A channel's icon in a soft circle of the accent (a hash when it has none).
+pub fn channel_badge(icon_name: Option<String>, size: &'static str, icon_size: &'static str) -> View {
+    let glyph = icon(icon_name.unwrap_or_else(|| "linear/hashtag".into()), icon_size);
+    let class = format!("channel-badge {size}");
+    view! { span(class=class) { (glyph) } }
+}
+
+/// A dialog floating over the app, over a blur: a pane of glass rising in. Clicking outside it, or Escape, calls
+/// `close` (which takes it away: it is called from events, never from an effect, since closing disposes the dialog).
+pub fn dialog(close: impl Fn() + Copy + 'static, title: &'static str, wide: bool, content: View) -> View {
+    let on_key = move |e: web_sys::KeyboardEvent| {
+        if e.key() == "Escape" {
+            close();
+        }
+    };
+    let width = if wide { "max-w-2xl" } else { "max-w-md" };
+    // Focus moves into the dialog as it opens (its first field, else the dialog itself), and back to where it was when
+    // it closes.
+    let pane = create_node_ref();
+    let before = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.active_element())
+        .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok());
+    on_mount(move || {
+        let Some(pane) = pane.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) else { return };
+        let field = pane
+            .query_selector("input:not([type=hidden]):not([disabled]), textarea:not([disabled])")
+            .ok()
+            .flatten()
+            .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok());
+        // (On a phone, a field focused unasked brings up the keyboard over half the dialog.)
+        let coarse =
+            web_sys::window().and_then(|w| w.match_media("(pointer: coarse)").ok().flatten()).is_some_and(|q| q.matches());
+        let _ = match field.filter(|_| !coarse) {
+            Some(field) => field.focus(),
+            None => pane.focus(),
+        };
+    });
+    on_cleanup(move || {
+        if let Some(element) = &before {
+            let _ = element.focus();
+        }
+    });
+    view! {
+        div(class="fixed inset-x-0 top-0 z-[70] flex h-[var(--app-height,100dvh)] items-end justify-center p-[var(--space)] sm:items-center", on:keydown=on_key) {
+            div(class="backdrop", on:click=move |_| close())
+            div(
+                r#ref=pane,
+                class=format!("glass pane spawn relative flex max-h-[min(44rem,calc(var(--app-height,100dvh)-2*var(--space)))] w-full {width} flex-col overflow-hidden outline-none"),
+                role="dialog",
+                aria-modal="true",
+                aria-label=title,
+                tabindex="-1",
+            ) {
+                div(class="flex items-center gap-1 px-2 pt-2 pb-1") {
+                    h2(class="flex-1 text-lg font-semibold tracking-tight") { (title) }
+                    button(r#type="button", class="btn btn-icon btn-small", aria-label="Close", on:click=move |_| close()) {
+                        (icon("close-circle", "h-5 w-5"))
+                    }
+                }
+                div(class="min-h-0 flex-1 overflow-y-auto px-2 pt-1 pb-2", data-scroll-edges="fade") { (content) }
+            }
+        }
+    }
+}
+
+/// Reads the value of an input or text area from its event.
+pub fn input_value(e: &web_sys::Event) -> String {
+    e.target()
+        .and_then(|t| {
+            t.dyn_ref::<web_sys::HtmlInputElement>()
+                .map(web_sys::HtmlInputElement::value)
+                .or_else(|| t.dyn_ref::<web_sys::HtmlTextAreaElement>().map(web_sys::HtmlTextAreaElement::value))
+        })
+        .unwrap_or_default()
+}

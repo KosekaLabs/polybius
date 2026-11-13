@@ -1,0 +1,465 @@
+//! What messages carry besides their text: images shown in the conversation, files to download, and voice messages
+//! (played at 1× to 3×, with a transcript hidden by default and correctable by its sender). Also the recorder that
+//! makes a voice message, which can be paused and resumed as often as needed before it is sent or thrown away.
+
+use std::{cell::RefCell, rc::Rc};
+
+use gloo_timers::callback::Interval;
+use polybius_protocol::{Attachment, AttachmentKind, EditTranscript, Message, VOICE_SPEEDS};
+use sycamore::prelude::*;
+use wasm_bindgen::{JsCast, JsValue, closure::Closure};
+use wasm_bindgen_futures::{JsFuture, spawn_local};
+
+use crate::{api, store::Store};
+
+pub fn file_url(attachment: &Attachment) -> String {
+    format!("/api/files/{}", attachment.id)
+}
+
+pub fn size_text(bytes: i64) -> String {
+    #[allow(clippy::cast_precision_loss)]
+    let b = bytes as f64;
+    if b < 1024.0 {
+        format!("{bytes} B")
+    } else if b < 1024.0 * 1024.0 {
+        format!("{:.0} KB", b / 1024.0)
+    } else if b < 1024.0 * 1024.0 * 1024.0 {
+        format!("{:.1} MB", b / 1024.0 / 1024.0)
+    } else {
+        format!("{:.1} GB", b / 1024.0 / 1024.0 / 1024.0)
+    }
+}
+
+fn clock_text(seconds: f64) -> String {
+    let s = if seconds.is_finite() && seconds > 0.0 { seconds.round() as i64 } else { 0 };
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+fn speed_text(speed: f64) -> String {
+    if (speed - speed.round()).abs() < f64::EPSILON { format!("{speed:.0}×") } else { format!("{speed}×") }
+}
+
+/// A message's attachments, as the conversation shows them.
+pub fn attachments_view(store: Store, message: &Message, current: ReadSignal<Option<Message>>) -> View {
+    if message.attachments.is_empty() {
+        return view! {};
+    }
+    let sender_or_admin = store.me.with_untracked(|me| me.as_ref().is_some_and(|u| u.id == message.author_id || u.is_admin));
+    let items = message
+        .attachments
+        .iter()
+        .cloned()
+        .map(|attachment| match attachment.kind {
+            AttachmentKind::Image => {
+                let url = file_url(&attachment);
+                let href = url.clone();
+                let name = attachment.name.clone();
+                view! {
+                    a(href=href, target="_blank", rel="noopener", class="block w-fit") {
+                        img(src=url, alt=name, loading="lazy", class="max-h-72 max-w-full rounded shadow-[var(--glass-lift)]")
+                    }
+                }
+            }
+            AttachmentKind::File => {
+                let url = file_url(&attachment);
+                let name = attachment.name.clone();
+                let download = name.clone();
+                let size = size_text(attachment.size);
+                view! {
+                    a(href=url, download=download, class="glass-chip flex w-fit max-w-full items-center gap-1 rounded-full py-1/2 pr-2 pl-1/2 transition-transform hover:-translate-y-px") {
+                        span(class="channel-badge h-8 w-8") { (crate::ui::icon("document-text", "h-4 w-4")) }
+                        span(class="truncate text-sm text-text") { (name) }
+                        span(class="shrink-0 text-xs text-faint") { (size) }
+                    }
+                }
+            }
+            AttachmentKind::Voice => voice_player(store, attachment, sender_or_admin, current),
+        })
+        .collect::<Vec<_>>();
+    view! { div(class="mt-1/3 flex flex-col gap-1") { (items) } }
+}
+
+fn audio_of(node: NodeRef) -> Option<web_sys::HtmlAudioElement> {
+    node.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlAudioElement>().ok())
+}
+
+/// A voice message: play and pause, a bar to seek, the speed (1× to 3×), and the transcript.
+fn voice_player(store: Store, attachment: Attachment, can_edit: bool, current: ReadSignal<Option<Message>>) -> View {
+    let audio = create_node_ref();
+    let playing = create_signal(false);
+    let position = create_signal(0.0f64);
+    #[allow(clippy::cast_precision_loss)]
+    let duration = create_signal(attachment.duration_ms.map_or(0.0, |ms| ms as f64 / 1000.0));
+    let speed = create_signal(0usize);
+    let show_text = create_signal(false);
+    let editing = create_signal(false);
+    let attachment_id = attachment.id;
+    // Live: a transcript that arrives (or is corrected) shows without rebuilding the player, which keeps playing.
+    let transcript = create_selector(move || {
+        current.with(|m| {
+            m.as_ref().and_then(|m| m.attachments.iter().find(|a| a.id == attachment_id)).and_then(|a| a.transcript.clone())
+        })
+    });
+    let draft = create_signal(String::new());
+    let id = attachment.id;
+    let url = file_url(&attachment);
+
+    let toggle = move |_| {
+        let Some(element) = audio_of(audio) else { return };
+        if playing.get() {
+            let _ = element.pause();
+        } else {
+            element.set_playback_rate(VOICE_SPEEDS[speed.get()]);
+            let _ = element.play();
+        }
+    };
+    let next_speed = move |_| {
+        let next = (speed.get() + 1) % VOICE_SPEEDS.len();
+        speed.set(next);
+        if let Some(element) = audio_of(audio) {
+            element.set_playback_rate(VOICE_SPEEDS[next]);
+        }
+    };
+    let seek = move |e: web_sys::MouseEvent| {
+        let (Some(element), Some(bar)) =
+            (audio_of(audio), e.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()))
+        else {
+            return;
+        };
+        let width = f64::from(bar.client_width().max(1));
+        let total = duration.get();
+        if total > 0.0 {
+            element.set_current_time((f64::from(e.offset_x()) / width).clamp(0.0, 1.0) * total);
+        }
+    };
+    let save = move |_| {
+        let form = EditTranscript { transcript: draft.get_clone() };
+        editing.set(false);
+        spawn_local(async move {
+            if let Err(e) = api::patch::<Message>(&format!("/api/attachments/{id}"), &form).await {
+                store.fail(e);
+            }
+        });
+    };
+    let progress = move || {
+        let total = duration.get();
+        let fraction = if total > 0.0 { (position.get() / total).clamp(0.0, 1.0) } else { 0.0 };
+        format!("width: {:.1}%", fraction * 100.0)
+    };
+    let small = "btn btn-small";
+
+    view! {
+        div(class="w-full max-w-md") {
+            audio(
+                r#ref=audio,
+                src=url,
+                preload="metadata",
+                on:play=move |_| playing.set(true),
+                on:pause=move |_| playing.set(false),
+                on:ended=move |_| { playing.set(false); position.set(0.0); },
+                on:timeupdate=move |_| if let Some(element) = audio_of(audio) { position.set(element.current_time()) },
+                on:loadedmetadata=move |_| {
+                    if let Some(element) = audio_of(audio) {
+                        let d = element.duration();
+                        if d.is_finite() && d > 0.0 { duration.set(d); }
+                    }
+                },
+            )
+            div(class="glass-chip flex items-center gap-1 rounded-full py-1/2 pr-1/2 pl-1/2") {
+                button(
+                    r#type="button",
+                    class="btn btn-primary btn-icon",
+                    aria-label=move || if playing.get() { "Pause" } else { "Play" },
+                    on:click=toggle,
+                ) { (if playing.get() { crate::ui::icon("bold/pause", "h-4 w-4") } else { crate::ui::icon("bold/play", "h-4 w-4") }) }
+                div(class="relative h-1.5 flex-1 cursor-pointer rounded-full bg-[var(--hover)]", on:click=seek) {
+                    div(class="pointer-events-none absolute inset-y-0 left-0 rounded-full bg-gradient-to-r from-[var(--pulse-a)] to-[var(--pulse-b)]", style=progress)
+                }
+                span(class="shrink-0 text-xs tabular-nums text-muted") {
+                    (format!("{} / {}", clock_text(position.get()), clock_text(duration.get())))
+                }
+                button(r#type="button", class="btn btn-small min-w-[3rem] tabular-nums", title="Playback speed", on:click=next_speed) {
+                    (speed_text(VOICE_SPEEDS[speed.get()]))
+                }
+            }
+            div(class="mt-1/3 flex gap-1/3 pl-1/3") {
+                button(r#type="button", class=small, on:click=move |_| show_text.set(!show_text.get())) {
+                    (if show_text.get() { "Hide transcript" } else { "Transcript" })
+                }
+            }
+            (if show_text.get() {
+                if editing.get() {
+                    view! {
+                        div(class="mt-1/3 space-y-1") {
+                            textarea(class="field text-sm", rows="4", bind:value=draft)
+                            div(class="flex gap-1/3") {
+                                button(r#type="button", class=small, on:click=save) { "Save" }
+                                button(r#type="button", class=small, on:click=move |_| editing.set(false)) { "Cancel" }
+                            }
+                        }
+                    }
+                } else {
+                    let shown = transcript.get_clone();
+                    view! {
+                        div(class="mt-1/3 space-y-1/3") {
+                            (match shown.clone() {
+                                Some(text) if !text.is_empty() => view! { p(class="whitespace-pre-wrap text-sm text-text") { (text) } },
+                                _ => view! { p(class="text-sm text-faint") { "No transcript yet." } },
+                            })
+                            (if can_edit {
+                                view! { button(r#type="button", class=small, on:click=move |_| { draft.set(transcript.get_clone_untracked().unwrap_or_default()); editing.set(true); }) { "Correct it" } }
+                            } else {
+                                view! {}
+                            })
+                        }
+                    }
+                }
+            } else {
+                view! {}
+            })
+        }
+    }
+}
+
+/// The callbacks the recorder calls, kept alive as long as the recording.
+type RecorderCallbacks = (Closure<dyn FnMut(web_sys::BlobEvent)>, Closure<dyn FnMut()>);
+
+/// How long a recording has run, counting only the time it was not paused.
+#[derive(Default)]
+struct Clock {
+    /// Milliseconds recorded before the current stretch.
+    banked: f64,
+    /// When the current stretch started (none while paused).
+    since: Option<f64>,
+}
+
+impl Clock {
+    fn total_ms(&self) -> f64 {
+        self.banked + self.since.map_or(0.0, |since| js_sys::Date::now() - since)
+    }
+}
+
+/// A recording under way.
+struct Recording {
+    recorder: web_sys::MediaRecorder,
+    stream: web_sys::MediaStream,
+    cancelled: Rc<RefCell<bool>>,
+    clock: Rc<RefCell<Clock>>,
+    _ticker: Interval,
+    _closures: RecorderCallbacks,
+}
+
+impl Recording {
+    fn pause(&self) -> bool {
+        let mut clock = self.clock.borrow_mut();
+        if clock.since.is_none() || self.recorder.pause().is_err() {
+            return false;
+        }
+        clock.banked = clock.total_ms();
+        clock.since = None;
+        true
+    }
+
+    fn resume(&self) -> bool {
+        let mut clock = self.clock.borrow_mut();
+        if clock.since.is_some() || self.recorder.resume().is_err() {
+            return false;
+        }
+        clock.since = Some(js_sys::Date::now());
+        true
+    }
+
+    fn stop(&self, cancel: bool) {
+        *self.cancelled.borrow_mut() = cancel;
+        let _ = self.recorder.stop();
+        for track in self.stream.get_tracks().iter() {
+            if let Ok(track) = track.dyn_into::<web_sys::MediaStreamTrack>() {
+                track.stop();
+            }
+        }
+    }
+}
+
+/// The recorder's state, shared between the composer's buttons. When the composer goes away (another conversation is
+/// opened, the thread is closed), the recording is thrown away and the microphone released.
+#[derive(Clone, Copy)]
+pub struct Recorder {
+    session: Signal<Option<Rc<Recording>>>,
+    /// Whether the microphone is being asked for (a second click then does nothing).
+    starting: Signal<bool>,
+    /// Seconds recorded so far (paused stretches not counted).
+    pub elapsed: Signal<f64>,
+    /// Whether the recording is paused.
+    pub paused: Signal<bool>,
+    /// Whether the recording was thrown away (or sent) while the microphone was still being asked for.
+    abandoned: Signal<bool>,
+}
+
+impl Recorder {
+    pub fn new() -> Self {
+        let recorder = Self {
+            session: create_signal(None),
+            starting: create_signal(false),
+            elapsed: create_signal(0.0),
+            paused: create_signal(false),
+            abandoned: create_signal(false),
+        };
+        let session = recorder.session;
+        on_cleanup(move || {
+            if session.is_alive()
+                && let Some(recording) = session.get_clone_untracked()
+            {
+                recording.stop(true);
+            }
+        });
+        recorder
+    }
+
+    /// Asks for the microphone and starts recording; `done` receives the recording and its length in milliseconds.
+    pub fn start(self, store: Store, done: impl Fn(web_sys::Blob, i64) + 'static) {
+        if self.starting.get_untracked() || self.session.with_untracked(Option::is_some) {
+            return;
+        }
+        self.starting.set(true);
+        self.elapsed.set(0.0);
+        self.paused.set(false);
+        self.abandoned.set(false);
+        spawn_local(async move {
+            let result = self.begin(done).await;
+            // The composer may be gone by now (the microphone prompt can take a while): then nothing is kept.
+            if !self.session.is_alive() {
+                if let Ok(recording) = result {
+                    recording.stop(true);
+                }
+                return;
+            }
+            self.starting.set(false);
+            match result {
+                // Discarded while the microphone was asked for: it stops at once, nothing recorded.
+                Ok(recording) if self.abandoned.get_untracked() => recording.stop(true),
+                Ok(recording) => {
+                    self.elapsed.set(0.0);
+                    self.paused.set(false);
+                    self.session.set(Some(Rc::new(recording)));
+                }
+                Err(_) => store.notice.set(Some(
+                    "The microphone is not available. Allow it for this site (it needs HTTPS) and try again.".into(),
+                )),
+            }
+        });
+    }
+
+    async fn begin(self, done: impl Fn(web_sys::Blob, i64) + 'static) -> Result<Recording, JsValue> {
+        let window = web_sys::window().ok_or(JsValue::NULL)?;
+        let devices = window.navigator().media_devices()?;
+        let constraints = web_sys::MediaStreamConstraints::new();
+        constraints.set_audio(&JsValue::TRUE);
+        let stream: web_sys::MediaStream =
+            JsFuture::from(devices.get_user_media_with_constraints(&constraints)?).await?.dyn_into()?;
+        let release = |stream: &web_sys::MediaStream| {
+            for track in stream.get_tracks().iter() {
+                if let Ok(track) = track.dyn_into::<web_sys::MediaStreamTrack>() {
+                    track.stop();
+                }
+            }
+        };
+        let recorder = match web_sys::MediaRecorder::new_with_media_stream(&stream) {
+            Ok(recorder) => recorder,
+            Err(e) => {
+                release(&stream);
+                return Err(e);
+            }
+        };
+        let chunks: Rc<RefCell<Vec<web_sys::Blob>>> = Rc::default();
+        let cancelled = Rc::new(RefCell::new(false));
+        let clock = Rc::new(RefCell::new(Clock { banked: 0.0, since: Some(js_sys::Date::now()) }));
+
+        let on_data = {
+            let chunks = Rc::clone(&chunks);
+            Closure::<dyn FnMut(web_sys::BlobEvent)>::new(move |e: web_sys::BlobEvent| {
+                if let Some(data) = e.data() {
+                    chunks.borrow_mut().push(data);
+                }
+            })
+        };
+        let on_stop = {
+            let chunks = Rc::clone(&chunks);
+            let cancelled = Rc::clone(&cancelled);
+            let clock = Rc::clone(&clock);
+            let recorder = recorder.clone();
+            let session = self.session;
+            Closure::<dyn FnMut()>::new(move || {
+                if session.is_alive() {
+                    // This closure belongs to the recording being cleared: it is dropped after it returns, not now.
+                    let finished = session.get_clone_untracked();
+                    session.set(None);
+                    spawn_local(async move { drop(finished) });
+                }
+                if *cancelled.borrow() {
+                    return;
+                }
+                let parts = js_sys::Array::new();
+                for chunk in chunks.borrow().iter() {
+                    parts.push(chunk);
+                }
+                // The type the browser chose, known once recording started (Chrome reports none before), else the
+                // recorded data's own, else WebM (what Chrome and Firefox record).
+                let mime = Some(recorder.mime_type())
+                    .filter(|m| !m.is_empty())
+                    .or_else(|| chunks.borrow().first().map(web_sys::Blob::type_).filter(|m| !m.is_empty()))
+                    .unwrap_or_else(|| "audio/webm".to_owned());
+                let options = web_sys::BlobPropertyBag::new();
+                options.set_type(&mime);
+                if let Ok(blob) = web_sys::Blob::new_with_blob_sequence_and_options(&parts, &options) {
+                    #[allow(clippy::cast_possible_truncation)]
+                    done(blob, clock.borrow().total_ms() as i64);
+                }
+            })
+        };
+        recorder.set_ondataavailable(Some(on_data.as_ref().unchecked_ref()));
+        recorder.set_onstop(Some(on_stop.as_ref().unchecked_ref()));
+        if let Err(e) = recorder.start() {
+            release(&stream);
+            return Err(e);
+        }
+        let elapsed = self.elapsed;
+        let ticking = Rc::clone(&clock);
+        let ticker = Interval::new(250, move || {
+            if elapsed.is_alive() {
+                elapsed.set(ticking.borrow().total_ms() / 1000.0);
+            }
+        });
+        Ok(Recording { recorder, stream, cancelled, clock, _ticker: ticker, _closures: (on_data, on_stop) })
+    }
+
+    /// Pauses the recording (the microphone stays open), or resumes it.
+    pub fn toggle_pause(&self) {
+        let Some(recording) = self.session.get_clone_untracked() else { return };
+        if self.paused.get_untracked() {
+            if recording.resume() {
+                self.paused.set(false);
+            }
+        } else if recording.pause() {
+            self.paused.set(true);
+        }
+    }
+
+    /// Whether a recording is starting (the microphone being asked for) or under way.
+    pub fn busy(&self) -> bool {
+        (self.starting.get() && !self.abandoned.get()) || self.session.with(Option::is_some)
+    }
+
+    /// Stops and sends (or, with `cancel`, throws the recording away). Before the recording has started (the
+    /// microphone still being asked for), there is nothing to send: it will not start.
+    pub fn stop(&self, cancel: bool) {
+        match self.session.get_clone_untracked() {
+            Some(recording) => recording.stop(cancel),
+            None if self.starting.get_untracked() => self.abandoned.set(true),
+            None => {}
+        }
+    }
+
+    pub fn elapsed_text(&self) -> String {
+        clock_text(self.elapsed.get())
+    }
+}

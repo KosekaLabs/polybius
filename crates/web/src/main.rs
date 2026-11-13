@@ -1,0 +1,32 @@
+//! The Polybius web client: a Sycamore app compiled to WebAssembly, installable as a PWA.
+
+mod api;
+mod app;
+mod appearance;
+mod approvals;
+mod attachments;
+mod channels;
+mod chat;
+mod code;
+mod composer;
+mod deploy;
+mod edit;
+mod icons;
+mod live;
+mod markdown;
+mod notes;
+mod notify;
+mod progress;
+mod pulls;
+mod resolve;
+mod review;
+mod settings;
+mod store;
+mod time;
+mod ui;
+mod welcome;
+
+fn main() {
+    appearance::register_service_worker();
+    sycamore::render(app::App);
+}

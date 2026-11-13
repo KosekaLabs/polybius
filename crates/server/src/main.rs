@@ -1,0 +1,472 @@
+//! The Polybius server: accounts, channels, direct conversations and threads behind an HTTP API, live events through a
+//! WebSocket, and the web client's build. The notes, whiteboards, voice and agents grow from here (see the project's
+//! Blueprint in the vault, `Polybius/Blueprint.md`).
+
+mod address;
+mod agents;
+mod announce;
+mod approvals;
+mod auth;
+mod backups;
+mod chat;
+mod cli;
+mod comments;
+mod conflicts;
+mod db;
+mod deploy;
+mod edits;
+mod error;
+mod files;
+mod folders;
+mod inbox;
+mod jobs;
+mod live;
+mod profile;
+mod pulls;
+mod push;
+mod repos;
+mod space;
+mod voice;
+mod work;
+
+use std::{env, path::PathBuf};
+
+use axum::http::{Extensions, HeaderMap, StatusCode, Version, header};
+use axum::{
+    Json, Router,
+    extract::DefaultBodyLimit,
+    routing::{delete, get, patch, post, put},
+};
+use mabe::{Context, Result};
+use polybius_protocol::Health;
+use tower_http::{compression::CompressionLayer, services::ServeDir, trace::TraceLayer};
+use tracing_subscriber::EnvFilter;
+
+use crate::{db::Db, live::Live};
+
+/// Where the server listens unless `POLYBIUS_ADDR` says otherwise.
+pub(crate) const DEFAULT_ADDR: &str = "127.0.0.1:3500";
+/// The web client's build (`trunk build` in `crates/web`), unless `POLYBIUS_WEB` says otherwise.
+const DEFAULT_WEB: &str = "crates/web/dist";
+/// The data folder (the database, the attachments, the project folders), unless `POLYBIUS_DATA` says otherwise.
+const DEFAULT_DATA: &str = "data";
+
+/// What every request shares.
+#[derive(Clone)]
+pub struct AppState {
+    pub db: Db,
+    /// The workspace's folder (`POLYBIUS_DATA`): its database at the top, everything else in folders beside it.
+    pub data: PathBuf,
+    pub live: Live,
+    /// Where attachments are kept, each named by its id.
+    pub files: PathBuf,
+    /// Where the conversations' project folders are kept, each named by its channel's id.
+    pub folders: PathBuf,
+    /// Where profile pictures are kept, each named by its owner's id.
+    pub avatars: PathBuf,
+    /// Where the space's fonts are kept, each named by its id.
+    pub fonts: PathBuf,
+    /// Git, and the hosted repositories (`repositories/` in the data folder).
+    pub git: std::sync::Arc<repos::Git>,
+    /// The key that signs notifications to people's devices (none if it could not be made: notifications are off).
+    pub push: Option<std::sync::Arc<push::Keys>>,
+    /// Whether the session cookie is marked `Secure` (served over HTTPS); `POLYBIUS_URL` starting with `https://`.
+    pub secure_cookies: bool,
+    /// The origin people open (`https://host:port`, from `POLYBIUS_URL`), accepted by the same-origin check.
+    pub public_origin: String,
+    /// Held while a change checks something and then writes (a channel's name is free, a thread still exists, a note
+    /// was not changed meanwhile), so two such changes never interleave. Reads never take it.
+    pub writes: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+
+/// Removes the temporary files an interrupted run left in the project folders (hidden `.*.part` files).
+fn remove_leftovers(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if path.is_dir() {
+            remove_leftovers(&path);
+        } else if name.starts_with('.') && name.ends_with(".part") {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// The origin (`scheme://host[:port]`) of a URL.
+fn origin_of(url: &str) -> String {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    format!("{}://{}", scheme.to_ascii_lowercase(), host.to_ascii_lowercase())
+}
+
+/// The policy for the app's own pages: no frames and no plugins, and images and media only from Polybius itself (and
+/// the data and blob URLs the app makes), so neither a whiteboard nor a message can load anything from another host.
+async fn page_policy(request: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let api = request.uri().path().starts_with("/api/");
+    let mut response = next.run(request).await;
+    if !api {
+        response.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            axum::http::HeaderValue::from_static(
+                "frame-src 'none'; object-src 'none'; img-src 'self' data: blob:; media-src 'self' data: blob:",
+            ),
+        );
+    }
+    response
+}
+
+/// Refuses requests that change something, and live connections, made by another site's page. The session cookie is
+/// `SameSite=Lax`, but other apps on the same host (another port) are the same site to a browser, so the `Origin`
+/// header a browser sends must name this app: its own host, or the address in `POLYBIUS_URL`.
+async fn same_origin(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let changes = !matches!(*request.method(), axum::http::Method::GET | axum::http::Method::HEAD);
+    let upgrade = request.headers().contains_key(header::UPGRADE);
+    // A change to the API comes from Polybius's own page, which says so in a header no form can send (a PDF's form, run
+    // by the browser's viewer on our origin, included).
+    if changes && request.uri().path().starts_with("/api/") && request.headers().get("x-polybius").is_none_or(|v| v != "1") {
+        let problem = polybius_protocol::Problem { error: "Polybius was updated: reload the page.".into() };
+        return (StatusCode::FORBIDDEN, Json(problem)).into_response();
+    }
+    if (changes || upgrade)
+        && let Some(origin) = request.headers().get(header::ORIGIN)
+    {
+        let origin = origin.to_str().unwrap_or_default().trim_end_matches('/').to_ascii_lowercase();
+        let host = request.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or_default().to_ascii_lowercase();
+        let own = origin.split_once("://").is_some_and(|(_, rest)| !host.is_empty() && rest == host);
+        if !own && origin != state.public_origin {
+            let problem = polybius_protocol::Problem { error: "This request did not come from Polybius itself.".into() };
+            return (StatusCode::FORBIDDEN, Json(problem)).into_response();
+        }
+    }
+    next.run(request).await
+}
+
+/// Whether a response is worth compressing: text, scripts, styles, WebAssembly, JSON and SVG, and only whole
+/// responses (a byte range must stay a byte range; audio, images and fonts are compressed already).
+fn worth_compressing(status: StatusCode, _: Version, headers: &HeaderMap, _: &Extensions) -> bool {
+    if status != StatusCode::OK {
+        return false;
+    }
+    let Some(kind) = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let kind = kind.split(';').next().unwrap_or_default().trim();
+    kind.starts_with("text/")
+        || matches!(kind, "application/javascript" | "application/wasm" | "application/json" | "image/svg+xml")
+}
+
+async fn health() -> Json<Health> {
+    Json(Health { version: env!("CARGO_PKG_VERSION").to_string() })
+}
+
+fn api() -> Router<AppState> {
+    Router::new()
+        .route("/health", get(health))
+        .route("/session", get(auth::me).post(auth::sign_in).delete(auth::sign_out))
+        .route("/users", post(auth::sign_up))
+        .route("/users/{id}/avatar", get(profile::avatar))
+        .route("/me", patch(profile::edit))
+        .route("/me/password", post(profile::change_password))
+        .route(
+            "/me/avatar",
+            put(profile::set_avatar).delete(profile::remove_avatar).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
+        .route("/invites", post(auth::invite))
+        .route("/push", get(push::key))
+        .route("/push/subscriptions", post(push::subscribe).delete(push::unsubscribe))
+        .route("/push/test", post(push::test))
+        .route("/workspace", get(chat::workspace))
+        .route("/space", patch(space::edit))
+        .route("/fonts", post(space::upload).layer(DefaultBodyLimit::max(16 * 1024 * 1024)))
+        .route("/fonts/{id}", get(space::serve).delete(space::remove))
+        .route("/channels", post(chat::create_channel))
+        .route("/channels/{id}", patch(chat::edit_channel))
+        .route("/channels/{id}/members", post(chat::invite_member))
+        .route("/channels/{id}/members/{user_id}", delete(chat::remove_member))
+        .route("/channels/{id}/repository", get(repos::view))
+        .route("/channels/{id}/repository/import", post(repos::import))
+        .route("/channels/{id}/repository/tree", get(repos::tree))
+        .route("/channels/{id}/repository/blob", get(repos::blob))
+        .route(
+            "/channels/{id}/repository/commits",
+            get(repos::commits).post(edits::commit).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .route("/channels/{id}/repository/blobs", post(edits::upload).layer(DefaultBodyLimit::max(repos::MAX_BLOB)))
+        .route("/channels/{id}/repository/commits/{rev}", get(repos::commit))
+        .route("/channels/{id}/repository/compare", get(repos::compare))
+        .route("/channels/{id}/pulls", get(pulls::list).post(pulls::create))
+        .route("/pulls/{id}", get(pulls::view).patch(pulls::edit))
+        .route("/pulls/{id}/reviews", post(pulls::review))
+        .route("/backups", get(backups::view).put(backups::edit).post(backups::backup_now))
+        .route("/address", get(address::view).put(address::edit))
+        .route("/deploy", get(deploy::view).put(deploy::edit).post(deploy::deploy_now))
+        .route("/deploy/rollback", post(deploy::rollback))
+        .route("/agent", get(agents::view).put(agents::edit))
+        .route("/agent/sign-in", post(agents::sign_in).delete(agents::cancel_sign_in))
+        .route("/agent/sign-in/code", post(agents::sign_in_code))
+        .route("/agent/sign-out", post(agents::sign_out))
+        .route("/agent/jobs", get(jobs::list))
+        .route("/agent/stop", post(jobs::stop))
+        .route("/agent/requests/{id}", post(approvals::decide))
+        .route("/pulls/{id}/merge", post(pulls::merge))
+        .route("/pulls/{id}/comments", get(comments::list))
+        .route("/pulls/{id}/conflicts", get(conflicts::list))
+        .route("/pulls/{id}/resolve", post(conflicts::resolve).layer(DefaultBodyLimit::max(32 * 1024 * 1024)))
+        .route("/channels/{id}/messages", get(chat::list_messages).post(chat::post_message))
+        .route("/directs", post(chat::open_direct))
+        .route("/messages/{id}", patch(chat::edit_message).delete(chat::delete_message))
+        .route("/messages/{id}/thread", get(chat::thread))
+        .route("/uploads", post(files::upload).layer(DefaultBodyLimit::max(files::MAX_UPLOAD)))
+        .route("/files/{id}", get(files::serve))
+        .route("/attachments/{id}", patch(files::edit_transcript))
+        .route("/channels/{id}/tree", get(folders::tree))
+        .route(
+            "/channels/{id}/note",
+            get(folders::read_note).put(folders::save_note).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route("/channels/{id}/folders", post(folders::create_folder))
+        .route("/channels/{id}/move", post(folders::move_entry))
+        .route("/channels/{id}/icon", put(folders::set_icon))
+        .route("/channels/{id}/entry", delete(folders::delete_entry))
+        .route(
+            "/channels/{id}/raw",
+            get(folders::raw).post(folders::upload_raw).layer(DefaultBodyLimit::max(files::MAX_UPLOAD)),
+        )
+        .route("/live", get(live::connect))
+}
+
+/// Where the web client is served from (`POLYBIUS_WEB`).
+pub(crate) fn web_folder() -> PathBuf {
+    PathBuf::from(env::var("POLYBIUS_WEB").unwrap_or_else(|_| DEFAULT_WEB.to_string()))
+}
+
+/// The workspace's folder: the one given, else `POLYBIUS_DATA`, else `data`.
+pub fn data_folder(given: Option<PathBuf>) -> PathBuf {
+    given.unwrap_or_else(|| PathBuf::from(env::var("POLYBIUS_DATA").unwrap_or_else(|_| DEFAULT_DATA.to_string())))
+}
+
+/// Held while a process uses a workspace (an exclusive lock on `.lock` in its folder): never two at once, the server
+/// and a command alike.
+pub struct WorkspaceLock(#[allow(dead_code)] std::fs::File);
+
+/// Takes the workspace's lock, or says who holds it.
+pub fn lock_workspace(data: &std::path::Path) -> Result<WorkspaceLock> {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(data.join(".lock"))
+        .context("Could not open the workspace's lock.")?;
+    // SAFETY: flock only reads the descriptor, which `file` keeps open for as long as the lock is held.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        mabe::bail!("Another Polybius is using the workspace in {} (the server, or a command): stop it first.", data.display());
+    }
+    Ok(WorkspaceLock(file))
+}
+
+/// Opens the workspace in `data`: its folders made, its database migrated, git found. What the server and the command
+/// line share; the caller holds the workspace's lock.
+pub async fn open_workspace(data: PathBuf) -> Result<AppState> {
+    address::own_address()?;
+    // Absolute, so the paths handed to other programs (the transcription command) work wherever they run.
+    let data = std::fs::canonicalize(&data).context(format!("Could not resolve the data folder {}.", data.display()))?;
+    let files = data.join("files");
+    let folders = data.join("folders");
+    let avatars = data.join("avatars");
+    let fonts = data.join("fonts");
+    for dir in [&files, &folders, &avatars, &fonts] {
+        std::fs::create_dir_all(dir).context(format!("Could not create the data folder {}.", dir.display()))?;
+    }
+    // The data folder ignores itself, so a workspace's data can never be committed by mistake when it lives inside a
+    // checkout of the repository (the default, `data`, does).
+    let ignore = data.join(".gitignore");
+    if !ignore.exists() {
+        std::fs::write(&ignore, "# Polybius's data: never committed.\n*\n")
+            .context("Could not write the data folder's .gitignore.")?;
+    }
+    for dir in [&files, &avatars, &fonts] {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().ends_with(".part") {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+    remove_leftovers(&folders);
+    let db_path = data.join("polybius.db").to_string_lossy().into_owned();
+    let db = Db::open(&db_path).await?;
+    // The address people open, with the port chosen (the origin checked against keeps the port the server started
+    // with; a page from another port passes as the server's own host).
+    let url = address::url_in(&db).await.context("Could not read the workspace's address.")?;
+    let push = match push::load_or_create(&data) {
+        Ok(keys) => Some(std::sync::Arc::new(keys)),
+        Err(e) => {
+            tracing::error!("Notifications are off: {e}");
+            None
+        }
+    };
+    let git = repos::Git::start(
+        PathBuf::from(env::var("POLYBIUS_GIT").unwrap_or_else(|_| "git".to_string())),
+        announce::root_in(&data),
+    )
+    .await;
+    let state = AppState {
+        db,
+        data: data.clone(),
+        git: std::sync::Arc::new(git),
+        live: Live::new(),
+        files,
+        folders,
+        avatars,
+        fonts,
+        push,
+        secure_cookies: url.starts_with("https://"),
+        public_origin: origin_of(&url),
+        writes: std::sync::Arc::default(),
+    };
+    // Every channel is a repository: those made before are made so, and their folders brought in.
+    repos::establish_all(&state).await.context("Could not make the channels' repositories.")?;
+    folders::bring_in_folders(&state).await;
+    // Drafts the server left when it stopped are committed now.
+    folders::flush_all_drafts(&state).await;
+    Ok(state)
+}
+
+/// Runs the server on the workspace in `data`: the API, the web client, the agents, the day's backups, and the
+/// command line's socket. It keeps serving when the port changes: the new port's listener comes in, and the old one
+/// stops taking connections (those open finish).
+pub async fn serve(data: PathBuf) -> Result<()> {
+    std::fs::create_dir_all(&data).context(format!("Could not create the data folder {}.", data.display()))?;
+    let _lock = lock_workspace(&data)?;
+    // (A version just deployed that already failed to start is rolled back here, before it opens the workspace.)
+    deploy::recover(&data);
+    let state = open_workspace(data.clone()).await?;
+    // The invite printed at the last start is withdrawn, and a new one printed while there is no account (those made
+    // with `polybius invite` stay).
+    auth::forget_startup_invite(&state.db).await.context("Could not withdraw the earlier invite.")?;
+    if auth::is_empty(&state.db).await.context("Could not count the accounts.")? {
+        let invite = auth::startup_invite(&state.db).await.context("Could not create the first invite.")?;
+        let url = address::url_in(&state.db).await.context("Could not read the workspace's address.")?;
+        tracing::info!("No account yet. Create the first one (the workspace's admin) at {url}/?invite={}", invite.token);
+    }
+    let addr = address::listen_address(&state.db).await.context("Could not read the workspace's port.")?;
+    let web = web_folder();
+    agents::ensure(&state).await;
+    approvals::expire_left(&state.db).await;
+    backups::schedule(state.clone());
+    agents::schedule(&state);
+    cli::listen(state.clone());
+    address::ensure_front(&state.db).await;
+
+    let app = Router::new()
+        .nest("/api", api())
+        .fallback_service(ServeDir::new(&web).append_index_html_on_directories(true))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), same_origin))
+        .layer(axum::middleware::from_fn(page_policy))
+        .layer(CompressionLayer::new().compress_when(worth_compressing))
+        .layer(TraceLayer::new_for_http())
+        .with_state(state.clone());
+
+    let first = tokio::net::TcpListener::bind(addr).await.context(format!("Could not listen on {addr}."))?;
+    deploy::started(&state);
+    tracing::info!("Polybius serving the web client from {}, data in {}", web.display(), state.data.display());
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        stop_signal().await;
+        let _ = stop.send(true);
+    });
+    let (listeners, mut incoming) = tokio::sync::mpsc::unbounded_channel();
+    address::serve_from(listeners);
+    let mut serving = Vec::new();
+    let mut retire: Option<tokio::sync::watch::Sender<bool>> = None;
+    let mut next = Some(first);
+    let mut until_stopped = stopped.clone();
+    loop {
+        if let Some(listener) = next.take() {
+            if let Some(old) = retire.take() {
+                let _ = old.send(true);
+            }
+            let (retiring, mut retired) = tokio::sync::watch::channel(false);
+            retire = Some(retiring);
+            if let Ok(at) = listener.local_addr() {
+                tracing::info!("Polybius listening on http://{at}");
+            }
+            let mut stopped = stopped.clone();
+            let app = app.clone();
+            serving.push(tokio::spawn(async move {
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(async move {
+                        tokio::select! {
+                            _ = stopped.wait_for(|s| *s) => {}
+                            _ = retired.wait_for(|r| *r) => {}
+                        }
+                    })
+                    .await
+            }));
+        }
+        tokio::select! {
+            Some(listener) = incoming.recv() => next = Some(listener),
+            _ = until_stopped.wait_for(|s| *s) => break,
+        }
+    }
+    for task in serving {
+        if let Ok(Err(e)) = task.await {
+            tracing::error!("The server stopped with an error: {e}");
+        }
+    }
+    // What is being written is committed before the server goes.
+    folders::flush_all_drafts(&state).await;
+    cli::forget_socket(&state);
+    Ok(())
+}
+
+/// Waits until the server is told to stop: from a terminal (Ctrl-C) or by the system (systemd sends SIGTERM).
+async fn stop_signal() {
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let terminated = async {
+        match terminate.as_mut() {
+            Some(signal) => {
+                signal.recv().await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        () = terminated => {}
+    }
+}
+
+// Mabe's entry point is synchronous, so the async runtime is built here rather than with `#[tokio::main]`.
+#[mabe::main]
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Claude Code's permission prompt tool, in the agent's container: nothing else of the server runs there.
+    if args.first().is_some_and(|a| a == "mcp-approve") {
+        return approvals::relay(args.get(1));
+    }
+    // The server says what it does; a command only what went wrong (it prints its own answer).
+    let serving = cli::serves(&args);
+    let quiet = if serving { "info,tower_http=info" } else { "warn" };
+    let logs = tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(quiet)))
+        .with_writer(std::io::stderr);
+    if serving {
+        logs.init();
+    } else {
+        logs.without_time().with_target(false).init();
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("Could not start the async runtime.")?
+        .block_on(cli::run(args))
+}

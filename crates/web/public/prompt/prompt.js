@@ -1,0 +1,1921 @@
+// The message box: a self-contained editor for writing a message, which the composer (composer.rs) mounts into an empty
+// element. Markdown is styled as it is typed while every character stays where it was written, so what is sent is what
+// is shown. Files sit inside the text as small pills, one character each. A + menu offers a file or a recording, and a
+// round button sends.
+//
+//   const box = window.polybiusPrompt.mount(host, {placeholder, labels, initial, onSubmit, onChange, onAttach, onFiles,
+//                                                  onRecord})
+//   box.insertFile(file)  box.updateFile(key, patch)  box.removeFile(key)  box.getContent()  box.setContent(content)
+//   box.clear()  box.focus()  box.setRecording({state, label})  box.setDisabled(flag)  box.destroy()
+//
+// Content is {text, files}: the text holds one U+FFFC OBJECT REPLACEMENT CHARACTER where each file sits, and `files`
+// lists the files' descriptions ({key, name, mime, size, kind, url, pending, …}) in the order of those characters.
+//
+// How it works: the browser types and deletes plain text in the editor itself, which keeps input methods, spelling and
+// phone keyboards working; after each change the box reads the text back, works out how it should look and replaces
+// what is on screen only if that differs. New lines, pastes, files and deletions that touch a file are done by the box,
+// on the text, which it then draws again. Its stylesheet (prompt.css) sits beside it and loads with the first box.
+
+const OBJECT = "￼"
+const STYLESHEET = new URL("prompt.css", import.meta.url).href
+const ICONS = new URL("../icons/solar/linear/", import.meta.url).href
+
+window.polybiusPrompt = {mount}
+
+const DEFAULT_LABELS = {more: "Add", attach: "File", record: "Record", send: "Send", pause: "Pause", resume: "Resume"}
+
+// Where a chip keeps the description of its file.
+const FILE = Symbol("file")
+
+// Plain-text editing, where the browser has it: no formatting can get in, whatever is pasted or dropped.
+const PLAIN_ONLY = (() => {
+	try {
+		const probe = document.createElement("div")
+		probe.contentEditable = "plaintext-only"
+		return probe.contentEditable === "plaintext-only"
+	} catch {
+		return false
+	}
+})()
+
+const coarsePointer = matchMedia("(pointer: coarse)")
+const isTouch = () => coarsePointer.matches
+
+// ====================================================================================================================
+// What every box on the page shares: the stylesheet, the internal clipboard and whether Ctrl or Cmd is held.
+// ====================================================================================================================
+
+let sheet = null
+
+function whenStyled(callback) {
+	if (!sheet) {
+		sheet = {done: false, waiting: []}
+		const link = document.createElement("link")
+		link.rel = "stylesheet"
+		link.href = STYLESHEET
+		const finish = () => {
+			if (sheet.done) return
+			sheet.done = true
+			for (const waiting of sheet.waiting.splice(0)) waiting()
+		}
+		link.addEventListener("load", finish)
+		link.addEventListener("error", finish)
+		document.head.append(link)
+	}
+	if (sheet.done) {
+		callback()
+		return () => {}
+	}
+	sheet.waiting.push(callback)
+	return () => {
+		const index = sheet.waiting.indexOf(callback)
+		if (index >= 0) sheet.waiting.splice(index, 1)
+	}
+}
+
+// What a box last copied: the plain text it gave the system clipboard, and the exact text with its files.
+let clipboard = null
+
+const boxes = new Set()
+let linksLive = false
+
+function setLinksLive(live) {
+	if (live === linksLive) return
+	linksLive = live
+	for (const box of boxes) box.showLinks(live)
+}
+
+const onModifierKey = (event) => setLinksLive(event.ctrlKey || event.metaKey)
+const onWindowBlur = () => setLinksLive(false)
+
+function watchModifiers(on) {
+	const method = on ? "addEventListener" : "removeEventListener"
+	window[method]("keydown", onModifierKey, true)
+	window[method]("keyup", onModifierKey, true)
+	window[method]("blur", onWindowBlur)
+	if (!on) linksLive = false
+}
+
+// ====================================================================================================================
+// Content.
+// ====================================================================================================================
+
+function copyFile(file) {
+	if (!file || typeof file !== "object") return {key: "", name: "", mime: "", size: 0, kind: "file", pending: false}
+	try {
+		return structuredClone(file)
+	} catch {
+		return JSON.parse(JSON.stringify(file))
+	}
+}
+
+// Content from the host, made consistent: LF line ends, one character per file, a character for every file.
+function normalise(content) {
+	const given = content && Array.isArray(content.files) ? content.files : []
+	const raw = content && typeof content.text === "string" ? content.text.replace(/\r\n?/g, "\n") : ""
+	let text = ""
+	const files = []
+	for (const char of raw) {
+		if (char !== OBJECT) text += char
+		else if (files.length < given.length) {
+			text += OBJECT
+			files.push(copyFile(given[files.length]))
+		}
+	}
+	while (files.length < given.length) {
+		text += OBJECT
+		files.push(copyFile(given[files.length]))
+	}
+	return {text, files}
+}
+
+function countObjects(text, from, to) {
+	let count = 0
+	for (let i = from; i < to; i++) if (text.charCodeAt(i) === 0xfffc) count++
+	return count
+}
+
+// The file's address, resolved against the page, or its name: what a chip becomes as plain text.
+function fileAsText(file) {
+	if (file && typeof file.url === "string" && file.url) {
+		try {
+			return new URL(file.url, location.href).href
+		} catch {
+			return file.url
+		}
+	}
+	return file && typeof file.name === "string" ? file.name : ""
+}
+
+function formatSize(size) {
+	if (typeof size !== "number" || !Number.isFinite(size) || size < 0) return ""
+	if (size >= 1048576) return `${(size / 1048576).toFixed(1)} MB`
+	if (size >= 1024) return `${Math.round(size / 1024)} KB`
+	return `${size} B`
+}
+
+function isImage(file) {
+	return (
+		file.kind === "image" ||
+		String(file.mime || "")
+			.toLowerCase()
+			.startsWith("image/")
+	)
+}
+
+function iconFor(file) {
+	const mime = String(file.mime || "").toLowerCase()
+	if (isImage(file)) return "gallery"
+	if (mime.startsWith("audio/")) return "file-audio"
+	if (mime.startsWith("video/")) return "file-video-camera"
+	if (/zip|compressed|x-tar|x-7z|x-rar|gzip/.test(mime)) return "file-zip"
+	if (/json|javascript|typescript|(^|[/+])xml\b|x-sh|wasm/.test(mime)) return "file-code"
+	if (mime.startsWith("text/") || /pdf|document|msword|rtf|opendocument/.test(mime)) return "file-text"
+	return "file"
+}
+
+// Where a link in the text leads: web and mail addresses as written, an address without a scheme on the web, any
+// other scheme nowhere.
+function linkTarget(address) {
+	if (!address) return null
+	const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(address)
+	if (!scheme) return `https://${address.replace(/^\/+/, "")}`
+	const name = scheme[1].toLowerCase()
+	return name === "http" || name === "https" || name === "mailto" ? address : null
+}
+
+// ====================================================================================================================
+// Markdown, as it is typed: what each line is, then what each part of a line is. Nothing is ever turned into HTML;
+// every character stays, the markers dimmed.
+// ====================================================================================================================
+
+const FENCE_OPEN = /^ *```/
+const FENCE_CLOSE = /^[ \t]*```[ \t]*$/
+const BARE_FENCE = /^ *```$/
+const BLANK = /^\s*$/
+const RULE = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/
+const HEADING = /^ {0,3}#{1,6}\s/
+const LIST = /^(\s*)([-*+•]|\d{1,9}[.)])(?=\s)/
+const QUOTE = /^(\s*)(> ?)/
+
+// What each line is: "open", "code" and "close" for a code block (one never closed runs to the end), then "blank",
+// "rule", "heading", "list", "quote" or "text".
+function classify(lines) {
+	const kinds = []
+	let inBlock = false
+	for (const line of lines) {
+		if (inBlock) {
+			if (FENCE_CLOSE.test(line)) {
+				kinds.push("close")
+				inBlock = false
+			} else kinds.push("code")
+		} else if (FENCE_OPEN.test(line)) {
+			kinds.push("open")
+			inBlock = true
+		} else if (BLANK.test(line)) kinds.push("blank")
+		else if (RULE.test(line)) kinds.push("rule")
+		else if (HEADING.test(line)) kinds.push("heading")
+		else if (LIST.test(line)) kinds.push("list")
+		else if (QUOTE.test(line)) kinds.push("quote")
+		else kinds.push("text")
+	}
+	return kinds
+}
+
+const ESCAPABLE = "\\`*_[]()#+-.!~>|@"
+const WORDISH = /[\p{L}\p{N}]/u
+const LINK = /\[([^\]\n]*)\]\(([^()\s￼]*)\)/y
+const BARE_URL = /https?:\/\/[^\s<>￼]+/y
+const MENTION = /@[\p{L}\p{N}_](?:[\p{L}\p{N}_.-]*[\p{L}\p{N}_])?/uy
+
+const span = (cls, kids, href) => ({tag: "span", cls, kids, href})
+const marker = (text) => span("pbx-mk", [text])
+const isWordish = (char) => char !== undefined && WORDISH.test(char)
+const isSpace = (char) => char === undefined || /\s/.test(char)
+
+// The end of the backtick-quoted code that starts at `at`, or -1.
+function codeEnd(text, at) {
+	const close = text.indexOf("`", at + 1)
+	return close > at + 1 ? close : -1
+}
+
+// Where emphasis opened by a run of `length` × `char` closes, or -1: the next run of the same length that does not follow
+// a space (for `_`, nor precedes a letter or digit), escapes and code skipped.
+function emphasisEnd(text, from, char, length) {
+	let at = from
+	while (at < text.length) {
+		const c = text[at]
+		if (c === "\\" && ESCAPABLE.includes(text[at + 1] ?? "\0")) {
+			at += 2
+			continue
+		}
+		if (c === "`") {
+			const end = codeEnd(text, at)
+			at = end < 0 ? at + 1 : end + 1
+			continue
+		}
+		if (c === char) {
+			let run = 1
+			while (text[at + run] === char) run++
+			if (run === length && !isSpace(text[at - 1]) && (char !== "_" || !isWordish(text[at + run]))) return at
+			at += run
+			continue
+		}
+		at++
+	}
+	return -1
+}
+
+const EMPHASIS = {"*": ["pbx-i", "pbx-b", "pbx-bi"], _: ["pbx-i", "pbx-b", "pbx-bi"], "~": [null, "pbx-s", null]}
+
+// A line's inline parts, as strings (plain text) and spans.
+function inline(text) {
+	const out = []
+	let plain = ""
+	const flush = () => {
+		if (plain) out.push(plain)
+		plain = ""
+	}
+	let at = 0
+	while (at < text.length) {
+		const c = text[at]
+
+		if (c === "\\" && at + 1 < text.length && ESCAPABLE.includes(text[at + 1])) {
+			flush()
+			out.push(marker("\\"))
+			plain += text[at + 1]
+			at += 2
+			continue
+		}
+
+		if (c === "`") {
+			const end = codeEnd(text, at)
+			if (end > 0) {
+				flush()
+				out.push(marker("`"), span("pbx-code", [text.slice(at + 1, end)]), marker("`"))
+				at = end + 1
+				continue
+			}
+		}
+
+		if (c === "[") {
+			LINK.lastIndex = at
+			const link = LINK.exec(text)
+			if (link) {
+				flush()
+				const [whole, label, address] = link
+				out.push(marker("["))
+				if (label) out.push(span("pbx-link", inline(label), address))
+				out.push(marker("]("))
+				if (address) out.push(span("pbx-addr", [address]))
+				out.push(marker(")"))
+				at += whole.length
+				continue
+			}
+		}
+
+		if (c === "h" && !isWordish(text[at - 1])) {
+			BARE_URL.lastIndex = at
+			const found = BARE_URL.exec(text)
+			if (found) {
+				let url = found[0]
+				while (/[.,;:!?'")\]]$/.test(url)) url = url.slice(0, -1)
+				if (url.length > url.indexOf("//") + 2) {
+					flush()
+					out.push(span("pbx-link", [url], url))
+					at += url.length
+					continue
+				}
+			}
+		}
+
+		if (c === "@" && !/[\p{L}\p{N}_@]/u.test(text[at - 1] ?? "")) {
+			MENTION.lastIndex = at
+			const mention = MENTION.exec(text)
+			if (mention) {
+				flush()
+				out.push(span("pbx-mention", [mention[0]]))
+				at += mention[0].length
+				continue
+			}
+		}
+
+		if (c === "*" || c === "_" || c === "~") {
+			let run = 1
+			while (text[at + run] === c) run++
+			const cls = EMPHASIS[c][run - 1]
+			const opens = cls && !isSpace(text[at + run]) && (c !== "_" || !isWordish(text[at - 1]))
+			const end = opens ? emphasisEnd(text, at + run, c, run) : -1
+			if (end > at + run) {
+				flush()
+				const fence = c.repeat(run)
+				out.push(marker(fence), span(cls, inline(text.slice(at + run, end))), marker(fence))
+				at = end + run
+				continue
+			}
+			plain += c.repeat(run)
+			at += run
+			continue
+		}
+
+		plain += c
+		at++
+	}
+	flush()
+	return out
+}
+
+// One line's parts, by its kind.
+function lineParts(line, kind, out) {
+	switch (kind) {
+		case "open":
+		case "close":
+			if (line) out.push(span("pbx-fence", [line]))
+			return
+		case "code":
+		case "blank":
+			if (line) out.push(line)
+			return
+		case "rule":
+			out.push(marker(line))
+			return
+		case "heading": {
+			const mark = HEADING.exec(line)[0]
+			out.push(marker(mark))
+			if (line.length > mark.length) out.push(span("pbx-h", inline(line.slice(mark.length))))
+			return
+		}
+		case "list": {
+			const [whole, indent, bullet] = LIST.exec(line)
+			if (indent) out.push(indent)
+			out.push(marker(bullet))
+			out.push(...inline(line.slice(whole.length)))
+			return
+		}
+		case "quote": {
+			const [whole, indent, mark] = QUOTE.exec(line)
+			const kids = []
+			if (indent) kids.push(indent)
+			kids.push(marker(mark))
+			kids.push(...inline(line.slice(whole.length)))
+			out.push(span("pbx-quote", kids))
+			return
+		}
+		default:
+			out.push(...inline(line))
+	}
+}
+
+// How content should look, as a tree of strings, spans, code blocks, chips ({chip: file}) and the empty last line
+// ({tail: true}). Lines are not blocks of their own: the text flows with its line feeds, and only a code block is one.
+function layoutOf(text, files) {
+	const lines = text.split("\n")
+	const kinds = classify(lines)
+	const top = []
+	let into = top
+	lines.forEach((line, index) => {
+		if (kinds[index] === "open") {
+			const block = {tag: "div", cls: "pbx-block", kids: []}
+			top.push(block)
+			into = block.kids
+		}
+		lineParts(line, kinds[index], into)
+		if (index < lines.length - 1) into.push("\n")
+		if (kinds[index] === "close") into = top
+	})
+	// A trailing line feed would show no line of its own: a marked <br> makes the empty last line.
+	if (lines.length > 1 && lines[lines.length - 1] === "") into.push({tail: true})
+	const queue = {files, next: 0}
+	return withChips(top, queue)
+}
+
+// The tree with each OBJECT character replaced by the chip of the next file.
+function withChips(nodes, queue) {
+	const out = []
+	for (const node of nodes) {
+		if (typeof node === "string") {
+			if (!node.includes(OBJECT)) {
+				out.push(node)
+				continue
+			}
+			node.split(OBJECT).forEach((piece, index) => {
+				if (index > 0) {
+					const file = queue.files[queue.next++]
+					if (file) out.push({chip: file})
+				}
+				if (piece) out.push(piece)
+			})
+		} else if (node.kids) out.push({...node, kids: withChips(node.kids, queue)})
+		else out.push(node)
+	}
+	return out
+}
+
+// A fingerprint of a tree, and the same of what is on screen: when they match, the screen is left alone.
+function treePrint(nodes) {
+	let out = ""
+	for (const node of nodes) {
+		if (typeof node === "string") out += node
+		else if (node.chip) out += "\u0001c"
+		else if (node.tail) out += "\u0001t"
+		else out += `\u0002${node.tag.toUpperCase()}.${node.cls}|${node.href ?? ""}\u0003${treePrint(node.kids)}\u0004`
+	}
+	return out
+}
+
+function domPrint(parent) {
+	let out = ""
+	for (let node = parent.firstChild; node; node = node.nextSibling) {
+		if (node.nodeType === Node.TEXT_NODE) out += node.data
+		else if (node.nodeType !== Node.ELEMENT_NODE) continue
+		else if (node.classList.contains("pbx-chip")) out += node[FILE] ? "\u0001c" : "\u0001?"
+		else if (node.tagName === "BR") out += node.hasAttribute("data-pbx-tail") ? "\u0001t" : "\u0001b"
+		else out += `\u0002${node.tagName}.${node.className}|${node.getAttribute("data-href") ?? ""}\u0003${domPrint(node)}\u0004`
+	}
+	return out
+}
+
+// ====================================================================================================================
+// Small pieces of DOM.
+// ====================================================================================================================
+
+function element(tag, cls) {
+	const node = document.createElement(tag)
+	if (cls) node.className = cls
+	return node
+}
+
+function icon(name) {
+	const node = element("span", "pbx-icon")
+	node.dataset.icon = name
+	node.style.setProperty("--pbx-i", `url("${ICONS}${name}.svg")`)
+	node.setAttribute("aria-hidden", "true")
+	return node
+}
+
+function roundButton(cls, label, iconName) {
+	const button = element("button", `pbx-round ${cls}`)
+	button.type = "button"
+	button.title = label
+	button.setAttribute("aria-label", label)
+	button.append(icon(iconName))
+	return button
+}
+
+function menuItem(label, iconName) {
+	const item = element("button", "pbx-item")
+	item.type = "button"
+	item.setAttribute("role", "menuitem")
+	item.title = label
+	item.setAttribute("aria-label", label)
+	const text = element("span")
+	text.textContent = label
+	item.append(icon(iconName), text)
+	return item
+}
+
+function makeChip(file) {
+	const chip = element("span", "pbx-chip")
+	chip.contentEditable = "false"
+	chip.setAttribute("role", "img")
+	const remove = element("span", "pbx-chip-x")
+	remove.setAttribute("aria-hidden", "true")
+	remove.append(icon("close"))
+	const char = element("span", "pbx-chip-char")
+	char.textContent = OBJECT
+	chip.append(element("span", "pbx-chip-face"), element("span", "pbx-chip-name"), remove, char)
+	drawChip(chip, file)
+	return chip
+}
+
+// Draws a chip for its file again, in place: picture or icon, name, tooltip, uploading look.
+function drawChip(chip, file) {
+	chip[FILE] = file
+	const [face, name] = chip.children
+	const label = typeof file.name === "string" ? file.name : ""
+	const size = formatSize(file.size)
+	chip.dataset.key = String(file.key ?? "")
+	chip.setAttribute("aria-label", label || "File")
+	chip.title = size ? `${label || "File"} · ${size}` : label
+	name.setAttribute("data-name", label)
+	chip.toggleAttribute("data-pending", !!file.pending)
+	if (file.pending) chip.setAttribute("aria-busy", "true")
+	else chip.removeAttribute("aria-busy")
+
+	const shown = face.firstElementChild
+	if (isImage(file) && typeof file.url === "string" && file.url) {
+		if (shown && shown.tagName === "IMG") {
+			if (shown.getAttribute("src") !== file.url) shown.src = file.url
+		} else {
+			const picture = element("img")
+			picture.alt = ""
+			picture.draggable = false
+			picture.src = file.url
+			face.replaceChildren(picture)
+		}
+	} else {
+		const name = iconFor(file)
+		if (!shown || shown.dataset.icon !== name) face.replaceChildren(icon(name))
+	}
+}
+
+// ====================================================================================================================
+// A blur that grows toward an edge, from stacked masked layers (the bands over the text's edges).
+// ====================================================================================================================
+
+function cssNumber(style, name, fallback) {
+	const value = parseFloat(style.getPropertyValue(name))
+	return Number.isFinite(value) ? value : fallback
+}
+
+function setPrefixed(node, property, value) {
+	node.style.setProperty(`-webkit-${property}`, value)
+	node.style.setProperty(property, value)
+}
+
+function paintRamp(band, state, direction, reach, style) {
+	if (reach === state.reach) return
+	state.reach = reach
+	const cap = cssNumber(style, "--blur-radius", 8)
+	const slope = cssNumber(style, "--blur-slope-tight", 0.2)
+	const step = cssNumber(style, "--blur-step-fine", 0.6)
+	const plan = []
+	let reached = 0
+	while (reach > 0 && slope > 0 && step > 0 && reached < cap) {
+		const from = reached / slope
+		if (from >= reach - 0.01) break
+		const target = Math.min(reached + step, cap)
+		plan.push({radius: Math.sqrt(target * target - reached * reached), from, to: target / slope})
+		reached = target
+	}
+	if (!state.tint) {
+		state.tint = element("div", "pbx-ramp pbx-ramp-tint")
+		band.append(state.tint)
+	}
+	while (state.layers.length < plan.length) {
+		const layer = element("div", "pbx-ramp")
+		band.insertBefore(layer, state.tint)
+		state.layers.push(layer)
+	}
+	state.layers.forEach((layer, index) => {
+		const part = plan[index]
+		layer.style.display = part ? "" : "none"
+		if (!part) return
+		setPrefixed(layer, "backdrop-filter", `blur(${part.radius.toFixed(3)}px)`)
+		setPrefixed(
+			layer,
+			"mask-image",
+			`linear-gradient(${direction}, transparent ${part.from.toFixed(2)}px, #000 ${part.to.toFixed(2)}px)`
+		)
+	})
+	setPrefixed(state.tint, "mask-image", `linear-gradient(${direction}, transparent 0px, #000 ${(cap / slope).toFixed(2)}px)`)
+}
+
+// ====================================================================================================================
+// A box.
+// ====================================================================================================================
+
+function mount(host, options) {
+	options = options && typeof options === "object" ? options : {}
+	const labels = {...DEFAULT_LABELS, ...(options.labels && typeof options.labels === "object" ? options.labels : {})}
+	const placeholderText = typeof options.placeholder === "string" ? options.placeholder : ""
+	const EDITABLE = PLAIN_ONLY ? "plaintext-only" : "true"
+
+	const notify = (name, ...args) => {
+		const callback = options[name]
+		if (typeof callback !== "function") return
+		try {
+			callback(...args)
+		} catch (error) {
+			console.error(error)
+		}
+	}
+
+	// ---- The parts -------------------------------------------------------------------------------------------------
+
+	const root = element("div", "pbx")
+	// Unseen (yet able to take focus) until its stylesheet is in.
+	root.style.opacity = "0"
+	const glass = element("div", "pbx-glass")
+	const editor = element("div", "pbx-editor")
+	const placeholder = element("div", "pbx-placeholder")
+	const bandTop = element("div", "pbx-band pbx-band-top")
+	const bandBottom = element("div", "pbx-band pbx-band-bottom")
+	const caret = element("div", "pbx-caret")
+	const more = roundButton("pbx-more", labels.more, "add")
+	const recording = element("button", "pbx-rec")
+	const recordingGlyph = element("span", "pbx-rec-glyph")
+	const recordingTime = element("span", "pbx-rec-time")
+	const send = roundButton("pbx-send", labels.send, "arrow-up")
+	const menu = element("div", "pbx-menu")
+	const attachItem = menuItem(labels.attach, "document")
+	const recordItem = menuItem(labels.record, "microphone")
+
+	placeholder.textContent = placeholderText
+	for (const decoration of [placeholder, bandTop, bandBottom, caret]) decoration.setAttribute("aria-hidden", "true")
+	more.setAttribute("aria-haspopup", "menu")
+	more.setAttribute("aria-expanded", "false")
+	recording.type = "button"
+	recording.hidden = true
+	recording.append(recordingGlyph, recordingTime)
+	send.setAttribute("aria-disabled", "true")
+	menu.setAttribute("role", "menu")
+	menu.hidden = true
+	menu.append(attachItem, recordItem)
+
+	editor.contentEditable = EDITABLE
+	editor.setAttribute("role", "textbox")
+	editor.setAttribute("aria-multiline", "true")
+	editor.setAttribute("aria-label", placeholderText || "Message")
+	editor.setAttribute("aria-placeholder", placeholderText)
+	editor.setAttribute("autocapitalize", "sentences")
+	editor.setAttribute("enterkeyhint", isTouch() ? "enter" : "send")
+	editor.spellcheck = true
+
+	root.append(glass, editor, placeholder, bandTop, bandBottom, caret, more, recording, send, menu)
+
+	// ---- State -----------------------------------------------------------------------------------------------------
+
+	let model = {text: "", files: []}
+	let history = []
+	let at = 0
+	let lastKind = null
+	let lastTime = 0
+	let remembered = null // the last selection in the editor, as character offsets {start, end, backward}
+	let composing = false
+	let disabled = false
+	let recordingState = "idle"
+	let menuOpen = false
+	let lifting = false
+	let liftTimer = 0
+	let pendingKind = null
+	let pendingBefore = null
+	let swallowEnter = false
+	let swallowTimer = 0
+	let lastPointer = "mouse"
+	let chipCache = new Map()
+	let destroyed = false
+
+	let caretFrame = 0
+	let caretFollow = false
+	let caretShown = false
+	let caretX = 0
+	let caretY = 0
+	let typingTimer = 0
+	let preferUpper = false // after End: a wrapped line's end, not the next line's start
+	let clickY = null // after a click: the line nearest to it
+	let breath = "a"
+
+	const bandStates = [
+		{band: bandTop, direction: "to top", layers: [], tint: null, reach: -1},
+		{band: bandBottom, direction: "to bottom", layers: [], tint: null, reach: -1},
+	]
+
+	const cleanups = []
+	const listen = (target, type, handler, capture = false) => {
+		target.addEventListener(type, handler, capture)
+		cleanups.push(() => target.removeEventListener(type, handler, capture))
+	}
+
+	const focused = () => document.activeElement === editor
+	const clamp = (value, low, high) => Math.min(Math.max(value, low), high)
+	const collapsed = (offset) => ({start: offset, end: offset, backward: false})
+	const atEnd = () => collapsed(model.text.length)
+
+	// ---- Reading the screen ----------------------------------------------------------------------------------------
+
+	// The editor's text and files as shown, and where each piece of it sits.
+	function scan() {
+		const items = []
+		const files = []
+		let text = ""
+		const visit = (parent) => {
+			for (let node = parent.firstChild; node; node = node.nextSibling) {
+				if (node.nodeType === Node.TEXT_NODE) {
+					const raw = node.data
+					// An OBJECT character outside a chip (dragged in, say) belongs to no file: it is dropped.
+					const kept = raw.includes(OBJECT) ? raw.split(OBJECT).join("") : raw
+					items.push({kind: "text", node, from: text.length, len: kept.length, raw})
+					text += kept
+				} else if (node.nodeType !== Node.ELEMENT_NODE) continue
+				else if (node.classList.contains("pbx-chip")) {
+					if (!node[FILE]) continue
+					items.push({kind: "chip", node, from: text.length, len: 1})
+					files.push(node[FILE])
+					text += OBJECT
+				} else if (node.tagName === "BR") {
+					if (node.hasAttribute("data-pbx-tail")) items.push({kind: "tail", node, from: text.length, len: 0})
+					else {
+						items.push({kind: "br", node, from: text.length, len: 1})
+						text += "\n"
+					}
+				} else {
+					// A block the browser made: it starts a line.
+					if (/^(DIV|P)$/.test(node.tagName) && !node.classList.contains("pbx-block") && text && !text.endsWith("\n")) {
+						items.push({kind: "break", node, from: text.length, len: 1})
+						text += "\n"
+					}
+					visit(node)
+				}
+			}
+		}
+		visit(editor)
+		// A line break the browser leaves at the very end holds an empty editor open; it is no line.
+		const last = items[items.length - 1]
+		if (last && last.kind === "br") {
+			last.kind = "tail"
+			last.len = 0
+			text = text.slice(0, -1)
+		}
+		return {text, files, items}
+	}
+
+	function rawIndex(raw, kept) {
+		if (!raw.includes(OBJECT)) return kept
+		let seen = 0
+		for (let i = 0; i < raw.length; i++) {
+			if (seen === kept) return i
+			if (raw[i] !== OBJECT) seen++
+		}
+		return raw.length
+	}
+
+	function keptLength(raw, offset) {
+		const part = raw.slice(0, offset)
+		return part.includes(OBJECT) ? part.split(OBJECT).join("").length : part.length
+	}
+
+	const before = (node) => ({node: node.parentNode, offset: Array.prototype.indexOf.call(node.parentNode.childNodes, node)})
+	const after = (node) => {
+		const point = before(node)
+		point.offset++
+		return point
+	}
+
+	// A DOM position as a character offset.
+	function offsetOf(state, node, offset) {
+		if (node !== editor && !editor.contains(node)) return state.text.length
+		const chip = (node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement)?.closest(".pbx-chip")
+		if (chip && editor.contains(chip)) {
+			const item = state.items.find((candidate) => candidate.node === chip)
+			if (item) return item.from + (node === chip && offset === 0 ? 0 : 1)
+		}
+		if (node.nodeType === Node.TEXT_NODE) {
+			const item = state.items.find((candidate) => candidate.node === node)
+			if (item) return item.from + keptLength(item.raw, offset)
+		}
+		const child = node.childNodes[offset] ?? null
+		if (child) {
+			for (const item of state.items) {
+				if (item.node === child || child.contains(item.node)) return item.from
+				if (child.compareDocumentPosition(item.node) & Node.DOCUMENT_POSITION_FOLLOWING) return item.from
+			}
+			return state.text.length
+		}
+		let end = null
+		for (const item of state.items) {
+			if (node.contains(item.node)) end = item.from + item.len
+			else if (node.compareDocumentPosition(item.node) & Node.DOCUMENT_POSITION_FOLLOWING) return end ?? item.from
+		}
+		return end ?? state.text.length
+	}
+
+	// A character offset as a DOM position: right after a line feed, at the start of the next line; never inside a chip.
+	function pointAt(state, offset) {
+		const afterBreak = offset > 0 && state.text[offset - 1] === "\n"
+		let chosen = null
+		for (const item of state.items) {
+			if (item.from > offset) break
+			let point = null
+			if (item.kind === "text") {
+				if (item.len > 0 && offset <= item.from + item.len)
+					point = {node: item.node, offset: rawIndex(item.raw, offset - item.from)}
+			} else if (item.kind === "tail") {
+				if (offset === item.from) point = before(item.node)
+			} else if (item.kind === "break") {
+				if (offset === item.from) point = before(item.node)
+				else if (offset === item.from + 1) point = {node: item.node, offset: 0}
+			} else if (offset === item.from) point = before(item.node)
+			else if (offset === item.from + 1) point = after(item.node)
+			if (!point) continue
+			if (!afterBreak) return point
+			chosen = point
+		}
+		return chosen ?? {node: editor, offset: offset === 0 ? 0 : editor.childNodes.length}
+	}
+
+	function selectionInEditor() {
+		const selection = getSelection()
+		if (!selection || !selection.rangeCount) return null
+		const {anchorNode, focusNode} = selection
+		if (!anchorNode || !focusNode) return null
+		if (!(anchorNode === editor || editor.contains(anchorNode)) || !(focusNode === editor || editor.contains(focusNode)))
+			return null
+		return selection
+	}
+
+	function readSelection(state = scan()) {
+		const selection = selectionInEditor()
+		if (!selection) return null
+		const anchor = offsetOf(state, selection.anchorNode, selection.anchorOffset)
+		const focus = offsetOf(state, selection.focusNode, selection.focusOffset)
+		return {start: Math.min(anchor, focus), end: Math.max(anchor, focus), backward: focus < anchor}
+	}
+
+	function writeSelection(range, state = scan()) {
+		const selection = getSelection()
+		if (!selection) return
+		const length = state.text.length
+		const anchor = pointAt(state, clamp(range.backward ? range.end : range.start, 0, length))
+		const focus = pointAt(state, clamp(range.backward ? range.start : range.end, 0, length))
+		try {
+			selection.setBaseAndExtent(anchor.node, anchor.offset, focus.node, focus.offset)
+		} catch {}
+	}
+
+	// What is written now, the word an input method is still composing included.
+	function current() {
+		if (!composing) return model
+		const state = scan()
+		return {text: state.text, files: state.files}
+	}
+
+	function adoptScreen() {
+		const state = scan()
+		model = {text: state.text, files: state.files}
+	}
+
+	// ---- Drawing ---------------------------------------------------------------------------------------------------
+
+	function build(nodes, parent, cache) {
+		let plain = ""
+		const flush = () => {
+			if (plain) parent.append(plain)
+			plain = ""
+		}
+		for (const node of nodes) {
+			if (typeof node === "string") {
+				plain += node
+				continue
+			}
+			flush()
+			if (node.chip) {
+				let chip = chipCache.get(node.chip)
+				if (!chip || cache.has(node.chip)) chip = makeChip(node.chip)
+				else drawChip(chip, node.chip)
+				cache.set(node.chip, chip)
+				parent.append(chip)
+			} else if (node.tail) {
+				const line = element("br")
+				line.setAttribute("data-pbx-tail", "")
+				parent.append(line)
+			} else {
+				const part = element(node.tag, node.cls)
+				if (node.href) part.setAttribute("data-href", node.href)
+				build(node.kids, part, cache)
+				parent.append(part)
+			}
+		}
+		flush()
+	}
+
+	// Draws the content. Unless `force`, the screen is replaced only when it would look different, which leaves the
+	// browser's caret, spelling marks and keyboard suggestions alone while typing inside a word. `range` is the selection
+	// to put back (by default the one there is).
+	function render(force, range) {
+		if (lifting) endLift()
+		const tree = layoutOf(model.text, model.files)
+		if (!force && treePrint(tree) === domPrint(editor)) {
+			refresh()
+			return
+		}
+		const hasFocus = focused()
+		const keep = range !== undefined ? range : hasFocus ? readSelection() : null
+		const fragment = document.createDocumentFragment()
+		const cache = new Map()
+		build(tree, fragment, cache)
+		chipCache = cache
+		editor.replaceChildren(fragment)
+		if (keep && hasFocus) writeSelection(keep)
+		refresh()
+	}
+
+	function refresh() {
+		placeholder.toggleAttribute("data-shown", editor.textContent.length === 0 && !lifting)
+		updateReady()
+		markSelectedChips()
+		scheduleCaret(false)
+	}
+
+	function canSend() {
+		return !disabled && current().text.trim() !== ""
+	}
+
+	function updateReady() {
+		const ready = canSend()
+		root.toggleAttribute("data-ready", ready)
+		send.setAttribute("aria-disabled", String(!ready))
+	}
+
+	function markSelectedChips() {
+		if (!editor.querySelector(".pbx-chip")) return
+		const state = scan()
+		const range = readSelection(state)
+		for (const item of state.items) {
+			if (item.kind !== "chip") continue
+			item.node.toggleAttribute("data-sel", !!range && item.from >= range.start && item.from < range.end)
+		}
+	}
+
+	function emit() {
+		notify("onChange", getContent())
+	}
+
+	// ---- History ---------------------------------------------------------------------------------------------------
+
+	function snapshot(before) {
+		const range = (focused() && readSelection()) || remembered || atEnd()
+		return {text: model.text, files: model.files.slice(), range, before: before ?? range}
+	}
+
+	function resetHistory() {
+		history = [{text: model.text, files: model.files.slice(), range: atEnd(), before: atEnd()}]
+		at = 0
+		lastKind = null
+	}
+
+	// Typing (or deleting) runs on as one step until a pause of 600 ms or another kind of edit; every other edit is a
+	// step of its own, and the first, empty state is never merged into.
+	function record(kind, before) {
+		const now = Date.now()
+		const entry = snapshot(before)
+		history.length = at + 1
+		if ((kind === "type" || kind === "delete") && kind === lastKind && now - lastTime < 600 && at > 0) {
+			entry.before = history[at].before
+			history[at] = entry
+		} else {
+			history.push(entry)
+			at = history.length - 1
+		}
+		lastKind = kind
+		lastTime = now
+	}
+
+	function restore(entry, range) {
+		lastKind = null
+		model = {text: entry.text, files: entry.files.slice()}
+		remembered = range
+		render(true, range)
+		emit()
+	}
+
+	function undo() {
+		if (disabled || at === 0) return
+		const undone = history[at]
+		at--
+		restore(history[at], undone.before)
+	}
+
+	function redo() {
+		if (disabled || at >= history.length - 1) return
+		at++
+		restore(history[at], history[at].range)
+	}
+
+	// ---- Editing ---------------------------------------------------------------------------------------------------
+
+	// Replaces [start, end) of the text with `text` and its files, as one edit of the given kind. `range` is where the
+	// selection goes after it: by default, right after what was put in.
+	function edit(start, end, text, files, kind, range) {
+		if (composing) adoptScreen()
+		const before = (focused() && !lifting && readSelection()) || remembered || collapsed(start)
+		const prior = model.text
+		start = clamp(start, 0, prior.length)
+		end = clamp(end, start, prior.length)
+		const nextFiles = model.files.slice()
+		nextFiles.splice(countObjects(prior, 0, start), countObjects(prior, start, end), ...files)
+		model = {text: prior.slice(0, start) + text + prior.slice(end), files: nextFiles}
+		const after = range ?? collapsed(start + text.length)
+		remembered = after
+		render(true, after)
+		record(kind, before)
+		if (kind === "paste" || kind === "newline") closeFence(prior)
+		emit()
+	}
+
+	// After the browser changed the text: take it in, draw it if it should look different, remember the step.
+	function takeIn(kind) {
+		const state = scan()
+		const range = readSelection(state)
+		const prior = model.text
+		const same =
+			state.text === prior &&
+			state.files.length === model.files.length &&
+			state.files.every((file, index) => file === model.files[index])
+		model = {text: state.text, files: state.files}
+		if (range) remembered = range
+		render(false, range || undefined)
+		if (same) return
+		record(kind, pendingBefore)
+		pendingBefore = null
+		if (kind === "type") closeFence(prior)
+		emit()
+	}
+
+	// A bare opening fence just made the last line, with the caret at the very end: the block gets its closing fence and
+	// an empty line below it, the caret staying after the opening backticks.
+	function closeFence(prior) {
+		const text = model.text
+		const lastLine = text.slice(text.lastIndexOf("\n") + 1)
+		if (!BARE_FENCE.test(lastLine) || lastLine === prior.slice(prior.lastIndexOf("\n") + 1)) return
+		const kinds = classify(text.split("\n"))
+		if (kinds[kinds.length - 1] !== "open") return
+		const range = focused() ? readSelection() : remembered
+		if (!range || range.start !== range.end || range.end !== text.length) return
+		const files = model.files.slice()
+		model = {text: `${text}\n\`\`\`\n`, files}
+		const caretRange = collapsed(text.length)
+		remembered = caretRange
+		render(true, caretRange)
+		record("fence", caretRange)
+	}
+
+	function selectionOrRemembered() {
+		return (!lifting && focused() && readSelection()) || remembered || atEnd()
+	}
+
+	function insertNewline() {
+		if (disabled) return
+		const range = selectionOrRemembered()
+		edit(range.start, range.end, "\n", [], "newline")
+	}
+
+	function insertPlain(text, kind) {
+		const clean = text.replace(/\r\n?/g, "\n").split(OBJECT).join("")
+		if (!clean) return
+		const range = selectionOrRemembered()
+		edit(range.start, range.end, clean, [], kind)
+	}
+
+	function removeChip(chip) {
+		const state = scan()
+		const item = state.items.find((candidate) => candidate.node === chip)
+		if (!item) return
+		const offset = item.from
+		// The caret keeps its place among the characters around it.
+		const shift = (value) => (value > offset ? value - 1 : value)
+		const range = (focused() && readSelection(state)) || remembered
+		const kept = range ? {start: shift(range.start), end: shift(range.end), backward: range.backward} : collapsed(offset)
+		edit(offset, offset + 1, "", [], "chip", kept)
+	}
+
+	// A deletion that would touch a chip is done here: a chip goes like one character.
+	function deleteWithChips(event, type) {
+		const state = scan()
+		const range = readSelection(state)
+		if (!range) return false
+		let start = range.start
+		let end = range.end
+		if (start === end) {
+			if (type === "deleteContentBackward" && state.text[start - 1] === OBJECT) start--
+			else if (type === "deleteContentForward" && state.text[end] === OBJECT) end++
+			else {
+				const target = event.getTargetRanges ? event.getTargetRanges()[0] : null
+				if (target) {
+					const a = offsetOf(state, target.startContainer, target.startOffset)
+					const b = offsetOf(state, target.endContainer, target.endOffset)
+					start = Math.min(a, b)
+					end = Math.max(a, b)
+				}
+			}
+		}
+		if (start === end || !state.text.slice(start, end).includes(OBJECT)) return false
+		event.preventDefault()
+		edit(start, end, "", [], "delete", collapsed(start))
+		return true
+	}
+
+	function caretInCode() {
+		const range = readSelection()
+		if (!range) return false
+		const text = current().text
+		const line = countLineFeeds(text, range.start)
+		const kind = classify(text.split("\n"))[line]
+		return kind === "open" || kind === "code"
+	}
+
+	function countLineFeeds(text, to) {
+		let count = 0
+		for (let i = 0; i < to; i++) if (text.charCodeAt(i) === 10) count++
+		return count
+	}
+
+	function submit() {
+		if (!canSend()) return
+		const {text, files} = current()
+		notify("onSubmit", {text: text.trim(), files: files.map(copyFile)})
+	}
+
+	// ---- Sending: the text lifts away ------------------------------------------------------------------------------
+
+	function endLift() {
+		if (!lifting) return
+		lifting = false
+		clearTimeout(liftTimer)
+		liftTimer = 0
+		editor.classList.remove("pbx-lifting")
+	}
+
+	// ---- The menu --------------------------------------------------------------------------------------------------
+
+	function openMenu() {
+		if (disabled || menuOpen) return
+		menuOpen = true
+		menu.hidden = false
+		root.setAttribute("data-menu", "")
+		more.setAttribute("aria-expanded", "true")
+		document.addEventListener("pointerdown", onOutsidePress, true)
+		document.addEventListener("keydown", onMenuKey, true)
+	}
+
+	function closeMenu() {
+		if (!menuOpen) return
+		menuOpen = false
+		menu.hidden = true
+		root.removeAttribute("data-menu")
+		more.setAttribute("aria-expanded", "false")
+		document.removeEventListener("pointerdown", onOutsidePress, true)
+		document.removeEventListener("keydown", onMenuKey, true)
+	}
+
+	function onOutsidePress(event) {
+		if (!menu.contains(event.target) && !more.contains(event.target)) closeMenu()
+	}
+
+	function onMenuKey(event) {
+		if (event.key === "Escape") {
+			closeMenu()
+			return
+		}
+		if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return
+		const items = [attachItem, recordItem]
+		const index = items.indexOf(document.activeElement)
+		if (index < 0 && document.activeElement !== more) return
+		event.preventDefault()
+		const next = event.key === "ArrowDown" ? (index + 1) % items.length : (index - 1 + items.length) % items.length
+		items[index < 0 ? (event.key === "ArrowDown" ? 0 : items.length - 1) : next].focus()
+	}
+
+	// ---- Chips: reveal on touch, remove ----------------------------------------------------------------------------
+
+	function hideRevealed() {
+		for (const chip of editor.querySelectorAll(".pbx-chip[data-reveal]")) chip.removeAttribute("data-reveal")
+	}
+
+	// ---- The caret, on devices with a mouse ------------------------------------------------------------------------
+
+	function scheduleCaret(follow) {
+		if (follow) caretFollow = true
+		if (caretFrame || destroyed) return
+		caretFrame = requestAnimationFrame(() => {
+			caretFrame = 0
+			const keep = caretFollow
+			caretFollow = false
+			placeCaret(keep)
+		})
+	}
+
+	function hideCaret() {
+		if (!caretShown) return
+		caretShown = false
+		caret.removeAttribute("data-shown")
+	}
+
+	function breatheAgain() {
+		breath = breath === "a" ? "b" : "a"
+		caret.setAttribute("data-breath", breath)
+	}
+
+	function markTyping() {
+		caret.setAttribute("data-typing", "")
+		clearTimeout(typingTimer)
+		typingTimer = setTimeout(() => {
+			caret.removeAttribute("data-typing")
+			breatheAgain()
+		}, 600)
+	}
+
+	// The box of the character at `index`, or null.
+	function charBox(state, index) {
+		for (const item of state.items) {
+			if (item.kind !== "text" || index < item.from || index >= item.from + item.len) continue
+			let start = rawIndex(item.raw, index - item.from)
+			let end = start + 1
+			const code = item.raw.charCodeAt(start)
+			if (code >= 0xd800 && code <= 0xdbff) end++
+			else if (code >= 0xdc00 && code <= 0xdfff && start > 0) start--
+			const range = document.createRange()
+			range.setStart(item.node, start)
+			range.setEnd(item.node, Math.min(end, item.raw.length))
+			const rects = range.getClientRects()
+			const box = rects[rects.length - 1]
+			return box && box.height > 0 ? box : null
+		}
+		return null
+	}
+
+	// Where the caret at `offset` shows: {x, top, height} in the viewport.
+	function caretSpot(state, offset) {
+		const text = state.text
+		const fontSize = parseFloat(getComputedStyle(editor).fontSize) || 16
+		const tall = 1.2 * fontSize
+		const previous = text[offset - 1]
+		const next = text[offset]
+
+		// Beside a chip: in the middle of its margin, centred on it.
+		if (previous === OBJECT || next === OBJECT) {
+			const from = previous === OBJECT ? offset - 1 : offset
+			const item = state.items.find((candidate) => candidate.kind === "chip" && candidate.from === from)
+			if (item) {
+				const box = item.node.getBoundingClientRect()
+				const margin = parseFloat(getComputedStyle(item.node).marginLeft) || 0
+				const x = previous === OBJECT ? box.right + margin / 2 : box.left - margin / 2
+				return {x, top: box.top + box.height / 2 - tall / 2, height: tall}
+			}
+		}
+
+		const left = previous !== undefined && previous !== "\n" ? charBox(state, offset - 1) : null
+		const right = next !== undefined && next !== "\n" ? charBox(state, offset) : null
+		if (left && right) {
+			const middle = (box) => box.top + box.height / 2
+			const sameLine = Math.abs(middle(left) - middle(right)) < Math.min(left.height, right.height) / 2
+			let upper = sameLine
+			if (!sameLine) {
+				// Where a line wraps, the offset ends one line and starts the next.
+				if (preferUpper) upper = true
+				else if (clickY !== null) upper = Math.abs(clickY - middle(left)) < Math.abs(clickY - middle(right))
+				else upper = false
+			}
+			return upper ? {x: left.right, top: left.top, height: left.height} : {x: right.left, top: right.top, height: right.height}
+		}
+		if (left) return {x: left.right, top: left.top, height: left.height}
+		if (right) return {x: right.left, top: right.top, height: right.height}
+
+		// An empty line: at its start, centred in it.
+		const point = pointAt(state, offset)
+		let box = null
+		try {
+			const range = document.createRange()
+			range.setStart(point.node, point.offset)
+			range.collapse(true)
+			box = Array.from(range.getClientRects()).find((rect) => rect.height > 0) ?? null
+		} catch {}
+		if (!box && point.node.nodeType === Node.ELEMENT_NODE) {
+			const following = point.node.childNodes[point.offset]
+			if (following && following.nodeName === "BR") box = following.getBoundingClientRect()
+		}
+		if (!box && next === "\n") box = charBox(state, offset)
+		if (box && box.height > 0) return {x: box.left, top: box.top + box.height / 2 - tall / 2, height: tall}
+
+		// The empty editor: the content box's top-left.
+		const view = editor.getBoundingClientRect()
+		const style = getComputedStyle(editor)
+		const lineHeight = parseFloat(style.lineHeight) || 1.5 * fontSize
+		const x = view.left + editor.clientLeft + parseFloat(style.paddingLeft)
+		const top = view.top + editor.clientTop + parseFloat(style.paddingTop) - editor.scrollTop
+		return {x, top: top + lineHeight / 2 - tall / 2, height: tall}
+	}
+
+	// Scrolls the text just enough that the caret is in full view, clear of the faded edges. Whether it scrolled.
+	function keepInView(spot) {
+		if (editor.scrollHeight <= editor.clientHeight) return false
+		const view = editor.getBoundingClientRect()
+		const edge = cssNumber(getComputedStyle(root), "--pbx-scroll-edge", 10)
+		let delta = 0
+		if (spot.top < view.top + edge) delta = spot.top - (view.top + edge)
+		else if (spot.top + spot.height > view.bottom - edge) delta = spot.top + spot.height - (view.bottom - edge)
+		if (Math.abs(delta) < 0.5) return false
+		const before = editor.scrollTop
+		editor.scrollTop += delta
+		return editor.scrollTop !== before
+	}
+
+	function placeCaret(follow) {
+		if (destroyed) return
+		if (isTouch() || lifting || !focused()) return hideCaret()
+		const selection = selectionInEditor()
+		if (!selection || !selection.isCollapsed) return hideCaret()
+		const state = scan()
+		const offset = offsetOf(state, selection.focusNode, selection.focusOffset)
+		let spot = caretSpot(state, offset)
+		if (follow && keepInView(spot)) spot = caretSpot(state, offset)
+		const view = editor.getBoundingClientRect()
+		if (spot.top < view.top - 1 || spot.top + spot.height > view.bottom + 1) return hideCaret()
+		const box = root.getBoundingClientRect()
+		const x = spot.x - box.left - 1
+		const y = spot.top - box.top
+		const glide = caretShown && Math.abs(x - caretX) <= 40 && Math.abs(y - caretY) <= 2
+		caret.style.transition = glide ? "transform 0.09s cubic-bezier(0.16, 1, 0.3, 1)" : "none"
+		caret.style.transform = `translate(${x}px, ${y}px)`
+		caret.style.height = `${spot.height}px`
+		if (!caretShown || x !== caretX || y !== caretY) breatheAgain()
+		caretX = x
+		caretY = y
+		if (!caretShown) {
+			caretShown = true
+			caret.setAttribute("data-shown", "")
+		}
+	}
+
+	// ---- Layout: the text's insets, the bands and the caret follow every change of size, in the same frame ---------
+
+	function layout() {
+		if (destroyed) return
+		const left = recording.hidden ? more.offsetWidth || 32 : recording.offsetWidth
+		const value = `${left}px`
+		if (root.style.getPropertyValue("--pbx-left") !== value) root.style.setProperty("--pbx-left", value)
+		const flat = editor.clientHeight === 0
+		const style = getComputedStyle(root)
+		for (const state of bandStates) {
+			state.band.hidden = flat
+			if (!flat) paintRamp(state.band, state, state.direction, state.band.offsetHeight, style)
+		}
+		placeCaret(false)
+	}
+
+	const sizes = new ResizeObserver(layout)
+	for (const watched of [root, editor, recording, more]) sizes.observe(watched)
+
+	// ---- Events: the editor ----------------------------------------------------------------------------------------
+
+	listen(editor, "keydown", (event) => {
+		if (event.key !== "End") preferUpper = false
+		clickY = null
+		if (!disabled) markTyping()
+		if (event.isComposing || event.keyCode === 229) {
+			// The Enter that ends a composition neither sends nor breaks the line.
+			if (event.key === "Enter") {
+				swallowEnter = true
+				clearTimeout(swallowTimer)
+				swallowTimer = setTimeout(() => (swallowEnter = false), 0)
+			}
+			return
+		}
+		const key = event.key
+		const command = (event.ctrlKey || event.metaKey) && !event.altKey
+		if (command) {
+			const letter = key.toLowerCase()
+			if (letter === "z") {
+				event.preventDefault()
+				if (event.shiftKey) redo()
+				else undo()
+				return
+			}
+			if (letter === "y") {
+				event.preventDefault()
+				redo()
+				return
+			}
+			if (letter === "b" || letter === "i" || letter === "u") {
+				event.preventDefault()
+				return
+			}
+		}
+		if (key === "Escape" && menuOpen) {
+			event.preventDefault()
+			closeMenu()
+			return
+		}
+		if (key === "Enter") {
+			if (disabled) return
+			event.preventDefault()
+			if (event.shiftKey || isTouch() || caretInCode()) insertNewline()
+			else submit()
+			return
+		}
+		if ((key === "Home" || key === "End") && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
+			if (key === "End") preferUpper = true
+			// Chrome sends Home and End on a line with a chip to the whole text's ends: such a line is done here.
+			const range = readSelection()
+			if (!range) return
+			const text = model.text
+			const offset = range.backward ? range.start : range.end
+			const start = text.lastIndexOf("\n", offset - 1) + 1
+			const lineFeed = text.indexOf("\n", offset)
+			const end = lineFeed < 0 ? text.length : lineFeed
+			if (!text.slice(start, end).includes(OBJECT)) return
+			event.preventDefault()
+			const target = collapsed(key === "Home" ? start : end)
+			writeSelection(target)
+			remembered = target
+			scheduleCaret(true)
+		}
+	})
+
+	listen(editor, "beforeinput", (event) => {
+		const type = event.inputType || ""
+		if (disabled) {
+			event.preventDefault()
+			return
+		}
+		if (type === "historyUndo" || type === "historyRedo") {
+			event.preventDefault()
+			if (type === "historyUndo") undo()
+			else redo()
+			return
+		}
+		if (type.startsWith("format") || type === "insertLink") {
+			event.preventDefault()
+			return
+		}
+		if (type === "insertParagraph" || type === "insertLineBreak") {
+			event.preventDefault()
+			if (!swallowEnter) insertNewline()
+			return
+		}
+		if (type === "insertFromPaste" || type === "insertFromPasteAsQuotation" || type === "insertFromYank") {
+			// The paste event does it.
+			event.preventDefault()
+			return
+		}
+		if (composing || event.isComposing) return
+		if (lifting) {
+			// Typing is refused while the sent text lifts away.
+			event.preventDefault()
+			return
+		}
+		if (type === "insertText" && event.data && /[\r\n]/.test(event.data)) {
+			event.preventDefault()
+			insertPlain(event.data, "paste")
+			return
+		}
+		if (type.startsWith("delete")) {
+			if (deleteWithChips(event, type)) return
+			pendingKind = "delete"
+		} else pendingKind = type === "insertText" ? "type" : "other"
+		pendingBefore = readSelection()
+	})
+
+	listen(editor, "input", (event) => {
+		if (lifting) return // whatever changed is dropped when the lift ends
+		if (composing || event.isComposing) {
+			placeholder.toggleAttribute("data-shown", editor.textContent.length === 0)
+			updateReady()
+			scheduleCaret(false)
+			return
+		}
+		const kind = pendingKind || "type"
+		pendingKind = null
+		takeIn(kind)
+	})
+
+	listen(editor, "compositionstart", () => {
+		composing = true
+		pendingBefore = readSelection()
+	})
+
+	listen(editor, "compositionend", () => {
+		composing = false
+		// Some browsers send the composition's last input after this event: the text is taken in once they are done.
+		setTimeout(() => {
+			if (!destroyed && !composing && !lifting) takeIn("type")
+		}, 0)
+	})
+
+	listen(editor, "paste", (event) => {
+		event.preventDefault()
+		if (disabled) return
+		const data = event.clipboardData
+		if (!data) return
+		const files = Array.from(data.files || [])
+		const plain = data.getData("text/plain") || ""
+		const html = Array.from(data.types || []).includes("text/html")
+		// Files copied in a file manager come with their names as text but no HTML; a spreadsheet's cells come with text,
+		// HTML and a picture of themselves, and are pasted as text.
+		if (files.length && (!plain.trim() || !html)) {
+			notify("onFiles", files)
+			return
+		}
+		if (clipboard && plain === clipboard.plain) {
+			const range = selectionOrRemembered()
+			edit(range.start, range.end, clipboard.text, clipboard.files.map(copyFile), "paste")
+			return
+		}
+		insertPlain(plain, "paste")
+	})
+
+	const copyOut = (event, cut) => {
+		const state = scan()
+		const range = readSelection(state)
+		if (!range || range.start === range.end) return
+		event.preventDefault()
+		const text = state.text.slice(range.start, range.end)
+		let index = countObjects(state.text, 0, range.start)
+		const files = []
+		let plain = ""
+		for (const char of text) {
+			if (char === OBJECT) {
+				const file = state.files[index++]
+				files.push(copyFile(file))
+				plain += fileAsText(file)
+			} else plain += char
+		}
+		event.clipboardData?.setData("text/plain", plain)
+		clipboard = {plain, text, files}
+		if (cut && !disabled) edit(range.start, range.end, "", [], "cut", collapsed(range.start))
+	}
+	listen(editor, "copy", (event) => copyOut(event, false))
+	listen(editor, "cut", (event) => copyOut(event, true))
+
+	listen(editor, "dragstart", (event) => {
+		// Chips would arrive as bare characters.
+		const state = scan()
+		const range = readSelection(state)
+		if (range && state.text.slice(range.start, range.end).includes(OBJECT)) event.preventDefault()
+	})
+
+	listen(editor, "pointerdown", (event) => {
+		lastPointer = event.pointerType || "mouse"
+		preferUpper = false
+		clickY = lastPointer === "mouse" ? event.clientY : null
+		const chip = event.target.closest?.(".pbx-chip")
+		if (!chip || !editor.contains(chip) || disabled) return
+		// The ×, and a tap on a chip, leave the caret (and a phone's keyboard) where they are.
+		if (lastPointer !== "mouse" || event.target.closest(".pbx-chip-x")) event.preventDefault()
+	})
+
+	listen(editor, "click", (event) => {
+		const link = event.target.closest?.(".pbx-link")
+		if (link && editor.contains(link) && (event.ctrlKey || event.metaKey)) {
+			event.preventDefault()
+			const target = linkTarget(link.getAttribute("data-href"))
+			if (target) window.open(target, "_blank", "noopener")
+			return
+		}
+		const chip = event.target.closest?.(".pbx-chip")
+		if (!chip || !editor.contains(chip) || disabled) return
+		if (lastPointer === "mouse") {
+			if (event.target.closest(".pbx-chip-x")) {
+				event.preventDefault()
+				removeChip(chip)
+			}
+		} else if (chip.hasAttribute("data-reveal")) removeChip(chip)
+		else {
+			hideRevealed()
+			chip.setAttribute("data-reveal", "")
+		}
+	})
+
+	listen(
+		document,
+		"pointerdown",
+		(event) => {
+			if (!event.target.closest?.(".pbx-chip[data-reveal]")) hideRevealed()
+		},
+		true
+	)
+
+	listen(editor, "focus", () => {
+		root.setAttribute("data-focus", "")
+		scheduleCaret(false)
+	})
+
+	listen(editor, "blur", () => {
+		root.removeAttribute("data-focus")
+		hideCaret()
+	})
+
+	listen(editor, "scroll", () => scheduleCaret(false))
+	listen(window, "resize", () => scheduleCaret(false))
+
+	listen(document, "selectionchange", () => {
+		if (destroyed) return
+		if (focused() && !composing && !lifting) {
+			const range = readSelection()
+			if (range) remembered = range
+		}
+		markSelectedChips()
+		scheduleCaret(true)
+	})
+
+	listen(coarsePointer, "change", () => editor.setAttribute("enterkeyhint", isTouch() ? "enter" : "send"))
+
+	// ---- Events: files dropped anywhere on the box -----------------------------------------------------------------
+
+	const carriesFiles = (event) => Array.from(event.dataTransfer?.types || []).includes("Files")
+
+	const onDragOver = (event) => {
+		if (!carriesFiles(event)) return
+		event.preventDefault()
+		event.dataTransfer.dropEffect = disabled ? "none" : "copy"
+	}
+	listen(root, "dragenter", onDragOver)
+	listen(root, "dragover", onDragOver)
+	listen(root, "drop", (event) => {
+		if (!carriesFiles(event)) return
+		event.preventDefault()
+		if (disabled) return
+		// Where the files were dropped in the text, there their chips go.
+		let point = null
+		if (document.caretPositionFromPoint) {
+			const position = document.caretPositionFromPoint(event.clientX, event.clientY)
+			if (position) point = {node: position.offsetNode, offset: position.offset}
+		} else if (document.caretRangeFromPoint) {
+			const range = document.caretRangeFromPoint(event.clientX, event.clientY)
+			if (range) point = {node: range.startContainer, offset: range.startOffset}
+		}
+		if (point && (point.node === editor || editor.contains(point.node)))
+			remembered = collapsed(offsetOf(scan(), point.node, point.offset))
+		notify("onFiles", Array.from(event.dataTransfer.files || []))
+	})
+
+	// ---- Events: the buttons and the menu, which never take the focus from the text --------------------------------
+
+	for (const control of [more, recording, send, menu]) {
+		listen(control, "pointerdown", (event) => event.preventDefault())
+		listen(control, "mousedown", (event) => event.preventDefault())
+	}
+	listen(more, "click", () => (menuOpen ? closeMenu() : openMenu()))
+	listen(send, "click", () => submit())
+	listen(recording, "click", () => {
+		if (!disabled) notify("onRecord")
+	})
+	listen(attachItem, "click", () => {
+		closeMenu()
+		notify("onAttach")
+	})
+	listen(recordItem, "click", () => {
+		closeMenu()
+		notify("onRecord")
+	})
+
+	// ---- The handle ------------------------------------------------------------------------------------------------
+
+	function getContent() {
+		const {text, files} = current()
+		return {text, files: files.map(copyFile)}
+	}
+
+	function setContent(content) {
+		if (destroyed) return
+		model = normalise(content)
+		remembered = null
+		resetHistory()
+		render(true, focused() ? atEnd() : null)
+	}
+
+	function insertFile(description) {
+		if (destroyed || !description || typeof description !== "object") return
+		if (composing) adoptScreen()
+		const file = copyFile(description)
+		const text = model.text
+		let offset = text.length
+		let insert = OBJECT
+		if (remembered) {
+			offset = clamp(remembered.end, 0, text.length)
+			const previous = text[offset - 1]
+			if (offset > 0 && previous !== OBJECT && !/\s/.test(previous)) insert = ` ${OBJECT}`
+		}
+		// On touch, focusing would raise the keyboard unasked.
+		if (!disabled && !isTouch() && !focused()) editor.focus({preventScroll: true})
+		edit(offset, offset, insert, [file], "file", collapsed(offset + insert.length))
+	}
+
+	function updateFile(key, patch) {
+		if (destroyed || !patch || typeof patch !== "object") return
+		key = String(key)
+		const targets = new Set()
+		const collect = (files) => {
+			for (const file of files) if (file && String(file.key) === key) targets.add(file)
+		}
+		collect(model.files)
+		for (const entry of history) collect(entry.files)
+		if (clipboard) collect(clipboard.files)
+		if (composing) collect(scan().files)
+		if (!targets.size) return
+		const shown = current().files.some((file) => targets.has(file))
+		for (const file of targets) Object.assign(file, copyFile(patch))
+		for (const chip of editor.querySelectorAll(".pbx-chip")) if (targets.has(chip[FILE])) drawChip(chip, chip[FILE])
+		if (shown) emit()
+	}
+
+	// The text and files without the file `key`, and how an offset moves with it.
+	function withoutFile(text, files, key) {
+		let kept = ""
+		const keptFiles = []
+		const removed = []
+		let index = 0
+		for (let i = 0; i < text.length; i++) {
+			const char = text[i]
+			if (char === OBJECT) {
+				const file = files[index++]
+				if (file && String(file.key) === key) {
+					removed.push(i)
+					continue
+				}
+				keptFiles.push(file)
+			}
+			kept += char
+		}
+		const move = (offset) => offset - removed.filter((position) => position < offset).length
+		const moveRange = (range) => range && {start: move(range.start), end: move(range.end), backward: range.backward}
+		return {text: kept, files: keptFiles, changed: removed.length > 0, moveRange}
+	}
+
+	function removeFile(key) {
+		if (destroyed) return
+		key = String(key)
+		// Out of every step too, so undo never brings it back; a step left doing nothing goes.
+		const steps = []
+		history.forEach((entry, index) => {
+			const result = withoutFile(entry.text, entry.files, key)
+			const step = result.changed
+				? {text: result.text, files: result.files, range: result.moveRange(entry.range), before: result.moveRange(entry.before)}
+				: entry
+			const previous = steps[steps.length - 1]
+			const same =
+				previous &&
+				previous.text === step.text &&
+				previous.files.length === step.files.length &&
+				previous.files.every((file, i) => file === step.files[i])
+			if (same) {
+				if (index <= at) at--
+			} else steps.push(step)
+		})
+		history = steps
+		at = clamp(at, 0, history.length - 1)
+		lastKind = null
+		if (clipboard && clipboard.files.some((file) => String(file.key) === key)) clipboard = null
+		if (composing) adoptScreen()
+		const result = withoutFile(model.text, model.files, key)
+		if (!result.changed) return
+		const range = focused() ? readSelection() : null
+		model = {text: result.text, files: result.files}
+		remembered = result.moveRange(remembered)
+		render(true, range ? result.moveRange(range) : null)
+		emit()
+	}
+
+	function clear() {
+		if (destroyed) return
+		const showing = !lifting && editor.firstChild !== null
+		model = {text: "", files: []}
+		remembered = null
+		resetHistory()
+		if (showing) {
+			lifting = true
+			hideCaret()
+			placeholder.removeAttribute("data-shown")
+			editor.classList.add("pbx-lifting")
+			liftTimer = setTimeout(() => {
+				liftTimer = 0
+				render(true, focused() ? collapsed(0) : null)
+			}, 170)
+		} else render(true, focused() ? collapsed(0) : null)
+		updateReady()
+	}
+
+	function focus() {
+		if (destroyed) return
+		editor.focus({preventScroll: true})
+		if (!focused()) return
+		const length = model.text.length
+		const range = remembered
+			? {start: clamp(remembered.start, 0, length), end: clamp(remembered.end, 0, length), backward: remembered.backward}
+			: atEnd()
+		writeSelection(range)
+		scheduleCaret(true)
+	}
+
+	function setRecording(update) {
+		if (destroyed) return
+		const state = update && (update.state === "recording" || update.state === "paused") ? update.state : "idle"
+		const label = update && update.label != null ? String(update.label) : ""
+		if (recordingTime.textContent !== label) recordingTime.textContent = label
+		if (state !== recordingState) {
+			recordingState = state
+			if (state === "idle") {
+				root.removeAttribute("data-rec")
+				recording.hidden = true
+				more.hidden = false
+			} else {
+				root.setAttribute("data-rec", state)
+				recording.hidden = false
+				more.hidden = true
+				closeMenu()
+				// The glyph changes with the state only, so the dot's pulse never starts over on a tick.
+				recordingGlyph.replaceChildren(state === "recording" ? element("span", "pbx-rec-dot") : icon("pause"))
+			}
+			layout()
+		}
+		const action = state === "recording" ? labels.pause : labels.resume
+		recording.title = action
+		recording.setAttribute("aria-label", label ? `${action} (${labels.record} ${label})` : action)
+	}
+
+	function setDisabled(flag) {
+		if (destroyed) return
+		flag = !!flag
+		if (flag !== disabled) {
+			disabled = flag
+			root.toggleAttribute("data-disabled", flag)
+			editor.contentEditable = flag ? "false" : EDITABLE
+			if (flag) editor.setAttribute("aria-disabled", "true")
+			else editor.removeAttribute("aria-disabled")
+			more.disabled = flag
+			send.disabled = flag
+			recording.disabled = flag
+			if (flag) {
+				closeMenu()
+				hideRevealed()
+			}
+		}
+		updateReady()
+	}
+
+	function destroy() {
+		if (destroyed) return
+		destroyed = true
+		closeMenu()
+		endLift()
+		cancelAnimationFrame(caretFrame)
+		clearTimeout(typingTimer)
+		clearTimeout(swallowTimer)
+		stopWaiting()
+		sizes.disconnect()
+		for (const cleanup of cleanups.splice(0)) cleanup()
+		root.remove()
+		boxes.delete(instance)
+		if (!boxes.size) watchModifiers(false)
+	}
+
+	// ---- Starting ----------------------------------------------------------------------------------------------------
+
+	const instance = {showLinks: (live) => root.toggleAttribute("data-linky", live)}
+	if (!boxes.size) watchModifiers(true)
+	boxes.add(instance)
+	instance.showLinks(linksLive)
+
+	model = normalise(options.initial)
+	resetHistory()
+	render(true, null)
+	host.append(root)
+	const stopWaiting = whenStyled(() => {
+		if (destroyed) return
+		root.style.removeProperty("opacity")
+		layout()
+	})
+
+	return {
+		insertFile,
+		updateFile,
+		removeFile,
+		getContent,
+		setContent,
+		clear,
+		focus,
+		setRecording,
+		setDisabled,
+		destroy,
+	}
+}

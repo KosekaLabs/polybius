@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = ["crates/protocol", "crates/server", "crates/web"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+authors = ["Amon Rayfa <amon@koseka.net>"]
+description = "One app for a team's conversations, notes and whiteboards, with its agents in the room."
+repository = "https://github.com/KosekaLabs/polybius"
+license = "Apache-2.0"
+readme = "README.md"
+publish = false
+
+[workspace.dependencies]
+mabe = { git = "https://github.com/AmonRayfa/mabe", branch = "v1", features = [
+  "structured",
+] }
+polybius-protocol = { path = "crates/protocol" }
+serde = { version = "1", features = ["derive"] }
+
+[profile.dev]
+opt-level = 0
+
+[profile.release]
+opt-level = 3
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html

@@ -1,0 +1,791 @@
+//! What the client knows: the signed-in person, the workspace, the conversation open and its messages, the thread open,
+//! the drafts being written. The `Store` is a bundle of signals shared through Sycamore's context, alive as long as the
+//! page; the views read it, the actions here change it, and the live events (`live.rs`) keep it current. Anything that
+//! must survive a view being closed (a draft, an upload finishing late) lives here, not in the view.
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    rc::Rc,
+};
+
+use gloo_timers::future::TimeoutFuture;
+use polybius_protocol::{
+    AgentJob, Attachment, Channel, ChannelKind, ConflictFile, Entry, Event, Id, Message, Resolved, Side, Space, Thread, User,
+    Workspace,
+};
+use sycamore::prelude::*;
+use wasm_bindgen_futures::spawn_local;
+
+use crate::api;
+
+const LAST_CHANNEL_KEY: &str = "polybius-channel";
+const SEEN_KEY: &str = "polybius-seen";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// Asking the server who is signed in (and retrying while it cannot be reached).
+    Loading,
+    SignedOut,
+    Ready,
+}
+
+/// What the main area shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Screen {
+    Chat,
+    Settings,
+}
+
+/// A dialog open over the app (drawn at the root: a pane of glass is the frame of anything fixed inside it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dialog {
+    /// Creating a channel.
+    NewChannel,
+    /// Starting a direct conversation.
+    NewDirect,
+    /// A channel's details: its name, topic and icon, its people, its folder.
+    Channel(Id),
+    /// The icon of a file or a folder of a conversation (the one in `icon_target`).
+    EntryIcon(Id),
+}
+
+/// What a conversation shows: its messages, or its files (its notes, and its repository's code, history and branches).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pane {
+    Chat,
+    Folder,
+}
+
+/// What the repository shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CodeView {
+    /// A folder (the top: empty).
+    Files {
+        path: String,
+    },
+    File {
+        path: String,
+    },
+    /// The history of the branch or tag shown.
+    History,
+    /// The repository's pull requests, one of them, or one being opened (from a branch, into another, if given).
+    Pulls,
+    Pull {
+        id: Id,
+    },
+    NewPull {
+        source: Option<String>,
+        target: Option<String>,
+    },
+    /// A file being changed on a branch, or written new (no path) in a folder.
+    Edit {
+        branch: String,
+        path: Option<String>,
+        folder: String,
+    },
+    Commit {
+        id: String,
+    },
+    /// A pull request's conflicts being resolved.
+    Resolve {
+        id: Id,
+    },
+}
+
+/// A comment on a line of a pull request's changes being written, kept while the person looks elsewhere: the changes it
+/// is written on (where the branches part, the branch's tip), its line (the file, the side, the number), and its text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewDraft {
+    pub changes: (String, String),
+    pub writing: Option<(String, Side, i64)>,
+    pub text: String,
+}
+
+/// What a conflict in a file is resolved with: one version's lines or the other's, both (the pull request's first), or
+/// lines written by the person.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PieceChoice {
+    Source,
+    Target,
+    Both,
+    Written(String),
+}
+
+/// How a file that conflicts is resolved so far: conflict by conflict (none: not yet), or the whole file kept as one of
+/// its versions, or deleted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileChoice {
+    Pieces(Vec<Option<PieceChoice>>),
+    Whole(Resolved),
+}
+
+/// What was chosen for a file that conflicts, kept while the person looks elsewhere: the file as it conflicted then (a
+/// choice is kept only where it still conflicts the same way), its choice, and the lines being written for some of its
+/// conflicts (by their number), not yet used.
+#[derive(Clone, Debug)]
+pub struct FileDraft {
+    pub file: Rc<ConflictFile>,
+    pub choice: Option<FileChoice>,
+    pub writing: BTreeMap<usize, String>,
+}
+
+/// What was chosen for a pull request's conflicts, by file.
+pub type ResolveDraft = HashMap<String, FileDraft>;
+
+/// A file being changed in a repository, kept while the person looks elsewhere: the commit it began on, its path (it
+/// may be renamed), its text, and the message written for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditDraft {
+    pub base: Option<String>,
+    pub path: String,
+    pub text: String,
+    /// Whether the file's lines end with a carriage return too (kept so).
+    pub crlf: bool,
+    pub message: String,
+}
+
+/// Which file a change is to: the conversation, the branch, and the file's path (`+folder` for a new one).
+pub type EditKey = (Id, String, String);
+
+/// Where a draft is written: a conversation, and the thread in it (or none).
+pub type DraftKey = (Id, Option<Id>);
+
+/// A message being written: its text and the files already uploaded for it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Draft {
+    pub text: String,
+    pub pending: Vec<Attachment>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Store {
+    pub phase: Signal<Phase>,
+    pub screen: Signal<Screen>,
+    pub me: Signal<Option<User>>,
+    pub users: Signal<Vec<User>>,
+    pub channels: Signal<Vec<Channel>>,
+    /// The space: its name and its fonts.
+    pub space: Signal<Space>,
+    /// The dialog open over the app, if any.
+    pub dialog: Signal<Option<Dialog>>,
+    /// The conversation open.
+    pub current: Signal<Option<Id>>,
+    /// Its messages (not the replies in threads), oldest first.
+    pub messages: Signal<Vec<Message>>,
+    /// Whether older messages may exist before the first one loaded.
+    pub more_before: Signal<bool>,
+    /// Whether a page of older messages is being loaded.
+    loading_older: Signal<bool>,
+    /// The thread open beside the conversation.
+    pub thread: Signal<Option<Thread>>,
+    /// Conversations with messages posted since they were last open.
+    pub unread: Signal<HashSet<Id>>,
+    /// The latest message seen in each conversation (kept on this device), to tell what is unread after a reload.
+    seen: Signal<HashMap<Id, Id>>,
+    /// Whether the live connection is up.
+    pub online: Signal<bool>,
+    /// A problem to show the person, until they dismiss it.
+    pub notice: Signal<Option<String>>,
+    /// The sidebar, on a phone: shown over the conversation, or hidden.
+    pub sidebar_open: Signal<bool>,
+    /// The conversation's messages, or its project folder.
+    pub pane: Signal<Pane>,
+    /// The project folder's entries.
+    pub tree: Signal<Vec<Entry>>,
+    /// The note, whiteboard or file open in the project folder.
+    pub open_path: Signal<Option<String>>,
+    /// Whether the Files pane shows the repository (`code`: a code file, the history, the branches, a commit) rather
+    /// than the note open.
+    pub files_repo: Signal<bool>,
+    /// Whether the note open has changes not yet saved (it saves a second after the last keystroke).
+    pub note_dirty: Signal<bool>,
+    /// What the repository shows, and at which branch or tag (none: its default branch).
+    pub code: Signal<CodeView>,
+    pub code_rev: Signal<Option<String>>,
+    /// Where a commit was opened from, to go back there.
+    pub code_return: Signal<Option<CodeView>>,
+    /// Counts the pushes to the open conversation's repository, so what shows it is read again.
+    pub code_version: Signal<u32>,
+    /// Changes to repositories' files not yet committed.
+    pub code_drafts: Signal<HashMap<EditKey, EditDraft>>,
+    /// Counts the changes to comments on lines of pull requests' changes, so the pull request shown reads them again.
+    pub comments_version: Signal<u32>,
+    /// A comment on a line to show in its pull request's changes, asked for from its thread.
+    pub code_focus: Signal<Option<Id>>,
+    /// The comments on lines being written, by pull request.
+    pub review_drafts: Signal<HashMap<Id, ReviewDraft>>,
+    /// What was chosen for each pull request's conflicts.
+    pub resolve_drafts: Signal<HashMap<Id, ResolveDraft>>,
+    /// The last change announced in a project folder: the channel and the path.
+    pub folder_changed: Signal<Option<(Id, String)>>,
+    /// The last note or whiteboard whose text someone saved: the conversation and the path (the list of files is the
+    /// same).
+    pub note_saved: Signal<Option<(Id, String)>>,
+    /// The file or folder whose icon is being chosen.
+    pub icon_target: Signal<Option<String>>,
+    /// The drafts, by conversation and thread, so switching away and back loses nothing.
+    pub drafts: Signal<HashMap<DraftKey, Draft>>,
+    /// The agents working on an answer: the conversation, the thread (if any) and the agent.
+    pub thinking: Signal<Vec<(Id, Option<Id>, Id)>>,
+    /// How the agents' pieces of work under way go: what each is doing now, since when, and who asked.
+    pub jobs: Signal<Vec<AgentJob>>,
+    /// Which live connection is current: each sign-in starts a new one, and an older one stops.
+    pub live_generation: Signal<u32>,
+}
+
+const PAGE: usize = 50;
+
+fn storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.local_storage().ok().flatten()
+}
+
+fn remembered_seen() -> HashMap<Id, Id> {
+    storage()
+        .and_then(|s| s.get_item(SEEN_KEY).ok().flatten())
+        .and_then(|text| serde_json::from_str::<Vec<(Id, Id)>>(&text).ok())
+        .map(|pairs| pairs.into_iter().collect())
+        .unwrap_or_default()
+}
+
+/// Messages merged by id, oldest first: what was loaded, and what arrived live meanwhile.
+fn merge(mut into: Vec<Message>, more: impl IntoIterator<Item = Message>) -> Vec<Message> {
+    for message in more {
+        match into.iter_mut().find(|m| m.id == message.id) {
+            Some(existing) => *existing = message,
+            None => into.push(message),
+        }
+    }
+    into.sort_by_key(|m| m.id);
+    into
+}
+
+impl Store {
+    pub fn new() -> Self {
+        Self {
+            phase: create_signal(Phase::Loading),
+            screen: create_signal(Screen::Chat),
+            me: create_signal(None),
+            users: create_signal(Vec::new()),
+            channels: create_signal(Vec::new()),
+            space: create_signal(Space::default()),
+            dialog: create_signal(None),
+            current: create_signal(None),
+            messages: create_signal(Vec::new()),
+            more_before: create_signal(false),
+            loading_older: create_signal(false),
+            thread: create_signal(None),
+            unread: create_signal(HashSet::new()),
+            seen: create_signal(remembered_seen()),
+            online: create_signal(false),
+            notice: create_signal(None),
+            sidebar_open: create_signal(false),
+            pane: create_signal(Pane::Chat),
+            tree: create_signal(Vec::new()),
+            open_path: create_signal(None),
+            files_repo: create_signal(false),
+            note_dirty: create_signal(false),
+            folder_changed: create_signal(None),
+            icon_target: create_signal(None),
+            note_saved: create_signal(None),
+            code: create_signal(CodeView::Files { path: String::new() }),
+            code_rev: create_signal(None),
+            code_return: create_signal(None),
+            code_version: create_signal(0),
+            code_drafts: create_signal(HashMap::new()),
+            comments_version: create_signal(0),
+            code_focus: create_signal(None),
+            review_drafts: create_signal(HashMap::new()),
+            resolve_drafts: create_signal(HashMap::new()),
+            drafts: create_signal(HashMap::new()),
+            live_generation: create_signal(0),
+            thinking: create_signal(Vec::new()),
+            jobs: create_signal(Vec::new()),
+        }
+    }
+
+    pub fn me_id(&self) -> Id {
+        self.me.with(|me| me.as_ref().map_or(0, |u| u.id))
+    }
+
+    pub fn user(&self, id: Id) -> Option<User> {
+        self.users.with(|users| users.iter().find(|u| u.id == id).cloned())
+    }
+
+    pub fn channel(&self, id: Id) -> Option<Channel> {
+        self.channels.with(|channels| channels.iter().find(|c| c.id == id).cloned())
+    }
+
+    /// How a conversation is called: its name for a channel, the other person's name for a direct one.
+    pub fn title(&self, channel: &Channel) -> String {
+        match channel.kind {
+            ChannelKind::Channel => channel.name.clone(),
+            ChannelKind::Direct => {
+                let me = self.me_id();
+                let others: Vec<String> = channel
+                    .members
+                    .iter()
+                    .filter(|id| **id != me)
+                    .filter_map(|id| self.user(*id).map(|u| u.display_name))
+                    .collect();
+                if others.is_empty() {
+                    self.me.with(|me| me.as_ref().map(|u| format!("{} (you)", u.display_name)).unwrap_or_default())
+                } else {
+                    others.join(", ")
+                }
+            }
+        }
+    }
+
+    /// The other person in a direct conversation (none for notes to self).
+    pub fn other_member(&self, channel: &Channel) -> Option<Id> {
+        let me = self.me_id();
+        channel.members.iter().copied().find(|id| *id != me)
+    }
+
+    /// Whether the person signed in is an admin.
+    pub fn is_admin(&self) -> bool {
+        self.me.with(|me| me.as_ref().is_some_and(|u| u.is_admin))
+    }
+
+    /// Shows a problem. A 401 means the session ended (signed out elsewhere, or expired): back to the sign-in screen.
+    pub fn fail(&self, error: api::ApiError) {
+        if error.status == 401 && self.phase.get_untracked() == Phase::Ready {
+            self.phase.set(Phase::SignedOut);
+            self.notice.set(Some("Your session ended. Sign in again.".into()));
+            return;
+        }
+        self.notice.set(Some(error.message));
+    }
+
+    /// Asks the server who is signed in, and loads the workspace if someone is. While the server cannot be reached (a
+    /// restart, a phone still reconnecting to the network), it keeps trying, waiting longer each time.
+    pub fn start(self) {
+        spawn_local(async move {
+            let mut delay = 1_000;
+            loop {
+                match api::get::<Workspace>("/api/workspace").await {
+                    Ok(workspace) => {
+                        self.notice.set(None);
+                        self.take(workspace, true);
+                        self.phase.set(Phase::Ready);
+                        crate::live::connect(self);
+                        // This device's notifications follow whoever signed in on it.
+                        spawn_local(crate::notify::sync());
+                        return;
+                    }
+                    Err(e) if e.status == 401 => {
+                        self.phase.set(Phase::SignedOut);
+                        return;
+                    }
+                    Err(e) => {
+                        self.notice.set(Some(e.message));
+                        TimeoutFuture::new(delay).await;
+                        delay = (delay * 2).min(15_000);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Takes in a freshly loaded workspace. At the start it opens the conversation remembered on this device (or the
+    /// first one joined); after a reconnection it keeps what is open and only refreshes it.
+    fn take(&self, workspace: Workspace, initial: bool) {
+        let me = workspace.me.id;
+        self.me.set(Some(workspace.me));
+        self.users.set(workspace.users);
+        let mut channels = workspace.channels;
+        channels.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
+        self.channels.set(channels);
+        crate::appearance::apply_font(&workspace.space);
+        self.space.set(workspace.space);
+        self.mark_unread_from_seen();
+        if !initial && let Some(id) = self.current.get_untracked().filter(|id| self.channel(*id).is_some()) {
+            self.refresh_conversation(id);
+            return;
+        }
+        // A tapped notification opened the app on its conversation (and thread); else the one open last time here.
+        let notified = crate::notify::opened_from_address().filter(|(id, _)| self.channel(*id).is_some());
+        let remembered =
+            storage().and_then(|s| s.get_item(LAST_CHANNEL_KEY).ok().flatten()).and_then(|id| id.parse::<Id>().ok());
+        let open = notified
+            .map(|(id, _)| id)
+            .or_else(|| remembered.filter(|id| self.channel(*id).is_some()))
+            .or_else(|| self.channels.with(|cs| cs.iter().find(|c| c.members.contains(&me)).or(cs.first()).map(|c| c.id)));
+        if let Some(id) = open {
+            self.open(id);
+            if let Some((_, Some(thread))) = notified {
+                self.open_thread(thread);
+            }
+        }
+    }
+
+    /// Marks unread every conversation whose latest message is newer than the one last seen here. On a device that has
+    /// seen nothing yet, everything starts as seen (so it does not show everything as unread); on one that has, a
+    /// conversation it never saw (a direct message opened by someone else meanwhile) is unread.
+    fn mark_unread_from_seen(&self) {
+        let current = self.current.get_untracked();
+        let fresh_device = self.seen.with_untracked(HashMap::is_empty);
+        let latest: Vec<(Id, Id)> =
+            self.channels.with_untracked(|cs| cs.iter().filter_map(|c| c.last_message_id.map(|last| (c.id, last))).collect());
+        let mut newly_unread = Vec::new();
+        self.seen.update(|seen| {
+            for (channel, last) in latest {
+                match seen.get(&channel) {
+                    Some(seen_id) if *seen_id >= last => {}
+                    Some(_) if Some(channel) != current => newly_unread.push(channel),
+                    Some(_) => {
+                        seen.insert(channel, last);
+                    }
+                    None if fresh_device || Some(channel) == current => {
+                        seen.insert(channel, last);
+                    }
+                    None => newly_unread.push(channel),
+                }
+            }
+        });
+        self.save_seen();
+        if !newly_unread.is_empty() {
+            self.unread.update(|u| u.extend(newly_unread));
+        }
+    }
+
+    /// Records that the messages of `channel` up to `message` were seen.
+    fn mark_seen(&self, channel: Id, message: Id) {
+        let mut changed = false;
+        self.seen.update(|seen| {
+            if seen.get(&channel).is_none_or(|old| *old < message) {
+                seen.insert(channel, message);
+                changed = true;
+            }
+        });
+        if changed {
+            self.save_seen();
+        }
+    }
+
+    fn save_seen(&self) {
+        let pairs: Vec<(Id, Id)> = self.seen.with_untracked(|s| s.iter().map(|(k, v)| (*k, *v)).collect());
+        if let (Some(s), Ok(text)) = (storage(), serde_json::to_string(&pairs)) {
+            let _ = s.set_item(SEEN_KEY, &text);
+        }
+    }
+
+    /// Reloads everything after the live connection came back, in case events were missed, without moving the person
+    /// away from what they have open.
+    pub async fn reload(self) {
+        // An event saying an agent finished may have been missed while the connection was down: the indicator goes
+        // rather than stay on for good (the answer itself arrives with the messages).
+        self.thinking.set(Vec::new());
+        self.jobs.set(Vec::new());
+        match api::get::<Workspace>("/api/workspace").await {
+            Ok(workspace) => {
+                self.take(workspace, false);
+                if let Some(root) = self.thread.with_untracked(|t| t.as_ref().map(|t| t.root.id)) {
+                    self.open_thread(root);
+                }
+            }
+            Err(e) if e.status == 401 => self.fail(e),
+            Err(_) => {}
+        }
+        // The work still under way shows again (a long piece of work outlasts many reconnections, on a phone above all).
+        if let Ok(jobs) = api::get::<Vec<AgentJob>>("/api/agent/jobs").await {
+            self.thinking.set(jobs.iter().map(|j| (j.channel_id, j.thread_root, j.user_id)).collect());
+            self.jobs.set(jobs);
+        }
+    }
+
+    /// Fetches the latest messages of the conversation open and merges them with what is shown. If more were missed
+    /// than a page holds, the page replaces what was shown (older messages load on demand), so no gap is left.
+    fn refresh_conversation(self, id: Id) {
+        let newest_shown = self.messages.with_untracked(|m| m.last().map(|m| m.id));
+        spawn_local(async move {
+            if let Ok(messages) = api::get::<Vec<Message>>(&format!("/api/channels/{id}/messages?limit={PAGE}")).await
+                && self.current.get_untracked() == Some(id)
+            {
+                if let Some(last) = messages.last() {
+                    self.mark_seen(id, last.id);
+                }
+                let oldest_fetched = messages.first().map(|m| m.id);
+                let gap = messages.len() == PAGE && matches!((newest_shown, oldest_fetched), (Some(n), Some(o)) if o > n);
+                if gap {
+                    // The page, and any message that arrived live while it loaded.
+                    let newest_fetched = messages.last().map_or(0, |m| m.id);
+                    self.more_before.set(true);
+                    self.messages.update(|shown| {
+                        let live: Vec<Message> = shown.iter().filter(|m| m.id > newest_fetched).cloned().collect();
+                        *shown = merge(messages, live);
+                    });
+                } else {
+                    self.messages.update(|shown| *shown = merge(std::mem::take(shown), messages));
+                }
+            }
+        });
+    }
+
+    /// Opens a conversation and loads its latest messages.
+    pub fn open(self, id: Id) {
+        if self.current.get_untracked() != Some(id) {
+            self.thread.set(None);
+            self.messages.set(Vec::new());
+            self.more_before.set(false);
+            self.tree.set(Vec::new());
+            self.open_path.set(None);
+            self.files_repo.set(false);
+            self.code.set(CodeView::Files { path: String::new() });
+            self.code_rev.set(None);
+        }
+        // A conversation shows its messages unless it has what the pane open shows.
+        let channel = self.channel(id);
+        let keeps = match self.pane.get_untracked() {
+            Pane::Chat => true,
+            Pane::Folder => channel.as_ref().is_some_and(|c| c.has_folder || c.repository.is_some()),
+        };
+        if !keeps {
+            self.pane.set(Pane::Chat);
+        }
+        self.current.set(Some(id));
+        self.screen.set(Screen::Chat);
+        self.sidebar_open.set(false);
+        self.unread.update(|u| {
+            u.remove(&id);
+        });
+        if let Some(s) = storage() {
+            let _ = s.set_item(LAST_CHANNEL_KEY, &id.to_string());
+        }
+        spawn_local(async move {
+            match api::get::<Vec<Message>>(&format!("/api/channels/{id}/messages?limit={PAGE}")).await {
+                Ok(messages) if self.current.get_untracked() == Some(id) => {
+                    self.more_before.set(messages.len() == PAGE);
+                    if let Some(last) = messages.last() {
+                        self.mark_seen(id, last.id);
+                    }
+                    // A message that arrived live while the page was loading is kept.
+                    self.messages.update(|shown| *shown = merge(messages, std::mem::take(shown)));
+                }
+                Ok(_) => {}
+                Err(e) => self.fail(e),
+            }
+        });
+    }
+
+    /// Loads the page of messages before the first one shown (once at a time).
+    pub fn load_older(self) {
+        let (Some(id), Some(first)) = (self.current.get_untracked(), self.messages.with_untracked(|m| m.first().map(|m| m.id)))
+        else {
+            return;
+        };
+        if self.loading_older.get_untracked() {
+            return;
+        }
+        self.loading_older.set(true);
+        spawn_local(async move {
+            match api::get::<Vec<Message>>(&format!("/api/channels/{id}/messages?before={first}&limit={PAGE}")).await {
+                Ok(older) if self.current.get_untracked() == Some(id) => {
+                    self.more_before.set(older.len() == PAGE);
+                    self.messages.update(|shown| *shown = merge(std::mem::take(shown), older));
+                }
+                Ok(_) => {}
+                Err(e) => self.fail(e),
+            }
+            self.loading_older.set(false);
+        });
+    }
+
+    /// Opens a thread beside the conversation, if that conversation is still the one open when it arrives.
+    pub fn open_thread(self, root: Id) {
+        spawn_local(async move {
+            match api::get::<Thread>(&format!("/api/messages/{root}/thread")).await {
+                Ok(thread) if self.current.get_untracked() == Some(thread.root.channel_id) => self.thread.set(Some(thread)),
+                Ok(_) => {}
+                Err(e) => self.fail(e),
+            }
+        });
+    }
+
+    fn upsert_message(list: &mut Vec<Message>, message: &Message) {
+        match list.iter_mut().find(|m| m.id == message.id) {
+            Some(existing) => *existing = message.clone(),
+            None => {
+                list.push(message.clone());
+                list.sort_by_key(|m| m.id);
+            }
+        }
+    }
+
+    /// Updates a message wherever it is shown (the conversation, the thread open), if it is.
+    fn refresh(&self, message: &Message) {
+        self.messages.update(|list| {
+            if let Some(existing) = list.iter_mut().find(|m| m.id == message.id) {
+                *existing = message.clone();
+            }
+        });
+        self.thread.update(|thread| {
+            if let Some(t) = thread {
+                if t.root.id == message.id {
+                    t.root = message.clone();
+                } else if let Some(existing) = t.replies.iter_mut().find(|m| m.id == message.id) {
+                    *existing = message.clone();
+                }
+            }
+        });
+    }
+
+    /// The draft for a conversation (and thread), as it is now.
+    pub fn draft(&self, key: DraftKey) -> Draft {
+        self.drafts.with_untracked(|d| d.get(&key).cloned().unwrap_or_default())
+    }
+
+    /// Changes the draft for a conversation (and thread); an empty draft is forgotten.
+    pub fn update_draft(&self, key: DraftKey, change: impl FnOnce(&mut Draft)) {
+        self.drafts.update(|drafts| {
+            let draft = drafts.entry(key).or_default();
+            change(draft);
+            if draft.text.is_empty() && draft.pending.is_empty() {
+                drafts.remove(&key);
+            }
+        });
+    }
+
+    /// Takes in an event from the server.
+    pub fn apply(&self, event: Event) {
+        match event {
+            Event::MessagePosted { message, root } => {
+                // An agent's answer is in: it is no longer thinking there (in case the event saying so is missed).
+                if self.thinking.with_untracked(|t| t.iter().any(|(_, _, user)| *user == message.author_id)) {
+                    let place = (message.channel_id, message.thread_root);
+                    self.thinking.update(|t| t.retain(|(c, r, u)| !(*u == message.author_id && (*c, *r) == place)));
+                    self.jobs.update(|jobs| {
+                        jobs.retain(|j| !(j.user_id == message.author_id && (j.channel_id, j.thread_root) == place));
+                    });
+                }
+                let here = self.current.get_untracked() == Some(message.channel_id);
+                // A comment on a line: the pull request shown places its comments again.
+                if message.anchor.is_some() && here {
+                    self.comments_version.update(|v| *v += 1);
+                }
+                if let Some(root) = &root {
+                    self.refresh(root);
+                    self.thread.update(|thread| {
+                        if let Some(t) = thread.as_mut().filter(|t| t.root.id == root.id) {
+                            Self::upsert_message(&mut t.replies, &message);
+                        }
+                    });
+                } else if here {
+                    // A push, or a new pull request: what shows the repository is read again.
+                    if message.push.is_some() || message.pull.is_some() {
+                        self.code_version.update(|v| *v += 1);
+                    }
+                    self.messages.update(|list| Self::upsert_message(list, &message));
+                    self.mark_seen(message.channel_id, message.id);
+                }
+                if !here && message.author_id != self.me_id() && root.is_none() {
+                    self.unread.update(|u| {
+                        u.insert(message.channel_id);
+                    });
+                }
+            }
+            Event::MessageEdited(message) => {
+                if message.anchor.is_some() && self.current.get_untracked() == Some(message.channel_id) {
+                    self.comments_version.update(|v| *v += 1);
+                }
+                // A pull request changed (reviewed, merged, closed): what shows it is read again.
+                if message.pull.is_some() && self.current.get_untracked() == Some(message.channel_id) {
+                    self.code_version.update(|v| *v += 1);
+                }
+                self.refresh(&message);
+            }
+            Event::MessageDeleted { id, root, .. } => {
+                self.messages.update(|list| list.retain(|m| m.id != id));
+                if self.thread.with_untracked(|t| t.as_ref().is_some_and(|t| t.root.id == id)) {
+                    self.thread.set(None);
+                }
+                self.thread.update(|thread| {
+                    if let Some(t) = thread {
+                        t.replies.retain(|m| m.id != id);
+                    }
+                });
+                if let Some(root) = root {
+                    // A reply gone from a pull request's thread may have been a comment on a line.
+                    if root.pull.is_some() {
+                        self.comments_version.update(|v| *v += 1);
+                    }
+                    self.refresh(&root);
+                }
+            }
+            Event::ChannelUpdated(channel) => {
+                if self.current.get_untracked() == Some(channel.id) {
+                    // A repository removed while it is open: back to the messages.
+                    if channel.repository.is_none() {
+                        self.files_repo.set(false);
+                    }
+                    // Another repository (removed, then added): it opens at its top, on its default branch.
+                    let before = self.channel(channel.id).and_then(|c| c.repository);
+                    if before != channel.repository {
+                        self.code.set(CodeView::Files { path: String::new() });
+                        self.code_rev.set(None);
+                    }
+                }
+                self.channels.update(|list| {
+                    match list.iter_mut().find(|c| c.id == channel.id) {
+                        Some(existing) => *existing = channel,
+                        None => list.push(channel),
+                    }
+                    list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
+                });
+            }
+            Event::ChannelLeft { channel_id } => {
+                self.channels.update(|list| list.retain(|c| c.id != channel_id));
+                if self.current.get_untracked() == Some(channel_id) {
+                    self.current.set(None);
+                    self.messages.set(Vec::new());
+                    self.thread.set(None);
+                    let next = self.channels.with_untracked(|cs| cs.first().map(|c| c.id));
+                    if let Some(next) = next {
+                        self.open(next);
+                    }
+                }
+                if self.dialog.get_untracked() == Some(Dialog::Channel(channel_id)) {
+                    self.dialog.set(None);
+                }
+            }
+            Event::FolderChanged { channel_id, path, content: false } => self.folder_changed.set(Some((channel_id, path))),
+            Event::FolderChanged { channel_id, path, content: true } => self.note_saved.set(Some((channel_id, path))),
+            Event::UserJoined(user) | Event::UserUpdated(user) => {
+                if self.me_id() == user.id {
+                    self.me.set(Some(user.clone()));
+                }
+                self.users.update(|list| match list.iter_mut().find(|u| u.id == user.id) {
+                    Some(existing) => *existing = user,
+                    None => list.push(user),
+                });
+            }
+            Event::Thinking { channel_id, thread_root, user_id, active } => {
+                self.thinking.update(|t| {
+                    t.retain(|entry| *entry != (channel_id, thread_root, user_id));
+                    if active {
+                        t.push((channel_id, thread_root, user_id));
+                    }
+                });
+                if !active {
+                    self.jobs.update(|jobs| {
+                        jobs.retain(|j| (j.channel_id, j.thread_root, j.user_id) != (channel_id, thread_root, user_id));
+                    });
+                }
+            }
+            Event::AgentJob(job) => {
+                let place = (job.channel_id, job.thread_root, job.user_id);
+                if !self.thinking.with_untracked(|t| t.contains(&place)) {
+                    self.thinking.update(|t| t.push(place));
+                }
+                self.jobs.update(|jobs| match jobs.iter_mut().find(|j| (j.channel_id, j.thread_root, j.user_id) == place) {
+                    Some(known) => *known = job,
+                    None => jobs.push(job),
+                });
+            }
+            Event::SpaceUpdated(space) => {
+                crate::appearance::apply_font(&space);
+                self.space.set(space);
+            }
+        }
+    }
+}

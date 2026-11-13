@@ -1,0 +1,434 @@
+//! Notifications on people's devices, through Web Push: a direct message, a mention, or a reply in a thread one took
+//! part in reaches the devices of whoever it concerns, unless they have Polybius open in front of them.
+//!
+//! Each device subscribes with its browser's push service (Google's for Chrome and Android, Mozilla's for Firefox,
+//! Apple's for Safari on the Mac, the iPhone and the iPad) and gives the server where to send and the keys to encrypt
+//! with (RFC 8291); the server signs each request with its own key pair (VAPID, RFC 8292), made at its first start and
+//! kept in the data folder (`push.key`). Only the push services' own addresses are accepted, so no one can make the
+//! server send requests elsewhere. No third-party service is involved beyond the browsers' own push services, and they
+//! see only encrypted messages.
+
+use std::{collections::HashSet, path::Path, sync::OnceLock, time::Duration};
+
+use aes_gcm::{
+    Aes128Gcm, Nonce,
+    aead::{Aead, KeyInit},
+};
+use axum::{Json, extract::State, http::StatusCode};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use hkdf::Hkdf;
+use mabe::{Context, Result};
+use p256::{
+    PublicKey, SecretKey,
+    ecdh::diffie_hellman,
+    ecdsa::{Signature, SigningKey, VerifyingKey, signature::Signer},
+    elliptic_curve::sec1::ToEncodedPoint,
+};
+use polybius_protocol::{Channel, ChannelKind, Id, Message, PushEndpoint, PushKey, PushSubscription, User};
+use serde_json::json;
+use sha2_hkdf::Sha256;
+
+use crate::{
+    AppState,
+    auth::{CurrentUser, all_users},
+    db::now,
+    error::{ApiError, ApiResult},
+};
+
+/// How long a push service keeps a notification for a device that is offline: a day.
+const TTL_SECONDS: u32 = 24 * 60 * 60;
+/// The push services' hosts: exactly these, or any host under these suffixes.
+const PUSH_HOSTS: &[&str] = &["fcm.googleapis.com", "updates.push.services.mozilla.com", "web.push.apple.com"];
+const PUSH_HOST_SUFFIXES: &[&str] = &[".push.apple.com", ".notify.windows.com", ".push.services.mozilla.com"];
+
+/// The server's key pair, which signs every request to the push services.
+pub struct Keys {
+    signing: SigningKey,
+    /// The public key, uncompressed and in base64url, as browsers want it.
+    public: String,
+}
+
+/// Loads the server's push key from the data folder, or makes it the first time.
+pub fn load_or_create(data: &Path) -> Result<Keys> {
+    let path = data.join("push.key");
+    let signing = match std::fs::read(&path) {
+        Ok(bytes) => SigningKey::from_slice(&bytes).ok().context("The push key in the data folder is damaged.")?,
+        Err(_) => {
+            let signing = loop {
+                if let Ok(key) = SigningKey::from_slice(&random::<32>()?) {
+                    break key;
+                }
+            };
+            write_private(&path, &signing.to_bytes()).context("Could not save the push key in the data folder.")?;
+            signing
+        }
+    };
+    let public = URL_SAFE_NO_PAD.encode(VerifyingKey::from(&signing).to_encoded_point(false).as_bytes());
+    Ok(Keys { signing, public })
+}
+
+/// Writes a file only its owner may read.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(bytes)
+}
+
+fn random<const N: usize>() -> Result<[u8; N]> {
+    let mut bytes = [0u8; N];
+    getrandom::fill(&mut bytes).ok().context("No randomness from the system.")?;
+    Ok(bytes)
+}
+
+/// HKDF-SHA-256: `len` bytes from `ikm`, with `salt` and `info`.
+fn hkdf(salt: &[u8], ikm: &[u8], info: &[u8], len: usize) -> Option<Vec<u8>> {
+    let mut out = vec![0u8; len];
+    Hkdf::<Sha256>::new(Some(salt), ikm).expand(info, &mut out).ok()?;
+    Some(out)
+}
+
+/// Encrypts a message for one device (RFC 8291, `aes128gcm` in one record), with the server's one-off key pair
+/// `sender` and a random `salt`: the body of the request to its push service.
+fn encrypt(plaintext: &[u8], device_key: &[u8], auth: &[u8], sender: &SecretKey, salt: &[u8; 16]) -> Option<Vec<u8>> {
+    let device = PublicKey::from_sec1_bytes(device_key).ok()?;
+    let sender_public = sender.public_key().to_encoded_point(false);
+    let shared = diffie_hellman(sender.to_nonzero_scalar(), device.as_affine());
+    let mut key_info = b"WebPush: info\0".to_vec();
+    key_info.extend_from_slice(device_key);
+    key_info.extend_from_slice(sender_public.as_bytes());
+    let ikm = hkdf(auth, shared.raw_secret_bytes(), &key_info, 32)?;
+    let key = hkdf(salt, &ikm, b"Content-Encoding: aes128gcm\0", 16)?;
+    let nonce = hkdf(salt, &ikm, b"Content-Encoding: nonce\0", 12)?;
+    // The last (and only) record ends with the delimiter 2, and no padding.
+    let mut padded = plaintext.to_vec();
+    padded.push(2);
+    let ciphertext = Aes128Gcm::new_from_slice(&key).ok()?.encrypt(Nonce::from_slice(&nonce), padded.as_slice()).ok()?;
+    let mut body = salt.to_vec();
+    body.extend_from_slice(&4096u32.to_be_bytes());
+    body.push(u8::try_from(sender_public.as_bytes().len()).ok()?);
+    body.extend_from_slice(sender_public.as_bytes());
+    body.extend_from_slice(&ciphertext);
+    Some(body)
+}
+
+/// A push service's address, parsed as the request will be made, with its origin (`https://host`), if it is one of
+/// the push services': HTTPS, their default port, no user name, and one of their hosts.
+fn push_target(endpoint: &str) -> Option<(reqwest::Url, String)> {
+    let url = reqwest::Url::parse(endpoint).ok()?;
+    if url.scheme() != "https" || url.port().is_some() || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    let plain = host.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-');
+    let known = PUSH_HOSTS.contains(&host.as_str()) || PUSH_HOST_SUFFIXES.iter().any(|suffix| host.ends_with(suffix));
+    (plain && known).then(|| (url, format!("https://{host}")))
+}
+
+/// The `Authorization` header for a request to a push service (VAPID, RFC 8292): a token signed with the server's
+/// key, valid twelve hours, for that service's origin.
+fn authorization(keys: &Keys, audience: &str, subject: &str) -> String {
+    let encode = |bytes: &[u8]| URL_SAFE_NO_PAD.encode(bytes);
+    let header = encode(br#"{"typ":"JWT","alg":"ES256"}"#);
+    let expires = now() / 1000 + 12 * 60 * 60;
+    let claims = encode(json!({ "aud": audience, "exp": expires, "sub": subject }).to_string().as_bytes());
+    let signed = format!("{header}.{claims}");
+    let signature: Signature = keys.signing.sign(signed.as_bytes());
+    format!("vapid t={signed}.{}, k={}", encode(&signature.to_bytes()), keys.public)
+}
+
+fn client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| reqwest::Client::builder().timeout(Duration::from_secs(20)).build().unwrap_or_default())
+}
+
+/// Sends `payload` to every device of the people in `user_ids`. A device its push service no longer knows is
+/// forgotten.
+pub async fn send(state: &AppState, user_ids: &[Id], payload: &serde_json::Value) {
+    let Some(keys) = state.push.as_deref() else { return };
+    if user_ids.is_empty() {
+        return;
+    }
+    let subscriptions = match subscriptions_of(state, user_ids).await {
+        Ok(subscriptions) => subscriptions,
+        Err(e) => {
+            tracing::error!("Could not read the push subscriptions: {e}");
+            return;
+        }
+    };
+    let plaintext = payload.to_string();
+    // The push services want a contact for the server: its address when it has a public one, else a placeholder.
+    let subject = if state.public_origin.starts_with("https://") {
+        state.public_origin.clone()
+    } else {
+        "mailto:polybius@localhost".to_owned()
+    };
+    for subscription in subscriptions {
+        let Some((target, origin)) = push_target(&subscription.endpoint) else { continue };
+        let (Ok(device_key), Ok(auth)) =
+            (URL_SAFE_NO_PAD.decode(&subscription.p256dh), URL_SAFE_NO_PAD.decode(&subscription.auth))
+        else {
+            continue;
+        };
+        let (Ok(sender), Ok(salt)) = (one_off_key(), random::<16>()) else { continue };
+        let Some(body) = encrypt(plaintext.as_bytes(), &device_key, &auth, &sender, &salt) else { continue };
+        let request = client()
+            .post(target)
+            .header("TTL", TTL_SECONDS.to_string())
+            .header("Urgency", "high")
+            .header("Content-Encoding", "aes128gcm")
+            .header("Content-Type", "application/octet-stream")
+            .header("Authorization", authorization(keys, &origin, &subject))
+            .body(body);
+        match request.send().await {
+            Ok(response) if response.status().is_success() => tracing::debug!("Notification handed to {origin}"),
+            Ok(response) if matches!(response.status().as_u16(), 404 | 410) => {
+                tracing::info!("A device's push subscription at {origin} is gone ({}): forgotten", response.status());
+                let _ = state
+                    .db
+                    .conn()
+                    .await
+                    .execute("DELETE FROM push_subscriptions WHERE endpoint = ?1", [subscription.endpoint.as_str()])
+                    .await;
+            }
+            Ok(response) => tracing::warn!("A push service answered {} for a notification", response.status()),
+            Err(e) => tracing::warn!("Could not reach a push service: {e}"),
+        }
+    }
+}
+
+/// A key pair for one message (each message is encrypted with a key of its own).
+fn one_off_key() -> Result<SecretKey> {
+    loop {
+        if let Ok(key) = SecretKey::from_slice(&random::<32>()?) {
+            return Ok(key);
+        }
+    }
+}
+
+async fn subscriptions_of(state: &AppState, user_ids: &[Id]) -> ApiResult<Vec<PushSubscription>> {
+    let placeholders = vec!["?"; user_ids.len()].join(", ");
+    let conn = state.db.conn().await;
+    let mut rows = conn
+        .query(
+            format!("SELECT endpoint, p256dh, auth FROM push_subscriptions WHERE user_id IN ({placeholders})"),
+            turso::params_from_iter(user_ids.to_vec()),
+        )
+        .await?;
+    let mut subscriptions = Vec::new();
+    while let Some(row) = rows.next().await? {
+        subscriptions.push(PushSubscription { endpoint: row.get(0)?, p256dh: row.get(1)?, auth: row.get(2)? });
+    }
+    Ok(subscriptions)
+}
+
+/// A message's text as a notification shows it: on one line, its Markdown marks dropped, at most 180 characters.
+fn preview(message: &Message) -> String {
+    let words: Vec<&str> = message.body.split_whitespace().collect();
+    let text: String =
+        words.join(" ").chars().filter(|c| !matches!(c, '*' | '_' | '`' | '#' | '>' | '~' | '\u{FFFC}')).collect();
+    let text = text.trim();
+    if text.is_empty() {
+        return match message.attachments.first().map(|a| a.kind) {
+            Some(polybius_protocol::AttachmentKind::Voice) => "Sent a voice message".to_owned(),
+            Some(polybius_protocol::AttachmentKind::Image) => "Sent a picture".to_owned(),
+            Some(polybius_protocol::AttachmentKind::File) => "Sent a file".to_owned(),
+            None => String::new(),
+        };
+    }
+    if text.chars().count() > 180 { format!("{}…", text.chars().take(179).collect::<String>()) } else { text.to_owned() }
+}
+
+/// Tells the devices of whoever a new message concerns: everyone else in a direct conversation; in a channel, those it
+/// mentions, and those who took part in the thread it replies in. People with Polybius open in front of them see it
+/// there already, and agents have no devices.
+pub fn notify(state: &AppState, channel: &Channel, message: &Message, author: &User) {
+    if state.push.is_none() {
+        return;
+    }
+    let (state, channel, message, author) = (state.clone(), channel.clone(), message.clone(), author.clone());
+    tokio::spawn(async move {
+        let Ok(users) = all_users(&state.db).await else { return };
+        let person = |id: &Id| users.iter().any(|u| u.id == *id && !u.is_agent);
+        let mut concerned: HashSet<Id> = HashSet::new();
+        match channel.kind {
+            ChannelKind::Direct => concerned.extend(channel.members.iter().copied()),
+            ChannelKind::Channel => {
+                for user in users.iter().filter(|u| channel.members.contains(&u.id)) {
+                    if crate::agents::mentions(&message.body, &user.username) {
+                        concerned.insert(user.id);
+                    }
+                }
+                if let Some(root) = message.thread_root
+                    && let Ok(thread) = crate::chat::thread_messages(&state.db, root).await
+                {
+                    concerned.extend(thread.iter().map(|m| m.author_id).filter(|id| channel.members.contains(id)));
+                }
+            }
+        }
+        concerned.remove(&author.id);
+        let present = state.live.present();
+        let recipients: Vec<Id> = concerned.into_iter().filter(|id| person(id) && !present.contains(id)).collect();
+        if recipients.is_empty() {
+            return;
+        }
+        let title = match (channel.kind, message.thread_root) {
+            (ChannelKind::Channel, Some(_)) if message.anchor.is_some() => {
+                let path = message.anchor.as_ref().map_or("", |a| a.path.as_str());
+                let file = path.rsplit('/').next().unwrap_or(path);
+                format!("{} commented on {file} in {}", author.display_name, channel.name)
+            }
+            (ChannelKind::Direct, _) => author.display_name.clone(),
+            (ChannelKind::Channel, None) => format!("{} in {}", author.display_name, channel.name),
+            (ChannelKind::Channel, Some(_)) => format!("{} replied in {}", author.display_name, channel.name),
+        };
+        let tag = match message.thread_root {
+            Some(root) => format!("t{root}"),
+            None => format!("c{}", channel.id),
+        };
+        let payload = json!({
+            "title": title,
+            "body": preview(&message),
+            "channel": channel.id,
+            "thread": message.thread_root,
+            "tag": tag,
+        });
+        send(&state, &recipients, &payload).await;
+    });
+}
+
+/// Tells some people's devices something (a review of their pull request, say), unless Polybius is open in front of
+/// them.
+pub fn tell(state: &AppState, recipients: Vec<Id>, payload: serde_json::Value) {
+    if state.push.is_none() {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        let present = state.live.present();
+        let recipients: Vec<Id> = recipients.into_iter().filter(|id| !present.contains(id)).collect();
+        if !recipients.is_empty() {
+            send(&state, &recipients, &payload).await;
+        }
+    });
+}
+
+/// `GET /api/push`: the server's public key, for a device to subscribe with (none when push is not available).
+pub async fn key(State(state): State<AppState>, CurrentUser(_): CurrentUser) -> ApiResult<Json<PushKey>> {
+    let keys = state.push.as_deref().ok_or_else(|| ApiError::NotFound("Notifications are not available.".into()))?;
+    Ok(Json(PushKey { public_key: keys.public.clone() }))
+}
+
+/// `POST /api/push/subscriptions`: a device of the signed-in person asks for notifications. A device belongs to one
+/// person at a time: subscribing again from another account moves it.
+pub async fn subscribe(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Json(form): Json<PushSubscription>,
+) -> ApiResult<StatusCode> {
+    let invalid = || ApiError::BadRequest("This is not a push subscription Polybius can use.".into());
+    if form.endpoint.len() > 2048 || push_target(&form.endpoint).is_none() {
+        return Err(invalid());
+    }
+    let device_key = URL_SAFE_NO_PAD.decode(form.p256dh.trim_end_matches('=')).map_err(|_| invalid())?;
+    let auth = URL_SAFE_NO_PAD.decode(form.auth.trim_end_matches('=')).map_err(|_| invalid())?;
+    if PublicKey::from_sec1_bytes(&device_key).is_err() || device_key.len() != 65 || auth.len() != 16 {
+        return Err(invalid());
+    }
+    let conn = state.db.conn().await;
+    conn.execute(
+        "INSERT OR REPLACE INTO push_subscriptions (endpoint, user_id, p256dh, auth, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        (form.endpoint.as_str(), me.id, URL_SAFE_NO_PAD.encode(&device_key), URL_SAFE_NO_PAD.encode(&auth), now()),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `DELETE /api/push/subscriptions`: a device of the signed-in person stops its notifications.
+pub async fn unsubscribe(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Json(form): Json<PushEndpoint>,
+) -> ApiResult<StatusCode> {
+    state
+        .db
+        .conn()
+        .await
+        .execute("DELETE FROM push_subscriptions WHERE endpoint = ?1 AND user_id = ?2", (form.endpoint.as_str(), me.id))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/push/test`: a notification to every device of the signed-in person, to see that it arrives.
+pub async fn test(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<StatusCode> {
+    if state.push.is_none() {
+        return Err(ApiError::NotFound("Notifications are not available.".into()));
+    }
+    let payload = json!({
+        "title": "Polybius",
+        "body": "Notifications work on this device.",
+        "tag": "test",
+    });
+    let state = state.clone();
+    tokio::spawn(async move { send(&state, &[me.id], &payload).await });
+    Ok(StatusCode::ACCEPTED)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn b64(text: &str) -> Vec<u8> {
+        URL_SAFE_NO_PAD.decode(text).unwrap()
+    }
+
+    /// RFC 8291, section 5 and appendix A: the same keys, salt and message give the same encrypted body.
+    #[test]
+    fn encrypts_as_the_rfc_example() {
+        let sender = SecretKey::from_slice(&b64("yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw")).unwrap();
+        let device_key = b64("BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4");
+        let auth = b64("BTBZMqHH6r4Tts7J_aSIgg");
+        let salt: [u8; 16] = b64("DGv6ra1nlYgDCS1FRnbzlw").try_into().unwrap();
+        let body = encrypt(b"When I grow up, I want to be a watermelon", &device_key, &auth, &sender, &salt).unwrap();
+        assert_eq!(
+            URL_SAFE_NO_PAD.encode(body),
+            "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN"
+        );
+    }
+
+    #[test]
+    fn only_push_services_are_accepted() {
+        let origin = |endpoint: &str| push_target(endpoint).map(|(_, origin)| origin);
+        assert_eq!(origin("https://fcm.googleapis.com/fcm/send/abc").as_deref(), Some("https://fcm.googleapis.com"));
+        assert!(origin("https://web.push.apple.com/QGx").is_some());
+        assert!(origin("https://updates.push.services.mozilla.com/wpush/v2/x").is_some());
+        assert!(origin("https://db5p.notify.windows.com/w/?token=x").is_some());
+        assert!(origin("http://fcm.googleapis.com/x").is_none());
+        assert!(origin("https://localhost:3600/api").is_none());
+        assert!(origin("https://fcm.googleapis.com.evil.example/x").is_none());
+        assert!(origin("https://user@fcm.googleapis.com/x").is_none());
+        assert!(origin("https://fcm.googleapis.com:8443/x").is_none());
+        // A backslash is a slash to URL parsers: this host is evil.example, whatever the text after it says.
+        assert!(origin("https://evil.example\\.push.apple.com/x").is_none());
+        assert!(origin("https://evil.example\\@fcm.googleapis.com/x").is_none());
+    }
+
+    #[test]
+    fn signs_a_token_the_public_key_verifies() {
+        use p256::ecdsa::signature::Verifier;
+        let dir = std::env::temp_dir().join(format!("polybius-push-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let keys = load_or_create(&dir).unwrap();
+        let again = load_or_create(&dir).unwrap();
+        assert_eq!(keys.public, again.public);
+        let header = authorization(&keys, "https://fcm.googleapis.com", "mailto:polybius@localhost");
+        let token = header.strip_prefix("vapid t=").unwrap().split(", k=").next().unwrap();
+        let (signed, signature) = token.rsplit_once('.').unwrap();
+        let signature = Signature::from_slice(&b64(signature)).unwrap();
+        let public = VerifyingKey::from_sec1_bytes(&b64(&keys.public)).unwrap();
+        assert!(public.verify(signed.as_bytes(), &signature).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -1,0 +1,4 @@
+# Cargo fetches git dependencies (Mabe) with the system's git, which works where Cargo's built-in client fails
+# (for instance inside the Trunk metalinter's sandbox, which runs Clippy).
+[net]
+git-fetch-with-cli = true

@@ -1,0 +1,279 @@
+//! Where people reach Polybius: its port, set from the command line (`polybius port`) or by an admin in the settings.
+//!
+//! Polybius either listens on the port itself (on the host of `POLYBIUS_ADDR`), or, with `POLYBIUS_FRONT=tailscale`,
+//! keeps its own address and has Tailscale serve HTTPS on the port and pass the requests on: Polybius tells Tailscale
+//! so itself, which needs the server's user to be Tailscale's operator (`tailscale set --operator=$USER`, once).
+//! Either way the address people open (`POLYBIUS_URL`) follows the port.
+
+use std::{
+    net::SocketAddr,
+    sync::{LazyLock, OnceLock},
+};
+
+use axum::{Json, extract::State};
+use polybius_protocol::{Address, EditAddress};
+
+use crate::{
+    AppState,
+    auth::CurrentUser,
+    db::{Db, set_setting, setting},
+    error::{ApiError, ApiResult, to_completion},
+};
+
+/// The setting that holds the port once one was chosen: one for each way Polybius is reached, so a port chosen for
+/// Tailscale is never one Polybius tries to listen on itself.
+fn port_setting() -> &'static str {
+    if through_tailscale() { "tailscale_port" } else { "port" }
+}
+
+/// Where the serving loop takes the listeners of a new port (set while the server runs, Polybius listening itself).
+static LISTENERS: OnceLock<tokio::sync::mpsc::UnboundedSender<tokio::net::TcpListener>> = OnceLock::new();
+
+/// Held while the port changes: one change at a time.
+static CHANGING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// Whether Tailscale serves Polybius (`POLYBIUS_FRONT=tailscale`).
+pub fn through_tailscale() -> bool {
+    std::env::var("POLYBIUS_FRONT").is_ok_and(|v| v.trim().eq_ignore_ascii_case("tailscale"))
+}
+
+/// Polybius's own address (`POLYBIUS_ADDR`): where it listens behind Tailscale, and the host it listens on otherwise.
+pub fn own_address() -> mabe::Result<SocketAddr> {
+    use mabe::Context;
+    std::env::var("POLYBIUS_ADDR")
+        .unwrap_or_else(|_| crate::DEFAULT_ADDR.to_string())
+        .parse()
+        .context("POLYBIUS_ADDR is not a socket address (for example 127.0.0.1:3500).")
+}
+
+/// The port in an address (`https://host:4444/` → 4444), or its scheme's (443 for HTTPS, 80 for HTTP).
+fn port_of_url(url: &str) -> Option<u16> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    // (An IPv6 host's colons are inside its brackets: the port comes after them.)
+    let after_host = authority.rsplit_once(']').map_or(authority, |(_, after)| after);
+    match after_host.rsplit_once(':') {
+        Some((_, port)) => port.parse().ok().filter(|p| *p != 0),
+        None => match scheme.to_ascii_lowercase().as_str() {
+            "https" => Some(443),
+            "http" => Some(80),
+            _ => None,
+        },
+    }
+}
+
+/// An address with another port (left out when it is the scheme's own).
+fn with_port(url: &str, port: u16) -> String {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    let host = match authority.rsplit_once(':') {
+        // (An IPv6 host's colons are inside its brackets.)
+        Some((host, _)) if !authority.ends_with(']') => host,
+        _ => authority,
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    let usual = (scheme == "https" && port == 443) || (scheme == "http" && port == 80);
+    if usual { format!("{scheme}://{host}{tail}") } else { format!("{scheme}://{host}:{port}{tail}") }
+}
+
+/// Whether something else in front of Polybius (a web server, a tunnel) has the address people open: an address
+/// (`POLYBIUS_URL`) on another port than Polybius's own, without Tailscale.
+fn proxied(own: SocketAddr) -> bool {
+    !through_tailscale() && std::env::var("POLYBIUS_URL").ok().and_then(|u| port_of_url(&u)).is_some_and(|p| p != own.port())
+}
+
+/// The port people reach Polybius on: the one chosen, else the address's (behind Tailscale) or Polybius's own. Behind
+/// another proxy, Polybius's own (the proxy's is set there).
+pub async fn port_in(db: &Db) -> ApiResult<u16> {
+    let own = own_address().map_err(|_| ApiError::Internal)?;
+    if proxied(own) {
+        return Ok(own.port());
+    }
+    if let Some(port) = setting(db, port_setting()).await?.and_then(|p| p.parse().ok()) {
+        return Ok(port);
+    }
+    Ok(if through_tailscale() {
+        std::env::var("POLYBIUS_URL").ok().and_then(|u| port_of_url(&u)).unwrap_or(443)
+    } else {
+        own.port()
+    })
+}
+
+/// The address people open: `POLYBIUS_URL` (else Polybius's own address) with the port. Polybius listening itself,
+/// an address on another port than its own is a proxy's in front of it (a tunnel, a web server), left as it is.
+pub async fn url_in(db: &Db) -> ApiResult<String> {
+    let port = port_in(db).await?;
+    let own = own_address().map_err(|_| ApiError::Internal)?;
+    let url = std::env::var("POLYBIUS_URL").unwrap_or_else(|_| format!("http://{own}"));
+    let url = url.trim_end_matches('/');
+    Ok(if proxied(own) { url.to_owned() } else { with_port(url, port) })
+}
+
+/// Where the server listens: Polybius's own address behind Tailscale; its host and the port otherwise.
+pub async fn listen_address(db: &Db) -> ApiResult<SocketAddr> {
+    let own = own_address().map_err(|_| ApiError::Internal)?;
+    Ok(if through_tailscale() { own } else { SocketAddr::new(own.ip(), port_in(db).await?) })
+}
+
+/// Hands the serving loop's inbox to the port's changes (once, when the server starts).
+pub fn serve_from(listeners: tokio::sync::mpsc::UnboundedSender<tokio::net::TcpListener>) {
+    let _ = LISTENERS.set(listeners);
+}
+
+/// What Tailscale serves on a port, if anything: an address it passes HTTPS on to, or `Some("")` for anything else.
+async fn tailscale_on(port: u16) -> Result<Option<String>, String> {
+    let output = tokio::process::Command::new("tailscale")
+        .args(["serve", "status", "--json"])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|e| format!("Tailscale could not be asked ({e})."))?;
+    if !output.status.success() {
+        return Err(format!("Tailscale did not answer: {}", String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
+    if status["TCP"].get(port.to_string()).is_none() {
+        return Ok(None);
+    }
+    let proxied = status["Web"].as_object().and_then(|web| {
+        web.iter().find(|(host, _)| host.rsplit_once(':').is_some_and(|(_, p)| p == port.to_string())).and_then(|(_, site)| {
+            let handlers = site["Handlers"].as_object()?;
+            // Only a whole site passed on to one address counts as that address's.
+            if handlers.len() == 1 { handlers.get("/")?["Proxy"].as_str().map(str::to_owned) } else { None }
+        })
+    });
+    Ok(Some(proxied.unwrap_or_default()))
+}
+
+/// Runs `tailscale serve` with these arguments.
+async fn tailscale_serve(args: &[&str]) -> Result<(), String> {
+    let output = tokio::process::Command::new("tailscale")
+        .arg("serve")
+        .args(args)
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|e| format!("Tailscale could not be asked ({e})."))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!("Tailscale refused: {}", String::from_utf8_lossy(&output.stderr).trim()))
+    }
+}
+
+/// Has Tailscale serve HTTPS on `port`, passed on to Polybius, unless something else has the port there.
+async fn point_tailscale(port: u16, own: SocketAddr) -> Result<(), String> {
+    let target = format!("http://{own}");
+    match tailscale_on(port).await? {
+        Some(proxy) if proxy == target => Ok(()),
+        Some(_) => Err(format!("Port {port} is taken by something else on this server.")),
+        None => tailscale_serve(&["--bg", &format!("--https={port}"), &target]).await,
+    }
+}
+
+/// When the server starts behind Tailscale with a chosen port: Tailscale serves it (if it stopped, or the machine
+/// changed).
+pub async fn ensure_front(db: &Db) {
+    if !through_tailscale() || setting(db, port_setting()).await.ok().flatten().is_none() {
+        return;
+    }
+    let (Ok(port), Ok(own)) = (port_in(db).await, own_address()) else { return };
+    if let Err(e) = point_tailscale(port, own).await {
+        tracing::error!("Tailscale does not serve Polybius on port {port}: {e}");
+    }
+}
+
+/// Moves Polybius to another port: the new one works before the setting changes, and the old one stops after.
+/// Answers the new address. (From the command line with the server stopped, Polybius listening itself, the port is
+/// only stored: the server takes it when it starts.)
+pub async fn change(state: &AppState, port: u16) -> ApiResult<String> {
+    let _changing = CHANGING.lock().await;
+    if port == 0 {
+        return Err(ApiError::BadRequest("A port is a number from 1 to 65535.".into()));
+    }
+    let old = port_in(&state.db).await?;
+    let own = own_address().map_err(|_| ApiError::Internal)?;
+    if through_tailscale() {
+        if port == own.port() && !own.ip().is_loopback() {
+            return Err(ApiError::BadRequest(format!("Port {port} is Polybius's own: choose another.")));
+        }
+        point_tailscale(port, own).await.map_err(ApiError::Conflict)?;
+        set_setting(&state.db, port_setting(), Some(&port.to_string())).await?;
+        // The old port is let go only if it passed on to Polybius (never someone else's).
+        if old != port
+            && tailscale_on(old).await.ok().flatten().is_some_and(|proxy| proxy == format!("http://{own}"))
+            && let Err(e) = tailscale_serve(&[&format!("--https={old}"), "off"]).await
+        {
+            tracing::warn!("Tailscale still serves Polybius on port {old}: {e}");
+        }
+    } else if proxied(own) {
+        // Something in front of Polybius (a web server, a tunnel) has the address people open: its port is set there.
+        return Err(ApiError::Conflict(format!(
+            "People reach Polybius through {}, which passes them on to it: change the port there.",
+            url_in(&state.db).await?
+        )));
+    } else if let Some(listeners) = LISTENERS.get() {
+        if port != old {
+            let at = SocketAddr::new(own.ip(), port);
+            let listener = tokio::net::TcpListener::bind(at)
+                .await
+                .map_err(|e| ApiError::Conflict(format!("Polybius cannot listen on port {port}: {e}.")))?;
+            set_setting(&state.db, port_setting(), Some(&port.to_string())).await?;
+            let _ = listeners.send(listener);
+        }
+    } else {
+        set_setting(&state.db, port_setting(), Some(&port.to_string())).await?;
+    }
+    if port != old {
+        tracing::info!("Polybius moved from port {old} to port {port}.");
+    }
+    url_in(&state.db).await
+}
+
+/// What an admin sees of the address.
+async fn overview(db: &Db) -> ApiResult<Address> {
+    Ok(Address { url: url_in(db).await?, port: port_in(db).await?, through_tailscale: through_tailscale() })
+}
+
+/// `GET /api/address`: where people reach Polybius (admins only).
+pub async fn view(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Address>> {
+    if !me.is_admin {
+        return Err(ApiError::Forbidden("Only an admin sees and sets the address.".into()));
+    }
+    Ok(Json(overview(&state.db).await?))
+}
+
+/// `PUT /api/address`: an admin moves Polybius to another port.
+pub async fn edit(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Json(form): Json<EditAddress>,
+) -> ApiResult<Json<Address>> {
+    if !me.is_admin {
+        return Err(ApiError::Forbidden("Only an admin sees and sets the address.".into()));
+    }
+    to_completion(async move {
+        change(&state, form.port).await?;
+        Ok(Json(overview(&state.db).await?))
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ports_in_addresses() {
+        assert_eq!(port_of_url("https://mainframe.example.net:4443"), Some(4443));
+        assert_eq!(port_of_url("https://mainframe.example.net/"), Some(443));
+        assert_eq!(port_of_url("http://127.0.0.1:3500"), Some(3500));
+        assert_eq!(port_of_url("http://[::1]:8080/x"), Some(8080));
+        assert_eq!(port_of_url("http://[::1]/"), Some(80));
+        assert_eq!(with_port("https://mainframe.example.net:4443", 4444), "https://mainframe.example.net:4444");
+        assert_eq!(with_port("https://mainframe.example.net:4443", 443), "https://mainframe.example.net");
+        assert_eq!(with_port("http://[::1]:8080/x", 9000), "http://[::1]:9000/x");
+        assert_eq!(with_port("http://polybius.test", 3500), "http://polybius.test:3500");
+    }
+}

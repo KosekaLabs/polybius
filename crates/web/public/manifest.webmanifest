@@ -1,0 +1,17 @@
+{
+	"id": "/",
+	"name": "Polybius",
+	"short_name": "Polybius",
+	"description": "A team's conversations, notes and whiteboards in one place, with its agents in the room.",
+	"start_url": "/",
+	"scope": "/",
+	"display": "standalone",
+	"background_color": "#ffffff",
+	"theme_color": "#ffffff",
+	"icons": [
+		{ "src": "/icons/icon.svg", "type": "image/svg+xml", "sizes": "any" },
+		{ "src": "/icons/icon-192.png", "type": "image/png", "sizes": "192x192" },
+		{ "src": "/icons/icon-512.png", "type": "image/png", "sizes": "512x512" },
+		{ "src": "/icons/icon-maskable-512.png", "type": "image/png", "sizes": "512x512", "purpose": "maskable" }
+	]
+}

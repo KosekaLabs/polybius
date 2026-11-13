@@ -1,0 +1,81 @@
+<!doctype html>
+<!--
+	Standalone test page for the whiteboard island. Serve `crates/web/` (so that this page and `../public/` are
+	both reachable), open `/whiteboard/test.html`, draw, and watch the console. The bundle finds its fonts next
+	to itself (`/public/whiteboard/` here) since EXCALIDRAW_ASSET_PATH is left unset on this page; the Polybius
+	client sets it to "/whiteboard/".
+-->
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+		<title>Whiteboard test</title>
+		<link rel="stylesheet" href="../public/whiteboard/excalidraw.css" />
+		<style>
+			html,
+			body {
+				margin: 0;
+				height: 100%;
+				overflow: hidden;
+			}
+			#board {
+				position: fixed;
+				inset: 0;
+			}
+			#controls {
+				position: fixed;
+				bottom: 12px;
+				left: 50%;
+				transform: translateX(-50%);
+				z-index: 10;
+				display: flex;
+				gap: 8px;
+				font:
+					13px system-ui,
+					sans-serif;
+			}
+		</style>
+	</head>
+	<body>
+		<div id="board"></div>
+		<div id="controls">
+			<button id="dark">Toggle dark</button>
+			<button id="reload">Remount with last scene</button>
+			<button id="unmount">Unmount</button>
+			<span id="status">no change yet</span>
+		</div>
+		<script src="../public/whiteboard/excalidraw.js"></script>
+		<script>
+			const board = document.getElementById("board")
+			const status = document.getElementById("status")
+			let dark = matchMedia("(prefers-color-scheme: dark)").matches
+			let last = sessionStorage.getItem("whiteboard-test-scene") || ""
+			let changes = 0
+
+			function onChange(json) {
+				changes += 1
+				last = json
+				sessionStorage.setItem("whiteboard-test-scene", json)
+				const data = JSON.parse(json)
+				status.textContent = `onChange #${changes}: ${data.elements.length} element(s)`
+				console.log(`[whiteboard] onChange #${changes}`, data)
+			}
+
+			function mount() {
+				window.polybiusWhiteboard.mount(board, last, dark, onChange)
+			}
+
+			document.getElementById("dark").onclick = () => {
+				dark = !dark
+				window.polybiusWhiteboard.setDark(board, dark)
+			}
+			document.getElementById("reload").onclick = () => {
+				window.polybiusWhiteboard.unmount(board)
+				mount()
+			}
+			document.getElementById("unmount").onclick = () => window.polybiusWhiteboard.unmount(board)
+
+			mount()
+		</script>
+	</body>
+</html>

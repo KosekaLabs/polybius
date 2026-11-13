@@ -1,0 +1,1189 @@
+//! A conversation's project folder: its tree of notes, whiteboards and files beside the note or the whiteboard open.
+//! Notes are Markdown, shown rendered and edited in place (saved as you type); whiteboards are Excalidraw, loaded the
+//! first time one opens (`/whiteboard/excalidraw.js`, built from `crates/web/whiteboard`).
+
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
+use gloo_timers::callback::Timeout;
+use js_sys::{Array, Function, Promise, Reflect};
+use polybius_protocol::{Entry, EntryKind, Id, MoveEntry, NewFolder, NoteContent, SaveNote, SetIcon};
+use sycamore::prelude::*;
+use wasm_bindgen::{JsCast, JsValue, closure::Closure};
+use wasm_bindgen_futures::{JsFuture, spawn_local};
+
+use crate::{
+    api,
+    markdown::{self, NoteContext},
+    store::{CodeView, Store},
+};
+
+const OPEN_NOTE_EVENT: &str = "polybius-open-note";
+
+/// Follows a link clicked in rendered Markdown: a note link opens the note, a web link opens in a new tab.
+pub fn follow_link(e: web_sys::MouseEvent) {
+    let Some(anchor) =
+        e.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()).and_then(|el| el.closest("a").ok().flatten())
+    else {
+        return;
+    };
+    let href = anchor.get_attribute("href").unwrap_or_default();
+    let Some(window) = web_sys::window() else { return };
+    e.prevent_default();
+    if let Some(path) = href.strip_prefix("#note:") {
+        let decoded = js_sys::decode_uri_component(path).map(String::from).unwrap_or_else(|_| path.to_owned());
+        let init = web_sys::CustomEventInit::new();
+        init.set_detail(&JsValue::from_str(&decoded));
+        if let Ok(event) = web_sys::CustomEvent::new_with_event_init_dict(OPEN_NOTE_EVENT, &init) {
+            let _ = window.dispatch_event(&event);
+        }
+    } else if !href.is_empty() && href != "#" {
+        let _ = window.open_with_url_and_target_and_features(&href, "_blank", "noopener");
+    }
+}
+
+/// A note or board open, and what its saves share, so that what is not saved yet goes before the page is hidden or
+/// closed.
+struct OpenFile {
+    url: String,
+    saving: Rc<Saving>,
+    after: Rc<dyn Fn()>,
+    /// For a board: the library and the element, to flush the change Excalidraw holds back.
+    board: Option<(JsValue, web_sys::Element)>,
+}
+
+/// A file's address, its saves and what runs after each.
+type Pending = (String, Rc<Saving>, Rc<dyn Fn()>);
+
+thread_local! {
+    static OPEN_FILES: RefCell<Vec<OpenFile>> = const { RefCell::new(Vec::new()) };
+}
+
+fn register_open(file: OpenFile) {
+    OPEN_FILES.with_borrow_mut(|files| files.push(file));
+}
+
+fn unregister_open(saving: &Rc<Saving>) {
+    OPEN_FILES.with_borrow_mut(|files| files.retain(|f| !Rc::ptr_eq(&f.saving, saving)));
+}
+
+/// The page is hidden (a phone app sent to the background, a tab switched): what is not saved yet is saved now.
+fn save_open_files(store: Store) {
+    let boards: Vec<(JsValue, web_sys::Element)> =
+        OPEN_FILES.with_borrow(|files| files.iter().filter_map(|f| f.board.clone()).collect());
+    for (library, element) in boards {
+        let _ = call(&library, "flush", &[JsValue::from(element)]);
+    }
+    let pending: Vec<Pending> = OPEN_FILES
+        .with_borrow(|files| files.iter().map(|f| (f.url.clone(), Rc::clone(&f.saving), Rc::clone(&f.after))).collect());
+    for (url, saving, after) in pending {
+        if saving.unsaved.borrow().is_some() {
+            save_soon(store, url, saving, after);
+        }
+    }
+}
+
+/// Whether a note or board open has a change not saved yet, or a save still on its way (after flushing the boards).
+fn pending_on_leave() -> bool {
+    OPEN_FILES.with_borrow(|files| {
+        for file in files {
+            if let Some((library, element)) = &file.board {
+                let _ = call(library, "flush", &[JsValue::from(element.clone())]);
+            }
+        }
+        files.iter().any(|f| !f.saving.blocked.get() && (f.saving.in_flight.get() || f.saving.unsaved.borrow().is_some()))
+    })
+}
+
+/// The page is closing: what is not saved yet goes in requests that outlive it (`keepalive`).
+fn send_open_files_on_close() {
+    OPEN_FILES.with_borrow(|files| {
+        for file in files {
+            if let Some((library, element)) = &file.board {
+                let _ = call(library, "flush", &[JsValue::from(element.clone())]);
+            }
+        }
+        for file in files {
+            let Some(content) = file.saving.unsaved.borrow().clone() else { continue };
+            if file.saving.blocked.get() {
+                continue;
+            }
+            // A keepalive request carries at most 64 KB, and one sent while a save is on its way would go on a stale
+            // base: in those cases the page has already asked the person before leaving (see `pending_on_leave`).
+            if content.len() > 60_000 || file.saving.in_flight.get() {
+                continue;
+            }
+            let form = SaveNote { content, base_version: file.saving.version(), create: false };
+            let (Some(window), Ok(body), Ok(headers)) =
+                (web_sys::window(), serde_json::to_string(&form), web_sys::Headers::new())
+            else {
+                continue;
+            };
+            let _ = headers.set("content-type", "application/json");
+            let _ = headers.set(api::FROM_POLYBIUS.0, api::FROM_POLYBIUS.1);
+            let init = web_sys::RequestInit::new();
+            init.set_method("PUT");
+            // web-sys has no setter for it: RequestInit is a plain object, so the field is set directly.
+            let _ = Reflect::set(&init, &JsValue::from_str("keepalive"), &JsValue::TRUE);
+            init.set_headers(&headers);
+            init.set_body(&JsValue::from_str(&body));
+            let _ = window.fetch_with_str_and_init(&file.url, &init);
+        }
+    });
+}
+
+/// Opens notes asked for by note links (in notes and in messages) in the conversation open, and saves what is open
+/// when the page is hidden or closed.
+pub fn listen_for_note_links(store: Store) {
+    let Some(window) = web_sys::window() else { return };
+    let on_hidden = Closure::<dyn FnMut()>::new(move || {
+        let hidden = web_sys::window()
+            .and_then(|w| w.document())
+            .is_some_and(|d| d.visibility_state() == web_sys::VisibilityState::Hidden);
+        if hidden {
+            save_open_files(store);
+        }
+    });
+    if let Some(document) = window.document() {
+        let _ = document.add_event_listener_with_callback("visibilitychange", on_hidden.as_ref().unchecked_ref());
+    }
+    on_hidden.forget(); // lives as long as the page
+    let on_close = Closure::<dyn FnMut()>::new(send_open_files_on_close);
+    let _ = window.add_event_listener_with_callback("pagehide", on_close.as_ref().unchecked_ref());
+    on_close.forget(); // lives as long as the page
+    // Leaving while a change is not saved yet (or still on its way): the browser asks first.
+    let on_leave = Closure::<dyn FnMut(web_sys::Event)>::new(move |e: web_sys::Event| {
+        if pending_on_leave() {
+            e.prevent_default();
+            let _ = Reflect::set(&e, &JsValue::from_str("returnValue"), &JsValue::from_str(""));
+        }
+    });
+    let _ = window.add_event_listener_with_callback("beforeunload", on_leave.as_ref().unchecked_ref());
+    on_leave.forget(); // lives as long as the page
+    let on_open = Closure::<dyn FnMut(web_sys::CustomEvent)>::new(move |e: web_sys::CustomEvent| {
+        if let Some(path) = e.detail().as_string() {
+            store.open_path.set(Some(path));
+            store.pane.set(crate::store::Pane::Folder);
+        }
+    });
+    let _ = window.add_event_listener_with_callback(OPEN_NOTE_EVENT, on_open.as_ref().unchecked_ref());
+    on_open.forget(); // lives as long as the page
+}
+
+fn name_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(_, name)| name)
+}
+
+fn parent_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(parent, _)| parent)
+}
+
+fn depth(path: &str) -> usize {
+    path.matches('/').count()
+}
+
+fn is_image(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif"].iter().any(|ext| lower.ends_with(ext))
+}
+
+/// The icon an entry shows when it has none of its own.
+fn default_icon(kind: EntryKind) -> &'static str {
+    match kind {
+        EntryKind::Folder => "folder",
+        EntryKind::Note => "document-text",
+        EntryKind::Drawing => "pen-new-square",
+        EntryKind::Pdf => "file-text",
+        EntryKind::File => "file",
+    }
+}
+
+/// What a path is, by its name (as the server tells it).
+fn entry_kind_of(path: &str) -> EntryKind {
+    match path.rsplit_once('.').map(|(_, ext)| ext.to_lowercase()).as_deref() {
+        Some("md") => EntryKind::Note,
+        Some("excalidraw") => EntryKind::Drawing,
+        Some("pdf") => EntryKind::Pdf,
+        _ => EntryKind::File,
+    }
+}
+
+/// Whether an entry is a document: what a channel's files show at first.
+fn is_document(kind: EntryKind) -> bool {
+    matches!(kind, EntryKind::Note | EntryKind::Drawing | EntryKind::Pdf)
+}
+
+/// Whether a file is instructions for agents (`AGENTS.md`, or Claude's own `CLAUDE.md`): hidden like the code, though
+/// written in Markdown.
+fn for_agents(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.eq_ignore_ascii_case("AGENTS.md") || name.eq_ignore_ascii_case("CLAUDE.md")
+}
+
+/// The paths shown: everything, or the documents, the folders holding one, and the folders still empty (with the
+/// folders they are in). The entries come depth first, each folder before what it holds.
+fn shown_entries(entries: &[Entry], everything: bool) -> std::collections::HashSet<&str> {
+    if everything {
+        return entries.iter().map(|e| e.path.as_str()).collect();
+    }
+    let mut shown = std::collections::HashSet::new();
+    fn with_folders<'a>(shown: &mut std::collections::HashSet<&'a str>, mut path: &'a str) {
+        while !path.is_empty() && shown.insert(path) {
+            path = parent_of(path);
+        }
+    }
+    for (at, entry) in entries.iter().enumerate() {
+        let empty_folder = entry.kind == EntryKind::Folder
+            && !entries.get(at + 1).is_some_and(|next| {
+                next.path.len() > entry.path.len()
+                    && next.path.starts_with(entry.path.as_str())
+                    && next.path.as_bytes()[entry.path.len()] == b'/'
+            });
+        if (is_document(entry.kind) && !for_agents(&entry.path)) || empty_folder {
+            with_folders(&mut shown, &entry.path);
+        }
+    }
+    shown
+}
+
+fn prompt(message: &str, default: &str) -> Option<String> {
+    web_sys::window()?
+        .prompt_with_message_and_default(message, default)
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn confirm(message: &str) -> bool {
+    web_sys::window().and_then(|w| w.confirm_with_message(message).ok()).unwrap_or(false)
+}
+
+/// Reloads the tree of the conversation open.
+fn load_tree(store: Store, channel_id: Id) {
+    spawn_local(async move {
+        match api::get::<Vec<Entry>>(&format!("/api/channels/{channel_id}/tree")).await {
+            Ok(entries) if store.current.get_untracked() == Some(channel_id) => {
+                if store.tree.with_untracked(|tree| *tree != entries) {
+                    store.tree.set(entries);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => store.fail(e),
+        }
+    });
+}
+
+#[component]
+pub fn Folder() -> View {
+    let store = use_context::<Store>();
+    let current = create_selector(move || store.current.get());
+    let collapsed = create_signal(std::collections::HashSet::<String>::new());
+    // Only documents show at first (notes, whiteboards, PDFs, and the folders holding them); the rest (code, images)
+    // is there for whoever asks.
+    let show_all = create_signal(false);
+    // The row whose actions are open (on a touch screen).
+    let menu_for = create_signal(None::<String>);
+    let picker = create_node_ref();
+
+    create_effect(move || {
+        if let Some(id) = current.get() {
+            load_tree(store, id);
+        }
+    });
+    // A change said since the pane opened (not one said before: the first load reads it), and a commit from elsewhere
+    // (the Code pane, a merge, the agent), which changes the files too.
+    let seen_change = Cell::new(store.folder_changed.get_clone_untracked());
+    create_effect(move || {
+        let change = store.folder_changed.get_clone();
+        if change == seen_change.replace(change.clone()) {
+            return;
+        }
+        if let Some((channel_id, _)) = change
+            && current.get_untracked() == Some(channel_id)
+        {
+            load_tree(store, channel_id);
+        }
+    });
+    let seen_version = Cell::new(store.code_version.get_untracked());
+    create_effect(move || {
+        let version = store.code_version.get();
+        if version == seen_version.replace(version) {
+            return;
+        }
+        if let Some(id) = current.get_untracked() {
+            load_tree(store, id);
+        }
+    });
+
+    // Where new entries go: the folder of what is open, or the top.
+    let target_folder = move || store.open_path.with_untracked(|p| p.as_deref().map(parent_of).unwrap_or_default().to_owned());
+    let joined = move |folder: &str, name: &str| if folder.is_empty() { name.to_owned() } else { format!("{folder}/{name}") };
+
+    let new_file = move |kind: EntryKind| {
+        let Some(channel_id) = current.get() else { return };
+        let (question, ext) = match kind {
+            EntryKind::Drawing => ("Name of the new whiteboard", ".excalidraw"),
+            _ => ("Name of the new note", ".md"),
+        };
+        let Some(name) = prompt(question, "") else { return };
+        let name = name.trim_end_matches(ext).to_owned();
+        let path = joined(&target_folder(), &format!("{name}{ext}"));
+        let content = match kind {
+            EntryKind::Drawing => String::new(),
+            _ => format!("# {name}\n\n"),
+        };
+        spawn_local(async move {
+            // Create-only: an existing note or board of that name is never written over.
+            let form = SaveNote { content, base_version: None, create: true };
+            let url = format!("/api/channels/{channel_id}/note?path={}", markdown::encode(&path));
+            match api::put::<NoteContent>(&url, &form).await {
+                Ok(note) => {
+                    store.open_path.set(Some(note.path));
+                    load_tree(store, channel_id);
+                }
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    let new_folder = move |_| {
+        let Some(channel_id) = current.get() else { return };
+        let Some(name) = prompt("Name of the new folder", "") else { return };
+        let path = joined(&target_folder(), &name);
+        spawn_local(async move {
+            match api::post::<()>(&format!("/api/channels/{channel_id}/folders"), &NewFolder { path }).await {
+                Ok(()) => load_tree(store, channel_id),
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    let on_upload = move |e: web_sys::Event| {
+        let Some(channel_id) = current.get() else { return };
+        let Some(input) = e.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()) else { return };
+        let Some(files) = input.files() else { return };
+        let folder = target_folder();
+        for index in 0..files.length() {
+            let Some(file) = files.get(index) else { continue };
+            let path = joined(&folder, &file.name());
+            if !is_document(entry_kind_of(&path)) {
+                show_all.set(true);
+            }
+            spawn_local(async move {
+                match api::upload_to_folder(channel_id, &path, &file).await {
+                    Ok(()) => load_tree(store, channel_id),
+                    Err(e) => store.fail(e),
+                }
+            });
+        }
+        input.set_value("");
+    };
+
+    // The note open, or the folder holding it, is not moved or deleted while it has changes on their way.
+    let busy_with = move |path: &str| {
+        store.note_dirty.get_untracked()
+            && store.open_path.with_untracked(|open| {
+                open.as_deref().is_some_and(|open| open == path || open.starts_with(&format!("{path}/")))
+            })
+    };
+    let rename = move |path: String| {
+        let Some(channel_id) = current.get() else { return };
+        if busy_with(&path) {
+            store.notice.set(Some("The note open is still saving. Try again in a moment.".into()));
+            return;
+        }
+        let Some(name) = prompt("New name", name_of(&path)) else { return };
+        let to = joined(parent_of(&path), &name);
+        spawn_local(async move {
+            let form = MoveEntry { from: path.clone(), to: to.clone() };
+            match api::post::<()>(&format!("/api/channels/{channel_id}/move"), &form).await {
+                Ok(()) => {
+                    // The note open follows its own move, or its folder's.
+                    let open = store.open_path.get_clone_untracked();
+                    if let Some(open) = open {
+                        if open == path {
+                            store.open_path.set(Some(to));
+                        } else if let Some(rest) = open.strip_prefix(&format!("{path}/")) {
+                            store.open_path.set(Some(format!("{to}/{rest}")));
+                        }
+                    }
+                    load_tree(store, channel_id);
+                }
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    let delete = move |path: String| {
+        let Some(channel_id) = current.get() else { return };
+        if busy_with(&path) {
+            store.notice.set(Some("The note open is still saving. Try again in a moment.".into()));
+            return;
+        }
+        if !confirm(&format!("Delete {path}? This cannot be undone.")) {
+            return;
+        }
+        spawn_local(async move {
+            let url = format!("/api/channels/{channel_id}/entry?path={}", markdown::encode(&path));
+            match api::delete::<()>(&url).await {
+                Ok(()) => {
+                    if store.open_path.get_clone().as_deref() == Some(path.as_str()) {
+                        store.open_path.set(None);
+                    }
+                    load_tree(store, channel_id);
+                }
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+
+    let visible = move || {
+        let hidden = collapsed.get_clone();
+        let everything = show_all.get();
+        store.tree.with(|entries| {
+            let shown = shown_entries(entries, everything);
+            entries
+                .iter()
+                .filter(|e| shown.contains(e.path.as_str()))
+                .filter(|e| !hidden.iter().any(|folder| e.path.starts_with(&format!("{folder}/"))))
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    };
+    let others = create_selector(move || store.tree.with(|entries| entries.len() - shown_entries(entries, false).len()));
+    let choose_icon = move |path: String| {
+        let Some(channel_id) = current.get_untracked() else { return };
+        store.icon_target.set(Some(path));
+        store.dialog.set(Some(crate::store::Dialog::EntryIcon(channel_id)));
+    };
+    let row = move |entry: Entry| {
+        let path = entry.path.clone();
+        let name = name_of(&entry.path).to_owned();
+        let indent = format!("padding-left: {}rem", 0.75 + depth(&entry.path) as f64 * 0.9);
+        let kind = entry.kind;
+        let is_open = {
+            let path = path.clone();
+            move || store.open_path.with(|p| p.as_deref() == Some(path.as_str()))
+        };
+        let click = {
+            let path = path.clone();
+            move |_| match kind {
+                EntryKind::Folder => collapsed.update(|c| {
+                    if !c.remove(&path) {
+                        c.insert(path.clone());
+                    }
+                }),
+                // A code file (any file Polybius does not open itself) shows in the repository's view, on the main branch.
+                EntryKind::File if !is_image(&path) => {
+                    store.code_rev.set(None);
+                    store.code.set(CodeView::File { path: path.clone() });
+                    crate::code::show_in_files(store);
+                }
+                _ => {
+                    store.files_repo.set(false);
+                    store.open_path.set(Some(path.clone()));
+                }
+            }
+        };
+        let glyph = {
+            let (path, chosen) = (path.clone(), entry.icon.clone());
+            move || {
+                let name = match (&chosen, kind) {
+                    (Some(chosen), _) => chosen.clone(),
+                    (None, EntryKind::Folder) if collapsed.with(|c| c.contains(&path)) => "folder".into(),
+                    (None, EntryKind::Folder) => "folder-open".into(),
+                    (None, kind) => default_icon(kind).into(),
+                };
+                crate::ui::icon(name, "h-4 w-4 shrink-0 opacity-80")
+            }
+        };
+        let label = match kind {
+            EntryKind::Note => name.trim_end_matches(".md").to_owned(),
+            EntryKind::Drawing => name.trim_end_matches(".excalidraw").to_owned(),
+            _ => name.clone(),
+        };
+        let label_class = if kind == EntryKind::File { "min-w-0 truncate text-muted" } else { "min-w-0 truncate" };
+        let expanded = {
+            let path = path.clone();
+            move || (kind == EntryKind::Folder).then(|| (!collapsed.with(|c| c.contains(&path))).to_string())
+        };
+        let chevron = {
+            let path = path.clone();
+            move || {
+                if kind != EntryKind::Folder {
+                    return view! { span(class="w-3 shrink-0") };
+                }
+                let class = if collapsed.with(|c| c.contains(&path)) { "folder-chevron" } else { "folder-chevron open" };
+                view! { span(class=class, aria-hidden="true") { (crate::ui::icon("alt-arrow-right", "h-3 w-3")) } }
+            }
+        };
+        let (rename_path, delete_path, icon_path) = (path.clone(), path.clone(), path.clone());
+        let named = format!("Actions on {name}");
+        // On a touch screen nothing hovers: the row's actions open below it from its ⋯ button.
+        let menu_open = {
+            let path = path.clone();
+            create_selector(move || menu_for.with(|m| m.as_deref() == Some(path.as_str())))
+        };
+        let toggle_menu = {
+            let path = path.clone();
+            move |_| menu_for.set(if menu_open.get_untracked() { None } else { Some(path.clone()) })
+        };
+        let strip = {
+            let (rename_path, delete_path, icon_path) = (path.clone(), path.clone(), path.clone());
+            move || {
+                if !menu_open.get() {
+                    return view! {};
+                }
+                let (rename_path, delete_path, icon_path) = (rename_path.clone(), delete_path.clone(), icon_path.clone());
+                view! {
+                    div(class="row-actions") {
+                        button(r#type="button", class="btn btn-small", on:click=move |_| { menu_for.set(None); choose_icon(icon_path.clone()); }) { (crate::ui::icon("palette", "h-4 w-4")) "Icon" }
+                        button(r#type="button", class="btn btn-small", on:click=move |_| { menu_for.set(None); rename(rename_path.clone()); }) { (crate::ui::icon("pen", "h-4 w-4")) "Rename" }
+                        button(r#type="button", class="btn btn-small btn-danger", on:click=move |_| { menu_for.set(None); delete(delete_path.clone()); }) { (crate::ui::icon("trash-bin-minimalistic", "h-4 w-4")) "Delete" }
+                    }
+                }
+            }
+        };
+        view! {
+            div {
+                div(class=move || if is_open() { "row-pill active group h-8 gap-0 p-0 pr-1/3" } else { "row-pill group h-8 gap-0 p-0 pr-1/3" }) {
+                    button(r#type="button", class="flex min-w-0 flex-1 items-center gap-1/2 py-1/3 text-left text-sm", style=indent, aria-expanded=expanded, on:click=click) {
+                        (chevron) (glyph) span(class=label_class) { (label) }
+                    }
+                    button(r#type="button", class="btn btn-icon btn-small row-hover h-6 w-6", aria-label="Change the icon", title="Change the icon", on:click=move |_| choose_icon(icon_path.clone())) { (crate::ui::icon("palette", "h-3.5 w-3.5")) }
+                    button(r#type="button", class="btn btn-icon btn-small row-hover h-6 w-6", aria-label="Rename", title="Rename", on:click=move |_| rename(rename_path.clone())) { (crate::ui::icon("pen", "h-3.5 w-3.5")) }
+                    button(r#type="button", class="btn btn-icon btn-small btn-danger row-hover h-6 w-6", aria-label="Delete", title="Delete", on:click=move |_| delete(delete_path.clone())) { (crate::ui::icon("trash-bin-minimalistic", "h-3.5 w-3.5")) }
+                    button(r#type="button", class="btn btn-icon btn-small row-more h-7 w-7", aria-label=named, aria-expanded=move || menu_open.get().to_string(), on:click=toggle_menu) { (crate::ui::icon("menu-dots", "h-4 w-4")) }
+                }
+                (strip)
+            }
+        }
+    };
+    let tool = "btn btn-small";
+
+    view! {
+        div(class="flex min-h-0 min-w-0 flex-1 gap-[var(--space)] p-[var(--space)] pt-1/3 pb-[calc(var(--space)+var(--safe-bottom))]") {
+            aside(class=move || if store.open_path.with(Option::is_some) || store.files_repo.get() {
+                "glass pane relative hidden w-64 shrink-0 flex-col overflow-hidden md:flex"
+            } else {
+                "glass pane relative flex w-full shrink-0 flex-col overflow-hidden md:w-64"
+            }) {
+                div(class="flex flex-wrap gap-1/5 px-1 pt-1 pb-1/3") {
+                    button(r#type="button", class=tool, on:click=move |_| new_file(EntryKind::Note)) { "New note" }
+                    button(r#type="button", class=tool, on:click=move |_| new_file(EntryKind::Drawing)) { "New board" }
+                    button(r#type="button", class=tool, on:click=new_folder) { "New folder" }
+                    input(r#ref=picker, r#type="file", multiple=true, class="hidden", on:change=on_upload)
+                    button(r#type="button", class=tool, on:click=move |_| {
+                        if let Some(input) = picker.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) { input.click(); }
+                    }) { "Upload" }
+                }
+                div(class="min-h-0 flex-1 space-y-1/5 overflow-y-auto px-1 pt-1/3 pb-1", data-scroll-edges="fade") {
+                    Keyed(list=visible, view=row, key=|e| (e.path.clone(), e.kind, e.icon.clone()))
+                }
+                div(class="px-1 pt-1/3") {
+                    button(r#type="button", class=move || if store.files_repo.get() { "btn btn-small w-full justify-start bg-[var(--hover)]" } else { "btn btn-small w-full justify-start" }, on:click=move |_| {
+                        store.code.set(CodeView::History);
+                        crate::code::show_in_files(store);
+                    }) {
+                        (crate::ui::icon("history", "h-4 w-4")) "History and branches"
+                    }
+                }
+                div(class=move || if others.get() == 0 { "hidden" } else { "px-1 pt-1/3 pb-1" }) {
+                    button(r#type="button", class="btn btn-small w-full justify-start", on:click=move |_| {
+                        // The other files show with their folders closed (a project's code can be thousands of files):
+                        // only the folders holding documents stay open.
+                        if !show_all.get_untracked() {
+                            // (Read first, written after: a signal is never written inside another's reading.)
+                            let closed: Vec<String> = store.tree.with_untracked(|entries| {
+                                let documents = shown_entries(entries, false);
+                                entries
+                                    .iter()
+                                    .filter(|e| e.kind == EntryKind::Folder && !documents.contains(e.path.as_str()))
+                                    .map(|e| e.path.clone())
+                                    .collect()
+                            });
+                            collapsed.update(|c| c.extend(closed));
+                        }
+                        show_all.set(!show_all.get_untracked());
+                    }) {
+                        (move || crate::ui::icon(if show_all.get() { "eye-closed" } else { "eye" }, "h-4 w-4"))
+                        (move || match (show_all.get(), others.get()) {
+                            (true, _) => "Show only the documents".to_owned(),
+                            (false, 1) => "Show 1 other file".to_owned(),
+                            (false, n) => format!("Show {n} other files"),
+                        })
+                    }
+                }
+            }
+            (viewer(store))
+        }
+    }
+}
+
+/// The icon of a file or a folder (`store.icon_target`), chosen by describing it.
+pub fn entry_icon(store: Store, channel_id: Id) -> View {
+    let Some(path) = store.icon_target.get_clone_untracked() else { return view! {} };
+    let current = store.tree.with_untracked(|t| t.iter().find(|e| e.path == path).and_then(|e| e.icon.clone()));
+    let had = current.is_some();
+    let chosen = create_signal(current);
+    let busy = create_signal(false);
+    let send = {
+        let path = path.clone();
+        move |icon: Option<String>| {
+            busy.set(true);
+            let form = SetIcon { path: path.clone(), icon };
+            spawn_local(async move {
+                let done = api::put::<()>(&format!("/api/channels/{channel_id}/icon"), &form).await;
+                if busy.is_alive() {
+                    busy.set(false);
+                }
+                match done {
+                    Ok(()) => {
+                        load_tree(store, channel_id);
+                        store.dialog.set(None);
+                    }
+                    Err(e) => store.fail(e),
+                }
+            });
+        }
+    };
+    // Suggested from its name, as people write it ("Roadmap.md" suggests maps).
+    let hint = crate::icons::name_hint(name_of(&path));
+    let picker = crate::icons::icon_picker(chosen, false, hint);
+    let shown_path = path.clone();
+    let use_it = send.clone();
+    let remove = if had {
+        view! { button(r#type="button", class="btn btn-small", disabled=move || busy.get(), on:click=move |_| send(None)) { "No icon" } }
+    } else {
+        view! {}
+    };
+    view! {
+        div(class="space-y-2") {
+            p(class="break-all font-mono text-xs text-muted") { (shown_path) }
+            (picker)
+            div(class="flex justify-end gap-1") {
+                (remove)
+                button(r#type="button", class="btn btn-small btn-primary", disabled=move || busy.get() || chosen.with(Option::is_none), on:click=move |_| use_it(chosen.get_clone())) {
+                    "Use this icon"
+                }
+            }
+        }
+    }
+}
+
+/// The note, whiteboard or file open, or the repository; rebuilt only when another one opens.
+fn viewer(store: Store) -> View {
+    let open = create_selector(move || (store.current.get(), store.open_path.get_clone()));
+    let showing_repo = create_selector(move || store.files_repo.get());
+    let pane = move || {
+        if showing_repo.get() {
+            return untrack(|| crate::code::repository(store));
+        }
+        let (Some(channel_id), Some(path)) = open.get_clone() else {
+            return view! { div(class="m-auto p-3 text-center text-sm text-muted") { "Pick a note or a whiteboard, or make one." } };
+        };
+        untrack(move || {
+            if path.to_lowercase().ends_with(".md") {
+                note_view(store, channel_id, path)
+            } else if path.to_lowercase().ends_with(".excalidraw") {
+                whiteboard(store, channel_id, path)
+            } else {
+                file_view(store, channel_id, path)
+            }
+        })
+    };
+    // On a phone, the file shows only once one is open (the tree takes the whole width until then).
+    let class = move || {
+        if store.open_path.with(Option::is_some) || store.files_repo.get() {
+            "glass pane relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+        } else {
+            "glass pane relative hidden min-h-0 min-w-0 flex-1 flex-col overflow-hidden md:flex"
+        }
+    };
+    view! { section(class=class) { (pane()) } }
+}
+
+fn file_view(store: Store, channel_id: Id, path: String) -> View {
+    let url = format!("/api/channels/{channel_id}/raw?path={}", markdown::encode(&path));
+    let download = format!("{url}&download=true");
+    let name = name_of(&path).to_owned();
+    let alt = name.clone();
+    let save = view! { a(href=download, download="", class="btn btn-glass w-fit") { (crate::ui::icon("download-minimalistic", "h-[18px] w-[18px]")) "Download" } };
+    let body = if is_image(&path) {
+        view! {
+            img(src=url, alt=alt, class="max-w-full rounded shadow-[var(--glass-lift)]")
+            div(class="flex flex-wrap gap-1") { (save) }
+        }
+    } else if path.to_lowercase().ends_with(".pdf") {
+        // Shown by the browser's own viewer, in a tab of its own.
+        view! {
+            div(class="flex flex-wrap gap-1") {
+                a(href=url, target="_blank", rel="noopener", class="btn btn-primary w-fit") { (crate::ui::icon("eye", "h-[18px] w-[18px]")) "Open" }
+                (save)
+            }
+        }
+    } else {
+        view! {
+            p(class="text-sm text-muted") { "Polybius does not show this kind of file." }
+            div(class="flex flex-wrap gap-1") { (save) }
+        }
+    };
+    view! {
+        div(class="space-y-2 overflow-y-auto p-2") {
+            button(r#type="button", class="btn btn-small md:hidden", on:click=move |_| store.open_path.set(None)) { (crate::ui::icon("alt-arrow-left", "h-4 w-4")) "Files" }
+            h2(class="text-lg font-semibold tracking-tight") { (name) }
+            (body)
+        }
+    }
+}
+
+/// What a note's or a board's saves share. It lives outside signals, so that a save finishing after the view is closed
+/// (or the last one, sent as it closes) can still use it.
+#[derive(Default)]
+struct Saving {
+    /// The file's version (git's id of its content) after our last load or save: the base of the next save.
+    version: RefCell<Option<String>>,
+    /// Whether a save is on its way.
+    in_flight: Cell<bool>,
+    /// How many saves were started: a reading begun before one is older than it.
+    started: Cell<u32>,
+    /// The latest content not saved yet.
+    unsaved: RefCell<Option<String>>,
+    /// Set when someone else changed the file: saving stops rather than write over their version.
+    blocked: Cell<bool>,
+}
+
+impl Saving {
+    fn version(&self) -> Option<String> {
+        self.version.borrow().clone()
+    }
+
+    fn set_version(&self, version: String) {
+        *self.version.borrow_mut() = Some(version);
+    }
+}
+
+/// Saves the latest unsaved content, one save at a time: while one is on its way, the content typed meanwhile waits
+/// and goes next, on the new base, so our own saves never conflict with each other. `after` runs after each save.
+fn save_soon(store: Store, url: String, saving: Rc<Saving>, after: Rc<dyn Fn()>) {
+    if saving.in_flight.get() || saving.blocked.get() {
+        return;
+    }
+    saving.in_flight.set(true);
+    spawn_local(async move {
+        loop {
+            let Some(content) = saving.unsaved.borrow().clone() else { break };
+            saving.started.set(saving.started.get().wrapping_add(1));
+            let form = SaveNote { content: content.clone(), base_version: saving.version(), create: false };
+            match api::put::<NoteContent>(&url, &form).await {
+                Ok(note) => {
+                    saving.set_version(note.version.clone());
+                    let mut unsaved = saving.unsaved.borrow_mut();
+                    if unsaved.as_deref() == Some(content.as_str()) {
+                        *unsaved = None;
+                    }
+                }
+                Err(e) => {
+                    if e.status == 409 {
+                        saving.blocked.set(true);
+                    }
+                    store.fail(e);
+                    break;
+                }
+            }
+        }
+        saving.in_flight.set(false);
+        after();
+    });
+}
+
+/// A note: rendered, or edited in place and saved a second after the last keystroke. Closing it (another note, the
+/// chat, another conversation) sends what is not saved yet.
+fn note_view(store: Store, channel_id: Id, path: String) -> View {
+    let content = create_signal(String::new());
+    let loaded = create_signal(false);
+    let editing = create_signal(false);
+    let dirty = create_signal(false);
+    // Someone else changed the note since it was loaded: our changes wait for the person's choice.
+    let conflict = create_signal(false);
+    let saving: Rc<Saving> = Rc::default();
+    let timer: Rc<RefCell<Option<Timeout>>> = Rc::default();
+    let url = format!("/api/channels/{channel_id}/note?path={}", markdown::encode(&path));
+
+    // After a save: still dirty only if more was typed meanwhile, in conflict if it was refused (the view may be gone).
+    let after: Rc<dyn Fn()> = {
+        let saving = Rc::clone(&saving);
+        Rc::new(move || {
+            if dirty.is_alive() {
+                let still = saving.unsaved.borrow().is_some();
+                dirty.set(still);
+                store.note_dirty.set(still);
+                conflict.set(saving.blocked.get());
+            }
+        })
+    };
+    let load = {
+        let (url, saving) = (url.clone(), Rc::clone(&saving));
+        move || {
+            let (url, saving) = (url.clone(), Rc::clone(&saving));
+            let saves_before = saving.started.get();
+            spawn_local(async move {
+                match api::get::<NoteContent>(&url).await {
+                    Ok(note) => {
+                        // Gone; or changes are on their way, or were sent while this was read; or this is our own save
+                        // coming back: keep what is shown.
+                        if !content.is_alive()
+                            || saving.unsaved.borrow().is_some()
+                            || saving.in_flight.get()
+                            || saving.started.get() != saves_before
+                            || (loaded.get_untracked() && saving.version().as_deref() == Some(note.version.as_str()))
+                        {
+                            return;
+                        }
+                        saving.set_version(note.version.clone());
+                        saving.blocked.set(false);
+                        content.set(note.content);
+                        if !loaded.get_untracked() {
+                            loaded.set(true);
+                        }
+                    }
+                    Err(e) => store.fail(e),
+                }
+            });
+        }
+    };
+    load();
+    {
+        let (path, load) = (path.clone(), load.clone());
+        let seen_version = Cell::new(store.code_version.get_untracked());
+        create_effect(move || {
+            // A commit from elsewhere (the Code pane, a merge, the agent) may have changed it too.
+            let version = store.code_version.get();
+            let committed = version != seen_version.replace(version);
+            let here = |c: &Option<(Id, String)>| c.as_ref().is_some_and(|(id, changed)| *id == channel_id && *changed == path);
+            let saved_here = store.folder_changed.with(here) || store.note_saved.with(here);
+            if committed || saved_here {
+                load();
+            }
+        });
+    }
+
+    register_open(OpenFile { url: url.clone(), saving: Rc::clone(&saving), after: Rc::clone(&after), board: None });
+    let on_input = {
+        let (url, saving, timer, after) = (url.clone(), Rc::clone(&saving), Rc::clone(&timer), Rc::clone(&after));
+        move |e: web_sys::Event| {
+            let Some(area) = e.target().and_then(|t| t.dyn_into::<web_sys::HtmlTextAreaElement>().ok()) else { return };
+            *saving.unsaved.borrow_mut() = Some(area.value());
+            dirty.set(true);
+            store.note_dirty.set(true);
+            let (url, saving, after) = (url.clone(), Rc::clone(&saving), Rc::clone(&after));
+            *timer.borrow_mut() = Some(Timeout::new(1_000, move || save_soon(store, url, saving, after)));
+        }
+    };
+    // "Keep mine": our text replaces theirs. "Take theirs": our unsaved text is dropped and theirs loads.
+    let keep_mine = {
+        let (url, saving, after) = (url.clone(), Rc::clone(&saving), Rc::clone(&after));
+        move |_| {
+            // Ours goes on top of the version there now (read first), so later saves are checked against it as usual.
+            let (url, saving, after) = (url.clone(), Rc::clone(&saving), Rc::clone(&after));
+            spawn_local(async move {
+                match api::get::<NoteContent>(&url).await {
+                    Ok(current) => {
+                        saving.set_version(current.version.clone());
+                        saving.blocked.set(false);
+                        if conflict.is_alive() {
+                            conflict.set(false);
+                        }
+                        save_soon(store, url, saving, after);
+                    }
+                    Err(e) => store.fail(e),
+                }
+            });
+        }
+    };
+    let take_theirs = {
+        let (saving, load) = (Rc::clone(&saving), load.clone());
+        move |_| {
+            *saving.unsaved.borrow_mut() = None;
+            saving.blocked.set(false);
+            conflict.set(false);
+            dirty.set(false);
+            store.note_dirty.set(false);
+            load();
+        }
+    };
+    let done = {
+        let (url, saving, timer, after) = (url.clone(), Rc::clone(&saving), Rc::clone(&timer), Rc::clone(&after));
+        move |_| {
+            timer.borrow_mut().take();
+            save_soon(store, url.clone(), Rc::clone(&saving), Rc::clone(&after));
+            editing.set(false);
+        }
+    };
+    {
+        let (url, saving, timer) = (url.clone(), Rc::clone(&saving), Rc::clone(&timer));
+        on_cleanup(move || {
+            // Closing within a second of the last keystroke: what was typed still goes.
+            timer.borrow_mut().take();
+            store.note_dirty.set(false);
+            unregister_open(&saving);
+            save_soon(store, url, saving, Rc::new(|| {}));
+        });
+    }
+
+    let usernames: Vec<String> = store.users.with_untracked(|u| u.iter().map(|u| u.username.clone()).collect());
+    let title = name_of(&path).trim_end_matches(".md").to_owned();
+    let rendered = {
+        let path = path.clone();
+        move || {
+            let context = NoteContext { channel_id, path: &path };
+            content.with(|c| markdown::render(c, &usernames, Some(&context)))
+        }
+    };
+
+    view! {
+        header(class="flex items-center gap-1 px-2 pt-1 pb-1") {
+            button(r#type="button", class="btn btn-small md:hidden", on:click=move |_| store.open_path.set(None)) { (crate::ui::icon("alt-arrow-left", "h-4 w-4")) "Files" }
+            h2(class="min-w-0 flex-1 truncate text-base font-semibold") { (title) }
+            span(class="text-xs text-faint") { (if conflict.get() { "Not saved" } else if dirty.get() { "Saving…" } else { "" }) }
+            (if editing.get() {
+                let done = done.clone();
+                view! { button(r#type="button", class="btn btn-small btn-primary", on:click=done) { "Done" } }
+            } else {
+                view! { button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| editing.set(true)) { (crate::ui::icon("pen", "h-4 w-4")) "Edit" } }
+            })
+        }
+        (if conflict.get() {
+            let (keep_mine, take_theirs) = (keep_mine.clone(), take_theirs.clone());
+            view! {
+                div(class="mx-1 mb-1/3 flex flex-wrap items-center gap-1 rounded bg-[var(--hover)] py-1 pr-1 pl-2 text-sm text-text") {
+                    span(class="flex-1") { "Someone else changed this note since you opened it. Your changes are not saved yet." }
+                    button(r#type="button", class="btn btn-small btn-glass", on:click=take_theirs) { "Take theirs" }
+                    button(r#type="button", class="btn btn-small btn-primary", on:click=keep_mine) { "Keep mine" }
+                }
+            }
+        } else {
+            view! {}
+        })
+        (if !loaded.get() {
+            view! { p(class="p-2 text-sm text-faint") { "Loading…" } }
+        } else if editing.get() {
+            let on_input = on_input.clone();
+            view! {
+                textarea(
+                    class="min-h-0 flex-1 resize-none bg-transparent px-2 py-2 font-mono text-sm leading-relaxed text-[var(--prompt-text)] focus:outline-none",
+                    bind:value=content,
+                    on:input=on_input,
+                )
+            }
+        } else {
+            let html = rendered();
+            view! {
+                div(class="min-h-0 flex-1 overflow-y-auto") {
+                    div(class="note-body mx-auto max-w-3xl px-2 py-2 text-[15px] leading-relaxed text-text", dangerously_set_inner_html=html, on:click=follow_link)
+                }
+            }
+        })
+    }
+}
+
+thread_local! {
+    /// Whether the whiteboard library is being loaded (a second board opening meanwhile waits for it).
+    static LIBRARY_LOADING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Loads the whiteboard library the first time it is needed (once, however many boards ask at the same time).
+async fn whiteboard_library() -> Result<JsValue, JsValue> {
+    let window = web_sys::window().ok_or(JsValue::NULL)?;
+    let get = || Reflect::get(&window, &JsValue::from_str("polybiusWhiteboard"));
+    if !get()?.is_undefined() {
+        return get();
+    }
+    if LIBRARY_LOADING.get() {
+        for _ in 0..1200 {
+            gloo_timers::future::TimeoutFuture::new(100).await;
+            if !get()?.is_undefined() {
+                return get();
+            }
+            if !LIBRARY_LOADING.get() {
+                break;
+            }
+        }
+        return Err(JsValue::NULL);
+    }
+    LIBRARY_LOADING.set(true);
+    let loaded = async {
+        let document = window.document().ok_or(JsValue::NULL)?;
+        let head = document.head().ok_or(JsValue::NULL)?;
+        let style = document.create_element("link")?;
+        style.set_attribute("rel", "stylesheet")?;
+        style.set_attribute("href", "/whiteboard/excalidraw.css")?;
+        head.append_child(&style)?;
+        let script: web_sys::HtmlScriptElement = document.create_element("script")?.dyn_into()?;
+        script.set_src("/whiteboard/excalidraw.js");
+        let done = Promise::new(&mut |resolve, reject| {
+            script.set_onload(Some(&resolve));
+            script.set_onerror(Some(&reject));
+        });
+        head.append_child(&script)?;
+        JsFuture::from(done).await
+    }
+    .await;
+    LIBRARY_LOADING.set(false);
+    loaded?;
+    get()
+}
+
+fn call(library: &JsValue, name: &str, args: &[JsValue]) -> Result<JsValue, JsValue> {
+    let function: Function = Reflect::get(library, &JsValue::from_str(name))?.dyn_into()?;
+    function.apply(library, &args.iter().collect::<Array>())
+}
+
+fn dark_mode() -> bool {
+    web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.document_element())
+        .and_then(|e| e.get_attribute("data-mode"))
+        .is_some_and(|m| m == "dark")
+}
+
+/// A mounted whiteboard: the library, the element, and the callback Excalidraw calls on each change.
+type Mounted = Option<(JsValue, web_sys::Element, Closure<dyn FnMut(String)>)>;
+
+/// A whiteboard: Excalidraw mounted in the page. Each change is saved a second later on the version it was drawn on;
+/// when someone else saved the board meanwhile, it reloads with their version (if nothing is unsaved here), and a save
+/// that would overwrite theirs is refused and said.
+fn whiteboard(store: Store, channel_id: Id, path: String) -> View {
+    let host = create_node_ref();
+    let status = create_signal("Loading…");
+    let mounted: Rc<RefCell<Mounted>> = Rc::default();
+    let saving: Rc<Saving> = Rc::default();
+    let url = format!("/api/channels/{channel_id}/note?path={}", markdown::encode(&path));
+
+    {
+        let (mounted, saving, url) = (Rc::clone(&mounted), Rc::clone(&saving), url.clone());
+        on_mount(move || {
+            let Some(element) = host.try_get().and_then(|n| n.dyn_into::<web_sys::Element>().ok()) else { return };
+            spawn_local(async move {
+                let library = whiteboard_library().await;
+                // The board may have been closed while the library or the scene loaded: then nothing is mounted.
+                if !status.is_alive() {
+                    return;
+                }
+                let Ok(library) = library else {
+                    status.set("The whiteboard could not load. Reload the page to try again.");
+                    return;
+                };
+                let note = match api::get::<NoteContent>(&url).await {
+                    Ok(note) => note,
+                    Err(e) => {
+                        store.fail(e);
+                        return;
+                    }
+                };
+                if !status.is_alive() {
+                    return;
+                }
+                saving.set_version(note.version.clone());
+                let on_change = {
+                    let (saving, url) = (Rc::clone(&saving), url.clone());
+                    // After a refused save, the board says so until it is reopened (with the other person's version).
+                    let after: Rc<dyn Fn()> = {
+                        let saving = Rc::clone(&saving);
+                        Rc::new(move || {
+                            if saving.blocked.get() && status.is_alive() {
+                                status.set("Not saved: someone else changed this board. Reopen it to see their version.");
+                            }
+                        })
+                    };
+                    Closure::<dyn FnMut(String)>::new(move |json: String| {
+                        *saving.unsaved.borrow_mut() = Some(json);
+                        save_soon(store, url.clone(), Rc::clone(&saving), Rc::clone(&after));
+                    })
+                };
+                let args = [
+                    JsValue::from(element.clone()),
+                    JsValue::from_str(&note.content),
+                    JsValue::from_bool(dark_mode()),
+                    on_change.as_ref().clone(),
+                ];
+                match call(&library, "mount", &args) {
+                    Ok(_) => {
+                        status.set("");
+                        register_open(OpenFile {
+                            url: url.clone(),
+                            saving: Rc::clone(&saving),
+                            after: Rc::new(|| {}),
+                            board: Some((library.clone(), element.clone())),
+                        });
+                        *mounted.borrow_mut() = Some((library, element, on_change));
+                    }
+                    Err(_) => status.set("This whiteboard's file is damaged, so it was not opened (nothing was changed)."),
+                }
+            });
+        });
+    }
+    // Someone else saved this board: show their version, unless a change of ours is unsaved or on its way.
+    {
+        let (mounted, saving, url, path) = (Rc::clone(&mounted), Rc::clone(&saving), url.clone(), path.clone());
+        let seen_version = Cell::new(store.code_version.get_untracked());
+        create_effect(move || {
+            // Saved by someone in the Files pane, or perhaps changed by a commit from elsewhere.
+            let version = store.code_version.get();
+            let committed = version != seen_version.replace(version);
+            let here = |c: &Option<(Id, String)>| c.as_ref().is_some_and(|(id, changed)| *id == channel_id && *changed == path);
+            let saved_here = store.folder_changed.with(here) || store.note_saved.with(here);
+            if !(committed || saved_here) || mounted.borrow().is_none() {
+                return;
+            }
+            let (mounted, saving, url) = (Rc::clone(&mounted), Rc::clone(&saving), url.clone());
+            spawn_local(async move {
+                let Ok(note) = api::get::<NoteContent>(&url).await else { return };
+                if saving.in_flight.get()
+                    || saving.unsaved.borrow().is_some()
+                    || saving.version().as_deref() == Some(note.version.as_str())
+                {
+                    return;
+                }
+                let mounted = mounted.borrow();
+                let Some((library, element, on_change)) = mounted.as_ref() else { return };
+                // A change drawn in the last second may still wait in the board: send it first. It then goes on the
+                // version it was drawn on (refused if that is no longer the current one), never on top of theirs.
+                let _ = call(library, "flush", &[JsValue::from(element.clone())]);
+                if saving.in_flight.get() || saving.unsaved.borrow().is_some() {
+                    return;
+                }
+                saving.set_version(note.version.clone());
+                saving.blocked.set(false);
+                let args = [
+                    JsValue::from(element.clone()),
+                    JsValue::from_str(&note.content),
+                    JsValue::from_bool(dark_mode()),
+                    on_change.as_ref().clone(),
+                ];
+                let _ = call(library, "mount", &args);
+            });
+        });
+    }
+    let board_saving = Rc::clone(&saving);
+    on_cleanup(move || {
+        unregister_open(&board_saving);
+        if let Some((library, element, on_change)) = mounted.borrow_mut().take() {
+            // Unmounting sends the last change (through on_change, to the saves), so the closure lives until it returns.
+            let _ = call(&library, "unmount", &[JsValue::from(element)]);
+            drop(on_change);
+        }
+    });
+
+    let title = name_of(&path).trim_end_matches(".excalidraw").to_owned();
+    view! {
+        header(class="flex items-center gap-1 px-2 pt-1 pb-1") {
+            button(r#type="button", class="btn btn-small md:hidden", on:click=move |_| store.open_path.set(None)) { (crate::ui::icon("alt-arrow-left", "h-4 w-4")) "Files" }
+            h2(class="min-w-0 flex-1 truncate text-base font-semibold") { (title) }
+            span(class="text-xs text-faint") { (status.get()) }
+        }
+        div(class="relative min-h-0 flex-1") {
+            div(r#ref=host, class="absolute inset-0")
+        }
+    }
+}

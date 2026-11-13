@@ -1,0 +1,13 @@
+/* Polybius overrides on Excalidraw's interface: nothing that leads to an outside host.
+
+   The library sidebar's trigger (top right) is hidden: the library is not kept between sessions, and its
+   "Browse libraries" link and "Publish selected" item (whose test id is, in 0.18.1, "lib-dropdown--remove")
+   go to libraries.excalidraw.com; both are hidden too, for when the sidebar is opened from its Search tab.
+   The web-embed tool is hidden as well: embeds are refused (validateEmbeddable={false}), since an embedded page
+   would make every viewer of the board load it from its host. */
+.excalidraw .default-sidebar-trigger,
+.excalidraw [data-testid="toolbar-embeddable"],
+.excalidraw .library-menu-browse-button,
+.excalidraw [data-testid="lib-dropdown--remove"] {
+	display: none !important;
+}

@@ -1,0 +1,50 @@
+Polybius
+Copyright 2026 Koseka
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE),
+with the following exclusion.
+
+BRAND ASSETS ARE NOT COVERED BY THE LICENSE
+
+The Koseka and Koseka Labs names, the Koseka logo mark and the Koseka Labs
+banner (img/koseka-labs-banner.svg: the mark with the name set in the Koseka
+Sans typeface, as outlines) are trademarks and copyrighted works of Koseka. All
+rights reserved. They are included in this repository only to identify the
+project; no license to reproduce, modify or use them is granted by the Apache
+License or otherwise. The Koseka Sans typeface itself is not part of this
+repository: a deployment uploads it as its own font.
+
+THIRD-PARTY WORKS
+
+This product includes the following third-party works, under their own licenses:
+
+- Solar icons by 480 Design (https://www.figma.com/community/file/1166831539721848736),
+  licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/); recoloured to currentColor.
+  Packaged by Hakim Saoudi (https://github.com/saoudi-h/solar-icons), Copyright (c) 2024 Hakim Saoudi, MIT License.
+  The whole set is in crates/web/public/icons/solar/, with both licences (LICENSE, LICENSE-THIRD-PARTY) and the
+  upstream commit (VERSION), copied from koseka-brand by its icons/sync-icons.sh.
+- Geist (crates/web/public/fonts/geist.woff2), Copyright 2024 The Geist Project
+  Authors, licensed under the SIL Open Font License 1.1
+  (crates/web/public/fonts/OFL-Geist.txt).
+
+- Excalidraw (@excalidraw/excalidraw 0.18.1), Copyright (c) 2020 Excalidraw,
+  licensed under the MIT License. It is bundled, with the libraries it uses, in
+  crates/web/public/whiteboard/ (built from crates/web/whiteboard/). Every npm
+  package in those bundles is listed, with its version, its license and the
+  license's text, in crates/web/public/whiteboard/THIRD-PARTY-LICENSES.txt
+  (written by the build); the license comments found in their sources are kept in
+  excalidraw.js.LEGAL.txt and mermaid.js.LEGAL.txt. Among them: React and
+  ReactDOM (MIT), Mermaid (MIT), D3 (ISC), KaTeX (MIT), Chevrotain (Apache 2.0),
+  browser-fs-access (Apache 2.0), roughjs, jotai, pica and image-blob-reduce
+  (MIT), pako (MIT and Zlib), fonteditor-core (MIT) and harfbuzzjs (MIT).
+- The fonts Excalidraw draws with, in crates/web/public/whiteboard/fonts/:
+  Excalifont (Copyright (c) 2024 Excalidraw) and Virgil (Copyright (c) 2011 Your
+  Own Font Foundry), Assistant (Copyright 2020 The Assistant Project Authors and
+  2010 The Source Sans Pro Authors, Reserved Font Name "Source"), Nunito
+  (Copyright 2014 The Nunito Project Authors), Lilita One (Copyright (c) 2011
+  Juan Montoreano, Reserved Font Name "Lilita One"), Cascadia Code (Copyright (c)
+  2020 Microsoft Corporation) and Liberation Sans (digitized data Copyright 2007
+  Ascender Corporation), each licensed under the SIL Open Font License 1.1; and
+  Comic Shanns (Copyright (c) 2018 Shannon Miwa, 2023 Jesus Gonzalez, 2023
+  Rodrigo Batista de Moraes, 2024 Fini Jastrow, 2024 Kyle Beechly), licensed
+  under the MIT License.

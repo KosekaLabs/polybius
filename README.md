@@ -1,0 +1,120 @@
+<p align="center">
+  <a href="https://labs.koseka.net"><img src="./img/koseka-labs-banner.svg" alt="Koseka Labs"></a>
+  <p align="center">
+    Contributions, corrections, and requests can be made through GitHub.
+  </p>
+  <p align="center">Thank you for your interest in the project, enjoy your reading! 🚀</p>
+</p>
+
+<div align="center">
+  <a href="https://labs.koseka.net/phased-versioning"><img src="https://img.shields.io/badge/Versioning-Phased-304CD3?style=flat&color=12398D" alt="Phased Versioning" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-723179?style=flat" alt="License" /></a>
+  <br>
+  <a href="https://github.com/KosekaLabs/polybius/commits/dev"><img src="https://img.shields.io/github/last-commit/KosekaLabs/polybius?display_timestamp=committer&logo=github&color=438240" alt="last commit" /></a>
+  <a href="https://github.com/KosekaLabs/polybius/milestones"><img src="https://img.shields.io/github/milestones/all/KosekaLabs/polybius?logo=github&color=5288DF" alt="milestones" /></a>
+</div>
+
+---
+
+**Polybius** is one app for a team's conversations, notes and whiteboards, with its AI agents in the room. It brings together what usually takes three tools (a team chat, a knowledge base of notes, and a separate AI assistant) in a single web app for the desktop that installs as a PWA on phones.
+
+- **A workspace of channels**: each channel is a project its members are invited into, named as you like, with its own icon; only its members see it, its messages and its files.
+- **Direct messages and threads**, with agents taking part like any other member: everyone has a conversation with the agent, and mentioning it in a channel brings it in.
+- **A message box that writes Markdown live**, with files placed right inside the text.
+- **Every conversation is a git repository**, on the server: its notes (Markdown, edited right in the app), whiteboards built on [Excalidraw](https://excalidraw.com), PDFs and code live in it, each change a commit by whoever made it; the Files view shows the documents (with icons chosen by describing them), the code a click away.
+- **Its repository on the server only** (changed from Polybius, never cloned; a single file can be downloaded; an existing project is brought in once from its address, beside the notes): browse its branches, files, history and commits right beside the conversation, where every change is said. Pull requests open as cards in the conversation, are reviewed in their threads (with comments on the lines of their changes), have their conflicts resolved there and are merged from Polybius; and files are edited, added, uploaded, moved and deleted from the browser too (on a phone, say), each change a commit to the branch or to a new branch proposed for review.
+- **Voice messages**, paused and resumed as often as needed while recording, that play back at 1×, 1.5×, 2×, 2.5× or 3×, each with an editable transcript (hidden by default) that agents read.
+- **Notifications on your devices** (Web Push, signed and encrypted by the server itself) for direct messages, mentions and replies in threads you took part in, when Polybius isn't open in front of you; on an iPhone, once it's added to the Home Screen.
+- **Profiles**: a name, a username and a profile picture. No email address is ever asked for.
+- **Themes and fonts**: black on white or white on black by default, following the system, plus Clay, Heather and Tide, each light and dark, in panes of glass over washes of the theme's colours; any font can be imported, with [Geist](https://vercel.com/font) as the fallback.
+
+The server is written in Rust, with its data in [Turso](https://github.com/tursodatabase/turso) (SQLite rewritten in Rust) and plain files, and so is the interface ([Sycamore](https://sycamore.dev), compiled to WebAssembly, styled with [Tailwind CSS](https://tailwindcss.com)). The project is in active development: invite-only accounts, a space of invite-only channels, direct messages, threads, Markdown messages with files, images and voice messages, optional project folders of notes and whiteboards, repositories hosted in channels with pull requests and changes from the browser, profiles, imported fonts, live updates, and Claude as a member all work. Reading repositories linked on GitHub, search and importing from other tools are still to come.
+
+<h2><img height="20" alt="branches" src="./img/branches.svg">&nbsp;&nbsp;Branches</h2>
+
+| Branch | Description                                                 |
+| :----- | :---------------------------------------------------------- |
+| `dev`  | The development branch; no version branch has been cut yet. |
+
+**Note for Contributors:** Please submit all feature requests and standard bug fixes to the **`dev`** branch.
+
+<h2><img height="20" alt="installation" src="./img/installation.svg">&nbsp;&nbsp;Installation</h2>
+
+The project is still in active development, so there is no stable version yet. To build it from the `dev` branch, you need [Rust](https://www.rust-lang.org/tools/install) with the `wasm32-unknown-unknown` target and the [Trunk](https://trunkrs.dev) WASM bundler:
+
+```sh
+rustup target add wasm32-unknown-unknown                    # Adds the WebAssembly compilation target.
+cargo install trunk                                         # Installs the Trunk WASM bundler.
+git clone https://github.com/KosekaLabs/polybius.git        # Clones the repository.
+cd polybius
+```
+
+<h2><img height="20" alt="usage" src="./img/usage.svg">&nbsp;&nbsp;Usage</h2>
+
+```sh
+cd crates/web && trunk build --release && cd ../..          # Builds the interface into crates/web/dist/.
+cargo run --release -p polybius-server                      # Runs the server on http://127.0.0.1:3500, serving the interface.
+```
+
+At its first start the server prints an invite link: whoever opens it creates the first account, the workspace's admin, who then invites the others from the settings (and names the workspace there). The program is also the workspace's command line, for a server reached over SSH (`polybius help` lists it all):
+
+```sh
+polybius                                  # Runs the server (as `polybius serve` does).
+polybius invite                           # Prints a link that makes one account.
+polybius backups folder /data/backup/polybius   # Where the daily backups of the whole workspace go.
+polybius backup                           # Backs up the workspace now; `polybius backups` lists them.
+polybius restore 2026-11-13-030000        # Puts a backup back, the server stopped (what was there is set aside).
+polybius import Polybius ./polybius.bundle    # Brings a project into a channel (a repository, a bundle or a folder).
+polybius port 4444                        # Moves Polybius to another port, as an admin can in the settings.
+polybius deploy                           # Builds Polybius from its channel's dev on the server and restarts into it.
+```
+
+**Polybius deploys itself.** An admin deploys it from the settings (Deployment) or with `polybius deploy`: the server checks out the branch `dev` of the channel whose repository is Polybius's source (the channel named polybius, or the one chosen: `polybius deploy channel NAME`) in its build folder, builds it there (cargo and Trunk, from `~/.cargo/bin` and `~/.local/node/bin` or the `PATH`, at the lowest priority, `CARGO_TARGET_DIR` honoured), tries the new binary, backs the workspace up (where backups go, else a copy of the database in `backups/` of the data folder), puts the new binary and interface in place of the running ones (keeping those as `.old`) and restarts into it, in the same process, under systemd or not. The channel hears it, and the log is `deploy.log` in the data folder. `polybius deploy rollback` (or Roll back in the settings) puts the `.old` ones back the same way; a version that does not start is rolled back by itself when systemd starts it again.
+
+**The agent at work.** With `POLYBIUS_AGENT=claude-code`, the agent works in the workspace when someone asks it, in a channel or a direct conversation: it starts at the workspace's root, with its `AGENTS.md` (the workspace's instructions for agents, above each repository's own), every channel's repository to read, and its own copy of each, where it changes files, runs commands, builds and tests. What it commits comes into the channels' repositories (merged if they moved meanwhile, else onto a branch of their own), told in each channel, but only into channels the person asking is in. It runs contained by bubblewrap: the system's programs and the Rust toolchain read only, its own folder (`agent/` in the data folder), and nothing else of the server, not the database, the keys, the settings or the command line's socket. It signs in to Claude on its own, once, by an admin in the settings (Agent), or from a terminal with `polybius agent sign-in`; the admin chooses there too the model it uses, how hard it thinks and what it may do on its own as it works (`polybius agent model`, `polybius agent effort`, `polybius agent permissions`): Claude Code's permission modes, Plan (it reads and proposes, and carries out its plan once it is approved), Accept edits (it changes files, which Polybius commits; its commands are approved first), Auto (Claude Code refuses what it finds risky, and what is hard to undo is approved first) or Bypass permissions (anything, within its container: the default). Outside bypass, what the mode would ask about appears as a card in the conversation, where the agent answers, to approve or deny: by the conversation's members (or any admin), or by admins only, as the admin chooses (`polybius agent approvals`); a request nobody answers within half an hour, or still waiting when the work ends, is denied. Until it is signed in, or without bubblewrap, it only talks.
+
+With the server running, the commands go through it (a socket in the data folder that only its user can open); stopped, they work on the workspace themselves. Two never use one workspace at once. The server reads these environment variables:
+
+| Variable | What it sets | Default |
+| :-- | :-- | :-- |
+| `POLYBIUS_ADDR` | The address the server listens on. | `127.0.0.1:3500` |
+| `POLYBIUS_WEB` | The interface's build directory. | `crates/web/dist` |
+| `POLYBIUS_DATA` | The data folder: the database, the attachments, the conversations' repositories (`repositories/`, each with its drafts and icons beside it), the profile pictures, the fonts, and the key that signs notifications (`push.key`, made at the first start). | `data` |
+| `POLYBIUS_GIT` | The git program that hosts repositories (Polybius writes their commits with it, and imports projects with it); without git, channels cannot host one. | `git` |
+| `POLYBIUS_URL` | The address people open, used in invite links; an `https://` address marks the session cookie secure. Its port follows the one chosen (`polybius port`, or the settings), unless something in front of Polybius serves it on another port. | `http://` + address |
+| `POLYBIUS_FRONT` | `tailscale`: Tailscale serves Polybius over HTTPS on the chosen port, and Polybius tells it so itself (its user must be Tailscale's operator: `tailscale set --operator=$USER`). Unset, Polybius listens on the port itself. | unset |
+| `POLYBIUS_BACKUPS` | Where backups go until one is chosen with `polybius backups folder` or in the settings. | none |
+| `POLYBIUS_BUILD` | Where Polybius builds itself to deploy, kept between deploys so each build is incremental (outside the data folder; a folder with anything in it is used only if a deploy made it). | `~/polybius-build` |
+| `POLYBIUS_WORKSPACE_NAME` | The workspace's name until an admin sets one in the settings (`POLYBIUS_SPACE_NAME`, its first name, is still read). | `Polybius` |
+| `POLYBIUS_AGENT` | Where the AI agent's answers come from: `claude-code` (Claude Code on the server, under the account it is signed in with), `anthropic` (the Claude API) or `openai` (any OpenAI-compatible API, such as a model you host). Unset, there is no agent. | unset |
+| `POLYBIUS_AGENT_MODEL` | The agent's model (required with `openai`). | the backend's |
+| `POLYBIUS_AGENT_URL` | With `openai`: the API's base address, ending in `/v1`; `POLYBIUS_AGENT_API_KEY` holds its key if it needs one. | unset |
+| `POLYBIUS_AGENT_USERNAME`, `POLYBIUS_AGENT_NAME` | The agent's handle in mentions and the name it shows. | `claude`, `Claude` |
+| `ANTHROPIC_API_KEY` | With `anthropic`: the Claude API key (set alone, it means `anthropic`). | unset |
+| `POLYBIUS_CLAUDE_BIN` | With `claude-code`: the Claude Code binary. | `claude` |
+| `POLYBIUS_AGENT_CLAUDE_CONFIG` | With `claude-code`: where the agent's own Claude Code sign-in, settings and memory are kept. | `agent/home/.claude` in the data folder |
+| `POLYBIUS_BWRAP` | Bubblewrap, which contains the agent when it works. | `/usr/bin/bwrap` |
+| `POLYBIUS_AGENT_MOUNTS` | Server folders mounted into the agent's container, separated by commas: `PATH` (read only), `PATH:rw` (read and write for an admin's request) or `PATH:rw:CHANNEL` (read and write when the person asking may change that channel). Nested entries go parents first; Polybius's backups folder shows empty inside them; the server's home, its hidden folders and the data folder are never mounted. | none |
+| `POLYBIUS_AGENT_SCHEDULE` | Channels the agent looks in on by itself, separated by commas: `CHANNEL:MINUTES` (5 at least). Each look goes on in a thread of its own there, with the first admin's rights, and posts only when something needs a person; the workspace's `AGENTS.md` says what to do on them. | none |
+| `POLYBIUS_NODE` | Node and npm for the agent when it works: a folder holding `bin/node`, read only in its container (npm keeps its cache and global installs in the agent's home). Without one, the agent has no Node. | `~/.local/node` |
+| `POLYBIUS_TRANSCRIBE` | A local speech-to-text command that receives a voice message's file as its last argument and prints the transcript; without it, senders write their own. | unset |
+
+Recording voice messages needs HTTPS (or `localhost`), as browsers only open the microphone on secure pages. While working on the interface, run the server and `trunk serve` in `crates/web` side by side: Trunk serves the interface on <http://127.0.0.1:8080> with live reload and forwards `/api` to the server. The whiteboard is a self-hosted build of Excalidraw, committed in `crates/web/public/whiteboard/`; to rebuild it, run `npm ci && npm run build` in `crates/web/whiteboard/` (the Chinese, Japanese and Korean handwriting font is left out unless `WHITEBOARD_WITH_CJK=1`; it then needs its line in the NOTICE).
+
+<h2><img height="20" alt="security" src="./img/security.svg">&nbsp;&nbsp;Security</h2>
+
+Vulnerabilities and sensitive information should not be reported via public GitHub issues. Please refer to the [Security Policy](SECURITY.md) for details on supported versions and instructions on how to responsibly disclose security concerns.
+
+<h2><img height="20" alt="contributing" src="./img/contributing.svg">&nbsp;&nbsp;Contributing</h2>
+
+This project is open to contributions and suggestions, and any help or feedback is highly appreciated. There is no code of conduct, but please be respectful and considerate when engaging with the community.
+
+This project follows [Phased Versioning](https://labs.koseka.net/phased-versioning) for its versioning, branching, and release rules, and [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) for its commit messages. So, make sure to read both first before contributing to the project in any way. Additionally, please refer to the [Contribution Guide](CONTRIBUTING.md) for setup instructions and guidance on how to contribute to the project.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project by you, shall be licensed as below, without any additional terms or conditions.
+
+<h2><img height="20" alt="license" src="./img/license.svg">&nbsp;&nbsp;License</h2>
+
+Copyright 2026 Koseka.
+
+This project is licensed under the [Apache License (Version 2.0)](LICENSE). The Koseka and Koseka Labs names, the mark and the banner are brand assets of Koseka and are not covered by it, and the third-party fonts and icons keep their own licenses — see the [NOTICE](NOTICE).

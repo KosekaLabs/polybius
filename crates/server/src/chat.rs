@@ -1,0 +1,812 @@
+//! Conversations: channels (projects their members were invited into) and direct conversations, both open to their
+//! members only, with their messages and threads. Every change is pushed to the members concerned through `Live`.
+
+use axum::{
+    Json,
+    extract::{Path, Query, State},
+    http::StatusCode,
+};
+use polybius_protocol::{
+    AddMember, Channel, ChannelKind, EditChannel, EditMessage, Event, Id, LineAnchor, Message, NewChannel, NewDirect,
+    NewMessage, Push, Thread, User, Workspace,
+};
+use serde::Deserialize;
+
+use crate::{
+    AppState,
+    auth::{CurrentUser, all_users, user_by_id},
+    db::{Db, now},
+    error::{ApiError, ApiResult, to_completion},
+};
+
+/// The longest message accepted, in characters.
+pub const MAX_BODY: usize = 16_000;
+/// How many messages a page holds, at most.
+const MAX_PAGE: i64 = 200;
+/// The icon styles of the Solar set the app ships (`crates/web/public/icons/solar/`).
+const ICON_STYLES: &[&str] = &["linear", "bold", "bold-duotone", "line-duotone", "broken", "outline"];
+
+/// The columns `message_from` reads, in order, with the thread's reply count.
+const MESSAGE_COLUMNS: &str = "m.id, m.channel_id, m.author_id, m.thread_root, m.body, m.created_at, m.edited_at,
+     (SELECT COUNT(*) FROM messages r WHERE r.thread_root = m.id), m.push";
+
+fn message_from(row: &turso::Row) -> turso::Result<Message> {
+    Ok(Message {
+        id: row.get(0)?,
+        channel_id: row.get(1)?,
+        author_id: row.get(2)?,
+        thread_root: row.get(3)?,
+        body: row.get(4)?,
+        created_at: row.get(5)?,
+        edited_at: row.get(6)?,
+        reply_count: row.get(7)?,
+        attachments: Vec::new(),
+        push: row.get::<Option<String>>(8)?.and_then(|json| serde_json::from_str(&json).ok()),
+        pull: None,
+        anchor: None,
+        permission: None,
+    })
+}
+
+fn kind_from(text: &str) -> ChannelKind {
+    if text == "direct" { ChannelKind::Direct } else { ChannelKind::Channel }
+}
+
+/// Reads channels by a condition on `channels` (aliased `c`), with their members.
+async fn channels_where(db: &Db, condition: &str, params: impl turso::IntoParams) -> ApiResult<Vec<Channel>> {
+    let conn = db.conn().await;
+    let mut rows = conn
+        .query(
+            format!(
+                "SELECT c.id, c.kind, c.name, c.topic, (SELECT group_concat(user_id) FROM members WHERE channel_id = c.id),
+                        (SELECT MAX(id) FROM messages WHERE channel_id = c.id AND thread_root IS NULL),
+                        c.icon, c.has_folder, c.created_by, r.kind, r.name, r.remote
+                 FROM channels c LEFT JOIN repositories r ON r.channel_id = c.id
+                 WHERE {condition} ORDER BY lower(c.name), c.id"
+            ),
+            params,
+        )
+        .await?;
+    let mut channels = Vec::new();
+    while let Some(row) = rows.next().await? {
+        let members: Option<String> = row.get(4)?;
+        channels.push(Channel {
+            id: row.get(0)?,
+            kind: kind_from(&row.get::<String>(1)?),
+            name: row.get(2)?,
+            topic: row.get(3)?,
+            members: members.unwrap_or_default().split(',').filter_map(|id| id.trim().parse().ok()).collect(),
+            last_message_id: row.get(5)?,
+            icon: row.get(6)?,
+            has_folder: row.get(7)?,
+            created_by: row.get(8)?,
+            repository: crate::repos::repository_from(row.get(9)?, row.get(10)?, row.get(11)?),
+        });
+    }
+    Ok(channels)
+}
+
+/// Every channel of the workspace (not the direct conversations).
+pub async fn all_channels(db: &Db) -> ApiResult<Vec<Channel>> {
+    channels_where(db, "c.kind = 'channel'", ()).await
+}
+
+pub async fn channel_by_id(db: &Db, id: Id) -> ApiResult<Option<Channel>> {
+    Ok(channels_where(db, "c.id = ?1", [id]).await?.pop())
+}
+
+/// The channel `id`, if `user` is in it; one they are not in answers as if it did not exist.
+pub async fn accessible_channel(db: &Db, id: Id, user: &User) -> ApiResult<Channel> {
+    channel_by_id(db, id)
+        .await?
+        .filter(|c| c.members.contains(&user.id))
+        .ok_or_else(|| ApiError::NotFound("This conversation does not exist.".into()))
+}
+
+/// Who should hear about a change in `channel`: its members.
+pub fn audience(channel: &Channel) -> Option<Vec<Id>> {
+    Some(channel.members.clone())
+}
+
+pub async fn message_by_id(db: &Db, id: Id) -> ApiResult<Option<Message>> {
+    let mut message = {
+        let conn = db.conn().await;
+        let mut rows = conn.query(format!("SELECT {MESSAGE_COLUMNS} FROM messages m WHERE m.id = ?1"), [id]).await?;
+        match rows.next().await? {
+            Some(row) => vec![message_from(&row)?],
+            None => return Ok(None),
+        }
+    };
+    complete(db, &mut message).await?;
+    Ok(message.pop())
+}
+
+/// The message `id` and its channel, if `user` may access them.
+pub async fn accessible_message(db: &Db, id: Id, user: &User) -> ApiResult<(Message, Channel)> {
+    let not_found = || ApiError::NotFound("This message does not exist.".into());
+    let message = message_by_id(db, id).await?.ok_or_else(not_found)?;
+    let channel =
+        channel_by_id(db, message.channel_id).await?.filter(|c| c.members.contains(&user.id)).ok_or_else(not_found)?;
+    Ok((message, channel))
+}
+
+/// Puts `user_id` in `channel` if they are not in it yet, and tells its members (the newcomer among them). Returns the
+/// channel as it now is.
+pub async fn add_member(state: &AppState, channel: Channel, user_id: Id) -> ApiResult<Channel> {
+    if channel.members.contains(&user_id) {
+        return Ok(channel);
+    }
+    state
+        .db
+        .conn()
+        .await
+        .execute(
+            "INSERT OR IGNORE INTO members (channel_id, user_id, joined_at) VALUES (?1, ?2, ?3)",
+            (channel.id, user_id, now()),
+        )
+        .await?;
+    let channel = channel_by_id(&state.db, channel.id).await?.ok_or(ApiError::Internal)?;
+    state.live.send(audience(&channel), Event::ChannelUpdated(channel.clone()));
+    Ok(channel)
+}
+
+fn clean_body(body: &str) -> ApiResult<String> {
+    let body = body.trim_end();
+    if body.trim().is_empty() {
+        return Err(ApiError::BadRequest("A message cannot be empty.".into()));
+    }
+    if body.chars().count() > MAX_BODY {
+        return Err(ApiError::BadRequest(format!("A message is at most {MAX_BODY} characters.")));
+    }
+    Ok(body.to_owned())
+}
+
+/// A channel's name, as its members write it: 1 to 80 characters, spaces collapsed, no control characters. Two
+/// channels may share a name (they are told apart by their members and icons).
+fn clean_channel_name(raw: &str) -> ApiResult<String> {
+    let name = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
+        return Err(ApiError::BadRequest("A channel's name is 1 to 80 characters.".into()));
+    }
+    Ok(name)
+}
+
+/// A channel's topic: at most 250 characters, on one line.
+fn clean_topic(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(250).collect()
+}
+
+/// Whether an icon is one of the app's: a Solar icon as `style/name` (`linear/chat-round`).
+pub fn valid_icon(raw: &str) -> bool {
+    raw.split_once('/').is_some_and(|(style, name)| {
+        ICON_STYLES.contains(&style)
+            && (1..=64).contains(&name.len())
+            && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
+/// A channel's icon: a Solar icon as `style/name` (`linear/chat-round`), or none (empty).
+fn clean_icon(raw: &str) -> ApiResult<Option<String>> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if !valid_icon(raw) {
+        return Err(ApiError::BadRequest("This icon is not one of the app's.".into()));
+    }
+    Ok(Some(raw.to_owned()))
+}
+
+/// `GET /api/workspace`: who you are, who else is here, the conversations you are in, and the space.
+pub async fn workspace(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Workspace>> {
+    let users = all_users(&state.db).await?;
+    let channels = channels_where(&state.db, "c.id IN (SELECT channel_id FROM members WHERE user_id = ?1)", [me.id]).await?;
+    let space = crate::space::space(&state.db).await?;
+    Ok(Json(Workspace { me, users, channels, space }))
+}
+
+/// `POST /api/channels`: an admin makes a channel.
+pub async fn create_channel(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Json(form): Json<NewChannel>,
+) -> ApiResult<(StatusCode, Json<Channel>)> {
+    to_completion(async move {
+        if !me.is_admin {
+            return Err(ApiError::Forbidden("Only an admin makes a channel.".into()));
+        }
+        let channel = make_channel(&state, &me, &form.name, &form.topic, form.icon.as_deref(), form.members).await?;
+        Ok((StatusCode::CREATED, Json(channel)))
+    })
+    .await
+}
+
+/// Makes a channel, by `me` (an admin, or the command line as the first one), with `members` and `me` in it, and its
+/// repository with it.
+pub async fn make_channel(
+    state: &AppState,
+    me: &User,
+    name: &str,
+    topic: &str,
+    icon: Option<&str>,
+    mut members: Vec<Id>,
+) -> ApiResult<Channel> {
+    let name = clean_channel_name(name)?;
+    let topic = clean_topic(topic);
+    let icon = clean_icon(icon.unwrap_or_default())?;
+    members.push(me.id);
+    members.sort_unstable();
+    members.dedup();
+    if members.len() > 500 {
+        return Err(ApiError::BadRequest("A channel starts with at most 500 people.".into()));
+    }
+    for id in &members {
+        if user_by_id(&state.db, *id).await?.is_none() {
+            return Err(ApiError::NotFound("Someone invited is not in the workspace.".into()));
+        }
+    }
+    let id = {
+        let conn = state.db.conn().await;
+        let created = now();
+        conn.execute("BEGIN", ()).await?;
+        let inserted = async {
+            conn.execute(
+                "INSERT INTO channels (kind, name, topic, icon, created_by, created_at)
+                 VALUES ('channel', ?1, ?2, ?3, ?4, ?5)",
+                (name.as_str(), topic.as_str(), icon.as_deref(), me.id, created),
+            )
+            .await?;
+            let id = conn.last_insert_rowid();
+            for user_id in &members {
+                conn.execute(
+                    "INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, ?2, ?3)",
+                    (id, *user_id, created),
+                )
+                .await?;
+            }
+            Ok::<_, turso::Error>(id)
+        }
+        .await;
+        match inserted {
+            Ok(id) => {
+                conn.execute("COMMIT", ()).await?;
+                id
+            }
+            Err(e) => {
+                let _ = conn.execute("ROLLBACK", ()).await;
+                return Err(e.into());
+            }
+        }
+    };
+    // Every channel is a repository, made with it.
+    if let Err(e) = crate::repos::establish(state, id).await {
+        tracing::error!("The channel {id} has no repository: {e:?}");
+    }
+    let channel = channel_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?;
+    state.live.send(audience(&channel), Event::ChannelUpdated(channel.clone()));
+    Ok(channel)
+}
+
+/// The channel `id` for a change to the channel itself: `me` must be in it, and it must be a channel (a direct
+/// conversation has no name, icon or members to change).
+async fn channel_to_change(db: &Db, id: Id, me: &User) -> ApiResult<Channel> {
+    let channel = accessible_channel(db, id, me).await?;
+    if channel.kind == ChannelKind::Direct {
+        return Err(ApiError::BadRequest("A direct conversation has no name, icon or members to change.".into()));
+    }
+    Ok(channel)
+}
+
+/// `PATCH /api/channels/{id}`: an admin renames the channel, or changes its topic or icon.
+pub async fn edit_channel(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+    Json(form): Json<EditChannel>,
+) -> ApiResult<Json<Channel>> {
+    to_completion(async move {
+        let name = form.name.as_deref().map(clean_channel_name).transpose()?;
+        let topic = form.topic.as_deref().map(clean_topic);
+        let icon = form.icon.as_deref().map(clean_icon).transpose()?;
+        let _gate = state.writes.lock().await;
+        channel_to_change(&state.db, id, &me).await?;
+        // What a channel is called and shows is an admin's to change.
+        if !me.is_admin {
+            return Err(ApiError::Forbidden("Only an admin changes a channel's name, topic or icon.".into()));
+        }
+        {
+            let conn = state.db.conn().await;
+            if let Some(name) = &name {
+                conn.execute("UPDATE channels SET name = ?1 WHERE id = ?2", (name.as_str(), id)).await?;
+            }
+            if let Some(topic) = &topic {
+                conn.execute("UPDATE channels SET topic = ?1 WHERE id = ?2", (topic.as_str(), id)).await?;
+            }
+            if let Some(icon) = &icon {
+                conn.execute("UPDATE channels SET icon = ?1 WHERE id = ?2", (icon.as_deref(), id)).await?;
+            }
+        }
+        let channel = channel_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?;
+        state.live.send(audience(&channel), Event::ChannelUpdated(channel.clone()));
+        Ok(Json(channel))
+    })
+    .await
+}
+
+/// `POST /api/channels/{id}/members`: an admin invites someone into the channel.
+pub async fn invite_member(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+    Json(form): Json<AddMember>,
+) -> ApiResult<Json<Channel>> {
+    to_completion(async move {
+        let _gate = state.writes.lock().await;
+        let channel = channel_to_change(&state.db, id, &me).await?;
+        if !me.is_admin {
+            return Err(ApiError::Forbidden("Only an admin invites someone into a channel.".into()));
+        }
+        if user_by_id(&state.db, form.user_id).await?.is_none() {
+            return Err(ApiError::NotFound("This person is not in the workspace.".into()));
+        }
+        Ok(Json(add_member(&state, channel, form.user_id).await?))
+    })
+    .await
+}
+
+/// `DELETE /api/channels/{id}/members/{user_id}`: someone leaves the channel, or its creator (or an admin) removes
+/// them. The last person in a channel cannot leave it (it would be lost to everyone).
+pub async fn remove_member(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path((id, user_id)): Path<(Id, Id)>,
+) -> ApiResult<StatusCode> {
+    to_completion(async move {
+        let _gate = state.writes.lock().await;
+        let channel = channel_to_change(&state.db, id, &me).await?;
+        if user_id != me.id && channel.created_by != me.id && !me.is_admin {
+            return Err(ApiError::Forbidden("Only the channel's creator or an admin can remove someone.".into()));
+        }
+        if !channel.members.contains(&user_id) {
+            return Err(ApiError::NotFound("This person is not in the channel.".into()));
+        }
+        let users = all_users(&state.db).await?;
+        let people_left =
+            channel.members.iter().filter(|m| **m != user_id && users.iter().any(|u| u.id == **m && !u.is_agent)).count();
+        if people_left == 0 {
+            return Err(ApiError::BadRequest("The last person in a channel cannot leave it.".into()));
+        }
+        state.db.conn().await.execute("DELETE FROM members WHERE channel_id = ?1 AND user_id = ?2", (id, user_id)).await?;
+        let channel = channel_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?;
+        state.live.send(audience(&channel), Event::ChannelUpdated(channel.clone()));
+        state.live.send(Some(vec![user_id]), Event::ChannelLeft { channel_id: id });
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+/// The direct conversation between `me` and `other` (`me` alone for notes to self), created the first time. Returns it
+/// and whether it was just created.
+pub async fn direct_between(state: &AppState, me: Id, other: Id) -> ApiResult<(Channel, bool)> {
+    let mut wanted = vec![me, other];
+    wanted.sort_unstable();
+    wanted.dedup();
+    let mine =
+        channels_where(&state.db, "c.kind = 'direct' AND c.id IN (SELECT channel_id FROM members WHERE user_id = ?1)", [me])
+            .await?;
+    if let Some(existing) = mine.into_iter().find(|c| {
+        let mut members = c.members.clone();
+        members.sort_unstable();
+        members == wanted
+    }) {
+        return Ok((existing, false));
+    }
+    let id = {
+        let conn = state.db.conn().await;
+        let created = now();
+        conn.execute(
+            "INSERT INTO channels (kind, name, topic, created_by, created_at) VALUES ('direct', '', '', ?1, ?2)",
+            (me, created),
+        )
+        .await?;
+        let id = conn.last_insert_rowid();
+        for user_id in &wanted {
+            conn.execute("INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, ?2, ?3)", (id, *user_id, created))
+                .await?;
+        }
+        id
+    };
+    let channel = channel_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?;
+    state.live.send(audience(&channel), Event::ChannelUpdated(channel.clone()));
+    Ok((channel, true))
+}
+
+/// `POST /api/directs`: the direct conversation with someone (yourself included, for notes to self), created the first
+/// time.
+pub async fn open_direct(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Json(form): Json<NewDirect>,
+) -> ApiResult<Json<Channel>> {
+    to_completion(async move {
+        let _gate = state.writes.lock().await;
+        if user_by_id(&state.db, form.user_id).await?.is_none() {
+            return Err(ApiError::NotFound("This person is not in the workspace.".into()));
+        }
+        Ok(Json(direct_between(&state, me.id, form.user_id).await?.0))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+pub struct Page {
+    /// Only messages older than this one.
+    before: Option<Id>,
+    limit: Option<i64>,
+}
+
+/// `GET /api/channels/{id}/messages?before=&limit=`: the channel's latest messages (not the replies in threads),
+/// oldest first.
+pub async fn list_messages(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+    Query(page): Query<Page>,
+) -> ApiResult<Json<Vec<Message>>> {
+    accessible_channel(&state.db, id, &me).await?;
+    let limit = page.limit.unwrap_or(50).clamp(1, MAX_PAGE);
+    let before = page.before.unwrap_or(i64::MAX);
+    let conn = state.db.conn().await;
+    let mut rows = conn
+        .query(
+            format!(
+                "SELECT {MESSAGE_COLUMNS} FROM messages m
+                 WHERE m.channel_id = ?1 AND m.thread_root IS NULL AND m.id < ?2 ORDER BY m.id DESC LIMIT ?3"
+            ),
+            (id, before, limit),
+        )
+        .await?;
+    let mut messages = Vec::new();
+    while let Some(row) = rows.next().await? {
+        messages.push(message_from(&row)?);
+    }
+    drop(rows);
+    drop(conn);
+    messages.reverse();
+    complete(&state.db, &mut messages).await?;
+    Ok(Json(messages))
+}
+
+/// `POST /api/channels/{id}/messages`: posts a message, or a reply in a thread.
+pub async fn post_message(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+    Json(form): Json<NewMessage>,
+) -> ApiResult<(StatusCode, Json<Message>)> {
+    to_completion(async move {
+        let (message, channel) = post_as(&state, id, &me, form).await?;
+        crate::agents::consider(&state, &channel, &message, &me);
+        Ok((StatusCode::CREATED, Json(message)))
+    })
+    .await
+}
+
+/// Posts a message as `me` (a person, or an agent) in the conversation `id`, and tells everyone concerned.
+pub async fn post_as(state: &AppState, id: Id, me: &User, form: NewMessage) -> ApiResult<(Message, Channel)> {
+    let anchor = match &form.anchor {
+        Some(new) => {
+            // What costs nothing is checked before the repository is read.
+            clean_form(&form)?;
+            // The line it comments on is read from the repository first, while nothing is held.
+            Some(crate::comments::resolve(state, id, me, form.thread_root, new).await?)
+        }
+        None => None,
+    };
+    post_anchored(state, id, me, form, anchor).await
+}
+
+/// A message's attachments (each once, at most 20) and its text (none, if it is only its attachments).
+fn clean_form(form: &NewMessage) -> ApiResult<(Vec<Id>, String)> {
+    let mut attachments = form.attachments.clone();
+    attachments.sort_unstable();
+    attachments.dedup();
+    if attachments.len() > 20 {
+        return Err(ApiError::BadRequest("A message carries at most 20 attachments.".into()));
+    }
+    // A message may be only its attachments (a voice message, a picture).
+    let body = if attachments.is_empty() || !form.body.trim().is_empty() { clean_body(&form.body)? } else { String::new() };
+    Ok((attachments, body))
+}
+
+/// Posts a message, commenting on the line `anchor` of a pull request's changes if given (in its thread).
+pub async fn post_anchored(
+    state: &AppState,
+    id: Id,
+    me: &User,
+    form: NewMessage,
+    anchor: Option<LineAnchor>,
+) -> ApiResult<(Message, Channel)> {
+    let (attachments, body) = clean_form(&form)?;
+    let elsewhere = || ApiError::BadRequest("A line is commented on in its pull request's thread.".into());
+    if anchor.is_some() && form.thread_root.is_none() {
+        return Err(elsewhere());
+    }
+    // From here to the insert, nothing else changes: the thread checked below cannot be deleted meanwhile.
+    let _gate = state.writes.lock().await;
+    let channel = accessible_channel(&state.db, id, me).await?;
+    // A reply to a reply goes into the same thread.
+    let thread_root = match form.thread_root {
+        Some(root_id) => {
+            let root = message_by_id(&state.db, root_id)
+                .await?
+                .filter(|m| m.channel_id == id)
+                .ok_or_else(|| ApiError::NotFound("This thread does not exist.".into()))?;
+            let root = match root.thread_root {
+                Some(first) => message_by_id(&state.db, first).await?.ok_or(ApiError::Internal)?,
+                None => root,
+            };
+            // A comment on a line goes only into the thread of the pull request it comments on.
+            if let Some(anchor) = &anchor
+                && root.pull.as_ref().is_none_or(|pull| pull.id != anchor.pull_id)
+            {
+                return Err(elsewhere());
+            }
+            Some(root.id)
+        }
+        None => None,
+    };
+    crate::files::check_unsent(&state.db, me.id, &attachments).await?;
+    let message_id = {
+        let conn = state.db.conn().await;
+        conn.execute(
+            "INSERT INTO messages (channel_id, author_id, thread_root, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            (id, me.id, thread_root, body.as_str(), now()),
+        )
+        .await?;
+        conn.last_insert_rowid()
+    };
+    let linked = match &anchor {
+        Some(anchor) => crate::comments::record(&state.db, message_id, anchor).await,
+        None => Ok(()),
+    };
+    let linked = match linked {
+        Ok(()) => crate::files::link(&state.db, message_id, me.id, &attachments).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = linked {
+        // Taken back whole: the message goes even if its anchor cannot be forgotten.
+        if let Err(problem) = crate::comments::forget(&state.db, &[message_id]).await {
+            tracing::error!("Could not forget the anchor of message {message_id}: {problem}");
+        }
+        state.db.conn().await.execute("DELETE FROM messages WHERE id = ?1", [message_id]).await?;
+        return Err(e);
+    }
+    let message = message_by_id(&state.db, message_id).await?.ok_or(ApiError::Internal)?;
+    let root = match thread_root {
+        Some(root_id) => message_by_id(&state.db, root_id).await?,
+        None => None,
+    };
+    state.live.send(audience(&channel), Event::MessagePosted { message: message.clone(), root });
+    crate::push::notify(state, &channel, &message, me);
+    Ok((message, channel))
+}
+
+/// Says a push in its channel, as whoever pushed: the conversation's members see it among the messages. Neither the
+/// agents nor notifications answer it (a commit's message mentioning someone is not said to them).
+pub async fn post_push(state: &AppState, channel_id: Id, me: &User, body: &str, push: &Push) -> ApiResult<Message> {
+    let channel = accessible_channel(&state.db, channel_id, me).await?;
+    let message_id = insert_record(&state.db, channel.id, me.id, body, Some(push)).await?;
+    announce(state, &channel, message_id).await
+}
+
+/// Writes a record in a conversation (a push, a pull request's card), not yet told to anyone: what the record is
+/// attached to may still need writing (`announce` tells it).
+pub async fn insert_record(db: &Db, channel_id: Id, author_id: Id, body: &str, push: Option<&Push>) -> ApiResult<Id> {
+    let json = push.map(serde_json::to_string).transpose().map_err(|_| ApiError::Internal)?;
+    let body: String = body.chars().take(MAX_BODY).collect();
+    let conn = db.conn().await;
+    conn.execute(
+        "INSERT INTO messages (channel_id, author_id, thread_root, body, created_at, push) VALUES (?1, ?2, NULL, ?3, ?4, ?5)",
+        (channel_id, author_id, body.as_str(), now(), json.as_deref()),
+    )
+    .await?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Tells the conversation's members about a message just written.
+pub async fn announce(state: &AppState, channel: &Channel, message_id: Id) -> ApiResult<Message> {
+    let message = message_by_id(&state.db, message_id).await?.ok_or(ApiError::Internal)?;
+    state.live.send(audience(channel), Event::MessagePosted { message: message.clone(), root: None });
+    Ok(message)
+}
+
+/// Tells the conversation's members that a message changed (a pull request's card, as its pull request changes).
+pub async fn retell(state: &AppState, message_id: Id) -> ApiResult<()> {
+    if let Some(message) = message_by_id(&state.db, message_id).await?
+        && let Some(channel) = channel_by_id(&state.db, message.channel_id).await?
+    {
+        state.live.send(audience(&channel), Event::MessageEdited(message));
+    }
+    Ok(())
+}
+
+/// What a message carries besides its row: its attachments, the pull request it is the card of, the line of a pull
+/// request's changes it comments on, and the agent's request it is the card of.
+async fn complete(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
+    crate::files::attach(db, messages).await?;
+    crate::pulls::attach(db, messages).await?;
+    crate::comments::attach(db, messages).await?;
+    crate::approvals::attach(db, messages).await
+}
+
+/// `GET /api/messages/{id}/thread`: a message's thread (asked of a reply, its whole thread).
+pub async fn thread(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+) -> ApiResult<Json<Thread>> {
+    let (message, _) = accessible_message(&state.db, id, &me).await?;
+    let root = match message.thread_root {
+        Some(root_id) => message_by_id(&state.db, root_id).await?.ok_or(ApiError::Internal)?,
+        None => message,
+    };
+    let conn = state.db.conn().await;
+    let mut rows = conn
+        .query(format!("SELECT {MESSAGE_COLUMNS} FROM messages m WHERE m.thread_root = ?1 ORDER BY m.id"), [root.id])
+        .await?;
+    let mut replies = Vec::new();
+    while let Some(row) = rows.next().await? {
+        replies.push(message_from(&row)?);
+    }
+    drop(rows);
+    drop(conn);
+    complete(&state.db, &mut replies).await?;
+    Ok(Json(Thread { root, replies }))
+}
+
+/// `PATCH /api/messages/{id}`: its author edits a message.
+pub async fn edit_message(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+    Json(form): Json<EditMessage>,
+) -> ApiResult<Json<Message>> {
+    to_completion(async move {
+        let body = clean_body(&form.body)?;
+        let (message, channel) = accessible_message(&state.db, id, &me).await?;
+        if message.author_id != me.id {
+            return Err(ApiError::Forbidden("Only its author can edit a message.".into()));
+        }
+        if message.push.is_some() {
+            return Err(ApiError::BadRequest("A push cannot be edited.".into()));
+        }
+        if message.pull.is_some() {
+            return Err(ApiError::BadRequest("A pull request is edited in the repository, not here.".into()));
+        }
+        state
+            .db
+            .conn()
+            .await
+            .execute("UPDATE messages SET body = ?1, edited_at = ?2 WHERE id = ?3", (body.as_str(), now(), id))
+            .await?;
+        let message = message_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?;
+        state.live.send(audience(&channel), Event::MessageEdited(message.clone()));
+        Ok(Json(message))
+    })
+    .await
+}
+
+/// `DELETE /api/messages/{id}`: its author (or an admin) deletes a message; deleting a thread's first message deletes
+/// its replies too.
+pub async fn delete_message(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+) -> ApiResult<StatusCode> {
+    to_completion(async move {
+        let _gate = state.writes.lock().await;
+        let (message, channel) = accessible_message(&state.db, id, &me).await?;
+        if message.author_id != me.id && !me.is_admin {
+            return Err(ApiError::Forbidden("Only its author or an admin can delete a message.".into()));
+        }
+        // A push is the channel's record of what happened to its code: only an admin removes it.
+        if message.push.is_some() && !me.is_admin {
+            return Err(ApiError::Forbidden("Only an admin can delete a push from the conversation.".into()));
+        }
+        // A pull request's card holds its discussion: it is closed, not deleted.
+        if message.pull.is_some() {
+            return Err(ApiError::BadRequest("A pull request is closed in the repository, not deleted.".into()));
+        }
+        let mut doomed = vec![id];
+        {
+            let conn = state.db.conn().await;
+            let mut rows = conn.query("SELECT id FROM messages WHERE thread_root = ?1", [id]).await?;
+            while let Some(row) = rows.next().await? {
+                doomed.push(row.get(0)?);
+            }
+        }
+        crate::files::delete_for(&state.db, &state.files, &doomed).await?;
+        crate::comments::forget(&state.db, &doomed).await?;
+        {
+            let conn = state.db.conn().await;
+            conn.execute("DELETE FROM messages WHERE thread_root = ?1", [id]).await?;
+            conn.execute("DELETE FROM messages WHERE id = ?1", [id]).await?;
+        }
+        let root = match message.thread_root {
+            Some(root_id) => message_by_id(&state.db, root_id).await?,
+            None => None,
+        };
+        state.live.send(audience(&channel), Event::MessageDeleted { channel_id: channel.id, id, root });
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+/// The messages `ids` that are still there, oldest first.
+pub async fn messages_by_ids(db: &Db, ids: &[Id]) -> ApiResult<Vec<Message>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = vec!["?"; ids.len()].join(", ");
+    let mut messages = {
+        let conn = db.conn().await;
+        let mut rows = conn
+            .query(
+                format!("SELECT {MESSAGE_COLUMNS} FROM messages m WHERE m.id IN ({placeholders}) ORDER BY m.id"),
+                turso::params_from_iter(ids.iter().copied()),
+            )
+            .await?;
+        let mut messages = Vec::new();
+        while let Some(row) = rows.next().await? {
+            messages.push(message_from(&row)?);
+        }
+        messages
+    };
+    complete(db, &mut messages).await?;
+    Ok(messages)
+}
+
+/// A thread's messages, its first message then the replies, oldest first (for the agents).
+pub async fn thread_messages(db: &Db, root: Id) -> ApiResult<Vec<Message>> {
+    let mut messages = {
+        let conn = db.conn().await;
+        let mut rows = conn
+            .query(
+                format!("SELECT {MESSAGE_COLUMNS} FROM messages m WHERE m.id = ?1 OR m.thread_root = ?1 ORDER BY m.id"),
+                [root],
+            )
+            .await?;
+        let mut messages = Vec::new();
+        while let Some(row) = rows.next().await? {
+            messages.push(message_from(&row)?);
+        }
+        messages
+    };
+    complete(db, &mut messages).await?;
+    Ok(messages)
+}
+
+/// A channel's latest `limit` messages outside threads, oldest first (for the agents).
+pub async fn recent_messages(db: &Db, channel_id: Id, limit: i64) -> ApiResult<Vec<Message>> {
+    let mut messages = {
+        let conn = db.conn().await;
+        let mut rows = conn
+            .query(
+                format!(
+                    "SELECT {MESSAGE_COLUMNS} FROM messages m
+                     WHERE m.channel_id = ?1 AND m.thread_root IS NULL ORDER BY m.id DESC LIMIT ?2"
+                ),
+                (channel_id, limit),
+            )
+            .await?;
+        let mut messages = Vec::new();
+        while let Some(row) = rows.next().await? {
+            messages.push(message_from(&row)?);
+        }
+        messages
+    };
+    messages.reverse();
+    complete(db, &mut messages).await?;
+    Ok(messages)
+}

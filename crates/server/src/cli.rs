@@ -1,0 +1,575 @@
+//! The command line. `polybius` runs the server; its commands work on the workspace: through the running server (a
+//! socket in the workspace's folder that only the server's own user can open), or on the workspace directly when the
+//! server is stopped, holding the workspace's lock so the two never meet.
+
+use std::path::{Path, PathBuf};
+
+use mabe::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+use polybius_protocol::{Id, User};
+
+use crate::{AppState, backups, error::ApiError};
+
+const HELP: &str = "\
+Polybius: a team's conversations, notes and files, on one server.
+
+Usage: polybius [--data DIR] [COMMAND]
+
+Commands:
+  serve                        Runs the server (what `polybius` alone does).
+  invite                       Prints a link that makes one account (valid a week).
+  channels                     Lists the channels, with their numbers.
+  import CHANNEL PATH          Brings a project into a channel (by number or name; a name no channel has makes the
+                               channel): a git repository's folder or a bundle file (`git bundle create x.bundle
+                               --all`), with its history and branches, or a plain folder's files. Imported again,
+                               the channel's branches follow the project.
+  backup                       Backs up the whole workspace now.
+  backups                      Lists the backups, and where they go.
+  backups folder DIR|none      Sets where backups go (none: no backups).
+  backups keep N               Sets how many backups are kept.
+  restore NAME|PATH            Puts a backup back in place of the workspace (the server stopped). What was there is
+                               set aside in the workspace's folder first.
+  port [N]                     Shows the address and its port, or moves Polybius to port N.
+  export CHANNEL FILE          Writes a channel's repository, its branches and tags, to a git bundle.
+  agent                        Says how the agent is set up, and whether it can work in repositories.
+  agent model ID|default       Sets the agent's model (claude-opus-5-5, claude-fable-5-2, claude-sonnet-5-5…).
+  agent effort LEVEL|default   Sets how hard it thinks: low, medium, high, xhigh (extra) or max.
+  agent permissions MODE|default
+                               Sets what it may do on its own as it works: plan (read and propose), accept-edits
+                               (change files, run nothing), auto (Claude Code refuses what is risky) or bypass
+                               (anything, within its container: the default). Outside bypass, what it would ask
+                               about is asked in the conversation.
+  agent approvals WHO|default  Sets who approves what it asks in the conversation: members (the conversation's
+                               members, or any admin: the default) or admins (admins only).
+  agent sign-in                Signs the agent in to Claude on its own (once, in a terminal), so it can work in the
+                               workspace's repositories, contained on the server.
+  deploy                       Builds Polybius from its channel's repository (its branch dev) on the server, then
+                               installs it and restarts into it (the server running). The channel hears it.
+  deploy status                Says what runs, what waits on the branch, and how the last deploy went.
+  deploy rollback              Puts the version before back, and restarts into it.
+  deploy channel NAME          Sets the channel whose repository is Polybius's source (by name or number).
+  deploy branch NAME|default   Sets the branch deployed (dev by default).
+  help                         Shows this.
+
+The workspace is DIR, else POLYBIUS_DATA, else ./data. With the server running, the commands go through it.
+";
+
+/// What a command answers: whether it worked, and what to say.
+#[derive(Serialize, Deserialize)]
+struct Answer {
+    ok: bool,
+    text: String,
+}
+
+/// The workspace's folder given (`--data DIR` or `--data=DIR`), and the words of the command.
+fn parse(args: &[String]) -> Result<(Option<PathBuf>, Vec<String>)> {
+    let mut data = None;
+    let mut words = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--data" {
+            let Some(dir) = args.next() else { bail!("--data needs a folder.") };
+            data = Some(PathBuf::from(dir));
+        } else if let Some(dir) = arg.strip_prefix("--data=") {
+            data = Some(PathBuf::from(dir));
+        } else {
+            words.push(arg.clone());
+        }
+    }
+    Ok((data, words))
+}
+
+/// Whether these arguments run the server.
+pub fn serves(args: &[String]) -> bool {
+    parse(args).is_ok_and(|(_, words)| words.first().is_none_or(|w| w == "serve"))
+}
+
+/// Runs what the arguments say.
+pub async fn run(args: Vec<String>) -> Result<()> {
+    let (data, words) = parse(&args)?;
+    let data = crate::data_folder(data);
+    match words.first().map(String::as_str) {
+        None | Some("serve") => crate::serve(data).await,
+        Some("help" | "--help" | "-h") => {
+            print!("{HELP}");
+            Ok(())
+        }
+        Some("version" | "--version" | "-V") => {
+            println!("{}", crate::deploy::version());
+            Ok(())
+        }
+        Some("restore") => restore(&data, &words[1..]).await,
+        Some("agent") if words.get(1).is_some_and(|w| w == "sign-in") => agent_sign_in(&data).await,
+        Some(_) => {
+            // A path is the command line's, not the server's (which runs elsewhere, in another folder).
+            let mut words = words;
+            if words.first().is_some_and(|w| w == "import" || w == "export")
+                && let Some(path) = words.get_mut(2)
+            {
+                *path = std::path::absolute(&*path).context(format!("Could not find {path}."))?.to_string_lossy().into_owned();
+            }
+            let answer = match ask_server(&data, &words).await? {
+                Some(answer) => answer,
+                None => run_directly(&data, &words).await?,
+            };
+            if answer.ok {
+                println!("{}", answer.text.trim_end());
+                Ok(())
+            } else {
+                bail!("{}", answer.text.trim_end())
+            }
+        }
+    }
+}
+
+/// The control socket's place in a workspace.
+fn socket_path(data: &Path) -> PathBuf {
+    data.join("polybius.sock")
+}
+
+/// Asks the running server to do the command; none if no server is running on the workspace.
+async fn ask_server(data: &Path, words: &[String]) -> Result<Option<Answer>> {
+    let Ok(mut stream) = tokio::net::UnixStream::connect(socket_path(data)).await else { return Ok(None) };
+    let mut request = serde_json::to_vec(words).context("Could not write the command.")?;
+    request.push(b'\n');
+    stream.write_all(&request).await.context("Could not reach the server.")?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).await.context("The server did not answer.")?;
+    let answer = serde_json::from_str(&line).context("The server's answer could not be read.")?;
+    Ok(Some(answer))
+}
+
+/// Does the command on the workspace itself (no server running), holding its lock.
+async fn run_directly(data: &Path, words: &[String]) -> Result<Answer> {
+    if !data.join("polybius.db").is_file() {
+        bail!("There is no workspace in {} (start the server once to make it, or give --data).", data.display());
+    }
+    let _lock = crate::lock_workspace(data)?;
+    let state = crate::open_workspace(data.to_path_buf()).await?;
+    Ok(match execute(&state, words, false).await {
+        Ok(text) => Answer { ok: true, text },
+        Err(text) => Answer { ok: false, text },
+    })
+}
+
+/// Opens the control socket, for the commands run while the server is: only the server's user can open it.
+pub fn listen(state: AppState) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = socket_path(&state.data);
+    let _ = std::fs::remove_file(&path);
+    let listener = match tokio::net::UnixListener::bind(&path) {
+        Ok(listener) => listener,
+        Err(e) => {
+            tracing::error!("The command line cannot reach the server (no socket at {}): {e}", path.display());
+            return;
+        }
+    };
+    if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
+        tracing::error!("The command line's socket could not be made private: {e}");
+        let _ = std::fs::remove_file(&path);
+        return;
+    }
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else { continue };
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            let me = unsafe { libc::geteuid() };
+            if stream.peer_cred().map(|c| c.uid()).ok() != Some(me) {
+                continue;
+            }
+            let state = state.clone();
+            tokio::spawn(async move {
+                if let Err(e) = answer(state, stream).await {
+                    tracing::warn!("A command from the command line failed: {e}");
+                }
+            });
+        }
+    });
+}
+
+/// Reads one command from the socket, does it (to its end, even if the command line goes) and answers.
+async fn answer(state: AppState, stream: tokio::net::UnixStream) -> std::io::Result<()> {
+    let (reader, mut writer) = stream.into_split();
+    let mut line = String::new();
+    BufReader::new(reader.take(64 * 1024)).read_line(&mut line).await?;
+    let answer = match serde_json::from_str::<Vec<String>>(&line) {
+        Ok(words) => {
+            let done = tokio::spawn(async move { execute(&state, &words, true).await }).await;
+            match done {
+                Ok(Ok(text)) => Answer { ok: true, text },
+                Ok(Err(text)) => Answer { ok: false, text },
+                Err(_) => Answer { ok: false, text: ApiError::Internal.to_string() },
+            }
+        }
+        Err(_) => Answer { ok: false, text: "That command could not be read.".into() },
+    };
+    let mut out = serde_json::to_vec(&answer).unwrap_or_default();
+    out.push(b'\n');
+    writer.write_all(&out).await
+}
+
+/// Removes the control socket when the server stops.
+pub fn forget_socket(state: &AppState) {
+    let _ = std::fs::remove_file(socket_path(&state.data));
+}
+
+/// The workspace's first admin, as whom the command line acts (the server's owner stands for the workspace's).
+async fn first_admin(state: &AppState) -> std::result::Result<User, String> {
+    let id: Option<Id> = {
+        let conn = state.db.conn().await;
+        let mut rows = conn
+            .query("SELECT id FROM users WHERE is_admin = 1 AND is_agent = 0 ORDER BY id LIMIT 1", ())
+            .await
+            .map_err(|e| e.to_string())?;
+        match rows.next().await.map_err(|e| e.to_string())? {
+            Some(row) => Some(row.get(0).map_err(|e| e.to_string())?),
+            None => None,
+        }
+    };
+    let Some(id) = id else {
+        return Err("The workspace has no admin yet: make the first account with `polybius invite`.".into());
+    };
+    crate::auth::user_by_id(&state.db, id).await.map_err(said)?.ok_or_else(|| "The admin could not be found.".into())
+}
+
+/// An error, as the command line says it.
+fn said(error: ApiError) -> String {
+    error.to_string()
+}
+
+/// A size in bytes, in words (as the app writes them).
+fn size(bytes: i64) -> String {
+    #[allow(clippy::cast_precision_loss)]
+    let b = bytes as f64;
+    match b {
+        _ if b < 1024.0 => format!("{bytes} B"),
+        _ if b < 1024.0 * 1024.0 => format!("{:.0} KB", b / 1024.0),
+        _ if b < 1024.0 * 1024.0 * 1024.0 => format!("{:.1} MB", b / 1024.0 / 1024.0),
+        _ => format!("{:.1} GB", b / 1024.0 / 1024.0 / 1024.0),
+    }
+}
+
+/// Does a command (not `serve`, `help` or `restore`), through the server (`serving`) or on the workspace directly.
+async fn execute(state: &AppState, words: &[String], serving: bool) -> std::result::Result<String, String> {
+    let rest: Vec<&str> = words.iter().skip(1).map(String::as_str).collect();
+    match (words.first().map(String::as_str).unwrap_or_default(), rest.as_slice()) {
+        ("invite", []) => {
+            let url = crate::address::url_in(&state.db).await.map_err(said)?;
+            let first = crate::auth::is_empty(&state.db).await.map_err(said)?;
+            let by = if first { None } else { Some(first_admin(state).await?.id) };
+            let invite = crate::auth::create_invite(&state.db, by).await.map_err(said)?;
+            let link = format!("{url}/?invite={}", invite.token);
+            Ok(if first { format!("{link}\nIt makes the first account: the workspace's admin.") } else { link })
+        }
+        ("channels", []) => {
+            let conn = state.db.conn().await;
+            let mut rows = conn
+                .query(
+                    "SELECT c.id, c.name, (SELECT COUNT(*) FROM members m WHERE m.channel_id = c.id)
+                     FROM channels c WHERE c.kind = 'channel' ORDER BY c.id",
+                    (),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut lines = Vec::new();
+            while let Some(row) = rows.next().await.map_err(|e| e.to_string())? {
+                let (id, name, members): (i64, String, i64) = (
+                    row.get(0).map_err(|e| e.to_string())?,
+                    row.get(1).map_err(|e| e.to_string())?,
+                    row.get(2).map_err(|e| e.to_string())?,
+                );
+                lines.push(format!("{id:>4}  {name}  ({members} {})", if members == 1 { "member" } else { "members" }));
+            }
+            Ok(if lines.is_empty() { "No channel yet.".into() } else { lines.join("\n") })
+        }
+        ("export", [channel, path]) => {
+            let (id, _) = channel_for(state, None, channel).await?;
+            let repo = state.git.path_of(id);
+            let written = state.git.run(&repo, &["bundle", "create", path, "--all"], None, 4096).await.map_err(said)?;
+            if !written.ok {
+                return Err(format!("The bundle could not be written: {}", written.stderr.trim()));
+            }
+            Ok(format!("Wrote {path}: the repository of {channel}, its branches and tags."))
+        }
+        ("agent", []) => {
+            let Some(setup) = crate::agents::setup(state).await.map_err(said)? else {
+                return Ok("No agent: POLYBIUS_AGENT is not set (see the README).".into());
+            };
+            let folder = crate::work::folder(&state.data);
+            let label = |id: &Option<String>, list: &[polybius_protocol::Choice]| match id {
+                Some(id) => list.iter().find(|c| c.id == *id).map_or_else(|| id.clone(), |c| c.label.clone()),
+                None => "the default".to_owned(),
+            };
+            let mode = setup
+                .permission_modes
+                .iter()
+                .find(|c| c.id == setup.permissions)
+                .map_or_else(|| setup.permissions.clone(), |c| c.label.clone());
+            let can = match &setup.problem {
+                None => format!("It works in the workspace when asked, contained on the server, in {mode} mode."),
+                Some(reason) => format!("It only talks: {reason}. Working, it will be in {mode} mode."),
+            };
+            // (Outside bypass, what it would ask about is asked in the conversation.)
+            let can = if setup.permissions == "bypass" || setup.approval_choices.is_empty() {
+                can
+            } else {
+                let who = crate::approvals::deciders_in_words(&setup.approvals);
+                format!("{can} What it asks is approved in the conversation by {who}.")
+            };
+            Ok(format!(
+                "{} (@{}), through {}: {}, effort {}. Its folder: {}\n{can}",
+                setup.name,
+                setup.username,
+                setup.backend,
+                label(&setup.model, &setup.models),
+                label(&setup.effort, &setup.efforts).to_lowercase(),
+                folder.display()
+            ))
+        }
+        ("agent", ["model", model]) => {
+            let model = if *model == "default" { "" } else { model };
+            crate::agents::choose(state, Some(model), None, None).await.map_err(said)?;
+            Ok(if model.is_empty() { "The agent uses its default model.".into() } else { format!("The agent uses {model}.") })
+        }
+        ("agent", ["effort", effort]) => {
+            let effort = if *effort == "default" { "" } else { effort };
+            crate::agents::choose(state, None, Some(effort), None).await.map_err(said)?;
+            Ok(if effort.is_empty() {
+                "The agent thinks as hard as its model does by default.".into()
+            } else {
+                format!("The agent's effort is {effort}.")
+            })
+        }
+        ("agent", ["permissions", mode]) => {
+            let mode = if *mode == "default" { "" } else { mode };
+            crate::agents::choose(state, None, None, Some(mode)).await.map_err(said)?;
+            let chosen = crate::agents::permissions_in(&state.db).await;
+            let label = crate::agents::PERMISSIONS.iter().find(|(id, _)| *id == chosen).map_or(chosen, |(_, l)| l);
+            Ok(format!("The agent works in {label} mode{}.", if mode.is_empty() { ", the default" } else { "" }))
+        }
+        ("agent", ["approvals", who]) => {
+            let who = if *who == "default" { "" } else { who };
+            crate::approvals::choose(state, who).await.map_err(said)?;
+            let chosen = crate::approvals::approvals_in(&state.db).await;
+            let default = if who.is_empty() { " (the default)" } else { "" };
+            Ok(format!("What the agent asks is approved by {}{default}.", crate::approvals::deciders_in_words(chosen)))
+        }
+        ("import", [channel, path]) => {
+            // (Checked before a channel is made for it.)
+            if !Path::new(path).exists() {
+                return Err(format!("There is nothing at {path}."));
+            }
+            let who = first_admin(state).await?;
+            let (id, made) = channel_for(state, Some(&who), channel).await?;
+            let said_back = crate::repos::import_local(state, id, Path::new(path), &who).await.map_err(said)?;
+            Ok(if made { format!("Made the channel {channel} ({id}).\n{said_back}") } else { said_back })
+        }
+        ("backup", []) => {
+            let folder = backups::folder(state)
+                .await
+                .map_err(said)?
+                .ok_or("Backups go nowhere yet: choose a folder with `polybius backups folder DIR`.")?;
+            let backup = backups::make(state, &folder).await.map_err(said)?;
+            Ok(format!("Backed up the workspace into {} ({}).", folder.join(&backup.name).display(), size(backup.size)))
+        }
+        ("backups", []) => {
+            let Some(folder) = backups::folder(state).await.map_err(said)? else {
+                return Ok("Backups go nowhere yet: choose a folder with `polybius backups folder DIR`.".into());
+            };
+            let (keep, list) = backups::kept(state).await.map_err(said)?;
+            let mut lines = vec![format!("Backups go to {}, once a day; the last {keep} are kept.", folder.display())];
+            if list.is_empty() {
+                lines.push("None yet.".into());
+            }
+            for backup in list {
+                lines.push(format!("  {}  {:>9}  {}", backup.name, size(backup.size), backups::age(backup.made_at)));
+            }
+            Ok(lines.join("\n"))
+        }
+        ("backups", ["folder", dir]) => {
+            let dir = if dir.eq_ignore_ascii_case("none") { "" } else { dir };
+            match backups::set(state, Some(dir), None).await.map_err(said)? {
+                Some(folder) => Ok(format!("Backups go to {} from now on.", folder.display())),
+                None => Ok("No more backups.".into()),
+            }
+        }
+        ("backups", ["keep", count]) => {
+            let count: i64 = count.parse().map_err(|_| "Keep a number of backups (1 to 365).")?;
+            backups::set(state, None, Some(count)).await.map_err(said)?;
+            Ok(format!("The last {count} backups are kept."))
+        }
+        ("port", []) => {
+            let url = crate::address::url_in(&state.db).await.map_err(said)?;
+            let port = crate::address::port_in(&state.db).await.map_err(said)?;
+            let how = if crate::address::through_tailscale() { "served by Tailscale" } else { "Polybius listens on it" };
+            Ok(format!("{url}\nPort {port} ({how})."))
+        }
+        ("port", [port]) => {
+            let port: u16 = port.parse().map_err(|_| "A port is a number from 1 to 65535.")?;
+            let url = crate::address::change(state, port).await.map_err(said)?;
+            let later = !serving && !crate::address::through_tailscale();
+            Ok(if later {
+                format!("Polybius will be at {url} when the server starts.")
+            } else {
+                format!("Polybius is at {url}.")
+            })
+        }
+        ("deploy", []) => {
+            if !serving {
+                return Err("The server is not running: a deploy installs into it and restarts it, so start it first.".into());
+            }
+            let who = first_admin(state).await?;
+            let commit = crate::deploy::start(state, &who).await.map_err(said)?;
+            Ok(format!(
+                "Deploying {}: it builds on the server, then Polybius restarts into it. `polybius deploy status` follows it.",
+                &commit[..commit.len().min(7)]
+            ))
+        }
+        ("deploy", ["status"]) => crate::deploy::described(state).await.map_err(said),
+        ("deploy", ["rollback"]) => {
+            if !serving {
+                return Err("The server is not running: start it, then roll back.".into());
+            }
+            let who = first_admin(state).await?;
+            Ok(match crate::deploy::roll_back(state, &who).await.map_err(said)? {
+                Some(commit) => format!("Rolling back to {}: Polybius restarts into it.", &commit[..commit.len().min(7)]),
+                None => "Rolling back to the version before: Polybius restarts into it.".into(),
+            })
+        }
+        ("deploy", ["channel", channel]) => {
+            let (id, _) = channel_for(state, None, channel).await?;
+            crate::deploy::choose(state, Some(id), None).await.map_err(said)?;
+            Ok(format!("Polybius deploys from the repository of {channel} ({id})."))
+        }
+        ("deploy", ["branch", branch]) => {
+            let branch = if *branch == "default" { "" } else { branch };
+            crate::deploy::choose(state, None, Some(branch)).await.map_err(said)?;
+            Ok(format!("Polybius deploys the branch {}.", if branch.is_empty() { "dev" } else { branch }))
+        }
+        ("restore", _) => Err("Stop the server first (`systemctl --user stop polybius`, say), then restore.".into()),
+        (command, _) => Err(format!(
+            "`{}` is not a command of Polybius: see `polybius help`.",
+            if command.is_empty() { "?" } else { command }
+        )),
+    }
+}
+
+/// The channel a command names, by number or name; a name no channel has makes one, by `who` (if given). Answers
+/// whether it was made.
+async fn channel_for(state: &AppState, who: Option<&User>, named: &str) -> std::result::Result<(Id, bool), String> {
+    if let Ok(id) = named.parse::<Id>() {
+        let channel = crate::chat::channel_by_id(&state.db, id).await.map_err(said)?;
+        return match channel {
+            Some(channel) if channel.kind == polybius_protocol::ChannelKind::Channel => Ok((id, false)),
+            _ => Err(format!("There is no channel {id}: see `polybius channels`.")),
+        };
+    }
+    let found: Vec<Id> = {
+        let conn = state.db.conn().await;
+        let mut rows = conn
+            .query("SELECT id FROM channels WHERE kind = 'channel' AND name = ?1 COLLATE NOCASE ORDER BY id", [named])
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut found = Vec::new();
+        while let Some(row) = rows.next().await.map_err(|e| e.to_string())? {
+            found.push(row.get(0).map_err(|e| e.to_string())?);
+        }
+        found
+    };
+    match found.as_slice() {
+        [id] => Ok((*id, false)),
+        [] => {
+            let Some(who) = who else { return Err(format!("There is no channel {named}: see `polybius channels`.")) };
+            let channel = crate::chat::make_channel(state, who, named, "", None, Vec::new()).await.map_err(said)?;
+            Ok((channel.id, true))
+        }
+        _ => Err(format!("Several channels are called {named}: give its number (see `polybius channels`).")),
+    }
+}
+
+/// Signs the agent in to Claude on its own (`polybius agent sign-in`): Claude Code's own sign-in, in this terminal,
+/// kept in the agent's folder. Polybius never sees what is typed or kept.
+async fn agent_sign_in(data: &Path) -> Result<()> {
+    let Some(agent) = crate::agents::configured() else { bail!("No agent: POLYBIUS_AGENT is not set (see the README).") };
+    let crate::agents::Backend::ClaudeCode { bin, .. } = &agent.backend else {
+        bail!("The agent answers through an API, not Claude Code: it has nothing to sign in to.")
+    };
+    std::fs::create_dir_all(data).context(format!("Could not make {}.", data.display()))?;
+    let data = std::fs::canonicalize(data).context(format!("Could not find {}.", data.display()))?;
+    // (Its folders are made by the container's setup, which never follows a link the agent left there.)
+    let config = crate::work::config_dir(&data);
+    println!("Signing {} in to Claude on its own (kept in {}).", agent.name, config.display());
+    // (Contained, like everything that reads the agent's folder: its settings are the agent's to change.)
+    let mut command = match crate::work::claude_with_folder(bin, &data, &["auth", "login"]) {
+        Ok(command) => command,
+        Err(e) => bail!("{e}"),
+    };
+    let status = command
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .status()
+        .await
+        .context(format!("Could not start Claude Code ({bin})."))?;
+    if !status.success() || !crate::work::signed_in(bin, &data).await {
+        bail!("{} is not signed in.", agent.name);
+    }
+    println!("{} is signed in: asked in a channel or a direct conversation, it now works in the workspace.", agent.name);
+    Ok(())
+}
+
+/// Puts a backup back (`polybius restore NAME|PATH`): by its name in the backups' folder, or its path. The server must
+/// be stopped: the workspace's lock says so.
+async fn restore(data: &Path, words: &[String]) -> Result<()> {
+    let [given] = words else { bail!("Say which backup: `polybius restore NAME` (see `polybius backups`) or its path.") };
+    // (Into a workspace that is not there yet, too: a server rebuilt from its backups.)
+    std::fs::create_dir_all(data).context(format!("Could not make {}.", data.display()))?;
+    let Ok(_lock) = crate::lock_workspace(data) else {
+        bail!("Stop the server first (`systemctl --user stop polybius`, say), then restore.")
+    };
+    let backup = if given.contains('/') {
+        PathBuf::from(given)
+    } else {
+        // The backups' folder is the workspace's setting (read, then the database closed before it is replaced), else
+        // POLYBIUS_BACKUPS: a database too broken to open is often why one restores.
+        let chosen = match crate::db::Db::open(&data.join("polybius.db").to_string_lossy()).await {
+            Ok(db) => backups::folder_in(&db).await.ok().flatten(),
+            Err(_) => None,
+        };
+        let folder =
+            chosen.or_else(|| std::env::var("POLYBIUS_BACKUPS").ok().filter(|f| !f.trim().is_empty()).map(PathBuf::from));
+        let Some(folder) = folder else { bail!("Where the backups are is not known: give the backup's path.") };
+        folder.join(given)
+    };
+    let aside = tokio::task::spawn_blocking({
+        let (data, backup) = (data.to_path_buf(), backup.clone());
+        move || backups::restore(&data, &backup)
+    })
+    .await
+    .context("The restore stopped.")?
+    .context(format!("Could not restore {}", backup.display()))?;
+    println!("Restored {}. What was there is in {}.", backup.display(), aside.display());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arguments() {
+        let words = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(serves(&words(&[])));
+        assert!(serves(&words(&["--data", "/srv/polybius"])));
+        assert!(serves(&words(&["serve", "--data=/srv/polybius"])));
+        assert!(!serves(&words(&["backup"])));
+        let (data, rest) = parse(&words(&["import", "--data", "/w", "Polybius", "/tmp/p.bundle"])).unwrap();
+        assert_eq!(data, Some(PathBuf::from("/w")));
+        assert_eq!(rest, words(&["import", "Polybius", "/tmp/p.bundle"]));
+        assert!(parse(&words(&["--data"])).is_err());
+        assert_eq!(size(512), "512 B");
+        assert_eq!(size(1_572_864), "1.5 MB");
+    }
+}

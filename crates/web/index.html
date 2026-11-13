@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta
+			name="viewport"
+			content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content"
+		/>
+		<meta
+			name="description"
+			content="Polybius: a team's conversations, notes and whiteboards in one place, with its agents in the room."
+		/>
+		<meta name="mobile-web-app-capable" content="yes" />
+		<meta name="apple-mobile-web-app-capable" content="yes" />
+		<meta name="apple-mobile-web-app-title" content="Polybius" />
+		<meta name="apple-mobile-web-app-status-bar-style" content="default" />
+		<link rel="manifest" href="/manifest.webmanifest" />
+		<link rel="icon" type="image/svg+xml" href="/icons/icon.svg" />
+		<link rel="apple-touch-icon" href="/icons/icon-180.png" />
+		<title>Polybius</title>
+		<!-- The theme is set before the first paint: the one chosen on this device, else the house style following the
+		     system. -->
+		<script>
+			;(() => {
+				let theme = "mono",
+					mode = "system"
+				try {
+					theme = localStorage.getItem("polybius-theme") || theme
+					mode = localStorage.getItem("polybius-mode") || mode
+				} catch {}
+				// The default theme was called "koseka" before it was "mono".
+				if (theme === "koseka") theme = "mono"
+				const dark = mode === "dark" || (mode === "system" && matchMedia("(prefers-color-scheme: dark)").matches)
+				document.documentElement.dataset.theme = theme
+				document.documentElement.dataset.mode = dark ? "dark" : "light"
+			})()
+			// The app fills the part of the screen that is visible: on a phone whose browser doesn't shrink the page for
+			// the keyboard (iOS), the visual viewport's height, so the composer stays above the keyboard.
+			;(() => {
+				const viewport = window.visualViewport
+				if (!viewport) return
+				const fit = () => {
+					// (Zoomed in, the visual viewport is smaller in CSS pixels: its height at scale 1 is what the app fills.)
+					const height = viewport.height * viewport.scale
+					document.documentElement.style.setProperty("--app-height", `${Math.round(height)}px`)
+					// The keyboard is up when it takes a good part of the screen: the bottom inset is then hidden behind it.
+					document.documentElement.classList.toggle("keyboard", window.innerHeight - height > 120)
+					if (window.scrollY) window.scrollTo(0, 0)
+				}
+				viewport.addEventListener("resize", fit)
+				viewport.addEventListener("scroll", fit)
+				fit()
+			})()
+		</script>
+		<script type="module" src="/ui/blur.js"></script>
+		<script type="module" src="/ui/push.js"></script>
+		<script type="module" src="/prompt/prompt.js"></script>
+		<link data-trunk rel="copy-dir" href="public" data-target-path="." />
+		<link data-trunk rel="css" href="themes.css" />
+		<link data-trunk rel="tailwind-css" href="styles.css" />
+		<link data-trunk rel="rust" data-wasm-opt="s" />
+	</head>
+	<body class="antialiased"></body>
+</html>

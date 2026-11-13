@@ -1,0 +1,30 @@
+[build]
+target = "index.html"
+dist = "dist"
+
+[serve]
+addresses = ["127.0.0.1"]
+port = 8080
+open = false
+
+# During development, the API is the Rust server (cargo run -p polybius-server, on port 3500).
+[[proxy]]
+backend = "http://127.0.0.1:3500/api/"
+
+# The live events' WebSocket.
+[[proxy]]
+backend = "ws://127.0.0.1:3500/api/live"
+ws = true
+
+[watch]
+watch = [
+  "src",
+  "index.html",
+  "styles.css",
+  "themes.css",
+  "tailwind.config.js",
+  "public",
+  "Trunk.toml",
+  "../protocol/src",
+]
+ignore = ["dist"]

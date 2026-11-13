@@ -1,0 +1,1115 @@
+//! A conversation's files. Every conversation is a git repository on the server (`repos.rs`), and its files are what is
+//! tracked on its main branch, `dev` (where `HEAD` points, by Phased Versioning). The Files pane reads them from git and
+//! changes them by commits, each by whoever made it, written without a working tree under the repository's lock: a
+//! folder made (git keeps no empty folder: a hidden `.keep` file holds it), an entry moved or deleted, a file
+//! uploaded. These commits are not said in the conversation; they show in the history.
+//!
+//! A note or a whiteboard saves as one types, a second after each change: those saves go to a **draft** beside the
+//! repository (what everyone opening the file then reads), and the draft becomes one commit, by its author, once the
+//! file has been quiet a little while, or before anything else is committed to the repository, or when someone else
+//! starts changing the file, or at the server's next start. The history reads change by change, and git stores one
+//! version of the file per burst of editing, not one per second.
+//!
+//! What git does not track lives beside it in the repository's folder, under `polybius/`: the drafts, the icons people
+//! give files and folders, and, later, the conversation itself.
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::{Path as FsPath, PathBuf},
+    time::Duration,
+};
+
+use axum::{
+    Json,
+    body::Body,
+    extract::{Path, Query, State},
+    http::{HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use polybius_protocol::{Channel, Entry, EntryKind, Event, Id, MoveEntry, NewFolder, NoteContent, SaveNote, SetIcon, User};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::sync::OwnedMutexGuard;
+
+use crate::{
+    AppState,
+    auth::CurrentUser,
+    chat::{accessible_channel, audience},
+    error::{ApiError, ApiResult, to_completion},
+    repos::{Git, Identity, is_object_id},
+};
+
+/// The largest note or drawing accepted (a drawing embeds its images), and the largest read back as text.
+const MAX_TEXT: usize = 50 * 1024 * 1024;
+/// How long a file stays quiet before its draft is committed.
+const QUIET: Duration = Duration::from_secs(30);
+/// The hidden file that keeps a folder with nothing else in it.
+const KEEP: &str = ".keep";
+/// The ref that says a conversation's old folder was brought into its repository (so it never comes in twice).
+const BROUGHT_IN: &str = "refs/polybius/folder";
+
+#[derive(Deserialize)]
+pub struct PathQuery {
+    path: String,
+    #[serde(default)]
+    download: bool,
+}
+
+/// A path in a conversation's files, checked: names apart by `/`, no `..`, no hidden or empty name, none of the
+/// characters some systems refuse, at most 500 bytes.
+fn clean_path(raw: &str) -> ApiResult<String> {
+    let bad = || ApiError::BadRequest(format!("The path {raw} is not valid."));
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty() || trimmed.len() > 500 {
+        return Err(bad());
+    }
+    for name in trimmed.split('/') {
+        if !valid_name(name) {
+            return Err(bad());
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Whether a name may be one of a path's: not empty, `..` or hidden, no space at its ends, none of the characters some
+/// systems refuse, never git's own.
+fn valid_name(name: &str) -> bool {
+    !(name.is_empty()
+        || name == ".."
+        || name.starts_with('.')
+        || name.trim() != name
+        || name.chars().any(|c| c.is_control() || "\\:*?\"<>|".contains(c))
+        || crate::edits::is_git_name(name))
+}
+
+fn entry_kind(path: &str) -> EntryKind {
+    match path.rsplit_once('.').map(|(_, ext)| ext.to_lowercase()).as_deref() {
+        Some("md") => EntryKind::Note,
+        Some("excalidraw") => EntryKind::Drawing,
+        Some("pdf") => EntryKind::Pdf,
+        _ => EntryKind::File,
+    }
+}
+
+/// Whether a path is hidden: one of its names begins with a dot (`.keep`, `.github/…`).
+fn is_hidden(path: &str) -> bool {
+    path.split('/').any(|name| name.starts_with('.'))
+}
+
+/// The folders a path is in, the nearest first (the top left out).
+fn folders_of(path: &str) -> impl Iterator<Item = &str> {
+    let mut rest = path;
+    std::iter::from_fn(move || {
+        let (folder, _) = rest.rsplit_once('/')?;
+        rest = folder;
+        Some(folder)
+    })
+}
+
+/// The conversation (if one may reach it) and its repository, made if it is not there yet.
+async fn files_of(state: &AppState, id: Id, me: &User) -> ApiResult<(Channel, PathBuf)> {
+    let channel = accessible_channel(&state.db, id, me).await?;
+    if channel.kind == polybius_protocol::ChannelKind::Direct {
+        return Err(ApiError::NotFound("A direct conversation has no files.".into()));
+    }
+    state.git.available()?;
+    let repo = state.git.path_of(id);
+    if !repo.exists() {
+        crate::repos::establish(state, id).await?;
+    }
+    Ok((channel, repo))
+}
+
+/// The main branch (`refs/heads/…`, where `HEAD` points) and its commit (none while the repository is empty).
+async fn main_branch(git: &Git, repo: &FsPath) -> ApiResult<(String, Option<String>)> {
+    let head = git.run(repo, &["symbolic-ref", "--quiet", "HEAD"], None, 1024).await?;
+    let branch = head.text().trim().to_owned();
+    if !head.ok || !branch.starts_with("refs/heads/") {
+        tracing::error!("A repository's HEAD is not a branch: {}", head.stderr);
+        return Err(ApiError::Internal);
+    }
+    let tip = git.run(repo, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], None, 1024).await?;
+    let tip = tip.text().trim().to_owned();
+    Ok((branch, is_object_id(&tip).then_some(tip)))
+}
+
+/// An entry of a commit's tree: its mode, its kind (`blob`, `tree`, `commit`), its object and its size.
+#[derive(Clone, Debug)]
+struct Item {
+    mode: String,
+    kind: String,
+    object: String,
+    size: i64,
+}
+
+fn parse_item(line: &str) -> Option<(String, Item)> {
+    let (meta, path) = line.split_once('\t')?;
+    let mut meta = meta.split_whitespace();
+    let (mode, kind, object, size) = (meta.next()?, meta.next()?, meta.next()?, meta.next()?);
+    Some((
+        path.to_owned(),
+        Item { mode: mode.into(), kind: kind.into(), object: object.into(), size: size.parse().unwrap_or(0) },
+    ))
+}
+
+/// Everything in a commit's tree, folders included, by path.
+async fn items(git: &Git, repo: &FsPath, commit: Option<&str>) -> ApiResult<BTreeMap<String, Item>> {
+    let Some(commit) = commit else { return Ok(BTreeMap::new()) };
+    let ran = git.run(repo, &["ls-tree", "-r", "-t", "-z", "--long", commit], None, 64 * 1024 * 1024).await?;
+    if !ran.ok || ran.truncated {
+        tracing::error!("git ls-tree failed: {}", ran.stderr);
+        return Err(ApiError::Internal);
+    }
+    Ok(ran.text().split('\0').filter_map(parse_item).collect())
+}
+
+/// One entry of a commit's tree, if it is there.
+async fn item(git: &Git, repo: &FsPath, commit: Option<&str>, path: &str) -> ApiResult<Option<Item>> {
+    let Some(commit) = commit else { return Ok(None) };
+    let ran = git.run(repo, &["ls-tree", "-z", "--long", "--full-tree", commit, "--", path], None, 64 * 1024).await?;
+    Ok(ran.text().split('\0').filter_map(parse_item).find(|(found, _)| found == path).map(|(_, item)| item))
+}
+
+/// The repository's lock (no other change to it meanwhile), waited for at most a little while.
+async fn locked(state: &AppState, id: Id) -> ApiResult<OwnedMutexGuard<()>> {
+    let lock = state.git.push_lock(id);
+    tokio::time::timeout(Duration::from_secs(30), lock.lock_owned())
+        .await
+        .map_err(|_| ApiError::Conflict("Someone is changing these files: try again in a moment.".into()))
+}
+
+/// The commit of a change on the main branch, found at `tip`: `removed` taken out, `added` (mode, object, path) put
+/// in, by `identity`, with `message`; none if nothing changes.
+async fn make_commit(
+    git: &Git,
+    repo: &FsPath,
+    tip: Option<&str>,
+    removed: &[&String],
+    added: &[(String, String, &String)],
+    message: &str,
+    identity: &Identity,
+) -> ApiResult<Option<String>> {
+    let tree = crate::edits::tree_with(git, repo, tip, removed, added).await?;
+    if let Some(tip) = tip
+        && git.tree_of(repo, tip).await.as_deref() == Some(tree.as_str())
+    {
+        return Ok(None);
+    }
+    let mut args = vec!["commit-tree", tree.as_str()];
+    if let Some(tip) = tip {
+        args.extend(["-p", tip]);
+    }
+    let made = git.run_as(repo, &args, Some(format!("{message}\n").into_bytes()), 1024, Some(identity)).await?;
+    let commit = made.text().trim().to_owned();
+    if !made.ok || !is_object_id(&commit) {
+        tracing::error!("git commit-tree failed: {}", made.stderr);
+        return Err(ApiError::Internal);
+    }
+    Ok(Some(commit))
+}
+
+/// Commits a change to the main branch, found at `tip` (see `make_commit`), moving the branch only from there.
+/// Answers the branch's commit after it (the tip itself if nothing changed).
+#[allow(clippy::too_many_arguments)]
+async fn commit_change(
+    git: &Git,
+    repo: &FsPath,
+    branch: &str,
+    tip: Option<&str>,
+    removed: &[&String],
+    added: &[(String, String, &String)],
+    message: &str,
+    identity: &Identity,
+) -> ApiResult<String> {
+    let Some(commit) = make_commit(git, repo, tip, removed, added, message, identity).await? else {
+        return Ok(tip.unwrap_or_default().to_owned());
+    };
+    // The branch moves only from where the change was made (an empty value: it must not exist yet).
+    let moved = git
+        .run_as(repo, &["update-ref", "-m", message, branch, &commit, tip.unwrap_or("")], None, 1024, Some(identity))
+        .await?;
+    if !moved.ok {
+        tracing::warn!("git update-ref failed: {}", moved.stderr);
+        return Err(ApiError::Conflict("These files changed meanwhile: try again.".into()));
+    }
+    Ok(commit)
+}
+
+/// The `.keep` files the folders a change empties need, so they stay (those `gone` itself, and under it, aside): every
+/// file of the tree, less those removed, plus those added, must leave something in each folder a removed path was in.
+fn keeps_needed(all: &BTreeMap<String, Item>, removed: &[&String], added: &[&String], gone: Option<&str>) -> Vec<String> {
+    let removed: HashSet<&str> = removed.iter().map(|p| p.as_str()).collect();
+    let mut remaining: Vec<String> = all
+        .iter()
+        .filter(|(path, item)| item.kind != "tree" && !removed.contains(path.as_str()))
+        .map(|(path, _)| path.clone())
+        .chain(added.iter().map(|p| (*p).clone()))
+        .collect();
+    let mut folders: Vec<&str> = removed.iter().flat_map(|p| folders_of(p)).collect();
+    folders.sort_by_key(|f| std::cmp::Reverse(f.matches('/').count()));
+    folders.dedup();
+    let mut keeps = Vec::new();
+    for folder in folders {
+        if gone.is_some_and(|g| folder == g || folder.starts_with(&format!("{g}/"))) {
+            continue;
+        }
+        let under = format!("{folder}/");
+        if !remaining.iter().any(|p| p.starts_with(&under)) {
+            let keep = format!("{folder}/{KEEP}");
+            remaining.push(keep.clone());
+            keeps.push(keep);
+        }
+    }
+    keeps
+}
+
+fn changed(state: &AppState, channel: &Channel, path: &str, content: bool) {
+    state.live.send(audience(channel), Event::FolderChanged { channel_id: channel.id, path: path.to_owned(), content });
+}
+
+/// A note's or a whiteboard's text not committed yet: what it is now, its version, and who wrote it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Draft {
+    path: String,
+    content: String,
+    version: String,
+    user_id: Id,
+    author: String,
+    address: String,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn drafts_folder(repo: &FsPath) -> PathBuf {
+    repo.join("polybius").join("drafts")
+}
+
+fn draft_file(repo: &FsPath, path: &str) -> PathBuf {
+    drafts_folder(repo).join(format!("{}.json", hex(&Sha256::digest(path.as_bytes()))))
+}
+
+/// A draft's version: its text's own (never one of git's ids, which are a committed file's versions).
+fn draft_version(content: &str) -> String {
+    format!("draft-{}", hex(&Sha256::digest(content.as_bytes())))
+}
+
+async fn read_draft(repo: &FsPath, path: &str) -> Option<Draft> {
+    let bytes = tokio::fs::read(draft_file(repo, path)).await.ok()?;
+    serde_json::from_slice::<Draft>(&bytes).ok().filter(|d| d.path == path)
+}
+
+async fn write_draft(repo: &FsPath, draft: &Draft) -> ApiResult<()> {
+    let folder = drafts_folder(repo);
+    tokio::fs::create_dir_all(&folder).await.map_err(|e| internal("make the folder of drafts", &e))?;
+    let temporary = folder.join(crate::files::temporary_name("draft"));
+    let bytes = serde_json::to_vec(draft).map_err(|_| ApiError::Internal)?;
+    tokio::fs::write(&temporary, bytes).await.map_err(|e| internal("write a draft", &e))?;
+    tokio::fs::rename(&temporary, draft_file(repo, &draft.path)).await.map_err(|e| internal("save a draft", &e))
+}
+
+/// Every draft of a repository, with its file.
+async fn all_drafts(repo: &FsPath) -> Vec<(PathBuf, Draft)> {
+    let Ok(mut entries) = tokio::fs::read_dir(drafts_folder(repo)).await else { return Vec::new() };
+    let mut drafts = Vec::new();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let file = entry.path();
+        if file.extension().is_some_and(|e| e == "json")
+            && let Ok(bytes) = tokio::fs::read(&file).await
+            && let Ok(draft) = serde_json::from_slice::<Draft>(&bytes)
+        {
+            drafts.push((file, draft));
+        }
+    }
+    drafts
+}
+
+/// Commits a draft at the main branch's `tip`, by its author, and forgets it (the repository's lock held). Answers
+/// the branch's commit after it.
+async fn commit_draft(
+    git: &Git,
+    repo: &FsPath,
+    branch: &str,
+    tip: Option<&str>,
+    file: &FsPath,
+    draft: &Draft,
+) -> ApiResult<Option<String>> {
+    let existing = item(git, repo, tip, &draft.path).await?;
+    let mode = match &existing {
+        Some(found) if found.kind == "blob" && matches!(found.mode.as_str(), "100644" | "100755") => found.mode.clone(),
+        None => "100644".to_owned(),
+        Some(_) => {
+            // A folder or a link took its path meanwhile: the draft cannot be written there.
+            tracing::warn!("A draft of {} was dropped: something else is at its path.", draft.path);
+            let _ = tokio::fs::remove_file(file).await;
+            return Ok(tip.map(str::to_owned));
+        }
+    };
+    let blob = git.write_blob(repo, draft.content.clone().into_bytes()).await?;
+    let identity = Identity { name: draft.author.clone(), address: draft.address.clone() };
+    let message = if existing.is_some() { format!("Update {}", draft.path) } else { format!("Add {}", draft.path) };
+    let added = [(mode, blob, &draft.path)];
+    let commit = commit_change(git, repo, branch, tip, &[], &added, &message, &identity).await?;
+    let _ = tokio::fs::remove_file(file).await;
+    Ok(Some(commit).filter(|c| !c.is_empty()))
+}
+
+/// Commits every draft of a conversation's repository, each by its author: before anything else is committed there
+/// (the caller holds the repository's lock), so nothing written is lost or overwritten.
+pub async fn flush_drafts(state: &AppState, id: Id, repo: &FsPath) -> ApiResult<()> {
+    let drafts = all_drafts(repo).await;
+    if drafts.is_empty() {
+        return Ok(());
+    }
+    let (branch, mut tip) = main_branch(&state.git, repo).await?;
+    let mut paths = Vec::new();
+    for (file, draft) in &drafts {
+        tip = commit_draft(&state.git, repo, &branch, tip.as_deref(), file, draft).await?.or(tip);
+        paths.push(draft.path.clone());
+    }
+    if let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, id).await {
+        for path in paths {
+            changed(state, &channel, &path, true);
+        }
+    }
+    Ok(())
+}
+
+/// Commits the draft of `path`, once the file has been quiet a while, if it is still the one at `version`.
+fn commit_when_quiet(state: AppState, id: Id, path: String, version: String) {
+    tokio::spawn(async move {
+        tokio::time::sleep(QUIET).await;
+        let Ok(_lock) = locked(&state, id).await else { return };
+        let repo = state.git.path_of(id);
+        let Some(draft) = read_draft(&repo, &path).await.filter(|d| d.version == version) else { return };
+        let committed = async {
+            let (branch, tip) = main_branch(&state.git, &repo).await?;
+            commit_draft(&state.git, &repo, &branch, tip.as_deref(), &draft_file(&repo, &path), &draft).await
+        };
+        match committed.await {
+            Ok(_) => {
+                if let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, id).await {
+                    changed(&state, &channel, &path, true);
+                }
+            }
+            Err(e) => tracing::error!("The draft of {path} could not be committed: {e:?}"),
+        }
+    });
+}
+
+/// Commits what drafts the server left when it stopped, at its start.
+pub async fn flush_all_drafts(state: &AppState) {
+    if state.git.available().is_err() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&state.git.root) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(id) = name.strip_suffix(".git").and_then(|n| n.parse::<Id>().ok()) else { continue };
+        let repo = entry.path();
+        if all_drafts(&repo).await.is_empty() {
+            continue;
+        }
+        let flushed = async {
+            let _lock = locked(state, id).await?;
+            flush_drafts(state, id, &repo).await
+        };
+        if let Err(e) = flushed.await {
+            tracing::error!("The drafts of conversation {id} could not be committed: {e:?}");
+        }
+    }
+}
+
+/// The icons given to files and folders, by path, kept beside the repository (git does not track them).
+fn icons_file(repo: &FsPath) -> PathBuf {
+    repo.join("polybius").join("icons.json")
+}
+
+async fn read_icons(repo: &FsPath) -> BTreeMap<String, String> {
+    match tokio::fs::read(icons_file(repo)).await {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Err(_) => BTreeMap::new(),
+    }
+}
+
+async fn write_icons(repo: &FsPath, icons: &BTreeMap<String, String>) -> ApiResult<()> {
+    let file = icons_file(repo);
+    let folder = file.parent().ok_or(ApiError::Internal)?;
+    tokio::fs::create_dir_all(folder).await.map_err(|e| internal("make the folder of icons", &e))?;
+    let temporary = folder.join(crate::files::temporary_name("icons"));
+    let bytes = serde_json::to_vec_pretty(icons).map_err(|_| ApiError::Internal)?;
+    tokio::fs::write(&temporary, bytes).await.map_err(|e| internal("write the icons", &e))?;
+    tokio::fs::rename(&temporary, &file).await.map_err(|e| internal("save the icons", &e))
+}
+
+/// The icons once `from` (a file or a folder) is moved to `to` (or deleted, with none): its own and those under it.
+fn icons_moved(icons: &mut BTreeMap<String, String>, from: &str, to: Option<&str>) {
+    let under = format!("{from}/");
+    let moved: Vec<(String, String)> = icons
+        .iter()
+        .filter(|(path, _)| *path == from || path.starts_with(&under))
+        .map(|(p, i)| (p.clone(), i.clone()))
+        .collect();
+    for (path, icon) in moved {
+        icons.remove(&path);
+        if let Some(to) = to {
+            icons.insert(format!("{to}{}", &path[from.len()..]), icon);
+        }
+    }
+}
+
+/// Moves the icons along with a change already committed (a failure is told in the log: the change itself is made).
+async fn follow_icons(repo: &FsPath, from: &str, to: Option<&str>) {
+    let mut icons = read_icons(repo).await;
+    let before = icons.clone();
+    icons_moved(&mut icons, from, to);
+    if icons != before
+        && let Err(e) = write_icons(repo, &icons).await
+    {
+        tracing::error!("The icons of {from} could not follow it: {e:?}");
+    }
+}
+
+fn internal(what: &str, error: &std::io::Error) -> ApiError {
+    tracing::error!("Could not {what}: {error}");
+    ApiError::Internal
+}
+
+/// `GET /api/channels/{id}/tree`: everything in the conversation's files (hidden ones aside), folders before files.
+pub async fn tree(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+) -> ApiResult<Json<Vec<Entry>>> {
+    let (_, repo) = files_of(&state, id, &me).await?;
+    let (_, tip) = main_branch(&state.git, &repo).await?;
+    let found = items(&state.git, &repo, tip.as_deref()).await?;
+    let icons = read_icons(&repo).await;
+    let mut entries: Vec<Entry> = found
+        .iter()
+        .filter(|(path, item)| !is_hidden(path) && matches!(item.kind.as_str(), "blob" | "tree"))
+        .map(|(path, item)| Entry {
+            path: path.clone(),
+            kind: if item.kind == "tree" { EntryKind::Folder } else { entry_kind(path) },
+            size: item.size,
+            icon: icons.get(path).cloned(),
+        })
+        .collect();
+    // Depth first, each folder's folders before its files, names in order.
+    entries.sort_by_cached_key(|e| {
+        let names: Vec<&str> = e.path.split('/').collect();
+        names
+            .iter()
+            .enumerate()
+            .map(|(at, name)| (!(at + 1 < names.len() || e.kind == EntryKind::Folder), name.to_lowercase()))
+            .collect::<Vec<_>>()
+    });
+    Ok(Json(entries))
+}
+
+/// `GET /api/channels/{id}/note?path=`: a note's or a drawing's text (its draft, if someone is writing it), and its
+/// version (what a save is checked against).
+pub async fn read_note(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+    Query(query): Query<PathQuery>,
+) -> ApiResult<Json<NoteContent>> {
+    let (_, repo) = files_of(&state, id, &me).await?;
+    let path = clean_path(&query.path)?;
+    if !matches!(entry_kind(&path), EntryKind::Note | EntryKind::Drawing) {
+        return Err(ApiError::BadRequest("Only notes and drawings open as text.".into()));
+    }
+    if let Some(draft) = read_draft(&repo, &path).await {
+        return Ok(Json(NoteContent { path, content: draft.content, version: draft.version }));
+    }
+    let (_, tip) = main_branch(&state.git, &repo).await?;
+    let not_found = || ApiError::NotFound(format!("{} does not exist.", query.path));
+    let found = item(&state.git, &repo, tip.as_deref(), &path).await?.filter(|i| i.kind == "blob").ok_or_else(not_found)?;
+    if found.size > MAX_TEXT as i64 {
+        return Err(ApiError::BadRequest("This file is too large to open here.".into()));
+    }
+    let ran = state.git.run(&repo, &["cat-file", "blob", &found.object], None, MAX_TEXT).await?;
+    if !ran.ok || ran.truncated {
+        return Err(not_found());
+    }
+    let content = String::from_utf8(ran.stdout).map_err(|_| ApiError::BadRequest("This file is not text.".into()))?;
+    Ok(Json(NoteContent { path, content, version: found.object }))
+}
+
+/// `PUT /api/channels/{id}/note?path=`: saves a note or a drawing. A new one is committed at once; a change to one goes
+/// to its draft, committed once the file is quiet (see the module's notes). With a version, the save is refused if the
+/// file changed since that version was read.
+pub async fn save_note(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+    Query(query): Query<PathQuery>,
+    Json(form): Json<SaveNote>,
+) -> ApiResult<Json<NoteContent>> {
+    to_completion(async move {
+        let (channel, repo) = files_of(&state, id, &me).await?;
+        let path = clean_path(&query.path)?;
+        if !matches!(entry_kind(&path), EntryKind::Note | EntryKind::Drawing) {
+            return Err(ApiError::BadRequest("A note ends in .md, a drawing in .excalidraw.".into()));
+        }
+        if form.content.len() > MAX_TEXT {
+            return Err(ApiError::BadRequest("This file is too large.".into()));
+        }
+        let _lock = locked(&state, id).await?;
+        let (branch, tip) = main_branch(&state.git, &repo).await?;
+        let existing = item(&state.git, &repo, tip.as_deref(), &path).await?;
+        let draft = read_draft(&repo, &path).await;
+        let current = draft.as_ref().map(|d| d.version.clone()).or_else(|| existing.as_ref().map(|e| e.object.clone()));
+        if form.create {
+            if current.is_some() {
+                return Err(ApiError::Conflict(format!("{path} already exists.")));
+            }
+            let blob = state.git.write_blob(&repo, form.content.clone().into_bytes()).await?;
+            let identity = Identity::of(&me, &state.public_origin);
+            let added = [("100644".to_owned(), blob.clone(), &path)];
+            commit_change(&state.git, &repo, &branch, tip.as_deref(), &[], &added, &format!("Add {path}"), &identity).await?;
+            changed(&state, &channel, &path, false);
+            return Ok(Json(NoteContent { path, content: form.content, version: blob }));
+        }
+        match (&current, &form.base_version) {
+            (None, _) => return Err(ApiError::NotFound(format!("{path} does not exist (any more)."))),
+            // A save says which version it changes (a page from before versions sends none).
+            (Some(_), None) => {
+                return Err(ApiError::Conflict(
+                    "This file changed since you opened it: reload it to see its latest version.".into(),
+                ));
+            }
+            (Some(current), Some(base)) if current != base => {
+                return Err(ApiError::Conflict(
+                    "Someone else changed this file since you opened it. Reload it to see their version.".into(),
+                ));
+            }
+            _ => {}
+        }
+        match &existing {
+            Some(found) if found.kind == "blob" && matches!(found.mode.as_str(), "100644" | "100755") => {}
+            Some(found) if found.kind == "blob" => {
+                return Err(ApiError::BadRequest(format!("{path} is a link: change it with git.")));
+            }
+            Some(_) => return Err(ApiError::Conflict(format!("{path} is a folder."))),
+            None => {}
+        }
+        // Someone else's draft of it is theirs: committed by them first, and this one starts on top.
+        if let Some(theirs) = draft.filter(|d| d.user_id != me.id) {
+            commit_draft(&state.git, &repo, &branch, tip.as_deref(), &draft_file(&repo, &path), &theirs).await?;
+        }
+        let identity = Identity::of(&me, &state.public_origin);
+        let version = draft_version(&form.content);
+        let draft = Draft {
+            path: path.clone(),
+            content: form.content.clone(),
+            version: version.clone(),
+            user_id: me.id,
+            author: identity.name,
+            address: identity.address,
+        };
+        write_draft(&repo, &draft).await?;
+        commit_when_quiet(state.clone(), id, path.clone(), version.clone());
+        changed(&state, &channel, &path, true);
+        Ok(Json(NoteContent { path, content: form.content, version }))
+    })
+    .await
+}
+
+/// `POST /api/channels/{id}/folders`: makes a folder (held by a hidden `.keep` file until something else is in it).
+pub async fn create_folder(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+    Json(form): Json<NewFolder>,
+) -> ApiResult<StatusCode> {
+    to_completion(async move {
+        let (channel, repo) = files_of(&state, id, &me).await?;
+        let path = clean_path(&form.path)?;
+        let empty = state.git.write_blob(&repo, Vec::new()).await?;
+        let _lock = locked(&state, id).await?;
+        let (branch, tip) = main_branch(&state.git, &repo).await?;
+        if item(&state.git, &repo, tip.as_deref(), &path).await?.is_some() {
+            return Err(ApiError::Conflict(format!("{path} already exists.")));
+        }
+        let keep = format!("{path}/{KEEP}");
+        let identity = Identity::of(&me, &state.public_origin);
+        let added = [("100644".to_owned(), empty, &keep)];
+        commit_change(&state.git, &repo, &branch, tip.as_deref(), &[], &added, &format!("Add the folder {path}"), &identity)
+            .await?;
+        changed(&state, &channel, &path, false);
+        Ok(StatusCode::CREATED)
+    })
+    .await
+}
+
+/// `POST /api/channels/{id}/move`: renames or moves a file or a folder (with all it holds), and its icons with it.
+pub async fn move_entry(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+    Json(form): Json<MoveEntry>,
+) -> ApiResult<StatusCode> {
+    to_completion(async move {
+        let (channel, repo) = files_of(&state, id, &me).await?;
+        let (from, to) = (clean_path(&form.from)?, clean_path(&form.to)?);
+        if to == from || to.starts_with(&format!("{from}/")) {
+            return Err(ApiError::BadRequest("A folder cannot move into itself.".into()));
+        }
+        let empty = state.git.write_blob(&repo, Vec::new()).await?;
+        let _lock = locked(&state, id).await?;
+        // What is being written goes in first, at its old path, so it moves with the rest.
+        flush_drafts(&state, id, &repo).await?;
+        let (branch, tip) = main_branch(&state.git, &repo).await?;
+        let all = items(&state.git, &repo, tip.as_deref()).await?;
+        let Some(moved) = all.get(&from) else {
+            return Err(ApiError::NotFound(format!("{} does not exist.", form.from)));
+        };
+        if all.contains_key(&to) {
+            return Err(ApiError::Conflict(format!("{} already exists.", form.to)));
+        }
+        // A file where a folder of the new path would be is refused by git (`tree_with`).
+        let under = format!("{from}/");
+        let files: Vec<(&String, &Item)> = if moved.kind == "tree" {
+            all.iter().filter(|(p, i)| p.starts_with(&under) && i.kind != "tree").collect()
+        } else {
+            all.get_key_value(&from).into_iter().collect()
+        };
+        let new_paths: Vec<String> = files.iter().map(|(p, _)| format!("{to}{}", &p[from.len()..])).collect();
+        let removed: Vec<&String> = files.iter().map(|(p, _)| *p).collect();
+        let mut added: Vec<(String, String, &String)> =
+            files.iter().zip(&new_paths).map(|((_, i), new)| (i.mode.clone(), i.object.clone(), new)).collect();
+        // The folder it leaves stays, even if this was all it held.
+        let keeps = keeps_needed(&all, &removed, &new_paths.iter().collect::<Vec<_>>(), Some(&from));
+        added.extend(keeps.iter().map(|k| ("100644".to_owned(), empty.clone(), k)));
+        let identity = Identity::of(&me, &state.public_origin);
+        let message = format!("Move {from} to {to}");
+        commit_change(&state.git, &repo, &branch, tip.as_deref(), &removed, &added, &message, &identity).await?;
+        follow_icons(&repo, &from, Some(&to)).await;
+        changed(&state, &channel, &from, false);
+        changed(&state, &channel, &to, false);
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+/// `DELETE /api/channels/{id}/entry?path=`: deletes a file, or an empty folder (its history keeps it). A folder
+/// holding anything but `.keep` files, hidden ones included, is not empty.
+pub async fn delete_entry(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+    Query(query): Query<PathQuery>,
+) -> ApiResult<StatusCode> {
+    to_completion(async move {
+        let (channel, repo) = files_of(&state, id, &me).await?;
+        let path = clean_path(&query.path)?;
+        let empty = state.git.write_blob(&repo, Vec::new()).await?;
+        let _lock = locked(&state, id).await?;
+        flush_drafts(&state, id, &repo).await?;
+        let (branch, tip) = main_branch(&state.git, &repo).await?;
+        let all = items(&state.git, &repo, tip.as_deref()).await?;
+        let Some(found) = all.get(&path) else {
+            return Err(ApiError::NotFound(format!("{} does not exist.", query.path)));
+        };
+        let under = format!("{path}/");
+        let removed: Vec<&String> = if found.kind == "tree" {
+            let inside: Vec<&String> =
+                all.iter().filter(|(p, i)| p.starts_with(&under) && i.kind != "tree").map(|(p, _)| p).collect();
+            if inside.iter().any(|p| p.rsplit('/').next() != Some(KEEP)) {
+                return Err(ApiError::Conflict("Only an empty folder can be deleted.".into()));
+            }
+            inside
+        } else {
+            all.get_key_value(&path).map(|(p, _)| p).into_iter().collect()
+        };
+        let keeps = keeps_needed(&all, &removed, &[], Some(&path));
+        let added: Vec<(String, String, &String)> = keeps.iter().map(|k| ("100644".to_owned(), empty.clone(), k)).collect();
+        let identity = Identity::of(&me, &state.public_origin);
+        commit_change(&state.git, &repo, &branch, tip.as_deref(), &removed, &added, &format!("Delete {path}"), &identity)
+            .await?;
+        follow_icons(&repo, &path, None).await;
+        changed(&state, &channel, &path, false);
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+/// `GET /api/channels/{id}/raw?path=&download=`: a file as committed. Images show in the page and PDFs in the
+/// browser's own viewer; anything else (or anything asked with `download`) downloads, so no stored page runs on our
+/// origin.
+pub async fn raw(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+    Query(query): Query<PathQuery>,
+) -> ApiResult<Response> {
+    let (_, repo) = files_of(&state, id, &me).await?;
+    let path = clean_path(&query.path)?;
+    let (_, tip) = main_branch(&state.git, &repo).await?;
+    let not_found = || ApiError::NotFound(format!("{} does not exist.", query.path));
+    let found = item(&state.git, &repo, tip.as_deref(), &path).await?.filter(|i| i.kind == "blob").ok_or_else(not_found)?;
+    if found.size > crate::files::MAX_UPLOAD as i64 {
+        return Err(ApiError::BadRequest("This file is too large to open here.".into()));
+    }
+    let ran = state.git.run(&repo, &["cat-file", "blob", &found.object], None, crate::files::MAX_UPLOAD).await?;
+    if !ran.ok || ran.truncated {
+        return Err(not_found());
+    }
+    let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
+    let head = &ran.stdout[..ran.stdout.len().min(64)];
+    let (content_type, shown) = match crate::profile::sniff_image(head) {
+        Some(image) => (image, true),
+        None if head.starts_with(b"%PDF-") => ("application/pdf", true),
+        None => ("application/octet-stream", false),
+    };
+    let pdf = content_type == "application/pdf";
+    let mut response = ran.stdout.into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(header::CONTENT_DISPOSITION, crate::files::disposition(shown && !query.download, &name));
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
+    // A PDF opens in the browser's viewer, which a sandbox would stop (what a PDF's form could send to the server is
+    // refused: the API takes changes only from Polybius's own page, see `same_origin`); anything else stays inert
+    // under the sandbox.
+    if !pdf {
+        headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(crate::files::SANDBOX));
+    }
+    Ok(response.into_response())
+}
+
+/// `POST /api/channels/{id}/raw?path=`: adds a file (the body), replacing one of the same name, as a commit.
+pub async fn upload_raw(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+    Query(query): Query<PathQuery>,
+    body: Body,
+) -> ApiResult<StatusCode> {
+    let (_, repo) = files_of(&state, id, &me).await?;
+    let path = clean_path(&query.path)?;
+    // Streamed beside the repository under a name of its own, then written into it by git (and removed).
+    let (_, temporary) =
+        crate::files::store_body(body, &repo.join(crate::files::temporary_name("upload")), crate::files::MAX_UPLOAD).await?;
+    let blob = state.git.write_blob_from(&repo, temporary.path()).await?;
+    drop(temporary);
+    // An upload takes a while: whoever sent it must still be in the conversation once it is in.
+    to_completion(async move {
+        let (channel, repo) = files_of(&state, id, &me).await?;
+        let _lock = locked(&state, id).await?;
+        flush_drafts(&state, id, &repo).await?;
+        let (branch, tip) = main_branch(&state.git, &repo).await?;
+        let existing = item(&state.git, &repo, tip.as_deref(), &path).await?;
+        let mode = match &existing {
+            None => "100644".to_owned(),
+            Some(found) if found.kind == "blob" && matches!(found.mode.as_str(), "100644" | "100755") => found.mode.clone(),
+            Some(found) if found.kind == "tree" => {
+                return Err(ApiError::Conflict(format!("{path} is a folder.")));
+            }
+            Some(_) => {
+                return Err(ApiError::BadRequest(format!("{path} is a link or another repository: change it with git.")));
+            }
+        };
+        let identity = Identity::of(&me, &state.public_origin);
+        let message = if existing.is_some() { format!("Replace {path}") } else { format!("Upload {path}") };
+        let added = [(mode, blob, &path)];
+        commit_change(&state.git, &repo, &branch, tip.as_deref(), &[], &added, &message, &identity).await?;
+        changed(&state, &channel, &path, false);
+        Ok(StatusCode::CREATED)
+    })
+    .await
+}
+
+/// `PUT /api/channels/{id}/icon`: gives a file or a folder an icon (a Solar icon's name), or takes it away.
+pub async fn set_icon(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+    Json(form): Json<SetIcon>,
+) -> ApiResult<StatusCode> {
+    to_completion(async move {
+        let (channel, repo) = files_of(&state, id, &me).await?;
+        let path = clean_path(&form.path)?;
+        let icon = match form.icon.as_deref().map(str::trim).filter(|i| !i.is_empty()) {
+            Some(icon) if crate::chat::valid_icon(icon) => Some(icon.to_owned()),
+            Some(_) => {
+                return Err(ApiError::BadRequest("This is not an icon of the set.".into()));
+            }
+            None => None,
+        };
+        let _lock = locked(&state, id).await?;
+        let (_, tip) = main_branch(&state.git, &repo).await?;
+        if item(&state.git, &repo, tip.as_deref(), &path).await?.is_none() {
+            return Err(ApiError::NotFound(format!("{path} does not exist.")));
+        }
+        let mut icons = read_icons(&repo).await;
+        match icon {
+            Some(icon) => icons.insert(path.clone(), icon),
+            None => icons.remove(&path),
+        };
+        write_icons(&repo, &icons).await?;
+        changed(&state, &channel, &path, false);
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+/// The files of the project folders made before every conversation was a repository (`folders/{id}/`), brought into
+/// the conversation's repository, once, as one commit on its main branch, by Polybius; the folder is then set aside in
+/// `folders/.migrated/`. One conversation's trouble is told in the log and leaves its folder for the next start.
+pub async fn bring_in_folders(state: &AppState) {
+    if state.git.available().is_err() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&state.folders) else { return };
+    let ids: Vec<Id> =
+        entries.flatten().filter(|e| e.path().is_dir()).filter_map(|e| e.file_name().to_str()?.parse().ok()).collect();
+    for id in ids {
+        if let Err(e) = bring_in(state, id).await {
+            tracing::error!("The folder of conversation {id} could not be brought into its repository: {e:?}");
+        }
+    }
+}
+
+/// A file's path in the old folder, as the repository may hold it: each name made valid (characters some systems
+/// refuse, and spaces at its ends, replaced; a leading dot kept out); none if a name cannot be made so.
+fn repository_path(relative: &str) -> Option<String> {
+    let names: Option<Vec<String>> = relative
+        .split('/')
+        .map(|name| {
+            let name: String =
+                name.trim().chars().map(|c| if c.is_control() || "\\:*?\"<>|".contains(c) { '_' } else { c }).collect();
+            let name = name.trim_start_matches('.').to_owned();
+            valid_name(&name).then_some(name)
+        })
+        .collect();
+    names.map(|n| n.join("/")).filter(|p| p.len() <= 500)
+}
+
+async fn bring_in(state: &AppState, id: Id) -> ApiResult<()> {
+    let folder = state.folders.join(id.to_string());
+    if crate::chat::channel_by_id(&state.db, id).await?.is_none() {
+        return Ok(());
+    }
+    crate::repos::establish(state, id).await?;
+    let repo = state.git.path_of(id);
+    let _lock = locked(state, id).await?;
+    let done = state.git.run(&repo, &["rev-parse", "--verify", "--quiet", BROUGHT_IN], None, 1024).await?;
+    if !done.ok {
+        let (files, folders) = tokio::task::spawn_blocking({
+            let folder = folder.clone();
+            move || walk_folder(&folder, true)
+        })
+        .await
+        .map_err(|_| ApiError::Internal)?
+        .map_err(|e| internal("read a project folder", &e))?;
+        let (branch, tip) = main_branch(&state.git, &repo).await?;
+        let tracked: HashSet<String> = items(&state.git, &repo, tip.as_deref()).await?.into_keys().collect();
+        // A path the repository has (or a file where one of its folders would be, or the reverse): the whole folder
+        // comes in under a folder of its own, beside what is there.
+        let clash = files.iter().map(|(p, _)| p).chain(&folders).any(|path| {
+            tracked.contains(path)
+                || folders_of(path).any(|f| tracked.contains(f))
+                || tracked.iter().any(|t| t.starts_with(&format!("{path}/")))
+        });
+        let place = |path: &str| {
+            if clash { format!("From the folder/{path}") } else { path.to_owned() }
+        };
+        let empty = state.git.write_blob(&repo, Vec::new()).await?;
+        let mut added_paths = Vec::new();
+        let mut objects = Vec::new();
+        for (path, full) in &files {
+            objects.push(state.git.write_blob_from(&repo, full).await?);
+            added_paths.push(place(path));
+        }
+        for path in &folders {
+            objects.push(empty.clone());
+            added_paths.push(place(&format!("{path}/{KEEP}")));
+        }
+        let added: Vec<(String, String, &String)> =
+            objects.into_iter().zip(&added_paths).map(|(object, path)| ("100644".to_owned(), object, path)).collect();
+        let host = state.public_origin.split_once("://").map_or(state.public_origin.as_str(), |(_, rest)| rest);
+        let host = host.split([':', '/']).next().filter(|h| !h.is_empty()).unwrap_or("polybius");
+        let identity = Identity { name: "Polybius".into(), address: format!("polybius@{host}") };
+        let message = "Bring in the conversation's folder";
+        let commit = make_commit(&state.git, &repo, tip.as_deref(), &[], &added, message, &identity).await?;
+        // The branch and the mark that it is done move together, or not at all.
+        if let Some(commit) = commit {
+            // (No branch yet: git's zero id, as long as its others, says it must not exist.)
+            let old = tip.clone().unwrap_or_else(|| "0".repeat(commit.len()));
+            let transaction = format!("start\nupdate {branch} {commit} {old}\ncreate {BROUGHT_IN} {commit}\nprepare\ncommit\n");
+            let moved = state
+                .git
+                .run_as(&repo, &["update-ref", "--stdin"], Some(transaction.into_bytes()), 1024, Some(&identity))
+                .await?;
+            if !moved.ok {
+                tracing::error!("git update-ref failed: {}", moved.stderr);
+                return Err(ApiError::Internal);
+            }
+        }
+        tracing::info!("The folder of conversation {id} is now in its repository ({} files).", files.len());
+    }
+    let aside = state.folders.join(".migrated");
+    std::fs::create_dir_all(&aside).map_err(|e| internal("make the folder of migrated folders", &e))?;
+    std::fs::rename(&folder, aside.join(id.to_string())).map_err(|e| internal("set a migrated folder aside", &e))
+}
+
+/// The files of an old folder (each path in the repository, and where the file is) and its folders holding nothing.
+type Walked = (Vec<(String, PathBuf)>, Vec<String>);
+
+/// The files of a folder on the server (`polybius import` of a project that is not a git repository; hidden ones left
+/// out), committed to a channel's main branch as one commit by `who`, and said in the channel. A path the channel has
+/// already refuses it. Answers how many files came in.
+pub async fn bring_in_files(state: &AppState, id: Id, folder: &FsPath, who: &User) -> ApiResult<usize> {
+    let repo = state.git.path_of(id);
+    let (files, folders) = tokio::task::spawn_blocking({
+        let folder = folder.to_path_buf();
+        move || walk_folder(&folder, false)
+    })
+    .await
+    .map_err(|_| ApiError::Internal)?
+    .map_err(|e| ApiError::BadRequest(format!("{}: {e}.", folder.display())))?;
+    if files.is_empty() && folders.is_empty() {
+        return Err(ApiError::BadRequest(format!("{} holds nothing to bring in.", folder.display())));
+    }
+    let _lock = locked(state, id).await?;
+    flush_drafts(state, id, &repo).await?;
+    let (branch, tip) = main_branch(&state.git, &repo).await?;
+    let all = items(&state.git, &repo, tip.as_deref()).await?;
+    // A path the channel has, or a file of the channel where a folder of the project would be.
+    let clashing: Vec<&str> = files
+        .iter()
+        .map(|(p, _)| p.as_str())
+        .filter(|p| all.contains_key(*p) || folders_of(p).any(|f| all.get(f).is_some_and(|i| i.kind != "tree")))
+        .take(5)
+        .collect();
+    if !clashing.is_empty() {
+        return Err(ApiError::Conflict(format!(
+            "The channel has {} already: rename or move its files, then bring this in again.",
+            clashing.join(", ")
+        )));
+    }
+    let empty = state.git.write_blob(&repo, Vec::new()).await?;
+    let mut paths = Vec::new();
+    let mut objects = Vec::new();
+    for (path, full) in &files {
+        objects.push(state.git.write_blob_from(&repo, full).await?);
+        paths.push(path.clone());
+    }
+    for path in &folders {
+        objects.push(empty.clone());
+        paths.push(format!("{path}/{KEEP}"));
+    }
+    let added: Vec<(String, String, &String)> =
+        objects.into_iter().zip(&paths).map(|(o, p)| ("100644".to_owned(), o, p)).collect();
+    let before = state.git.refs(&repo).await?;
+    let identity = Identity::of(who, &state.public_origin);
+    let name = folder.file_name().map_or_else(|| folder.display().to_string(), |n| n.to_string_lossy().into_owned());
+    commit_change(&state.git, &repo, &branch, tip.as_deref(), &[], &added, &format!("Bring in {name}"), &identity).await?;
+    if let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, id).await {
+        crate::announce::said_in_channel(state, who, id, &channel.name, &repo, &before).await;
+        changed(state, &channel, "", false);
+    }
+    Ok(files.len())
+}
+
+/// Every file under a folder, with its path made fit for the repository, and the folders holding nothing; links are not
+/// followed, and what cannot come in is told in the log (it stays in the folder set aside).
+fn walk_folder(root: &FsPath, hidden: bool) -> std::io::Result<Walked> {
+    fn visit(
+        root: &FsPath,
+        dir: &FsPath,
+        hidden: bool,
+        files: &mut Vec<(String, PathBuf)>,
+        folders: &mut Vec<String>,
+    ) -> std::io::Result<()> {
+        let mut held = 0;
+        for child in std::fs::read_dir(dir)?.flatten() {
+            let path = child.path();
+            let name = child.file_name().to_string_lossy().into_owned();
+            let kind = std::fs::symlink_metadata(&path)?.file_type();
+            if name.ends_with(".part") || (!hidden && name.starts_with('.')) {
+                continue;
+            }
+            let relative = path.strip_prefix(root).unwrap_or(&path);
+            let slashed = relative.components().filter_map(|c| c.as_os_str().to_str()).collect::<Vec<_>>().join("/");
+            if kind.is_symlink() {
+                tracing::warn!("Not brought in (a link): {}", path.display());
+            } else if kind.is_dir() {
+                held += 1;
+                visit(root, &path, hidden, files, folders)?;
+            } else if kind.is_file() {
+                match repository_path(&slashed) {
+                    Some(fit) => {
+                        held += 1;
+                        files.push((fit, path));
+                    }
+                    None => tracing::warn!("Not brought in (its name): {}", path.display()),
+                }
+            }
+        }
+        if held == 0 && dir != root {
+            let relative = dir.strip_prefix(root).unwrap_or(dir);
+            let slashed = relative.components().filter_map(|c| c.as_os_str().to_str()).collect::<Vec<_>>().join("/");
+            if let Some(fit) = repository_path(&slashed) {
+                folders.push(fit);
+            }
+        }
+        Ok(())
+    }
+    let (mut files, mut folders) = (Vec::new(), Vec::new());
+    visit(root, root, hidden, &mut files, &mut folders)?;
+    files.sort();
+    files.dedup_by(|a, b| a.0 == b.0);
+    folders.sort();
+    Ok((files, folders))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_are_checked() {
+        assert_eq!(clean_path(" Notes/Plan.md ").unwrap(), "Notes/Plan.md");
+        for bad in ["", "../x", "a//b", ".git/config", "a/.hidden", "a\\b", "a:b", "sub/.GitModules", "a /b"] {
+            assert!(clean_path(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(repository_path("Notes /a:b.md").as_deref(), Some("Notes/a_b.md"));
+        assert_eq!(repository_path(".hidden/x.md").as_deref(), Some("hidden/x.md"));
+        assert!(repository_path("../x").is_none());
+        assert_eq!(folders_of("a/b/c.md").collect::<Vec<_>>(), vec!["a/b", "a"]);
+    }
+
+    #[test]
+    fn icons_follow_their_files() {
+        let mut icons = BTreeMap::from([
+            ("Docs".to_owned(), "linear/folder".to_owned()),
+            ("Docs/Plan.md".to_owned(), "linear/map".to_owned()),
+            ("Docsx.md".to_owned(), "linear/file".to_owned()),
+        ]);
+        icons_moved(&mut icons, "Docs", Some("Archive/Docs"));
+        assert_eq!(icons.get("Archive/Docs/Plan.md").map(String::as_str), Some("linear/map"));
+        assert!(icons.contains_key("Docsx.md") && !icons.contains_key("Docs"));
+        icons_moved(&mut icons, "Archive", None);
+        assert_eq!(icons.len(), 1);
+    }
+
+    #[test]
+    fn emptied_folders_keep_a_file() {
+        let file =
+            |path: &str| (path.to_owned(), Item { mode: "100644".into(), kind: "blob".into(), object: String::new(), size: 0 });
+        let all: BTreeMap<String, Item> = [file("a/one.md"), file("a/b/two.md"), file("top.md")].into_iter().collect();
+        let (one, two) = ("a/one.md".to_owned(), "a/b/two.md".to_owned());
+        // The last file of a/b moved out: a/b keeps a .keep; a still holds one.md.
+        assert_eq!(keeps_needed(&all, &[&two], &[], None), vec!["a/b/.keep".to_owned()]);
+        // Both gone: only the deepest folder needs one (it then holds a).
+        assert_eq!(keeps_needed(&all, &[&one, &two], &[], None), vec!["a/b/.keep".to_owned()]);
+        // a/b deleted itself: a, left empty, keeps one.
+        let moved = "elsewhere.md".to_owned();
+        assert_eq!(keeps_needed(&all, &[&one, &two], &[&moved], Some("a/b")), vec!["a/.keep".to_owned()]);
+    }
+}

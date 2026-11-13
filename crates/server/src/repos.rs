@@ -1,0 +1,1650 @@
+//! Repositories in channels. A channel's repository is either hosted here (a bare git repository in the data folder,
+//! `repositories/{channel id}.git`, cloned, pulled and pushed over HTTPS with a Polybius account: see `githttp.rs`) or
+//! linked: an address on GitHub, where the code stays. A hosted one is browsed from the channel (its folders, files,
+//! history and commits), and every push to it is said in the conversation.
+//!
+//! Polybius runs the system's `git` for all of it, as other forges do, rather than linking git's code: git is GPL, and
+//! a separate program it runs stays separate. Every command gets a clean environment (no system or global config, no
+//! prompt) and only arguments checked here, so nothing a person types becomes an option.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    net::IpAddr,
+    path::{Path as FsPath, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
+
+use axum::{
+    Json,
+    extract::{Path, Query, State},
+    http::{HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use polybius_protocol::{
+    ChangeKind, Channel, ChannelKind, CommitDetail, CommitPage, CommitSummary, Compare, FileChange, GitRef, Id,
+    ImportRepository, Mergeable, Repository, RepositoryKind, RepositoryView, Tree, TreeEntry, TreeEntryKind, User,
+};
+use serde::Deserialize;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    process::Command,
+    sync::Semaphore,
+};
+
+use crate::{
+    AppState,
+    auth::CurrentUser,
+    chat::{accessible_channel, channel_by_id},
+    db::now,
+    error::{ApiError, ApiResult, to_completion},
+};
+
+/// The log format every list of commits is read in: id, author, time (seconds), first line; fields and records apart
+/// by characters a commit's first line never holds.
+const LOG_FORMAT: &str = "--format=%H%x1f%an%x1f%at%x1f%s%x1e";
+/// How long a browsing command may run.
+const COMMAND_TIME: Duration = Duration::from_secs(30);
+/// The largest file shown or downloaded from the browser.
+pub const MAX_BLOB: usize = 32 * 1024 * 1024;
+/// How much of a commit's patch is read, and how much of one file's is shown.
+const MAX_PATCH: usize = 3 * 1024 * 1024;
+const MAX_FILE_PATCH: usize = 256 * 1024;
+const MAX_FILE_LINES: usize = 3000;
+/// How many files of a commit are listed at most.
+const MAX_FILES: usize = 500;
+/// How many commits a page of history holds.
+const PAGE: usize = 30;
+/// How many commits a comparison of branches lists.
+const MAX_COMPARED: usize = 250;
+
+/// What every hosted repository is set to, given to each git command: packing within a few threads and a bounded
+/// memory; what an import brings checked object by object (git refuses a malformed tree, a `.git` or `..` name, a
+/// dangerous `.gitmodules`); a log of every branch's changes (so a commit lost can be found again); and the names
+/// Windows and macOS read as `.git` refused in what Polybius itself writes. Nothing is ever pushed to a repository:
+/// it changes only from Polybius.
+const SETTINGS: &[(&str, &str)] = &[
+    ("core.protectNTFS", "true"),
+    ("core.protectHFS", "true"),
+    ("pack.threads", "2"),
+    ("pack.windowMemory", "256m"),
+    ("fetch.fsckObjects", "true"),
+    ("fetch.fsck.zeroPaddedFilemode", "ignore"),
+    ("fetch.fsck.badTimezone", "ignore"),
+    ("core.logAllRefUpdates", "true"),
+    // A hosted repository runs nothing of its own: no hook, ever (whatever a fetch might have written there).
+    ("core.hooksPath", "/dev/null"),
+];
+
+/// How long an import may take, all told.
+const IMPORT_TIME: Duration = Duration::from_secs(10 * 60);
+
+/// The git program, and where the hosted repositories live.
+pub struct Git {
+    program: PathBuf,
+    /// Where hosted repositories are kept, each named `{channel id}.git`.
+    pub root: PathBuf,
+    /// Whether git runs on this server (repositories are hosted only if it does).
+    available: bool,
+    /// How many browsing commands run at once.
+    browsing: Semaphore,
+    /// One push at a time per repository, so what each push changed can be told apart.
+    pushes: std::sync::Mutex<HashMap<Id, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+/// Who a commit made in Polybius is by. Git wants an email address; Polybius asks for none, so it is the person's
+/// username at the server's host (`ada@mainframe.example`), which names them without being a mailbox.
+#[derive(Clone)]
+pub struct Identity {
+    pub name: String,
+    pub address: String,
+}
+
+impl Identity {
+    pub fn of(user: &User, public_origin: &str) -> Self {
+        let host = public_origin.split_once("://").map_or(public_origin, |(_, rest)| rest);
+        let host = host.split([':', '/']).next().filter(|h| !h.is_empty()).unwrap_or("polybius");
+        // Git refuses a name with no letter or digit in it (or with control characters): the username stands in.
+        let name: String = user.display_name.chars().filter(|c| !c.is_control() && !"<>".contains(*c)).collect();
+        let name = if name.chars().any(char::is_alphanumeric) { name.trim().to_owned() } else { user.username.clone() };
+        Self { name, address: format!("{}@{host}", user.username) }
+    }
+
+    /// Who git writes as: the author and the committer.
+    pub fn env(&self) -> Vec<(String, String)> {
+        ["AUTHOR", "COMMITTER"]
+            .into_iter()
+            .flat_map(|role| {
+                [(format!("GIT_{role}_NAME"), self.name.clone()), (format!("GIT_{role}_EMAIL"), self.address.clone())]
+            })
+            .collect()
+    }
+}
+
+/// What a git command printed, and whether it succeeded.
+pub struct Ran {
+    pub ok: bool,
+    /// Git's exit code (none if it was stopped).
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+    /// Whether `stdout` was cut at the limit asked for.
+    pub truncated: bool,
+    pub stderr: String,
+}
+
+impl Ran {
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+}
+
+/// Every branch and tag, by full name: the object it points to, and the commit that object leads to.
+pub type Refs = BTreeMap<String, (String, String)>;
+
+impl Git {
+    /// Finds git (`POLYBIUS_GIT`, else `git` on the `PATH`) and makes the folder of the hosted repositories.
+    pub async fn start(program: PathBuf, root: PathBuf) -> Self {
+        let mut git =
+            Self { program, root, available: false, browsing: Semaphore::new(8), pushes: std::sync::Mutex::default() };
+        if let Err(e) = std::fs::create_dir_all(&git.root) {
+            tracing::error!("Repositories are off: could not create {}: {e}", git.root.display());
+            return git;
+        }
+        // What a commit or a merge left in a repository's folder when the server stopped (an index, versions to merge).
+        for repo in std::fs::read_dir(&git.root).into_iter().flatten().flatten() {
+            for entry in std::fs::read_dir(repo.path()).into_iter().flatten().flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with("polybius-") && name.ends_with(".part") {
+                    let path = entry.path();
+                    let _ = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+                }
+            }
+        }
+        match git.command().arg("--version").output().await {
+            Ok(output) if output.status.success() => {
+                git.available = true;
+                tracing::info!("Repositories hosted with {}", String::from_utf8_lossy(&output.stdout).trim());
+            }
+            Ok(output) => tracing::error!("Repositories are off: git failed: {}", String::from_utf8_lossy(&output.stderr)),
+            Err(e) => tracing::error!("Repositories are off: git could not run ({}): {e}", git.program.display()),
+        }
+        git
+    }
+
+    pub fn available(&self) -> ApiResult<()> {
+        if self.available {
+            Ok(())
+        } else {
+            Err(ApiError::BadRequest("Git is not installed on the server, so it cannot host repositories.".into()))
+        }
+    }
+
+    /// A git command with a clean environment: no system or global configuration, never a prompt, paths taken as
+    /// they are written (no wildcards), messages in English; and the settings every hosted repository has (`SETTINGS`).
+    pub fn command(&self) -> Command {
+        let mut command = Command::new(&self.program);
+        command.env_clear();
+        for kept in ["PATH", "HOME"] {
+            if let Some(value) = std::env::var_os(kept) {
+                command.env(kept, value);
+            }
+        }
+        command
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            // (Never a fetch of missing objects from a promisor remote behind its back.)
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("LC_ALL", "C")
+            .env("GIT_CONFIG_COUNT", SETTINGS.len().to_string());
+        for (index, (key, value)) in SETTINGS.iter().enumerate() {
+            command.env(format!("GIT_CONFIG_KEY_{index}"), key).env(format!("GIT_CONFIG_VALUE_{index}"), value);
+        }
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        command
+    }
+
+    /// Where the channel's hosted repository is.
+    pub fn path_of(&self, channel_id: Id) -> PathBuf {
+        self.root.join(format!("{channel_id}.git"))
+    }
+
+    /// The lock a push to the channel's repository holds.
+    pub fn push_lock(&self, channel_id: Id) -> Arc<tokio::sync::Mutex<()>> {
+        let mut pushes = self.pushes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(pushes.entry(channel_id).or_default())
+    }
+
+    /// Runs git on a repository with `args`, giving it `input`, and reads at most `limit` bytes of what it prints.
+    pub async fn run(&self, repo: &FsPath, args: &[&str], input: Option<Vec<u8>>, limit: usize) -> ApiResult<Ran> {
+        self.run_as(repo, args, input, limit, None).await
+    }
+
+    /// `run`, as someone: the author and committer of what the command writes (a commit, a branch's log).
+    pub async fn run_as(
+        &self,
+        repo: &FsPath,
+        args: &[&str],
+        input: Option<Vec<u8>>,
+        limit: usize,
+        identity: Option<&Identity>,
+    ) -> ApiResult<Ran> {
+        self.run_with(repo, args, input, limit, &identity.map(Identity::env).unwrap_or_default()).await
+    }
+
+    /// `run`, with more of the environment set (an index of its own, who writes).
+    pub async fn run_with(
+        &self,
+        repo: &FsPath,
+        args: &[&str],
+        input: Option<Vec<u8>>,
+        limit: usize,
+        env: &[(String, String)],
+    ) -> ApiResult<Ran> {
+        let _permit = self.browsing.acquire().await.map_err(|_| ApiError::Internal)?;
+        let mut command = self.command();
+        command.arg("--git-dir").arg(repo).args(args);
+        command.envs(env.iter().map(|(key, value)| (key, value)));
+        if input.is_some() {
+            command.stdin(Stdio::piped());
+        }
+        let mut child = command.spawn().map_err(|e| failed("start git", &e))?;
+        if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+            tokio::spawn(async move {
+                let _ = stdin.write_all(&input).await;
+            });
+        }
+        let (Some(mut stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+            return Err(ApiError::Internal);
+        };
+        // What it says on stderr is read meanwhile, so it never blocks on a full pipe.
+        let said = tokio::spawn(drain(stderr, 16 * 1024));
+        let work = async {
+            let mut out = Vec::new();
+            let mut truncated = false;
+            let mut chunk = vec![0u8; 64 * 1024];
+            loop {
+                let n = stdout.read(&mut chunk).await?;
+                if n == 0 {
+                    break;
+                }
+                if out.len() + n > limit {
+                    out.extend_from_slice(&chunk[..limit - out.len()]);
+                    truncated = true;
+                    // Enough was read: git stops here, rather than wait for someone to read the rest.
+                    let _ = child.start_kill();
+                    break;
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
+            let status = child.wait().await?;
+            let stderr = said.await.unwrap_or_default();
+            // Stopped at the limit, it did not fail: what it printed until then stands.
+            Ok::<_, std::io::Error>(Ran {
+                ok: truncated || status.success(),
+                code: status.code(),
+                stdout: out,
+                truncated,
+                stderr,
+            })
+        };
+        match tokio::time::timeout(COMMAND_TIME, work).await {
+            Ok(Ok(ran)) => Ok(ran),
+            Ok(Err(e)) => Err(failed("run git", &e)),
+            Err(_) => {
+                tracing::warn!("git {} took longer than {}s", args.first().unwrap_or(&""), COMMAND_TIME.as_secs());
+                Err(ApiError::BadRequest("Git took too long to answer.".into()))
+            }
+        }
+    }
+
+    /// Makes a bare repository, its first branch `dev`, keeping a log of every change to its branches (so a commit
+    /// lost to a forced push can be found again).
+    pub async fn init(&self, path: &FsPath) -> ApiResult<()> {
+        let mut command = self.command();
+        command.args(["init", "--bare", "--quiet", "--initial-branch=dev"]).arg(path);
+        let output = command.output().await.map_err(|e| failed("start git", &e))?;
+        if !output.status.success() {
+            tracing::error!("git init failed: {}", String::from_utf8_lossy(&output.stderr));
+            return Err(ApiError::Internal);
+        }
+        Ok(())
+    }
+
+    /// Every branch and tag of a repository.
+    pub async fn refs(&self, repo: &FsPath) -> ApiResult<Refs> {
+        let ran = self
+            .run(
+                repo,
+                &["for-each-ref", "--format=%(refname)%00%(objectname)%00%(*objectname)", "refs/heads", "refs/tags"],
+                None,
+                16 * 1024 * 1024,
+            )
+            .await?;
+        if !ran.ok {
+            tracing::error!("git for-each-ref failed: {}", ran.stderr);
+            return Err(ApiError::Internal);
+        }
+        let mut refs = Refs::new();
+        for line in ran.text().lines() {
+            let mut fields = line.split('\0');
+            let (Some(name), Some(object)) = (fields.next(), fields.next()) else { continue };
+            let peeled = fields.next().filter(|p| !p.is_empty()).unwrap_or(object);
+            refs.insert(name.to_owned(), (object.to_owned(), peeled.to_owned()));
+        }
+        Ok(refs)
+    }
+
+    /// The commit `rev` (a branch, a tag, a commit's id, `HEAD`) names.
+    pub async fn resolve(&self, repo: &FsPath, rev: &str) -> ApiResult<String> {
+        let rev = clean_rev(rev)?;
+        let spec = format!("{rev}^{{commit}}");
+        let ran = self.run(repo, &["rev-parse", "--verify", "--quiet", "--end-of-options", &spec], None, 1024).await?;
+        let id = ran.text().trim().to_owned();
+        if !ran.ok || !is_object_id(&id) {
+            return Err(ApiError::NotFound("This branch, tag or commit does not exist.".into()));
+        }
+        Ok(id)
+    }
+
+    /// The commit the branch `name` points to (a branch only, never a tag of that name).
+    pub async fn branch(&self, repo: &FsPath, name: &str) -> ApiResult<String> {
+        let missing = || ApiError::NotFound(format!("The branch {name} does not exist."));
+        let name = clean_rev(name).map_err(|_| missing())?;
+        // That ref exactly: never a tag or another ref git would find for the name.
+        let full = format!("refs/heads/{name}");
+        let ran = self.run(repo, &["show-ref", "--verify", "--hash", &full], None, 1024).await?;
+        let id = ran.text().trim().to_owned();
+        if !ran.ok || !is_object_id(&id) {
+            return Err(missing());
+        }
+        Ok(id)
+    }
+
+    /// Whether `ancestor` is in the history of `descendant`: none if git could not tell.
+    pub async fn contains(&self, repo: &FsPath, ancestor: &str, descendant: &str) -> Option<bool> {
+        let ran = self.run(repo, &["merge-base", "--is-ancestor", ancestor, descendant], None, 1024).await.ok()?;
+        match ran.code {
+            Some(0) => Some(true),
+            Some(1) => Some(false),
+            _ => None,
+        }
+    }
+
+    /// The tree a commit holds (a tree: itself).
+    pub async fn tree_of(&self, repo: &FsPath, commit: &str) -> Option<String> {
+        if !is_object_id(commit) {
+            return None;
+        }
+        let spec = format!("{commit}^{{tree}}");
+        let ran = self.run(repo, &["rev-parse", "--verify", "--quiet", &spec], None, 1024).await.ok()?;
+        let tree = ran.text().trim().to_owned();
+        (ran.ok && is_object_id(&tree)).then_some(tree)
+    }
+
+    /// Where two commits' histories part (none if they have nothing in common).
+    pub async fn merge_base(&self, repo: &FsPath, a: &str, b: &str) -> ApiResult<Option<String>> {
+        let ran = self.run(repo, &["merge-base", a, b], None, 1024).await?;
+        let base = ran.text().trim().to_owned();
+        Ok((ran.ok && is_object_id(&base)).then_some(base))
+    }
+
+    /// The tree of `source` merged into `target`, written without a working tree (`git merge-tree`), or the files that
+    /// conflict.
+    pub async fn merge_tree(&self, repo: &FsPath, target: &str, source: &str) -> ApiResult<Result<String, Vec<String>>> {
+        let ran = self
+            .run(repo, &["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", target, source], None, 1 << 20)
+            .await?;
+        let text = ran.text();
+        // With -z, the tree and each conflicting file end with a NUL.
+        let mut parts = text.split('\0').map(|p| p.trim_matches('\n')).filter(|p| !p.is_empty());
+        let tree = parts.next().unwrap_or_default().to_owned();
+        // Clean only when git says so (exit 0); 1 is conflicts; a list too long to read in full is conflicts too.
+        match ran.code {
+            Some(0) if !ran.truncated && is_object_id(&tree) => Ok(Ok(tree)),
+            Some(1) | None if is_object_id(&tree) => {
+                let mut files: Vec<String> = parts.map(str::to_owned).collect();
+                files.dedup();
+                Ok(Err(files))
+            }
+            _ => {
+                tracing::error!("git merge-tree failed: {}", ran.stderr);
+                Err(ApiError::BadRequest("These branches cannot be merged by Polybius.".into()))
+            }
+        }
+    }
+
+    /// The files changed from `from` (none: from nothing) to `to`, with their patches, and whether some were left out.
+    pub async fn changes(&self, repo: &FsPath, from: Option<&str>, to: &str) -> ApiResult<(Vec<FileChange>, bool)> {
+        let compare: Vec<&str> = match from {
+            Some(from) => vec![from, to],
+            None => vec!["--root", to],
+        };
+        let mut listing_args = vec!["diff-tree", "-r", "-M", "-z", "--raw", "--numstat", "--no-commit-id"];
+        listing_args.extend(&compare);
+        let mut patch_args =
+            vec!["diff-tree", "-r", "-M", "-p", "--no-color", "--no-ext-diff", "--no-textconv", "--no-commit-id"];
+        patch_args.extend(&compare);
+        let (listing, patch) =
+            tokio::join!(self.run(repo, &listing_args, None, 8 * 1024 * 1024), self.run(repo, &patch_args, None, MAX_PATCH),);
+        let (listing, patch) = (listing?, patch?);
+        let mut truncated = listing.truncated || patch.truncated;
+        let mut files = parse_changes(&listing.text());
+        let mut patches = split_patches(&patch.text());
+        if patch.truncated {
+            // The last patch read was cut short: it is not shown.
+            patches.pop();
+        }
+        if files.len() > MAX_FILES {
+            files.truncate(MAX_FILES);
+            truncated = true;
+        }
+        for (file, patch) in files.iter_mut().zip(patches) {
+            match patch {
+                Patch::Hunks(hunks) if hunks.len() <= MAX_FILE_PATCH && hunks.lines().count() <= MAX_FILE_LINES => {
+                    file.patch = Some(hunks);
+                }
+                Patch::Hunks(_) => truncated = true,
+                Patch::None => {}
+            }
+        }
+        Ok((files, truncated))
+    }
+
+    /// What the commit `source` would bring to `target`: its commits, its changes from where they part, and whether it
+    /// merges cleanly.
+    pub async fn compare(&self, repo: &FsPath, target: &str, source: &str) -> ApiResult<Compare> {
+        let base = self
+            .merge_base(repo, target, source)
+            .await?
+            .ok_or_else(|| ApiError::BadRequest("These branches have no history in common.".into()))?;
+        let exclude = format!("^{target}");
+        let count = (MAX_COMPARED + 1).to_string();
+        let listed = self.run(repo, &["log", LOG_FORMAT, "-n", &count, source, &exclude, "--"], None, 1 << 20).await?;
+        let mut commits = parse_commits(&listed.text());
+        let more_commits = commits.len() > MAX_COMPARED;
+        commits.truncate(MAX_COMPARED);
+        let (files, truncated) = self.changes(repo, Some(&base), source).await?;
+        let mergeable = if commits.is_empty() {
+            Mergeable::Nothing
+        } else {
+            match self.merge_tree(repo, target, source).await? {
+                Ok(_) => Mergeable::Clean,
+                Err(files) => Mergeable::Conflicts { files },
+            }
+        };
+        Ok(Compare { base, head: source.to_owned(), commits, more_commits, files, truncated, mergeable })
+    }
+
+    /// The commits `tip` brings that none of `known` leads to, newest first (at most twenty), and how many in all.
+    pub async fn new_commits(&self, repo: &FsPath, tip: &str, known: &[String]) -> (Vec<CommitSummary>, i64) {
+        let mut revs = format!("{tip}\n");
+        for old in known {
+            revs.push_str(&format!("^{old}\n"));
+        }
+        let listed = self.run(repo, &["log", "--stdin", LOG_FORMAT, "-n", "20"], Some(revs.clone().into_bytes()), 1 << 20);
+        let counted = self.run(repo, &["rev-list", "--stdin", "--count"], Some(revs.into_bytes()), 1024);
+        let (listed, counted) = tokio::join!(listed, counted);
+        let commits = listed.ok().filter(|r| r.ok).map(|r| parse_commits(&r.text())).unwrap_or_default();
+        let total = counted.ok().and_then(|r| r.text().trim().parse().ok()).unwrap_or(commits.len() as i64);
+        (commits, total)
+    }
+
+    /// Whether `ancestor` is in the history of `descendant`.
+    pub async fn is_ancestor(&self, repo: &FsPath, ancestor: &str, descendant: &str) -> bool {
+        match self.run(repo, &["merge-base", "--is-ancestor", ancestor, descendant], None, 1024).await {
+            Ok(ran) => ran.ok,
+            Err(_) => true,
+        }
+    }
+
+    /// What kind of object `id` is (`blob`, `tree`, `commit`, `tag`), if the repository has it.
+    pub async fn kind_of(&self, repo: &FsPath, id: &str) -> Option<String> {
+        if !is_object_id(id) {
+            return None;
+        }
+        let ran = self.run(repo, &["cat-file", "-t", id], None, 1024).await.ok()?;
+        ran.ok.then(|| ran.text().trim().to_owned())
+    }
+
+    /// Writes a file's bytes in the repository, as an object no commit uses yet, and answers its id.
+    pub async fn write_blob(&self, repo: &FsPath, bytes: Vec<u8>) -> ApiResult<String> {
+        let ran = self.run(repo, &["hash-object", "-w", "--no-filters", "--stdin"], Some(bytes), 1024).await?;
+        self.blob_written(&ran)
+    }
+
+    /// `write_blob`, for a file on disk (an upload, streamed there).
+    pub async fn write_blob_from(&self, repo: &FsPath, file: &FsPath) -> ApiResult<String> {
+        let file = file.to_string_lossy();
+        let ran = self.run(repo, &["hash-object", "-w", "--no-filters", "--", &file], None, 1024).await?;
+        self.blob_written(&ran)
+    }
+
+    fn blob_written(&self, ran: &Ran) -> ApiResult<String> {
+        let id = ran.text().trim().to_owned();
+        if !ran.ok || !is_object_id(&id) {
+            tracing::error!("git hash-object failed: {}", ran.stderr);
+            return Err(ApiError::Internal);
+        }
+        Ok(id)
+    }
+
+    /// Whether `name` can be a new branch's name (git's own rules, and the characters any revision here may have).
+    pub async fn valid_branch(&self, name: &str) -> bool {
+        if clean_rev(name).is_err() {
+            return false;
+        }
+        let full = format!("refs/heads/{name}");
+        match self.command().args(["check-ref-format", &full]).output().await {
+            Ok(output) => output.status.success(),
+            Err(_) => false,
+        }
+    }
+
+    /// Points `HEAD` (the branch a clone checks out, and the one shown first) at a branch that exists: once the
+    /// first push brings branches, `dev`, else `main`, else `master`, else the first one.
+    pub async fn settle_head(&self, repo: &FsPath, refs: &Refs) {
+        let head = match self.run(repo, &["symbolic-ref", "--quiet", "HEAD"], None, 1024).await {
+            Ok(ran) => ran.text().trim().to_owned(),
+            Err(_) => return,
+        };
+        if refs.contains_key(&head) {
+            return;
+        }
+        let branches: Vec<&String> = refs.keys().filter(|r| r.starts_with("refs/heads/")).collect();
+        let pick = ["refs/heads/dev", "refs/heads/main", "refs/heads/master"]
+            .into_iter()
+            .find(|wanted| branches.iter().any(|b| b == wanted))
+            .map(str::to_owned)
+            .or_else(|| branches.first().map(|b| (*b).clone()));
+        if let Some(branch) = pick {
+            let _ = self.run(repo, &["symbolic-ref", "HEAD", &branch], None, 1024).await;
+        }
+    }
+}
+
+/// Reads all of a stream, keeping at most `cap` bytes of it (as text).
+pub async fn drain(mut reader: impl AsyncRead + Unpin, cap: usize) -> String {
+    let mut kept = Vec::new();
+    let mut chunk = [0u8; 8192];
+    while let Ok(n) = reader.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        let room = cap.saturating_sub(kept.len());
+        kept.extend_from_slice(&chunk[..n.min(room)]);
+    }
+    String::from_utf8_lossy(&kept).trim().to_owned()
+}
+
+fn failed(what: &str, error: &std::io::Error) -> ApiError {
+    tracing::error!("Could not {what}: {error}");
+    ApiError::Internal
+}
+
+pub fn is_object_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A branch, a tag or a commit's id as git is given it: letters, digits and `._/-+`, never starting with `-` (an
+/// option) and without `..` (a range) or `@{` (a reflog).
+fn clean_rev(raw: &str) -> ApiResult<&str> {
+    let valid = !raw.is_empty()
+        && raw.len() <= 250
+        && !raw.starts_with(['-', '/', '.'])
+        && !raw.contains("..")
+        && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b"._/-+".contains(&b));
+    if !valid {
+        return Err(ApiError::NotFound("This branch, tag or commit does not exist.".into()));
+    }
+    Ok(raw)
+}
+
+/// A path in a repository: names apart by `/`, no empty, `.` or `..` name, no control character (the top is empty).
+pub fn clean_path(raw: &str) -> ApiResult<String> {
+    let path = raw.trim_matches('/');
+    if path.is_empty() {
+        return Ok(String::new());
+    }
+    let valid = path.len() <= 4096
+        && !path.chars().any(char::is_control)
+        && path.split('/').all(|name| !name.is_empty() && name != "." && name != "..");
+    if !valid {
+        return Err(ApiError::NotFound("This path does not exist.".into()));
+    }
+    Ok(path.to_owned())
+}
+
+/// Commits printed with `LOG_FORMAT`.
+fn parse_commits(text: &str) -> Vec<CommitSummary> {
+    text.split('\x1e')
+        .filter_map(|record| {
+            let mut fields = record.trim_start_matches('\n').split('\x1f');
+            let id = fields.next()?.trim().to_owned();
+            if !is_object_id(&id) {
+                return None;
+            }
+            let author = fields.next()?.to_owned();
+            let time = fields.next()?.trim().parse::<i64>().ok()? * 1000;
+            let summary = fields.next().unwrap_or_default().trim_end().chars().take(300).collect();
+            Some(CommitSummary { id, summary, author, time })
+        })
+        .collect()
+}
+
+/// A repository as a channel carries it, from its row (`kind`, `name`, `remote`).
+pub fn repository_from(kind: Option<String>, name: Option<String>, remote: Option<String>) -> Option<Repository> {
+    match kind.as_deref()? {
+        "hosted" => Some(Repository { kind: RepositoryKind::Hosted, name: name?, remote: None }),
+        "linked" => {
+            let remote = remote?;
+            let name = remote.strip_prefix("https://github.com/").unwrap_or(&remote).to_owned();
+            Some(Repository { kind: RepositoryKind::Linked, name, remote: Some(remote) })
+        }
+        _ => None,
+    }
+}
+
+/// The channel `id`, its hosted repository and where it is, if `me` is in the channel.
+pub async fn hosted(state: &AppState, id: Id, me: &User) -> ApiResult<(Channel, Repository, PathBuf)> {
+    let channel = accessible_channel(&state.db, id, me).await?;
+    let repository = channel
+        .repository
+        .clone()
+        .filter(|r| r.kind == RepositoryKind::Hosted)
+        .ok_or_else(|| ApiError::NotFound("This channel has no repository hosted here.".into()))?;
+    state.git.available()?;
+    Ok((channel, repository, state.git.path_of(id)))
+}
+
+/// Brings what an import fetched (set apart as `refs/import/…`) into the channel's repository, the lock held: the branch
+/// shown first (`remote_head` if it is among them) becomes the main branch, merged with what the channel holds (both
+/// histories kept; files at the same paths refused), its other branches and tags come in beside the channel's, and the
+/// set-apart refs go, in one transaction. `label` says where it came from (in the merge's message).
+async fn bring_in_fetched(
+    state: &AppState,
+    _id: Id,
+    repo: &FsPath,
+    before: &Refs,
+    remote_head: Option<String>,
+    label: &str,
+    identity: &Identity,
+) -> ApiResult<()> {
+    let repo = repo.to_path_buf();
+    let brought = state
+        .git
+        .run(&repo, &["for-each-ref", "--format=%(refname)%00%(objectname)", "refs/import"], None, 16 * 1024 * 1024)
+        .await?;
+    let brought: Vec<(String, String)> =
+        brought.text().lines().filter_map(|l| l.split_once('\0').map(|(r, o)| (r.to_owned(), o.to_owned()))).collect();
+    let branches: Vec<(&str, &str)> =
+        brought.iter().filter_map(|(r, o)| Some((r.strip_prefix("refs/import/heads/")?, o.as_str()))).collect();
+    if branches.is_empty() {
+        forget_import(&state.git, &repo).await;
+        return Err(ApiError::BadRequest("It has no branch to bring in.".into()));
+    }
+    let shown_first = remote_head
+        .filter(|h| branches.iter().any(|(b, _)| b == h))
+        .or_else(|| ["dev", "main", "master"].iter().find(|w| branches.iter().any(|(b, _)| b == *w)).map(|w| (*w).to_owned()))
+        .unwrap_or_else(|| branches[0].0.to_owned());
+    let imported_tip =
+        branches.iter().find(|(b, _)| *b == shown_first).map(|(_, o)| (*o).to_owned()).ok_or(ApiError::Internal)?;
+    let head = self_head(&state.git, &repo).await?;
+    let main = head.strip_prefix("refs/heads/").unwrap_or("dev").to_owned();
+    let local_tip = before.get(&head).map(|(_, commit)| commit.clone());
+    // The channel's main branch takes the project: as it is, if the channel had nothing yet; else merged with what the
+    // channel holds (its notes), both histories kept.
+    let main_commit = match &local_tip {
+        None => imported_tip.clone(),
+        // Already in it (imported before): nothing to merge.
+        Some(local) if state.git.contains(&repo, &imported_tip, local).await == Some(true) => local.clone(),
+        // Ahead of it (the project moved on since it came in): the branch follows, with no merge.
+        Some(local) if state.git.contains(&repo, local, &imported_tip).await == Some(true) => imported_tip.clone(),
+        Some(local) => {
+            let merged = state
+                .git
+                .run(
+                    &repo,
+                    &[
+                        "merge-tree",
+                        "--write-tree",
+                        "--allow-unrelated-histories",
+                        "--name-only",
+                        "--no-messages",
+                        "-z",
+                        local,
+                        &imported_tip,
+                    ],
+                    None,
+                    1 << 20,
+                )
+                .await?;
+            let text = merged.text();
+            let mut parts = text.split('\0').filter(|p| !p.is_empty());
+            let tree = parts.next().unwrap_or_default().to_owned();
+            if merged.code != Some(0) || merged.truncated || !is_object_id(&tree) {
+                forget_import(&state.git, &repo).await;
+                let clashing: Vec<&str> = parts.take(5).collect();
+                return Err(ApiError::Conflict(if clashing.is_empty() {
+                    "The project and the channel's files cannot be put together.".into()
+                } else {
+                    format!(
+                        "The project and the channel's files both have {}: rename or move the channel's, then import again.",
+                        clashing.join(", ")
+                    )
+                }));
+            }
+            let message = format!("Bring in {label}\n\nIts {shown_first} branch, with the channel's files.\n");
+            let made = state
+                .git
+                .run_as(
+                    &repo,
+                    &["commit-tree", &tree, "-p", local, "-p", &imported_tip],
+                    Some(message.into_bytes()),
+                    1024,
+                    Some(identity),
+                )
+                .await?;
+            let commit = made.text().trim().to_owned();
+            if !made.ok || !is_object_id(&commit) {
+                tracing::error!("git commit-tree failed: {}", made.stderr);
+                forget_import(&state.git, &repo).await;
+                return Err(ApiError::Internal);
+            }
+            commit
+        }
+    };
+    // One transaction: the main branch, its other branches and tags (those the channel does not have already), and
+    // the set-apart refs gone.
+    let mut transaction = String::from("start\n");
+    match &local_tip {
+        Some(local) if *local == main_commit => {}
+        Some(local) => transaction.push_str(&format!("update {head} {main_commit} {local}\n")),
+        None => transaction.push_str(&format!("create {head} {main_commit}\n")),
+    }
+    // The other branches come in beside it (the one taken into the main branch is not repeated); one the channel has
+    // already follows the project when it only moved on.
+    for (branch, object) in &branches {
+        let full = format!("refs/heads/{branch}");
+        if *branch == main || *branch == shown_first {
+            continue;
+        }
+        match before.get(&full) {
+            None => transaction.push_str(&format!("create {full} {object}\n")),
+            Some((_, local)) if local != object && state.git.contains(&repo, local, object).await == Some(true) => {
+                transaction.push_str(&format!("update {full} {object} {local}\n"));
+            }
+            Some(_) => {}
+        }
+    }
+    for (name, object) in brought.iter().filter_map(|(r, o)| Some((r.strip_prefix("refs/import/tags/")?, o))) {
+        let full = format!("refs/tags/{name}");
+        if !before.contains_key(&full) {
+            transaction.push_str(&format!("create {full} {object}\n"));
+        }
+    }
+    for (name, object) in &brought {
+        transaction.push_str(&format!("delete {name} {object}\n"));
+    }
+    transaction.push_str("prepare\ncommit\n");
+    let moved =
+        state.git.run_as(&repo, &["update-ref", "--stdin"], Some(transaction.into_bytes()), 4096, Some(identity)).await?;
+    if !moved.ok {
+        tracing::error!("git update-ref failed: {}", moved.stderr);
+        forget_import(&state.git, &repo).await;
+        return Err(ApiError::Conflict("The repository changed meanwhile: import again.".into()));
+    }
+    Ok(())
+}
+
+/// Brings a project already on the server into a channel (`polybius import`): a git repository, from its folder or a
+/// bundle file (its branches and tags, as an import from an address brings them, merged with what the channel holds;
+/// imported again, the branches follow it), or a plain folder, whose files come in as one commit. Said in the channel as by `who`. Answers what came in, in words.
+pub async fn import_local(state: &AppState, id: Id, folder: &FsPath, who: &User) -> ApiResult<String> {
+    let channel =
+        channel_by_id(&state.db, id).await?.ok_or_else(|| ApiError::NotFound(format!("There is no channel {id}.")))?;
+    if channel.kind == ChannelKind::Direct {
+        return Err(ApiError::BadRequest("A direct conversation has no repository.".into()));
+    }
+    let folder =
+        tokio::fs::canonicalize(folder).await.map_err(|e| ApiError::BadRequest(format!("{}: {e}.", folder.display())))?;
+    // Neither inside the workspace's folder nor holding it (its database, keys and repositories would come in).
+    if folder.starts_with(&state.data) || state.data.starts_with(&folder) {
+        return Err(ApiError::BadRequest("That folder is the workspace's own, or holds it.".into()));
+    }
+    establish(state, id).await?;
+    // A file is a git bundle (`git bundle create project.bundle --all`). A folder is a repository if it is one itself
+    // (its `.git`, or a bare repository's own files), never because a folder above it is; else its files come in.
+    let bundle = tokio::fs::metadata(&folder).await.is_ok_and(|m| m.is_file());
+    let repository =
+        !bundle && (folder.join(".git").exists() || (folder.join("HEAD").is_file() && folder.join("objects").is_dir()));
+    let git_dir = if bundle {
+        Some(folder.clone())
+    } else if repository {
+        let found = state
+            .git
+            .command()
+            .arg("-C")
+            .arg(&folder)
+            .args(["rev-parse", "--absolute-git-dir"])
+            .output()
+            .await
+            .map_err(|e| failed("read a repository", &e))?;
+        if !found.status.success() {
+            let said = String::from_utf8_lossy(&found.stderr);
+            return Err(ApiError::BadRequest(format!(
+                "{} could not be read as a repository: {}",
+                folder.display(),
+                said.trim()
+            )));
+        }
+        Some(PathBuf::from(String::from_utf8_lossy(&found.stdout).trim()))
+    } else {
+        None
+    };
+    let Some(git_dir) = git_dir else {
+        let count = crate::folders::bring_in_files(state, id, &folder, who).await?;
+        return Ok(format!("{count} files of {} came into {} as one commit.", folder.display(), channel.name));
+    };
+    let lock = state.git.push_lock(id);
+    let Ok(_held) = tokio::time::timeout(Duration::from_secs(30), lock.lock()).await else {
+        return Err(ApiError::Conflict("Someone is changing this repository: try again in a moment.".into()));
+    };
+    let repo = state.git.path_of(id);
+    crate::folders::flush_drafts(state, id, &repo).await?;
+    let before = state.git.refs(&repo).await?;
+    // (A bundle names no branch as its own: dev, main or master is taken.)
+    let remote_head = if bundle {
+        None
+    } else {
+        let head = state
+            .git
+            .command()
+            .arg("--git-dir")
+            .arg(&git_dir)
+            .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .output()
+            .await;
+        head.ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+    };
+    // A local repository is read through git's file transport, for this fetch only.
+    let mut command = state.git.command();
+    let at = SETTINGS.len();
+    command
+        .env("GIT_CONFIG_COUNT", (at + 1).to_string())
+        .env(format!("GIT_CONFIG_KEY_{at}"), "protocol.file.allow")
+        .env(format!("GIT_CONFIG_VALUE_{at}"), "always")
+        .arg("--git-dir")
+        .arg(&repo)
+        .args(["fetch", "--quiet", "--no-write-fetch-head", "--no-recurse-submodules"])
+        .arg(&git_dir)
+        .args(["+refs/heads/*:refs/import/heads/*", "+refs/tags/*:refs/import/tags/*"]);
+    let output = command.output().await.map_err(|e| failed("import a repository", &e))?;
+    if !output.status.success() {
+        forget_import(&state.git, &repo).await;
+        let said = String::from_utf8_lossy(&output.stderr);
+        return Err(ApiError::BadRequest(format!("It could not be imported: {}", said.trim())));
+    }
+    let identity = Identity::of(who, &state.public_origin);
+    // (Named by its folder or file, as people know the project: `kalium`, not the bundle's path.)
+    let label = folder.file_stem().map_or_else(|| folder.display().to_string(), |n| n.to_string_lossy().into_owned());
+    bring_in_fetched(state, id, &repo, &before, remote_head, &label, &identity).await?;
+    crate::announce::said_in_channel(state, who, id, &channel.name, &repo, &before).await;
+    Ok(format!("{} came into {} with its history.", folder.display(), channel.name))
+}
+
+/// Where a repository's `HEAD` points (`refs/heads/…`).
+pub(crate) async fn self_head(git: &Git, repo: &FsPath) -> ApiResult<String> {
+    let head = git.run(repo, &["symbolic-ref", "--quiet", "HEAD"], None, 1024).await?;
+    let head = head.text().trim().to_owned();
+    Ok(if head.starts_with("refs/heads/") { head } else { "refs/heads/dev".to_owned() })
+}
+
+/// Forgets what an import set apart (`refs/import/…`), when it does not come in.
+async fn forget_import(git: &Git, repo: &FsPath) {
+    let Ok(listed) =
+        git.run(repo, &["for-each-ref", "--format=delete %(refname)", "refs/import"], None, 16 * 1024 * 1024).await
+    else {
+        return;
+    };
+    let lines = listed.text();
+    if !lines.trim().is_empty() {
+        let _ = git.run(repo, &["update-ref", "--stdin"], Some(lines.into_bytes()), 4096).await;
+    }
+}
+
+/// A repository's name, from its conversation's: lowercase letters, digits and hyphens (`direct` for a direct
+/// conversation), unique in the workspace (the conversation's number added if another has it).
+async fn repository_name(state: &AppState, channel: &Channel) -> ApiResult<String> {
+    let mut slug = String::new();
+    for c in channel.name.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c);
+        } else if !slug.ends_with('-') && !slug.is_empty() {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_end_matches('-').chars().take(48).collect::<String>();
+    let slug = if channel.kind == ChannelKind::Direct || slug.is_empty() { "direct".to_owned() } else { slug };
+    // The slug, else with the conversation's number, else with a counter after it, until one is free.
+    let mut candidates = vec![slug.clone(), format!("{slug}-{}", channel.id)];
+    candidates.extend((2..1000).map(|n| format!("{slug}-{}-{n}", channel.id)));
+    for name in candidates {
+        let taken = {
+            let conn = state.db.conn().await;
+            let mut rows = conn.query("SELECT 1 FROM repositories WHERE name = ?1", [name.as_str()]).await?;
+            rows.next().await?.is_some()
+        };
+        if !taken {
+            return Ok(name);
+        }
+    }
+    Err(ApiError::Internal)
+}
+
+/// Makes sure a channel is a repository: its row (named after the channel) and its bare repository on disk, on `dev`
+/// until something is written there. Every channel is one, made with it; one only linked on GitHub before becomes one
+/// hosted here, its address kept (for the mirror to come). A direct conversation is a chat only: one it had is set
+/// aside.
+pub async fn establish(state: &AppState, id: Id) -> ApiResult<()> {
+    state.git.available()?;
+    let channel =
+        channel_by_id(&state.db, id).await?.ok_or_else(|| ApiError::NotFound("This conversation does not exist.".into()))?;
+    if channel.kind == ChannelKind::Direct {
+        return retire_direct(state, id).await;
+    }
+    let current: Option<(String, Option<String>)> = {
+        let conn = state.db.conn().await;
+        let mut rows = conn.query("SELECT kind, name FROM repositories WHERE channel_id = ?1", [id]).await?;
+        match rows.next().await? {
+            Some(row) => Some((row.get(0)?, row.get(1)?)),
+            None => None,
+        }
+    };
+    match current {
+        Some((kind, Some(_))) if kind == "hosted" => {}
+        Some((_, name)) => {
+            let name = match name {
+                Some(name) => name,
+                None => repository_name(state, &channel).await?,
+            };
+            state
+                .db
+                .conn()
+                .await
+                .execute("UPDATE repositories SET kind = 'hosted', name = ?1 WHERE channel_id = ?2", (name.as_str(), id))
+                .await?;
+        }
+        None => {
+            let name = repository_name(state, &channel).await?;
+            let inserted = state
+                .db
+                .conn()
+                .await
+                .execute(
+                    "INSERT INTO repositories (channel_id, kind, name, created_by, created_at) VALUES (?1, 'hosted', ?2, ?3, ?4)",
+                    (id, name.as_str(), channel.created_by, now()),
+                )
+                .await;
+            // Made meanwhile by another request for the same conversation: that one stands.
+            if let Err(e) = inserted {
+                let conn = state.db.conn().await;
+                let mut rows = conn.query("SELECT 1 FROM repositories WHERE channel_id = ?1", [id]).await?;
+                if rows.next().await?.is_none() {
+                    return Err(e.into());
+                }
+            }
+        }
+    }
+    state.db.conn().await.execute("UPDATE channels SET has_folder = 1 WHERE id = ?1 AND has_folder = 0", [id]).await?;
+    let path = state.git.path_of(id);
+    if !path.exists() {
+        state.git.init(&path).await?;
+    }
+    Ok(())
+}
+
+/// Sets aside the repository a direct conversation was given before they became chats only (kept in
+/// `repositories/.removed/`, where an admin of the server can find it).
+async fn retire_direct(state: &AppState, id: Id) -> ApiResult<()> {
+    let path = state.git.path_of(id);
+    if path.exists() {
+        let aside = state.git.root.join(".removed");
+        tokio::fs::create_dir_all(&aside).await.map_err(|e| failed("set a repository aside", &e))?;
+        let target = aside.join(format!("direct-{id}-{}.git", now()));
+        tokio::fs::rename(&path, &target).await.map_err(|e| failed("set a repository aside", &e))?;
+        tracing::info!("The direct conversation {id} is a chat only: its repository is kept at {}", target.display());
+    }
+    let conn = state.db.conn().await;
+    conn.execute("DELETE FROM repositories WHERE channel_id = ?1", [id]).await?;
+    conn.execute("UPDATE channels SET has_folder = 0 WHERE id = ?1", [id]).await?;
+    Ok(())
+}
+
+/// Makes every channel a repository (those made before they all were), and direct conversations chats only, at the
+/// server's start.
+pub async fn establish_all(state: &AppState) -> ApiResult<()> {
+    if state.git.available().is_err() {
+        return Ok(());
+    }
+    let ids: Vec<Id> = {
+        let conn = state.db.conn().await;
+        let mut rows = conn.query("SELECT id FROM channels", ()).await?;
+        let mut ids = Vec::new();
+        while let Some(row) = rows.next().await? {
+            ids.push(row.get(0)?);
+        }
+        ids
+    };
+    // One conversation's trouble is told in the log: the others, and the server, go on.
+    for id in ids {
+        if let Err(e) = establish(state, id).await {
+            tracing::error!("Conversation {id} has no repository: {e:?}");
+        }
+    }
+    Ok(())
+}
+
+/// Whether an address is one an import may reach: on the internet, never this server, its network or the tailnet.
+fn is_public(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || a == 0
+                // Shared addresses (100.64.0.0/10), the tailnet's among them, and the benchmarking range.
+                || (a == 100 && (64..128).contains(&b))
+                || (a == 198 && (18..20).contains(&b)))
+        }
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => is_public(IpAddr::V4(v4)),
+            None => {
+                let first = v6.segments()[0];
+                !(v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    // Unique local (fc00::/7, the tailnet's among them) and link-local (fe80::/10).
+                    || (first & 0xfe00) == 0xfc00
+                    || (first & 0xffc0) == 0xfe80)
+            }
+        },
+    }
+}
+
+/// The host and port of an address to import from: HTTPS only, without a user or password in it (a token is given
+/// apart), nor anything git could read as something else.
+fn import_source(raw: &str) -> ApiResult<(String, String, u16)> {
+    let refused = || ApiError::BadRequest("Give the repository's HTTPS address (https://github.com/team/project, say).".into());
+    let url = raw.trim();
+    let rest = url.strip_prefix("https://").ok_or_else(refused)?;
+    if url.len() > 2048 || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(refused());
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return Err(refused());
+    }
+    let port = |text: &str| text.parse::<u16>().map_err(|_| refused());
+    let (host, port) = match authority.strip_prefix('[') {
+        // An IPv6 address, in brackets, perhaps with a port after them.
+        Some(inside) => {
+            let (host, after) = inside.split_once(']').ok_or_else(refused)?;
+            (host, if after.is_empty() { 443 } else { port(after.strip_prefix(':').ok_or_else(refused)?)? })
+        }
+        None => match authority.split_once(':') {
+            Some((host, after)) => (host, port(after)?),
+            None => (authority, 443),
+        },
+    };
+    let host = host.to_lowercase();
+    if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':')) {
+        return Err(refused());
+    }
+    Ok((url.to_owned(), host, port))
+}
+
+/// `POST /api/channels/{id}/repository/import`: brings a project into the channel's repository, once, from its HTTPS
+/// address (with a token if it is private, used for this import only and never kept): its branch shown first becomes
+/// the channel's main branch (merged with the channel's own files, if it has some, both histories kept), and its other
+/// branches and tags come in beside those of the channel. Said in the channel as the branches it moved, by whoever
+/// imported it.
+pub async fn import(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+    Json(form): Json<ImportRepository>,
+) -> ApiResult<StatusCode> {
+    to_completion(async move {
+        let (url, host, port) = import_source(&form.url)?;
+        let token = form.token.as_deref().map(str::trim).filter(|t| !t.is_empty());
+        if token.is_some_and(|t| t.len() > 1024 || !t.bytes().all(|b| b.is_ascii_graphic())) {
+            return Err(ApiError::BadRequest("This token cannot be right: paste it again.".into()));
+        }
+        hosted(&state, id, &me).await?;
+        // Where the host is, checked here and pinned for git (so no second answer can send it elsewhere).
+        let addresses: Vec<IpAddr> = tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .map_err(|_| ApiError::BadRequest(format!("{host} cannot be found.")))?
+            .map(|a| a.ip())
+            .collect();
+        if addresses.is_empty() || !addresses.iter().all(|a| is_public(*a)) {
+            return Err(ApiError::BadRequest(format!("{host} is not on the internet: Polybius imports only from there.")));
+        }
+        let pinned = addresses
+            .iter()
+            .map(|a| match a {
+                IpAddr::V6(v6) => format!("[{v6}]"),
+                IpAddr::V4(v4) => v4.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+
+        // Nothing else changes the repository meanwhile.
+        let lock = state.git.push_lock(id);
+        let Ok(_push) = tokio::time::timeout(Duration::from_secs(30), lock.lock()).await else {
+            return Err(ApiError::Conflict("Someone is changing this repository: try again in a moment.".into()));
+        };
+        let (_, repository, repo) = hosted(&state, id, &me).await?;
+        crate::folders::flush_drafts(&state, id, &repo).await?;
+        let before = state.git.refs(&repo).await?;
+        let mut extra = vec![
+            ("protocol.allow".to_owned(), "never".to_owned()),
+            ("protocol.https.allow".to_owned(), "always".to_owned()),
+            ("http.followRedirects".to_owned(), "false".to_owned()),
+            ("http.curloptResolve".to_owned(), format!("{host}:{port}:{pinned}")),
+            ("http.lowSpeedLimit".to_owned(), "1000".to_owned()),
+            ("http.lowSpeedTime".to_owned(), "60".to_owned()),
+            ("credential.helper".to_owned(), String::new()),
+        ];
+        if let Some(token) = token {
+            use base64::Engine;
+            let basic = base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
+            extra.push(("http.extraHeader".to_owned(), format!("Authorization: Basic {basic}")));
+        }
+        // Git, held to the address checked and to HTTPS, with the token (if any) in its environment, never its arguments.
+        let reach = |args: &[&str]| {
+            let mut command = state.git.command();
+            command.env("GIT_CONFIG_COUNT", (SETTINGS.len() + extra.len()).to_string());
+            for (index, (key, value)) in extra.iter().enumerate() {
+                let at = SETTINGS.len() + index;
+                command.env(format!("GIT_CONFIG_KEY_{at}"), key).env(format!("GIT_CONFIG_VALUE_{at}"), value);
+            }
+            command.arg("--git-dir").arg(&repo).args(args).process_group(0);
+            command
+        };
+        // Its branch shown first (where its HEAD points), then all it has, set apart until it is brought in.
+        let head = reach(&["ls-remote", "--symref", &url, "HEAD"]).output();
+        let remote_head = match tokio::time::timeout(Duration::from_secs(60), head).await {
+            Ok(Ok(output)) => String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .find_map(|l| l.strip_prefix("ref: refs/heads/").and_then(|r| r.split_once('\t')).map(|(b, _)| b.to_owned())),
+            _ => None,
+        };
+        let child = reach(&[
+            "fetch",
+            "--quiet",
+            "--no-write-fetch-head",
+            "--no-recurse-submodules",
+            &url,
+            "+refs/heads/*:refs/import/heads/*",
+            "+refs/tags/*:refs/import/tags/*",
+        ])
+        .spawn()
+        .map_err(|e| failed("start git", &e))?;
+        let group = child.id();
+        let output = match tokio::time::timeout(IMPORT_TIME, child.wait_with_output()).await {
+            Ok(output) => output.map_err(|e| failed("import a repository", &e))?,
+            Err(_) => {
+                // Git and the helper it started (`git-remote-https`) stop together.
+                if let Some(group) = group.and_then(|g| i32::try_from(g).ok()) {
+                    unsafe { libc::killpg(group, libc::SIGKILL) };
+                }
+                forget_import(&state.git, &repo).await;
+                return Err(ApiError::BadRequest("The import took too long: the repository may be too large.".into()));
+            }
+        };
+        if !output.status.success() {
+            forget_import(&state.git, &repo).await;
+            let said = String::from_utf8_lossy(&output.stderr);
+            tracing::info!("An import from {host} failed: {said}");
+            // A host answers the same for a repository that does not exist and for one it keeps private.
+            let refused = ["could not read Username", "Authentication failed", "terminal prompts disabled", " 403"]
+                .iter()
+                .any(|sign| said.contains(sign));
+            if refused {
+                return Err(ApiError::BadRequest(
+                    if token.is_some() {
+                        "The token was refused, or no repository is at this address."
+                    } else {
+                        "No repository is at this address, or it is private: a private one needs a token."
+                    }
+                    .into(),
+                ));
+            }
+            let reason = said.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("git could not reach it").trim();
+            let reason = reason.strip_prefix("fatal: ").unwrap_or(reason);
+            return Err(ApiError::BadRequest(format!("It could not be imported: {reason}")));
+        }
+        let identity = Identity::of(&me, &state.public_origin);
+        bring_in_fetched(&state, id, &repo, &before, remote_head, &url, &identity).await?;
+        crate::announce::said_in_channel(&state, &me, id, &repository.name, &repo, &before).await;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+/// `GET /api/channels/{id}/repository`: the channel's hosted repository: its address, branches and tags.
+pub async fn view(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+) -> ApiResult<Json<RepositoryView>> {
+    let (_, repository, path) = hosted(&state, id, &me).await?;
+    let ran = state
+        .git
+        .run(
+            &path,
+            &[
+                "for-each-ref",
+                "--sort=-creatordate",
+                "--count=1000",
+                "--format=%(refname)%1f%(objectname)%1f%(*objectname)%1f%(creatordate:unix)%1f%(contents:subject)",
+                "refs/heads",
+                "refs/tags",
+            ],
+            None,
+            8 * 1024 * 1024,
+        )
+        .await?;
+    let (mut branches, mut tags) = (Vec::new(), Vec::new());
+    for line in ran.text().lines() {
+        let fields: Vec<&str> = line.split('\x1f').collect();
+        let [name, object, peeled, time, summary] = fields[..] else { continue };
+        let commit = if peeled.is_empty() { object } else { peeled }.to_owned();
+        let time = time.parse::<i64>().unwrap_or(0) * 1000;
+        if let Some(branch) = name.strip_prefix("refs/heads/") {
+            branches.push(GitRef { name: branch.to_owned(), commit, time, summary: summary.to_owned() });
+        } else if let Some(tag) = name.strip_prefix("refs/tags/") {
+            tags.push(GitRef { name: tag.to_owned(), commit, time, summary: summary.to_owned() });
+        }
+    }
+    let head = state.git.run(&path, &["symbolic-ref", "--quiet", "--short", "HEAD"], None, 1024).await?.text();
+    let head = head.trim();
+    let default_branch = branches.iter().find(|b| b.name == head).or_else(|| branches.first()).map(|b| b.name.clone());
+    Ok(Json(RepositoryView { repository, default_branch, branches, tags }))
+}
+
+#[derive(Deserialize)]
+pub struct At {
+    rev: Option<String>,
+    path: Option<String>,
+    #[serde(default)]
+    download: bool,
+}
+
+/// `GET /api/channels/{id}/repository/tree?rev=&path=`: a folder of the repository at a commit (`rev`: a branch, a
+/// tag or a commit, else the default branch), and the latest commit that changed it.
+pub async fn tree(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+    Query(at): Query<At>,
+) -> ApiResult<Json<Tree>> {
+    let (_, _, repo) = hosted(&state, id, &me).await?;
+    let commit = state.git.resolve(&repo, at.rev.as_deref().unwrap_or("HEAD")).await?;
+    let path = clean_path(at.path.as_deref().unwrap_or_default())?;
+    let spec = if path.is_empty() { commit.clone() } else { format!("{commit}:{path}") };
+    let listing = state.git.run(&repo, &["ls-tree", "-z", "--long", &spec], None, 16 * 1024 * 1024).await?;
+    if !listing.ok {
+        return Err(ApiError::NotFound("This folder does not exist.".into()));
+    }
+    let mut entries: Vec<TreeEntry> = listing
+        .text()
+        .split('\0')
+        .filter_map(|line| {
+            let (meta, name) = line.split_once('\t')?;
+            let mut meta = meta.split_whitespace();
+            let (mode, kind, _object, size) = (meta.next()?, meta.next()?, meta.next()?, meta.next()?);
+            let kind = match kind {
+                "tree" => TreeEntryKind::Folder,
+                "commit" => TreeEntryKind::Submodule,
+                _ if mode == "120000" => TreeEntryKind::Link,
+                _ => TreeEntryKind::File,
+            };
+            Some(TreeEntry { name: name.to_owned(), kind, size: size.parse().ok() })
+        })
+        .collect();
+    entries.sort_by_key(|e| (e.kind != TreeEntryKind::Folder, e.name.to_lowercase()));
+    let mut args = vec!["log", LOG_FORMAT, "-n", "1", commit.as_str()];
+    if !path.is_empty() {
+        args.extend(["--", path.as_str()]);
+    }
+    let last = state.git.run(&repo, &args, None, 64 * 1024).await?;
+    let last = parse_commits(&last.text()).into_iter().next();
+    Ok(Json(Tree { commit, path, last, entries }))
+}
+
+/// `GET /api/channels/{id}/repository/blob?rev=&path=&download=`: a file of the repository at a commit. Images show
+/// as images and text as plain text, under the same sandbox as attachments; anything else downloads, as a file does
+/// when asked to (a file, never the whole repository).
+pub async fn blob(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+    Query(at): Query<At>,
+) -> ApiResult<Response> {
+    let (_, _, repo) = hosted(&state, id, &me).await?;
+    let commit = state.git.resolve(&repo, at.rev.as_deref().unwrap_or("HEAD")).await?;
+    let path = clean_path(at.path.as_deref().unwrap_or_default())?;
+    let not_found = || ApiError::NotFound("This file does not exist.".into());
+    if path.is_empty() {
+        return Err(not_found());
+    }
+    let check = state.git.run(&repo, &["cat-file", "--batch-check"], Some(format!("{commit}:{path}\n").into_bytes()), 1024);
+    let check = check.await?.text();
+    let mut fields = check.split_whitespace();
+    let (Some(object), Some("blob"), Some(size)) = (fields.next(), fields.next(), fields.next()) else {
+        return Err(not_found());
+    };
+    if size.parse::<usize>().unwrap_or(usize::MAX) > MAX_BLOB {
+        return Err(ApiError::BadRequest("This file is too large to show here.".into()));
+    }
+    let object = object.to_owned();
+    let ran = state.git.run(&repo, &["cat-file", "blob", &object], None, MAX_BLOB).await?;
+    if !ran.ok {
+        return Err(not_found());
+    }
+    let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
+    let head = &ran.stdout[..ran.stdout.len().min(8000)];
+    let text = !head.contains(&0);
+    let content_type = match crate::profile::sniff_image(head) {
+        Some(image) => image,
+        None if text && name.to_lowercase().ends_with(".svg") => "image/svg+xml",
+        None if text => "text/plain; charset=utf-8",
+        None => "application/octet-stream",
+    };
+    let mut response = ran.stdout.into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(header::CONTENT_DISPOSITION, crate::files::disposition(!at.download, &name));
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(crate::files::SANDBOX));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
+    Ok(response)
+}
+
+#[derive(Deserialize)]
+pub struct History {
+    rev: Option<String>,
+    path: Option<String>,
+    skip: Option<usize>,
+}
+
+/// `GET /api/channels/{id}/repository/commits?rev=&path=&skip=`: a page of history, newest first (of one path, if
+/// given).
+pub async fn commits(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+    Query(history): Query<History>,
+) -> ApiResult<Json<CommitPage>> {
+    let (_, _, repo) = hosted(&state, id, &me).await?;
+    let commit = state.git.resolve(&repo, history.rev.as_deref().unwrap_or("HEAD")).await?;
+    let path = clean_path(history.path.as_deref().unwrap_or_default())?;
+    let skip = format!("--skip={}", history.skip.unwrap_or(0).min(10_000_000));
+    let count = (PAGE + 1).to_string();
+    let mut args = vec!["log", LOG_FORMAT, skip.as_str(), "-n", count.as_str(), commit.as_str()];
+    if !path.is_empty() {
+        args.extend(["--", path.as_str()]);
+    }
+    let ran = state.git.run(&repo, &args, None, 1 << 20).await?;
+    let mut commits = parse_commits(&ran.text());
+    let more = commits.len() > PAGE;
+    commits.truncate(PAGE);
+    Ok(Json(CommitPage { commits, more }))
+}
+
+/// `GET /api/channels/{id}/repository/commits/{rev}`: a commit, its whole message and what it changed (compared with
+/// its first parent).
+pub async fn commit(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path((id, rev)): Path<(Id, String)>,
+) -> ApiResult<Json<CommitDetail>> {
+    let (_, _, repo) = hosted(&state, id, &me).await?;
+    let commit = state.git.resolve(&repo, &rev).await?;
+    let meta = state
+        .git
+        .run(&repo, &["show", "-s", "--format=%H%x00%P%x00%an%x00%at%x00%cn%x00%B", &commit], None, 1 << 20)
+        .await?
+        .text();
+    let fields: Vec<&str> = meta.splitn(6, '\0').collect();
+    let [_, parents, author, time, committer, message] = fields[..] else { return Err(ApiError::Internal) };
+    let parents: Vec<String> = parents.split_whitespace().map(str::to_owned).collect();
+    let message = message.trim_end();
+    let (summary, body) = message.split_once('\n').unwrap_or((message, ""));
+    let (files, truncated) = state.git.changes(&repo, parents.first().map(String::as_str), &commit).await?;
+    Ok(Json(CommitDetail {
+        id: commit,
+        summary: summary.to_owned(),
+        body: body.trim().to_owned(),
+        author: author.to_owned(),
+        time: time.trim().parse::<i64>().unwrap_or(0) * 1000,
+        committer: (committer != author).then(|| committer.to_owned()),
+        parents,
+        files,
+        truncated,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct Branches {
+    target: String,
+    source: String,
+}
+
+/// `GET /api/channels/{id}/repository/compare?target=&source=`: what the branch `source` would bring to `target`.
+pub async fn compare(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+    Query(branches): Query<Branches>,
+) -> ApiResult<Json<Compare>> {
+    let (_, _, repo) = hosted(&state, id, &me).await?;
+    let target = state.git.branch(&repo, &branches.target).await?;
+    let source = state.git.branch(&repo, &branches.source).await?;
+    Ok(Json(state.git.compare(&repo, &target, &source).await?))
+}
+
+/// The files `git diff-tree -z --raw --numstat` lists: the raw entries (how each changed) then the counts, in the
+/// same order.
+fn parse_changes(text: &str) -> Vec<FileChange> {
+    let tokens: Vec<&str> = text.split('\0').collect();
+    let (mut files, mut counts) = (Vec::new(), Vec::new());
+    let mut i = 0;
+    while i < tokens.len() {
+        let token = tokens[i].trim_start_matches('\n');
+        if token.is_empty() {
+            i += 1;
+            continue;
+        }
+        if let Some(meta) = token.strip_prefix(':') {
+            let status = meta.split(' ').nth(4).unwrap_or("M");
+            let letter = status.chars().next().unwrap_or('M');
+            let kind = match letter {
+                'A' => ChangeKind::Added,
+                'D' => ChangeKind::Deleted,
+                'R' => ChangeKind::Renamed,
+                'C' => ChangeKind::Copied,
+                'T' => ChangeKind::Retyped,
+                _ => ChangeKind::Modified,
+            };
+            let (path, old_path, used) = if matches!(letter, 'R' | 'C') {
+                (tokens.get(i + 2).copied(), tokens.get(i + 1).map(|p| (*p).to_owned()), 3)
+            } else {
+                (tokens.get(i + 1).copied(), None, 2)
+            };
+            let Some(path) = path else { break };
+            files.push(FileChange { path: path.to_owned(), old_path, kind, additions: None, deletions: None, patch: None });
+            i += used;
+        } else {
+            let mut parts = token.splitn(3, '\t');
+            let (added, removed, rest) = (parts.next(), parts.next(), parts.next().unwrap_or_default());
+            counts.push((added.and_then(|n| n.parse().ok()), removed.and_then(|n| n.parse().ok())));
+            i += if rest.is_empty() { 3 } else { 1 };
+        }
+    }
+    for (file, (added, removed)) in files.iter_mut().zip(counts) {
+        file.additions = added;
+        file.deletions = removed;
+    }
+    files
+}
+
+/// One file's part of a patch.
+enum Patch {
+    /// Its hunks, from the first `@@`.
+    Hunks(String),
+    /// Binary, or no change to the content (a mode, an empty file).
+    None,
+}
+
+/// Splits a patch (`git diff-tree -p`) into its files, in order.
+fn split_patches(text: &str) -> Vec<Patch> {
+    let mut patches = Vec::new();
+    let mut current: Option<(String, bool, bool)> = None; // hunks, in hunks, binary
+    let finish = |current: Option<(String, bool, bool)>, patches: &mut Vec<Patch>| {
+        if let Some((hunks, _, binary)) = current {
+            patches.push(if binary || hunks.is_empty() { Patch::None } else { Patch::Hunks(hunks) });
+        }
+    };
+    for line in text.split_inclusive('\n') {
+        if line.starts_with("diff --git ") {
+            finish(current.take(), &mut patches);
+            current = Some((String::new(), false, false));
+            continue;
+        }
+        let Some((hunks, in_hunks, binary)) = current.as_mut() else { continue };
+        if !*in_hunks {
+            if line.starts_with("@@") {
+                *in_hunks = true;
+            } else {
+                if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") {
+                    *binary = true;
+                }
+                continue;
+            }
+        }
+        if hunks.len() <= MAX_FILE_PATCH {
+            hunks.push_str(line);
+        } else if !hunks.ends_with('\u{0}') {
+            // Past the limit: kept just over it, so the file is known to be too long to show.
+            hunks.push('\u{0}');
+        }
+    }
+    finish(current, &mut patches);
+    patches
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn imports_reach_only_the_internet() {
+        for public in ["140.82.112.3", "2606:50c0:8000::153"] {
+            assert!(is_public(public.parse().unwrap()), "{public}");
+        }
+        for private in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "192.168.1.9",
+            "172.16.0.1",
+            "100.101.102.103",
+            "169.254.1.1",
+            "0.0.0.0",
+            "::1",
+            "fd7a:115c:a1e0::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(!is_public(private.parse().unwrap()), "{private}");
+        }
+        assert_eq!(import_source(" https://github.com/team/project.git ").unwrap().1, "github.com");
+        assert_eq!(import_source("https://git.example.org:8443/x").unwrap().2, 8443);
+        assert_eq!(import_source("https://[2606:50c0:8000::153]/x").unwrap().1, "2606:50c0:8000::153");
+        for refused in [
+            "http://github.com/x",
+            "https://user:secret@github.com/x",
+            "ssh://github.com/x",
+            "https://",
+            "https://exa mple.com/x",
+            "https://github.com:x/y",
+            "file:///etc",
+        ] {
+            assert!(import_source(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn revisions_and_paths_never_become_options() {
+        assert!(clean_rev("dev").is_ok());
+        assert!(clean_rev("v1-alpha.0").is_ok());
+        assert!(clean_rev("feature/new-thing").is_ok());
+        assert!(clean_rev("--output=/tmp/x").is_err());
+        assert!(clean_rev("dev..main").is_err());
+        assert!(clean_rev("HEAD@{1}").is_err());
+        assert!(clean_rev("a b").is_err());
+        assert!(clean_path("src/main.rs").unwrap() == "src/main.rs");
+        assert!(clean_path("/src/").unwrap() == "src");
+        assert!(clean_path("src/../../etc").is_err());
+        assert!(clean_path("a\nb").is_err());
+    }
+
+    #[test]
+    fn changes_and_patches_line_up() {
+        let listing = ":100644 100644 aaa bbb M\0src/a.rs\0:000000 100644 000 ccc A\0new file.txt\0\
+                       :100644 100644 ddd eee R087\0old.rs\0moved.rs\0\
+                       3\t1\tsrc/a.rs\0-\t-\tnew file.txt\0\
+                       2\t2\t\0old.rs\0moved.rs\0";
+        let files = parse_changes(listing);
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0].path, "src/a.rs");
+        assert_eq!((files[0].additions, files[0].deletions), (Some(3), Some(1)));
+        assert_eq!(files[1].kind, ChangeKind::Added);
+        assert_eq!(files[1].additions, None);
+        assert_eq!(files[2].kind, ChangeKind::Renamed);
+        assert_eq!(files[2].old_path.as_deref(), Some("old.rs"));
+        assert_eq!(files[2].path, "moved.rs");
+        assert_eq!((files[2].additions, files[2].deletions), (Some(2), Some(2)));
+
+        let patch = "diff --git a/src/a.rs b/src/a.rs\nindex aaa..bbb 100644\n--- a/src/a.rs\n+++ b/src/a.rs\n\
+                     @@ -1,2 +1,4 @@\n-old\n+new\n+more\n+lines\n ctx\n\
+                     diff --git a/new file.txt b/new file.txt\nnew file mode 100644\nBinary files /dev/null and b/new file.txt differ\n\
+                     diff --git a/old.rs b/moved.rs\nsimilarity index 87%\nrename from old.rs\nrename to moved.rs\n@@ -1 +1 @@\n-a\n+b\n";
+        let patches = split_patches(patch);
+        assert_eq!(patches.len(), 3);
+        assert!(matches!(&patches[0], Patch::Hunks(h) if h.starts_with("@@ -1,2 +1,4 @@") && h.ends_with(" ctx\n")));
+        assert!(matches!(patches[1], Patch::None));
+        assert!(matches!(&patches[2], Patch::Hunks(h) if h == "@@ -1 +1 @@\n-a\n+b\n"));
+    }
+
+    #[test]
+    fn commits_are_read_back() {
+        let id = "a".repeat(40);
+        let text = format!("{id}\x1fAda Lovelace\x1f1700000000\x1fFirst: the engine\x1e\n");
+        let commits = parse_commits(&text);
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].author, "Ada Lovelace");
+        assert_eq!(commits[0].time, 1_700_000_000_000);
+        assert_eq!(commits[0].summary, "First: the engine");
+    }
+}

@@ -1,0 +1,1110 @@
+//! The settings: one's profile (picture, name, username), password, the appearance on this device (theme,
+//! mode, font, and importing a font into the space), the space itself (for admins: its name, its default font,
+//! invites, its backups and its address), and signing out. Polybius never asks for an email address.
+
+use polybius_protocol::{
+    Address, AgentCode, AgentSetup, AgentSignIn, Backup, Backups, ChangePassword, EditAddress, EditAgent, EditBackups,
+    EditProfile, EditSpace, Invite, Mode, Space, Theme, User,
+};
+use sycamore::prelude::*;
+use wasm_bindgen::{JsCast, JsValue, closure::Closure};
+use wasm_bindgen_futures::{JsFuture, spawn_local};
+
+use crate::{
+    api,
+    appearance::{self, FontChoice},
+    store::Store,
+    ui::{avatar, icon},
+};
+
+fn theme_name(theme: Theme) -> &'static str {
+    match theme {
+        Theme::Mono => "Mono",
+        Theme::Clay => "Clay",
+        Theme::Heather => "Heather",
+        Theme::Tide => "Tide",
+    }
+}
+
+/// A card of the settings: a pane of glass with its title.
+pub(crate) fn card(title: &'static str, intro: &'static str, content: View) -> View {
+    view! {
+        section(class="glass pane space-y-2 p-2 sm:p-2") {
+            div(class="space-y-1/3") {
+                h2(class="text-lg font-semibold tracking-tight") { (title) }
+                (if intro.is_empty() { view! {} } else { view! { p(class="text-sm text-muted") { (intro) } } })
+            }
+            (content)
+        }
+    }
+}
+
+/// The file picked in an `<input type=file>`'s event.
+fn picked_file(e: &web_sys::Event) -> Option<web_sys::File> {
+    let input = e.target()?.dyn_into::<web_sys::HtmlInputElement>().ok()?;
+    let file = input.files()?.get(0);
+    input.set_value("");
+    file
+}
+
+/// A picture made square and at most 512 px wide, for a profile (a phone's photo is far bigger than needed). Falls back
+/// to the picture as it is if the browser cannot draw it.
+async fn square_picture(file: &web_sys::File) -> web_sys::Blob {
+    async fn shrink(file: &web_sys::File) -> Result<web_sys::Blob, JsValue> {
+        let document = web_sys::window().and_then(|w| w.document()).ok_or(JsValue::NULL)?;
+        let url = web_sys::Url::create_object_url_with_blob(file)?;
+        let image = web_sys::HtmlImageElement::new()?;
+        let loaded = js_sys::Promise::new(&mut |resolve, reject| {
+            image.set_onload(Some(&resolve));
+            image.set_onerror(Some(&reject));
+        });
+        image.set_src(&url);
+        let result = JsFuture::from(loaded).await;
+        let _ = web_sys::Url::revoke_object_url(&url);
+        result?;
+        let (width, height) = (f64::from(image.natural_width()), f64::from(image.natural_height()));
+        let side = width.min(height);
+        if side <= 0.0 {
+            return Err(JsValue::NULL);
+        }
+        let target = side.min(512.0);
+        let canvas = document.create_element("canvas")?.dyn_into::<web_sys::HtmlCanvasElement>()?;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let pixels = target.round() as u32;
+        canvas.set_width(pixels);
+        canvas.set_height(pixels);
+        let context = canvas.get_context("2d")?.ok_or(JsValue::NULL)?.dyn_into::<web_sys::CanvasRenderingContext2d>()?;
+        context.draw_image_with_html_image_element_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
+            &image,
+            (width - side) / 2.0,
+            (height - side) / 2.0,
+            side,
+            side,
+            0.0,
+            0.0,
+            target,
+            target,
+        )?;
+        let blob = js_sys::Promise::new(&mut |resolve, _| {
+            let callback = Closure::once_into_js(move |blob: JsValue| {
+                let _ = resolve.call1(&JsValue::NULL, &blob);
+            });
+            let _ =
+                canvas.to_blob_with_type_and_encoder_options(callback.unchecked_ref(), "image/webp", &JsValue::from_f64(0.9));
+        });
+        JsFuture::from(blob).await?.dyn_into::<web_sys::Blob>()
+    }
+    match shrink(file).await {
+        Ok(blob) => blob,
+        Err(_) => file.clone().into(),
+    }
+}
+
+fn profile(store: Store) -> View {
+    let me = store.me.get_clone_untracked();
+    let id = me.as_ref().map_or(0, |u| u.id);
+    let display_name = create_signal(me.as_ref().map(|u| u.display_name.clone()).unwrap_or_default());
+    let username = create_signal(me.as_ref().map(|u| u.username.clone()).unwrap_or_default());
+    let has_picture = create_selector(move || store.me.with(|m| m.as_ref().is_some_and(|u| u.avatar.is_some())));
+    let saved = create_selector(move || store.me.with(|m| m.as_ref().map(|u| (u.display_name.clone(), u.username.clone()))));
+    let changed =
+        move || saved.with(|s| s.as_ref().is_some_and(|(n, u)| display_name.with(|x| x != n) || username.with(|x| x != u)));
+    let picker = create_node_ref();
+    let uploading = create_signal(false);
+    let take = move |user: User| {
+        store.apply(polybius_protocol::Event::UserUpdated(user));
+    };
+    let on_picture = move |e: web_sys::Event| {
+        let Some(file) = picked_file(&e) else { return };
+        uploading.set(true);
+        spawn_local(async move {
+            let picture = square_picture(&file).await;
+            match api::send_blob::<User>("PUT", "/api/me/avatar", &picture).await {
+                Ok(user) => take(user),
+                Err(e) => store.fail(e),
+            }
+            if uploading.is_alive() {
+                uploading.set(false);
+            }
+        });
+    };
+    let remove_picture = move |_| {
+        spawn_local(async move {
+            match api::delete::<User>("/api/me/avatar").await {
+                Ok(user) => take(user),
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    let save = move |e: web_sys::SubmitEvent| {
+        e.prevent_default();
+        let form = EditProfile { display_name: Some(display_name.get_clone()), username: Some(username.get_clone()) };
+        spawn_local(async move {
+            match api::patch::<User>("/api/me", &form).await {
+                Ok(user) => {
+                    if display_name.is_alive() {
+                        display_name.set(user.display_name.clone());
+                        username.set(user.username.clone());
+                    }
+                    take(user);
+                    store.notice.set(Some("Your profile is saved.".into()));
+                }
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    let content = view! {
+        div(class="flex items-center gap-2") {
+            (avatar(store, id, "h-20 w-20 text-2xl"))
+            div(class="flex flex-wrap gap-1") {
+                input(r#ref=picker, r#type="file", accept="image/png,image/jpeg,image/gif,image/webp,image/*", class="hidden", on:change=on_picture)
+                button(r#type="button", class="btn btn-glass", disabled=move || uploading.get(), on:click=move |_| {
+                    if let Some(input) = picker.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) { input.click(); }
+                }) {
+                    (icon("camera-add", "h-[18px] w-[18px]"))
+                    (if uploading.get() { "Uploading…" } else if has_picture.get() { "Change the picture" } else { "Add a picture" })
+                }
+                (if has_picture.get() {
+                    view! { button(r#type="button", class="btn btn-danger", on:click=remove_picture) { "Remove" } }
+                } else {
+                    view! {}
+                })
+            }
+        }
+        form(class="space-y-2", on:submit=save) {
+            label(class="block") {
+                span(class="label") { "Name" }
+                input(class="field", autocomplete="name", maxlength="64", bind:value=display_name)
+                p(class="hint") { "Shown beside your messages." }
+            }
+            label(class="block") {
+                span(class="label") { "Username" }
+                div(class="relative") {
+                    span(class="pointer-events-none absolute top-[50%] left-[1.125rem] -translate-y-1/2 text-faint") { "@" }
+                    input(class="field pl-3", autocomplete="username", maxlength="32", autocapitalize="off", bind:value=username)
+                }
+                p(class="hint") { "How people mention you, and how you sign in. Lowercase letters, digits, dots, hyphens and underscores." }
+            }
+            (if changed() {
+                view! { div(class="flex justify-end") { button(r#type="submit", class="btn btn-primary") { "Save the profile" } } }
+            } else {
+                view! {}
+            })
+        }
+    };
+    card("Profile", "", content)
+}
+
+fn notifications_card(store: Store) -> View {
+    use crate::notify::{self, Status};
+    let status = create_signal(None::<Status>);
+    let home_screen = create_signal(false);
+    let busy = create_signal(false);
+    let refresh = move || {
+        spawn_local(async move {
+            let now = notify::status().await;
+            let needs_home_screen = notify::needs_home_screen().await;
+            if status.is_alive() {
+                status.set(Some(now));
+                home_screen.set(needs_home_screen);
+            }
+        });
+    };
+    refresh();
+    let turn_on = move |_| {
+        busy.set(true);
+        spawn_local(async move {
+            if let Err(problem) = notify::enable().await {
+                store.notice.set(Some(problem));
+            }
+            if busy.is_alive() {
+                busy.set(false);
+                refresh();
+            }
+        });
+    };
+    let turn_off = move |_| {
+        busy.set(true);
+        spawn_local(async move {
+            if let Err(problem) = notify::disable().await {
+                store.notice.set(Some(problem));
+            }
+            if busy.is_alive() {
+                busy.set(false);
+                refresh();
+            }
+        });
+    };
+    let test = move |_| {
+        spawn_local(async move {
+            match api::post::<()>("/api/push/test", &()).await {
+                Ok(()) => store.notice.set(Some("A test notification is on its way to your devices.".into())),
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    let content = view! {
+        (match status.get() {
+            None => view! { p(class="text-sm text-faint") { "Checking this device…" } },
+            Some(Status::Unsupported) if home_screen.get() => view! {
+                p(class="text-sm text-muted") {
+                    "On an iPhone or iPad, add Polybius to the Home Screen first (Share, then Add to Home Screen), open it from there, and turn notifications on here."
+                }
+            },
+            Some(Status::Unsupported) => view! { p(class="text-sm text-muted") { "This browser cannot show notifications." } },
+            Some(Status::Blocked) => view! {
+                p(class="text-sm text-muted") { "Notifications are blocked for Polybius in this browser's settings. Allow them there, then come back." }
+            },
+            Some(Status::Off) => view! {
+                div(class="flex flex-wrap items-center justify-between gap-1") {
+                    p(class="text-sm text-muted") { "Off on this device." }
+                    button(r#type="button", class="btn btn-primary", disabled=move || busy.get(), on:click=turn_on) {
+                        (icon("bell", "h-[18px] w-[18px]")) "Turn on notifications"
+                    }
+                }
+            },
+            Some(Status::On) => view! {
+                div(class="flex flex-wrap items-center justify-between gap-1") {
+                    p(class="flex items-center gap-1 text-sm text-text") { span(class="dot live") "On for this device" }
+                    div(class="flex flex-wrap gap-1") {
+                        button(r#type="button", class="btn btn-glass", on:click=test) { "Send a test" }
+                        button(r#type="button", class="btn", disabled=move || busy.get(), on:click=turn_off) { "Turn off" }
+                    }
+                }
+            },
+        })
+        p(class="hint") {
+            "A direct message, a mention, or a reply in a thread you took part in reaches your devices when Polybius is not open in front of you."
+        }
+    };
+    card("Notifications", "", content)
+}
+
+fn password(store: Store) -> View {
+    let current = create_signal(String::new());
+    let new = create_signal(String::new());
+    let again = create_signal(String::new());
+    let busy = create_signal(false);
+    let change = move |e: web_sys::SubmitEvent| {
+        e.prevent_default();
+        if new.with(|n| again.with(|a| n != a)) {
+            store.notice.set(Some("The two new passwords differ.".into()));
+            return;
+        }
+        busy.set(true);
+        let form = ChangePassword { current: current.get_clone(), new: new.get_clone() };
+        spawn_local(async move {
+            let result = api::post::<()>("/api/me/password", &form).await;
+            if busy.is_alive() {
+                busy.set(false);
+            }
+            match result {
+                Ok(()) => {
+                    if current.is_alive() {
+                        current.set(String::new());
+                        new.set(String::new());
+                        again.set(String::new());
+                    }
+                    store.notice.set(Some("Your password is changed. Your other devices were signed out.".into()));
+                }
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    let ready = move || !busy.get() && current.with(|c| !c.is_empty()) && new.with(|n| n.chars().count() >= 10);
+    let content = view! {
+        form(class="space-y-2", on:submit=change) {
+            input(r#type="text", autocomplete="username", class="hidden", value=store.me.with_untracked(|m| m.as_ref().map(|u| u.username.clone()).unwrap_or_default()))
+            label(class="block") {
+                span(class="label") { "Current password" }
+                input(class="field", r#type="password", autocomplete="current-password", bind:value=current)
+            }
+            div(class="grid gap-2 sm:grid-cols-2") {
+                label(class="block") {
+                    span(class="label") { "New password" }
+                    input(class="field", r#type="password", autocomplete="new-password", bind:value=new)
+                }
+                label(class="block") {
+                    span(class="label") { "Once more" }
+                    input(class="field", r#type="password", autocomplete="new-password", bind:value=again)
+                }
+            }
+            div(class="flex items-center justify-between gap-1") {
+                p(class="hint mt-0") { "At least 10 characters. Your other devices will be signed out." }
+                button(r#type="submit", class="btn btn-primary", disabled=move || !ready()) { "Change it" }
+            }
+        }
+    };
+    card("Password", "", content)
+}
+
+fn appearance_card(store: Store) -> View {
+    let (theme0, mode0) = appearance::remembered();
+    let theme = create_signal(theme0);
+    let mode = create_signal(mode0);
+    let font = create_signal(appearance::font_choice());
+    let picker = create_node_ref();
+    let importing = create_signal(false);
+    let me = store.me.with_untracked(|m| m.as_ref().map_or(0, |u| u.id));
+    let is_admin = store.me.with_untracked(|m| m.as_ref().is_some_and(|u| u.is_admin));
+
+    let pick_theme = move |t: Theme| {
+        theme.set(t);
+        appearance::change(t, mode.get_untracked());
+    };
+    let pick_mode = move |m: Mode| {
+        mode.set(m);
+        appearance::change(theme.get_untracked(), m);
+    };
+    let pick_font = move |choice: FontChoice| {
+        font.set(choice);
+        appearance::set_font_choice(choice, &store.space.get_clone_untracked());
+    };
+    let on_font = move |e: web_sys::Event| {
+        let Some(file) = picked_file(&e) else { return };
+        importing.set(true);
+        spawn_local(async move {
+            let path = format!("/api/fonts?name={}", crate::markdown::encode(&file.name()));
+            match api::send_blob::<Space>("POST", &path, &file).await {
+                Ok(space) => {
+                    let newest = space.fonts.iter().map(|f| f.id).max();
+                    store.apply(polybius_protocol::Event::SpaceUpdated(space));
+                    // The settings may be closed by now: the choice is kept all the same.
+                    if let Some(id) = newest {
+                        let choice = FontChoice::Uploaded(id);
+                        appearance::set_font_choice(choice, &store.space.get_clone_untracked());
+                        if font.is_alive() {
+                            font.set(choice);
+                        }
+                    }
+                }
+                Err(e) => store.fail(e),
+            }
+            if importing.is_alive() {
+                importing.set(false);
+            }
+        });
+    };
+    let remove_font = move |id: polybius_protocol::Id| {
+        let confirmed = web_sys::window()
+            .and_then(|w| w.confirm_with_message("Remove this font from the workspace, for everyone?").ok())
+            .unwrap_or(false);
+        if !confirmed {
+            return;
+        }
+        spawn_local(async move {
+            match api::delete::<Space>(&format!("/api/fonts/{id}")).await {
+                Ok(space) => store.apply(polybius_protocol::Event::SpaceUpdated(space)),
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    let space_font_name = move || {
+        store
+            .space
+            .with(|s| s.font.and_then(|id| s.fonts.iter().find(|f| f.id == id)).map_or("Geist".to_owned(), |f| f.name.clone()))
+    };
+    let font_row = move |choice: FontChoice, name: String, family: String, removable: Option<polybius_protocol::Id>| {
+        let badge_style = format!("font-family: {family}");
+        let name_style = badge_style.clone();
+        view! {
+            div(class=move || if font.get() == choice { "menu-item bg-[var(--hover)]" } else { "menu-item" }) {
+                button(
+                    r#type="button",
+                    class="flex min-w-0 flex-1 items-center gap-1 text-left",
+                    aria-pressed=move || (font.get() == choice).to_string(),
+                    on:click=move |_| pick_font(choice),
+                ) {
+                    span(class="grid h-8 w-8 flex-none place-items-center rounded-full glass-chip text-[15px]", style=badge_style) { "Aa" }
+                    span(class="min-w-0 flex-1 truncate", style=name_style) { (name) }
+                    span(class=move || if font.get() == choice { "text-accent" } else { "text-transparent" }) { (icon("check-circle", "h-5 w-5")) }
+                }
+                (match removable {
+                    Some(id) => view! {
+                        button(r#type="button", class="btn btn-icon btn-small btn-danger", aria-label="Remove the font", title="Remove the font", on:click=move |_| remove_font(id)) {
+                            (icon("trash-bin-minimalistic", "h-4 w-4"))
+                        }
+                    },
+                    None => view! {},
+                })
+            }
+        }
+    };
+
+    let content = view! {
+        div {
+            span(class="label") { "Theme" }
+            div(class="flex flex-wrap gap-2") {
+                (Theme::ALL.iter().map(|t| {
+                    let t = *t;
+                    view! {
+                        button(
+                            r#type="button",
+                            class="flex flex-col items-center gap-1/2",
+                            aria-pressed=move || (theme.get() == t).to_string(),
+                            on:click=move |_| pick_theme(t),
+                        ) {
+                            span(class="swatch", data-palette=t.id(), data-chosen=move || (theme.get() == t).to_string()) {
+                                span(class="ball") { i() i() i() }
+                            }
+                            span(class=move || if theme.get() == t { "text-xs font-medium text-text" } else { "text-xs text-muted" }) { (theme_name(t)) }
+                        }
+                    }
+                }).collect::<Vec<_>>())
+            }
+        }
+        div {
+            span(class="label") { "Mode" }
+            div(class="segmented") {
+                (vec![(Mode::System, "System", "monitor"), (Mode::Light, "Light", "sun"), (Mode::Dark, "Dark", "moon")].into_iter().map(|(m, name, glyph)| {
+                    view! {
+                        button(r#type="button", class="segment", aria-pressed=move || (mode.get() == m).to_string(), on:click=move |_| pick_mode(m)) {
+                            (icon(glyph, "h-4 w-4")) (name)
+                        }
+                    }
+                }).collect::<Vec<_>>())
+            }
+        }
+        div {
+            div(class="flex items-center justify-between pb-1/2") {
+                span(class="label mb-0") { "Font" }
+                input(r#ref=picker, r#type="file", accept=".woff2,.woff,.ttf,.otf,font/woff2,font/woff,font/ttf,font/otf", class="hidden", on:change=on_font)
+                button(r#type="button", class="btn btn-small btn-glass", disabled=move || importing.get(), on:click=move |_| {
+                    if let Some(input) = picker.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) { input.click(); }
+                }) { (icon("upload-minimalistic", "h-4 w-4")) (if importing.get() { "Importing…" } else { "Import a font" }) }
+            }
+            div(class="space-y-1/5") {
+                (font_row(FontChoice::Space, format!("The workspace's ({})", space_font_name()), "inherit".into(), None))
+                (font_row(FontChoice::Geist, "Geist".into(), "Geist".into(), None))
+                (font_row(FontChoice::System, "This device's".into(), "system-ui".into(), None))
+                (store.space.with(|s| s.fonts.clone()).into_iter().map(|f| {
+                    let removable = (f.uploaded_by == me || is_admin).then_some(f.id);
+                    font_row(FontChoice::Uploaded(f.id), f.name.clone(), format!("\"{}\"", appearance::font_family(f.id)), removable)
+                }).collect::<Vec<_>>())
+            }
+            p(class="hint") { "The font is chosen for this device. An imported font (WOFF2, WOFF, TTF or OTF) is shared with the whole workspace." }
+        }
+    };
+    card("Appearance", "", content)
+}
+
+fn space_card(store: Store) -> View {
+    let name = create_signal(store.space.with_untracked(|s| s.name.clone()));
+    let invite_link = create_signal(None::<String>);
+    let saved = create_selector(move || store.space.with(|s| s.name.clone()));
+    let rename = move |e: web_sys::SubmitEvent| {
+        e.prevent_default();
+        let form = EditSpace { name: Some(name.get_clone()), font: None };
+        spawn_local(async move {
+            match api::patch::<Space>("/api/space", &form).await {
+                Ok(space) => store.apply(polybius_protocol::Event::SpaceUpdated(space)),
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    let set_font = move |id: polybius_protocol::Id| {
+        let form = EditSpace { name: None, font: Some(id) };
+        spawn_local(async move {
+            match api::patch::<Space>("/api/space", &form).await {
+                Ok(space) => store.apply(polybius_protocol::Event::SpaceUpdated(space)),
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    let create_invite = move |_| {
+        spawn_local(async move {
+            match api::post::<Invite>("/api/invites", &()).await {
+                Ok(invite) if invite_link.is_alive() => {
+                    let origin = web_sys::window().and_then(|w| w.location().origin().ok()).unwrap_or_default();
+                    invite_link.set(Some(format!("{origin}/?invite={}", invite.token)));
+                }
+                Ok(_) => {}
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    let fonts = create_selector(move || {
+        store.space.with(|s| (s.font, s.fonts.iter().map(|f| (f.id, f.name.clone())).collect::<Vec<_>>()))
+    });
+    let content = view! {
+        form(class="flex items-end gap-1", on:submit=rename) {
+            label(class="block min-w-0 flex-1") {
+                span(class="label") { "Name" }
+                input(class="field", maxlength="64", bind:value=name)
+            }
+            (if name.with(|n| saved.with(|s| n != s)) {
+                view! { button(r#type="submit", class="btn btn-primary h-11") { "Rename" } }
+            } else {
+                view! {}
+            })
+        }
+        div {
+            span(class="label") { "Default font" }
+            div(class="flex flex-wrap gap-1") {
+                (move || {
+                    let (current, list) = fonts.get_clone();
+                    let mut choices = vec![(0, "Geist".to_owned())];
+                    choices.extend(list);
+                    choices.into_iter().map(|(id, label)| {
+                        let pressed = current.unwrap_or(0) == id;
+                        view! {
+                            button(r#type="button", class="segment glass-chip", aria-pressed=pressed.to_string(), on:click=move |_| set_font(id)) { (label) }
+                        }
+                    }).collect::<Vec<_>>()
+                })
+            }
+            p(class="hint") { "What everyone sees unless they choose another font. Import a font under Appearance first." }
+        }
+        div {
+            span(class="label") { "Invite someone" }
+            div(class="flex flex-wrap items-center gap-1") {
+                button(r#type="button", class="btn btn-glass", on:click=create_invite) { (icon("link", "h-[18px] w-[18px]")) "Create an invite link" }
+            }
+            (match invite_link.get_clone() {
+                Some(link) => view! {
+                    input(
+                        class="field mt-1 text-sm",
+                        readonly=true,
+                        value=link,
+                        on:focus=|e: web_sys::FocusEvent| {
+                            if let Some(input) = e.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()) {
+                                input.select();
+                            }
+                        },
+                    )
+                },
+                None => view! {},
+            })
+            p(class="hint") { "A link creates one account and expires after seven days. Newcomers join the workspace's first channel." }
+        }
+    };
+    card("Workspace", "Only admins see this.", content)
+}
+
+/// The workspace's backups (admins): where they go, how many are kept, the last ones, and one made now.
+fn backups_card(store: Store) -> View {
+    let info = create_signal(None::<Backups>);
+    let folder = create_signal(String::new());
+    let keep = create_signal(String::new());
+    let busy = create_signal(false);
+    let show = move |backups: Backups| {
+        folder.set(backups.folder.clone().unwrap_or_default());
+        keep.set(backups.keep.to_string());
+        info.set(Some(backups));
+    };
+    spawn_local(async move {
+        match api::get::<Backups>("/api/backups").await {
+            Ok(backups) if info.is_alive() => show(backups),
+            Ok(_) => {}
+            Err(e) => store.fail(e),
+        }
+    });
+    let save = move |e: web_sys::SubmitEvent| {
+        e.prevent_default();
+        let form = EditBackups { folder: Some(folder.get_clone()), keep: keep.with(|k| k.trim().parse().ok()) };
+        spawn_local(async move {
+            match api::put::<Backups>("/api/backups", &form).await {
+                Ok(backups) if info.is_alive() => show(backups),
+                Ok(_) => {}
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    let back_up_now = move |_| {
+        busy.set(true);
+        spawn_local(async move {
+            let made = api::post::<Backup>("/api/backups", &()).await;
+            let listed = api::get::<Backups>("/api/backups").await;
+            if !info.is_alive() {
+                return;
+            }
+            busy.set(false);
+            if let Err(e) = made {
+                store.fail(e);
+            }
+            if let Ok(backups) = listed {
+                show(backups);
+            }
+        });
+    };
+    let changed = move || {
+        info.with(|i| {
+            i.as_ref().is_some_and(|i| {
+                folder.with(|f| f.trim() != i.folder.as_deref().unwrap_or_default())
+                    || keep.with(|k| k.trim() != i.keep.to_string())
+            })
+        })
+    };
+    let listing = move || match info.get_clone() {
+        None => view! { p(class="hint") { "Looking…" } },
+        Some(backups) => {
+            let problem = backups
+                .problem
+                .clone()
+                .map(|p| view! { p(class="merge-note conflict") { (icon("danger-triangle", "h-4 w-4 shrink-0")) (p) } })
+                .unwrap_or_default();
+            let rows = backups
+                .backups
+                .iter()
+                .take(5)
+                .map(|b| {
+                    let when = format!("{} {}", crate::time::day(b.made_at), crate::time::clock(b.made_at));
+                    let size = crate::attachments::size_text(b.size);
+                    view! {
+                        li(class="flex items-center justify-between gap-1 py-1/2 text-sm") {
+                            span { (when) }
+                            span(class="text-faint") { (size) }
+                        }
+                    }
+                })
+                .collect::<Vec<_>>();
+            let summary = match (&backups.folder, backups.backups.len()) {
+                (None, _) => "No backups: choose a folder for them.".to_owned(),
+                (Some(_), 0) => "None yet.".to_owned(),
+                (Some(_), 1) => "1 backup.".to_owned(),
+                (Some(_), n) => format!("{n} backups, the latest first."),
+            };
+            view! {
+                (problem)
+                p(class="text-sm text-muted") { (summary) }
+                ul(class="divide-y divide-border") { (rows) }
+            }
+        }
+    };
+    let content = view! {
+        form(class="space-y-1", on:submit=save) {
+            label(class="block") {
+                span(class="label") { "Folder" }
+                input(class="field", placeholder="/data/backup/polybius", bind:value=folder)
+            }
+            div(class="flex items-end gap-1") {
+                label(class="block w-28") {
+                    span(class="label") { "Keep" }
+                    input(class="field", r#type="number", min="1", max="365", bind:value=keep)
+                }
+                (if changed() {
+                    view! { button(r#type="submit", class="btn btn-primary h-11") { "Save" } }
+                } else {
+                    view! {}
+                })
+            }
+            p(class="hint") { "A copy of the whole workspace, once a day: its conversations, files and repositories. Unchanged files are shared between copies, so each takes little room. A full path on the server; leave it empty for no backups." }
+        }
+        div(class="space-y-1") {
+            (listing)
+            button(
+                r#type="button",
+                class="btn btn-glass",
+                disabled=move || busy.get() || info.with(|i| i.as_ref().is_none_or(|i| i.folder.is_none())),
+                on:click=back_up_now,
+            ) {
+                (icon("archive-down-minimalistic", "h-[18px] w-[18px]"))
+                (move || if busy.get() { "Backing up…" } else { "Back up now" })
+            }
+        }
+    };
+    card("Backups", "", content)
+}
+
+/// The agent (admins): the model it answers with and how hard it thinks, chosen among the backend's, and whether it can
+/// work in the workspace.
+fn agent_card(store: Store) -> View {
+    let info = create_signal(None::<AgentSetup>);
+    let model_text = create_signal(String::new());
+    // Signing in: Claude's page once it is given, the code pasted from it, and whether a step is on its way.
+    let page = create_signal(None::<String>);
+    let code = create_signal(String::new());
+    let busy = create_signal(false);
+    let start = move |_| {
+        busy.set(true);
+        spawn_local(async move {
+            let started = api::post::<AgentSignIn>("/api/agent/sign-in", &()).await;
+            if !busy.is_alive() {
+                return;
+            }
+            busy.set(false);
+            match started {
+                Ok(sign_in) => {
+                    code.set(String::new());
+                    page.set(Some(sign_in.url));
+                }
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    let finish = move |e: web_sys::SubmitEvent| {
+        e.prevent_default();
+        let form = AgentCode { code: code.get_clone() };
+        busy.set(true);
+        spawn_local(async move {
+            let finished = api::post::<AgentSetup>("/api/agent/sign-in/code", &form).await;
+            if !busy.is_alive() {
+                return;
+            }
+            busy.set(false);
+            match finished {
+                Ok(setup) => {
+                    page.set(None);
+                    code.set(String::new());
+                    info.set(Some(setup));
+                }
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    let cancel = move |_| {
+        page.set(None);
+        spawn_local(async move {
+            let _ = api::delete::<()>("/api/agent/sign-in").await;
+        });
+    };
+    let sign_out = move |_| {
+        busy.set(true);
+        spawn_local(async move {
+            let done = api::post::<AgentSetup>("/api/agent/sign-out", &()).await;
+            if !busy.is_alive() {
+                return;
+            }
+            busy.set(false);
+            match done {
+                Ok(setup) => info.set(Some(setup)),
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    let signing = move || match page.get_clone() {
+        Some(url) => view! {
+            form(class="space-y-1", on:submit=finish) {
+                p(class="text-sm") { "Sign in on Claude's page with the team's account; it then gives a code to paste here." }
+                a(class="btn btn-glass w-fit", href=url, target="_blank", rel="noopener") {
+                    (icon("square-arrow-right-up", "h-[18px] w-[18px]")) "Open Claude's page"
+                }
+                div(class="flex items-end gap-1/2") {
+                    label(class="block min-w-0 flex-1") {
+                        span(class="label") { "Code" }
+                        input(class="field", autocomplete="off", bind:value=code)
+                    }
+                    button(r#type="submit", class="btn btn-primary h-11", disabled=move || busy.get() || code.with(|c| c.trim().is_empty())) {
+                        (move || if busy.get() { "Signing in…" } else { "Finish" })
+                    }
+                    button(r#type="button", class="btn h-11", on:click=cancel) { "Cancel" }
+                }
+            }
+        },
+        None => view! {},
+    };
+    spawn_local(async move {
+        match api::get::<AgentSetup>("/api/agent").await {
+            Ok(setup) if info.is_alive() => {
+                model_text.set(setup.model.clone().unwrap_or_default());
+                info.set(Some(setup));
+            }
+            // No agent in this workspace: the card says so.
+            Ok(_) | Err(_) => {}
+        }
+    });
+    let choose = move |form: EditAgent| {
+        spawn_local(async move {
+            match api::put::<AgentSetup>("/api/agent", &form).await {
+                Ok(setup) if info.is_alive() => {
+                    model_text.set(setup.model.clone().unwrap_or_default());
+                    info.set(Some(setup));
+                }
+                Ok(_) => {}
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    // One chip per choice, the current one pressed; `make` says what choosing one changes.
+    let chips = move |choices: Vec<polybius_protocol::Choice>, current: Option<String>, make: fn(String) -> EditAgent| {
+        choices
+            .into_iter()
+            .map(|choice| {
+                let pressed = current.as_deref() == Some(choice.id.as_str());
+                let id = choice.id.clone();
+                view! {
+                    button(r#type="button", class="segment glass-chip", aria-pressed=pressed.to_string(), on:click=move |_| {
+                        choose(make(id.clone()));
+                    }) { (choice.label) }
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let body = move || match info.get_clone() {
+        None => {
+            view! { p(class="text-sm text-muted") { "No agent is set up in this workspace (POLYBIUS_AGENT on the server)." } }
+        }
+        Some(setup) => {
+            let status = match &setup.problem {
+                None => format!(
+                    "{} (@{}) answers through {}, and works in the workspace when asked.",
+                    setup.name, setup.username, setup.backend
+                ),
+                Some(problem) => format!(
+                    "{} (@{}) answers through {}, and only talks: {problem}.",
+                    setup.name, setup.username, setup.backend
+                ),
+            };
+            let models = if setup.models.is_empty() {
+                // Any model the backend knows, written out.
+                view! {
+                    form(class="flex items-end gap-1/2", on:submit=move |e: web_sys::SubmitEvent| {
+                        e.prevent_default();
+                        choose(EditAgent { model: Some(model_text.get_clone()), ..EditAgent::default() });
+                    }) {
+                        label(class="block min-w-0 flex-1") {
+                            input(class="field", placeholder="The model's name", bind:value=model_text)
+                        }
+                        button(r#type="submit", class="btn btn-primary h-11") { "Use" }
+                    }
+                }
+            } else {
+                let list = chips(setup.models.clone(), setup.model.clone(), |id| EditAgent {
+                    model: Some(id),
+                    ..EditAgent::default()
+                });
+                view! { div(class="flex flex-wrap gap-1/2") { (list) } }
+            };
+            let efforts = if setup.efforts.is_empty() {
+                view! {}
+            } else {
+                let list = chips(setup.efforts.clone(), setup.effort.clone(), |id| EditAgent {
+                    effort: Some(id),
+                    ..EditAgent::default()
+                });
+                view! {
+                    div {
+                        span(class="label") { "Intelligence" }
+                        div(class="flex flex-wrap gap-1/2") { (list) }
+                        p(class="hint") { "How hard it thinks before it answers or acts: more is slower, and better at hard problems." }
+                    }
+                }
+            };
+            let permissions = if setup.permission_modes.is_empty() {
+                view! {}
+            } else {
+                let list = chips(setup.permission_modes.clone(), Some(setup.permissions.clone()), |id| EditAgent {
+                    permissions: Some(id),
+                    ..EditAgent::default()
+                });
+                let hint = match setup.permissions.as_str() {
+                    "plan" => "It reads and proposes a plan, and carries it out once the plan is approved in the conversation.",
+                    "accept-edits" => {
+                        "It changes files, which Polybius commits; its commands are approved in the conversation first."
+                    }
+                    "auto" => {
+                        "It works on its own: Claude Code's check refuses what looks risky, and what is hard to undo is approved in the conversation first."
+                    }
+                    _ => "It does whatever the work needs, unchecked: its container on the server is the only limit.",
+                };
+                view! {
+                    div {
+                        span(class="label") { "Permissions" }
+                        div(class="flex flex-wrap gap-1/2") { (list) }
+                        p(class="hint") { (hint) }
+                    }
+                }
+            };
+            // Outside bypass, who approves what it asks in the conversation.
+            let approvals = if setup.approval_choices.is_empty() || setup.permissions == "bypass" {
+                view! {}
+            } else {
+                let list = chips(setup.approval_choices.clone(), Some(setup.approvals.clone()), |id| EditAgent {
+                    approvals: Some(id),
+                    ..EditAgent::default()
+                });
+                let hint = if setup.approvals == "admins" {
+                    "What it asks to do appears in the conversation, and only an admin can approve it."
+                } else {
+                    "What it asks to do appears in the conversation, for anyone there (or an admin) to approve."
+                };
+                view! {
+                    div {
+                        span(class="label") { "Approvals" }
+                        div(class="flex flex-wrap gap-1/2") { (list) }
+                        p(class="hint") { (hint) }
+                    }
+                }
+            };
+            let account = if setup.can_sign_in {
+                view! {
+                    div(class="space-y-1") {
+                        (if page.with(Option::is_none) {
+                            view! {
+                                button(r#type="button", class="btn btn-primary w-fit", disabled=move || busy.get(), on:click=start) {
+                                    (icon("login-3", "h-[18px] w-[18px]"))
+                                    (move || if busy.get() { "Opening Claude's page…" } else { "Sign in to Claude" })
+                                }
+                            }
+                        } else {
+                            view! {}
+                        })
+                        (signing)
+                    }
+                }
+            } else if setup.signed_in && setup.backend == "Claude Code" {
+                view! {
+                    div(class="flex flex-wrap items-center gap-1/2") {
+                        span(class="text-sm text-muted") { "Signed in to Claude on its own." }
+                        button(r#type="button", class="btn btn-small", disabled=move || busy.get(), on:click=sign_out) { "Sign out" }
+                    }
+                }
+            } else {
+                view! {}
+            };
+            view! {
+                p(class="text-sm text-muted") { (status) }
+                (account)
+                div {
+                    span(class="label") { "Model" }
+                    (models)
+                }
+                (efforts)
+                (permissions)
+                (approvals)
+            }
+        }
+    };
+    card("Agent", "", view! { div(class="space-y-2") { (body) } })
+}
+
+/// Where people open Polybius (admins): its address, and its port, which can change.
+fn address_card(store: Store) -> View {
+    let info = create_signal(None::<Address>);
+    let port = create_signal(String::new());
+    let moving = create_signal(false);
+    spawn_local(async move {
+        match api::get::<Address>("/api/address").await {
+            Ok(address) if info.is_alive() => {
+                port.set(address.port.to_string());
+                info.set(Some(address));
+            }
+            Ok(_) => {}
+            Err(e) => store.fail(e),
+        }
+    });
+    let save = move |e: web_sys::SubmitEvent| {
+        e.prevent_default();
+        let Ok(number) = port.with(|p| p.trim().parse::<u16>()) else {
+            store.fail(api::ApiError { status: 400, message: "A port is a number from 1 to 65535.".into() });
+            return;
+        };
+        moving.set(true);
+        spawn_local(async move {
+            match api::put::<Address>("/api/address", &EditAddress { port: number }).await {
+                // Polybius is elsewhere now: the page follows (the sign-in goes with it: cookies ignore ports).
+                Ok(address) => {
+                    if let Some(window) = web_sys::window() {
+                        let _ = window.location().set_href(&address.url);
+                    }
+                }
+                Err(e) => {
+                    if moving.is_alive() {
+                        moving.set(false);
+                    }
+                    store.fail(e);
+                }
+            }
+        });
+    };
+    let changed = move || info.with(|i| i.as_ref().is_some_and(|i| port.with(|p| p.trim() != i.port.to_string())));
+    let address = move || info.with(|i| i.as_ref().map(|i| i.url.clone()).unwrap_or_default());
+    let how = move || {
+        info.with(|i| match i {
+            Some(i) if i.through_tailscale => "Tailscale serves Polybius on this port, over HTTPS, to the team's devices.",
+            Some(_) => "Polybius listens on this port itself.",
+            None => "",
+        })
+    };
+    let content = view! {
+        p(class="text-sm") { span(class="text-muted") { "People open " } span(class="font-medium break-all") { (address) } }
+        form(class="flex items-end gap-1", on:submit=save) {
+            label(class="block w-32") {
+                span(class="label") { "Port" }
+                input(class="field", r#type="number", min="1", max="65535", bind:value=port)
+            }
+            (if changed() {
+                view! {
+                    button(r#type="submit", class="btn btn-primary h-11", disabled=moving.get()) {
+                        (if moving.get() { "Moving…" } else { "Move" })
+                    }
+                }
+            } else {
+                view! {}
+            })
+        }
+        p(class="hint") { (how) " Moving it moves everyone: open links and installed apps then need the new address." }
+    };
+    card("Address", "", content)
+}
+
+#[component]
+pub fn Settings() -> View {
+    let store = use_context::<Store>();
+    let sign_out = move |_| {
+        spawn_local(async move {
+            let _ = api::delete::<()>("/api/session").await;
+            // A fresh page drops everything the signed-in person had loaded, the live connection included.
+            if let Some(window) = web_sys::window() {
+                let _ = window.location().reload();
+            }
+        });
+    };
+    // Built once here, where nothing is tracked: a card read inside the view would be rebuilt whenever what it read
+    // changed (the profile, the space), losing what is being typed in it.
+    let is_admin = store.me.with_untracked(|m| m.as_ref().is_some_and(|u| u.is_admin));
+    let profile_card = profile(store);
+    let appearance = appearance_card(store);
+    let notifications = notifications_card(store);
+    let password_card = password(store);
+    let space = if is_admin {
+        view! {
+            (space_card(store))
+            (agent_card(store))
+            (backups_card(store))
+            (address_card(store))
+            (crate::deploy::deploy_card(store))
+        }
+    } else {
+        view! {}
+    };
+    let username = store.me.with_untracked(|m| m.as_ref().map(|u| u.username.clone()).unwrap_or_default());
+
+    view! {
+        section(class="relative h-full") {
+            div(class="menu-blur upper", data-blur="to top", aria-hidden="true")
+            header(class="absolute inset-x-0 top-0 z-30 px-[var(--space)] pt-[calc(var(--space)+env(safe-area-inset-top))] pb-1/3", data-size-var="--header-height") {
+                div(class="mx-auto flex h-12 w-full max-w-2xl items-center gap-1") {
+                    button(r#type="button", class="btn btn-icon btn-glass md:hidden", aria-label="Open the menu", on:click=move |_| store.sidebar_open.set(true)) {
+                        (icon("hamburger-menu", "h-5 w-5"))
+                    }
+                    h1(class="flex-1 pl-1/3 text-xl font-semibold tracking-tight") { "Settings" }
+                    button(r#type="button", class="btn btn-glass", on:click=move |_| store.screen.set(crate::store::Screen::Chat)) {
+                        (icon("close-circle", "h-[18px] w-[18px]")) "Close"
+                    }
+                }
+            }
+            div(
+                class="absolute inset-0 overflow-y-auto overscroll-contain px-[var(--space)]",
+                style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--space-3) + var(--safe-bottom));",
+            ) {
+                div(class="mx-auto w-full max-w-2xl space-y-[var(--space)]") {
+                    (profile_card)
+                    (appearance)
+                    (notifications)
+                    (password_card)
+                    (space)
+                    section(class="glass pane flex items-center justify-between gap-1 p-2 sm:p-2") {
+                        div {
+                            h2(class="text-lg font-semibold tracking-tight") { "Account" }
+                            p(class="text-sm text-muted") {
+                                "Signed in as @" (username)
+                            }
+                        }
+                        button(r#type="button", class="btn btn-danger", on:click=sign_out) { (icon("logout-2", "h-[18px] w-[18px]")) "Sign out" }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,61 @@
+[package]
+name = "polybius-server"
+description = "The Polybius server: accounts, channels, notes, whiteboards, voice and agents, behind one HTTP and WebSocket API."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "polybius"
+path = "src/main.rs"
+
+[dependencies]
+aes-gcm = "0.10.3"
+argon2 = "0.6.0"
+axum = { version = "0.8.9", features = ["ws", "macros"] }
+axum-extra = { version = "0.12.6", features = ["cookie"] }
+base64 = "0.23.1"
+cookie = "0.18"
+futures-util = "0.3.34"
+getrandom = "0.4.3"
+hkdf = "0.12.4"
+libc = "0.2.191"
+mabe = { workspace = true }
+p256 = { version = "0.13.2", default-features = false, features = [
+  "arithmetic",
+  "ecdh",
+  "ecdsa",
+  "std",
+] }
+polybius-protocol = { workspace = true }
+reqwest = { version = "0.13.5", default-features = false, features = [
+  "json",
+  "rustls",
+] }
+serde = { workspace = true }
+serde_json = "1.0.154"
+sha2 = "0.11.1"
+# The SHA-256 of the RustCrypto generation that hkdf and p256 use (Web Push's key derivation).
+sha2-hkdf = { package = "sha2", version = "0.10.9" }
+tokio = { version = "1.54.1", features = [
+  "rt-multi-thread",
+  "macros",
+  "net",
+  "signal",
+  "sync",
+  "time",
+  "fs",
+  "process",
+] }
+tower = { version = "0.5.3", features = ["util"] }
+tower-http = { version = "0.7.1", features = [
+  "compression-gzip",
+  "fs",
+  "trace",
+] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+turso = { version = "0.8.3", default-features = false }

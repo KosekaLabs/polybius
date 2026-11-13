@@ -1,0 +1,1159 @@
+//! The types the Polybius server and its clients exchange, shared so both sides agree on them at compile time.
+
+use serde::{Deserialize, Serialize};
+
+/// What `GET /api/health` answers: the server is up, and which build it runs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Health {
+    /// The server's crate version (the Phased Versioning release is the git tag it was built from).
+    pub version: String,
+}
+
+/// The interface's colour themes. `Mono` (black on white, or white on black) is the default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    Mono,
+    Clay,
+    Heather,
+    Tide,
+}
+
+impl Theme {
+    /// Every theme, in the order the settings show them.
+    pub const ALL: [Theme; 4] = [Theme::Mono, Theme::Clay, Theme::Heather, Theme::Tide];
+
+    /// The name used in the `data-theme` attribute and in the settings.
+    pub fn id(self) -> &'static str {
+        match self {
+            Theme::Mono => "mono",
+            Theme::Clay => "clay",
+            Theme::Heather => "heather",
+            Theme::Tide => "tide",
+        }
+    }
+}
+
+/// Whether a theme is shown light, dark, or as the system says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// Every record is identified by the integer the database gives it.
+pub type Id = i64;
+
+/// A moment, in milliseconds since the Unix epoch (UTC).
+pub type Timestamp = i64;
+
+/// A member of the workspace, as everyone else sees them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct User {
+    pub id: Id,
+    /// The handle used in mentions, lowercase, unique in the workspace.
+    pub username: String,
+    /// The name shown beside messages.
+    pub display_name: String,
+    /// Admins invite people.
+    pub is_admin: bool,
+    /// An agent (Claude), not a person: it answers when mentioned, and in direct messages.
+    #[serde(default)]
+    pub is_agent: bool,
+    /// The version of their profile picture (shown from `GET /api/users/{id}/avatar?v={version}`), or none.
+    #[serde(default)]
+    pub avatar: Option<i64>,
+}
+
+/// What `PATCH /api/me` takes: the name shown and the username, each changed only if given.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EditProfile {
+    pub display_name: Option<String>,
+    pub username: Option<String>,
+}
+
+/// What `POST /api/me/password` takes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChangePassword {
+    pub current: String,
+    pub new: String,
+}
+
+/// The space everyone here belongs to (Koseka's is "Koseka"): its name and its font.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Space {
+    pub name: String,
+    /// The font everyone sees unless they choose another (one of `fonts`), or none for the one Polybius ships.
+    pub font: Option<Id>,
+    /// The fonts uploaded to the space (`GET /api/fonts/{id}`), which anyone may choose.
+    pub fonts: Vec<Font>,
+    /// The space's first channel, which every newcomer joins (changed by admins only).
+    #[serde(default)]
+    pub home_channel: Option<Id>,
+}
+
+/// A font uploaded to the space.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Font {
+    pub id: Id,
+    /// The name shown in the settings (the file's name, without its extension, unless renamed).
+    pub name: String,
+    pub size: i64,
+    pub uploaded_by: Id,
+}
+
+/// What `PATCH /api/space` takes: an admin renames the space or sets its font (`0`: the one Polybius ships), each
+/// only if given.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EditSpace {
+    pub name: Option<String>,
+    pub font: Option<Id>,
+}
+
+/// What `POST /api/session` takes to sign in.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SignIn {
+    pub username: String,
+    pub password: String,
+}
+
+/// What `POST /api/users` takes to create an account with an invite.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SignUp {
+    pub invite: String,
+    pub username: String,
+    pub display_name: String,
+    pub password: String,
+}
+
+/// An invite to the workspace: whoever holds the token can create one account until it expires.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Invite {
+    pub token: String,
+    pub expires_at: Timestamp,
+}
+
+/// A channel is a project its members were invited into; a direct conversation is between two people (or one, for
+/// notes to self). Both are open to their members only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChannelKind {
+    Channel,
+    Direct,
+}
+
+/// A place where people talk: a channel, or a direct conversation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Channel {
+    pub id: Id,
+    pub kind: ChannelKind,
+    /// The channel's name, as its members wrote it; empty for a direct conversation.
+    pub name: String,
+    pub topic: String,
+    /// Who is in it: the only ones who see it and may read it.
+    pub members: Vec<Id>,
+    /// Its latest message outside threads, so a client can tell what it has not seen.
+    #[serde(default)]
+    pub last_message_id: Option<Id>,
+    /// Its icon, a Solar icon as `style/name` (`linear/chat-round`), or none.
+    #[serde(default)]
+    pub icon: Option<String>,
+    /// Whether it has a project folder (notes, whiteboards, files): none until a member adds one.
+    #[serde(default)]
+    pub has_folder: bool,
+    /// Who created it (who may remove others from it, with the admins).
+    #[serde(default)]
+    pub created_by: Id,
+    /// Its repository (code beside the conversation), if a member added one.
+    #[serde(default)]
+    pub repository: Option<Repository>,
+}
+
+/// What `POST /api/channels` takes: its name, topic and icon, and the people invited into it from the start.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NewChannel {
+    pub name: String,
+    pub topic: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub members: Vec<Id>,
+}
+
+/// What `PATCH /api/channels/{id}` takes: each field changed only if given (an empty icon removes it).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EditChannel {
+    pub name: Option<String>,
+    pub topic: Option<String>,
+    pub icon: Option<String>,
+}
+
+/// What `POST /api/channels/{id}/members` takes: someone invited into the channel.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AddMember {
+    pub user_id: Id,
+}
+
+/// What `POST /api/directs` takes: the other person in the conversation.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NewDirect {
+    pub user_id: Id,
+}
+
+/// A message in a channel. A message with a `thread_root` is a reply in that message's thread.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Message {
+    pub id: Id,
+    pub channel_id: Id,
+    pub author_id: Id,
+    pub thread_root: Option<Id>,
+    pub body: String,
+    pub created_at: Timestamp,
+    pub edited_at: Option<Timestamp>,
+    /// How many replies its thread holds (always 0 for a reply).
+    pub reply_count: i64,
+    /// The files, images and voice recordings sent with it.
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+    /// A push to the channel's repository, said in the conversation by whoever pushed (its `body` says it in words,
+    /// for the agents that read the chat).
+    #[serde(default)]
+    pub push: Option<Push>,
+    /// The pull request this message opened: its card in the conversation, whose thread is its discussion and review.
+    #[serde(default)]
+    pub pull: Option<PullRequest>,
+    /// The line of a pull request's changes this reply in its thread comments on.
+    #[serde(default)]
+    pub anchor: Option<LineAnchor>,
+    /// What the agent asks to be allowed to do as it works: its card in the conversation, approved or denied there.
+    #[serde(default)]
+    pub permission: Option<PermissionRequest>,
+}
+
+/// Something the agent asks to be allowed to do as it works (a command, a change to a file, carrying out its plan),
+/// answered in the conversation (`POST /api/agent/requests/{id}`). `deciders` says who may answer: `members` (the
+/// conversation's members, and any admin) or `admins`; `state` is `pending`, `allowed`, `denied` or `expired`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionRequest {
+    pub id: Id,
+    /// Claude Code's name for the tool (`Bash`, `Edit`…), and what it does, in words (`Run a command`).
+    pub tool: String,
+    pub action: String,
+    /// What exactly: the command, the file, the plan, or the tool's input, short.
+    pub summary: String,
+    pub deciders: String,
+    pub state: String,
+    /// Who answered it, by name.
+    pub decided_by: Option<String>,
+}
+
+/// What `POST /api/agent/requests/{id}` takes: whether the agent may do what it asked.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Decide {
+    pub allow: bool,
+}
+
+/// What an attachment is, which decides how it is shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AttachmentKind {
+    File,
+    Image,
+    /// A voice message: played in the app, at the speed chosen, with its transcript.
+    Voice,
+}
+
+/// A file sent with a message, served at `GET /api/files/{id}`. It is uploaded first (`POST /api/uploads`), then
+/// posted with its message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    pub id: Id,
+    pub name: String,
+    pub mime: String,
+    /// In bytes.
+    pub size: i64,
+    pub kind: AttachmentKind,
+    /// A voice message's length.
+    pub duration_ms: Option<i64>,
+    /// A voice message's transcript (hidden by default, editable), mainly for the agents that read the chat.
+    pub transcript: Option<String>,
+}
+
+/// What `PATCH /api/attachments/{id}` takes: a voice message's transcript, corrected.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EditTranscript {
+    pub transcript: String,
+}
+
+/// The playback speeds a voice message offers.
+pub const VOICE_SPEEDS: [f64; 5] = [1.0, 1.5, 2.0, 2.5, 3.0];
+
+/// What `POST /api/channels/{id}/messages` takes. A `thread_root` posts the message as a reply in that thread.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NewMessage {
+    pub body: String,
+    pub thread_root: Option<Id>,
+    /// Attachments uploaded beforehand by the same person, sent with the message.
+    #[serde(default)]
+    pub attachments: Vec<Id>,
+    /// In a pull request's thread: the line of its changes the reply comments on.
+    #[serde(default)]
+    pub anchor: Option<NewAnchor>,
+}
+
+/// What `PATCH /api/messages/{id}` takes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EditMessage {
+    pub body: String,
+}
+
+/// What a signed-in client loads first (`GET /api/workspace`): who it is, who else is here, and the channels it can see.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Workspace {
+    pub me: User,
+    pub users: Vec<User>,
+    pub channels: Vec<Channel>,
+    #[serde(default)]
+    pub space: Space,
+}
+
+/// A thread: its first message and the replies, oldest first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Thread {
+    pub root: Message,
+    pub replies: Vec<Message>,
+}
+
+/// What the server pushes through the WebSocket (`GET /api/live`) as things happen.
+// An event lives only while it is sent or applied: its size does not matter, and boxing its messages would only cost.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum Event {
+    /// A message was posted. A reply also comes with its root, its reply count updated.
+    MessagePosted {
+        message: Message,
+        root: Option<Message>,
+    },
+    MessageEdited(Message),
+    MessageDeleted {
+        channel_id: Id,
+        id: Id,
+        root: Option<Message>,
+    },
+    /// A channel was created or changed (its name, topic, icon, folder, members).
+    ChannelUpdated(Channel),
+    /// You are no longer in this channel (you left, or were removed).
+    ChannelLeft {
+        channel_id: Id,
+    },
+    /// Someone joined the workspace.
+    UserJoined(User),
+    /// An agent started (`active`) or finished working on an answer in a conversation (or a thread in it).
+    Thinking {
+        channel_id: Id,
+        thread_root: Option<Id>,
+        user_id: Id,
+        active: bool,
+    },
+    /// An agent's piece of work moved on: what it is doing now (sent as it goes, until `Thinking` says it finished).
+    AgentJob(AgentJob),
+    /// Someone changed their name, username or profile picture.
+    UserUpdated(User),
+    /// The space was renamed, or its fonts changed.
+    SpaceUpdated(Space),
+    /// Something changed in a conversation's files: `path` was created, moved or deleted, or (`content`) only its text
+    /// changed, so the list of files did not.
+    FolderChanged {
+        channel_id: Id,
+        path: String,
+        #[serde(default)]
+        content: bool,
+    },
+}
+
+/// What an entry of a conversation's files is, which decides how it opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EntryKind {
+    Folder,
+    /// A Markdown note (`.md`).
+    Note,
+    /// A whiteboard (`.excalidraw`).
+    Drawing,
+    /// A PDF document (`.pdf`), opened in the browser's own viewer.
+    Pdf,
+    /// Anything else (an image, code), served as it is.
+    File,
+}
+
+/// An entry of a conversation's files, as its repository's main branch holds them (`GET /api/channels/{id}/tree`).
+/// Paths are relative to the repository's top, with `/` between names; the icon is one people gave it, if any.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub path: String,
+    pub kind: EntryKind,
+    pub size: i64,
+    #[serde(default)]
+    pub icon: Option<String>,
+}
+
+/// What `PUT /api/channels/{id}/icon` takes: a file's or a folder's icon (a Solar icon as `style/name`), or none.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SetIcon {
+    pub path: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+}
+
+/// A note's or a drawing's text (`GET /api/channels/{id}/note?path=`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteContent {
+    pub path: String,
+    pub content: String,
+    /// The version read (git's id of the file's content), which a save is checked against.
+    pub version: String,
+}
+
+/// What `PUT /api/channels/{id}/note?path=` takes. With `base_version`, the save is refused (409) if the file changed
+/// since that version was read, so one writer doesn't silently overwrite another.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SaveNote {
+    pub content: String,
+    #[serde(default)]
+    pub base_version: Option<String>,
+    /// Create the file, refusing (409) if one of that name exists, rather than write over it.
+    #[serde(default)]
+    pub create: bool,
+}
+
+/// What `POST /api/channels/{id}/folders` takes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NewFolder {
+    pub path: String,
+}
+
+/// What `POST /api/channels/{id}/move` takes: renames or moves an entry within the folder.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MoveEntry {
+    pub from: String,
+    pub to: String,
+}
+
+/// What `GET /api/push` answers: the server's public key, which a device's push subscription is made with.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushKey {
+    pub public_key: String,
+}
+
+/// A device's push subscription (`POST /api/push/subscriptions`), as the browser gives it: where to send, and the
+/// keys that encrypt what is sent (base64url).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushSubscription {
+    pub endpoint: String,
+    pub p256dh: String,
+    pub auth: String,
+}
+
+/// A device that no longer wants notifications (`DELETE /api/push/subscriptions`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushEndpoint {
+    pub endpoint: String,
+}
+
+/// Where a channel's repository lives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RepositoryKind {
+    /// On the server that runs Polybius: cloned, pulled and pushed at `/git/{name}.git` with a Polybius account.
+    Hosted,
+    /// On GitHub, where it stays: the channel points to it.
+    Linked,
+}
+
+/// A channel's repository.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Repository {
+    pub kind: RepositoryKind,
+    /// A hosted repository's name, unique in the space (its address is `/git/{name}.git`); a linked one's
+    /// `owner/name` on GitHub.
+    pub name: String,
+    /// A linked repository's address on GitHub.
+    pub remote: Option<String>,
+}
+
+/// What `POST /api/channels/{id}/repository` takes: a hosted repository's name, or a linked one's address on GitHub.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NewRepository {
+    pub kind: RepositoryKind,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub remote: Option<String>,
+}
+
+/// A branch or a tag, and the commit it points to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitRef {
+    pub name: String,
+    pub commit: String,
+    pub time: Timestamp,
+    pub summary: String,
+}
+
+/// What `GET /api/channels/{id}/repository` answers for a hosted repository: how to reach it, and its branches and
+/// tags.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepositoryView {
+    pub repository: Repository,
+    /// The branch shown first (where `HEAD` points), once there is one.
+    pub default_branch: Option<String>,
+    pub branches: Vec<GitRef>,
+    pub tags: Vec<GitRef>,
+}
+
+/// What an entry of a repository's tree is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TreeEntryKind {
+    Folder,
+    File,
+    /// A symbolic link (its target is its content).
+    Link,
+    /// Another repository, at a commit.
+    Submodule,
+}
+
+/// An entry of a folder of a repository.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreeEntry {
+    pub name: String,
+    pub kind: TreeEntryKind,
+    /// A file's size, in bytes.
+    pub size: Option<i64>,
+}
+
+/// A commit, in a list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitSummary {
+    pub id: String,
+    /// Its message's first line.
+    pub summary: String,
+    pub author: String,
+    pub time: Timestamp,
+}
+
+/// What `GET /api/channels/{id}/repository/tree?rev=&path=` answers: a folder at a commit, with the latest commit
+/// that changed it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tree {
+    /// The commit `rev` names.
+    pub commit: String,
+    pub path: String,
+    /// The latest commit that changed this folder.
+    pub last: Option<CommitSummary>,
+    /// Folders first, then files, each in name order.
+    pub entries: Vec<TreeEntry>,
+}
+
+/// What `GET /api/channels/{id}/repository/commits?rev=&path=&skip=` answers: a page of history, newest first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitPage {
+    pub commits: Vec<CommitSummary>,
+    pub more: bool,
+}
+
+/// How a commit changed a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChangeKind {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+    Copied,
+    /// A file became a link, or the other way round.
+    Retyped,
+}
+
+/// A file a commit changed, with its patch (the changed lines, in git's unified format).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileChange {
+    pub path: String,
+    /// Where it was before a rename or a copy.
+    pub old_path: Option<String>,
+    pub kind: ChangeKind,
+    /// Lines added and removed; none for a binary file.
+    pub additions: Option<i64>,
+    pub deletions: Option<i64>,
+    /// The patch's hunks; none for a binary file, or one too long to show.
+    pub patch: Option<String>,
+}
+
+/// What `GET /api/channels/{id}/repository/commits/{id}` answers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitDetail {
+    pub id: String,
+    pub summary: String,
+    /// The rest of its message, after the first line.
+    pub body: String,
+    pub author: String,
+    pub time: Timestamp,
+    /// Who committed it, if not its author.
+    pub committer: Option<String>,
+    pub parents: Vec<String>,
+    /// Compared with its first parent.
+    pub files: Vec<FileChange>,
+    /// Whether some files or patches were left out (too many, or too long).
+    pub truncated: bool,
+}
+
+/// A branch or a tag a push created, moved or deleted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefUpdate {
+    /// The branch's or the tag's name.
+    pub name: String,
+    pub tag: bool,
+    /// Where it pointed before (none: created).
+    pub before: Option<String>,
+    /// Where it points now (none: deleted).
+    pub after: Option<String>,
+    /// Whether history was rewritten (the commit before is no longer in it).
+    pub forced: bool,
+    /// The commits it brought, newest first (at most twenty).
+    pub commits: Vec<CommitSummary>,
+    /// How many commits it brought in all.
+    pub total: i64,
+}
+
+/// A push to a channel's repository.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Push {
+    pub repository: String,
+    pub refs: Vec<RefUpdate>,
+    /// How many more branches and tags it changed, left out of `refs` (a push of hundreds is described in part).
+    #[serde(default)]
+    pub more: i64,
+    /// The pull request it merged, when it is a merge made in Polybius.
+    #[serde(default)]
+    pub merged: Option<PullRef>,
+}
+
+/// A pull request, as something else names it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRef {
+    pub id: Id,
+    pub number: i64,
+    pub title: String,
+}
+
+/// Where a pull request stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PullState {
+    Open,
+    Merged,
+    Closed,
+}
+
+/// What a reviewer says of a pull request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Approved,
+    ChangesRequested,
+}
+
+/// A member's review of a pull request: the latest verdict each one gave, and the commit it was given on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Review {
+    pub user_id: Id,
+    pub verdict: Verdict,
+    pub commit: String,
+    pub at: Timestamp,
+}
+
+/// A pull request: a branch of a channel's hosted repository proposed for another (its target), opened as a card in
+/// the channel's conversation, discussed and reviewed in that card's thread, and merged from Polybius.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequest {
+    pub id: Id,
+    pub channel_id: Id,
+    /// Its number in the channel's repository (`#3`).
+    pub number: i64,
+    /// Its card in the conversation.
+    pub message_id: Id,
+    pub author_id: Id,
+    pub title: String,
+    /// What it is for, in Markdown.
+    pub body: String,
+    /// The branch proposed, and the branch it would go into.
+    pub source: String,
+    pub target: String,
+    pub state: PullState,
+    pub reviews: Vec<Review>,
+    pub merged_by: Option<Id>,
+    /// The commit its target pointed to once it was merged.
+    pub merge_commit: Option<String>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+/// What `POST /api/channels/{id}/pulls` takes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NewPull {
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    pub source: String,
+    pub target: String,
+}
+
+/// What `PATCH /api/pulls/{id}` takes: a new title or description (its author, or an admin), or a new state (closed,
+/// or open again), each only if given.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EditPull {
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub state: Option<PullState>,
+}
+
+/// What `POST /api/pulls/{id}/reviews` takes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NewReview {
+    pub verdict: Verdict,
+}
+
+/// How a pull request is merged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MergeMethod {
+    /// A merge commit joining both histories.
+    #[default]
+    Merge,
+    /// All its commits as one, on top of the target.
+    Squash,
+}
+
+/// What `POST /api/pulls/{id}/merge` takes.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MergePull {
+    #[serde(default)]
+    pub method: MergeMethod,
+}
+
+/// Whether a branch can be merged into another.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Mergeable {
+    /// Without conflict.
+    Clean,
+    /// Not without resolving these files.
+    Conflicts { files: Vec<String> },
+    /// The target has everything already.
+    Nothing,
+    /// One of the branches no longer exists.
+    Missing,
+}
+
+/// What `GET /api/channels/{id}/repository/compare?target=&source=` answers: what a branch would bring to another.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Compare {
+    /// The commits compared: where the branches part, and the tip of the proposed one.
+    pub base: String,
+    pub head: String,
+    /// The commits it would bring, newest first.
+    pub commits: Vec<CommitSummary>,
+    pub more_commits: bool,
+    pub files: Vec<FileChange>,
+    /// Whether some files or patches were left out (too many, or too long).
+    pub truncated: bool,
+    pub mergeable: Mergeable,
+}
+
+/// What `GET /api/pulls/{id}` answers: the pull request, and what it brings (none once its branches are gone).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullView {
+    pub pull: PullRequest,
+    pub compare: Option<Compare>,
+}
+
+/// The version of a file a line of a patch belongs to: the one before the changes (a line removed), or the one after
+/// them (a line added, or kept around the changes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Side {
+    Old,
+    New,
+}
+
+/// What a line of a patch does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LineKind {
+    Kept,
+    Added,
+    Removed,
+}
+
+/// A line of a patch, as a comment quotes it: what it does, its numbers before and after, and its text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchLine {
+    pub kind: LineKind,
+    pub old: Option<i64>,
+    pub new: Option<i64>,
+    pub text: String,
+}
+
+/// Where a comment on a pull request's changes stands: a line of one of its files, in the version of the file it was
+/// written on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineAnchor {
+    pub pull_id: Id,
+    /// The file's path in that version (before a rename, for a line removed).
+    pub path: String,
+    pub side: Side,
+    pub line: i64,
+    /// The commit whose version of the file holds the line: where the branches parted (`Old`), or the proposed
+    /// branch's tip (`New`), as they stood.
+    pub commit: String,
+    /// The patch's lines up to it: a few before, then the line itself.
+    pub excerpt: Vec<PatchLine>,
+}
+
+/// What a comment on a line says of its place: the changes it was written on (where the branches parted, and the tip
+/// of the proposed one), the file there, and the line.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewAnchor {
+    pub base: String,
+    pub head: String,
+    /// The file's path in the version holding the line (before a rename, for a line removed).
+    pub path: String,
+    pub side: Side,
+    pub line: i64,
+}
+
+/// What `GET /api/pulls/{id}/comments?base=&head=` answers, for each comment on a line of the pull request's changes:
+/// the comment, and its line in the changes asked about (same file, same side), which it followed through the later
+/// commits; none if that line changed since it was written.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineComment {
+    pub message: Message,
+    pub line: Option<i64>,
+}
+
+/// What `GET /api/pulls/{id}/conflicts` answers: the files that conflict when the target (at the commit `target`) is
+/// merged into the pull request's branch (at `source`); none once it merges cleanly.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullConflicts {
+    pub target: String,
+    pub source: String,
+    pub files: Vec<ConflictFile>,
+    /// What git said, when it stopped on what concerns no file in particular (a folder renamed two ways): the merge is
+    /// then committed as git leaves it.
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
+/// A file that conflicts: its versions on the target, on the pull request's branch and where they part (none where the
+/// file is not), and, when both versions are text, the two merged as far as git could, in pieces.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictFile {
+    pub path: String,
+    pub base: Option<FileVersion>,
+    pub target: Option<FileVersion>,
+    pub source: Option<FileVersion>,
+    pub pieces: Option<Vec<MergePiece>>,
+    /// What git said of it, when the versions alone do not tell (the branches named in it).
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// A version of a file: its mode (`100644`, `100755`, `120000` a link, `160000` another repository) and its size.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileVersion {
+    pub mode: String,
+    pub size: i64,
+}
+
+/// A piece of a file merged: lines both versions agree on, or a conflict between them (with the lines as they were
+/// where the branches part, if any). Each text keeps its lines' ends.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MergePiece {
+    Same { text: String },
+    Conflict { target: String, source: String, base: String },
+}
+
+/// What `POST /api/pulls/{id}/resolve` takes: how each file that conflicts is resolved, for the commits the conflicts
+/// were read at. The resolution is committed to the pull request's branch, as a merge of the target into it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvePull {
+    pub target: String,
+    pub source: String,
+    pub files: Vec<Resolution>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resolution {
+    pub path: String,
+    pub resolved: Resolved,
+}
+
+/// A file resolved: written with this text (a file both branches have), kept as one of its versions, or deleted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "as", rename_all = "snake_case")]
+pub enum Resolved {
+    Text { text: String },
+    Target,
+    Source,
+    Base,
+    Deleted,
+}
+
+/// One change to a repository's files, made from Polybius (a phone has no git).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum FileEdit {
+    /// A file written, new or replaced: with its text, or with a file uploaded beforehand (`blob`, the id that
+    /// `POST /api/channels/{id}/repository/blobs` answered).
+    Write {
+        path: String,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        blob: Option<String>,
+        /// Whether it must be a new file: refused if one is there already (else it is replaced).
+        #[serde(default)]
+        new: bool,
+    },
+    Delete {
+        path: String,
+    },
+    /// A file moved or renamed as it is.
+    Move {
+        from: String,
+        to: String,
+    },
+}
+
+/// What `POST /api/channels/{id}/repository/commits` takes: changes to files, committed as one commit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewCommit {
+    /// The branch the changes were made on.
+    pub branch: String,
+    /// The commit they were made on (the branch's tip when they began); none for the first commit of an empty
+    /// repository. If the branch moved since, the commit goes on top of it, unless the same files changed meanwhile.
+    pub base: Option<String>,
+    /// A branch to make for them instead, from `branch` (to propose them in a pull request).
+    #[serde(default)]
+    pub new_branch: Option<String>,
+    pub message: String,
+    pub changes: Vec<FileEdit>,
+}
+
+/// What it answers: the commit made, and the branch it is on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Committed {
+    pub branch: String,
+    pub commit: CommitSummary,
+}
+
+/// What `POST /api/channels/{id}/repository/blobs` answers: the uploaded file, kept in the repository until a commit
+/// uses it (else git forgets it after a while).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadedBlob {
+    pub id: String,
+}
+
+/// A backup of the workspace: its folder's name (its date, in UTC), when it was made, and how much it holds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Backup {
+    pub name: String,
+    pub made_at: Timestamp,
+    pub size: i64,
+}
+
+/// What `GET /api/backups` answers (admins only): where backups go (none: no backups), how many are kept, the backups
+/// there (newest first), whether one is being made, and what went wrong with the last attempt, if anything did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Backups {
+    pub folder: Option<String>,
+    pub keep: i64,
+    pub backups: Vec<Backup>,
+    pub running: bool,
+    pub problem: Option<String>,
+}
+
+/// What `PUT /api/backups` takes: where backups go (an empty one: no backups), and how many are kept.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EditBackups {
+    #[serde(default)]
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub keep: Option<i64>,
+}
+
+/// A commit of Polybius's own source, as the deployment shows it: its id and its message's first line (empty when the
+/// source's repository does not have it).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeployCommit {
+    pub id: String,
+    pub summary: String,
+}
+
+/// Where a deploy stands: nothing under way, a step of one (with the commit it deploys and when it started), or the
+/// last one failed (why, and the last lines of its log).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum DeployState {
+    Idle,
+    Running { commit: Option<String>, step: String, started_at: Timestamp },
+    Failed { commit: Option<String>, problem: String, log: String, at: Timestamp },
+}
+
+/// What `GET /api/deploy` answers (admins only): the channel whose repository is Polybius's source and the branch
+/// deployed from it, the commit running (none if this build was not deployed from the app), the branch's newest commit
+/// when it is not the one running (and how many commits it is ahead), where a deploy stands, the commit a rollback
+/// would put back (if known) and whether there is one to put back, and why a deploy cannot start, if it cannot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deployment {
+    pub channel: Option<Id>,
+    pub channel_name: Option<String>,
+    pub branch: String,
+    pub deployed: Option<DeployCommit>,
+    pub waiting: Option<DeployCommit>,
+    pub ahead: Option<i64>,
+    pub state: DeployState,
+    pub previous: Option<String>,
+    pub can_roll_back: bool,
+    pub problem: Option<String>,
+}
+
+/// What `PUT /api/deploy` takes: the source's channel and its branch, each only if given.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EditDeployment {
+    #[serde(default)]
+    pub channel: Option<Id>,
+    #[serde(default)]
+    pub branch: Option<String>,
+}
+
+/// One of a setting's choices: what is stored, and what people read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Choice {
+    pub id: String,
+    pub label: String,
+}
+
+/// What `GET /api/agent` answers (admins only): the agent, what it answers through, the model it uses and how hard it
+/// thinks (its effort: none means the backend's own default), the choices for both (no models: any model the backend
+/// knows, written out), what it may do on its own as it works (its permission mode, and the modes: none when it does
+/// not work in the workspace), and whether it can work in the workspace (if not, why).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSetup {
+    pub name: String,
+    pub username: String,
+    pub backend: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub models: Vec<Choice>,
+    pub efforts: Vec<Choice>,
+    pub permissions: String,
+    pub permission_modes: Vec<Choice>,
+    /// Who approves what the agent asks to do as it works (outside bypass): `members` or `admins`, and the choices
+    /// (none when it does not work in the workspace).
+    #[serde(default)]
+    pub approvals: String,
+    #[serde(default)]
+    pub approval_choices: Vec<Choice>,
+    pub works: bool,
+    pub problem: Option<String>,
+    /// Whether it is signed in to Claude on its own (always, for an API), and whether an admin can sign it in here.
+    pub signed_in: bool,
+    pub can_sign_in: bool,
+}
+
+/// What `POST /api/agent/sign-in` answers: Claude's page where an admin signs the agent in, and gets the code to give
+/// back.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSignIn {
+    pub url: String,
+}
+
+/// What `POST /api/agent/sign-in/code` takes: the code Claude's page gave.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentCode {
+    pub code: String,
+}
+
+/// An agent's piece of work under way in a conversation (or a thread in it), as its members see it (`GET
+/// /api/agent/jobs`, and `Event::AgentJob` as it goes): who asked, when it started, and what it is doing now, in words
+/// ("Running cargo test"; empty before its first step), or that it waits for another piece of work to finish first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentJob {
+    pub channel_id: Id,
+    pub thread_root: Option<Id>,
+    /// The agent.
+    pub user_id: Id,
+    pub asker_id: Id,
+    pub started_at: Timestamp,
+    pub step: String,
+    pub waiting: bool,
+}
+
+/// What `POST /api/agent/stop` takes: where the work to stop is (the one who asked for it, or an admin, may stop it).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StopAgent {
+    pub channel_id: Id,
+    #[serde(default)]
+    pub thread_root: Option<Id>,
+}
+
+/// What `PUT /api/agent` takes: the model, the effort, the permission mode and who approves its requests, each only if
+/// given (an empty one: back to the default).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EditAgent {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub permissions: Option<String>,
+    #[serde(default)]
+    pub approvals: Option<String>,
+}
+
+/// What `GET /api/address` answers (admins only): the address people open Polybius at, its port, and whether Tailscale
+/// serves it (HTTPS on the port, passed on to Polybius) rather than Polybius listening on the port itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Address {
+    pub url: String,
+    pub port: u16,
+    pub through_tailscale: bool,
+}
+
+/// What `PUT /api/address` takes: the new port.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EditAddress {
+    pub port: u16,
+}
+
+/// What `POST /api/channels/{id}/repository/import` takes: the address of a repository to bring into the channel's empty
+/// one, once (over HTTPS), and a token if it is private (used for this import only, never kept).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ImportRepository {
+    pub url: String,
+    #[serde(default)]
+    pub token: Option<String>,
+}
+
+/// The body of every error answer: a sentence to show the person.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Problem {
+    pub error: String,
+}

@@ -1,0 +1,328 @@
+//! The database: one Turso file (Turso is SQLite rewritten in Rust), opened at start-up and brought to the latest
+//! schema. Every change to the schema is a new entry in `MIGRATIONS`, never an edit of an old one; the database's
+//! `user_version` records how many have run.
+
+use std::{sync::Arc, time::Duration};
+
+use mabe::{Context, Result};
+use tokio::sync::{Mutex, MutexGuard};
+
+/// The schema, one step per entry, applied in order.
+const MIGRATIONS: &[&str] = &[
+    // 1: accounts, sessions, invites, channels and their members, messages.
+    "
+    CREATE TABLE users (
+        id INTEGER PRIMARY KEY,
+        username TEXT NOT NULL UNIQUE,
+        display_name TEXT NOT NULL,
+        password_hash TEXT NOT NULL,
+        is_admin INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+    );
+    CREATE TABLE sessions (
+        token_hash TEXT PRIMARY KEY,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+    );
+    CREATE TABLE invites (
+        token_hash TEXT PRIMARY KEY,
+        created_by INTEGER REFERENCES users(id),
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        used_by INTEGER REFERENCES users(id)
+    );
+    CREATE TABLE channels (
+        id INTEGER PRIMARY KEY,
+        kind TEXT NOT NULL,
+        name TEXT NOT NULL,
+        topic TEXT NOT NULL DEFAULT '',
+        created_by INTEGER NOT NULL REFERENCES users(id),
+        created_at INTEGER NOT NULL
+    );
+    CREATE TABLE members (
+        channel_id INTEGER NOT NULL REFERENCES channels(id),
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        joined_at INTEGER NOT NULL,
+        PRIMARY KEY (channel_id, user_id)
+    );
+    CREATE TABLE messages (
+        id INTEGER PRIMARY KEY,
+        channel_id INTEGER NOT NULL REFERENCES channels(id),
+        author_id INTEGER NOT NULL REFERENCES users(id),
+        thread_root INTEGER REFERENCES messages(id),
+        body TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        edited_at INTEGER
+    );
+    CREATE INDEX messages_by_channel ON messages(channel_id, thread_root, id);
+    CREATE INDEX messages_by_thread ON messages(thread_root, id);
+    CREATE INDEX members_by_user ON members(user_id);
+    ",
+    // 2: attachments (files, images, voice messages), uploaded before their message is posted.
+    "
+    CREATE TABLE attachments (
+        id INTEGER PRIMARY KEY,
+        message_id INTEGER REFERENCES messages(id),
+        uploader_id INTEGER NOT NULL REFERENCES users(id),
+        name TEXT NOT NULL,
+        mime TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        duration_ms INTEGER,
+        transcript TEXT,
+        created_at INTEGER NOT NULL
+    );
+    CREATE INDEX attachments_by_message ON attachments(message_id);
+    ",
+    // 3: agents are members too, marked as such (they never sign in).
+    "
+    ALTER TABLE users ADD COLUMN is_agent INTEGER NOT NULL DEFAULT 0;
+    ",
+    // 4: messages and attachments never reuse the id of a deleted one (without AUTOINCREMENT, SQLite gives a new row
+    // the highest id plus one, so deleting the latest message or attachment would hand its id to the next one).
+    "
+    CREATE TABLE messages_next (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        channel_id INTEGER NOT NULL REFERENCES channels(id),
+        author_id INTEGER NOT NULL REFERENCES users(id),
+        thread_root INTEGER REFERENCES messages(id),
+        body TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        edited_at INTEGER
+    );
+    INSERT INTO messages_next (id, channel_id, author_id, thread_root, body, created_at, edited_at)
+        SELECT id, channel_id, author_id, thread_root, body, created_at, edited_at FROM messages;
+    DROP TABLE messages;
+    ALTER TABLE messages_next RENAME TO messages;
+    CREATE INDEX messages_by_channel ON messages(channel_id, thread_root, id);
+    CREATE INDEX messages_by_thread ON messages(thread_root, id);
+    CREATE TABLE attachments_next (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        message_id INTEGER REFERENCES messages(id),
+        uploader_id INTEGER NOT NULL REFERENCES users(id),
+        name TEXT NOT NULL,
+        mime TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        duration_ms INTEGER,
+        transcript TEXT,
+        created_at INTEGER NOT NULL
+    );
+    INSERT INTO attachments_next (id, message_id, uploader_id, name, mime, size, kind, duration_ms, transcript, created_at)
+        SELECT id, message_id, uploader_id, name, mime, size, kind, duration_ms, transcript, created_at FROM attachments;
+    DROP TABLE attachments;
+    ALTER TABLE attachments_next RENAME TO attachments;
+    CREATE INDEX attachments_by_message ON attachments(message_id);
+    ",
+    // 5: channels become open to their members only, so everyone keeps the channels they could read until now (all of
+    // them: membership only meant being in one's sidebar); profile pictures (the version of the one on disk), channel
+    // icons, optional project folders, the space's own settings (its name, its font, its first channel), and the fonts
+    // uploaded to it.
+    "
+    ALTER TABLE users ADD COLUMN avatar INTEGER;
+    ALTER TABLE channels ADD COLUMN icon TEXT;
+    ALTER TABLE channels ADD COLUMN has_folder INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+    CREATE TABLE fonts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        mime TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        uploaded_by INTEGER NOT NULL REFERENCES users(id),
+        created_at INTEGER NOT NULL
+    );
+    INSERT INTO settings (key, value)
+        SELECT 'home_channel', CAST(id AS TEXT) FROM channels WHERE kind = 'channel' AND name = 'general' ORDER BY id LIMIT 1;
+    INSERT OR IGNORE INTO members (channel_id, user_id, joined_at)
+        SELECT c.id, u.id, c.created_at FROM channels c, users u WHERE c.kind = 'channel' AND u.is_agent = 0;
+    ",
+    // 6: the devices that receive notifications (Web Push), each with where to send and its keys.
+    "
+    CREATE TABLE push_subscriptions (
+        endpoint TEXT PRIMARY KEY,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        p256dh TEXT NOT NULL,
+        auth TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    );
+    CREATE INDEX push_by_user ON push_subscriptions(user_id);
+    ",
+    // 7: repositories in channels (a hosted one has a name, unique in the space; a linked one, its address on GitHub),
+    // the tokens that clone, pull and push with one's account, and the pushes said in the conversations.
+    "
+    CREATE TABLE repositories (
+        channel_id INTEGER PRIMARY KEY REFERENCES channels(id),
+        kind TEXT NOT NULL,
+        name TEXT UNIQUE,
+        remote TEXT,
+        created_by INTEGER NOT NULL REFERENCES users(id),
+        created_at INTEGER NOT NULL
+    );
+    CREATE TABLE git_tokens (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        name TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        created_at INTEGER NOT NULL,
+        last_used_at INTEGER
+    );
+    CREATE INDEX git_tokens_by_user ON git_tokens(user_id);
+    ALTER TABLE messages ADD COLUMN push TEXT;
+    ",
+    // 8: pull requests (numbered in their channel, each with its card in the conversation, and where its branches stood
+    // once it was merged or closed) and their reviews (each member's latest).
+    "
+    CREATE TABLE pull_requests (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        channel_id INTEGER NOT NULL REFERENCES channels(id),
+        number INTEGER NOT NULL,
+        message_id INTEGER NOT NULL,
+        author_id INTEGER NOT NULL REFERENCES users(id),
+        title TEXT NOT NULL,
+        body TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL,
+        target TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'open',
+        merged_by INTEGER,
+        merge_commit TEXT,
+        base TEXT,
+        head TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE UNIQUE INDEX pulls_by_number ON pull_requests(channel_id, number);
+    CREATE INDEX pulls_by_message ON pull_requests(message_id);
+    CREATE TABLE reviews (
+        pull_id INTEGER NOT NULL REFERENCES pull_requests(id),
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        verdict TEXT NOT NULL,
+        commit_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (pull_id, user_id)
+    );
+    ",
+    // 9: comments on the lines of pull requests' changes: replies in their threads, each anchored to a line of a file
+    // in the version it was written on, with the lines of the patch it quotes.
+    "
+    CREATE TABLE line_comments (
+        message_id INTEGER PRIMARY KEY REFERENCES messages(id),
+        pull_id INTEGER NOT NULL REFERENCES pull_requests(id),
+        path TEXT NOT NULL,
+        side TEXT NOT NULL,
+        line INTEGER NOT NULL,
+        commit_id TEXT NOT NULL,
+        excerpt TEXT NOT NULL
+    );
+    CREATE INDEX line_comments_by_pull ON line_comments(pull_id);
+    ",
+    // 10: git tokens go: a repository is never cloned, pulled or pushed, only changed from Polybius.
+    "
+    DROP INDEX git_tokens_by_user;
+    DROP TABLE git_tokens;
+    ",
+    // 11: the agent's Claude Code sessions, one per place where it is asked (a conversation, and the thread in it: 0
+    // for none), each with the newest message it has read there.
+    "
+    CREATE TABLE agent_sessions (
+        channel_id INTEGER NOT NULL REFERENCES channels(id),
+        thread_root INTEGER NOT NULL DEFAULT 0,
+        session_id TEXT NOT NULL,
+        seen INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (channel_id, thread_root)
+    );
+    ",
+    // 12: what the agent asks to be allowed to do as it works, each card of a request (its first card's id is the
+    // request's), who may decide (`members` or `admins`), its state, and who decided.
+    "
+    CREATE TABLE agent_requests (
+        message_id INTEGER PRIMARY KEY REFERENCES messages(id),
+        request_id INTEGER NOT NULL,
+        tool TEXT NOT NULL,
+        action TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        deciders TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'pending',
+        decided_by INTEGER REFERENCES users(id),
+        created_at INTEGER NOT NULL,
+        decided_at INTEGER
+    );
+    CREATE INDEX agent_requests_by_request ON agent_requests(request_id);
+    ",
+];
+
+/// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:
+/// simple and safe (SQLite-style databases take one writer at a time), and ample for a team. A pool of readers can come
+/// later if it ever shows.
+#[derive(Clone)]
+pub struct Db {
+    conn: Arc<Mutex<turso::Connection>>,
+}
+
+impl Db {
+    /// Opens (or creates) the database file at `path` and runs the migrations it lacks.
+    pub async fn open(path: &str) -> Result<Self> {
+        let db = turso::Builder::new_local(path).build().await.context(format!("Could not open the database {path}."))?;
+        let conn = db.connect().context("Could not connect to the database.")?;
+        conn.busy_timeout(Duration::from_secs(5)).context("Could not set the database's busy timeout.")?;
+        let db = Self { conn: Arc::new(Mutex::new(conn)) };
+        db.migrate().await?;
+        Ok(db)
+    }
+
+    /// The connection, for one request's statements.
+    pub async fn conn(&self) -> MutexGuard<'_, turso::Connection> {
+        self.conn.lock().await
+    }
+
+    async fn migrate(&self) -> Result<()> {
+        let conn = self.conn().await;
+        let mut rows = conn.query("PRAGMA user_version", ()).await.context("Could not read the schema version.")?;
+        let done: i64 = match rows.next().await.context("Could not read the schema version.")? {
+            Some(row) => row.get(0).context("The schema version is not a number.")?,
+            None => 0,
+        };
+        drop(rows);
+        let done = usize::try_from(done).unwrap_or(0);
+        for (step, sql) in MIGRATIONS.iter().enumerate().skip(done) {
+            let version = step + 1;
+            conn.execute_batch(format!("BEGIN; {sql} PRAGMA user_version = {version}; COMMIT;"))
+                .await
+                .context(format!("The database migration {version} failed."))?;
+            tracing::info!("Database migrated to version {version}");
+        }
+        Ok(())
+    }
+}
+
+/// Now, in milliseconds since the Unix epoch.
+pub fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// A setting of the space (`settings` table), if set.
+pub async fn setting(db: &Db, key: &str) -> crate::error::ApiResult<Option<String>> {
+    let conn = db.conn().await;
+    let mut rows = conn.query("SELECT value FROM settings WHERE key = ?1", [key]).await?;
+    Ok(match rows.next().await? {
+        Some(row) => Some(row.get(0)?),
+        None => None,
+    })
+}
+
+/// Sets (or, with `None`, removes) a setting of the space.
+pub async fn set_setting(db: &Db, key: &str, value: Option<&str>) -> crate::error::ApiResult<()> {
+    let conn = db.conn().await;
+    match value {
+        Some(value) => conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", (key, value)).await?,
+        None => conn.execute("DELETE FROM settings WHERE key = ?1", [key]).await?,
+    };
+    Ok(())
+}

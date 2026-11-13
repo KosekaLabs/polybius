@@ -1,0 +1,1016 @@
+//! Agents in the room: an AI agent is a member of the workspace (`@claude` by default), with a direct conversation with
+//! everyone. It answers when it is mentioned in a channel (in the message's thread; a mention invites it into the
+//! channel) and in its own direct conversations, reading the conversation as the people do: the recent messages, or
+//! the whole thread, with the voice messages' transcripts. It never reads a direct conversation between people. Asked
+//! anywhere, it works in the workspace, contained on the server, with every channel's repository (see `work`).
+//!
+//! Where its answers come from is set by `POLYBIUS_AGENT`:
+//! - `claude-code`: Claude Code on this server (`claude -p`, the binary in `POLYBIUS_CLAUDE_BIN`, `claude` by default),
+//!   under the account it is signed in with, so a team's Claude subscription. Talking, it runs with every tool switched
+//!   off; working in a channel's repository, with its tools, contained, and signed in on its own.
+//! - `anthropic`: the Claude API, with the key in `ANTHROPIC_API_KEY`.
+//! - `openai`: any server that speaks the OpenAI chat completions API (another provider, or a model the team hosts with
+//!   vLLM, llama.cpp or the like), at `POLYBIUS_AGENT_URL` (its base, ending in `/v1`), with `POLYBIUS_AGENT_API_KEY` if it
+//!   needs one.
+//!
+//! `POLYBIUS_AGENT_MODEL` picks the model (required for `openai`), `POLYBIUS_AGENT_EFFORT` the effort (Claude only), and
+//! `POLYBIUS_AGENT_USERNAME` and `POLYBIUS_AGENT_NAME` the agent's handle and name (`claude`, `Claude`). An admin
+//! chooses the model and the effort in the settings too (over the environment's), and what the agent may do on its own
+//! as it works (its permission mode). Without
+//! `POLYBIUS_AGENT` (and without an `ANTHROPIC_API_KEY`, which then means `anthropic`), there is no agent.
+
+use std::process::Stdio;
+
+use axum::{Json, extract::State};
+use polybius_protocol::{
+    AgentCode, AgentSetup, AgentSignIn, Channel, ChannelKind, Choice, EditAgent, Event, Id, Message, NewMessage, User,
+};
+use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
+
+use crate::{
+    AppState,
+    auth::{CurrentUser, user_where},
+    db::now,
+    error::{ApiError, ApiResult},
+};
+
+/// The Claude models an admin chooses from, newest first in each line, and how each is shown.
+pub const MODELS: [(&str, &str); 4] = [
+    ("claude-opus-5-5", "Claude Opus 5.5"),
+    ("claude-fable-5-2", "Claude Fable 5.2"),
+    ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+    ("claude-haiku-5-5", "Claude Haiku 5.5"),
+];
+
+/// How hard the agent thinks (Claude's effort), as people read it.
+pub const EFFORTS: [(&str, &str); 5] =
+    [("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra"), ("max", "Max")];
+
+/// What the agent may do on its own while it works (Claude Code's permission modes, one each), as people read it. What a
+/// mode would ask about is asked in the conversation (see `approvals`).
+pub const PERMISSIONS: [(&str, &str); 4] =
+    [("plan", "Plan"), ("accept-edits", "Accept edits"), ("auto", "Auto"), ("bypass", "Bypass permissions")];
+
+/// The permission mode when none is chosen: anything, its container being the limit.
+pub const DEFAULT_PERMISSIONS: &str = "bypass";
+
+/// The agent's handle in mentions when none is configured, reserved for it in any case.
+pub const USERNAME: &str = "claude";
+const ANTHROPIC_MODEL: &str = "claude-opus-5-5";
+const ANTHROPIC_URL: &str = "https://api.anthropic.com/v1/messages";
+const ANTHROPIC_VERSION: &str = "2026-10-21";
+/// How long an answer may take before it is given up.
+const ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+/// How many recent messages of a channel the agent reads when it is mentioned outside a thread.
+const CONTEXT_MESSAGES: i64 = 40;
+
+/// Where the agent's answers come from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Backend {
+    /// Claude Code on this server, under the account it is signed in with.
+    ClaudeCode { bin: String, model: Option<String>, effort: Option<String> },
+    /// The Claude API, with a key.
+    Anthropic { key: String, model: String, effort: Option<String> },
+    /// A server speaking the OpenAI chat completions API.
+    OpenAi { url: String, key: Option<String>, model: String },
+}
+
+/// The agent as configured: where it answers from, and who it is in the workspace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Agent {
+    pub backend: Backend,
+    pub username: String,
+    pub name: String,
+}
+
+fn var(name: &str) -> Option<String> {
+    std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+}
+
+/// The agent configured by the environment, if any (read each time, so a change takes effect at the next message).
+pub fn configured() -> Option<Agent> {
+    configured_from(var)
+}
+
+fn configured_from(var: impl Fn(&str) -> Option<String>) -> Option<Agent> {
+    let model = var("POLYBIUS_AGENT_MODEL");
+    let effort = var("POLYBIUS_AGENT_EFFORT");
+    let kind = var("POLYBIUS_AGENT").or_else(|| var("ANTHROPIC_API_KEY").map(|_| "anthropic".to_owned()))?;
+    let backend = match kind.as_str() {
+        "claude-code" => {
+            Backend::ClaudeCode { bin: var("POLYBIUS_CLAUDE_BIN").unwrap_or_else(|| "claude".to_owned()), model, effort }
+        }
+        "anthropic" => Backend::Anthropic {
+            key: var("ANTHROPIC_API_KEY")?,
+            model: model.unwrap_or_else(|| ANTHROPIC_MODEL.to_owned()),
+            effort,
+        },
+        "openai" => Backend::OpenAi {
+            url: var("POLYBIUS_AGENT_URL")?.trim_end_matches('/').to_owned(),
+            key: var("POLYBIUS_AGENT_API_KEY"),
+            model: model?,
+        },
+        _ => return None,
+    };
+    let username = var("POLYBIUS_AGENT_USERNAME").map(|u| u.to_lowercase()).unwrap_or_else(|| USERNAME.to_owned());
+    let name = var("POLYBIUS_AGENT_NAME").unwrap_or_else(|| "Claude".to_owned());
+    Some(Agent { backend, username, name })
+}
+
+/// The agent as configured, with the model and the effort an admin chose in the settings (`agent_model`,
+/// `agent_effort`) in place of the environment's.
+pub async fn configured_in(db: &crate::db::Db) -> Option<Agent> {
+    let mut agent = configured()?;
+    let model = crate::db::setting(db, "agent_model").await.ok().flatten().filter(|m| !m.is_empty());
+    let effort = crate::db::setting(db, "agent_effort").await.ok().flatten().filter(|e| !e.is_empty());
+    match &mut agent.backend {
+        Backend::ClaudeCode { model: m, effort: e, .. } => {
+            if model.is_some() {
+                *m = model;
+            }
+            if effort.is_some() {
+                *e = effort;
+            }
+        }
+        Backend::Anthropic { model: m, effort: e, .. } => {
+            if let Some(model) = model {
+                *m = model;
+            }
+            if effort.is_some() {
+                *e = effort;
+            }
+        }
+        Backend::OpenAi { model: m, .. } => {
+            if let Some(model) = model {
+                *m = model;
+            }
+        }
+    }
+    Some(agent)
+}
+
+/// Whether a username belongs to an agent (the default handle, and the one configured).
+pub fn reserved(username: &str) -> bool {
+    username == USERNAME || configured().is_some_and(|a| a.username == username)
+}
+
+/// Makes sure the agent's account exists, if an agent is configured. Returns whether it is in the workspace.
+async fn join_space(state: &AppState) -> bool {
+    let Some(agent) = configured() else {
+        if var("POLYBIUS_AGENT").is_some() {
+            tracing::error!("POLYBIUS_AGENT is set but incomplete (see the README): no agent in the workspace");
+        } else {
+            tracing::info!("No agent configured (POLYBIUS_AGENT): no agent in the workspace");
+        }
+        return false;
+    };
+    let username = agent.username.clone();
+    match user_where(&state.db, "username = ?1", username.as_str()).await {
+        Ok(Some((user, _))) if user.is_agent => {
+            if user.display_name != agent.name {
+                let _ = state
+                    .db
+                    .conn()
+                    .await
+                    .execute("UPDATE users SET display_name = ?1 WHERE id = ?2", (agent.name.as_str(), user.id))
+                    .await;
+            }
+            tracing::info!(
+                "{} (@{username}) is in the workspace, answering through {:?}",
+                agent.name,
+                kind_name(&agent.backend)
+            );
+            true
+        }
+        Ok(Some(_)) => {
+            tracing::error!("A person holds the username {username}, so the agent cannot join the workspace");
+            false
+        }
+        Ok(None) => {
+            // The handle changed: the one agent account takes the new one, keeping its conversations.
+            let renamed = state
+                .db
+                .conn()
+                .await
+                .execute(
+                    "UPDATE users SET username = ?1, display_name = ?2
+                     WHERE is_agent = 1 AND (SELECT COUNT(*) FROM users WHERE is_agent = 1) = 1",
+                    (username.as_str(), agent.name.as_str()),
+                )
+                .await
+                .unwrap_or(0);
+            if renamed == 1 {
+                if let Ok(Some((user, _))) = user_where(&state.db, "username = ?1", username.as_str()).await {
+                    state.live.send_all(Event::UserJoined(user));
+                }
+                tracing::info!("{} is now @{username}", agent.name);
+                return true;
+            }
+            let created = state
+                .db
+                .conn()
+                .await
+                .execute(
+                    "INSERT INTO users (username, display_name, password_hash, is_admin, is_agent, created_at)
+                     VALUES (?1, ?2, '!', 0, 1, ?3)",
+                    (username.as_str(), agent.name.as_str(), now()),
+                )
+                .await;
+            if let Err(e) = created {
+                tracing::error!("Could not create the agent's account: {e}");
+                return false;
+            }
+            if let Ok(Some((user, _))) = user_where(&state.db, "username = ?1", username.as_str()).await {
+                state.live.send_all(Event::UserJoined(user));
+            }
+            tracing::info!("{} (@{username}) joined the workspace", agent.name);
+            true
+        }
+        Err(e) => {
+            tracing::error!("Could not look up the agent's account: {e}");
+            false
+        }
+    }
+}
+
+/// The agent's permission mode, as an admin chose it in the settings (`agent_permissions`), or the default.
+pub async fn permissions_in(db: &crate::db::Db) -> &'static str {
+    let chosen = crate::db::setting(db, "agent_permissions").await.ok().flatten().unwrap_or_default();
+    PERMISSIONS.iter().map(|(id, _)| *id).find(|id| *id == chosen).unwrap_or(DEFAULT_PERMISSIONS)
+}
+
+/// A permission mode as Claude Code names it.
+pub fn claude_mode(permissions: &str) -> &'static str {
+    match permissions {
+        "plan" => "plan",
+        "accept-edits" => "acceptEdits",
+        "auto" => "auto",
+        _ => "bypassPermissions",
+    }
+}
+
+/// A permission mode as it is typed (`bypass`, `accept-edits`…, or Claude Code's own name, `acceptEdits` say), if
+/// it is one.
+fn permission_mode(typed: &str) -> Option<&'static str> {
+    let plain: String = typed.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_lowercase();
+    match plain.as_str() {
+        "plan" => Some("plan"),
+        "acceptedits" => Some("accept-edits"),
+        "auto" => Some("auto"),
+        "bypass" | "bypasspermissions" => Some("bypass"),
+        _ => None,
+    }
+}
+
+/// What an admin sees of the agent: what it answers through, its model and effort and their choices, and whether it
+/// can work in the workspace. None without an agent.
+pub async fn setup(state: &AppState) -> ApiResult<Option<AgentSetup>> {
+    let Some(agent) = configured_in(&state.db).await else { return Ok(None) };
+    let (model, effort, claude) = match &agent.backend {
+        Backend::ClaudeCode { model, effort, .. } => (model.clone(), effort.clone(), true),
+        Backend::Anthropic { model, effort, .. } => (Some(model.clone()), effort.clone(), true),
+        Backend::OpenAi { model, .. } => (Some(model.clone()), None, false),
+    };
+    let choices =
+        |list: &[(&str, &str)]| list.iter().map(|(id, label)| Choice { id: (*id).into(), label: (*label).into() }).collect();
+    let problem = crate::work::unable(state, &agent).await;
+    // (Only Claude Code works in the workspace, so only it has permissions.)
+    let works_with_tools = matches!(agent.backend, Backend::ClaudeCode { .. });
+    let (signed_in, can_sign_in) = match &agent.backend {
+        Backend::ClaudeCode { bin, .. } => {
+            let signed = crate::work::signed_in(bin, &state.data).await;
+            (signed, !signed && crate::work::claude_with_folder(bin, &state.data, &[]).is_ok())
+        }
+        _ => (true, false),
+    };
+    Ok(Some(AgentSetup {
+        name: agent.name.clone(),
+        username: agent.username.clone(),
+        backend: kind_name(&agent.backend).to_owned(),
+        model,
+        effort,
+        models: if claude { choices(&MODELS) } else { Vec::new() },
+        efforts: if claude { choices(&EFFORTS) } else { Vec::new() },
+        permissions: permissions_in(&state.db).await.to_owned(),
+        permission_modes: if works_with_tools { choices(&PERMISSIONS) } else { Vec::new() },
+        approvals: crate::approvals::approvals_in(&state.db).await.to_owned(),
+        approval_choices: if works_with_tools { crate::approvals::choices() } else { Vec::new() },
+        works: problem.is_none(),
+        problem,
+        signed_in,
+        can_sign_in,
+    }))
+}
+
+/// The agent's Claude Code program, for signing in and out; an error if it answers through an API.
+fn claude_bin(me: &User) -> ApiResult<String> {
+    if !me.is_admin {
+        return Err(ApiError::Forbidden("Only an admin signs the agent in or out.".into()));
+    }
+    match configured().map(|a| a.backend) {
+        Some(Backend::ClaudeCode { bin, .. }) => Ok(bin),
+        Some(_) => Err(ApiError::BadRequest("The agent answers through an API: it has nothing to sign in to.".into())),
+        None => Err(ApiError::NotFound("There is no agent in this workspace.".into())),
+    }
+}
+
+/// `POST /api/agent/sign-in`: starts signing the agent in to Claude; answers Claude's page.
+pub async fn sign_in(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<AgentSignIn>> {
+    let bin = claude_bin(&me)?;
+    let url = crate::work::start_sign_in(&bin, &state.data).await.map_err(ApiError::Conflict)?;
+    Ok(Json(AgentSignIn { url }))
+}
+
+/// `POST /api/agent/sign-in/code`: finishes it with the code from Claude's page.
+pub async fn sign_in_code(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Json(form): Json<AgentCode>,
+) -> ApiResult<Json<AgentSetup>> {
+    let bin = claude_bin(&me)?;
+    crate::work::finish_sign_in(&bin, &state.data, &form.code).await.map_err(ApiError::BadRequest)?;
+    tracing::info!("{} signed the agent in to Claude", me.username);
+    setup(&state).await?.map(Json).ok_or_else(|| ApiError::NotFound("There is no agent in this workspace.".into()))
+}
+
+/// `DELETE /api/agent/sign-in`: gives up a sign-in under way.
+pub async fn cancel_sign_in(CurrentUser(me): CurrentUser) -> ApiResult<()> {
+    claude_bin(&me)?;
+    crate::work::cancel_sign_in().await;
+    Ok(())
+}
+
+/// `POST /api/agent/sign-out`: signs the agent out of Claude.
+pub async fn sign_out(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<AgentSetup>> {
+    let bin = claude_bin(&me)?;
+    crate::work::sign_out(&bin, &state.data).await.map_err(ApiError::Conflict)?;
+    tracing::info!("{} signed the agent out of Claude", me.username);
+    setup(&state).await?.map(Json).ok_or_else(|| ApiError::NotFound("There is no agent in this workspace.".into()))
+}
+
+/// Sets the agent's model, effort and permission mode, each if given (empty: back to the default). A Claude backend
+/// takes a Claude model (one of `MODELS`, or another by its full name) and one of `EFFORTS`; another backend, any model
+/// it names. Only Claude Code, which works in the workspace, takes a permission mode (one of `PERMISSIONS`).
+pub async fn choose(state: &AppState, model: Option<&str>, effort: Option<&str>, permissions: Option<&str>) -> ApiResult<()> {
+    let agent = configured().ok_or_else(|| ApiError::NotFound("There is no agent (POLYBIUS_AGENT is not set).".into()))?;
+    let claude = !matches!(agent.backend, Backend::OpenAi { .. });
+    if let Some(model) = model.map(str::trim) {
+        let sane = model.len() <= 100 && model.chars().all(|c| c.is_ascii_alphanumeric() || "._:/-".contains(c));
+        let fits = !claude || MODELS.iter().any(|(id, _)| *id == model) || model.starts_with("claude-");
+        if !model.is_empty() && !(sane && fits) {
+            return Err(ApiError::BadRequest(format!("{model} is not a model the agent can use.")));
+        }
+        crate::db::set_setting(&state.db, "agent_model", Some(model)).await?;
+    }
+    if let Some(effort) = effort.map(str::trim) {
+        if !effort.is_empty() && !(claude && EFFORTS.iter().any(|(id, _)| *id == effort)) {
+            return Err(ApiError::BadRequest("The effort is low, medium, high, xhigh (extra) or max.".into()));
+        }
+        crate::db::set_setting(&state.db, "agent_effort", Some(effort)).await?;
+    }
+    if let Some(permissions) = permissions.map(str::trim) {
+        let mode = if permissions.is_empty() { Some("") } else { permission_mode(permissions) };
+        let Some(mode) = mode.filter(|_| matches!(agent.backend, Backend::ClaudeCode { .. })) else {
+            return Err(ApiError::BadRequest(
+                "The permission mode is plan, accept-edits, auto or bypass (and only Claude Code has one).".into(),
+            ));
+        };
+        crate::db::set_setting(&state.db, "agent_permissions", Some(mode)).await?;
+    }
+    Ok(())
+}
+
+/// `GET /api/agent`: the agent, as an admin sees it.
+pub async fn view(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<AgentSetup>> {
+    if !me.is_admin {
+        return Err(ApiError::Forbidden("Only an admin sees and sets the agent.".into()));
+    }
+    setup(&state).await?.map(Json).ok_or_else(|| ApiError::NotFound("There is no agent in this workspace.".into()))
+}
+
+/// `PUT /api/agent`: an admin chooses the agent's model, how hard it thinks, what it may do on its own and who approves
+/// what it asks.
+pub async fn edit(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Json(form): Json<EditAgent>,
+) -> ApiResult<Json<AgentSetup>> {
+    if !me.is_admin {
+        return Err(ApiError::Forbidden("Only an admin sees and sets the agent.".into()));
+    }
+    choose(&state, form.model.as_deref(), form.effort.as_deref(), form.permissions.as_deref()).await?;
+    if let Some(approvals) = form.approvals.as_deref() {
+        crate::approvals::choose(&state, approvals).await?;
+    }
+    setup(&state).await?.map(Json).ok_or_else(|| ApiError::NotFound("There is no agent in this workspace.".into()))
+}
+
+fn kind_name(backend: &Backend) -> &'static str {
+    match backend {
+        Backend::ClaudeCode { .. } => "Claude Code",
+        Backend::Anthropic { .. } => "the Claude API",
+        Backend::OpenAi { .. } => "an OpenAI-compatible API",
+    }
+}
+
+/// Whether a message asks for the agent: any message in a direct conversation with it, or a mention of `@username` in
+/// a channel. A mention in a direct conversation between people does not reach it: it cannot read or answer there.
+fn addressed(body: &str, channel: &Channel, agent: Id, username: &str) -> bool {
+    match channel.kind {
+        ChannelKind::Direct => return channel.members.contains(&agent),
+        ChannelKind::Channel => {}
+    }
+    mentions(body, username)
+}
+
+/// Whether `body` mentions `username`: `@` and the whole handle (letters, digits, `.`, `_`, `-`, without a final `.`),
+/// as the client marks them, so `@claude.smith` is someone else, and `me@claude.ai` is no mention at all.
+pub fn mentions(body: &str, username: &str) -> bool {
+    let lower = body.to_lowercase();
+    lower.match_indices('@').any(|(at, _)| {
+        let before_ok = lower[..at].chars().last().is_none_or(|c| !c.is_alphanumeric());
+        let after = &lower[at + 1..];
+        let len = after.find(|c: char| !(c.is_ascii_alphanumeric() || "._-".contains(c))).unwrap_or(after.len());
+        before_ok && after[..len].trim_end_matches('.') == username
+    })
+}
+
+/// Makes sure the configured agent is in the workspace, and that everyone has a direct conversation with it. Returns
+/// whether it is.
+pub async fn ensure(state: &AppState) -> bool {
+    if !join_space(state).await {
+        return false;
+    }
+    let people = match crate::auth::all_users(&state.db).await {
+        Ok(users) => users.into_iter().filter(|u| !u.is_agent).collect::<Vec<_>>(),
+        Err(e) => {
+            tracing::error!("Could not list the people for the agent's conversations: {e}");
+            return true;
+        }
+    };
+    for person in people {
+        open_direct_with(state, person.id).await;
+    }
+    true
+}
+
+/// Opens the direct conversation between the agent and `user_id`, if there is an agent and it is not open yet, so
+/// Claude is in everyone's sidebar.
+pub async fn open_direct_with(state: &AppState, user_id: Id) {
+    let Some(config) = configured() else { return };
+    let Ok(Some((agent, _))) = user_where(&state.db, "username = ?1 AND is_agent = 1", config.username.as_str()).await else {
+        return;
+    };
+    let _gate = state.writes.lock().await;
+    match crate::chat::direct_between(state, user_id, agent.id).await {
+        Ok((_, true)) => tracing::info!("Opened {}'s conversation with user {user_id}", agent.display_name),
+        Ok((_, false)) => {}
+        Err(e) => tracing::error!("Could not open the agent's conversation with user {user_id}: {e}"),
+    }
+}
+
+/// Called after every message posted by a person: if it asks for the agent, the agent answers in the background.
+pub fn consider(state: &AppState, channel: &Channel, message: &Message, author: &User) {
+    // Without a configuration (removed since the agent joined), it stays quiet rather than answer with errors.
+    if configured().is_none() || author.is_agent {
+        return;
+    }
+    let (state, channel, message) = (state.clone(), channel.clone(), message.clone());
+    tokio::spawn(async move {
+        let Some(config) = configured_in(&state.db).await else { return };
+        let Ok(Some((agent, _))) = user_where(&state.db, "username = ?1 AND is_agent = 1", config.username.as_str()).await
+        else {
+            return;
+        };
+        if !addressed(&message.body, &channel, agent.id, &config.username) {
+            return;
+        }
+        // Mentioned in a channel it is not in: the mention invites it.
+        let channel = match crate::chat::add_member(&state, channel, agent.id).await {
+            Ok(channel) => channel,
+            Err(e) => {
+                tracing::error!("Could not bring the agent into channel: {e}");
+                return;
+            }
+        };
+        let message = with_transcripts(&state, message).await;
+        // In a channel the answer goes into the message's thread; in a direct conversation, it follows the message.
+        let thread_root = match channel.kind {
+            ChannelKind::Channel => Some(message.thread_root.unwrap_or(message.id)),
+            ChannelKind::Direct => message.thread_root,
+        };
+        let place = (channel.id, thread_root);
+        let thinking = |active| Event::Thinking { channel_id: place.0, thread_root: place.1, user_id: agent.id, active };
+        state.live.send(crate::chat::audience(&channel), thinking(true));
+        // It works in the workspace if it can (from a channel or a direct conversation alike); otherwise it talks.
+        let unable = crate::work::unable(&state, &config).await;
+        let worked = match &unable {
+            None => {
+                // Its members see how the work goes, and the one who asked (or an admin) may stop it.
+                let job = crate::jobs::Job::begin(&state, &channel, place, agent.id, message.author_id);
+                Some(crate::work::work(&state, &config, &agent, &channel, &message, &job, None).await)
+            }
+            Some(_) => None,
+        };
+        let body = match worked {
+            Some(Ok(done)) if done.changes.is_empty() => fit(done.answer),
+            Some(Ok(done)) => fit(format!("{}\n\n_{}_", done.answer, done.changes.join(" "))),
+            Some(Err(problem)) => {
+                tracing::warn!("The agent could not work on message {}: {problem}", message.id);
+                format!("I couldn't do it just now ({problem}).")
+            }
+            None => match answer(&state, &config, &channel, &message, unable.as_deref()).await {
+                Ok(text) => fit(text),
+                Err(problem) => {
+                    tracing::warn!("The agent could not answer message {}: {problem}", message.id);
+                    format!("I couldn't answer just now ({problem}).")
+                }
+            },
+        };
+        let form = NewMessage { body, thread_root, attachments: Vec::new(), anchor: None };
+        // An answer to a comment on a line of a pull request's changes stays on that line.
+        let anchor = message.anchor.clone().filter(|_| thread_root.is_some());
+        if let Err(e) = crate::chat::post_anchored(&state, channel.id, &agent, form, anchor).await {
+            tracing::error!("Could not post the agent's answer: {e}");
+        }
+        state.live.send(crate::chat::audience(&channel), thinking(false));
+    });
+}
+
+/// Scheduled work: the agent looks in on channels on its own every so often (`POLYBIUS_AGENT_SCHEDULE`: entries
+/// `CHANNEL:MINUTES`, separated by commas, at least 5 minutes), each in a thread of its own there that goes on from one
+/// time to the next (one continuing session), with the rights of the workspace's first admin, who set it up. It says
+/// something only when something needs a person; a quiet look posts nothing.
+pub fn schedule(state: &AppState) {
+    let Ok(spec) = std::env::var("POLYBIUS_AGENT_SCHEDULE") else { return };
+    for entry in spec.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        let Some((name, minutes)) = entry.split_once(':') else {
+            tracing::warn!("The agent's schedule entry {entry} is not CHANNEL:MINUTES");
+            continue;
+        };
+        let Some(minutes) = minutes.trim().parse::<u64>().ok().filter(|m| *m >= 5) else {
+            tracing::warn!("The agent's schedule entry {entry} needs at least 5 minutes");
+            continue;
+        };
+        let (state, name) = (state.clone(), name.trim().trim_start_matches('#').to_owned());
+        tracing::info!("The agent looks in on #{name} every {minutes} minutes");
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(std::time::Duration::from_secs(minutes * 60));
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // (The first look comes one period after the start, not at every restart.)
+            every.tick().await;
+            loop {
+                every.tick().await;
+                if let Err(problem) = look_in(&state, &name, minutes).await {
+                    tracing::warn!("The agent's scheduled look at #{name} failed: {problem}");
+                }
+            }
+        });
+    }
+}
+
+/// One scheduled look at a channel (see `schedule`).
+async fn look_in(state: &AppState, name: &str, minutes: u64) -> Result<(), String> {
+    let config = configured_in(&state.db).await.ok_or("there is no agent")?;
+    if let Some(problem) = crate::work::unable(state, &config).await {
+        return Err(problem);
+    }
+    let said = |e: ApiError| e.to_string();
+    let (agent, _) = user_where(&state.db, "username = ?1 AND is_agent = 1", config.username.as_str())
+        .await
+        .map_err(said)?
+        .ok_or("the agent has no account")?;
+    let (admin, _) = user_where(&state.db, "is_admin = ?1 AND is_agent = 0 ORDER BY id LIMIT 1", 1)
+        .await
+        .map_err(said)?
+        .ok_or("the workspace has no admin")?;
+    let channel = crate::chat::all_channels(&state.db)
+        .await
+        .map_err(said)?
+        .into_iter()
+        .find(|c| c.name == name)
+        .ok_or_else(|| format!("there is no channel #{name}"))?;
+    let channel = crate::chat::add_member(state, channel, agent.id).await.map_err(said)?;
+    // Its thread there, made the first time (and again if it was deleted).
+    let key = format!("agent_schedule_thread_{}", channel.id);
+    let kept = crate::db::setting(&state.db, &key).await.map_err(said)?.and_then(|id| id.parse::<Id>().ok());
+    let root = match kept {
+        Some(id) if crate::chat::message_by_id(&state.db, id).await.map_err(said)?.is_some() => id,
+        _ => {
+            let body = format!(
+                "Every {minutes} minutes I look in on #{name} here, on my own, and say something when something needs \
+                 a person."
+            );
+            let form = NewMessage { body, thread_root: None, attachments: Vec::new(), anchor: None };
+            let (root, _) = crate::chat::post_anchored(state, channel.id, &agent, form, None).await.map_err(said)?;
+            crate::db::set_setting(&state.db, &key, Some(&root.id.to_string())).await.map_err(said)?;
+            root.id
+        }
+    };
+    // The look goes on from the thread's newest message, in the admin's name (whose rights it has).
+    let thread = crate::chat::thread_messages(&state.db, root).await.map_err(said)?;
+    let mut message = thread.last().cloned().ok_or("the thread is empty")?;
+    message.author_id = admin.id;
+    let standing = format!(
+        "No one has written: this is your scheduled look at #{name}, every {minutes} minutes, set up by the workspace's \
+         admin {admin}. Do what the workspace's {instructions} says to do on these looks for this channel: follow what \
+         is under way and act on what is due. If nothing needs a person, answer only the word quiet; otherwise say \
+         briefly what they should know or decide.",
+        admin = admin.display_name,
+        instructions = crate::work::INSTRUCTIONS
+    );
+    let place = (channel.id, Some(root));
+    let job = crate::jobs::Job::begin(state, &channel, place, agent.id, admin.id);
+    let thinking = |active| Event::Thinking { channel_id: place.0, thread_root: place.1, user_id: agent.id, active };
+    state.live.send(crate::chat::audience(&channel), thinking(true));
+    let done = crate::work::work(state, &config, &agent, &channel, &message, &job, Some(&standing)).await;
+    // (Its members' progress line goes away even when the look was quiet and nothing is posted.)
+    state.live.send(crate::chat::audience(&channel), thinking(false));
+    let done = done?;
+    let quiet = done.answer.trim().trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case("quiet");
+    if quiet && done.changes.is_empty() {
+        return Ok(());
+    }
+    let body = if done.changes.is_empty() { done.answer } else { format!("{}\n\n_{}_", done.answer, done.changes.join(" ")) };
+    let form = NewMessage { body: fit(body), thread_root: Some(root), attachments: Vec::new(), anchor: None };
+    crate::chat::post_anchored(state, channel.id, &agent, form, None).await.map_err(said)?;
+    Ok(())
+}
+
+/// The message once its voice recordings are transcribed, when a transcription command is configured (it runs in the
+/// background after the upload); after two minutes the agent reads it as it is.
+async fn with_transcripts(state: &AppState, message: Message) -> Message {
+    let waiting = |m: &Message| {
+        m.attachments.iter().any(|a| a.kind == polybius_protocol::AttachmentKind::Voice && a.transcript.is_none())
+    };
+    if !waiting(&message) || std::env::var("POLYBIUS_TRANSCRIBE").is_err() {
+        return message;
+    }
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        match crate::chat::message_by_id(&state.db, message.id).await {
+            Ok(Some(fresh)) if !waiting(&fresh) => return fresh,
+            Ok(Some(_)) => {}
+            _ => break,
+        }
+    }
+    message
+}
+
+/// An answer cut to what a message holds, saying so, rather than refused.
+fn fit(text: String) -> String {
+    const NOTE: &str = "\n\n(My answer was longer than a message holds, so it stops here.)";
+    if text.chars().count() <= crate::chat::MAX_BODY {
+        return text;
+    }
+    let kept: String = text.chars().take(crate::chat::MAX_BODY - NOTE.chars().count()).collect();
+    format!("{kept}{NOTE}")
+}
+
+/// The conversation as the agent reads it: the thread, or the channel's recent messages.
+async fn transcript(state: &AppState, channel: &Channel, message: &Message) -> Result<String, String> {
+    transcript_since(state, channel, message, None, None).await.map(|(text, _)| text)
+}
+
+/// The conversation as the agent reads it (the thread, or the channel's recent messages), only what came after the
+/// message `after` if given, up to the request, and the newest message in it. With an `inbox` (to work), the files
+/// attached to them are given to the agent there, and it is told where.
+pub async fn transcript_since(
+    state: &AppState,
+    channel: &Channel,
+    message: &Message,
+    after: Option<Id>,
+    inbox: Option<&mut crate::inbox::Inbox>,
+) -> Result<(String, Id), String> {
+    let users = crate::auth::all_users(&state.db).await.map_err(|e| e.to_string())?;
+    let name = |id: Id| users.iter().find(|u| u.id == id).map_or("Someone".to_owned(), |u| u.display_name.clone());
+    let mut messages = match message.thread_root {
+        Some(root) => crate::chat::thread_messages(&state.db, root).await.map_err(|e| e.to_string())?,
+        None => crate::chat::recent_messages(&state.db, channel.id, CONTEXT_MESSAGES).await.map_err(|e| e.to_string())?,
+    };
+    // Up to the request itself: what came after it is the next piece of work's, read then (a request waiting its turn
+    // must not act on a later message, someone else's maybe, with this asker's rights).
+    messages.retain(|m| after.is_none_or(|after| m.id > after) && m.id <= message.id);
+    let newest = message.id;
+    let inbox = inbox.map(|inbox| {
+        *inbox = crate::inbox::Inbox::plan(&state.data, &messages);
+        &*inbox
+    });
+    let mut out = String::new();
+    for m in messages {
+        let seconds = m.created_at / 1000;
+        let clock = format!("{:02}:{:02} UTC", (seconds / 3600) % 24, (seconds / 60) % 60);
+        out.push_str(&format!("{} ({clock}):", name(m.author_id)));
+        if let Some(anchor) = &m.anchor {
+            out.push_str(&quoted(anchor));
+        }
+        if !m.body.trim().is_empty() {
+            out.push(' ');
+            out.push_str(m.body.trim());
+        }
+        for a in &m.attachments {
+            match (&a.kind, &a.transcript) {
+                (polybius_protocol::AttachmentKind::Voice, Some(t)) if !t.is_empty() => {
+                    out.push_str(&format!(" [voice message: {t}]"));
+                }
+                (polybius_protocol::AttachmentKind::Voice, _) => out.push_str(" [voice message, no transcript]"),
+                _ => out.push_str(&crate::inbox::said(inbox, a)),
+            }
+        }
+        out.push('\n');
+    }
+    Ok((out, newest))
+}
+
+/// What a comment on a line of a pull request's changes is about, as the agent reads it: the file, the line, and the
+/// lines of the patch it quotes.
+fn quoted(anchor: &polybius_protocol::LineAnchor) -> String {
+    let side = match anchor.side {
+        polybius_protocol::Side::Old => " (as it was before the changes)",
+        polybius_protocol::Side::New => "",
+    };
+    // The fence is longer than any run of backticks in the lines (a Markdown file's own fences, say).
+    let longest =
+        anchor.excerpt.iter().map(|line| line.text.split(|c| c != '`').map(str::len).max().unwrap_or(0)).max().unwrap_or(0);
+    let fence = "`".repeat(longest.max(2) + 1);
+    let mut out = format!(" [commenting on line {} of {}{side}:\n{fence}diff\n", anchor.line, anchor.path);
+    for line in &anchor.excerpt {
+        let mark = match line.kind {
+            polybius_protocol::LineKind::Kept => ' ',
+            polybius_protocol::LineKind::Added => '+',
+            polybius_protocol::LineKind::Removed => '-',
+        };
+        out.push(mark);
+        out.push_str(&line.text);
+        out.push('\n');
+    }
+    out.push_str(&fence);
+    out.push(']');
+    out
+}
+
+/// What the agent is told about itself and the room, when it talks (`unable`: why it cannot work in a repository).
+fn system_prompt(agent: &Agent, unable: Option<&str>) -> String {
+    let limits = match unable {
+        Some(reason) => format!(
+            "Here you cannot change files, run anything on the server or browse the web, because {reason}; say so \
+             when asked to, rather than pretending."
+        ),
+        None => "You cannot change files, run anything on the server or browse the web here; say so when asked to, \
+                 rather than pretending."
+            .to_owned(),
+    };
+    let base = format!(
+        "You are {name}, a member of this team's workspace in Polybius, the team's own app for conversations, notes \
+         and whiteboards. People mention you as @{username} in channels, where you answer in the message's thread, or \
+         write to you directly. You see the conversation as a transcript: each message starts with its author's name and \
+         the time; voice messages appear with their transcripts, and a comment on a line of a pull request's changes with \
+         the lines it quotes. Answer the latest message addressed to you, in the \
+         language it is written in, briefly and plainly, as a helpful colleague would in a team chat; use Markdown only \
+         when it helps (lists, code).",
+        name = agent.name,
+        username = agent.username,
+    );
+    format!("{base} {limits}")
+}
+
+/// Asks the agent for its answer to `message`.
+async fn answer(
+    state: &AppState,
+    agent: &Agent,
+    channel: &Channel,
+    message: &Message,
+    unable: Option<&str>,
+) -> Result<String, String> {
+    let place = match channel.kind {
+        ChannelKind::Channel => format!("the channel #{}", channel.name),
+        ChannelKind::Direct => "a direct conversation with you".to_owned(),
+    };
+    let conversation = transcript(state, channel, message).await?;
+    let prompt = format!(
+        "This is {place}. The conversation so far, oldest first:\n\n{conversation}\nAnswer the last message addressed to you."
+    );
+    let system = system_prompt(agent, unable);
+    let text = match &agent.backend {
+        Backend::ClaudeCode { bin, model, effort } => {
+            // Claude Code reads the file named by `@path` in its prompt, so no `@` from the chat reaches it as typed: a
+            // fullwidth ＠ still reads as a mention to the model and never names a file.
+            let prompt = prompt.replace('@', "\u{FF20}");
+            let workdir = std::env::temp_dir().join("polybius-agent");
+            claude_code(bin, model.as_deref(), effort.as_deref(), &system, &prompt, &workdir).await?
+        }
+        Backend::Anthropic { key, model, effort } => anthropic(key, model, effort.as_deref(), &system, &prompt).await?,
+        Backend::OpenAi { url, key, model } => openai(url, key.as_deref(), model, &system, &prompt).await?,
+    };
+    let text = text.trim().to_owned();
+    if text.is_empty() { Err("the answer was empty".to_owned()) } else { Ok(text) }
+}
+
+/// Claude Code, headless (`claude -p`): no tools, no MCP servers, nothing kept between answers. It runs in an empty
+/// folder of its own outside any checkout (so no project's settings or instructions apply), on the account it is signed
+/// in with: an API key in the server's environment is not passed on, so it never bills that instead.
+async fn claude_code(
+    bin: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+    system: &str,
+    prompt: &str,
+    workdir: &std::path::Path,
+) -> Result<String, String> {
+    tokio::fs::create_dir_all(workdir).await.map_err(|e| format!("could not prepare the agent's folder: {e}"))?;
+    let mut command = tokio::process::Command::new(bin);
+    command
+        .args(["-p", "--output-format", "json", "--tools", "", "--strict-mcp-config", "--no-session-persistence"])
+        .args(["--setting-sources", "project", "--system-prompt", system])
+        .current_dir(workdir)
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("ANTHROPIC_AUTH_TOKEN")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(model) = model {
+        command.args(["--model", model]);
+    }
+    if let Some(effort) = effort {
+        command.args(["--effort", effort]);
+    }
+    let mut child = command.spawn().map_err(|e| format!("Claude Code could not be started ({bin}): {e}"))?;
+    // Fed while its output is read, so a long conversation and a chatty process never wait on each other; if it exits
+    // early (an error), the write fails quietly and its own message is what is reported.
+    if let Some(mut stdin) = child.stdin.take() {
+        let bytes = prompt.as_bytes().to_vec();
+        tokio::spawn(async move {
+            let _ = stdin.write_all(&bytes).await;
+        });
+    }
+    let output = tokio::time::timeout(ANSWER_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| "Claude Code took too long".to_owned())?
+        .map_err(|e| format!("Claude Code failed: {e}"))?;
+    let parsed: Option<Value> = serde_json::from_slice(&output.stdout).ok();
+    match parsed {
+        Some(result) if result["is_error"] != true && output.status.success() => {
+            Ok(result["result"].as_str().unwrap_or_default().to_owned())
+        }
+        Some(result) => Err(format!("Claude Code answered with an error: {}", result["result"].as_str().unwrap_or("unknown"))),
+        None => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            Err(format!("Claude Code failed: {}", stderr.lines().last().unwrap_or("no output")))
+        }
+    }
+}
+
+/// The Claude API (Messages), with the server-side refusal fallback.
+async fn anthropic(key: &str, model: &str, effort: Option<&str>, system: &str, prompt: &str) -> Result<String, String> {
+    let mut request = json!({
+        "model": model,
+        "max_tokens": 16000,
+        "system": system,
+        // If a safety classifier declines, the API retries on the model suited to that kind of refusal.
+        "fallbacks": "default",
+        "messages": [{ "role": "user", "content": prompt }],
+    });
+    // Only when configured: not every model takes an effort, and the default model's own default is medium.
+    if let Some(effort) = effort {
+        request["output_config"] = json!({ "effort": effort });
+    }
+    let response = reqwest::Client::new()
+        .post(ANTHROPIC_URL)
+        .header("x-api-key", key)
+        .header("anthropic-version", ANTHROPIC_VERSION)
+        .header("anthropic-beta", "server-side-fallback-2026-07-01")
+        .json(&request)
+        .timeout(ANSWER_TIMEOUT)
+        .send()
+        .await
+        .map_err(|e| format!("the Claude API could not be reached: {e}"))?;
+    let status = response.status();
+    let body: Value = response.json().await.map_err(|_| format!("the Claude API answered {status}"))?;
+    if !status.is_success() {
+        let detail = body["error"]["message"].as_str().unwrap_or("unknown error");
+        return Err(format!("the Claude API answered {status}: {detail}"));
+    }
+    if body["stop_reason"] == "refusal" {
+        return Ok("I can't help with that one.".to_owned());
+    }
+    let text: Vec<&str> = body["content"]
+        .as_array()
+        .map(|blocks| blocks.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect())
+        .unwrap_or_default();
+    Ok(text.join("\n\n"))
+}
+
+/// A server speaking the OpenAI chat completions API (another provider, or a self-hosted model).
+async fn openai(url: &str, key: Option<&str>, model: &str, system: &str, prompt: &str) -> Result<String, String> {
+    let request = json!({
+        "model": model,
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": prompt },
+        ],
+    });
+    let mut call = reqwest::Client::new().post(format!("{url}/chat/completions")).json(&request).timeout(ANSWER_TIMEOUT);
+    if let Some(key) = key {
+        call = call.bearer_auth(key);
+    }
+    let response = call.send().await.map_err(|e| format!("the agent's API could not be reached: {e}"))?;
+    let status = response.status();
+    let body: Value = response.json().await.map_err(|_| format!("the agent's API answered {status}"))?;
+    if !status.is_success() {
+        let detail = body["error"]["message"].as_str().unwrap_or("unknown error");
+        return Err(format!("the agent's API answered {status}: {detail}"));
+    }
+    Ok(body["choices"][0]["message"]["content"].as_str().unwrap_or_default().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use polybius_protocol::ChannelKind;
+
+    fn channel(kind: ChannelKind, members: Vec<Id>) -> Channel {
+        Channel {
+            id: 1,
+            kind,
+            name: "General".into(),
+            topic: String::new(),
+            members,
+            last_message_id: None,
+            icon: None,
+            has_folder: false,
+            created_by: 1,
+            repository: None,
+        }
+    }
+
+    #[test]
+    fn quoted_lines_keep_their_fence() {
+        use polybius_protocol::{LineAnchor, LineKind, PatchLine, Side};
+        let line = |kind, text: &str| PatchLine { kind, old: None, new: Some(1), text: text.into() };
+        let anchor = LineAnchor {
+            pull_id: 1,
+            path: "README.md".into(),
+            side: Side::New,
+            line: 2,
+            commit: "a".repeat(40),
+            excerpt: vec![line(LineKind::Kept, "Run:"), line(LineKind::Added, "````sh")],
+        };
+        let text = quoted(&anchor);
+        assert!(text.contains("line 2 of README.md:\n`````diff\n Run:\n+````sh\n`````]"), "{text}");
+    }
+
+    #[test]
+    fn long_answers_fit_in_a_message() {
+        let long = "a".repeat(crate::chat::MAX_BODY + 500);
+        let fitted = fit(long);
+        assert_eq!(fitted.chars().count(), crate::chat::MAX_BODY);
+        assert!(fitted.ends_with("stops here.)"));
+        assert_eq!(fit("short".into()), "short");
+    }
+
+    #[test]
+    fn mentions_and_directs() {
+        let general = channel(ChannelKind::Channel, vec![1, 2]);
+        assert!(addressed("hey @claude, help", &general, 9, "claude"));
+        assert!(addressed("@Claude?", &general, 9, "claude"));
+        assert!(!addressed("mail me at me@claude.ai", &general, 9, "claude"));
+        assert!(!addressed("@claudette hi", &general, 9, "claude"));
+        assert!(!addressed("@claude.smith can you review it?", &general, 9, "claude"));
+        assert!(addressed("thanks @claude.", &general, 9, "claude"));
+        assert!(!addressed("hello", &general, 9, "claude"));
+        assert!(addressed("ask @aria", &general, 9, "aria"));
+        assert!(addressed("hello", &channel(ChannelKind::Direct, vec![1, 9]), 9, "claude"));
+        // A direct conversation between people never reaches it, mention or not.
+        assert!(!addressed("@claude what do you think?", &channel(ChannelKind::Direct, vec![1, 2]), 9, "claude"));
+    }
+
+    fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| (*v).to_owned())
+    }
+
+    #[test]
+    fn configuration() {
+        assert_eq!(configured_from(env(&[])), None);
+        let code = configured_from(env(&[("POLYBIUS_AGENT", "claude-code")])).unwrap();
+        assert_eq!(code.backend, Backend::ClaudeCode { bin: "claude".into(), model: None, effort: None });
+        assert_eq!((code.username.as_str(), code.name.as_str()), ("claude", "Claude"));
+        // A key alone means the Claude API, as before agents were pluggable.
+        let api = configured_from(env(&[("ANTHROPIC_API_KEY", "k")])).unwrap();
+        assert!(matches!(api.backend, Backend::Anthropic { ref model, .. } if model == "claude-opus-5-5"));
+        // An OpenAI-compatible server needs its address and a model; it may have its own handle and name.
+        assert_eq!(configured_from(env(&[("POLYBIUS_AGENT", "openai"), ("POLYBIUS_AGENT_URL", "http://x/v1")])), None);
+        let local = configured_from(env(&[
+            ("POLYBIUS_AGENT", "openai"),
+            ("POLYBIUS_AGENT_URL", "http://127.0.0.1:8000/v1/"),
+            ("POLYBIUS_AGENT_MODEL", "qwen"),
+            ("POLYBIUS_AGENT_USERNAME", "Aria"),
+            ("POLYBIUS_AGENT_NAME", "Aria"),
+        ]))
+        .unwrap();
+        assert_eq!(local.backend, Backend::OpenAi { url: "http://127.0.0.1:8000/v1".into(), key: None, model: "qwen".into() });
+        assert_eq!(local.username, "aria");
+        assert_eq!(configured_from(env(&[("POLYBIUS_AGENT", "something-else")])), None);
+    }
+}

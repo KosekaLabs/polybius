@@ -1,0 +1,79 @@
+[package]
+name = "polybius-web"
+description = "The Polybius web client: a Sycamore app compiled to WebAssembly, styled with Tailwind, installable as a PWA."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+futures-channel = "0.3.31"
+futures-util = { version = "0.3.34", features = ["sink"] }
+gloo-net = { version = "0.7.0", default-features = false, features = [
+  "http",
+  "json",
+  "websocket",
+] }
+gloo-timers = { version = "0.4.0", features = ["futures"] }
+js-sys = "0.3.107"
+polybius-protocol = { workspace = true }
+pulldown-cmark = { version = "0.13.6", default-features = false, features = [
+  "html",
+] }
+serde.workspace = true
+serde_json = "1.0.154"
+sycamore = "0.9"
+wasm-bindgen = "0.2.130"
+wasm-bindgen-futures = "0.4.80"
+web-sys = { version = "0.3.107", features = [
+  "Window",
+  "Document",
+  "Element",
+  "HtmlElement",
+  "Storage",
+  "MediaQueryList",
+  "Navigator",
+  "ServiceWorkerContainer",
+  "Location",
+  "History",
+  "UrlSearchParams",
+  "SubmitEvent",
+  "KeyboardEvent",
+  "FocusEvent",
+  "HtmlInputElement",
+  "HtmlTextAreaElement",
+  "HtmlScriptElement",
+  "HtmlHeadElement",
+  "HtmlAudioElement",
+  "HtmlMediaElement",
+  "MouseEvent",
+  "Event",
+  "EventTarget",
+  "CustomEvent",
+  "CustomEventInit",
+  "Blob",
+  "BlobPropertyBag",
+  "BlobEvent",
+  "File",
+  "FileList",
+  "MediaDevices",
+  "MediaStream",
+  "MediaStreamConstraints",
+  "MediaStreamTrack",
+  "MediaRecorder",
+  "CssStyleDeclaration",
+  "RequestInit",
+  "Headers",
+  "VisibilityState",
+  "MessageEvent",
+  "Url",
+  "HtmlCanvasElement",
+  "CanvasRenderingContext2d",
+  "HtmlImageElement",
+  "DomTokenList",
+  "ScrollIntoViewOptions",
+  "ScrollLogicalPosition",
+  "ScrollBehavior",
+] }

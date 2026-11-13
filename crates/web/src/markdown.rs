@@ -1,0 +1,547 @@
+//! Markdown, rendered to HTML for messages, notes and a repository's documents. Raw HTML in the source is shown as text,
+//! never run (in a repository's document, only its text and its relative images are kept, as GitHub-style READMEs are
+//! full of it); links keep only safe schemes; `@username` mentions of people in the workspace are marked; in notes,
+//! `[[wiki links]]` open other notes of the folder and relative images come from it; in a repository's document,
+//! relative links open in the repository and relative images come from it.
+
+use pulldown_cmark::{CowStr, Event, LinkType, Options, Parser, Tag, TagEnd, TextMergeStream, html};
+
+/// Where a note lives, to resolve its links and images; `None` for a message.
+pub struct NoteContext<'a> {
+    pub channel_id: i64,
+    /// The note's own path, `folder/Note.md`.
+    pub path: &'a str,
+}
+
+/// Where a repository's document is (a README, say), to resolve its relative links and images.
+pub struct RepoContext<'a> {
+    pub channel_id: i64,
+    /// The branch, tag or commit shown.
+    pub rev: &'a str,
+    /// The folder the document is in (empty at the top).
+    pub folder: &'a str,
+}
+
+/// What a rendering is for.
+#[derive(Clone, Copy)]
+enum Context<'a> {
+    Message,
+    Note(&'a NoteContext<'a>),
+    Repo(&'a RepoContext<'a>),
+}
+
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Percent-encodes a path for a query string.
+pub fn encode(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.~/".contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Whether a link target is safe to follow: web and mail links, or a relative path.
+fn safe_url(url: &str) -> bool {
+    let lower = url.trim().to_lowercase();
+    match lower.split_once(':') {
+        Some((scheme, _)) if !scheme.contains('/') => matches!(scheme, "http" | "https" | "mailto"),
+        _ => true,
+    }
+}
+
+/// The folder a note is in (`a/b` for `a/b/Note.md`, empty at the top).
+fn folder_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+/// A path relative to the note's folder, made relative to the project folder (`..` handled).
+fn resolve(base_folder: &str, target: &str) -> String {
+    let mut parts: Vec<&str> =
+        if target.starts_with('/') { Vec::new() } else { base_folder.split('/').filter(|p| !p.is_empty()).collect() };
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    parts.join("/")
+}
+
+/// Splits text on `@username` mentions of known people, marking them.
+fn mentions(text: &str, usernames: &[String], out: &mut Vec<Event<'static>>) {
+    let mut rest = text;
+    let mut plain = String::new();
+    while let Some(at) = rest.find('@') {
+        let before_ok = at == 0 || !rest[..at].chars().last().is_some_and(|c| c.is_alphanumeric());
+        let after = &rest[at + 1..];
+        let len = after.find(|c: char| !(c.is_ascii_alphanumeric() || "._-".contains(c))).unwrap_or(after.len());
+        let name = after[..len].trim_end_matches('.');
+        if before_ok && !name.is_empty() && usernames.iter().any(|u| u.eq_ignore_ascii_case(name)) {
+            plain.push_str(&rest[..at]);
+            if !plain.is_empty() {
+                out.push(Event::Text(CowStr::from(std::mem::take(&mut plain))));
+            }
+            out.push(Event::InlineHtml(CowStr::from(format!(r#"<span class="mention">@{}</span>"#, escape(name)))));
+            rest = &after[name.len()..];
+        } else {
+            plain.push_str(&rest[..=at]);
+            rest = after;
+        }
+    }
+    plain.push_str(rest);
+    if !plain.is_empty() {
+        out.push(Event::Text(CowStr::from(plain)));
+    }
+}
+
+/// Where a bare web address in `text` ends: at a space, and without the punctuation that usually follows one (a final
+/// full stop, comma or closing bracket that has no opening one in the address).
+fn url_end(text: &str) -> usize {
+    let mut end = text.find(char::is_whitespace).unwrap_or(text.len());
+    while end > 0 {
+        let last = text[..end].chars().last().unwrap_or(' ');
+        let unbalanced_close = last == ')' && text[..end].matches('(').count() < text[..end].matches(')').count();
+        if ".,;:!?'\"".contains(last) || unbalanced_close {
+            end -= last.len_utf8();
+        } else {
+            break;
+        }
+    }
+    end
+}
+
+/// Splits text on bare web addresses (`https://…`), making them links; the rest goes on to the mentions.
+fn autolinks(text: &str, usernames: &[String], out: &mut Vec<Event<'static>>) {
+    let mut rest = text;
+    loop {
+        let start = ["https://", "http://"].iter().filter_map(|scheme| rest.find(scheme)).min();
+        let Some(start) = start else { break };
+        let len = url_end(&rest[start..]);
+        if len <= "https://".len() {
+            mentions(&rest[..start + len.max(1)], usernames, out);
+            rest = &rest[start + len.max(1)..];
+            continue;
+        }
+        mentions(&rest[..start], usernames, out);
+        let url = rest[start..start + len].to_owned();
+        out.push(Event::Start(Tag::Link {
+            link_type: LinkType::Autolink,
+            dest_url: CowStr::from(url.clone()),
+            title: CowStr::from(""),
+            id: CowStr::from(""),
+        }));
+        out.push(Event::Text(CowStr::from(url)));
+        out.push(Event::End(TagEnd::Link));
+        rest = &rest[start + len..];
+    }
+    mentions(rest, usernames, out);
+}
+
+/// A repository's file, as the browser asks for it.
+fn repo_file(repo: &RepoContext, path: &str) -> String {
+    format!("/api/channels/{}/repository/blob?rev={}&path={}", repo.channel_id, encode(repo.rev), encode(path))
+}
+
+/// An attribute's value in an HTML tag's text (`img src="x" alt='y'`), if it has it.
+fn attribute(tag: &str, name: &str) -> Option<String> {
+    // ASCII lowercase keeps every byte where it was, so positions in one are positions in the other.
+    let lower = tag.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(found) = lower[from..].find(name) {
+        let at = from + found;
+        from = at + name.len();
+        let separated = at > 0 && lower.as_bytes()[at - 1].is_ascii_whitespace();
+        let after = lower[from..].trim_start();
+        if !separated || !after.starts_with('=') {
+            continue;
+        }
+        let value = tag[tag.len() - after.len() + 1..].trim_start();
+        let (quote, body) = match value.chars().next() {
+            Some(q @ ('"' | '\'')) => (Some(q), &value[1..]),
+            _ => (None, value),
+        };
+        let end = match quote {
+            Some(q) => body.find(q),
+            None => body.find(|c: char| c.is_whitespace() || c == '/'),
+        }
+        .unwrap_or(body.len());
+        return Some(body[..end].to_owned());
+    }
+    None
+}
+
+/// The few entities raw HTML in a README uses, as their characters.
+fn entities(text: &str) -> String {
+    text.replace("&nbsp;", "\u{a0}").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&")
+}
+
+/// A path as written in a link (`User%20Guide.md`), as the file is named (`User Guide.md`).
+fn decoded(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%'
+            && let (Some(Some(high)), Some(Some(low))) = (bytes.get(i + 1).map(|b| hex(*b)), bytes.get(i + 2).map(|b| hex(*b)))
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            out.push((high * 16 + low) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A relative path in a repository's document, as the repository names it: without its query or fragment
+/// (`?raw=true`, `#readme`), percent-escapes read, resolved from the document's folder.
+fn repo_path(repo: &RepoContext, target: &str) -> String {
+    resolve(repo.folder, &decoded(target.split(['?', '#']).next().unwrap_or_default()))
+}
+
+/// The tags that make a new line where they are dropped.
+const BLOCK_TAGS: &[&str] = &[
+    "address",
+    "article",
+    "aside",
+    "blockquote",
+    "br",
+    "center",
+    "dd",
+    "details",
+    "div",
+    "dl",
+    "dt",
+    "figcaption",
+    "figure",
+    "footer",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "hr",
+    "li",
+    "nav",
+    "ol",
+    "p",
+    "picture",
+    "pre",
+    "section",
+    "summary",
+    "table",
+    "td",
+    "th",
+    "tr",
+    "ul",
+];
+
+/// Raw HTML in a repository's document (a whole HTML block, or one inline tag): its text, its images that come from
+/// the repository, and a line break where a block's tag was; no tag of it is kept, nor what comments, scripts and
+/// styles hold.
+fn html_text(raw: &str, repo: &RepoContext, inline: bool, out: &mut Vec<Event<'static>>) {
+    let first = out.len();
+    // Whether the last thing written is a break (or nothing yet, in a block): no break goes after one.
+    let mut broke = !inline;
+    let mut rest = raw;
+    while let Some(start) = rest.find('<') {
+        let text = &rest[..start];
+        if !text.trim().is_empty() {
+            out.push(Event::Text(CowStr::from(entities(text))));
+            broke = false;
+        }
+        if rest[start..].starts_with("<!--") {
+            rest = rest[start + 4..].split_once("-->").map_or("", |(_, tail)| tail);
+            continue;
+        }
+        let Some(length) = rest[start..].find('>') else {
+            rest = &rest[start..];
+            break;
+        };
+        let tag = &rest[start + 1..start + length];
+        let name = tag
+            .trim_start_matches('/')
+            .split(|c: char| c.is_ascii_whitespace() || c == '/')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let closing = tag.starts_with('/');
+        // What a script or a style holds is not text to read.
+        if !closing && (name == "script" || name == "style") {
+            let end = format!("</{name}");
+            let after = &rest[start + length + 1..];
+            rest = match after.to_ascii_lowercase().find(&end) {
+                Some(at) => after[at..].split_once('>').map_or("", |(_, tail)| tail),
+                None => "",
+            };
+            continue;
+        }
+        if name == "img"
+            && !closing
+            && let Some(src) = attribute(tag, "src").filter(|src| !src.contains(':') && !src.starts_with("//"))
+        {
+            out.push(Event::Start(Tag::Image {
+                link_type: LinkType::Inline,
+                dest_url: CowStr::from(repo_file(repo, &repo_path(repo, &src))),
+                title: CowStr::from(""),
+                id: CowStr::from(""),
+            }));
+            if let Some(alt) = attribute(tag, "alt").filter(|alt| !alt.is_empty()) {
+                out.push(Event::Text(CowStr::from(entities(&alt))));
+            }
+            out.push(Event::End(TagEnd::Image));
+            broke = false;
+        } else if BLOCK_TAGS.contains(&name.as_str()) && !broke {
+            out.push(Event::HardBreak);
+            broke = true;
+        }
+        rest = &rest[start + length + 1..];
+    }
+    if !rest.trim().is_empty() {
+        out.push(Event::Text(CowStr::from(entities(rest))));
+    }
+    // A block ends without a break of its own.
+    if !inline && out.len() > first && matches!(out.last(), Some(Event::HardBreak)) {
+        out.pop();
+    }
+}
+
+/// Renders Markdown to HTML that is safe to put in the page.
+pub fn render(source: &str, usernames: &[String], note: Option<&NoteContext>) -> String {
+    render_in(source, usernames, note.map_or(Context::Message, Context::Note))
+}
+
+/// Renders a repository's Markdown document (its README, say) to HTML that is safe to put in the page.
+pub fn render_repo(source: &str, repo: &RepoContext) -> String {
+    render_in(source, &[], Context::Repo(repo))
+}
+
+fn render_in(source: &str, usernames: &[String], context: Context) -> String {
+    let note = match context {
+        Context::Note(note) => Some(note),
+        _ => None,
+    };
+    let repo = match context {
+        Context::Repo(repo) => Some(repo),
+        _ => None,
+    };
+    let mut options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    if note.is_some() {
+        options |= Options::ENABLE_WIKILINKS;
+    }
+    let mut events: Vec<Event<'static>> = Vec::new();
+    let mut in_code = 0usize;
+    let mut in_link = 0usize;
+    // In a repository's document, an HTML block's lines, gathered to be read as one.
+    let mut html_block: Option<String> = None;
+    for event in TextMergeStream::new(Parser::new_ext(source, options)) {
+        match event {
+            Event::Start(Tag::HtmlBlock) if repo.is_some() => html_block = Some(String::new()),
+            Event::End(TagEnd::HtmlBlock) if repo.is_some() => {
+                let (Some(block), Some(repo)) = (html_block.take(), repo) else { continue };
+                let mut inside = Vec::new();
+                html_text(&block, repo, false, &mut inside);
+                if !inside.is_empty() {
+                    events.push(Event::Start(Tag::Paragraph));
+                    events.extend(inside);
+                    events.push(Event::End(TagEnd::Paragraph));
+                }
+            }
+            Event::Html(raw) if html_block.is_some() => {
+                if let Some(block) = html_block.as_mut() {
+                    block.push_str(&raw);
+                }
+            }
+            Event::Html(raw) | Event::InlineHtml(raw) => match repo {
+                Some(repo) => html_text(&raw, repo, true, &mut events),
+                None => events.push(Event::Text(CowStr::from(raw.into_string()))),
+            },
+            Event::Start(Tag::CodeBlock(kind)) => {
+                in_code += 1;
+                events.push(Event::Start(Tag::CodeBlock(kind.into_static())));
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                in_code = in_code.saturating_sub(1);
+                events.push(Event::End(TagEnd::CodeBlock));
+            }
+            Event::Text(text) if in_code == 0 && in_link == 0 => autolinks(&text, usernames, &mut events),
+            Event::Text(text) if in_code == 0 => mentions(&text, usernames, &mut events),
+            Event::End(TagEnd::Link) => {
+                in_link = in_link.saturating_sub(1);
+                events.push(Event::End(TagEnd::Link));
+            }
+            Event::Start(Tag::Link { link_type, dest_url, title, id }) => {
+                let url = match (link_type, note) {
+                    (LinkType::WikiLink { .. }, Some(note)) => {
+                        let target = dest_url.split('|').next().unwrap_or_default().trim();
+                        // `[[Note]]` means `Note.md`; a name with its own extension (`[[plan.excalidraw]]`) stays.
+                        let has_extension = target.rsplit('/').next().is_some_and(|name| name.contains('.'));
+                        let target = if has_extension { target.to_owned() } else { format!("{target}.md") };
+                        format!("#note:{}", encode(&resolve(folder_of(note.path), &target)))
+                    }
+                    // An email address stays one (the page writes its mailto:).
+                    (LinkType::Email, _) => dest_url.into_string(),
+                    // In a repository, a relative link opens what it names there; an anchor in the page goes nowhere.
+                    _ if repo.is_some() && dest_url.starts_with('#') => "#".to_owned(),
+                    _ if let Some(repo) = repo
+                        && !dest_url.contains(':') =>
+                    {
+                        let target = dest_url.split(['#', '?']).next().unwrap_or_default();
+                        let folder_link = if target.ends_with('/') { "/" } else { "" };
+                        format!("#code:{}{folder_link}", encode(&repo_path(repo, target)))
+                    }
+                    _ if safe_url(&dest_url) => dest_url.into_string(),
+                    _ => "#".to_owned(),
+                };
+                // A wiki link becomes a plain link; any other keeps its type (an email autolink keeps its mailto:).
+                in_link += 1;
+                let link_type = if matches!(link_type, LinkType::WikiLink { .. }) { LinkType::Inline } else { link_type };
+                events.push(Event::Start(Tag::Link {
+                    link_type,
+                    dest_url: CowStr::from(url),
+                    title: CowStr::from(title.into_string()),
+                    id: CowStr::from(id.into_string()),
+                }));
+            }
+            Event::Start(Tag::Image { link_type, dest_url, title, id }) => {
+                let url = match (note, repo) {
+                    (Some(note), _) if !dest_url.contains(':') => format!(
+                        "/api/channels/{}/raw?path={}",
+                        note.channel_id,
+                        encode(&resolve(folder_of(note.path), &dest_url))
+                    ),
+                    (_, Some(repo)) if !dest_url.contains(':') => repo_file(repo, &repo_path(repo, &dest_url)),
+                    _ if safe_url(&dest_url) => dest_url.into_string(),
+                    _ => String::new(),
+                };
+                events.push(Event::Start(Tag::Image {
+                    link_type,
+                    dest_url: CowStr::from(url),
+                    title: CowStr::from(title.into_string()),
+                    id: CowStr::from(id.into_string()),
+                }));
+            }
+            other => events.push(other.into_static()),
+        }
+    }
+    let mut out = String::new();
+    html::push_html(&mut out, events.into_iter());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_html_is_text() {
+        let html = render("<script>alert(1)</script> hi", &[], None);
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("&lt;script&gt;"));
+    }
+
+    #[test]
+    fn unsafe_links_are_dropped() {
+        let html = render("[x](javascript:alert(1))", &[], None);
+        assert!(!html.contains("javascript:"));
+    }
+
+    #[test]
+    fn bare_addresses_are_links() {
+        let html = render("see https://github.com/KosekaLabs/polybius/pull/12, and (https://koseka.net).", &[], None);
+        assert!(html.contains(r#"<a href="https://github.com/KosekaLabs/polybius/pull/12">"#));
+        assert!(html.contains(r#"<a href="https://koseka.net">https://koseka.net</a>)."#));
+        // Not inside code, nor inside a link that already has its text.
+        let code = render("`https://example.com`", &[], None);
+        assert!(!code.contains("<a "));
+        let link = render("[the site](https://koseka.net)", &[], None);
+        assert_eq!(link.matches("<a ").count(), 1);
+        // Underscores and tildes do not cut an address short.
+        let wiki =
+            render("https://en.wikipedia.org/wiki/Rust_(programming_language) and https://example.com/~user/a_b", &[], None);
+        assert!(wiki.contains(r#"href="https://en.wikipedia.org/wiki/Rust_(programming_language)""#));
+        assert!(wiki.contains(r#"href="https://example.com/~user/a_b""#));
+    }
+
+    #[test]
+    fn email_autolinks_keep_mailto() {
+        let html = render("write to <team@koseka.net>", &[], None);
+        assert!(html.contains(r#"href="mailto:team@koseka.net""#));
+    }
+
+    #[test]
+    fn mentions_are_marked() {
+        let html = render("hi @ada and @nobody, mail a@ada.com", &["ada".into()], None);
+        assert!(html.contains(r#"<span class="mention">@ada</span> and @nobody"#));
+        assert!(html.contains("a@ada.com"));
+    }
+
+    #[test]
+    fn a_readme_keeps_the_text_and_the_images_of_its_html() {
+        let repo = RepoContext { channel_id: 5, rev: "dev", folder: "docs" };
+        let html = render_repo(
+            "<div align=\"center\"><img src=\"../img/logo.svg\" alt=\"Logo\"> <script>alert(1)</script></div>\n\n\
+             <a href=\"https://x\"><img src=\"https://img.shields.io/x\" alt=\"badge\"></a>\n\n\
+             See [the guide](guide.md#start), [the code](../src/), [a site](https://koseka.net) and [here](#usage).\n",
+            &repo,
+        );
+        assert!(!html.contains("<script>") && !html.contains("<div") && !html.contains("alert"));
+        assert!(html.contains(r#"src="/api/channels/5/repository/blob?rev=dev&amp;path=img/logo.svg""#));
+        assert!(!html.contains("shields.io"));
+        assert!(html.contains(r##"href="#code:docs/guide.md""##));
+        assert!(html.contains(r##"href="#code:src/""##));
+        assert!(html.contains(r#"href="https://koseka.net""#));
+        assert!(html.contains(r##"href="#">here"##));
+    }
+
+    #[test]
+    fn a_readme_reads_html_blocks_whole() {
+        let repo = RepoContext { channel_id: 5, rev: "dev", folder: "" };
+        let html = render_repo(
+            "<!--\n  hidden notes\n-->\n<h1 align=\"center\">\n  Title\n</h1>\n<p>Intro</p>\n<img\n  src=\"docs/shot%201.png?raw=true\"\n  alt=\"Shot\" />\n<style>\nbody { color: red }\n</style>\n\n\
+             Mail <security@example.com>, read [the guide](docs/User%20Guide.md), see ![x](img/a.png#gh-dark-mode-only).\n",
+            &repo,
+        );
+        assert!(!html.contains("hidden notes") && !html.contains("&lt;!--") && !html.contains("color: red"));
+        assert!(html.contains("Title") && html.contains("<br />") && html.contains("Intro"));
+        assert!(html.contains(r#"src="/api/channels/5/repository/blob?rev=dev&amp;path=docs/shot%201.png""#));
+        assert!(html.contains(r#"href="mailto:security@example.com""#));
+        assert!(html.contains(r##"href="#code:docs/User%20Guide.md""##));
+        assert!(html.contains(r#"path=img/a.png""#));
+    }
+
+    #[test]
+    fn wiki_links_resolve_in_the_folder() {
+        let note = NoteContext { channel_id: 1, path: "docs/Plan.md" };
+        let html = render("see [[Ideas]], [[../Base|the base]] and [[Board.excalidraw]]", &[], Some(&note));
+        assert!(html.contains("#note:docs/Ideas.md"));
+        assert!(html.contains("#note:Base.md"));
+        assert!(html.contains("#note:docs/Board.excalidraw"));
+    }
+}
