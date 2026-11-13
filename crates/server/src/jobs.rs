@@ -74,6 +74,39 @@ pub async fn keep(db: &crate::db::Db, place: Place, id: &str, seen: Id) {
     }
 }
 
+/// How many pieces of work in a row failed in each place (begun, then failed on their own: not stopped).
+static FAILED: LazyLock<Mutex<std::collections::HashMap<Place, u32>>> = LazyLock::new(Default::default);
+
+/// Notes how a piece of work in `place` ended. Three failures in a row there (a session too long to go on, say, or one
+/// a broken run left unusable) and the place's session is forgotten: the next piece of work starts a fresh one, with
+/// the whole conversation, rather than failing again and again.
+pub async fn ended(db: &crate::db::Db, place: Place, failed: bool) {
+    let again = {
+        let mut counts = FAILED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !failed {
+            counts.remove(&place);
+            return;
+        }
+        let count = counts.entry(place).or_insert(0);
+        *count += 1;
+        let again = *count >= 3;
+        if again {
+            counts.remove(&place);
+        }
+        again
+    };
+    if again {
+        tracing::warn!("The agent's session in channel {} failed three times in a row: the next starts anew", place.0);
+        let conn = db.conn().await;
+        let forgotten = conn
+            .execute("DELETE FROM agent_sessions WHERE channel_id = ?1 AND thread_root = ?2", (place.0, place.1.unwrap_or(0)))
+            .await;
+        if let Err(e) = forgotten {
+            tracing::error!("Could not forget the agent's session in channel {}: {e}", place.0);
+        }
+    }
+}
+
 /// A new session's id (a random UUID, as Claude Code takes it).
 pub fn new_session_id() -> String {
     let mut bytes = [0u8; 16];
@@ -118,6 +151,7 @@ impl Job {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let (stop, stopped) = watch::channel(None);
         let job = AgentJob {
+            id,
             channel_id: place.0,
             thread_root: place.1,
             user_id: agent,
@@ -191,8 +225,34 @@ impl Job {
 
 impl Drop for Job {
     fn drop(&mut self) {
-        running().retain(|r| r.id != self.id);
+        let audience = {
+            let mut list = running();
+            let audience = list.iter().find(|r| r.id == self.id).map(|r| r.audience.clone());
+            list.retain(|r| r.id != self.id);
+            audience
+        };
+        if let Some(audience) = audience {
+            self.state.live.send(Some(audience), Event::AgentJobEnded { id: self.id });
+        }
     }
+}
+
+/// Stops every piece of work under way, waiting ones included, in `who`'s name (before the server restarts, say).
+pub fn stop_all(who: &str) {
+    for entry in running().iter() {
+        entry.stop.send_if_modified(|stopped| {
+            if stopped.is_some() {
+                return false;
+            }
+            *stopped = Some(who.to_owned());
+            true
+        });
+    }
+}
+
+/// Whether any piece of work is under way.
+pub fn any() -> bool {
+    !running().is_empty()
 }
 
 /// `GET /api/agent/jobs`: the pieces of work under way in the conversations one is in.
@@ -207,6 +267,7 @@ pub async fn stop(CurrentUser(me): CurrentUser, Json(form): Json<StopAgent>) -> 
     let here: Vec<&Running> = list
         .iter()
         .filter(|r| (r.job.channel_id, r.job.thread_root) == (form.channel_id, form.thread_root))
+        .filter(|r| form.id.is_none_or(|id| r.id == id))
         .filter(|r| me.is_admin || r.audience.contains(&me.id))
         .collect();
     if here.is_empty() {

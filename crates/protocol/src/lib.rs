@@ -360,8 +360,12 @@ pub enum Event {
         user_id: Id,
         active: bool,
     },
-    /// An agent's piece of work moved on: what it is doing now (sent as it goes, until `Thinking` says it finished).
+    /// An agent's piece of work moved on: what it is doing now (sent as it goes, until it ends).
     AgentJob(AgentJob),
+    /// An agent's piece of work ended (its answer, if any, follows as a message).
+    AgentJobEnded {
+        id: u64,
+    },
     /// Someone changed their name, username or profile picture.
     UserUpdated(User),
     /// The space was renamed, or its fonts changed.
@@ -1096,6 +1100,8 @@ pub struct AgentCode {
 /// ("Running cargo test"; empty before its first step), or that it waits for another piece of work to finish first.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentJob {
+    /// The piece of work itself (two can be under way in one place: one working, one waiting its turn).
+    pub id: u64,
     pub channel_id: Id,
     pub thread_root: Option<Id>,
     /// The agent.
@@ -1112,6 +1118,9 @@ pub struct StopAgent {
     pub channel_id: Id,
     #[serde(default)]
     pub thread_root: Option<Id>,
+    /// That piece of work only, if given (else every one there that one may stop).
+    #[serde(default)]
+    pub id: Option<u64>,
 }
 
 /// What `PUT /api/agent` takes: the model, the effort, the permission mode and who approves its requests, each only if

@@ -746,6 +746,15 @@ pub fn relay(socket: Option<&String>) -> mabe::Result<()> {
 /// changes to files allowed (accept edits), as Claude Code itself offers it; anything else still asks.
 fn ask_through(socket: &str, arguments: &Value) -> Value {
     let input = arguments.get("input").cloned().unwrap_or_else(|| json!({}));
+    // A command is shown whole or not asked about: what is approved is what runs, never a longer one cut on its card.
+    if let Some(command) = input["command"].as_str()
+        && command.chars().count() > MAX_TEXT
+    {
+        return json!({
+            "behavior": "deny",
+            "message": "The command is too long to show the team whole: write it to a script file, then ask to run that.",
+        });
+    }
     let request = json!({ "tool_name": arguments["tool_name"], "input": shortened(&input) });
     let asked = (|| -> std::io::Result<Value> {
         let mut stream = std::os::unix::net::UnixStream::connect(socket)?;
@@ -784,6 +793,14 @@ fn shortened(value: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_commands_are_never_asked() {
+        let long = "x".repeat(MAX_TEXT + 1);
+        let answer = ask_through("/nonexistent", &json!({ "tool_name": "Bash", "input": { "command": long } }));
+        assert_eq!(answer["behavior"], "deny");
+        assert!(answer["message"].as_str().unwrap().contains("script file"));
+    }
 
     #[test]
     fn requests_in_words() {
