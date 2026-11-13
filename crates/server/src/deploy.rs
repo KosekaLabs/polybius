@@ -685,6 +685,18 @@ fn install(binary: &Path, site: &Path) -> std::io::Result<Installed> {
 async fn restart(state: &AppState) -> String {
     // (A moment for the answer to whoever asked to reach them.)
     tokio::time::sleep(Duration::from_millis(500)).await;
+    // The agent's work under way is stopped first, and what it did comes in (onto a branch of its own), so nothing it
+    // runs outlives the old process unseen: the restart waits until no piece of work runs.
+    let working = crate::jobs::any();
+    if working {
+        tracing::info!("Stopping the agent's work before the restart");
+        crate::jobs::stop_all("A restart of Polybius");
+    }
+    let _quiet = crate::work::quiet().await;
+    if working {
+        // (A moment for the stopped work's answers to be posted.)
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
     crate::folders::flush_all_drafts(state).await;
     let _writes = state.writes.lock().await;
     let conn = state.db.conn().await;

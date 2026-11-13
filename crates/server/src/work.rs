@@ -48,6 +48,11 @@ const SETTINGS: &str = "{}\n";
 /// One piece of work at a time: the server is small, and a build takes all it can.
 static TURN: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 
+/// Waits until no piece of work runs, and holds that while the guard lives (a restart, so nothing is cut off half-way).
+pub async fn quiet() -> tokio::sync::MutexGuard<'static, ()> {
+    TURN.lock().await
+}
+
 /// The agent's own folder in the workspace.
 pub fn folder(data: &FsPath) -> PathBuf {
     data.join("agent")
@@ -911,6 +916,7 @@ pub async fn work(
     }
     let answer = run.answer(WORK_LIMIT);
     let stopped = run.stopped_by().map(|who| (who.to_owned(), job.last_step()));
+    crate::jobs::ended(&state.db, job.place(), run.began && answer.is_err() && stopped.is_none()).await;
     // What was done comes in even if the work failed or was stopped, but then onto a branch of its own, for someone to
     // look at: half-done work never lands on the main branch.
     let landing = if answer.is_ok() { Landing::Main } else { Landing::Branch("stopped") };

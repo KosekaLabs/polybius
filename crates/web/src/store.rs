@@ -653,10 +653,13 @@ impl Store {
                 // An agent's answer is in: it is no longer thinking there (in case the event saying so is missed).
                 if self.thinking.with_untracked(|t| t.iter().any(|(_, _, user)| *user == message.author_id)) {
                     let place = (message.channel_id, message.thread_root);
-                    self.thinking.update(|t| t.retain(|(c, r, u)| !(*u == message.author_id && (*c, *r) == place)));
-                    self.jobs.update(|jobs| {
-                        jobs.retain(|j| !(j.user_id == message.author_id && (j.channel_id, j.thread_root) == place));
+                    // (Unless another piece of work of its is still under way there.)
+                    let still = self.jobs.with_untracked(|jobs| {
+                        jobs.iter().any(|j| j.user_id == message.author_id && (j.channel_id, j.thread_root) == place)
                     });
+                    if !still {
+                        self.thinking.update(|t| t.retain(|(c, r, u)| !(*u == message.author_id && (*c, *r) == place)));
+                    }
                 }
                 let here = self.current.get_untracked() == Some(message.channel_id);
                 // A comment on a line: the pull request shown places its comments again.
@@ -760,24 +763,26 @@ impl Store {
                 });
             }
             Event::Thinking { channel_id, thread_root, user_id, active } => {
+                let place = (channel_id, thread_root, user_id);
+                // (Still thinking there while another piece of work of its is under way.)
+                let still =
+                    self.jobs.with_untracked(|jobs| jobs.iter().any(|j| (j.channel_id, j.thread_root, j.user_id) == place));
                 self.thinking.update(|t| {
-                    t.retain(|entry| *entry != (channel_id, thread_root, user_id));
-                    if active {
-                        t.push((channel_id, thread_root, user_id));
+                    t.retain(|entry| *entry != place);
+                    if active || still {
+                        t.push(place);
                     }
                 });
-                if !active {
-                    self.jobs.update(|jobs| {
-                        jobs.retain(|j| (j.channel_id, j.thread_root, j.user_id) != (channel_id, thread_root, user_id));
-                    });
-                }
+            }
+            Event::AgentJobEnded { id } => {
+                self.jobs.update(|jobs| jobs.retain(|j| j.id != id));
             }
             Event::AgentJob(job) => {
                 let place = (job.channel_id, job.thread_root, job.user_id);
                 if !self.thinking.with_untracked(|t| t.contains(&place)) {
                     self.thinking.update(|t| t.push(place));
                 }
-                self.jobs.update(|jobs| match jobs.iter_mut().find(|j| (j.channel_id, j.thread_root, j.user_id) == place) {
+                self.jobs.update(|jobs| match jobs.iter_mut().find(|j| j.id == job.id) {
                     Some(known) => *known = job,
                     None => jobs.push(job),
                 });

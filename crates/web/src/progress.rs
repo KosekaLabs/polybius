@@ -45,9 +45,11 @@ pub fn progress(store: Store, channel_id: Id, thread_root: Option<Id>) -> View {
     });
     let job = create_selector(move || {
         let (channel, root, agent) = here.get()?;
-        store
-            .jobs
-            .with(|jobs| jobs.iter().find(|j| (j.channel_id, j.thread_root, j.user_id) == (channel, root, agent)).cloned())
+        // The one working first, then the ones waiting their turn.
+        store.jobs.with(|jobs| {
+            let here = |j: &&AgentJob| (j.channel_id, j.thread_root, j.user_id) == (channel, root, agent);
+            jobs.iter().filter(here).find(|j| !j.waiting).or_else(|| jobs.iter().find(here)).cloned()
+        })
     });
     // The chip is made again only when what it is made of changes, not at each step (its step and clock follow).
     let frame = create_selector(move || {
@@ -103,8 +105,9 @@ fn chip(
     };
     let may_stop = store.me.with_untracked(|me| me.as_ref().is_some_and(|u| u.is_admin || u.id == asker));
     let stop = move |_| {
-        let place =
-            job.with_untracked(|j| j.as_ref().map(|j| StopAgent { channel_id: j.channel_id, thread_root: j.thread_root }));
+        let place = job.with_untracked(|j| {
+            j.as_ref().map(|j| StopAgent { channel_id: j.channel_id, thread_root: j.thread_root, id: Some(j.id) })
+        });
         let Some(place) = place else { return };
         if stopping.get_untracked() {
             return;
