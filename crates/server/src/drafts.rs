@@ -185,6 +185,13 @@ impl Drafts {
         if self.shares(key.0) { vec![(kept.audience, ended(key, posted))] } else { Vec::new() }
     }
 
+    /// `user` left the conversation `channel_id` (or was removed): their drafts there, its threads' too, are gone.
+    pub fn left(&mut self, user: Id, channel_id: Id) -> Told {
+        let mut keys: Vec<Key> = self.kept.keys().filter(|k| k.0 == user && k.1 == channel_id).copied().collect();
+        keys.sort_unstable();
+        keys.into_iter().flat_map(|key| self.end(key, None)).collect()
+    }
+
     /// Whether `user` shares their drafts live. The others hear their drafts go, or come.
     pub fn share(&mut self, user: Id, shared: bool) -> Told {
         if self.shares(user) == shared {
@@ -650,6 +657,18 @@ mod tests {
         let left = drafts.seen_by(BO, &HashSet::from([HERE]));
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].thread_root, None);
+    }
+
+    #[test]
+    fn leaving_a_place_ends_ones_drafts_there() {
+        let mut drafts = Drafts::default();
+        drafts.update(ADA, 1, DraftUpdate { thread_root: Some(40), ..update("Thread") }, Vec::new(), &members(), 0);
+        drafts.update(ADA, 1, update("Conversation"), Vec::new(), &members(), 0);
+        drafts.update(ADA, 1, DraftUpdate { channel_id: 8, ..update("Elsewhere") }, Vec::new(), &members(), 0);
+        let told = drafts.left(ADA, HERE);
+        assert_eq!(told.len(), 2);
+        assert!(told.iter().all(|(_, e)| matches!(e, Event::DraftEnded { channel_id: HERE, posted: None, .. })));
+        assert_eq!(drafts.seen_by(ADA, &HashSet::new()).len(), 1);
     }
 
     #[test]
