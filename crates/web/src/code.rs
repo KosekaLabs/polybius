@@ -123,14 +123,18 @@ fn copy_by_selection(text: &str) -> bool {
 
 /// Copies text, and says so.
 pub fn copy(store: Store, text: String, what: &'static str) {
-    let said = move |copied: bool| {
+    copy_then(text, move |copied: bool| {
         store.notice.set(Some(if copied {
             format!("{what} copied.")
         } else {
             "This browser would not copy it: select it and copy it instead.".to_owned()
         }));
-    };
-    let Some(window) = web_sys::window() else { return };
+    });
+}
+
+/// Copies text, then tells `said` whether it was.
+pub fn copy_then(text: String, said: impl FnOnce(bool) + 'static) {
+    let Some(window) = web_sys::window() else { return said(false) };
     let clipboard = js_sys::Reflect::get(&window.navigator(), &JsValue::from_str("clipboard")).ok().filter(JsValue::is_object);
     let write = clipboard
         .as_ref()

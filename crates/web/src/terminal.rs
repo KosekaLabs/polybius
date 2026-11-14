@@ -1,0 +1,1025 @@
+//! The admin's terminals on the server (`POLYBIUS_TERMINAL=1`; the workspace says whether the person has them): a panel
+//! docked at the bottom of the app, beside the sidebar (a sheet over everything on a phone), with the open terminals as
+//! tabs, each an xterm.js terminal on its own live connection, which the server first replays what it kept to. They are
+//! the app's, not a conversation's: hiding the panel or opening another conversation keeps them all, and a dropped
+//! connection comes back by itself. xterm.js (MIT, in `public/vendor/xterm/`) is loaded the first time a terminal
+//! opens, and takes the theme's colours (again whenever the theme or the mode changes) and the code font.
+//!
+//! Also the buttons of code blocks (markdown.rs draws them): Copy, for everyone; Run, for the admin with a terminal,
+//! which types the block into the terminal in front (a new one if none is open), opens the panel on it and puts the
+//! keyboard there (for a password); and its chevron, to choose the terminal.
+
+use std::{cell::RefCell, collections::HashMap};
+
+use gloo_timers::future::TimeoutFuture;
+use polybius_protocol::{Id, RunCommand, TerminalSession};
+use sycamore::prelude::*;
+use wasm_bindgen::{JsCast, JsValue, closure::Closure, prelude::wasm_bindgen};
+use wasm_bindgen_futures::{JsFuture, spawn_local};
+
+use crate::{api, store::Store, ui::icon};
+
+/// Where xterm.js and its fit addon are, as copied from their npm packages.
+const XTERM_CSS: &str = "/vendor/xterm/xterm.css";
+const XTERM_SCRIPTS: [&str; 2] = ["/vendor/xterm/xterm.js", "/vendor/xterm/addon-fit.js"];
+/// The panel's height on a desktop, as last dragged (kept on this device).
+const HEIGHT_KEY: &str = "polybius-terminal-height";
+const DEFAULT_HEIGHT: f64 = 320.0;
+const MIN_HEIGHT: f64 = 160.0;
+
+#[wasm_bindgen]
+extern "C" {
+    /// xterm.js's terminal (`window.Terminal`, once `xterm.js` is loaded).
+    type Terminal;
+    #[wasm_bindgen(constructor, catch)]
+    fn new(options: &JsValue) -> Result<Terminal, JsValue>;
+    #[wasm_bindgen(method)]
+    fn open(this: &Terminal, parent: &web_sys::HtmlElement);
+    #[wasm_bindgen(method, js_name = loadAddon)]
+    fn load_addon(this: &Terminal, addon: &FitAddon);
+    #[wasm_bindgen(method, js_name = write)]
+    fn write_bytes(this: &Terminal, data: &js_sys::Uint8Array);
+    #[wasm_bindgen(method, js_name = write)]
+    fn write_text(this: &Terminal, data: &str);
+    #[wasm_bindgen(method)]
+    fn reset(this: &Terminal);
+    #[wasm_bindgen(method)]
+    fn focus(this: &Terminal);
+    #[wasm_bindgen(method)]
+    fn dispose(this: &Terminal);
+    #[wasm_bindgen(method, getter)]
+    fn cols(this: &Terminal) -> u32;
+    #[wasm_bindgen(method, getter)]
+    fn rows(this: &Terminal) -> u32;
+    #[wasm_bindgen(method, getter)]
+    fn options(this: &Terminal) -> js_sys::Object;
+    #[wasm_bindgen(method, js_name = onData)]
+    fn on_data(this: &Terminal, listener: &js_sys::Function) -> JsValue;
+    #[wasm_bindgen(method, js_name = onBinary)]
+    fn on_binary(this: &Terminal, listener: &js_sys::Function) -> JsValue;
+    #[wasm_bindgen(method, js_name = onResize)]
+    fn on_resize(this: &Terminal, listener: &js_sys::Function) -> JsValue;
+
+    /// xterm.js's addon that fits a terminal to its element (made by `fit_addon`).
+    type FitAddon;
+    #[wasm_bindgen(method)]
+    fn fit(this: &FitAddon);
+}
+
+/// A new fit addon: `new FitAddon.FitAddon()` (a class in a namespace of its own name, which wasm-bindgen cannot import).
+fn fit_addon() -> Option<FitAddon> {
+    let namespace = js_sys::Reflect::get(&js_sys::global(), &"FitAddon".into()).ok()?;
+    let class = js_sys::Reflect::get(&namespace, &"FitAddon".into()).ok()?.dyn_into::<js_sys::Function>().ok()?;
+    js_sys::Reflect::construct(&class, &js_sys::Array::new()).ok().map(JsCast::unchecked_into)
+}
+
+/// A terminal shown in the panel: on the server (`ended` once its shell exited), until it is closed here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Tab {
+    id: Id,
+    name: String,
+    ended: bool,
+}
+
+/// Where a Run goes.
+#[derive(Clone, Copy)]
+pub enum Target {
+    /// The terminal in front (or the first one open, or a new one).
+    Front,
+    In(Id),
+    New,
+}
+
+/// A code block's menu of terminals: where it opens, and what it runs.
+#[derive(Clone)]
+struct Menu {
+    right: f64,
+    /// From the top of the window; the menu opens upwards from there if `up`.
+    y: f64,
+    up: bool,
+    command: String,
+    block: web_sys::Element,
+}
+
+/// A terminal drawn in the page, and its live connection.
+struct Live {
+    terminal: Terminal,
+    fit: FitAddon,
+    host: web_sys::HtmlElement,
+    socket: Option<web_sys::WebSocket>,
+    /// Counts the connections, so that only the current one's end reconnects.
+    connection: u32,
+    /// What xterm.js and the socket call, kept alive as long as they are (never read).
+    #[allow(dead_code)]
+    listeners: Vec<Closure<dyn FnMut(JsValue)>>,
+    #[allow(dead_code)]
+    socket_listeners: Vec<Closure<dyn FnMut(JsValue)>>,
+}
+
+/// An observer, and what it calls.
+type Observer = (JsValue, Closure<dyn FnMut(JsValue)>);
+
+thread_local! {
+    static LIVE: RefCell<HashMap<Id, Live>> = RefCell::new(HashMap::new());
+    /// xterm.js loading (or loaded).
+    static XTERM: RefCell<Option<js_sys::Promise>> = const { RefCell::new(None) };
+    /// What watches the panel's size and the theme, while the panel is there.
+    static OBSERVERS: RefCell<Vec<Observer>> = const { RefCell::new(Vec::new()) };
+}
+
+fn document() -> Option<web_sys::Document> {
+    web_sys::window()?.document()
+}
+
+fn storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.local_storage().ok().flatten()
+}
+
+/// Loads xterm.js and its fit addon (their scripts and style sheet), once; a failed load is tried again next time.
+async fn load_xterm() -> bool {
+    let promise = XTERM.with_borrow_mut(|slot| slot.get_or_insert_with(start_loading).clone());
+    let loaded = JsFuture::from(promise).await.is_ok();
+    if !loaded {
+        XTERM.with_borrow_mut(|slot| *slot = None);
+    }
+    loaded
+}
+
+/// Waits for an element that loads something (a script, a style sheet) once it is in the page.
+fn loading(element: &web_sys::HtmlElement) -> js_sys::Promise {
+    js_sys::Promise::new(&mut |resolve, reject| {
+        let loaded = Closure::once_into_js(move || {
+            let _ = resolve.call0(&JsValue::NULL);
+        });
+        let failed = Closure::once_into_js(move || {
+            let _ = reject.call0(&JsValue::NULL);
+        });
+        element.set_onload(Some(loaded.unchecked_ref()));
+        element.set_onerror(Some(failed.unchecked_ref()));
+    })
+}
+
+/// Puts xterm.js's style sheet and scripts in the page: done when all are loaded (the style sheet too, so that a
+/// terminal is measured with it).
+fn start_loading() -> js_sys::Promise {
+    let (Some(document), Some(head)) = (document(), document().and_then(|d| d.head())) else {
+        return js_sys::Promise::reject(&JsValue::NULL);
+    };
+    let waits = js_sys::Array::new();
+    if let Some(link) = document.create_element("link").ok().and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok()) {
+        let _ = link.set_attribute("rel", "stylesheet");
+        let _ = link.set_attribute("href", XTERM_CSS);
+        waits.push(&loading(&link));
+        let _ = head.append_child(&link);
+    }
+    for src in XTERM_SCRIPTS {
+        let Some(script) = document.create_element("script").ok().and_then(|e| e.dyn_into::<web_sys::HtmlScriptElement>().ok())
+        else {
+            return js_sys::Promise::reject(&JsValue::NULL);
+        };
+        // In order: the addon after the terminal.
+        script.set_async(false);
+        script.set_src(src);
+        waits.push(&loading(&script));
+        let _ = head.append_child(&script);
+    }
+    js_sys::Promise::all(&waits)
+}
+
+/// A theme token's colour (`--surface`, a bare `r g b`) as xterm.js reads it, with `alpha` if given.
+fn token(style: &web_sys::CssStyleDeclaration, name: &str, alpha: Option<f64>) -> Option<String> {
+    let value = style.get_property_value(name).ok()?;
+    let parts: Vec<&str> = value.split_whitespace().collect();
+    let [r, g, b] = parts.as_slice() else { return None };
+    Some(match alpha {
+        Some(alpha) => format!("rgba({r}, {g}, {b}, {alpha})"),
+        None => format!("rgb({r}, {g}, {b})"),
+    })
+}
+
+fn root_style() -> Option<web_sys::CssStyleDeclaration> {
+    let root = document()?.document_element()?;
+    web_sys::window()?.get_computed_style(&root).ok().flatten()
+}
+
+/// The terminal's colours, from the theme: its surface, its text, the accent for the cursor and the selection. The
+/// other colours are xterm.js's own, made readable on the theme's background.
+fn theme() -> JsValue {
+    let theme = js_sys::Object::new();
+    if let Some(style) = root_style() {
+        for (key, name, alpha) in [
+            ("background", "--surface", None),
+            ("foreground", "--text", None),
+            ("cursor", "--accent", None),
+            ("cursorAccent", "--surface", None),
+            ("selectionBackground", "--accent", Some(0.25)),
+            ("selectionInactiveBackground", "--accent", Some(0.15)),
+        ] {
+            if let Some(colour) = token(&style, name, alpha) {
+                let _ = js_sys::Reflect::set(&theme, &key.into(), &colour.into());
+            }
+        }
+    }
+    theme.into()
+}
+
+fn options() -> JsValue {
+    let options = js_sys::Object::new();
+    let font = root_style()
+        .and_then(|s| s.get_property_value("--font-mono").ok())
+        .map(|f| f.trim().to_owned())
+        .filter(|f| !f.is_empty())
+        .unwrap_or_else(|| "monospace".to_owned());
+    for (key, value) in [
+        ("fontFamily", JsValue::from_str(&font)),
+        ("fontSize", 13.into()),
+        ("cursorBlink", true.into()),
+        ("scrollback", 5000.into()),
+        ("minimumContrastRatio", 4.5.into()),
+        ("theme", theme()),
+    ] {
+        let _ = js_sys::Reflect::set(&options, &key.into(), &value);
+    }
+    options.into()
+}
+
+/// The address of a terminal's live connection.
+fn socket_url(id: Id) -> Option<String> {
+    let location = web_sys::window()?.location();
+    let scheme = if location.protocol().ok()? == "https:" { "wss" } else { "ws" };
+    Some(format!("{scheme}://{}/api/terminal/sessions/{id}/ws", location.host().ok()?))
+}
+
+/// Sends what is typed into a terminal to the server.
+fn send_bytes(id: Id, bytes: &[u8]) {
+    LIVE.with_borrow(|live| {
+        if let Some(socket) = live.get(&id).and_then(|l| l.socket.as_ref())
+            && socket.ready_state() == web_sys::WebSocket::OPEN
+        {
+            let _ = socket.send_with_u8_array(bytes);
+        }
+    });
+}
+
+/// Tells the server a terminal's size.
+fn send_size(id: Id, cols: u32, rows: u32) {
+    LIVE.with_borrow(|live| {
+        if let Some(socket) = live.get(&id).and_then(|l| l.socket.as_ref())
+            && socket.ready_state() == web_sys::WebSocket::OPEN
+        {
+            let _ = socket.send_with_str(&format!(r#"{{"resize":{{"cols":{cols},"rows":{rows}}}}}"#));
+        }
+    });
+}
+
+/// Shows the terminal in front, and hides the others.
+fn arrange(front: Option<Id>) {
+    LIVE.with_borrow(|live| {
+        for (id, l) in live {
+            let _ = l.host.style().set_property("display", if Some(*id) == front { "block" } else { "none" });
+        }
+    });
+}
+
+/// Fits the terminal in front to the panel.
+fn fit(front: Option<Id>) {
+    LIVE.with_borrow(|live| {
+        if let Some(l) = front.and_then(|id| live.get(&id)) {
+            l.fit.fit();
+        }
+    });
+}
+
+/// Forgets a terminal drawn in the page: its connection closed, its drawing gone.
+fn drop_live(id: Id) {
+    let Some(live) = LIVE.with_borrow_mut(|lives| lives.remove(&id)) else { return };
+    if let Some(socket) = &live.socket {
+        socket.set_onclose(None);
+        let _ = socket.close();
+    }
+    live.terminal.dispose();
+    live.host.remove();
+}
+
+/// The admin's terminals, shared by the whole app (in Sycamore's context).
+#[derive(Clone, Copy)]
+pub struct Terminals {
+    store: Store,
+    /// Whether the panel shows.
+    pub shown: Signal<bool>,
+    /// The terminals, in the order they were opened.
+    tabs: Signal<Vec<Tab>>,
+    /// The one in front.
+    active: Signal<Option<Id>>,
+    menu: Signal<Option<Menu>>,
+    /// The panel's height on a desktop, in pixels.
+    height: Signal<f64>,
+    /// Where the terminals are drawn, while the panel is there.
+    screens: Signal<Option<web_sys::HtmlElement>>,
+}
+
+impl Terminals {
+    pub fn new(store: Store) -> Self {
+        let height = storage()
+            .and_then(|s| s.get_item(HEIGHT_KEY).ok().flatten())
+            .and_then(|h| h.parse::<f64>().ok())
+            .filter(|h| h.is_finite())
+            .unwrap_or(DEFAULT_HEIGHT);
+        Self {
+            store,
+            shown: create_signal(false),
+            tabs: create_signal(Vec::new()),
+            active: create_signal(None),
+            menu: create_signal(None),
+            height: create_signal(height),
+            screens: create_signal(None),
+        }
+    }
+
+    /// Shows the panel, or hides it (the terminals go on).
+    pub fn toggle(self) {
+        if self.shown.get_untracked() {
+            self.shown.set(false);
+            return;
+        }
+        self.shown.set(true);
+        spawn_local(async move {
+            self.refresh().await;
+            let front = self.front();
+            match front {
+                Some(id) => self.activate(id),
+                None => {
+                    self.open_new().await;
+                }
+            }
+        });
+    }
+
+    /// The terminal a Run goes to: the one in front, else the first one open.
+    fn front(self) -> Option<Id> {
+        let active = self.active.get_untracked();
+        self.tabs.with_untracked(|tabs| {
+            tabs.iter().find(|t| Some(t.id) == active && !t.ended).or_else(|| tabs.iter().find(|t| !t.ended)).map(|t| t.id)
+        })
+    }
+
+    /// Brings the list in line with the server's: the terminals opened elsewhere come in, those gone are ended.
+    async fn refresh(self) {
+        match api::get::<Vec<TerminalSession>>("/api/terminal/sessions").await {
+            Ok(open) => {
+                let mut gone = Vec::new();
+                self.tabs.update(|tabs| {
+                    for tab in tabs.iter_mut().filter(|t| !t.ended) {
+                        if !open.iter().any(|s| s.id == tab.id) {
+                            tab.ended = true;
+                            gone.push(tab.id);
+                        }
+                    }
+                    for session in &open {
+                        if !tabs.iter().any(|t| t.id == session.id) {
+                            tabs.push(Tab { id: session.id, name: session.name.clone(), ended: false });
+                        }
+                    }
+                });
+                for id in gone {
+                    write_ended(id);
+                }
+            }
+            Err(e) => self.store.fail(e),
+        }
+    }
+
+    /// Opens a terminal on the server, in front.
+    async fn open_new(self) -> Option<Id> {
+        match api::post::<TerminalSession>("/api/terminal/sessions", &()).await {
+            Ok(session) => {
+                let id = session.id;
+                self.tabs.update(|tabs| tabs.push(Tab { id, name: session.name, ended: false }));
+                self.shown.set(true);
+                self.activate(id);
+                Some(id)
+            }
+            Err(e) => {
+                self.store.fail(e);
+                None
+            }
+        }
+    }
+
+    /// Puts a terminal in front: drawn (and connected) if it is not yet, fitted, and the keyboard in it.
+    fn activate(self, id: Id) {
+        self.active.set(Some(id));
+        arrange(Some(id));
+        spawn_local(async move {
+            if !self.draw(id).await || self.active.get_untracked() != Some(id) {
+                return;
+            }
+            arrange(Some(id));
+            // Once the panel is laid out.
+            TimeoutFuture::new(30).await;
+            fit(Some(id));
+            LIVE.with_borrow(|live| {
+                if let Some(l) = live.get(&id) {
+                    l.terminal.focus();
+                }
+            });
+        });
+    }
+
+    /// Draws a terminal in the panel and connects it, unless it is already.
+    async fn draw(self, id: Id) -> bool {
+        if LIVE.with_borrow(|live| live.contains_key(&id)) {
+            return true;
+        }
+        if !load_xterm().await {
+            self.store.notice.set(Some("The terminal could not be loaded. Reload the page and try again.".into()));
+            return false;
+        }
+        // (Drawn meanwhile, or closed, or the panel gone.)
+        if LIVE.with_borrow(|live| live.contains_key(&id)) {
+            return true;
+        }
+        let ended = self.tabs.with_untracked(|tabs| tabs.iter().find(|t| t.id == id).map(|t| t.ended));
+        let (Some(ended), Some(screens), Some(document)) = (ended, self.screens.get_clone_untracked(), document()) else {
+            return false;
+        };
+        let Some(host) = document.create_element("div").ok().and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok()) else {
+            return false;
+        };
+        let (Ok(terminal), Some(fit)) = (Terminal::new(&options()), fit_addon()) else {
+            self.store.notice.set(Some("The terminal could not be loaded. Reload the page and try again.".into()));
+            return false;
+        };
+        host.set_class_name("terminal-host");
+        // Opened where it shows if it is in front, so it is measured at once.
+        let front = self.active.get_untracked() == Some(id);
+        let _ = host.style().set_property("display", if front { "block" } else { "none" });
+        let _ = screens.append_child(&host);
+        terminal.load_addon(&fit);
+        terminal.open(&host);
+        if front {
+            fit.fit();
+        }
+        let typed = Closure::<dyn FnMut(JsValue)>::new(move |data: JsValue| {
+            send_bytes(id, data.as_string().unwrap_or_default().as_bytes());
+        });
+        // (Some mouse reports: one character per byte.)
+        let binary = Closure::<dyn FnMut(JsValue)>::new(move |data: JsValue| {
+            let bytes: Vec<u8> = data.as_string().unwrap_or_default().chars().map(|c| c as u8).collect();
+            send_bytes(id, &bytes);
+        });
+        let resized = Closure::<dyn FnMut(JsValue)>::new(move |size: JsValue| {
+            let read = |key: &str| js_sys::Reflect::get(&size, &key.into()).ok().and_then(|v| v.as_f64()).unwrap_or(0.0);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            send_size(id, read("cols") as u32, read("rows") as u32);
+        });
+        terminal.on_data(typed.as_ref().unchecked_ref());
+        terminal.on_binary(binary.as_ref().unchecked_ref());
+        terminal.on_resize(resized.as_ref().unchecked_ref());
+        LIVE.with_borrow_mut(|live| {
+            live.insert(
+                id,
+                Live {
+                    terminal,
+                    fit,
+                    host,
+                    socket: None,
+                    connection: 0,
+                    listeners: vec![typed, binary, resized],
+                    socket_listeners: Vec::new(),
+                },
+            );
+        });
+        if ended {
+            write_ended(id);
+        } else {
+            self.connect(id, 0);
+        }
+        true
+    }
+
+    /// Connects a terminal drawn in the page: what the server kept is replayed into it, then it is live. A connection
+    /// that drops comes back, waiting longer each time (up to 15 seconds), unless the terminal is gone.
+    fn connect(self, id: Id, attempt: u32) {
+        let Some(socket) = socket_url(id).and_then(|url| web_sys::WebSocket::new(&url).ok()) else { return };
+        socket.set_binary_type(web_sys::BinaryType::Arraybuffer);
+        let Some(connection) = LIVE.with_borrow_mut(|live| {
+            live.get_mut(&id).map(|l| {
+                l.connection += 1;
+                l.connection
+            })
+        }) else {
+            let _ = socket.close();
+            return;
+        };
+        let opened = Closure::<dyn FnMut(JsValue)>::new(move |_| {
+            LIVE.with_borrow(|live| {
+                if let Some(l) = live.get(&id) {
+                    l.terminal.reset();
+                }
+            });
+            let size = LIVE.with_borrow(|live| live.get(&id).map(|l| (l.terminal.cols(), l.terminal.rows())));
+            if let Some((cols, rows)) = size {
+                send_size(id, cols, rows);
+            }
+        });
+        let received = Closure::<dyn FnMut(JsValue)>::new(move |event: JsValue| {
+            let data = event.unchecked_into::<web_sys::MessageEvent>().data();
+            if let Some(buffer) = data.dyn_ref::<js_sys::ArrayBuffer>() {
+                let bytes = js_sys::Uint8Array::new(buffer);
+                LIVE.with_borrow(|live| {
+                    if let Some(l) = live.get(&id) {
+                        l.terminal.write_bytes(&bytes);
+                    }
+                });
+            } else if data.as_string().is_some_and(|text| text.contains("\"ended\"")) {
+                self.ended(id);
+            }
+        });
+        let closed = Closure::<dyn FnMut(JsValue)>::new(move |_| {
+            let current = LIVE.with_borrow(|live| live.get(&id).is_some_and(|l| l.connection == connection));
+            let ended = self.tabs.with_untracked(|tabs| tabs.iter().find(|t| t.id == id).is_none_or(|t| t.ended));
+            if !current || ended {
+                return;
+            }
+            spawn_local(async move {
+                TimeoutFuture::new((1_000u32 << attempt.min(4)).min(15_000)).await;
+                if !LIVE.with_borrow(|live| live.get(&id).is_some_and(|l| l.connection == connection)) {
+                    return;
+                }
+                // Gone from the server (its shell ended, or the server restarted): ended; else back.
+                match api::get::<Vec<TerminalSession>>("/api/terminal/sessions").await {
+                    Ok(open) if !open.iter().any(|s| s.id == id) => self.ended(id),
+                    Err(e) if e.status == 401 || e.status == 403 || e.status == 404 => {
+                        self.ended(id);
+                        self.store.fail(e);
+                    }
+                    _ => self.connect(id, attempt + 1),
+                }
+            });
+        });
+        socket.set_onopen(Some(opened.as_ref().unchecked_ref()));
+        socket.set_onmessage(Some(received.as_ref().unchecked_ref()));
+        socket.set_onclose(Some(closed.as_ref().unchecked_ref()));
+        LIVE.with_borrow_mut(|live| {
+            if let Some(l) = live.get_mut(&id) {
+                if let Some(old) = l.socket.replace(socket) {
+                    old.set_onclose(None);
+                    let _ = old.close();
+                }
+                l.socket_listeners = vec![opened, received, closed];
+            }
+        });
+    }
+
+    /// Marks a terminal ended (its shell exited, or the server forgot it).
+    fn ended(self, id: Id) {
+        let mut newly = false;
+        self.tabs.update(|tabs| {
+            if let Some(tab) = tabs.iter_mut().find(|t| t.id == id && !t.ended) {
+                tab.ended = true;
+                newly = true;
+            }
+        });
+        if newly {
+            write_ended(id);
+        }
+    }
+
+    /// Closes a terminal: on the server if it is still open, and here.
+    fn close(self, id: Id) {
+        let ended = self.tabs.with_untracked(|tabs| tabs.iter().find(|t| t.id == id).is_none_or(|t| t.ended));
+        drop_live(id);
+        let neighbour = self.tabs.with_untracked(|tabs| {
+            let at = tabs.iter().position(|t| t.id == id)?;
+            tabs.get(at + 1).or_else(|| at.checked_sub(1).and_then(|before| tabs.get(before))).map(|t| t.id)
+        });
+        self.tabs.update(|tabs| tabs.retain(|t| t.id != id));
+        if self.active.get_untracked() == Some(id) {
+            match neighbour {
+                Some(next) => self.activate(next),
+                None => self.active.set(None),
+            }
+        }
+        if !ended {
+            spawn_local(async move {
+                if let Err(e) = api::delete::<()>(&format!("/api/terminal/sessions/{id}")).await
+                    && e.status != 404
+                {
+                    self.store.fail(e);
+                }
+            });
+        }
+    }
+
+    /// Runs a code block's commands in a terminal, and opens the panel on it. The block (if given) then says where it
+    /// ran.
+    pub fn run(self, command: String, target: Target, block: Option<web_sys::Element>) {
+        if command.trim().is_empty() {
+            self.store.notice.set(Some("There is nothing to run in this block.".into()));
+            return;
+        }
+        spawn_local(async move {
+            self.refresh().await;
+            let id = match target {
+                Target::In(id) => Some(id),
+                Target::Front => match self.front() {
+                    Some(id) => Some(id),
+                    None => self.open_new().await,
+                },
+                Target::New => self.open_new().await,
+            };
+            let Some(id) = id else { return };
+            self.shown.set(true);
+            self.store.sidebar_open.set(false);
+            if self.active.get_untracked() != Some(id) || !LIVE.with_borrow(|live| live.contains_key(&id)) {
+                self.activate(id);
+            } else {
+                LIVE.with_borrow(|live| {
+                    if let Some(l) = live.get(&id) {
+                        l.terminal.focus();
+                    }
+                });
+            }
+            match api::post::<TerminalSession>(&format!("/api/terminal/sessions/{id}/run"), &RunCommand { command }).await {
+                Ok(session) => {
+                    if let Some(block) = block {
+                        say_where_it_ran(&block, &session);
+                    }
+                }
+                Err(e) if e.status == 404 || e.status == 409 => {
+                    self.ended(id);
+                    self.store.notice.set(Some("That terminal has ended: run it in another.".into()));
+                }
+                Err(e) => self.store.fail(e),
+            }
+        });
+    }
+
+    /// Shows a terminal, from a code block's "Show".
+    fn show(self, id: Id) {
+        if self.tabs.with_untracked(|tabs| !tabs.iter().any(|t| t.id == id)) {
+            self.store.notice.set(Some("That terminal was closed.".into()));
+            return;
+        }
+        self.shown.set(true);
+        self.store.sidebar_open.set(false);
+        self.activate(id);
+    }
+}
+
+/// Says in a terminal that it ended.
+fn write_ended(id: Id) {
+    LIVE.with_borrow(|live| {
+        if let Some(l) = live.get(&id) {
+            l.terminal.write_text("\r\n\x1b[2mThis terminal has ended.\x1b[22m\r\n");
+        }
+    });
+}
+
+/// Writes under a code block where it ran, with a button that shows that terminal.
+fn say_where_it_ran(block: &web_sys::Element, session: &TerminalSession) {
+    let Some(document) = document() else { return };
+    let note = match block.query_selector(".code-ran").ok().flatten() {
+        Some(note) => note,
+        None => {
+            let Ok(note) = document.create_element("p") else { return };
+            note.set_class_name("code-ran");
+            let _ = block.append_child(&note);
+            note
+        }
+    };
+    note.set_text_content(Some(&format!("Ran in {} · ", session.name)));
+    if let Ok(show) = document.create_element("button") {
+        let _ = show.set_attribute("type", "button");
+        let _ = show.set_attribute("data-code", "show");
+        let _ = show.set_attribute("data-session", &session.id.to_string());
+        show.set_text_content(Some("Show"));
+        let _ = note.append_child(&show);
+    }
+}
+
+/// Shows that a code block was copied, for a moment, on its button.
+fn show_copied(button: web_sys::Element) {
+    let Some(glyph) = button.query_selector(".icon").ok().flatten() else { return };
+    let before = glyph.get_attribute("style").unwrap_or_default();
+    let _ = glyph.set_attribute("style", "--i:url(/icons/solar/linear/check-circle.svg)");
+    let _ = button.set_attribute("aria-label", "Copied");
+    let _ = button.set_attribute("title", "Copied");
+    spawn_local(async move {
+        TimeoutFuture::new(1_500).await;
+        let _ = glyph.set_attribute("style", &before);
+        let _ = button.set_attribute("aria-label", "Copy");
+        let _ = button.set_attribute("title", "Copy");
+    });
+}
+
+/// Acts on the buttons of code blocks (`data-code`), wherever Markdown is rendered: one listener for the page, before
+/// anything else the click would reach (opening a message, following a link).
+pub fn listen_for_code_buttons(store: Store, terminals: Terminals) {
+    let on_click = Closure::<dyn FnMut(web_sys::MouseEvent)>::new(move |e: web_sys::MouseEvent| {
+        let Some(button) = e
+            .target()
+            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+            .and_then(|el| el.closest("button[data-code]").ok().flatten())
+        else {
+            return;
+        };
+        let Some(block) = button.closest(".code-block").ok().flatten() else { return };
+        e.stop_propagation();
+        e.prevent_default();
+        let text = block.query_selector("code").ok().flatten().and_then(|c| c.text_content()).unwrap_or_default();
+        let lang = block.get_attribute("data-lang").unwrap_or_default();
+        match button.get_attribute("data-code").as_deref() {
+            Some("copy") => {
+                let shown = button.clone();
+                crate::code::copy_then(text.trim_end_matches('\n').to_owned(), move |copied| {
+                    if copied {
+                        show_copied(shown);
+                    } else {
+                        store.notice.set(Some("This browser would not copy it: select it and copy it instead.".into()));
+                    }
+                });
+            }
+            Some("run") if store.terminal.get_untracked() => {
+                terminals.run(crate::markdown::commands(&lang, &text), Target::Front, Some(block));
+            }
+            Some("choose") if store.terminal.get_untracked() => {
+                let rect = button.get_bounding_client_rect();
+                let (width, height) = web_sys::window()
+                    .map(|w| {
+                        let size = |v: Result<JsValue, JsValue>| v.ok().and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        (size(w.inner_width()), size(w.inner_height()))
+                    })
+                    .unwrap_or_default();
+                let up = rect.bottom() + 240.0 > height && rect.top() > 240.0;
+                terminals.menu.set(Some(Menu {
+                    right: (width - rect.right()).max(8.0),
+                    y: if up { rect.top() - 4.0 } else { rect.bottom() + 4.0 },
+                    up,
+                    command: crate::markdown::commands(&lang, &text),
+                    block,
+                }));
+                spawn_local(terminals.refresh());
+            }
+            Some("show") => {
+                if let Some(id) = button.get_attribute("data-session").and_then(|id| id.parse().ok()) {
+                    terminals.show(id);
+                }
+            }
+            _ => {}
+        }
+    });
+    if let Some(document) = document() {
+        let _ = document.add_event_listener_with_callback_and_bool("click", on_click.as_ref().unchecked_ref(), true);
+    }
+    on_click.forget(); // lives as long as the page
+}
+
+/// A code block's menu: the terminals open, and a new one.
+fn run_menu(terminals: Terminals) -> View {
+    view! {
+        (match terminals.menu.get_clone() {
+            Some(menu) => {
+                let style = format!(
+                    "right:{}px;top:{}px;{}",
+                    menu.right,
+                    menu.y,
+                    if menu.up { "translate:0 -100%" } else { "" }
+                );
+                let open: Vec<Tab> = terminals.tabs.with(|tabs| tabs.iter().filter(|t| !t.ended).cloned().collect());
+                let items = open
+                    .into_iter()
+                    .map(|tab| {
+                        let (command, block) = (menu.command.clone(), menu.block.clone());
+                        view! {
+                            button(r#type="button", class="menu-item", role="menuitem", on:click=move |_| {
+                                terminals.menu.set(None);
+                                terminals.run(command.clone(), Target::In(tab.id), Some(block.clone()));
+                            }) {
+                                (icon("programming", "h-4 w-4"))
+                                span(class="min-w-0 flex-1 truncate") { (tab.name.clone()) }
+                            }
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let (command, block) = (menu.command.clone(), menu.block.clone());
+                view! {
+                    div(class="fixed inset-0 z-[59]", on:click=move |_| terminals.menu.set(None))
+                    div(class="glass popover fixed w-56", style=style, role="menu", aria-label="Run in") {
+                        (items)
+                        button(r#type="button", class="menu-item", role="menuitem", on:click=move |_| {
+                            terminals.menu.set(None);
+                            terminals.run(command.clone(), Target::New, Some(block.clone()));
+                        }) {
+                            (icon("add-circle", "h-4 w-4"))
+                            span(class="flex-1") { "New terminal" }
+                        }
+                    }
+                }
+            }
+            None => view! {},
+        })
+    }
+}
+
+/// A terminal's tab: its name (and whether it ended), and its close button.
+fn tab(terminals: Terminals, id: Id) -> View {
+    let shown = create_selector(move || {
+        terminals.tabs.with(|tabs| tabs.iter().find(|t| t.id == id).map(|t| (t.name.clone(), t.ended)).unwrap_or_default())
+    });
+    let front = create_selector(move || terminals.active.get() == Some(id));
+    view! {
+        div(class=move || if front.get() { "terminal-tab active" } else { "terminal-tab" }) {
+            button(
+                r#type="button",
+                class="terminal-tab-name",
+                role="tab",
+                aria-selected=move || front.get().to_string(),
+                on:click=move |_| terminals.activate(id),
+            ) {
+                (icon("programming", "h-4 w-4"))
+                span { (shown.with(|(name, _)| name.clone())) }
+                (if shown.with(|(_, ended)| *ended) { view! { span(class="text-faint") { "ended" } } } else { view! {} })
+            }
+            button(
+                r#type="button",
+                class="terminal-tab-close",
+                aria-label="Close the terminal",
+                title="Close",
+                on:click=move |_| terminals.close(id),
+            ) { (icon("close-circle", "h-4 w-4")) }
+        }
+    }
+}
+
+/// Watches the panel's size (to fit the terminal in front) and the theme (to recolour every terminal).
+fn observe(terminals: Terminals, screens: &web_sys::HtmlElement) {
+    let resized = Closure::<dyn FnMut(JsValue)>::new(move |_| {
+        if terminals.shown.get_untracked() {
+            fit(terminals.active.get_untracked());
+        }
+    });
+    if let Ok(observer) = web_sys::ResizeObserver::new(resized.as_ref().unchecked_ref()) {
+        observer.observe(screens);
+        OBSERVERS.with_borrow_mut(|o| o.push((observer.into(), resized)));
+    }
+    let recoloured = Closure::<dyn FnMut(JsValue)>::new(move |_| {
+        let theme = theme();
+        LIVE.with_borrow(|live| {
+            for l in live.values() {
+                let _ = js_sys::Reflect::set(&l.terminal.options(), &"theme".into(), &theme);
+            }
+        });
+    });
+    if let (Ok(observer), Some(root)) =
+        (web_sys::MutationObserver::new(recoloured.as_ref().unchecked_ref()), document().and_then(|d| d.document_element()))
+    {
+        let watched = web_sys::MutationObserverInit::new();
+        watched.set_attributes(true);
+        watched.set_attribute_filter(&js_sys::Array::of2(&"data-theme".into(), &"data-mode".into()));
+        let _ = observer.observe_with_options(&root, &watched);
+        OBSERVERS.with_borrow_mut(|o| o.push((observer.into(), recoloured)));
+    }
+}
+
+fn stop_observing() {
+    for (observer, _) in OBSERVERS.with_borrow_mut(std::mem::take) {
+        if let Some(observer) = observer.dyn_ref::<web_sys::ResizeObserver>() {
+            observer.disconnect();
+        } else if let Some(observer) = observer.dyn_ref::<web_sys::MutationObserver>() {
+            observer.disconnect();
+        }
+    }
+}
+
+/// The panel of terminals, for the admin: docked at the bottom on a desktop (its top edge dragged to resize it), a
+/// sheet over everything on a phone. It stays in the page while hidden, so the terminals go on.
+#[component]
+pub fn TerminalPanel() -> View {
+    let terminals = use_context::<Terminals>();
+    let panel = create_node_ref();
+    let screens = create_node_ref();
+    on_mount(move || {
+        let Some(element) = screens.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) else { return };
+        observe(terminals, &element);
+        terminals.screens.set(Some(element));
+    });
+    on_cleanup(move || {
+        stop_observing();
+        let ids: Vec<Id> = LIVE.with_borrow(|live| live.keys().copied().collect());
+        for id in ids {
+            drop_live(id);
+        }
+        terminals.screens.set(None);
+        // The rest once the panel is gone (unless another took its place meanwhile).
+        spawn_local(async move {
+            if terminals.screens.with_untracked(Option::is_none) {
+                terminals.tabs.set(Vec::new());
+                terminals.active.set(None);
+                terminals.shown.set(false);
+                terminals.menu.set(None);
+            }
+        });
+    });
+    // The panel's height, for the layout (the conversation and the thread end above it).
+    create_effect(move || {
+        let height = terminals.height.get();
+        if let Some(root) =
+            document().and_then(|d| d.document_element()).and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
+        {
+            let _ = root.style().set_property("--terminal-height", &format!("{height:.0}px"));
+        }
+    });
+    // Shown again: the terminal in front fits what may have changed meanwhile.
+    create_effect(move || {
+        if terminals.shown.get() {
+            let front = terminals.active.get_untracked();
+            spawn_local(async move {
+                TimeoutFuture::new(30).await;
+                fit(front);
+            });
+        }
+    });
+    let dragging = create_signal(false);
+    let on_grab = move |e: web_sys::PointerEvent| {
+        if let Some(grip) = e.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) {
+            let _ = grip.set_pointer_capture(e.pointer_id());
+        }
+        e.prevent_default();
+        dragging.set(true);
+    };
+    let on_drag = move |e: web_sys::PointerEvent| {
+        if !dragging.get_untracked() {
+            return;
+        }
+        let Some(element) = panel.try_get().and_then(|n| n.dyn_into::<web_sys::Element>().ok()) else { return };
+        let bottom = element.get_bounding_client_rect().bottom();
+        let most = web_sys::window().and_then(|w| w.inner_height().ok()).and_then(|h| h.as_f64()).unwrap_or(800.0) * 0.8;
+        terminals.height.set((bottom - f64::from(e.client_y())).clamp(MIN_HEIGHT, most.max(MIN_HEIGHT)));
+    };
+    let on_drop = move |_: web_sys::PointerEvent| {
+        if dragging.get_untracked() {
+            dragging.set(false);
+            if let Some(s) = storage() {
+                let _ = s.set_item(HEIGHT_KEY, &format!("{:.0}", terminals.height.get_untracked()));
+            }
+        }
+    };
+    let ids = create_selector(move || terminals.tabs.with(|tabs| tabs.iter().map(|t| t.id).collect::<Vec<_>>()));
+
+    view! {
+        section(
+            r#ref=panel,
+            class=move || if terminals.shown.get() { "terminal-panel glass pane" } else { "terminal-panel glass pane hidden" },
+            aria-label="Terminals",
+        ) {
+            div(
+                class="terminal-grip",
+                aria-hidden="true",
+                on:pointerdown=on_grab,
+                on:pointermove=on_drag,
+                on:pointerup=on_drop,
+                on:pointercancel=on_drop,
+            )
+            div(class="terminal-bar") {
+                div(class="terminal-tabs", role="tablist") {
+                    Keyed(list=ids, view=move |id| tab(terminals, id), key=|id| *id)
+                }
+                button(
+                    r#type="button",
+                    class="btn btn-icon btn-small",
+                    aria-label="New terminal",
+                    title="New terminal",
+                    on:click=move |_| spawn_local(async move {
+                        terminals.open_new().await;
+                    }),
+                ) { (icon("add-circle", "h-[18px] w-[18px]")) }
+                div(class="flex-1")
+                button(
+                    r#type="button",
+                    class="btn btn-icon btn-small",
+                    aria-label="Hide the terminal",
+                    title="Hide",
+                    on:click=move |_| terminals.shown.set(false),
+                ) { (icon("alt-arrow-down", "h-[18px] w-[18px]")) }
+            }
+            div(class="terminal-body") {
+                div(r#ref=screens, class="terminal-screens")
+                (if ids.with(Vec::is_empty) {
+                    view! {
+                        div(class="terminal-empty") {
+                            p { "No terminal is open." }
+                            button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| spawn_local(async move {
+                                terminals.open_new().await;
+                            })) { (icon("add-circle", "h-4 w-4")) "New terminal" }
+                        }
+                    }
+                } else {
+                    view! {}
+                })
+            }
+        }
+        (run_menu(terminals))
+    }
+}

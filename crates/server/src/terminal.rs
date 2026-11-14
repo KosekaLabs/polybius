@@ -478,7 +478,9 @@ pub struct Terminals {
 
 impl Terminals {
     fn new(enabled: bool, shell: Shell) -> Self {
-        Self { enabled, shell, open: Mutex::default(), next: AtomicI64::new(1) }
+        // Ids count from the time, so a terminal's id is never one from before a restart (a page still showing that one
+        // would take the new one for it).
+        Self { enabled, shell, open: Mutex::default(), next: AtomicI64::new(now()) }
     }
 
     fn get(&self, id: Id) -> ApiResult<Arc<Terminal>> {

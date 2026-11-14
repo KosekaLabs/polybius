@@ -76,4 +76,11 @@ web-sys = { version = "0.3.107", features = [
   "ScrollIntoViewOptions",
   "ScrollLogicalPosition",
   "ScrollBehavior",
+  "WebSocket",
+  "BinaryType",
+  "DomRect",
+  "PointerEvent",
+  "ResizeObserver",
+  "MutationObserver",
+  "MutationObserverInit",
 ] }

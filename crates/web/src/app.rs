@@ -69,6 +69,9 @@ pub fn App() -> View {
     appearance::apply(theme, mode);
     let store = Store::new();
     provide_context(store);
+    let terminals = crate::terminal::Terminals::new(store);
+    provide_context(terminals);
+    crate::terminal::listen_for_code_buttons(store, terminals);
     crate::notes::listen_for_note_links(store);
     crate::notify::listen_for_taps(store);
     store.start();
@@ -105,6 +108,15 @@ pub fn App() -> View {
     let thread_open = create_selector(move || {
         store.thread.with(Option::is_some) && store.screen.get() == Screen::Chat && store.pane.get() == Pane::Chat
     });
+    // The admin's terminals: their panel, and the Run buttons of code blocks (shown through the root's class).
+    let terminal = create_selector(move || store.terminal.get() && store.phase.get() == Phase::Ready);
+    create_effect(move || {
+        let on = terminal.get();
+        if let Some(root) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.document_element()) {
+            let _ = root.class_list().toggle_with_force("terminal-on", on);
+        }
+    });
+    let docked = create_selector(move || terminal.get() && terminals.shown.get());
 
     view! {
         (match phase.get() {
@@ -118,7 +130,7 @@ pub fn App() -> View {
             },
             Phase::SignedOut => view! { Welcome() },
             Phase::Ready => view! {
-                div(class="app-root") {
+                div(class=move || if docked.get() { "app-root terminal-docked" } else { "app-root" }) {
                     // On a phone the sidebar slides in over the conversation, over a blur; from md up it stays.
                     (if sidebar_open.get() {
                         view! { div(class="backdrop z-[39] md:hidden", on:click=move |_| store.sidebar_open.set(false)) }
@@ -141,6 +153,7 @@ pub fn App() -> View {
                         view! {}
                     })
                     ThreadPanel()
+                    (if terminal.get() { view! { crate::terminal::TerminalPanel() } } else { view! {} })
                     Dialogs()
                 }
             },
