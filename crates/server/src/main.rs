@@ -25,6 +25,8 @@ mod profile;
 mod pulls;
 mod push;
 mod repos;
+#[allow(dead_code)]
+mod resident;
 mod space;
 mod voice;
 mod work;
