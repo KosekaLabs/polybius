@@ -764,11 +764,11 @@ fn contained(
             let target = targets(data).join(copy.shown.file_name().unwrap_or_default());
             command.arg("--bind").arg(target.as_os_str()).arg(copy.shown.join("target").as_os_str());
         }
-        // The build slot: its programs, and its lock.
-        command.arg("--ro-bind").arg(tools(data).as_os_str()).arg(TOOLS_IN_CONTAINER);
-        let lock = build_lock(data);
-        command.arg("--ro-bind").arg(lock.as_os_str()).arg(lock.as_os_str());
     }
+    // The build slot, shared by every container: its programs, and its lock.
+    command.arg("--ro-bind").arg(tools(data).as_os_str()).arg(TOOLS_IN_CONTAINER);
+    let lock = build_lock(data);
+    command.arg("--ro-bind").arg(lock.as_os_str()).arg(lock.as_os_str());
     for copy in copies.iter().filter(|c| !c.writable) {
         command.arg("--ro-bind").arg(copy.path.as_os_str()).arg(copy.shown.as_os_str());
     }
@@ -803,10 +803,9 @@ fn contained(
     };
     set("HOME", home.as_os_str());
     let npm = home.join(".npm-global");
-    // (The agent's own global npm tools come last, so nothing it leaves there can stand in for a system program. A
-    // resident session's builds go through the build slot first.)
-    let slotted = if resident.is_some() { format!("{TOOLS_IN_CONTAINER}:") } else { String::new() };
-    let path = format!("{slotted}/opt/cargo/bin:/opt/node/bin:/usr/local/bin:/usr/bin:/bin:{}/bin", npm.display());
+    // (The builds go through the build slot first. The agent's own global npm tools come last, so nothing it leaves
+    // there can stand in for a system program.)
+    let path = format!("{TOOLS_IN_CONTAINER}:/opt/cargo/bin:/opt/node/bin:/usr/local/bin:/usr/bin:/bin:{}/bin", npm.display());
     set("PATH", path.as_ref());
     // npm keeps its cache, and what it installs globally, in the agent's home (Node itself is read only).
     set("npm_config_cache", home.join(".npm").as_os_str());
@@ -824,9 +823,9 @@ fn contained(
     for (key, value) in identity.env() {
         set(&key, value.as_ref());
     }
+    set("POLYBIUS_TOOLS", TOOLS_IN_CONTAINER.as_ref());
+    set("POLYBIUS_BUILD_LOCK", build_lock(data).as_os_str());
     if let Some(place) = resident {
-        set("POLYBIUS_TOOLS", TOOLS_IN_CONTAINER.as_ref());
-        set("POLYBIUS_BUILD_LOCK", build_lock(data).as_os_str());
         set("POLYBIUS_WORK", folder(data).join("work").as_os_str());
         set("POLYBIUS_SESSION", format!("{}-{}", place.0, place.1.unwrap_or(0)).as_ref());
     }
@@ -979,6 +978,7 @@ async fn set_up_with(
     job: &crate::jobs::Job,
     copies: Vec<Copy>,
 ) -> Result<Setup, String> {
+    ready_tools(&state.data)?;
     let identity = Identity::of(me, &state.public_origin);
     let place = place_in_words(channel);
     let permissions = crate::agents::permissions_in(&state.db).await;
@@ -1444,12 +1444,16 @@ async fn land(
 mod tests {
     use super::*;
 
-    /// Runs one of the build slot's programs as a container would, with stand-ins for the real ones that note how
-    /// they were run (and whether in the slot).
-    fn slotted(folder: &FsPath, from: &FsPath, program: &str, args: &[&str]) {
+    /// Runs one of the build slot's programs as a container would (with `path` as its PATH, `{tools}` and `{real}` in
+    /// it standing for its folder and the stand-ins' folder), with stand-ins for the real programs that note how they
+    /// were run (and whether in the slot). Answers its exit code.
+    fn slotted(folder: &FsPath, from: &FsPath, path: &str, program: &str, args: &[&str]) -> i32 {
         let tools = folder.join("tools");
-        let path = format!("{}:{}:/usr/bin:/bin", tools.display(), folder.join("real").display());
-        let ran = std::process::Command::new(tools.join(program))
+        let path = path
+            .replace("{tools}", &tools.to_string_lossy())
+            .replace("{real}", &folder.join("real").to_string_lossy())
+            .replace("{empty}", &folder.join("empty").to_string_lossy());
+        std::process::Command::new(tools.join(program))
             .args(args)
             .current_dir(from)
             .env_clear()
@@ -1460,8 +1464,9 @@ mod tests {
             .env("POLYBIUS_SESSION", "1-2")
             .env("LOG", folder.join("log"))
             .status()
-            .unwrap();
-        assert!(ran.success());
+            .unwrap()
+            .code()
+            .unwrap_or(-1)
     }
 
     #[test]
@@ -1469,7 +1474,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let folder = std::env::temp_dir().join(format!("polybius-slot-{}", std::process::id()));
         let (tools, real, tree) = (folder.join("tools"), folder.join("real"), folder.join("work/project"));
-        for made in [&tools, &real, &tree.join("target")] {
+        for made in [&tools, &real, &tree.join("target"), &folder.join("empty")] {
             std::fs::create_dir_all(made).unwrap();
         }
         let stand_in = "#!/bin/sh\necho \"${0##*/} $* (${POLYBIUS_BUILD_SLOT:-outside})\" >>\"$LOG\"\n";
@@ -1489,26 +1494,40 @@ mod tests {
         std::process::Command::new("touch").args(["-d", "2001-01-01", "main.rs"]).current_dir(&tree).status().unwrap();
         let before = std::fs::metadata(tree.join("main.rs")).unwrap().modified().unwrap();
 
-        slotted(&folder, &tree, "cargo", &["run", "--bin", "it's", "--", "--port", "1"]);
-        slotted(&folder, &tree, "trunk", &["serve"]);
-        slotted(&folder, &tree, "trunk", &["build"]);
-        slotted(&folder, &tree, "npm", &["run", "dev"]);
-        slotted(&folder, &tree, "npm", &["install"]);
+        // The slot's folder is in the middle of the PATH, after one without the programs.
+        let path = "{empty}:{tools}:{real}:/usr/bin:/bin";
+        for (program, args) in [
+            ("cargo", &["run", "--bin", "it's", "--", "--port", "1"][..]),
+            ("cargo", &["+stable", "--quiet", "build", "--release"]),
+            ("cargo", &["-C", "../project", "clippy"]),
+            ("trunk", &["serve"]),
+            ("trunk", &["build"]),
+            ("npm", &["run", "dev"]),
+            ("npm", &["install"]),
+            ("npm", &["run", "check"]),
+        ] {
+            assert_eq!(slotted(&folder, &tree, path, program, args), 0);
+        }
         let log = std::fs::read_to_string(folder.join("log")).unwrap();
         assert_eq!(
             log.lines().collect::<Vec<_>>(),
             [
-                "cargo build --bin it's (held)",
                 "cargo run --bin it's -- --port 1 (outside)",
+                "cargo +stable --quiet build --release (held)",
+                "cargo -C ../project clippy (held)",
                 "trunk serve (outside)",
                 "trunk build (held)",
                 "npm run dev (outside)",
                 "npm install (held)",
+                "npm run check (held)",
             ]
         );
         // The tree's files were made newer than the other session's builds, and the cache is this session's now.
         assert!(std::fs::metadata(tree.join("main.rs")).unwrap().modified().unwrap() > before);
         assert_eq!(std::fs::read_to_string(tree.join("target/.polybius-session")).unwrap(), "1-2\n");
+        // Never the slot's own program again, however its folder is written in the PATH.
+        assert_eq!(slotted(&folder, &tree, "{tools}:{tools}", "cargo", &["build"]), 127);
+        assert_eq!(slotted(&folder, &tree, "{tools}/:{real}", "cargo", &["build"]), 127);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }
