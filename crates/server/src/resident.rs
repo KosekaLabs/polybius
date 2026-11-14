@@ -413,6 +413,10 @@ mod tests {
         PathBuf::from("/srv/polybius")
     }
 
+    fn state(place: Place) -> Option<State> {
+        find(place).map(|session| *session.state())
+    }
+
     #[test]
     fn events_in_words() {
         let line = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Let me look."},
@@ -497,5 +501,138 @@ mod tests {
         assert_eq!(closing(&waiting, start + limits.limit, &limits), Some(Why::Limit));
         let recent = State { last: start + limits.limit - Duration::from_secs(1), ..quiet };
         assert_eq!(closing(&recent, start + limits.limit, &limits), Some(Why::Limit));
+    }
+
+    /// A stand-in for Claude Code: it answers each message line with a tool use and a result. A message saying
+    /// "background" leaves a task running, answers, and when the task ends begins a turn by itself; one saying "exit"
+    /// ends it.
+    const FAKE_CLAUDE: &str = r#"
+first=1
+while IFS= read -r line; do
+  if [ "$first" = 1 ]; then echo '{"type":"system","subtype":"init","session_id":"s"}'; first=0; fi
+  case "$line" in
+    *exit*) exit 0 ;;
+    *background*)
+      echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"sleep 1","run_in_background":true}}]}}'
+      echo '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","run_id":"r1","task_type":"local_bash","description":"Sleep"}]}'
+      echo '{"type":"result","subtype":"success","is_error":false,"result":"Started it."}'
+      sleep 1
+      echo '{"type":"system","subtype":"task_notification","task_id":"b1","status":"completed","summary":"done"}'
+      echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'
+      echo '{"type":"result","subtype":"success","is_error":false,"result":"It finished."}'
+      ;;
+    *)
+      echo 'a warning, not an event'
+      echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"/srv/polybius/agent/work/x/a.rs"}}]}}'
+      echo '{"type":"result","subtype":"success","is_error":false,"result":"Done."}'
+      ;;
+  esac
+done
+"#;
+
+    /// A folder of the test's own.
+    fn folder(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("polybius-resident-{}-{name}", std::process::id()))
+    }
+
+    /// The stand-in's command, its script written into the test's folder.
+    fn fake_claude(name: &str) -> Command {
+        let folder = folder(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let script = folder.join("claude.sh");
+        std::fs::write(&script, FAKE_CLAUDE).unwrap();
+        let mut command = Command::new("/bin/sh");
+        command.arg(script);
+        command
+    }
+
+    /// Limits short enough for a test.
+    const QUICK: Limits = Limits {
+        idle: Duration::from_millis(600),
+        silent: Duration::from_secs(20),
+        limit: Duration::from_secs(60),
+        grace: Duration::from_secs(5),
+        tick: Duration::from_millis(50),
+    };
+
+    async fn next(events: &mut mpsc::UnboundedReceiver<(Place, Happening)>) -> Happening {
+        let (_, happening) =
+            tokio::time::timeout(Duration::from_secs(10), events.recv()).await.expect("an event in time").expect("an event");
+        happening
+    }
+
+    #[tokio::test]
+    async fn a_session_answers_works_in_the_background_and_closes_when_idle() {
+        let place = (9001, Some(1));
+        let (sender, mut events) = mpsc::unbounded_channel();
+        spawn_with(place, 7, fake_claude("idle"), data(), sender, QUICK).unwrap();
+        assert!(is_live(place));
+        assert_eq!(asker(place), Some(7));
+        assert!(spawn_with(place, 7, fake_claude("idle"), data(), mpsc::unbounded_channel().0, QUICK).is_err());
+
+        send(place, "hello").await.unwrap();
+        assert!(began(place).await);
+        assert_eq!(next(&mut events).await, Happening::Began);
+        assert!(matches!(next(&mut events).await, Happening::Step(s) if s == "Reading x/a.rs"));
+        assert_eq!(next(&mut events).await, Happening::Result { text: "Done.".into(), is_error: false });
+        assert!(state(place).unwrap().idle());
+
+        send(place, "go on in the background").await.unwrap();
+        assert!(matches!(next(&mut events).await, Happening::Step(_)));
+        assert_eq!(next(&mut events).await, Happening::Background { running: true });
+        assert_eq!(next(&mut events).await, Happening::Result { text: "Started it.".into(), is_error: false });
+        // Answered, but its task still runs: it is not idle, and does not close.
+        let waiting = state(place).unwrap();
+        assert_eq!((waiting.turns, waiting.background), (0, true));
+        assert_eq!(closing(&waiting, waiting.last + QUICK.idle, &QUICK), None);
+        assert_eq!(next(&mut events).await, Happening::Woke);
+        assert_eq!(next(&mut events).await, Happening::Background { running: false });
+        assert_eq!(next(&mut events).await, Happening::Result { text: "It finished.".into(), is_error: false });
+        let done = state(place).unwrap();
+        assert!(done.idle());
+        assert_eq!(closing(&done, done.last + QUICK.idle, &QUICK), Some(Why::Idle));
+
+        // Idle long enough, it closes, and is gone.
+        assert_eq!(next(&mut events).await, Happening::Closed { why: Some(Why::Idle) });
+        assert!(!is_live(place));
+        assert!(send(place, "anyone?").await.is_err());
+        std::fs::remove_dir_all(folder("idle")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_session_stops_or_ends_on_its_own() {
+        let place = (9002, None);
+        let (sender, mut events) = mpsc::unbounded_channel();
+        spawn_with(place, 7, fake_claude("stop"), data(), sender, QUICK).unwrap();
+        send(place, "go on in the background").await.unwrap();
+        assert_eq!(next(&mut events).await, Happening::Began);
+        assert!(matches!(next(&mut events).await, Happening::Step(_)));
+        // Stopped while its task runs, it is killed at once.
+        close(place).await;
+        assert!(!is_live(place));
+        loop {
+            match next(&mut events).await {
+                Happening::Closed { why } => {
+                    assert_eq!(why, Some(Why::Stopped));
+                    break;
+                }
+                Happening::Woke => panic!("a stopped session went on"),
+                _ => {}
+            }
+        }
+
+        let place = (9002, Some(2));
+        let (sender, mut events) = mpsc::unbounded_channel();
+        spawn_with(place, 7, fake_claude("exit"), data(), sender, QUICK).unwrap();
+        send(place, "exit").await.unwrap();
+        loop {
+            if let Happening::Closed { why } = next(&mut events).await {
+                assert_eq!(why, None);
+                break;
+            }
+        }
+        assert!(!is_live(place));
+        std::fs::remove_dir_all(folder("stop")).unwrap();
+        std::fs::remove_dir_all(folder("exit")).unwrap();
     }
 }
