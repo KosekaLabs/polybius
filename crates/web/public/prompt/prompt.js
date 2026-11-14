@@ -3,11 +3,14 @@
 // is shown. Files sit inside the text as small pills, one character each. A + menu offers a file or a recording, and a
 // round button sends. An @ starting a word lists the parties who may be mentioned, narrowed as the word grows.
 //
-//   const box = window.polybiusPrompt.mount(host, {placeholder, labels, initial, onSubmit, onChange, onAttach, onFiles,
-//                                                  onRecord})
+//   const box = window.polybiusPrompt.mount(host, {placeholder, labels, look, initial, onSubmit, onChange, onAttach,
+//                                                  onFiles, onRecord})
 //   box.insertFile(file)  box.updateFile(key, patch)  box.removeFile(key)  box.getContent()  box.setContent(content)
 //   box.clear()  box.focus()  box.setRecording({state, label})  box.setDisabled(flag)  box.setParties(parties)
 //   box.destroy()
+//
+// `look` is "glass" (the default: a pill of glass, the + at its start) or "bubble" (no glass of its own, the text flush
+// with the host's messages, the + beside the send button at its end), for a box that is a bubble of a conversation.
 //
 // Content is {text, files}: the text holds one U+FFFC OBJECT REPLACEMENT CHARACTER where each file sits, and `files`
 // lists the files' descriptions ({key, name, mime, size, kind, url, pending, …}) in the order of those characters.
@@ -715,6 +718,7 @@ function mount(host, options) {
 	// ---- The parts -------------------------------------------------------------------------------------------------
 
 	const root = element("div", "pbx")
+	if (options.look === "bubble") root.setAttribute("data-look", "bubble")
 	// Unseen (yet able to take focus) until its stylesheet is in.
 	root.style.opacity = "0"
 	const glass = element("div", "pbx-glass")

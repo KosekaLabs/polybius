@@ -873,6 +873,51 @@
 }
 
 /* ------------------------------------------------------------------------------------------------------------------
+ * The bubble look (`look: "bubble"`): no glass, the text flush with the host's messages, the + (or the recording)
+ * beside the send button at the end.
+ * ---------------------------------------------------------------------------------------------------------------- */
+
+.pbx[data-look="bubble"] {
+	--pbx-line: calc(1.5em + 12px);
+	--pbx-scroll-edge: 6px;
+	--pbx-scroll-clear: 1px;
+	--pbx-end: calc(var(--pbx-inset) + var(--pbx-left, 32px) + 32px + var(--pbx-s));
+}
+
+.pbx[data-look="bubble"] .pbx-glass,
+.pbx[data-look="bubble"] .pbx-band {
+	display: none;
+}
+
+.pbx[data-look="bubble"] .pbx-editor {
+	padding: 6px var(--pbx-end) 6px 0;
+}
+
+.pbx[data-look="bubble"] .pbx-placeholder {
+	top: 6px;
+	left: 0;
+	right: var(--pbx-end);
+}
+
+.pbx[data-look="bubble"] .pbx-more,
+.pbx[data-look="bubble"] .pbx-rec {
+	left: auto;
+	right: calc(var(--pbx-inset) + 32px + var(--pbx-s) / 2);
+}
+
+/* (Within the text's own edges: the box clips what passes them.) */
+.pbx[data-look="bubble"] .pbx-block {
+	margin-right: 0;
+	margin-left: 0;
+}
+
+.pbx[data-look="bubble"] .pbx-menu {
+	left: auto;
+	right: 0;
+	transform-origin: bottom right;
+}
+
+/* ------------------------------------------------------------------------------------------------------------------
  * States.
  * ---------------------------------------------------------------------------------------------------------------- */
 

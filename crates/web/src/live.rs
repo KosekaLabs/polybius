@@ -4,7 +4,7 @@
 //! it cannot open because the session ended, the person is taken back to the sign-in screen. The connection also tells
 //! the server whether the page is in front of its person, so notifications reach only those who would not see the
 //! message otherwise, when its person uses the page (at most every half a minute), for whether they are online or away,
-//! and what they start or stop doing in a conversation (`activity.rs`).
+//! what they start or stop doing in a conversation (`activity.rs`), and what they write (`drafts.rs`).
 
 use std::cell::RefCell;
 
@@ -131,6 +131,8 @@ pub fn connect(store: Store) {
                 let (sender, said) = unbounded();
                 OUTGOING.with(|slot| *slot.borrow_mut() = Some(sender));
                 let _ = outgoing.send(Message::Text(visibility().into())).await;
+                // The drafts go again as they are now: the server may have missed changes, or restarted.
+                crate::drafts::resend();
                 let received = incoming.map(Input::Received).chain(stream::once(std::future::ready(Input::Closed)));
                 let mut inputs = stream::select(received, said.map(Input::Say));
                 while let Some(input) = inputs.next().await {

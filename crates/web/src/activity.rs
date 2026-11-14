@@ -1,6 +1,6 @@
-//! What the person is doing in a conversation (typing, recording a voice message, attaching a file), told to its members
-//! through the live connection: as it starts, renewed every three seconds while it goes on (the server lets it lapse
-//! otherwise), and as it stops. Typing stops by itself four seconds after the last keystroke.
+//! What the person is doing in a conversation (recording a voice message, attaching a file), told to its members through
+//! the live connection: as it starts, renewed every three seconds while it goes on (the server lets it lapse otherwise),
+//! and as it stops. Typing is not told from here: the server reads it from the person's draft (`drafts.rs`).
 
 use std::{
     cell::{Cell, RefCell},
@@ -11,8 +11,6 @@ use polybius_protocol::{Activity, ActivitySignal};
 
 use crate::store::DraftKey;
 
-/// How long typing lasts after the last keystroke.
-const TYPING_PAUSE_MS: f64 = 4_000.0;
 /// How often what goes on is told again.
 const RENEW_MS: f64 = 3_000.0;
 
@@ -20,8 +18,6 @@ const RENEW_MS: f64 = 3_000.0;
 struct Doing {
     /// How many of it are under way (two files uploading at once end with the second).
     count: u32,
-    /// When they last typed (for typing).
-    typed_at: f64,
     /// When the server was last told.
     told_at: f64,
 }
@@ -31,20 +27,6 @@ struct Doing {
 struct Doings(HashMap<(DraftKey, Activity), Doing>);
 
 impl Doings {
-    /// They typed in a place: typing begins there, or goes on.
-    fn typed(&mut self, place: DraftKey, now: f64) -> Option<ActivitySignal> {
-        match self.0.get_mut(&(place, Activity::Typing)) {
-            Some(doing) => {
-                doing.typed_at = now;
-                None
-            }
-            None => {
-                self.0.insert((place, Activity::Typing), Doing { count: 1, typed_at: now, told_at: now });
-                Some(signal(place, Activity::Typing, true))
-            }
-        }
-    }
-
     /// One more of something begins in a place.
     fn begin(&mut self, place: DraftKey, activity: Activity, now: f64) -> Option<ActivitySignal> {
         match self.0.get_mut(&(place, activity)) {
@@ -53,7 +35,7 @@ impl Doings {
                 None
             }
             None => {
-                self.0.insert((place, activity), Doing { count: 1, typed_at: now, told_at: now });
+                self.0.insert((place, activity), Doing { count: 1, told_at: now });
                 Some(signal(place, activity, true))
             }
         }
@@ -75,20 +57,15 @@ impl Doings {
         self.0.remove(&(place, activity)).map(|_| signal(place, activity, false))
     }
 
-    /// What time changes: typing paused long enough stops, and what goes on is told again every few seconds.
+    /// What time changes: what goes on is told again every few seconds.
     fn tick(&mut self, now: f64) -> Vec<ActivitySignal> {
         let mut told = Vec::new();
-        self.0.retain(|(place, activity), doing| {
-            if *activity == Activity::Typing && now - doing.typed_at >= TYPING_PAUSE_MS {
-                told.push(signal(*place, *activity, false));
-                return false;
-            }
+        for ((place, activity), doing) in &mut self.0 {
             if now - doing.told_at >= RENEW_MS {
                 doing.told_at = now;
                 told.push(signal(*place, *activity, true));
             }
-            true
-        });
+        }
         told
     }
 }
@@ -117,7 +94,7 @@ fn change(apply: impl FnOnce(&mut Doings, f64) -> Option<ActivitySignal>) {
     tell(told);
 }
 
-/// Every second: typing that paused stops, and what goes on is told again (started once, for the page's life).
+/// Every second: what goes on is told again (started once, for the page's life).
 fn keep_time() {
     thread_local!(static TICKING: Cell<bool> = const { Cell::new(false) });
     if TICKING.with(|t| t.replace(true)) {
@@ -129,16 +106,6 @@ fn keep_time() {
         tell(told);
     })
     .forget();
-}
-
-/// The person typed in a place's message box.
-pub fn typed(place: DraftKey) {
-    change(|doings, now| doings.typed(place, now));
-}
-
-/// The person stopped typing in a place (they sent the message, or emptied the box).
-pub fn stopped_typing(place: DraftKey) {
-    change(|doings, _| doings.stop(place, Activity::Typing));
 }
 
 /// A file begins uploading in a place.
@@ -170,18 +137,14 @@ mod tests {
     const HERE: DraftKey = (4, None);
 
     #[test]
-    fn typing_starts_once_and_pauses() {
+    fn recording_is_renewed_until_it_stops() {
         let mut doings = Doings::default();
-        assert_eq!(doings.typed(HERE, 0.0), Some(signal(HERE, Activity::Typing, true)));
-        assert_eq!(doings.typed(HERE, 1_000.0), None);
-        // Renewed while it goes on.
+        assert_eq!(doings.begin(HERE, Activity::Recording, 0.0), Some(signal(HERE, Activity::Recording, true)));
         assert!(doings.tick(2_000.0).is_empty());
-        assert_eq!(doings.tick(3_000.0), vec![signal(HERE, Activity::Typing, true)]);
-        // Four seconds after the last keystroke, it stops.
-        assert_eq!(doings.tick(5_000.0), vec![signal(HERE, Activity::Typing, false)]);
-        assert!(doings.tick(9_000.0).is_empty());
+        assert_eq!(doings.tick(3_000.0), vec![signal(HERE, Activity::Recording, true)]);
+        assert_eq!(doings.stop(HERE, Activity::Recording), Some(signal(HERE, Activity::Recording, false)));
         // Stopping what is not under way says nothing.
-        assert_eq!(doings.stop(HERE, Activity::Typing), None);
+        assert_eq!(doings.stop(HERE, Activity::Recording), None);
     }
 
     #[test]

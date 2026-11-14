@@ -195,8 +195,40 @@ fn profile(store: Store) -> View {
                 view! {}
             })
         }
+        (live_drafts_switch(store))
     };
     card("Profile", "", content)
+}
+
+/// Whether one's drafts show live to the others in a conversation: on or off, saved at once.
+fn live_drafts_switch(store: Store) -> View {
+    let choose = move |on: bool| {
+        if store.live_drafts.get_untracked() == on {
+            return;
+        }
+        store.live_drafts.set(on);
+        let form = EditProfile { live_drafts: Some(on), ..EditProfile::default() };
+        spawn_local(async move {
+            if let Err(e) = api::patch::<User>("/api/me", &form).await {
+                store.live_drafts.set(!on);
+                store.fail(e);
+            }
+        });
+    };
+    view! {
+        div(class="space-y-1/2") {
+            div(class="flex flex-wrap items-center justify-between gap-1") {
+                span(class="label mb-0") { "Show my drafts live" }
+                div(class="segmented glass-chip shrink-0", role="group", aria-label="Show my drafts live") {
+                    button(r#type="button", class="segment", aria-pressed=move || store.live_drafts.get().to_string(), on:click=move |_| choose(true)) { "On" }
+                    button(r#type="button", class="segment", aria-pressed=move || (!store.live_drafts.get()).to_string(), on:click=move |_| choose(false)) { "Off" }
+                }
+            }
+            p(class="hint") {
+                "The others in a conversation see what you write as you write it, with the files you add and while you record. Off, they see only that you are typing."
+            }
+        }
+    }
 }
 
 fn notifications_card(store: Store) -> View {
