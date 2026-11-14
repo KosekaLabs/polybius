@@ -243,24 +243,6 @@ impl Drop for Job {
     }
 }
 
-/// Stops every piece of work under way, waiting ones included, in `who`'s name (before the server restarts, say).
-pub fn stop_all(who: &str) {
-    for entry in running().iter() {
-        entry.stop.send_if_modified(|stopped| {
-            if stopped.is_some() {
-                return false;
-            }
-            *stopped = Some(who.to_owned());
-            true
-        });
-    }
-}
-
-/// Whether any piece of work is under way.
-pub fn any() -> bool {
-    !running().is_empty()
-}
-
 /// Every piece of work under way, waiting ones included, as their members see them.
 pub fn snapshot() -> Vec<AgentJob> {
     running().iter().map(|r| r.job.clone()).collect()

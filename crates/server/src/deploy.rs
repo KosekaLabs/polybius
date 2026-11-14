@@ -12,6 +12,13 @@
 //!
 //! One deploy at a time. Its log is `deploy.log` in the workspace's folder; what a restart is for, and the commit of the
 //! version kept for a rollback, are in `deploy.json` beside it.
+//!
+//! A restart (a deploy's, or a rollback's) waits for the agent to reach a safe point first (see `work::safe_point`): no
+//! new piece of work starts meanwhile (what is asked of the agent waits, kept, and runs again once the server is back),
+//! and the work under way finishes and comes in as usual, 10 minutes at most. Then the sessions still at work are told
+//! the restart comes in 2 minutes, to commit what is done and say where they stand; past those, they are stopped, their
+//! commits come onto the main branch, what they left uncommitted onto a branch of its own, and what they were asked
+//! runs again after the restart. The deploy's state says what it waits for.
 
 use std::{
     ffi::OsString,
@@ -48,6 +55,12 @@ const TAIL: usize = 25;
 const KEEP_COPIES: usize = 10;
 /// The file that marks a build folder as Polybius's own (in its `.git`): no other folder is ever cleaned for a build.
 const MARK: &str = "polybius-build";
+/// How long a restart waits for the agent to finish what it is doing.
+const AGENT_WAIT: Duration = Duration::from_secs(10 * 60);
+/// Then how long the agent has, once told that the restart comes.
+const LAST_CALL: Duration = Duration::from_secs(2 * 60);
+/// How long the agent's sessions have to close, their changes coming in, once the wait is over.
+const CLOSING: Duration = Duration::from_secs(2 * 60);
 
 /// The commit this binary was built from, when a deploy built it.
 pub const COMMIT: Option<&str> = option_env!("POLYBIUS_COMMIT");
@@ -174,6 +187,47 @@ fn set_phase(phase: DeployState) {
 
 fn step(commit: &str, step: &str, started_at: i64) {
     set_phase(DeployState::Running { commit: Some(commit.to_owned()), step: step.to_owned(), started_at });
+}
+
+/// Changes what the deploy (or rollback) under way says it does.
+fn set_step(now: &str) {
+    if let DeployState::Running { step, .. } = &mut *PHASE.lock().unwrap_or_else(PoisonError::into_inner) {
+        now.clone_into(step);
+    }
+}
+
+/// "1 conversation", "3 conversations".
+fn conversations(count: usize) -> String {
+    if count == 1 { "1 conversation".to_owned() } else { format!("{count} conversations") }
+}
+
+/// How a restart waits for the agent.
+fn agent_wait() -> crate::work::Wait {
+    let minutes = LAST_CALL.as_secs() / 60;
+    crate::work::Wait {
+        cap: AGENT_WAIT,
+        last_call: LAST_CALL,
+        notice: format!("Polybius restarts in {minutes} minutes: commit what is done now, and say where you are."),
+        closing: CLOSING,
+        poll: Duration::from_secs(1),
+        among: |_| true,
+    }
+}
+
+/// Shows how a restart's wait for the agent goes, in the deploy's state and the log.
+fn waiting(stage: crate::work::Waiting) {
+    use crate::work::Waiting;
+    let now = match stage {
+        Waiting::Working(count) => format!("Waiting for the agent to finish in {}", conversations(count)),
+        Waiting::LastCall(count) => format!(
+            "Waiting for the agent: told it in {} that Polybius restarts in {} minutes",
+            conversations(count),
+            LAST_CALL.as_secs() / 60
+        ),
+        Waiting::Closing => "Closing the agent's sessions".to_owned(),
+    };
+    tracing::info!("{now}");
+    set_step(&now);
 }
 
 /// The server's binary, as it was started: once a deploy renames it, the system names it by its new name, so it is
@@ -680,30 +734,36 @@ fn install(binary: &Path, site: &Path) -> std::io::Result<Installed> {
     Ok(Installed { exe, web })
 }
 
-/// Restarts the server into the binary now in its place: the drafts committed and nothing being written, then the
-/// process replaced by the new program, with the same arguments and environment. Answers only if it could not.
+/// Restarts the server into the binary now in its place: once the agent is at a safe point (see the top), the drafts
+/// committed and nothing being written, the process is replaced by the new program, with the same arguments and
+/// environment. Answers only if it could not.
 async fn restart(state: &AppState) -> String {
+    restart_with(state, &agent_wait(), waiting, replace_process).await
+}
+
+/// `restart`, waiting for the agent as `wait` says (`told` hears how it goes), and replacing the process with `exec`.
+async fn restart_with(
+    state: &AppState,
+    wait: &crate::work::Wait,
+    told: impl FnMut(crate::work::Waiting),
+    exec: impl FnOnce() -> std::io::Error,
+) -> String {
     // (A moment for the answer to whoever asked to reach them.)
     tokio::time::sleep(Duration::from_millis(500)).await;
-    // The agent's work under way is stopped first, and what it did comes in (onto a branch of its own), so nothing it
-    // runs outlives the old process unseen: the restart waits until no piece of work runs.
-    let working = crate::jobs::any();
-    if working {
-        tracing::info!("Stopping the agent's work before the restart");
-        crate::jobs::stop_all("A restart of Polybius");
-    }
-    let _quiet = crate::work::quiet().await;
-    if working {
-        // (A moment for the stopped work's answers to be posted.)
-        tokio::time::sleep(Duration::from_secs(2)).await;
-    }
+    // Nothing the agent runs outlives the old process unseen.
+    let quiet = crate::work::safe_point(wait, told).await;
+    set_step("Restarting");
     crate::folders::flush_all_drafts(state).await;
-    let _writes = state.writes.lock().await;
+    let writes = state.writes.lock().await;
     let conn = state.db.conn().await;
     let _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)", ()).await;
     tracing::info!("Restarting into the version now in place");
-    let error = replace_process();
+    let error = exec();
     drop(conn);
+    drop(writes);
+    // Still here: the agent works again, the requests that waited go on, and what the wait cut short runs again.
+    drop(quiet);
+    crate::pending::resume_set_aside(state);
     error.to_string()
 }
 
@@ -1052,5 +1112,62 @@ mod tests {
         assert_eq!(std::fs::read_to_string(beside(&current, ".old")).unwrap(), "two");
         assert!(!beside(&current, ".rollback").exists());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restart_comes_once_the_agent_is_done() {
+        use crate::resident::{
+            self, Happening,
+            tests::{QUICK, fake_claude, folder, next},
+        };
+        let _one = crate::work::tests::one_restart_at_a_time().await;
+        let data = std::env::temp_dir().join(format!("polybius-deploy-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let state = crate::open_workspace(data.clone()).await.unwrap();
+        // The agent is at work in a conversation, with a task in the background.
+        let place = (9111, None);
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        resident::spawn_with(place, 7, fake_claude("restart"), resident::tests::data(), sender, QUICK).unwrap();
+        resident::send(place, "go on in the background").await.unwrap();
+        let answered = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let watching = {
+            let answered = answered.clone();
+            tokio::spawn(async move {
+                loop {
+                    match next(&mut events).await {
+                        Happening::Result { text, .. } => answered.lock().unwrap().push(text),
+                        Happening::Closed { .. } => break,
+                        _ => {}
+                    }
+                }
+            })
+        };
+        let wait = crate::work::tests::quick_wait(|at| at.0 == 9111, Duration::from_secs(20));
+        let mut told = Vec::new();
+        let mut at_restart = None;
+        let problem = restart_with(
+            &state,
+            &wait,
+            |stage| told.push(stage),
+            || {
+                at_restart = Some((answered.lock().unwrap().clone(), resident::is_live(place), crate::work::paused()));
+                std::io::Error::other("no restart in a test")
+            },
+        )
+        .await;
+        // It restarted only once the session had finished its work and closed, nothing new starting meanwhile.
+        assert_eq!(problem, "no restart in a test");
+        let (answers, live, paused) = at_restart.unwrap();
+        assert_eq!(answers, ["Started it.", "It finished."]);
+        assert!(!live && paused);
+        assert_eq!(told.first(), Some(&crate::work::Waiting::Working(1)));
+        assert_eq!(told.last(), Some(&crate::work::Waiting::Closing));
+        // The restart failed: the agent works again.
+        assert!(!crate::work::paused());
+        tokio::time::timeout(Duration::from_secs(5), watching).await.unwrap().unwrap();
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(folder("restart"));
     }
 }

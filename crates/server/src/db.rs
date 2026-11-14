@@ -291,6 +291,17 @@ const MIGRATIONS: &[&str] = &[
     "
     ALTER TABLE users ADD COLUMN last_seen INTEGER;
     ",
+    // 18: what is asked of the agent, kept from the moment it is accepted until its answer is posted, so a restart
+    // loses none: the message, its place (the conversation, and the thread in it: 0 for none) and who asked.
+    "
+    CREATE TABLE agent_pending (
+        message_id INTEGER PRIMARY KEY,
+        channel_id INTEGER NOT NULL,
+        thread_root INTEGER NOT NULL DEFAULT 0,
+        asked_by INTEGER NOT NULL REFERENCES users(id),
+        created_at INTEGER NOT NULL
+    );
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:
