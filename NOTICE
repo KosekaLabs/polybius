@@ -11,8 +11,8 @@ banner (img/koseka-labs-banner.svg: the mark with the name set in the Koseka
 Sans typeface, as outlines) are trademarks and copyrighted works of Koseka. All
 rights reserved. They are included in this repository only to identify the
 project; no license to reproduce, modify or use them is granted by the Apache
-License or otherwise. The Koseka Sans typeface itself is not part of this
-repository: a deployment uploads it as its own font.
+License or otherwise. The Koseka Sans typeface is not part of this
+repository.
 
 THIRD-PARTY WORKS
 
@@ -23,9 +23,9 @@ This product includes the following third-party works, under their own licenses:
   Packaged by Hakim Saoudi (https://github.com/saoudi-h/solar-icons), Copyright (c) 2024 Hakim Saoudi, MIT License.
   The whole set is in crates/web/public/icons/solar/, with both licences (LICENSE, LICENSE-THIRD-PARTY) and the
   upstream commit (VERSION), copied from koseka-brand by its icons/sync-icons.sh.
-- Geist (crates/web/public/fonts/geist.woff2), Copyright 2024 The Geist Project
-  Authors, licensed under the SIL Open Font License 1.1
-  (crates/web/public/fonts/OFL-Geist.txt).
+- Geist and Geist Mono (crates/web/public/fonts/geist.woff2 and geist-mono.woff2),
+  Copyright 2024 The Geist Project Authors, licensed under the SIL Open Font
+  License 1.1 (crates/web/public/fonts/OFL-Geist.txt).
 - xterm.js (@xterm/xterm 6.0.0), Copyright (c) 2017-2019 The xterm.js authors,
   (c) 2014-2016 SourceLair Private Company and (c) 2012-2013 Christopher
   Jeffrey, and its fit addon (@xterm/addon-fit 0.11.0), Copyright (c) 2019 The

@@ -164,7 +164,7 @@ pub struct Store {
     pub me: Signal<Option<User>>,
     pub users: Signal<Vec<User>>,
     pub channels: Signal<Vec<Channel>>,
-    /// The space: its name and its fonts.
+    /// The space: its name and its first channel.
     pub space: Signal<Space>,
     /// The dialog open over the app, if any.
     pub dialog: Signal<Option<Dialog>>,
@@ -409,7 +409,6 @@ impl Store {
         let mut channels = workspace.channels;
         channels.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
         self.channels.set(channels);
-        crate::appearance::apply_font(&workspace.space);
         self.space.set(workspace.space);
         self.terminal.set(workspace.terminal);
         self.statuses.set(workspace.statuses.into_iter().map(|s| (s.user_id, s)).collect());
@@ -785,10 +784,7 @@ impl Store {
                     None => jobs.push(job),
                 });
             }
-            Event::SpaceUpdated(space) => {
-                crate::appearance::apply_font(&space);
-                self.space.set(space);
-            }
+            Event::SpaceUpdated(space) => self.space.set(space),
             Event::PartyStatus(status) => self.statuses.update(|all| {
                 all.insert(status.user_id, status);
             }),

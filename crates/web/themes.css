@@ -8,11 +8,18 @@
  * Loaded as a plain stylesheet, before the Tailwind one (styles.css).
  */
 
-/* The interface's typeface. A space may upload its own (applied through --font-chosen); Geist is the fallback that
-   ships with the app. */
+/* Polybius's typefaces, which ship with it: Geist for the interface, Geist Mono for code (inline and in blocks). */
 @font-face {
 	font-family: "Geist";
 	src: url("/fonts/geist.woff2") format("woff2");
+	font-weight: 100 900;
+	font-style: normal;
+	font-display: swap;
+}
+
+@font-face {
+	font-family: "Geist Mono";
+	src: url("/fonts/geist-mono.woff2") format("woff2");
 	font-weight: 100 900;
 	font-style: normal;
 	font-display: swap;
@@ -26,8 +33,8 @@
 	color-scheme: light;
 
 	/* Type. */
-	--font-sans: var(--font-chosen, "Geist"), "Geist", system-ui, sans-serif;
-	--font-mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+	--font-sans: "Geist", system-ui, sans-serif;
+	--font-mono: "Geist Mono", ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
 
 	/* One space, and its fractions and multiples: every gap in the interface is one of these. */
 	--space: 10px;

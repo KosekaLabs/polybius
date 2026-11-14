@@ -116,7 +116,7 @@ pub async fn put<T: DeserializeOwned>(path: &str, body: &impl Serialize) -> ApiR
     send(Request::put(path), Some(body)).await
 }
 
-/// Sends raw bytes (a picture, a font) with `method`, and decodes the answer.
+/// Sends raw bytes (a picture) with `method`, and decodes the answer.
 pub async fn send_blob<T: DeserializeOwned>(method: &str, path: &str, blob: &web_sys::Blob) -> ApiResult<T> {
     let mime = blob.type_();
     let builder = match method {

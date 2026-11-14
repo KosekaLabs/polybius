@@ -183,6 +183,15 @@ fn start_loading() -> js_sys::Promise {
         waits.push(&loading(&script));
         let _ = head.append_child(&script);
     }
+    // The code font too, so that a terminal is measured in it (if it fails to load, the fallback is measured).
+    if let Ok(fonts) = js_sys::Reflect::get(&document, &"fonts".into())
+        && let Ok(load) = js_sys::Reflect::get(&fonts, &"load".into()).and_then(JsCast::dyn_into::<js_sys::Function>)
+        && let Ok(font) = load.call1(&fonts, &"13px \"Geist Mono\"".into()).and_then(JsCast::dyn_into::<js_sys::Promise>)
+    {
+        let settled = Closure::<dyn FnMut(JsValue)>::new(|_| {});
+        waits.push(&font.catch(&settled));
+        settled.forget();
+    }
     js_sys::Promise::all(&waits)
 }
 

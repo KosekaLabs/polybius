@@ -221,35 +221,19 @@ pub struct ChangePassword {
     pub new: String,
 }
 
-/// The space everyone here belongs to (Koseka's is "Koseka"): its name and its font.
+/// The space everyone here belongs to: its name and its first channel.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Space {
     pub name: String,
-    /// The font everyone sees unless they choose another (one of `fonts`), or none for the one Polybius ships.
-    pub font: Option<Id>,
-    /// The fonts uploaded to the space (`GET /api/fonts/{id}`), which anyone may choose.
-    pub fonts: Vec<Font>,
     /// The space's first channel, which every newcomer joins (changed by admins only).
     #[serde(default)]
     pub home_channel: Option<Id>,
 }
 
-/// A font uploaded to the space.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Font {
-    pub id: Id,
-    /// The name shown in the settings (the file's name, without its extension, unless renamed).
-    pub name: String,
-    pub size: i64,
-    pub uploaded_by: Id,
-}
-
-/// What `PATCH /api/space` takes: an admin renames the space or sets its font (`0`: the one Polybius ships), each
-/// only if given.
+/// What `PATCH /api/space` takes: an admin renames the space, if a name is given.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EditSpace {
     pub name: Option<String>,
-    pub font: Option<Id>,
 }
 
 /// What `POST /api/session` takes to sign in.
@@ -528,7 +512,7 @@ pub enum Event {
     },
     /// Someone changed their name, username or profile picture.
     UserUpdated(User),
-    /// The space was renamed, or its fonts changed.
+    /// The space was renamed.
     SpaceUpdated(Space),
     /// Something changed in a conversation's files: `path` was created, moved or deleted, or (`content`) only its text
     /// changed, so the list of files did not.
