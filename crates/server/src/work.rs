@@ -1247,17 +1247,41 @@ async fn bring_in(
     asker: Option<&User>,
     landing: Landing,
 ) -> Result<Option<String>, String> {
+    bring_in_as(state, copy, me, asker, landing, true).await.map(|(said, _)| said)
+}
+
+/// `bring_in`, with what was left uncommitted too (`leftovers`), or only the commits (while the agent still works
+/// there, in the background, say). Answers also the commit brought in, or found there already.
+async fn bring_in_as(
+    state: &AppState,
+    copy: &Copy,
+    me: &User,
+    asker: Option<&User>,
+    landing: Landing,
+    leftovers: bool,
+) -> Result<(Option<String>, Option<String>), String> {
     let (channel, main, base) = (&copy.channel, copy.main.as_str(), copy.base.as_str());
     let identity = Identity::of(me, &state.public_origin);
     let asked_by = asker.map_or_else(|| "someone, earlier".to_owned(), |a| a.display_name.clone());
-    if !copy_git(state, &copy.path, None, &["status", "--porcelain"], None).await?.is_empty() {
+    if leftovers && !copy_git(state, &copy.path, None, &["status", "--porcelain"], None).await?.is_empty() {
         let message = format!("chore: what {} left uncommitted\n\nAsked-by: {asked_by}\n", me.display_name);
         copy_git(state, &copy.path, None, &["add", "--all"], None).await?;
         copy_git(state, &copy.path, None, &["commit", "--quiet", "--no-verify", "-m", &message], Some(&identity)).await?;
     }
     let tip = copy_git(state, &copy.path, None, &["rev-parse", "HEAD"], None).await?;
-    if tip == base || !is_object_id(&tip) {
-        return Ok(None);
+    if !is_object_id(&tip) {
+        return Ok((None, None));
+    }
+    if tip == base {
+        return Ok((None, Some(tip)));
+    }
+    // Nothing new either when the main branch has it already (it came in earlier, from the same copy).
+    let repo = state.git.path_of(channel.id);
+    let main_now = state.git.refs(&repo).await.ok().and_then(|refs| refs.get(&format!("refs/heads/{main}")).cloned());
+    if let Some((_, now)) = main_now
+        && state.git.contains(&repo, &tip, &now).await == Some(true)
+    {
+        return Ok((None, Some(tip)));
     }
     // The commits leave the container as a bundle (written there, a link in its place never followed), so the
     // repository never reads the copy's own files, which the agent controls.
@@ -1265,7 +1289,6 @@ async fn bring_in(
     let outgoing_text = outgoing.to_string_lossy().into_owned();
     in_folder(state, &copy.path, None, &["/usr/bin/rm", "-f", "--", &outgoing_text], None).await?;
     let not_base = format!("^{base}");
-    let repo = state.git.path_of(channel.id);
     let bundled =
         copy_git(state, &copy.path, None, &["bundle", "create", "--quiet", &outgoing_text, "HEAD", &not_base], None).await;
     // (A tip that shares nothing with the main branch leaves nothing to exclude.)
@@ -1300,7 +1323,7 @@ async fn bring_in(
         let channel = crate::chat::add_member(state, channel.clone(), me.id).await.unwrap_or_else(|_| channel.clone());
         crate::announce::said_in_channel(state, me, channel.id, &channel.name, &repo, &before).await;
     }
-    result
+    result.map(|said| (said, Some(tip)))
 }
 
 /// Moves the channel's refs to take the agent's commits (`tip`, fetched), as `landing` says.
