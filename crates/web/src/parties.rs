@@ -3,7 +3,8 @@
 //! conversation with them (as does the + beside them, from a search), with what each
 //! is doing wherever it happens (never where): a person typing, recording or attaching a file, and online, away or last
 //! seen; an agent thinking, its step where one may see it, its subagents running, and Stop for whoever may stop its
-//! work. In a conversation, what people do there shows above the message box; an agent's thinking never does.
+//! work. In a conversation, what people do there shows above one's editable bubble, unless their live draft shows it;
+//! an agent's thinking never does.
 
 use gloo_timers::callback::Interval;
 use polybius_protocol::{
@@ -292,9 +293,12 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
         })
     });
     let line = create_selector(move || {
+        if myself {
+            return Some("Notes to self".to_owned());
+        }
         let step = step.get_clone();
         let line = store.statuses.with(|all| status_line(all.get(&user_id), step.as_deref()));
-        line.or_else(|| step.filter(|s| s == WAITING)).or_else(|| myself.then(|| "Notes to self".to_owned()))
+        line.or_else(|| step.filter(|s| s == WAITING))
     });
     let tip = move || {
         if myself {
@@ -432,13 +436,16 @@ pub fn new_conversation(store: Store) -> View {
     }
 }
 
-/// What others are doing in a place (a conversation, or a thread in it), above its message box.
+/// What others are doing in a place (a conversation, or a thread in it), above its editable bubble: those whose draft
+/// shows there say it themselves, in their own bubble.
 pub fn here(store: Store, channel_id: Id, thread_root: Option<Id>) -> View {
     let words = create_selector(move || {
         let me = store.me_id();
+        let drafting = store.shared_drafts.with(|all| crate::drafts::writers_in(all, channel_id, thread_root, me));
         let doing: Vec<(Id, Activity)> = store.activities.with(|all| {
             all.iter()
                 .filter(|a| a.channel_id == channel_id && a.thread_root == thread_root && a.user_id != me)
+                .filter(|a| !drafting.contains(&a.user_id))
                 .map(|a| (a.user_id, a.activity))
                 .collect()
         });

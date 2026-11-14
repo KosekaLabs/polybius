@@ -10,8 +10,8 @@ use std::{
 
 use gloo_timers::future::TimeoutFuture;
 use polybius_protocol::{
-    AgentJob, Attachment, Channel, ChannelKind, ConflictFile, Entry, Event, Id, Message, PartyStatus, PlaceActivity, Resolved,
-    Side, Space, Thread, User, Workspace,
+    AgentJob, Attachment, Channel, ChannelKind, ConflictFile, Draft as SharedDraft, Entry, Event, Id, Message, PartyStatus,
+    PlaceActivity, Resolved, Side, Space, Thread, User, Workspace,
 };
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -236,6 +236,10 @@ pub struct Store {
     pub statuses: Signal<HashMap<Id, PartyStatus>>,
     /// What people are doing now in the conversations the person is in.
     pub activities: Signal<Vec<PlaceActivity>>,
+    /// The drafts the others share live in the conversations the person is in.
+    pub shared_drafts: Signal<Vec<SharedDraft>>,
+    /// Whether the person's own drafts show live to the others.
+    pub live_drafts: Signal<bool>,
 }
 
 const PAGE: usize = 50;
@@ -307,6 +311,8 @@ impl Store {
             terminal: create_signal(false),
             statuses: create_signal(HashMap::new()),
             activities: create_signal(Vec::new()),
+            shared_drafts: create_signal(Vec::new()),
+            live_drafts: create_signal(true),
         }
     }
 
@@ -408,6 +414,10 @@ impl Store {
         self.terminal.set(workspace.terminal);
         self.statuses.set(workspace.statuses.into_iter().map(|s| (s.user_id, s)).collect());
         self.activities.set(workspace.activities);
+        let (mine, others): (Vec<SharedDraft>, Vec<SharedDraft>) = workspace.drafts.into_iter().partition(|d| d.user_id == me);
+        self.shared_drafts.set(others);
+        self.live_drafts.set(workspace.live_drafts);
+        crate::drafts::adopt(*self, mine);
         self.mark_unread_from_seen();
         if !initial && let Some(id) = self.current.get_untracked().filter(|id| self.channel(*id).is_some()) {
             self.refresh_conversation(id);
@@ -643,15 +653,19 @@ impl Store {
         self.drafts.with_untracked(|d| d.get(&key).cloned().unwrap_or_default())
     }
 
-    /// Changes the draft for a conversation (and thread); an empty draft is forgotten.
+    /// Changes the draft for a conversation (and thread); an empty draft is forgotten. The server hears of it (it keeps
+    /// it, and shows it live to the others there).
     pub fn update_draft(&self, key: DraftKey, change: impl FnOnce(&mut Draft)) {
+        let mut now = Draft::default();
         self.drafts.update(|drafts| {
             let draft = drafts.entry(key).or_default();
             change(draft);
+            now = draft.clone();
             if draft.text.is_empty() && draft.pending.is_empty() {
                 drafts.remove(&key);
             }
         });
+        crate::drafts::changed(key, &now.text, &now.pending);
     }
 
     /// Takes in an event from the server.
@@ -735,6 +749,7 @@ impl Store {
             }
             Event::ChannelLeft { channel_id } => {
                 self.channels.update(|list| list.retain(|c| c.id != channel_id));
+                self.shared_drafts.update(|all| all.retain(|d| d.channel_id != channel_id));
                 if self.current.get_untracked() == Some(channel_id) {
                     self.current.set(None);
                     self.messages.set(Vec::new());
@@ -783,8 +798,22 @@ impl Store {
                     all.push(activity);
                 }
             }),
-            // (Drafts others write show from the next version of the client.)
-            Event::Draft(_) | Event::DraftEnded { .. } => {}
+            Event::Draft(draft) => {
+                if draft.user_id != self.me_id() {
+                    self.shared_drafts.update(|all| {
+                        let same = |d: &SharedDraft| {
+                            (d.user_id, d.channel_id, d.thread_root) == (draft.user_id, draft.channel_id, draft.thread_root)
+                        };
+                        match all.iter_mut().find(|d| same(d)) {
+                            Some(known) => *known = draft,
+                            None => all.push(draft),
+                        }
+                    });
+                }
+            }
+            Event::DraftEnded { user_id, channel_id, thread_root, .. } => self.shared_drafts.update(|all| {
+                all.retain(|d| (d.user_id, d.channel_id, d.thread_root) != (user_id, channel_id, thread_root));
+            }),
         }
     }
 }

@@ -50,30 +50,52 @@ pub fn attachments_view(store: Store, message: &Message, current: ReadSignal<Opt
         .iter()
         .cloned()
         .map(|attachment| match attachment.kind {
-            AttachmentKind::Image => {
-                let url = file_url(&attachment);
-                let href = url.clone();
-                let name = attachment.name.clone();
-                view! {
-                    a(href=href, target="_blank", rel="noopener", class="block w-fit") {
-                        img(src=url, alt=name, loading="lazy", class="max-h-72 max-w-full rounded shadow-[var(--glass-lift)]")
-                    }
-                }
-            }
-            AttachmentKind::File => {
-                let url = file_url(&attachment);
-                let name = attachment.name.clone();
-                let download = name.clone();
-                let size = size_text(attachment.size);
-                view! {
-                    a(href=url, download=download, class="glass-chip flex w-fit max-w-full items-center gap-1 rounded-full py-1/2 pr-2 pl-1/2 transition-transform hover:-translate-y-px") {
-                        span(class="channel-badge h-8 w-8") { (crate::ui::icon("document-text", "h-4 w-4")) }
-                        span(class="truncate text-sm text-text") { (name) }
-                        span(class="shrink-0 text-xs text-faint") { (size) }
-                    }
-                }
-            }
+            AttachmentKind::Image => picture(&attachment),
+            AttachmentKind::File => file_chip(&attachment),
             AttachmentKind::Voice => voice_player(store, attachment, sender_or_admin, current),
+        })
+        .collect::<Vec<_>>();
+    view! { div(class="mt-1/3 flex flex-col gap-1") { (items) } }
+}
+
+/// A picture sent with a message, opening in a tab of its own.
+fn picture(attachment: &Attachment) -> View {
+    let url = file_url(attachment);
+    let href = url.clone();
+    let name = attachment.name.clone();
+    view! {
+        a(href=href, target="_blank", rel="noopener", class="block w-fit") {
+            img(src=url, alt=name, loading="lazy", class="max-h-72 max-w-full rounded shadow-[var(--glass-lift)]")
+        }
+    }
+}
+
+/// A file sent with a message: a chip with its name and size, which downloads it.
+fn file_chip(attachment: &Attachment) -> View {
+    let url = file_url(attachment);
+    let name = attachment.name.clone();
+    let download = name.clone();
+    let size = size_text(attachment.size);
+    view! {
+        a(href=url, download=download, class="glass-chip flex w-fit max-w-full items-center gap-1 rounded-full py-1/2 pr-2 pl-1/2 transition-transform hover:-translate-y-px") {
+            span(class="channel-badge h-8 w-8") { (crate::ui::icon("document-text", "h-4 w-4")) }
+            span(class="truncate text-sm text-text") { (name) }
+            span(class="shrink-0 text-xs text-faint") { (size) }
+        }
+    }
+}
+
+/// The files of someone's draft, as they will show once it is sent (a draft holds pictures and files; a voice message
+/// is sent as it is recorded).
+pub fn draft_files(files: Vec<Attachment>) -> View {
+    if files.is_empty() {
+        return view! {};
+    }
+    let items = files
+        .iter()
+        .map(|attachment| match attachment.kind {
+            AttachmentKind::Image => picture(attachment),
+            AttachmentKind::File | AttachmentKind::Voice => file_chip(attachment),
         })
         .collect::<Vec<_>>();
     view! { div(class="mt-1/3 flex flex-col gap-1") { (items) } }

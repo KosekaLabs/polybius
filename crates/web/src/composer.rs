@@ -1,12 +1,14 @@
-//! The composer: the message box (`public/prompt/prompt.js`, a self-contained script) floating at the bottom of a
-//! conversation or a thread, with Markdown written live in it and files added inside the text as miniatures, and the
-//! voice recorder beside it (paused and resumed as often as needed, then sent or thrown away).
+//! The composer: an editable bubble, the last of a conversation or a thread, on its background like every message, with
+//! its writer's picture and name. In it, the message box (`public/prompt/prompt.js`, a self-contained script, in its
+//! bubble look), with Markdown written live and files added inside the text as miniatures, and the voice recorder
+//! (paused and resumed as often as needed, then sent or thrown away). Sending archives the draft in the conversation.
 //!
 //! The island keeps what is being written; this side keeps it in the store's drafts (the text, with one U+FFFC object
-//! character where each file sits, and the uploaded files in that order), so switching away and back loses nothing,
-//! uploads the files it is given, and posts the message. It also tells the island who may be mentioned there, for the
-//! list an `@` opens, tells the conversation's members when its person types, records or attaches a file
-//! (`activity.rs`), and shows above the box what the others there are doing.
+//! character where each file sits, and the uploaded files in that order), which the server keeps too and shows live to
+//! the others there (`drafts.rs`), so switching away and back, or reloading, loses nothing. It uploads the files it is
+//! given, and posts the message. It also tells the island who may be mentioned there, for the list an `@` opens, tells
+//! the conversation's members when its person records or attaches a file (`activity.rs`), and shows above the bubble
+//! what the others there are doing when their drafts do not show.
 
 use std::cell::Cell;
 
@@ -19,8 +21,9 @@ use wasm_bindgen_futures::spawn_local;
 use crate::{
     api,
     attachments::Recorder,
+    parties::role_tag_of,
     store::{DraftKey, Store},
-    ui::icon,
+    ui::{avatar, icon},
 };
 
 /// Where a file sits in the text.
@@ -234,18 +237,9 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
     let handle = create_signal(None::<JsValue>);
     let recorder = Recorder::new();
 
-    // Keeps the draft as the prompt changes. A change to its words (not a file added, nor the draft shown again) is
-    // typing, until no words are left.
+    // Keeps the draft as the prompt changes (the server hears of it, and reads typing from it).
     let keep = move |content: &Content| {
         let (text, pending) = content.draft();
-        let words = |text: &str| text.chars().filter(|c| *c != OBJECT).collect::<String>();
-        let now = words(&text);
-        let before = store.drafts.with_untracked(|d| d.get(&key).map(|d| words(&d.text)).unwrap_or_default());
-        if now.trim().is_empty() {
-            crate::activity::stopped_typing(key);
-        } else if now != before {
-            crate::activity::typed(key);
-        }
         store.update_draft(key, |d| {
             d.text = text;
             d.pending = pending;
@@ -320,11 +314,12 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         if let Some(prompt) = handle.get_clone_untracked() {
             call(&prompt, "clear", &[]);
         }
-        crate::activity::stopped_typing(key);
         store.update_draft(key, |d| {
             d.text.clear();
             d.pending.clear();
         });
+        // The live draft goes at once, before the message it becomes.
+        crate::drafts::flush(key);
         spawn_local(async move {
             if let Err(e) = post(store, channel_id, thread_root, body, attachments).await {
                 // What was sent comes back before whatever has been written since.
@@ -425,6 +420,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                 let _ = js_sys::Reflect::set(&options, &JsValue::from_str(name), value);
             };
             set("placeholder", &JsValue::from_str(&placeholder));
+            set("look", &JsValue::from_str("bubble"));
             set(
                 "labels",
                 &to_js(&serde_json::json!({
@@ -484,8 +480,8 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             call(&prompt, "destroy", &[]);
         }
         // (A file still uploading goes on, and says when it is in.)
-        crate::activity::stopped_typing(key);
         crate::activity::recording(key, false);
+        crate::drafts::recording(key, false);
     });
 
     // What reaches the draft from elsewhere shows here: a message whose sending failed after this composer was closed
@@ -518,8 +514,12 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         }
     });
 
-    // The conversation's members hear while a voice message is recorded here.
-    create_effect(move || crate::activity::recording(key, recorder.busy()));
+    // The conversation's members hear while a voice message is recorded here, and see it in the live draft.
+    create_effect(move || {
+        let busy = recorder.busy();
+        crate::activity::recording(key, busy);
+        crate::drafts::recording(key, busy);
+    });
 
     // The Record bump shows the recording's state.
     create_effect(move || {
@@ -536,8 +536,20 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         }
     });
 
-    // What the others are doing here.
+    // What the others are doing here, when their drafts do not show.
     let here = crate::parties::here(store, channel_id, thread_root);
+
+    // The bubble's header: one's picture, name and role, and while one writes where others would see it, that they do.
+    let me = store.me_id();
+    let picture = avatar(store, me, "h-9 w-9 text-xs");
+    let tag = role_tag_of(store, me);
+    let name = create_selector(move || store.me.with(|m| m.as_ref().map(|u| u.display_name.clone()).unwrap_or_default()));
+    let watched = create_selector(move || {
+        let others = store
+            .channel(channel_id)
+            .is_some_and(|c| c.members.iter().any(|m| *m != me && store.user(*m).is_some_and(|u| !u.is_agent)));
+        others && store.live_drafts.get() && store.drafts.with(|d| d.contains_key(&key))
+    });
 
     view! {
         div(
@@ -546,38 +558,52 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         ) {
             div(class="mx-auto w-full max-w-[60rem]") {
                 (here)
-                (if recorder.busy() {
-                    view! {
-                        div(class="glass spawn mb-1 flex items-center gap-1 rounded-full py-1/2 pr-1/2 pl-2", role="status") {
-                            span(class=move || if recorder.paused.get() { "dot opacity-70" } else { "dot recording" })
-                            span(class="text-sm font-medium") { (if recorder.paused.get() { "Paused" } else { "Recording" }) }
-                            span(class="flex-1 text-sm tabular-nums text-muted") { (recorder.elapsed_text()) }
-                            button(
-                                r#type="button",
-                                class="btn btn-small btn-danger",
-                                aria-label="Throw the recording away",
-                                on:click=move |_| recorder.stop(true),
-                            ) { (icon("trash-bin-minimalistic", "h-4 w-4")) span(class="hidden sm:inline") { "Discard" } }
-                            button(
-                                r#type="button",
-                                class="btn btn-small btn-glass",
-                                on:click=move |_| recorder.toggle_pause(),
-                            ) {
-                                (if recorder.paused.get() { icon("bold/play", "h-4 w-4") } else { icon("bold/pause", "h-4 w-4") })
-                                (if recorder.paused.get() { "Resume" } else { "Pause" })
-                            }
-                            button(
-                                r#type="button",
-                                class="btn btn-small btn-primary",
-                                on:click=move |_| recorder.stop(false),
-                            ) { (icon("arrow-up", "h-4 w-4")) "Send" }
+                div(class="draft-bubble flex gap-1 px-1 pt-1") {
+                    div(class="flex-none") { (picture) }
+                    div(class="min-w-0 flex-1") {
+                        p(class="flex items-baseline gap-1") {
+                            span(class="text-sm font-semibold text-text") { (name.get_clone()) }
+                            (tag)
+                            (if watched.get() {
+                                view! { span(class="text-xs text-faint", title="The others here see your draft as you write it (Settings, Profile)") { "shown as you write" } }
+                            } else {
+                                view! {}
+                            })
                         }
+                        (if recorder.busy() {
+                            view! {
+                                div(class="spawn mt-1/3 flex flex-wrap items-center gap-1", role="status") {
+                                    span(class=move || if recorder.paused.get() { "dot opacity-70" } else { "dot recording" })
+                                    span(class="text-sm font-medium") { (if recorder.paused.get() { "Paused" } else { "Recording" }) }
+                                    span(class="flex-1 text-sm tabular-nums text-muted") { (recorder.elapsed_text()) }
+                                    button(
+                                        r#type="button",
+                                        class="btn btn-small btn-danger",
+                                        aria-label="Throw the recording away",
+                                        on:click=move |_| recorder.stop(true),
+                                    ) { (icon("trash-bin-minimalistic", "h-4 w-4")) span(class="hidden sm:inline") { "Discard" } }
+                                    button(
+                                        r#type="button",
+                                        class="btn btn-small",
+                                        on:click=move |_| recorder.toggle_pause(),
+                                    ) {
+                                        (if recorder.paused.get() { icon("bold/play", "h-4 w-4") } else { icon("bold/pause", "h-4 w-4") })
+                                        (if recorder.paused.get() { "Resume" } else { "Pause" })
+                                    }
+                                    button(
+                                        r#type="button",
+                                        class="btn btn-small btn-primary",
+                                        on:click=move |_| recorder.stop(false),
+                                    ) { (icon("arrow-up", "h-4 w-4")) "Send" }
+                                }
+                            }
+                        } else {
+                            view! {}
+                        })
+                        input(r#ref=picker, r#type="file", multiple=true, class="hidden", on:change=on_picked)
+                        div(r#ref=host, class="prompt-host")
                     }
-                } else {
-                    view! {}
-                })
-                input(r#ref=picker, r#type="file", multiple=true, class="hidden", on:change=on_picked)
-                div(r#ref=host, class="prompt-host")
+                }
             }
         }
     }

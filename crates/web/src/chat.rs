@@ -1,5 +1,6 @@
 //! The conversations: the sidebar (the space, its channels and parties, one's own profile), the conversation open (its
-//! header over a blur gradient, its messages, the composer floating at the bottom) and the thread, in a pane of its own.
+//! header over a blur gradient, its messages, the others' live drafts, and one's own as an editable bubble at the
+//! bottom) and the thread, in a pane of its own.
 
 use polybius_protocol::{ChannelKind, EditMessage, Id, Message};
 use sycamore::prelude::*;
@@ -420,6 +421,24 @@ fn scroll_to_end(node: NodeRef) {
     }
 }
 
+/// Keeps the others' live drafts in a place in view as they grow, unless the person scrolled up to read.
+fn follow_drafts(store: Store, channel_id: Id, thread_root: Option<Id>, list: NodeRef) {
+    let size = create_selector(move || {
+        store.shared_drafts.with(|all| {
+            all.iter()
+                .filter(|d| d.channel_id == channel_id && d.thread_root == thread_root)
+                .map(|d| d.body.len() + d.attachments.len() * 1_000 + 1)
+                .sum::<usize>()
+        })
+    });
+    create_effect(move || {
+        size.track();
+        if at_end(list) {
+            scroll_to_end(list);
+        }
+    });
+}
+
 /// Whether the element is scrolled to (near) its end, so new messages should keep it there.
 fn at_end(node: NodeRef) -> bool {
     use wasm_bindgen::JsCast;
@@ -642,6 +661,9 @@ fn conversation_body(
         },
     };
     let composer_view = composer(store, channel.id, None, placeholder);
+    let channel_id = channel.id;
+    let drafts_view = crate::drafts::live_bubbles(store, channel_id, None);
+    follow_drafts(store, channel_id, None, list);
     // Back from the files or the code, the conversation opens at its latest message, as it does at first.
     let mounted = create_signal(());
     on_mount(move || {
@@ -690,6 +712,7 @@ fn conversation_body(
                     view=move |row| row_view(store, row, false, editing),
                     key=|row| (row.message.id, row.with_header, row.day.clone()),
                 )
+                (drafts_view)
             }
         }
         div(class="menu-blur lower", data-blur="to bottom", aria-hidden="true")
@@ -733,6 +756,8 @@ pub fn ThreadPanel() -> View {
             let place = store.channel(channel_id).map(|c| store.title(&c)).unwrap_or_default();
             let root_view = message_view(store, root.clone(), true, true, editing);
             let composer_view = composer(store, channel_id, Some(root_id), "Reply".to_string());
+            let drafts_view = crate::drafts::live_bubbles(store, channel_id, Some(root_id));
+            follow_drafts(store, channel_id, Some(root_id), list);
             // Stop, while the agent works in this thread.
             let stop = crate::parties::stop_control(
                 store,
@@ -774,6 +799,7 @@ pub fn ThreadPanel() -> View {
                                 view=move |row| row_view(store, Row { day: None, ..row }, true, editing),
                                 key=|row| (row.message.id, row.with_header),
                             )
+                            (drafts_view)
                         }
                         div(class="menu-blur lower", data-blur="to bottom", aria-hidden="true")
                         (composer_view)

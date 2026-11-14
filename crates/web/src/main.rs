@@ -11,6 +11,7 @@ mod chat;
 mod code;
 mod composer;
 mod deploy;
+mod drafts;
 mod edit;
 mod highlight;
 mod icons;

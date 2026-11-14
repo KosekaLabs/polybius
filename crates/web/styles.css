@@ -760,6 +760,21 @@
 		background-color: var(--hover);
 	}
 
+	/* One's own draft: the conversation's last bubble, on its background like every message, written in place. */
+	.draft-bubble {
+		border-radius: var(--radius);
+	}
+
+	/* Someone else's draft, live: a message still being written, slightly faded (its parts, so that the bubble's
+	   entrance still ends fully shown). */
+	.draft-live {
+		border-radius: var(--radius);
+	}
+
+	.draft-live > * {
+		opacity: 0.72;
+	}
+
 	/* A message's tools float on its top edge. Hidden, they blur nothing: an invisible blur behind every message would
 	   still be redrawn on every frame of a scroll. */
 	.glass.msg-actions {
@@ -2235,7 +2250,9 @@
 		margin-right: var(--space-1-4);
 		border-radius: 9999px;
 		color: rgb(var(--faint));
-		transition: background-color var(--motion), color var(--motion);
+		transition:
+			background-color var(--motion),
+			color var(--motion);
 	}
 
 	.terminal-tab-close:hover,
