@@ -41,6 +41,8 @@ pub enum Screen {
 pub enum Dialog {
     /// Creating a channel.
     NewChannel,
+    /// Starting a direct conversation (with oneself: notes to self).
+    NewDirect,
     /// A channel's details: its name, topic and icon, its people, its folder.
     Channel(Id),
     /// The icon of a file or a folder of a conversation (the one in `icon_target`).
