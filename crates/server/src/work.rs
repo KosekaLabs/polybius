@@ -907,7 +907,8 @@ impl AtWork {
                 Some(Happening::Other) => {}
             }
             // Idle: no turn, nothing in the background. The turn goes back to other work.
-            let idle = matches!(crate::resident::state(at), Some(s) if !s.turn && !s.background) || !background && job.is_some() && crate::resident::state(at).is_none();
+            let idle = matches!(crate::resident::state(at), Some(s) if !s.turn && !s.background)
+                || !background && job.is_some() && crate::resident::state(at).is_none();
             if idle {
                 job = None;
                 turn = None;
@@ -1042,7 +1043,8 @@ async fn resident_send(
         }
         // Its happenings are taken by the session's own task, which keeps the copies and the desk.
         let (events, happenings) = tokio::sync::mpsc::unbounded_channel();
-        let at_work = AtWork { state: state.clone(), me: me.clone(), asker: asker.clone(), channel: channel.clone(), copies, desk };
+        let at_work =
+            AtWork { state: state.clone(), me: me.clone(), asker: asker.clone(), channel: channel.clone(), copies, desk };
         tokio::spawn(at_work.follow(at, happenings));
         job.step("Starting");
         crate::resident::spawn(at, command, state.data.clone(), events).map_err(|e| format!("I could not be started: {e}"))?;
