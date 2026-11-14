@@ -183,9 +183,10 @@ fn profile(store: Store) -> View {
             }
             label(class="block") {
                 span(class="label") { "Username" }
-                div(class="relative") {
-                    span(class="pointer-events-none absolute top-[50%] left-[1.125rem] -translate-y-1/2 text-faint") { "@" }
-                    input(class="field pl-3", autocomplete="username", maxlength="32", autocapitalize="off", bind:value=username)
+                // The @ and the name read as one handle: the same type, side by side, in one field.
+                div(class="field handle-field") {
+                    span(aria-hidden="true") { "@" }
+                    input(autocomplete="username", maxlength="32", autocapitalize="off", bind:value=username)
                 }
                 p(class="hint") { "How people mention you, and how you sign in. Lowercase letters, digits, dots, hyphens and underscores." }
             }
@@ -1104,7 +1105,8 @@ pub fn Settings() -> View {
     } else {
         view! {}
     };
-    let username = store.me.with_untracked(|m| m.as_ref().map(|u| u.username.clone()).unwrap_or_default());
+    // One's handle, as it reads in a message: kept current when the username changes.
+    let handle = move || store.me.with(|m| m.as_ref().map(|u| format!("@{}", u.username)).unwrap_or_default());
 
     view! {
         section(class="relative h-full") {
@@ -1134,7 +1136,7 @@ pub fn Settings() -> View {
                         div {
                             h2(class="text-lg font-semibold tracking-tight") { "Account" }
                             p(class="text-sm text-muted") {
-                                "Signed in as @" (username)
+                                "Signed in as " span(class="whitespace-nowrap text-text") { (handle()) }
                             }
                         }
                         button(r#type="button", class="btn btn-danger", on:click=sign_out) { (icon("logout-2", "h-[18px] w-[18px]")) "Sign out" }
