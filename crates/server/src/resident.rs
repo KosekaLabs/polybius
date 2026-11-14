@@ -16,7 +16,7 @@ use std::{
     process::Stdio,
     sync::{
         Arc, LazyLock, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -165,6 +165,8 @@ struct Session {
     phase: watch::Sender<Phase>,
     /// The end of what it wrote on its error output.
     stderr: Mutex<Vec<u8>>,
+    /// How many background tasks it last said run (read only by `activity`).
+    tasks: AtomicUsize,
 }
 
 impl Session {
@@ -211,6 +213,20 @@ pub fn asker(place: Place) -> Option<Id> {
     find(place).map(|session| session.asker)
 }
 
+/// What each live session is doing, read only: its place, whether a turn runs or a message waits for one, and how
+/// many background tasks run.
+pub fn activity() -> Vec<(Place, bool, usize)> {
+    let sessions: Vec<(Place, Arc<Session>)> = live().iter().map(|(place, s)| (*place, s.clone())).collect();
+    sessions
+        .into_iter()
+        .map(|(place, session)| {
+            let state = *session.state();
+            let tasks = if state.background { session.tasks.load(Ordering::SeqCst) } else { 0 };
+            (place, state.running || state.pending > 0, tasks)
+        })
+        .collect()
+}
+
 /// Spawns a session for a place, working for `asker`, from a command the caller built (sandboxed, with the
 /// stream-json flags). Its happenings go to `events`. A place has one session at most.
 pub fn spawn(
@@ -251,6 +267,7 @@ pub fn spawn_with(
         check: Notify::new(),
         phase: watch::Sender::new(Phase::Starting),
         stderr: Mutex::new(Vec::new()),
+        tasks: AtomicUsize::new(0),
     });
     // What it says on its error output is read alongside (so it never waits on a full pipe), its end kept.
     if let Some(mut stream) = child.stderr.take() {
@@ -433,8 +450,20 @@ fn any_running(event: &Value) -> bool {
     event["tasks"].as_array().is_some_and(|tasks| !tasks.is_empty())
 }
 
+/// How many tasks a `background_tasks_changed` line says run (none for any other line).
+fn tasks_running(line: &str) -> Option<usize> {
+    if !line.contains("background_tasks_changed") {
+        return None;
+    }
+    let event = serde_json::from_str::<Value>(line).ok()?;
+    (event["subtype"] == "background_tasks_changed").then(|| event["tasks"].as_array().map_or(0, Vec::len))
+}
+
 /// Takes one line of a session's output: its state follows, and what it means goes to `events`.
 fn take(session: &Session, place: Place, line: &str, data: &Path, events: &mpsc::UnboundedSender<(Place, Happening)>) {
+    if let Some(count) = tasks_running(line) {
+        session.tasks.store(count, Ordering::SeqCst);
+    }
     for happening in parse(line, data) {
         let (idle, first) = {
             let mut state = session.state();
@@ -602,6 +631,16 @@ mod tests {
         assert_eq!(parse(thinking, &data()), vec![Happening::Other]);
         assert_eq!(parse(r#"{"type":"system","subtype":"init","session_id":"s"}"#, &data()), vec![Happening::Turn]);
         assert_eq!(parse("not an event", &data()), Vec::new());
+    }
+
+    #[test]
+    fn background_tasks_are_counted() {
+        let two = r#"{"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": "a"}, {"task_id": "b"}]}"#;
+        assert_eq!(tasks_running(two), Some(2));
+        let none = r#"{"type": "system", "subtype": "background_tasks_changed", "tasks": []}"#;
+        assert_eq!(tasks_running(none), Some(0));
+        assert_eq!(tasks_running(r#"{"type":"system","subtype":"init"}"#), None);
+        assert_eq!(tasks_running(r#"{"type":"assistant","note":"background_tasks_changed"}"#), None);
     }
 
     #[test]
