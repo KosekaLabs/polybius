@@ -2,7 +2,10 @@
 //! copied into its folder for that request (`agent/inbox/<message id>/<name>`), so it can open them: Claude Code reads
 //! images, PDFs and text. It only ever holds what that conversation shows, so the agent gets no file of a message it
 //! does not read anyway, and it is emptied when each piece of work begins and when it ends, so nothing of one
-//! conversation is left for the next. Voice messages are read by their transcripts instead.
+//! conversation is left for the next. A resident session has an inbox of its own instead, outside the agent's folder
+//! and given to it read only (`agent-inbox/<channel>-<thread, or 0>` in the data folder): each message adds its files
+//! there, and it is emptied when the session has nothing left to do, and when it closes. Voice messages are read by
+//! their transcripts instead.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -24,40 +27,39 @@ pub fn folder(data: &FsPath) -> PathBuf {
     crate::work::folder(data).join("inbox")
 }
 
+/// A place's own inbox, for its resident session.
+pub fn place_folder(data: &FsPath, place: crate::jobs::Place) -> PathBuf {
+    data.join("agent-inbox").join(format!("{}-{}", place.0, place.1.unwrap_or(0)))
+}
+
 /// The files given to the agent with a request: where it finds each attachment of the conversation it reads, by the
 /// attachment's id (none: too large to be given).
 #[derive(Default)]
 pub struct Inbox {
     places: HashMap<Id, Option<PathBuf>>,
+    /// A place's own inbox, if it is one (none: the agent's shared one).
+    own: Option<PathBuf>,
 }
 
 impl Inbox {
-    /// Where the attachments of `messages` go, the newest messages' first while they fit.
-    pub fn plan(data: &FsPath, messages: &[Message]) -> Inbox {
-        let mut places = HashMap::new();
-        let mut total = 0;
-        for message in messages.iter().rev() {
-            let mut names = HashSet::new();
-            for attachment in message.attachments.iter().filter(|a| a.kind != AttachmentKind::Voice) {
-                // (Two files of one message with the same name each keep their own.)
-                let mut name = safe_name(attachment);
-                while !names.insert(name.clone()) {
-                    name = format!("{}-{name}", attachment.id);
-                }
-                let fits = (0..=MAX_FILE).contains(&attachment.size) && total + attachment.size <= MAX_TOTAL;
-                if fits {
-                    total += attachment.size;
-                }
-                places.insert(attachment.id, fits.then(|| folder(data).join(message.id.to_string()).join(name)));
-            }
-        }
-        Inbox { places }
+    /// A place's own inbox, with nothing planned yet.
+    pub fn of_place(data: &FsPath, place: crate::jobs::Place) -> Inbox {
+        Inbox { places: HashMap::new(), own: Some(place_folder(data, place)) }
+    }
+
+    /// Plans where the attachments of `messages` go in this inbox, the newest messages' first while they fit.
+    pub fn replan(&mut self, data: &FsPath, messages: &[Message]) {
+        let root = self.own.clone().unwrap_or_else(|| folder(data));
+        self.places = places_in(&root, messages);
     }
 
     /// Empties the inbox and copies the files in, from where the server keeps them. The agent's folder is its own, but
     /// it runs only inside a container that ends with it, and never while this is done (one piece of work at a time):
     /// the inbox is made anew and every file in it created new, so nothing the agent left there (a link) is followed.
     pub async fn fill(&self, state: &AppState) -> Result<(), String> {
+        if let Some(own) = &self.own {
+            return self.add_to(state, own).await;
+        }
         // (An inbox that had to be set aside is said in the log; the work goes on with a new one.)
         if let Err(problem) = empty(&state.data) {
             tracing::warn!("{problem}");
@@ -81,6 +83,73 @@ impl Inbox {
         }
         Ok(())
     }
+}
+
+impl Inbox {
+    /// Adds the files to a place's own inbox, beside those of the messages before (a turn may still read them). The
+    /// agent can change nothing there (it is given read only), so what is there is the server's own.
+    async fn add_to(&self, state: &AppState, own: &FsPath) -> Result<(), String> {
+        let given: Vec<(Id, &PathBuf)> = self.places.iter().filter_map(|(id, path)| Some((*id, path.as_ref()?))).collect();
+        crate::work::real_folders(&state.data, own)?;
+        for (id, path) in given {
+            if let Some(parent) = path.parent()
+                && let Err(e) = std::fs::create_dir(parent)
+                && e.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(format!("could not make {}: {e}", parent.display()));
+            }
+            // (A file given with an earlier message is there already.)
+            match copy(&crate::files::file_path(&state.files, id), path).await {
+                Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+                    tracing::warn!("Attachment {id} could not be given to the agent: {e}");
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Empties a place's own inbox. The folder itself stays: its session sees it where it was given.
+pub fn empty_place(data: &FsPath, place: crate::jobs::Place) -> Result<(), String> {
+    let own = place_folder(data, place);
+    let entries = match std::fs::read_dir(&own) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("could not empty {}: {e}", own.display())),
+        Ok(entries) => entries,
+    };
+    for entry in entries.flatten() {
+        let removed = match entry.file_type() {
+            Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(entry.path()),
+            _ => std::fs::remove_file(entry.path()),
+        };
+        if let Err(e) = removed {
+            return Err(format!("could not empty {}: {e}", own.display()));
+        }
+    }
+    Ok(())
+}
+
+/// Where the attachments of `messages` go in the inbox `root`, the newest messages' first while they fit.
+fn places_in(root: &FsPath, messages: &[Message]) -> HashMap<Id, Option<PathBuf>> {
+    let mut places = HashMap::new();
+    let mut total = 0;
+    for message in messages.iter().rev() {
+        let mut names = HashSet::new();
+        for attachment in message.attachments.iter().filter(|a| a.kind != AttachmentKind::Voice) {
+            // (Two files of one message with the same name each keep their own.)
+            let mut name = safe_name(attachment);
+            while !names.insert(name.clone()) {
+                name = format!("{}-{name}", attachment.id);
+            }
+            let fits = (0..=MAX_FILE).contains(&attachment.size) && total + attachment.size <= MAX_TOTAL;
+            if fits {
+                total += attachment.size;
+            }
+            places.insert(attachment.id, fits.then(|| root.join(message.id.to_string()).join(name)));
+        }
+    }
+    places
 }
 
 /// How the transcript shows an attachment: where the agent finds it, or that it is not given (or, without an inbox,
@@ -255,7 +324,8 @@ mod tests {
                 ],
             ),
         ];
-        let inbox = Inbox::plan(data, &messages);
+        let mut inbox = Inbox::default();
+        inbox.replan(data, &messages);
         assert_eq!(inbox.places[&12].as_deref(), Some(FsPath::new("/data/agent/inbox/3/a.png")));
         assert_eq!(inbox.places[&13].as_deref(), Some(FsPath::new("/data/agent/inbox/3/13-a.png")));
         assert!(!inbox.places.contains_key(&14));
@@ -265,5 +335,38 @@ mod tests {
         let said = said(Some(&inbox), &messages[2].attachments[0]);
         assert_eq!(said, " [attached: a.png, at /data/agent/inbox/3/a.png]");
         assert_eq!(super::said(None, &messages[2].attachments[0]), " [attached: a.png]");
+    }
+
+    #[test]
+    fn a_place_has_an_inbox_of_its_own() {
+        let data = std::env::temp_dir().join(format!("polybius-inbox-{}", std::process::id()));
+        let message = Message {
+            id: 3,
+            channel_id: 4,
+            author_id: 1,
+            thread_root: Some(9),
+            body: String::new(),
+            created_at: 0,
+            edited_at: None,
+            reply_count: 0,
+            attachments: vec![attachment(12, "a.png", AttachmentKind::Image, "image/png", 5)],
+            push: None,
+            pull: None,
+            anchor: None,
+            permission: None,
+        };
+        let mut inbox = Inbox::of_place(&data, (4, Some(9)));
+        inbox.replan(&data, &[message]);
+        assert_eq!(inbox.places[&12].as_deref(), Some(data.join("agent-inbox/4-9/3/a.png").as_path()));
+        // Emptied, it keeps its folder: its session sees it where it was given.
+        let own = place_folder(&data, (4, Some(9)));
+        std::fs::create_dir_all(own.join("3")).unwrap();
+        std::fs::write(own.join("3/a.png"), "png").unwrap();
+        std::fs::write(own.join("loose"), "x").unwrap();
+        empty_place(&data, (4, Some(9))).unwrap();
+        assert!(own.is_dir());
+        assert_eq!(std::fs::read_dir(&own).unwrap().count(), 0);
+        empty_place(&data, (4, Some(10))).unwrap();
+        std::fs::remove_dir_all(&data).unwrap();
     }
 }

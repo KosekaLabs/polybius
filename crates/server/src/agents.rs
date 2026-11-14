@@ -23,7 +23,8 @@ use std::process::Stdio;
 
 use axum::{Json, extract::State};
 use polybius_protocol::{
-    AgentCode, AgentSetup, AgentSignIn, Channel, ChannelKind, Choice, EditAgent, Event, Id, Message, NewMessage, User,
+    AgentCode, AgentSetup, AgentSignIn, Channel, ChannelKind, Choice, EditAgent, Event, Id, LineAnchor, Message, NewMessage,
+    User,
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -509,13 +510,21 @@ pub fn consider(state: &AppState, channel: &Channel, message: &Message, author: 
             None => {
                 // Its members see how the work goes, and the one who asked (or an admin) may stop it.
                 let job = crate::jobs::Job::begin(&state, &channel, place, agent.id, message.author_id);
-                Some(crate::work::work(&state, &config, &agent, &channel, &message, &job, None).await)
+                if crate::resident::enabled() {
+                    match crate::work::resident_work(&state, &config, &agent, &channel, &message, job).await {
+                        // The place's session answers, as each turn ends.
+                        Ok(None) => return,
+                        Ok(Some(done)) => Some(Ok(done)),
+                        Err(problem) => Some(Err(problem)),
+                    }
+                } else {
+                    Some(crate::work::work(&state, &config, &agent, &channel, &message, &job, None).await)
+                }
             }
             Some(_) => None,
         };
         let body = match worked {
-            Some(Ok(done)) if done.changes.is_empty() => fit(done.answer),
-            Some(Ok(done)) => fit(format!("{}\n\n_{}_", done.answer, done.changes.join(" "))),
+            Some(Ok(done)) => answer_body(done.answer, &done.changes),
             Some(Err(problem)) => {
                 tracing::warn!("The agent could not work on message {}: {problem}", message.id);
                 format!("I couldn't do it just now ({problem}).")
@@ -528,12 +537,7 @@ pub fn consider(state: &AppState, channel: &Channel, message: &Message, author: 
                 }
             },
         };
-        let form = NewMessage { body, thread_root, attachments: Vec::new(), anchor: None };
-        // An answer to a comment on a line of a pull request's changes stays on that line.
-        let anchor = message.anchor.clone().filter(|_| thread_root.is_some());
-        if let Err(e) = crate::chat::post_anchored(&state, channel.id, &agent, form, anchor).await {
-            tracing::error!("Could not post the agent's answer: {e}");
-        }
+        post_answer(&state, &channel, &agent, thread_root, message.anchor.clone(), body).await;
         state.live.send(crate::chat::audience(&channel), thinking(false));
     });
 }
@@ -658,6 +662,28 @@ async fn with_transcripts(state: &AppState, message: Message) -> Message {
     message
 }
 
+/// An answer as it is posted: the answer, then where its changes went.
+pub(crate) fn answer_body(answer: String, changes: &[String]) -> String {
+    if changes.is_empty() { fit(answer) } else { fit(format!("{answer}\n\n_{}_", changes.join(" "))) }
+}
+
+/// Posts the agent's answer in a place. An answer to a comment on a line of a pull request's changes stays on that
+/// line.
+pub(crate) async fn post_answer(
+    state: &AppState,
+    channel: &Channel,
+    agent: &User,
+    thread_root: Option<Id>,
+    anchor: Option<LineAnchor>,
+    body: String,
+) {
+    let form = NewMessage { body, thread_root, attachments: Vec::new(), anchor: None };
+    let anchor = anchor.filter(|_| thread_root.is_some());
+    if let Err(e) = crate::chat::post_anchored(state, channel.id, agent, form, anchor).await {
+        tracing::error!("Could not post the agent's answer: {e}");
+    }
+}
+
 /// An answer cut to what a message holds, saying so, rather than refused.
 pub(crate) fn fit(text: String) -> String {
     const NOTE: &str = "\n\n(My answer was longer than a message holds, so it stops here.)";
@@ -689,7 +715,7 @@ pub async fn transcript_since(
     messages.retain(|m| after.is_none_or(|after| m.id > after) && m.id <= message.id);
     let newest = message.id;
     let inbox = inbox.map(|inbox| {
-        *inbox = crate::inbox::Inbox::plan(&state.data, &messages);
+        inbox.replan(&state.data, &messages);
         &*inbox
     });
     Ok((render(state, &messages, inbox).await?, newest))

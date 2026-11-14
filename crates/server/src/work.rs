@@ -34,6 +34,10 @@ use crate::{
     repos::{Identity, is_object_id},
 };
 
+mod session;
+
+pub use session::resident_work;
+
 /// How long a piece of work may take before it is stopped, and that in words.
 const WORK_TIMEOUT: Duration = Duration::from_secs(3 * 60 * 60);
 const WORK_LIMIT: &str = "3 hours";
@@ -87,7 +91,7 @@ fn bubblewrap() -> Option<PathBuf> {
 /// Makes sure every folder from the workspace down to `path` is a real folder: a link (or a file) the agent left in
 /// its place is removed, never followed, and the folder made. The agent runs only inside a container that ends with
 /// it, so nothing changes these between this check and their use.
-fn real_folders(data: &FsPath, path: &FsPath) -> Result<(), String> {
+pub(crate) fn real_folders(data: &FsPath, path: &FsPath) -> Result<(), String> {
     let relative = path.strip_prefix(data).map_err(|_| format!("{} is outside the workspace", path.display()))?;
     let mut at = data.to_path_buf();
     for part in relative.components() {
@@ -570,7 +574,8 @@ fn node_folder(user_home: Option<&FsPath>) -> Option<PathBuf> {
 }
 
 /// The container's command: Claude Code inside bubblewrap, at the workspace's root, seeing only what it needs. The
-/// copies of channels the asker may not change are read only. With a desk, it can ask the conversation too.
+/// copies of channels the asker may not change are read only. With a desk, it can ask the conversation too; with an
+/// inbox of its own (a resident session's), it reads it there.
 #[allow(clippy::too_many_arguments)]
 fn contained(
     bwrap: &FsPath,
@@ -582,6 +587,7 @@ fn contained(
     masks: &[PathBuf],
     sessions: &FsPath,
     desk: Option<&crate::approvals::Desk>,
+    inbox: Option<&FsPath>,
 ) -> tokio::process::Command {
     let home = home(data);
     let config = config_dir(data);
@@ -621,6 +627,10 @@ fn contained(
     // Claude Code's session folders are this place's own, over the shared ones.
     for name in SESSION_FOLDERS {
         command.arg("--bind").arg(sessions.join(name).as_os_str()).arg(config.join(name).as_os_str());
+    }
+    // A resident session's own inbox, read only: what is there is the server's.
+    if let Some(inbox) = inbox {
+        command.arg("--ro-bind").arg(inbox.as_os_str()).arg(inbox.as_os_str());
     }
     for copy in copies.iter().filter(|c| !c.writable) {
         command.arg("--ro-bind").arg(copy.path.as_os_str()).arg(copy.path.as_os_str());
@@ -751,9 +761,6 @@ pub struct Done {
     pub changes: Vec<String>,
 }
 
-/// The agent works on what `message` asks in `channel` (a channel or a direct conversation), carrying on the session of
-/// `job`'s place, and its commits come into the channels' repositories. `job` tells its members how it goes; it asks
-/// what it needs approved in the same place.
 /// What it is given to read: the conversation (or what was said since it last read it, edited messages first), then
 /// what it is to do.
 fn prompt(place: &str, resuming: bool, edited: &str, conversation: &str, ask: &str) -> String {
@@ -767,6 +774,14 @@ fn prompt(place: &str, resuming: bool, edited: &str, conversation: &str, ask: &s
     };
     // Claude Code reads the file named by `@path` in its prompt, so no `@` from the chat reaches it as typed.
     prompt.replace('@', "\u{FF20}")
+}
+
+/// Where the agent is, as it is told.
+fn place_in_words(channel: &Channel) -> String {
+    match channel.kind {
+        ChannelKind::Channel => format!("the channel #{}", channel.name),
+        ChannelKind::Direct => "a direct conversation with you".to_owned(),
+    }
 }
 
 /// What a piece of work needs before Claude Code starts: the copies, the approvals desk, the system prompt, the
@@ -783,6 +798,7 @@ struct Setup {
     sessions: PathBuf,
 }
 
+/// Gets a piece of work ready: the copies made ready, the approvals desk opened, the system prompt written.
 async fn set_up(
     state: &AppState,
     agent: &Agent,
@@ -805,10 +821,7 @@ async fn set_up(
         }
     }
     let identity = Identity::of(me, &state.public_origin);
-    let place = match channel.kind {
-        ChannelKind::Channel => format!("the channel #{}", channel.name),
-        ChannelKind::Direct => "a direct conversation with you".to_owned(),
-    };
+    let place = place_in_words(channel);
     let permissions = crate::agents::permissions_in(&state.db).await;
     let thread_root = job.place().1;
     // Outside bypass, what the mode would ask about is asked in the conversation (see `approvals`).
@@ -850,215 +863,9 @@ async fn set_up(
     Ok(Setup { copies, identity, place, permissions, desk, system, mounts, masks, sessions })
 }
 
-/// What a resident session's own task keeps.
-struct AtWork {
-    state: AppState,
-    me: User,
-    asker: User,
-    channel: Channel,
-    copies: Vec<Copy>,
-    desk: Option<crate::approvals::Desk>,
-}
-
-impl AtWork {
-    /// Takes a session's happenings: its steps go to the place's job, each answer is posted with the changes brought
-    /// in, and it holds the turn while a turn or background tasks run.
-    async fn follow(
-        self,
-        at: crate::jobs::Place,
-        mut happenings: tokio::sync::mpsc::UnboundedReceiver<(crate::jobs::Place, crate::resident::Happening)>,
-    ) {
-        use crate::resident::Happening;
-        let mut job: Option<crate::jobs::Job> = None;
-        let mut turn: Option<tokio::sync::MutexGuard<'static, ()>> = None;
-        let mut background = false;
-        loop {
-            let stopped = async {
-                match &job {
-                    Some(job) => job.stopped().await,
-                    None => std::future::pending().await,
-                }
-            };
-            let happening = tokio::select! {
-                happening = happenings.recv() => happening.map(|(_, h)| h),
-                _ = stopped => {
-                    crate::resident::stop(at);
-                    continue;
-                }
-            };
-            match happening {
-                Some(Happening::Step(step)) => self.busy(at, &mut job, &mut turn).await.step(&step),
-                Some(Happening::Woke) => {
-                    self.busy(at, &mut job, &mut turn).await;
-                }
-                Some(Happening::Background { running }) => background = running,
-                Some(Happening::Result { text, is_error }) => {
-                    // While background tasks run, only real commits come in, never what is half done.
-                    let landing = if background || is_error { None } else { Some(Landing::Main) };
-                    let changes = self.bring_in_all(landing).await;
-                    let answer = match (text.is_empty(), is_error) {
-                        (_, true) => format!("I stopped before I could answer ({text})."),
-                        (true, false) => "Done.".to_owned(),
-                        (false, false) => text,
-                    };
-                    self.post(at, answer, &changes).await;
-                }
-                Some(Happening::Closed) | None => break,
-                Some(Happening::Other) => {}
-            }
-            // Idle: no turn, nothing in the background. The turn goes back to other work.
-            let idle = matches!(crate::resident::state(at), Some(s) if !s.turn && !s.background)
-                || !background && job.is_some() && crate::resident::state(at).is_none();
-            if idle {
-                job = None;
-                turn = None;
-            }
-        }
-        drop(turn);
-        if let Some(desk) = self.desk {
-            desk.close(&self.state).await;
-        }
-    }
-
-    /// The place's job, begun if none is, with the turn held.
-    async fn busy<'a>(
-        &self,
-        at: crate::jobs::Place,
-        job: &'a mut Option<crate::jobs::Job>,
-        turn: &mut Option<tokio::sync::MutexGuard<'static, ()>>,
-    ) -> &'a crate::jobs::Job {
-        if turn.is_none() {
-            *turn = Some(TURN.lock().await);
-        }
-        job.get_or_insert_with(|| {
-            let job = crate::jobs::Job::begin(&self.state, &self.channel, at, self.me.id, self.asker.id);
-            job.started();
-            job
-        })
-    }
-
-    /// Brings the changes in: onto the main branch as work does, or, with no landing, only what is committed.
-    async fn bring_in_all(&self, landing: Option<Landing>) -> Vec<String> {
-        let mut changes = Vec::new();
-        for copy in self.copies.iter().filter(|c| c.writable) {
-            // (To do: with no landing, only real commits should come in; for now leftovers come in too.)
-            let landing = landing.unwrap_or(Landing::Main);
-            match bring_in(&self.state, copy, &self.me, Some(&self.asker), landing).await {
-                Ok(Some(said)) => changes.push(said),
-                Ok(None) => {}
-                Err(problem) => {
-                    tracing::error!("The agent's work in channel {} could not come in: {problem}", copy.channel.id);
-                }
-            }
-        }
-        changes
-    }
-
-    /// Posts an answer in the place, as the agent.
-    async fn post(&self, at: crate::jobs::Place, answer: String, changes: &[String]) {
-        let body = if changes.is_empty() { answer } else { format!("{answer}\n\n_{}_", changes.join(" ")) };
-        let form = polybius_protocol::NewMessage {
-            body: crate::agents::fit(body),
-            thread_root: at.1,
-            attachments: Vec::new(),
-            anchor: None,
-        };
-        if let Err(e) = crate::chat::post_anchored(&self.state, self.channel.id, &self.me, form, None).await {
-            tracing::error!("Could not post the agent's answer: {e}");
-        }
-    }
-}
-
-/// A piece of work in the place's resident session: the message goes into it if it is live, or a session starts.
-/// The answer comes from the session later (`None`); if no session can take the message, it is done as `work` does it.
-#[allow(dead_code)] // (Not wired in yet.)
-pub async fn resident_work(
-    state: &AppState,
-    agent: &Agent,
-    me: &User,
-    channel: &Channel,
-    message: &Message,
-    job: &crate::jobs::Job,
-) -> Result<Option<Done>, String> {
-    match resident_send(state, agent, me, channel, message, job).await {
-        Ok(()) => Ok(None),
-        Err(problem) => {
-            tracing::warn!("The agent's resident session in channel {} failed ({problem}): it works as before", channel.id);
-            work(state, agent, me, channel, message, job, None).await.map(Some)
-        }
-    }
-}
-
-#[allow(dead_code)]
-async fn resident_send(
-    state: &AppState,
-    agent: &Agent,
-    me: &User,
-    channel: &Channel,
-    message: &Message,
-    job: &crate::jobs::Job,
-) -> Result<(), String> {
-    let Backend::ClaudeCode { bin, model, effort } = &agent.backend else { return Err("not Claude Code".into()) };
-    let asker =
-        crate::auth::user_by_id(&state.db, message.author_id).await.map_err(|e| e.to_string())?.ok_or("the asker left")?;
-    let at = job.place();
-    let ask = format!("Do what the last message, {}'s, asks, then answer it.", asker.display_name);
-    let place_words = match channel.kind {
-        ChannelKind::Channel => format!("the channel #{}", channel.name),
-        ChannelKind::Direct => "a direct conversation with you".to_owned(),
-    };
-    let session = crate::jobs::session(&state.db, at).await;
-    let live = crate::resident::is_live(at);
-    // A live session has read up to `seen`; a new one resumes the place's session if it has one.
-    let since = session.as_ref().map(|s| s.seen.min(message.id - 1));
-    let seen_at = crate::db::now();
-    // (Attachments are not given to a resident session yet.)
-    let (conversation, seen) = crate::agents::transcript_since(state, channel, message, since, None).await?;
-    let edited = match (&session, since) {
-        (Some(session), Some(since)) => crate::agents::edited_since(state, channel, message, since, session.seen_at).await?,
-        _ => String::new(),
-    };
-    let resuming = session.is_some();
-    let prompt = prompt(&place_words, resuming, &edited, &conversation, &ask);
-    if !live {
-        // The copies are made ready only when a session starts.
-        let bwrap = bubblewrap().ok_or("no bubblewrap")?;
-        let claude = claude_program(bin)?;
-        let Setup { copies, identity, permissions, desk, system, mounts, masks, sessions, .. } =
-            set_up(state, agent, me, channel, &asker, job).await?;
-        let id = session.as_ref().map_or_else(crate::jobs::new_session_id, |s| s.id.clone());
-        let mut command =
-            contained(&bwrap, &claude, &state.data, &copies, &identity, &mounts, &masks, &sessions, desk.as_ref());
-        command
-            .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
-            .args([if resuming { "--resume" } else { "--session-id" }, &id])
-            .args(["--permission-mode", crate::agents::claude_mode(permissions)])
-            .args(crate::approvals::arguments(desk.as_ref()))
-            .args(["--strict-mcp-config", "--append-system-prompt", &system]);
-        if let Some(model) = model {
-            command.args(["--model", model]);
-        }
-        if let Some(effort) = effort {
-            command.args(["--effort", effort]);
-        }
-        // Its happenings are taken by the session's own task, which keeps the copies and the desk.
-        let (events, happenings) = tokio::sync::mpsc::unbounded_channel();
-        let at_work =
-            AtWork { state: state.clone(), me: me.clone(), asker: asker.clone(), channel: channel.clone(), copies, desk };
-        tokio::spawn(at_work.follow(at, happenings));
-        job.step("Starting");
-        crate::resident::spawn(at, command, state.data.clone(), events).map_err(|e| format!("I could not be started: {e}"))?;
-        crate::jobs::keep(&state.db, at, &id, seen, seen_at).await;
-        crate::resident::send(at, &prompt).await.map_err(|e| e.to_string())?;
-        return Ok(());
-    }
-    crate::resident::send(at, &prompt).await.map_err(|e| e.to_string())?;
-    if let Some(session) = session {
-        crate::jobs::keep(&state.db, at, &session.id, seen, seen_at).await;
-    }
-    Ok(())
-}
-
+/// The agent works on what `message` asks in `channel` (a channel or a direct conversation), carrying on the session of
+/// `job`'s place, and its commits come into the channels' repositories. `job` tells its members how it goes; it asks
+/// what it needs approved in the same place.
 pub async fn work(
     state: &AppState,
     agent: &Agent,
@@ -1087,6 +894,8 @@ pub async fn work(
         }
     };
     job.started();
+    // A resident session of this place ends first: both would carry on the place's Claude Code session.
+    session::close(job.place()).await;
     let Setup { copies, identity, place, permissions, desk, system, mounts, masks, sessions } =
         set_up(state, agent, me, channel, &asker, job).await?;
     // The place's session goes on if it has one (or starts anew if it cannot); a new one reads the whole conversation.
@@ -1118,7 +927,7 @@ pub async fn work(
         };
         let prompt = prompt(&place, resuming, &edited, &conversation, &ask);
         let mut command =
-            contained(&bwrap, &claude, &state.data, &copies, &identity, &mounts, &masks, &sessions, desk.as_ref());
+            contained(&bwrap, &claude, &state.data, &copies, &identity, &mounts, &masks, &sessions, desk.as_ref(), None);
         command
             .args(["-p", "--output-format", "stream-json", "--verbose"])
             .args([if resuming { "--resume" } else { "--session-id" }, &id])
