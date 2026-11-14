@@ -649,7 +649,8 @@ async fn look_in(state: &AppState, name: &str, minutes: u64) -> Result<(), Strin
         "No one has written: this is your scheduled look at #{name}, every {minutes} minutes, set up by the workspace's \
          admin {admin}. Do what the workspace's {instructions} says to do on these looks for this channel: follow what \
          is under way and act on what is due. If nothing needs a person, answer only the word quiet; otherwise say \
-         briefly what they should know or decide.",
+         briefly what they should know or decide (what is for someone in particular may go to them directly, with \
+         your workspace tools' `post`).",
         admin = admin.display_name,
         instructions = crate::work::INSTRUCTIONS
     );

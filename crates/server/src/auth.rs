@@ -438,6 +438,18 @@ pub async fn admin(db: &Db) -> ApiResult<Option<User>> {
     Ok(user_where(db, "is_admin = ?1 AND is_agent = 0", 1).await?.map(|(user, _)| user))
 }
 
+/// A party's role: everyone in the workspace, person or agent, is a party, and is the admin (exactly one), an agent, or
+/// a member.
+pub fn role(user: &User) -> &'static str {
+    if user.is_agent {
+        "agent"
+    } else if user.is_admin {
+        "admin"
+    } else {
+        "member"
+    }
+}
+
 /// Makes the person `username` the workspace's admin in place of the one before, in one transaction, so there is
 /// always strictly one. Answers the admin before (if any) and the new one.
 pub async fn transfer_admin(db: &Db, username: &str) -> ApiResult<(Option<User>, User)> {

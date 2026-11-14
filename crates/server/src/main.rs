@@ -3,6 +3,7 @@
 //! Blueprint in the vault, `Polybius/Blueprint.md`).
 
 mod address;
+mod agent_tools;
 mod agents;
 mod announce;
 mod approvals;
@@ -451,9 +452,12 @@ async fn stop_signal() {
 #[mabe::main]
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // Claude Code's permission prompt tool, in the agent's container: nothing else of the server runs there.
-    if args.first().is_some_and(|a| a == "mcp-approve") {
-        return approvals::relay(args.get(1));
+    // The MCP servers Claude Code runs in the agent's container (its permission prompt tool, its workspace tools):
+    // nothing else of the server runs there.
+    match args.first().map(String::as_str) {
+        Some("mcp-approve") => return approvals::relay(args.get(1)),
+        Some("mcp-workspace") => return agent_tools::relay(args.get(1)),
+        _ => {}
     }
     // The server says what it does; a command only what went wrong (it prints its own answer).
     let serving = cli::serves(&args);

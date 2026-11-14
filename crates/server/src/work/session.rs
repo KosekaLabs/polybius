@@ -19,8 +19,8 @@ use polybius_protocol::{Channel, Event, Id, LineAnchor, Message, User};
 use tokio::sync::{mpsc, watch};
 
 use super::{
-    Copy, Done, Landing, Setup, TURN, bring_in_as, bubblewrap, claude_program, contained, in_folder, place_in_words, prepare,
-    prepare_in, prompt, ready_folders, real_folders, reset, session_work, set_up_with, shared_as_it_is, targets,
+    Copy, Done, Landing, Setup, TURN, bring_in_as, bubblewrap, claude_program, contained, in_folder, mcp, place_in_words,
+    prepare, prepare_in, prompt, ready_folders, real_folders, reset, session_work, set_up_with, shared_as_it_is, targets,
 };
 use crate::{
     AppState,
@@ -341,7 +341,7 @@ async fn start(
     for copy in copies.iter().filter(|c| c.writable) {
         real_folders(&state.data, &targets(&state.data).join(copy.shown.file_name().unwrap_or_default()))?;
     }
-    let Setup { copies, identity, permissions, desk, system, mounts, masks, sessions, .. } =
+    let Setup { copies, identity, permissions, desk, tools, system, mounts, masks, sessions, .. } =
         set_up_with(state, agent, me, channel, asker, job, copies).await?;
     // Its inbox is its own, outside the agent's folder, and given to it read only.
     crate::inbox::empty_place(&state.data, at)?;
@@ -354,8 +354,19 @@ async fn start(
         Some(session) => (session.id.clone(), true),
         None => (crate::jobs::new_session_id(), false),
     };
-    let mut command =
-        contained(&bwrap, &claude, &state.data, &copies, &identity, &mounts, &masks, &sessions, desk.as_ref(), Some(at));
+    let mut command = contained(
+        &bwrap,
+        &claude,
+        &state.data,
+        &copies,
+        &identity,
+        &mounts,
+        &masks,
+        &sessions,
+        desk.as_ref(),
+        tools.as_ref(),
+        Some(at),
+    );
     command
         .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
         // (It echoes each message as it takes it: the session waits for none once all are echoed.)
@@ -363,6 +374,7 @@ async fn start(
         .args([if resuming { "--resume" } else { "--session-id" }, &id])
         .args(["--permission-mode", crate::agents::claude_mode(permissions)])
         .args(crate::approvals::arguments(desk.as_ref()))
+        .args(mcp(desk.as_ref(), tools.as_ref()))
         .args(["--strict-mcp-config", "--append-system-prompt", &system]);
     if let Some(model) = model {
         command.args(["--model", model]);
@@ -391,6 +403,7 @@ async fn start(
         kept: false,
         marked: Default::default(),
         desk,
+        _tools: tools,
         handle: handle.clone(),
     };
     tokio::spawn(task.follow(happenings, noted, finished));
@@ -449,6 +462,8 @@ struct Task {
     /// once it is idle.
     marked: std::collections::HashSet<Id>,
     desk: Option<crate::approvals::Desk>,
+    /// Its workspace tools, open while it lives.
+    _tools: Option<crate::agent_tools::Tools>,
     handle: Arc<Handle>,
 }
 

@@ -50,8 +50,8 @@ pub const DEFAULT_APPROVALS: &str = "members";
 /// The permission prompt tool, as Claude Code names it: the `approve` tool of the MCP server `polybius`.
 const TOOL: &str = "mcp__polybius__approve";
 
-/// Where the container finds this program, and the socket of its piece of work.
-const RELAY_IN_CONTAINER: &str = "/opt/polybius/polybius";
+/// Where the container finds this program (for each MCP server it runs as), and the socket of its piece of work.
+pub const RELAY_IN_CONTAINER: &str = "/opt/polybius/polybius";
 const SOCKET_IN_CONTAINER: &str = "/run/polybius/approve.sock";
 
 /// How long a request waits for an answer before it is denied.
@@ -172,26 +172,49 @@ pub struct Desk {
     asked: Arc<Mutex<Vec<Id>>>,
 }
 
+/// This program, for the container to run as an MCP server, if it is still where it started from. (Replaced since, by
+/// an update say, it is not there any more until the server restarts.)
+pub fn own_program() -> Result<PathBuf, String> {
+    std::env::current_exe()
+        .ok()
+        .filter(|exe| exe.is_file())
+        .ok_or_else(|| "Polybius's own program is not where it started from".into())
+}
+
+/// Opens a socket of its own for a piece of work (`kind`: what it is for), in the server's private folder outside the
+/// agent's, where only the server's own user may connect.
+pub fn listen(state: &AppState, kind: &str) -> Result<(tokio::net::UnixListener, PathBuf), String> {
+    use std::os::unix::fs::PermissionsExt;
+    static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = state.data.join(".agent-requests");
+    if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        let _ = std::fs::remove_file(&dir);
+        std::fs::create_dir(&dir).map_err(|e| format!("could not make {}: {e}", dir.display()))?;
+    }
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("could not make {} private: {e}", dir.display()))?;
+    // (Two opened in the same millisecond still have a socket each.)
+    let n = OPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let socket = dir.join(format!("{kind}-{}-{n}.sock", now()));
+    let _ = std::fs::remove_file(&socket);
+    let listener = tokio::net::UnixListener::bind(&socket).map_err(|e| format!("could not open {}: {e}", socket.display()))?;
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("could not make {} private: {e}", socket.display()))?;
+    Ok((listener, socket))
+}
+
+/// Whether a connection comes from the server's own user (the container runs as it).
+pub fn ours(stream: &tokio::net::UnixStream) -> bool {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    stream.peer_cred().map(|c| c.uid()).ok() == Some(me)
+}
+
 impl Desk {
     /// Opens the socket for a piece of work in `place`.
     pub fn open(state: &AppState, place: Place) -> Result<Desk, String> {
-        use std::os::unix::fs::PermissionsExt;
-        // (Replaced since it started, by an update say, the program is not there any more until the server restarts.)
-        let program = std::env::current_exe().ok().filter(|exe| exe.is_file());
-        let Some(program) = program else { return Err("Polybius's own program is not where it started from".into()) };
-        let dir = state.data.join(".agent-requests");
-        if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
-            let _ = std::fs::remove_file(&dir);
-            std::fs::create_dir(&dir).map_err(|e| format!("could not make {}: {e}", dir.display()))?;
-        }
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("could not make {} private: {e}", dir.display()))?;
-        let socket = dir.join(format!("work-{}.sock", now()));
-        let _ = std::fs::remove_file(&socket);
-        let listener =
-            tokio::net::UnixListener::bind(&socket).map_err(|e| format!("could not open {}: {e}", socket.display()))?;
-        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("could not make {} private: {e}", socket.display()))?;
+        let program = own_program()?;
+        let (listener, socket) = listen(state, "work")?;
         let asked = Arc::new(Mutex::new(Vec::new()));
         let listening = tokio::spawn({
             let (state, asked) = (state.clone(), asked.clone());
@@ -201,9 +224,7 @@ impl Desk {
                         tokio::time::sleep(Duration::from_millis(200)).await;
                         continue;
                     };
-                    // SAFETY: geteuid has no preconditions and cannot fail.
-                    let me = unsafe { libc::geteuid() };
-                    if stream.peer_cred().map(|c| c.uid()).ok() != Some(me) {
+                    if !ours(&stream) {
                         continue;
                     }
                     let (state, place, asked) = (state.clone(), place.clone(), asked.clone());
@@ -214,11 +235,15 @@ impl Desk {
         Ok(Desk { socket, program, listening, asked })
     }
 
-    /// Adds to the container's command what asking takes: this program, read only, and the socket, the way out, and
-    /// the time an answer may take (the relay waits as long as a request does). Comes before the program in
-    /// bubblewrap's arguments, after its environment is cleared.
+    /// This program, which the container runs as the relay.
+    pub fn program(&self) -> &std::path::Path {
+        &self.program
+    }
+
+    /// Adds to the container's command what asking takes (besides this program, bound read only at
+    /// `RELAY_IN_CONTAINER`): the socket, the way out, and the time an answer may take (the relay waits as long as a
+    /// request does). Comes before the program in bubblewrap's arguments, after its environment is cleared.
     pub fn bind(&self, command: &mut tokio::process::Command) {
-        command.arg("--ro-bind").arg(self.program.as_os_str()).arg(RELAY_IN_CONTAINER);
         command.arg("--bind").arg(self.socket.as_os_str()).arg(SOCKET_IN_CONTAINER);
         let wait = (expiry() + Duration::from_secs(60)).as_millis().to_string();
         command.arg("--setenv").arg("MCP_TOOL_TIMEOUT").arg(wait);
@@ -248,24 +273,25 @@ impl Drop for Desk {
     }
 }
 
+/// The relay's MCP server, as Claude Code's `--mcp-config` names it (`polybius`) and runs it.
+pub fn server() -> (&'static str, Value) {
+    ("polybius", json!({ "type": "stdio", "command": RELAY_IN_CONTAINER, "args": ["mcp-approve", SOCKET_IN_CONTAINER] }))
+}
+
 /// Claude Code's arguments for what its permission mode would ask about. With a desk: asked through Polybius (the
-/// prompt tool and its server), with only the server's own settings (none a project folder holds, where the agent
-/// could write rules allowing more) and what it always asks about. Without one (bypass, or no way to ask): refused.
+/// prompt tool, whose server comes in `server`), with only the server's own settings (none a project folder holds,
+/// where the agent could write rules allowing more) and what it always asks about. Without one (bypass, or no way to
+/// ask): refused.
 pub fn arguments(desk: Option<&Desk>) -> Vec<String> {
     if desk.is_none() {
         return vec!["--permission-prompts".into(), "none".into()];
     }
-    let server = json!({
-        "mcpServers": { "polybius": { "type": "stdio", "command": RELAY_IN_CONTAINER, "args": ["mcp-approve", SOCKET_IN_CONTAINER] } }
-    });
     let settings = json!({ "permissions": { "ask": ASK } });
     let arguments = [
         "--permission-prompts",
         "host",
         "--permission-prompt-tool",
         TOOL,
-        "--mcp-config",
-        &server.to_string(),
         "--setting-sources",
         "user",
         "--settings",
