@@ -1,7 +1,9 @@
 // The message box: a self-contained editor for writing a message, which the composer (composer.rs) mounts into an empty
 // element. Markdown is styled as it is typed while every character stays where it was written, so what is sent is what
-// is shown. Files sit inside the text as small pills, one character each. A + menu offers a file or a recording, and a
-// round button sends. An @ starting a word lists the parties who may be mentioned, narrowed as the word grows.
+// is shown. Files sit inside the text as small pills, one character each, with a miniature and their type (PNG, PDF…);
+// a mouse resting on one, or a finger held on it, shows its preview with its name. A + menu offers a file or a
+// recording, and a round button sends. An @ starting a word lists the parties who may be mentioned, narrowed as the
+// word grows.
 //
 //   const box = window.polybiusPrompt.mount(host, {placeholder, labels, look, initial, onSubmit, onChange, onAttach,
 //                                                  onFiles, onRecord})
@@ -42,6 +44,10 @@ const DEFAULT_LABELS = {
 
 // Where a chip keeps the description of its file.
 const FILE = Symbol("file")
+
+// How long a mouse rests on a chip, and a finger is held on it, before its preview shows (milliseconds).
+const HOVER_DELAY = 300
+const LONG_PRESS = 450
 
 // Plain-text editing, where the browser has it: no formatting can get in, whatever is pasted or dropped.
 const PLAIN_ONLY = (() => {
@@ -180,14 +186,56 @@ function isImage(file) {
 	)
 }
 
+// The extension of a file's name, in lower case ("" if it has none).
+function extensionOf(file) {
+	const found = /\.([a-z0-9]{1,8})$/i.exec(typeof file.name === "string" ? file.name : "")
+	return found ? found[1].toLowerCase() : ""
+}
+
+// The picture formats by type, and the names some extensions go by.
+const FORMATS = {
+	"image/png": "PNG",
+	"image/jpeg": "JPEG",
+	"image/gif": "GIF",
+	"image/webp": "WEBP",
+	"image/avif": "AVIF",
+	"image/svg+xml": "SVG",
+	"application/pdf": "PDF",
+}
+const EXTENSIONS = {jpg: "JPEG", jpeg: "JPEG", tif: "TIFF", htm: "HTML"}
+
+// What a chip says of its file: its type, short (a picture's format, else the extension of its name), not its name.
+// A file once uploaded is plain bytes to the server, so its name tells its type best.
+function typeOf(file) {
+	const mime = String(file.mime || "")
+		.toLowerCase()
+		.split(";")[0]
+		.trim()
+	if (FORMATS[mime]) return FORMATS[mime]
+	const extension = extensionOf(file)
+	if (extension && extension.length <= 5) return EXTENSIONS[extension] || extension.toUpperCase()
+	if (isImage(file)) return "Image"
+	return "File"
+}
+
 function iconFor(file) {
 	const mime = String(file.mime || "").toLowerCase()
+	const extension = extensionOf(file)
+	const either = (types, extensions) => types.test(mime) || extensions.includes(extension)
 	if (isImage(file)) return "gallery"
-	if (mime.startsWith("audio/")) return "file-audio"
-	if (mime.startsWith("video/")) return "file-video-camera"
-	if (/zip|compressed|x-tar|x-7z|x-rar|gzip/.test(mime)) return "file-zip"
-	if (/json|javascript|typescript|(^|[/+])xml\b|x-sh|wasm/.test(mime)) return "file-code"
-	if (mime.startsWith("text/") || /pdf|document|msword|rtf|opendocument/.test(mime)) return "file-text"
+	if (either(/^audio\//, ["mp3", "wav", "ogg", "oga", "opus", "m4a", "flac", "aac"])) return "file-audio"
+	if (either(/^video\//, ["mp4", "mov", "webm", "mkv", "avi", "m4v"])) return "file-video-camera"
+	if (either(/zip|compressed|x-tar|x-7z|x-rar|gzip/, ["zip", "tar", "gz", "tgz", "7z", "rar", "xz", "bz2", "zst"])) {
+		return "file-zip"
+	}
+	if (either(/spreadsheet|ms-excel|csv/, ["csv", "tsv", "xls", "xlsx", "ods", "numbers"])) return "file-spreadsheet"
+	const code = ["json", "js", "mjs", "ts", "rs", "py", "go", "c", "h", "cpp", "java", "sh", "html", "css", "xml", "toml"]
+	if (either(/json|javascript|typescript|(^|[/+])xml\b|x-sh|wasm/, [...code, "yaml", "yml", "wasm", "sql"])) {
+		return "file-code"
+	}
+	if (either(/^text\/|pdf|document|msword|rtf|opendocument/, ["pdf", "txt", "md", "doc", "docx", "odt", "rtf", "pages"])) {
+		return "file-text"
+	}
 	return "file"
 }
 
@@ -607,21 +655,19 @@ function makeChip(file) {
 	remove.append(icon("close"))
 	const char = element("span", "pbx-chip-char")
 	char.textContent = OBJECT
-	chip.append(element("span", "pbx-chip-face"), element("span", "pbx-chip-name"), remove, char)
+	chip.append(element("span", "pbx-chip-face"), element("span", "pbx-chip-type"), remove, char)
 	drawChip(chip, file)
 	return chip
 }
 
-// Draws a chip for its file again, in place: picture or icon, name, tooltip, uploading look.
+// Draws a chip for its file again, in place: picture or icon, type, uploading look. Its name shows in its preview.
 function drawChip(chip, file) {
 	chip[FILE] = file
-	const [face, name] = chip.children
+	const [face, type] = chip.children
 	const label = typeof file.name === "string" ? file.name : ""
-	const size = formatSize(file.size)
 	chip.dataset.key = String(file.key ?? "")
 	chip.setAttribute("aria-label", label || "File")
-	chip.title = size ? `${label || "File"} · ${size}` : label
-	name.setAttribute("data-name", label)
+	type.setAttribute("data-type", typeOf(file))
 	chip.toggleAttribute("data-pending", !!file.pending)
 	if (file.pending) chip.setAttribute("aria-busy", "true")
 	else chip.removeAttribute("aria-busy")
@@ -641,6 +687,35 @@ function drawChip(chip, file) {
 		const name = iconFor(file)
 		if (!shown || shown.dataset.icon !== name) face.replaceChildren(icon(name))
 	}
+}
+
+// Draws the preview of a file: its name and size above, then the picture, or a card with its icon and type. `placed`
+// is called once a picture is in, since its size moves the preview.
+function drawPreview(preview, file, placed) {
+	const name = element("div", "pbx-preview-name")
+	const label = element("span")
+	label.textContent = typeof file.name === "string" && file.name ? file.name : "File"
+	name.append(label)
+	const size = formatSize(file.size)
+	if (size) {
+		const weight = element("span", "pbx-preview-size")
+		weight.textContent = size
+		name.append(weight)
+	}
+	let body
+	if (isImage(file) && typeof file.url === "string" && file.url) {
+		body = element("img", "pbx-preview-picture")
+		body.alt = ""
+		body.draggable = false
+		body.addEventListener("load", placed, {once: true})
+		body.src = file.url
+	} else {
+		body = element("div", "pbx-preview-card")
+		const type = element("span", "pbx-preview-type")
+		type.textContent = typeOf(file)
+		body.append(icon(iconFor(file)), type)
+	}
+	preview.replaceChildren(name, body)
 }
 
 // ====================================================================================================================
@@ -736,6 +811,7 @@ function mount(host, options) {
 	const attachItem = menuItem(labels.attach, "document")
 	const recordItem = menuItem(labels.record, "microphone")
 	const mentions = element("div", "pbx-mentions")
+	const preview = element("div", "pbx-preview")
 
 	placeholder.textContent = placeholderText
 	for (const decoration of [placeholder, bandTop, bandBottom, caret]) decoration.setAttribute("aria-hidden", "true")
@@ -752,6 +828,9 @@ function mount(host, options) {
 	mentions.setAttribute("role", "listbox")
 	mentions.setAttribute("aria-label", labels.parties)
 	mentions.hidden = true
+	preview.setAttribute("role", "tooltip")
+	preview.setAttribute("aria-hidden", "true")
+	preview.hidden = true
 
 	editor.contentEditable = EDITABLE
 	editor.setAttribute("role", "textbox")
@@ -763,7 +842,7 @@ function mount(host, options) {
 	editor.setAttribute("aria-autocomplete", "list")
 	editor.spellcheck = true
 
-	root.append(glass, editor, placeholder, bandTop, bandBottom, caret, more, recording, send, menu, mentions)
+	root.append(glass, editor, placeholder, bandTop, bandBottom, caret, more, recording, send, menu, mentions, preview)
 
 	// ---- State -----------------------------------------------------------------------------------------------------
 
@@ -791,6 +870,11 @@ function mount(host, options) {
 	let offered = [] // the parties the list shows
 	let chosen = 0 // the row selected in it
 	let dismissed = -1 // where the @ is whose list Escape closed, so it stays closed while the caret is in that word
+	let previewed = null // the chip whose preview shows
+	let previewedFile = null // the file it was drawn for
+	let previewTimer = 0 // a mouse resting on a chip: the preview shows when it runs
+	let press = null // a finger held on a chip: {chip, x, y, timer}
+	let pressed = false // a press showed a preview: the click that may follow it does nothing
 
 	let caretFrame = 0
 	let caretFollow = false
@@ -1040,6 +1124,7 @@ function mount(host, options) {
 		placeholder.toggleAttribute("data-shown", editor.textContent.length === 0 && !lifting)
 		updateReady()
 		markSelectedChips()
+		refreshPreview()
 		scheduleCaret(false)
 	}
 
@@ -1455,6 +1540,51 @@ function mount(host, options) {
 		for (const chip of editor.querySelectorAll(".pbx-chip[data-reveal]")) chip.removeAttribute("data-reveal")
 	}
 
+	// ---- Chips: the preview of a file, on hover (a mouse resting on it) or a long press ------------------------------
+
+	function showPreview(chip) {
+		clearTimeout(previewTimer)
+		if (destroyed || !editor.contains(chip) || !chip[FILE]) return
+		previewed = chip
+		previewedFile = chip[FILE]
+		drawPreview(preview, previewedFile, placePreview)
+		preview.hidden = false
+		placePreview()
+	}
+
+	function hidePreview() {
+		clearTimeout(previewTimer)
+		previewTimer = 0
+		if (!previewed) return
+		previewed = null
+		previewedFile = null
+		preview.hidden = true
+		preview.replaceChildren()
+	}
+
+	// After a change: a chip gone takes its preview with it, a chip drawn again (its upload done) redraws it.
+	function refreshPreview() {
+		if (!previewed) return
+		if (!editor.contains(previewed)) hidePreview()
+		else if (previewed[FILE] !== previewedFile) showPreview(previewed)
+	}
+
+	// The preview stands over the box, centred on its chip, as far as the box's width allows.
+	function placePreview() {
+		if (!previewed || preview.hidden) return
+		const box = root.getBoundingClientRect()
+		const chip = previewed.getBoundingClientRect()
+		const room = Math.max(0, box.width - preview.offsetWidth)
+		const left = clamp(chip.left + chip.width / 2 - box.left - preview.offsetWidth / 2, 0, room)
+		preview.style.left = `${Math.round(left)}px`
+	}
+
+	function endPress() {
+		if (!press) return
+		clearTimeout(press.timer)
+		press = null
+	}
+
 	// ---- The caret, on devices with a mouse ------------------------------------------------------------------------
 
 	function scheduleCaret(follow) {
@@ -1625,6 +1755,7 @@ function mount(host, options) {
 		}
 		placeCaret(false)
 		placeMentions()
+		placePreview()
 	}
 
 	const sizes = new ResizeObserver(layout)
@@ -1633,6 +1764,7 @@ function mount(host, options) {
 	// ---- Events: the editor ----------------------------------------------------------------------------------------
 
 	listen(editor, "keydown", (event) => {
+		hidePreview()
 		if (event.key !== "End") preferUpper = false
 		clickY = null
 		if (!disabled) markTyping()
@@ -1851,7 +1983,20 @@ function mount(host, options) {
 		preferUpper = false
 		clickY = lastPointer === "mouse" ? event.clientY : null
 		const chip = event.target.closest?.(".pbx-chip")
-		if (!chip || !editor.contains(chip) || disabled) return
+		if (!chip || !editor.contains(chip)) return
+		// A finger held on a chip shows its preview.
+		if (lastPointer !== "mouse" && event.isPrimary) {
+			endPress()
+			const held = {chip, x: event.clientX, y: event.clientY, timer: 0}
+			held.timer = setTimeout(() => {
+				if (press !== held) return
+				press = null
+				pressed = true
+				showPreview(chip)
+			}, LONG_PRESS)
+			press = held
+		}
+		if (disabled) return
 		// The ×, and a tap on a chip, leave the caret (and a phone's keyboard) where they are.
 		if (lastPointer !== "mouse" || event.target.closest(".pbx-chip-x")) event.preventDefault()
 	})
@@ -1865,7 +2010,14 @@ function mount(host, options) {
 			return
 		}
 		const chip = event.target.closest?.(".pbx-chip")
-		if (!chip || !editor.contains(chip) || disabled) return
+		if (!chip || !editor.contains(chip)) return
+		// The tap that ends a long press only showed the preview.
+		if (pressed) {
+			pressed = false
+			event.preventDefault()
+			return
+		}
+		if (disabled) return
 		if (lastPointer === "mouse") {
 			if (event.target.closest(".pbx-chip-x")) {
 				event.preventDefault()
@@ -1882,10 +2034,41 @@ function mount(host, options) {
 		document,
 		"pointerdown",
 		(event) => {
+			hidePreview()
+			pressed = false
 			if (!event.target.closest?.(".pbx-chip[data-reveal]")) hideRevealed()
 		},
 		true
 	)
+
+	// A press that moves (a scroll, a selection) or ends early is no long press.
+	listen(document, "pointermove", (event) => {
+		if (press && Math.hypot(event.clientX - press.x, event.clientY - press.y) > 10) endPress()
+	})
+	listen(document, "pointerup", endPress)
+	listen(document, "pointercancel", endPress)
+
+	// A long press on a chip shows its preview, not the system's menu.
+	listen(editor, "contextmenu", (event) => {
+		if (lastPointer !== "mouse" && event.target.closest?.(".pbx-chip")) event.preventDefault()
+	})
+
+	// A mouse resting on a chip shows its preview.
+	listen(editor, "pointerover", (event) => {
+		if (event.pointerType !== "mouse" || event.buttons) return
+		const chip = event.target.closest?.(".pbx-chip")
+		if (!chip || !editor.contains(chip) || chip === previewed) return
+		clearTimeout(previewTimer)
+		previewTimer = setTimeout(() => showPreview(chip), HOVER_DELAY)
+	})
+
+	listen(editor, "pointerout", (event) => {
+		if (event.pointerType !== "mouse") return
+		const chip = event.target.closest?.(".pbx-chip")
+		if (!chip || (event.relatedTarget && chip.contains(event.relatedTarget))) return
+		clearTimeout(previewTimer)
+		if (previewed === chip) hidePreview()
+	})
 
 	listen(editor, "focus", () => {
 		root.setAttribute("data-focus", "")
@@ -1899,8 +2082,14 @@ function mount(host, options) {
 		hideMentions()
 	})
 
-	listen(editor, "scroll", () => scheduleCaret(false))
-	listen(window, "resize", () => scheduleCaret(false))
+	listen(editor, "scroll", () => {
+		hidePreview()
+		scheduleCaret(false)
+	})
+	listen(window, "resize", () => {
+		placePreview()
+		scheduleCaret(false)
+	})
 
 	listen(document, "selectionchange", () => {
 		if (destroyed) return
@@ -2180,6 +2369,8 @@ function mount(host, options) {
 		destroyed = true
 		closeMenu()
 		hideMentions()
+		hidePreview()
+		endPress()
 		endLift()
 		cancelAnimationFrame(caretFrame)
 		clearTimeout(typingTimer)
