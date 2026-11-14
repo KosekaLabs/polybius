@@ -11,6 +11,7 @@ mod code;
 mod composer;
 mod deploy;
 mod edit;
+mod highlight;
 mod icons;
 mod live;
 mod markdown;

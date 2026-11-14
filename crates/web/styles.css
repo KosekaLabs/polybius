@@ -1189,6 +1189,67 @@
 		tab-size: 4;
 	}
 
+	/* Highlighted code (highlight.rs): each kind of token in its code colour of the theme. */
+	.hl-keyword {
+		color: var(--code-keyword);
+	}
+
+	.hl-string {
+		color: var(--code-string);
+	}
+
+	.hl-comment {
+		color: var(--code-comment);
+	}
+
+	.hl-number {
+		color: var(--code-number);
+	}
+
+	.hl-function {
+		color: var(--code-function);
+	}
+
+	.hl-type {
+		color: var(--code-type);
+	}
+
+	.hl-property {
+		color: var(--code-property);
+	}
+
+	.hl-meta {
+		color: var(--code-meta);
+	}
+
+	.hl-heading {
+		color: var(--code-keyword);
+		font-weight: 600;
+	}
+
+	.hl-strong {
+		font-weight: 600;
+	}
+
+	.hl-emphasis {
+		font-style: italic;
+	}
+
+	/* A diff's lines added and removed, tinted across the block. */
+	.hl-added,
+	.hl-removed {
+		display: inline-block;
+		min-width: 100%;
+	}
+
+	.hl-added {
+		background-color: var(--diff-add);
+	}
+
+	.hl-removed {
+		background-color: var(--diff-del);
+	}
+
 	.code-toolbar {
 		container-type: inline-size;
 	}
