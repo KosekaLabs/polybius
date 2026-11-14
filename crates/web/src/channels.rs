@@ -1,22 +1,23 @@
 //! Channels as projects: creating one (its name written freely, its icon, the people invited from the start), its
 //! details (renaming it, its topic and icon, its people: inviting, removing, leaving, and adding its project folder or
-//! its repository),
-//! starting a direct conversation, and the icon picker over the whole Solar set.
+//! its repository), and the icon picker over the whole Solar set. A direct conversation opens from its party in the
+//! sidebar (`parties.rs`).
 
-use polybius_protocol::{AddMember, Channel, ChannelKind, EditChannel, Event, Id, NewChannel, NewDirect};
+use polybius_protocol::{AddMember, Channel, ChannelKind, EditChannel, Event, Id, NewChannel};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     api,
+    parties::{face, role_tag_of},
     store::{Dialog, Pane, Store},
-    ui::{avatar, channel_badge, dialog, icon, input_value},
+    ui::{channel_badge, dialog, icon},
 };
 
-/// Someone to choose (to invite, to talk with): a pill with their picture and names.
+/// Someone to choose (to invite): a pill with their picture, names and role.
 fn person_pill(store: Store, user_id: Id, chosen: impl Fn() -> bool + Copy + 'static, on_click: impl Fn() + 'static) -> View {
-    let (name, username, agent) =
-        store.user(user_id).map_or((String::new(), String::new(), false), |u| (u.display_name, u.username, u.is_agent));
+    let (name, username) = store.user(user_id).map_or((String::new(), String::new()), |u| (u.display_name, u.username));
+    let tag = role_tag_of(store, user_id);
     view! {
         button(
             r#type="button",
@@ -24,9 +25,12 @@ fn person_pill(store: Store, user_id: Id, chosen: impl Fn() -> bool + Copy + 'st
             aria-pressed=move || chosen().to_string(),
             on:click=move |_| on_click(),
         ) {
-            (avatar(store, user_id, "h-8 w-8 text-[11px]"))
+            (face(store, user_id, "h-8 w-8 text-[11px]"))
             span(class="min-w-0 flex-1 leading-tight") {
-                span(class="block truncate font-medium") { (name) (if agent { " · agent" } else { "" }) }
+                span(class="flex min-w-0 items-center gap-1/2") {
+                    span(class="truncate font-medium") { (name) }
+                    (tag)
+                }
                 span(class="block truncate text-xs text-faint") { "@" (username) }
             }
             span(class=move || if chosen() { "text-accent" } else { "text-transparent" }) { (icon("check-circle", "h-5 w-5")) }
@@ -154,48 +158,6 @@ fn new_channel(store: Store) -> View {
                 button(r#type="submit", class="btn btn-primary", disabled=move || busy.get() || name.with(|n| n.trim().is_empty())) {
                     (if busy.get() { "Creating…" } else { "Create the channel" })
                 }
-            }
-        }
-    }
-}
-
-/// Starting a direct conversation (with oneself: notes to self).
-fn new_direct(store: Store) -> View {
-    let query = create_signal(String::new());
-    let me = store.me_id();
-    let people = create_memo(move || {
-        let q = query.with(|q| q.trim().to_lowercase());
-        store.users.with(|us| {
-            let mut list: Vec<(u8, String, Id)> = us
-                .iter()
-                .filter(|u| q.is_empty() || u.display_name.to_lowercase().contains(&q) || u.username.contains(&q))
-                .map(|u| (if u.id == me { 2 } else { u8::from(!u.is_agent) }, u.display_name.to_lowercase(), u.id))
-                .collect();
-            list.sort();
-            list.into_iter().map(|(_, _, id)| id).collect::<Vec<_>>()
-        })
-    });
-    let start = move |user_id: Id| {
-        spawn_local(async move {
-            match api::post::<Channel>("/api/directs", &NewDirect { user_id }).await {
-                Ok(channel) => {
-                    store.apply(Event::ChannelUpdated(channel.clone()));
-                    store.open(channel.id);
-                    store.dialog.set(None);
-                }
-                Err(e) => store.fail(e),
-            }
-        });
-    };
-    view! {
-        div(class="space-y-1") {
-            input(class="field", placeholder="Search people", autocomplete="off", on:input=move |e: web_sys::Event| query.set(input_value(&e)))
-            div(class="space-y-1/5") {
-                Keyed(
-                    list=people,
-                    view=move |id| person_pill(store, id, || false, move || start(id)),
-                    key=|id| *id,
-                )
             }
         }
     }
@@ -345,13 +307,18 @@ fn channel_details(store: Store, id: Id) -> View {
                     Keyed(
                         list=members,
                         view=move |user| {
-                            let (display, username, agent) = store.user(user).map_or((String::new(), String::new(), false), |u| (u.display_name, u.username, u.is_agent));
-                            let note = if user == creator { " · created it" } else if agent { " · agent" } else { "" };
+                            let (display, username) = store.user(user).map_or((String::new(), String::new()), |u| (u.display_name, u.username));
+                            let note = if user == creator { " · created it" } else { "" };
+                            let picture = face(store, user, "h-8 w-8 text-[11px]");
+                            let tag = role_tag_of(store, user);
                             view! {
                                 div(class="menu-item") {
-                                    (avatar(store, user, "h-8 w-8 text-[11px]"))
+                                    (picture)
                                     span(class="min-w-0 flex-1 leading-tight") {
-                                        span(class="block truncate font-medium") { (display) (if user == me { " (you)" } else { "" }) }
+                                        span(class="flex min-w-0 items-center gap-1/2") {
+                                            span(class="truncate font-medium") { (display) (if user == me { " (you)" } else { "" }) }
+                                            (tag)
+                                        }
                                         span(class="block truncate text-xs text-faint") { "@" (username) (note) }
                                     }
                                     (if user == me {
@@ -387,7 +354,6 @@ pub fn Dialogs() -> View {
             None => view! {},
             Some(kind) => untrack(|| match kind {
                 Dialog::NewChannel => dialog(close, "New channel", false, new_channel(store)),
-                Dialog::NewDirect => dialog(close, "New conversation", false, new_direct(store)),
                 Dialog::Channel(id) => dialog(close, "Channel", false, channel_details(store, id)),
                 Dialog::EntryIcon(id) => dialog(close, "Icon", false, crate::notes::entry_icon(store, id)),
             }),

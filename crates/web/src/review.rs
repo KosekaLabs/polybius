@@ -523,12 +523,14 @@ fn comment_view(review: Review, id: Id, quoted: bool) -> View {
             _ => view! {},
         };
         let picture = avatar(store, message.author_id, "h-7 w-7 text-[10px]");
+        let tag = crate::parties::role_tag_of(store, message.author_id);
         view! {
             div(class="line-comment", id=format!("lc-{id}")) {
                 div(class="flex-none") { (picture) }
                 div(class="min-w-0 flex-1") {
                     p(class="flex flex-wrap items-baseline gap-x-1") {
                         span(class="text-[13px] font-semibold text-text") { (name) }
+                        (tag)
                         span(class="text-xs text-faint") { (at) (edited) }
                     }
                     (quote_view)

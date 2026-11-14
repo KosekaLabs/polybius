@@ -41,8 +41,6 @@ pub enum Screen {
 pub enum Dialog {
     /// Creating a channel.
     NewChannel,
-    /// Starting a direct conversation.
-    NewDirect,
     /// A channel's details: its name, topic and icon, its people, its folder.
     Channel(Id),
     /// The icon of a file or a folder of a conversation (the one in `icon_target`).
@@ -225,9 +223,8 @@ pub struct Store {
     pub icon_target: Signal<Option<String>>,
     /// The drafts, by conversation and thread, so switching away and back loses nothing.
     pub drafts: Signal<HashMap<DraftKey, Draft>>,
-    /// The agents working on an answer: the conversation, the thread (if any) and the agent.
-    pub thinking: Signal<Vec<(Id, Option<Id>, Id)>>,
-    /// How the agents' pieces of work under way go: what each is doing now, since when, and who asked.
+    /// How the agents' pieces of work under way go, where the person may see them: what each is doing now, since when,
+    /// and who asked.
     pub jobs: Signal<Vec<AgentJob>>,
     /// Which live connection is current: each sign-in starts a new one, and an older one stops.
     pub live_generation: Signal<u32>,
@@ -304,7 +301,6 @@ impl Store {
             resolve_drafts: create_signal(HashMap::new()),
             drafts: create_signal(HashMap::new()),
             live_generation: create_signal(0),
-            thinking: create_signal(Vec::new()),
             jobs: create_signal(Vec::new()),
             terminal: create_signal(false),
             statuses: create_signal(HashMap::new()),
@@ -485,9 +481,8 @@ impl Store {
     /// Reloads everything after the live connection came back, in case events were missed, without moving the person
     /// away from what they have open.
     pub async fn reload(self) {
-        // An event saying an agent finished may have been missed while the connection was down: the indicator goes
-        // rather than stay on for good (the answer itself arrives with the messages).
-        self.thinking.set(Vec::new());
+        // An event saying a piece of work ended may have been missed while the connection was down: it goes rather than
+        // stay on for good (the answer itself arrives with the messages).
         self.jobs.set(Vec::new());
         match api::get::<Workspace>("/api/workspace").await {
             Ok(workspace) => {
@@ -501,7 +496,6 @@ impl Store {
         }
         // The work still under way shows again (a long piece of work outlasts many reconnections, on a phone above all).
         if let Ok(jobs) = api::get::<Vec<AgentJob>>("/api/agent/jobs").await {
-            self.thinking.set(jobs.iter().map(|j| (j.channel_id, j.thread_root, j.user_id)).collect());
             self.jobs.set(jobs);
         }
     }
@@ -662,17 +656,6 @@ impl Store {
     pub fn apply(&self, event: Event) {
         match event {
             Event::MessagePosted { message, root } => {
-                // An agent's answer is in: it is no longer thinking there (in case the event saying so is missed).
-                if self.thinking.with_untracked(|t| t.iter().any(|(_, _, user)| *user == message.author_id)) {
-                    let place = (message.channel_id, message.thread_root);
-                    // (Unless another piece of work of its is still under way there.)
-                    let still = self.jobs.with_untracked(|jobs| {
-                        jobs.iter().any(|j| j.user_id == message.author_id && (j.channel_id, j.thread_root) == place)
-                    });
-                    if !still {
-                        self.thinking.update(|t| t.retain(|(c, r, u)| !(*u == message.author_id && (*c, *r) == place)));
-                    }
-                }
                 let here = self.current.get_untracked() == Some(message.channel_id);
                 // A comment on a line: the pull request shown places its comments again.
                 if message.anchor.is_some() && here {
@@ -774,26 +757,12 @@ impl Store {
                     None => list.push(user),
                 });
             }
-            Event::Thinking { channel_id, thread_root, user_id, active } => {
-                let place = (channel_id, thread_root, user_id);
-                // (Still thinking there while another piece of work of its is under way.)
-                let still =
-                    self.jobs.with_untracked(|jobs| jobs.iter().any(|j| (j.channel_id, j.thread_root, j.user_id) == place));
-                self.thinking.update(|t| {
-                    t.retain(|entry| *entry != place);
-                    if active || still {
-                        t.push(place);
-                    }
-                });
-            }
+            // (Whether an agent thinks comes with its status, for everyone, and never shows in a conversation.)
+            Event::Thinking { .. } => {}
             Event::AgentJobEnded { id } => {
                 self.jobs.update(|jobs| jobs.retain(|j| j.id != id));
             }
             Event::AgentJob(job) => {
-                let place = (job.channel_id, job.thread_root, job.user_id);
-                if !self.thinking.with_untracked(|t| t.contains(&place)) {
-                    self.thinking.update(|t| t.push(place));
-                }
                 self.jobs.update(|jobs| match jobs.iter_mut().find(|j| j.id == job.id) {
                     Some(known) => *known = job,
                     None => jobs.push(job),

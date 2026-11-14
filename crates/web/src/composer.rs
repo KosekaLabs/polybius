@@ -5,7 +5,8 @@
 //! The island keeps what is being written; this side keeps it in the store's drafts (the text, with one U+FFFC object
 //! character where each file sits, and the uploaded files in that order), so switching away and back loses nothing,
 //! uploads the files it is given, and posts the message. It also tells the island who may be mentioned there, for the
-//! list an `@` opens.
+//! list an `@` opens, tells the conversation's members when its person types, records or attaches a file
+//! (`activity.rs`), and shows above the box what the others there are doing.
 
 use std::cell::Cell;
 
@@ -233,9 +234,18 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
     let handle = create_signal(None::<JsValue>);
     let recorder = Recorder::new();
 
-    // Keeps the draft as the prompt changes.
+    // Keeps the draft as the prompt changes. A change to its words (not a file added, nor the draft shown again) is
+    // typing, until no words are left.
     let keep = move |content: &Content| {
         let (text, pending) = content.draft();
+        let words = |text: &str| text.chars().filter(|c| *c != OBJECT).collect::<String>();
+        let now = words(&text);
+        let before = store.drafts.with_untracked(|d| d.get(&key).map(|d| words(&d.text)).unwrap_or_default());
+        if now.trim().is_empty() {
+            crate::activity::stopped_typing(key);
+        } else if now != before {
+            crate::activity::typed(key);
+        }
         store.update_draft(key, |d| {
             d.text = text;
             d.pending = pending;
@@ -262,8 +272,10 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             pending: true,
         };
         call(&prompt, "insertFile", &[to_js(&placeholder)]);
+        crate::activity::begin_attaching(key);
         spawn_local(async move {
             let result = api::upload(&file, &file.name(), None).await;
+            crate::activity::end_attaching(key);
             if let Some(url) = &preview {
                 // The miniature switches to the uploaded picture first, so the preview is not needed past this point.
                 let url = url.clone();
@@ -308,6 +320,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         if let Some(prompt) = handle.get_clone_untracked() {
             call(&prompt, "clear", &[]);
         }
+        crate::activity::stopped_typing(key);
         store.update_draft(key, |d| {
             d.text.clear();
             d.pending.clear();
@@ -470,6 +483,9 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         if let Some(prompt) = handle.get_clone_untracked() {
             call(&prompt, "destroy", &[]);
         }
+        // (A file still uploading goes on, and says when it is in.)
+        crate::activity::stopped_typing(key);
+        crate::activity::recording(key, false);
     });
 
     // What reaches the draft from elsewhere shows here: a message whose sending failed after this composer was closed
@@ -502,6 +518,9 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         }
     });
 
+    // The conversation's members hear while a voice message is recorded here.
+    create_effect(move || crate::activity::recording(key, recorder.busy()));
+
     // The Record bump shows the recording's state.
     create_effect(move || {
         let state = if !recorder.busy() {
@@ -517,8 +536,8 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         }
     });
 
-    // An agent at work on an answer here: in the conversation, any of its threads; in a thread, that thread.
-    let progress = crate::progress::progress(store, channel_id, thread_root);
+    // What the others are doing here.
+    let here = crate::parties::here(store, channel_id, thread_root);
 
     view! {
         div(
@@ -526,7 +545,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             data-size-var="--composer-height",
         ) {
             div(class="mx-auto w-full max-w-[60rem]") {
-                (progress)
+                (here)
                 (if recorder.busy() {
                     view! {
                         div(class="glass spawn mb-1 flex items-center gap-1 rounded-full py-1/2 pr-1/2 pl-2", role="status") {
