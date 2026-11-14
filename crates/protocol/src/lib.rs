@@ -321,6 +321,9 @@ pub struct Workspace {
     pub channels: Vec<Channel>,
     #[serde(default)]
     pub space: Space,
+    /// Whether the person has a terminal on the server: the admin, when the server has them on (`POLYBIUS_TERMINAL=1`).
+    #[serde(default)]
+    pub terminal: bool,
 }
 
 /// A thread: its first message and the replies, oldest first.
@@ -1161,6 +1164,20 @@ pub struct ImportRepository {
     pub url: String,
     #[serde(default)]
     pub token: Option<String>,
+}
+
+/// A terminal on the server, open for the admin (`GET /api/terminal/sessions` lists them; `POLYBIUS_TERMINAL=1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalSession {
+    pub id: Id,
+    /// "Terminal 1", "Terminal 2"…
+    pub name: String,
+}
+
+/// What `POST /api/terminal/sessions/{id}/run` takes: a command, typed into the terminal and run as if Enter was pressed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RunCommand {
+    pub command: String,
 }
 
 /// The body of every error answer: a sentence to show the person.

@@ -3,7 +3,8 @@
 //! full of it); links keep only safe schemes; `@username` mentions of people in the workspace are marked; in notes,
 //! `[[wiki links]]` open other notes of the folder and relative images come from it; in a repository's document,
 //! relative links open in the repository and relative images come from it. A fenced code block whose language is known
-//! is highlighted.
+//! is highlighted, and every code block has a Copy button (and a Run button, for the admin's terminal, when its language
+//! is a shell's: `terminal.rs` shows it and acts on both).
 
 use pulldown_cmark::{CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd, TextMergeStream, html};
 
@@ -335,6 +336,58 @@ fn html_text(raw: &str, repo: &RepoContext, inline: bool, out: &mut Vec<Event<'s
     }
 }
 
+/// The languages of code blocks that may be run in a terminal.
+pub fn runnable(lang: &str) -> bool {
+    matches!(lang, "sh" | "bash" | "shell" | "zsh" | "console" | "terminal" | "shell-session")
+}
+
+/// A button of a code block's actions: what it does (`data-code`), its label and its Solar icon.
+fn code_action(action: &str, label: &str, glyph: &str, extra: &str) -> String {
+    format!(
+        "<button type=\"button\" class=\"code-action{extra}\" data-code=\"{action}\" aria-label=\"{label}\" title=\"{label}\">\
+         <span class=\"icon\" style=\"--i:url(/icons/solar/linear/{glyph}.svg)\" aria-hidden=\"true\"></span></button>"
+    )
+}
+
+/// A code block: highlighted when its language is known, escaped whole, with its actions. `info` is what follows the
+/// opening fence (none for an indented block).
+fn code_block(info: Option<&str>, code: &str) -> String {
+    let lang = info.and_then(Lang::from_tag);
+    let class = match (lang, info.and_then(|i| i.split(' ').next()).filter(|w| !w.is_empty())) {
+        (Some(lang), _) => format!(" class=\"language-{}\"", lang.name()),
+        (None, Some(word)) => format!(" class=\"language-{}\"", escape(word)),
+        (None, None) => String::new(),
+    };
+    // The language as written, for Run (a console's prompts are left out).
+    let tag = info
+        .and_then(|i| i.split(|c: char| c.is_whitespace() || c == ',' || c == '{').next())
+        .map(str::to_ascii_lowercase)
+        .filter(|t| !t.is_empty());
+    let mut actions = code_action("copy", "Copy", "copy", "");
+    if tag.as_deref().is_some_and(runnable) {
+        actions.push_str(&code_action("run", "Run in a terminal", "play", " code-run"));
+        actions.push_str(&code_action("choose", "Choose a terminal", "alt-arrow-down", " code-run code-choose"));
+    }
+    let data = tag.map(|t| format!(" data-lang=\"{}\"", escape(&t))).unwrap_or_default();
+    // Its spans are the highlighter's own, and every character of the code in them is escaped.
+    format!(
+        "<div class=\"code-block\"{data}><pre><code{class}>{}</code></pre><div class=\"code-actions\">{actions}</div></div>\n",
+        highlight::to_html(code, lang)
+    )
+}
+
+/// The commands a code block runs: its text, or for a console's (`console`, `shell-session`) the lines after a `$ ` or
+/// `# ` prompt, without it (all of it if no line has one).
+pub fn commands(lang: &str, code: &str) -> String {
+    let code = code.trim_end_matches('\n');
+    if !matches!(lang, "console" | "shell-session") {
+        return code.to_owned();
+    }
+    let prompted: Vec<&str> =
+        code.lines().filter_map(|line| line.strip_prefix("$ ").or_else(|| line.strip_prefix("# "))).collect();
+    if prompted.is_empty() { code.to_owned() } else { prompted.join("\n") }
+}
+
 /// Renders Markdown to HTML that is safe to put in the page.
 pub fn render(source: &str, usernames: &[String], note: Option<&NoteContext>) -> String {
     render_in(source, usernames, note.map_or(Context::Message, Context::Note))
@@ -363,8 +416,8 @@ fn render_in(source: &str, usernames: &[String], context: Context) -> String {
     let mut in_link = 0usize;
     // In a repository's document, an HTML block's lines, gathered to be read as one.
     let mut html_block: Option<String> = None;
-    // A fenced code block in a language known here: its code, gathered to be highlighted whole.
-    let mut code_block: Option<(Lang, String)> = None;
+    // A code block: what follows its fence (none when indented) and its code, gathered to be rendered whole.
+    let mut code: Option<(Option<String>, String)> = None;
     for event in TextMergeStream::new(Parser::new_ext(source, options)) {
         match event {
             Event::Start(Tag::HtmlBlock) if repo.is_some() => html_block = Some(String::new()),
@@ -389,28 +442,21 @@ fn render_in(source: &str, usernames: &[String], context: Context) -> String {
             },
             Event::Start(Tag::CodeBlock(kind)) => {
                 in_code += 1;
-                match &kind {
-                    CodeBlockKind::Fenced(info) if let Some(lang) = Lang::from_tag(info) => {
-                        code_block = Some((lang, String::new()));
-                    }
-                    _ => events.push(Event::Start(Tag::CodeBlock(kind.into_static()))),
-                }
+                let info = match kind {
+                    CodeBlockKind::Fenced(info) => Some(info.into_string()),
+                    CodeBlockKind::Indented => None,
+                };
+                code = Some((info, String::new()));
             }
             Event::End(TagEnd::CodeBlock) => {
                 in_code = in_code.saturating_sub(1);
-                match code_block.take() {
-                    // Its spans are the highlighter's own, and every character of the code in them is escaped.
-                    Some((lang, code)) => events.push(Event::Html(CowStr::from(format!(
-                        "<pre><code class=\"language-{}\">{}</code></pre>\n",
-                        lang.name(),
-                        highlight::to_html(&code, Some(lang))
-                    )))),
-                    None => events.push(Event::End(TagEnd::CodeBlock)),
+                if let Some((info, text)) = code.take() {
+                    events.push(Event::Html(CowStr::from(code_block(info.as_deref(), &text))));
                 }
             }
-            Event::Text(text) if code_block.is_some() => {
-                if let Some((_, code)) = code_block.as_mut() {
-                    code.push_str(&text);
+            Event::Text(text) if code.is_some() => {
+                if let Some((_, gathered)) = code.as_mut() {
+                    gathered.push_str(&text);
                 }
             }
             Event::Text(text) if in_code == 0 && in_link == 0 => autolinks(&text, usernames, &mut events),
@@ -489,18 +535,50 @@ mod tests {
         assert!(html.contains("&lt;script&gt;"));
     }
 
+    /// What every code block ends with: its Copy button.
+    const COPY: &str = "<div class=\"code-actions\"><button type=\"button\" class=\"code-action\" data-code=\"copy\" \
+                        aria-label=\"Copy\" title=\"Copy\"><span class=\"icon\" \
+                        style=\"--i:url(/icons/solar/linear/copy.svg)\" aria-hidden=\"true\"></span></button>";
+
     #[test]
     fn code_blocks_are_highlighted_and_escaped() {
         let html = render("```rust\nlet s = \"</code><script>alert(1)</script>\";\n```", &[], None);
-        assert!(html.starts_with(r#"<pre><code class="language-rust"><span class="hl-keyword">let</span>"#));
+        assert!(html.starts_with(
+            r#"<div class="code-block" data-lang="rust"><pre><code class="language-rust"><span class="hl-keyword">let</span>"#
+        ));
         assert!(html.contains("&lt;/code&gt;&lt;script&gt;") && !html.contains("<script>"));
-        assert!(html.ends_with("</code></pre>\n"));
-        // An unknown language, or none, stays plain.
+        assert!(html.ends_with(&format!("</code></pre>{COPY}</div></div>\n")));
+        // An unknown language, or none, stays plain; each has its Copy button, and none can be run.
         assert_eq!(
-            render("```nothing\n<b>\n```", &[], None),
-            "<pre><code class=\"language-nothing\">&lt;b&gt;\n</code></pre>\n"
+            render("```Nothing\" x\n<b>\n```", &[], None),
+            format!(
+                "<div class=\"code-block\" data-lang=\"nothing&quot;\"><pre><code class=\"language-Nothing&quot;\">&lt;b&gt;\n\
+                 </code></pre>{COPY}</div></div>\n"
+            )
         );
-        assert_eq!(render("    let x;\n", &[], None), "<pre><code>let x;\n</code></pre>\n");
+        assert_eq!(
+            render("    let x;\n", &[], None),
+            format!("<div class=\"code-block\"><pre><code>let x;\n</code></pre>{COPY}</div></div>\n")
+        );
+    }
+
+    #[test]
+    fn shell_blocks_can_be_run() {
+        for lang in ["sh", "bash", "shell", "zsh", "console", "terminal", "shell-session", "Bash"] {
+            let html = render(&format!("```{lang}\nls\n```"), &[], None);
+            assert!(html.contains(r#"data-code="run""#) && html.contains(r#"data-code="choose""#), "{lang}");
+            assert!(html.contains(&format!(r#"data-lang="{}""#, lang.to_ascii_lowercase())));
+        }
+        for source in ["```rust\nfn x() {}\n```", "```\nls\n```", "    ls\n", "```powershell\nls\n```"] {
+            assert!(!render(source, &[], None).contains("data-code=\"run\""), "{source}");
+        }
+        // A console's commands are the lines after its prompts; any other block's, all of it.
+        assert_eq!(commands("console", "$ cd /srv\nfile.txt\n# systemctl restart x\n$\n"), "cd /srv\nsystemctl restart x");
+        assert_eq!(commands("shell-session", "ls -la\n"), "ls -la");
+        assert_eq!(
+            commands("bash", "sudo apt update\n# a comment\nsudo apt upgrade\n"),
+            "sudo apt update\n# a comment\nsudo apt upgrade"
+        );
     }
 
     #[test]

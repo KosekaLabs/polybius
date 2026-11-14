@@ -231,6 +231,8 @@ pub struct Store {
     pub jobs: Signal<Vec<AgentJob>>,
     /// Which live connection is current: each sign-in starts a new one, and an older one stops.
     pub live_generation: Signal<u32>,
+    /// Whether the person has a terminal on the server (the admin, when the server has them on).
+    pub terminal: Signal<bool>,
 }
 
 const PAGE: usize = 50;
@@ -300,6 +302,7 @@ impl Store {
             live_generation: create_signal(0),
             thinking: create_signal(Vec::new()),
             jobs: create_signal(Vec::new()),
+            terminal: create_signal(false),
         }
     }
 
@@ -398,6 +401,7 @@ impl Store {
         self.channels.set(channels);
         crate::appearance::apply_font(&workspace.space);
         self.space.set(workspace.space);
+        self.terminal.set(workspace.terminal);
         self.mark_unread_from_seen();
         if !initial && let Some(id) = self.current.get_untracked().filter(|id| self.channel(*id).is_some()) {
             self.refresh_conversation(id);

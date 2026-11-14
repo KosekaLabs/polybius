@@ -41,6 +41,10 @@ lint:
     - linters: [ALL]
       paths:
         - crates/web/public/icons/solar/**
+    # xterm.js and its fit addon, copied unchanged from their npm packages: not ours to lint or reformat.
+    - linters: [ALL]
+      paths:
+        - crates/web/public/vendor/**
 actions:
   enabled:
     - trunk-announce

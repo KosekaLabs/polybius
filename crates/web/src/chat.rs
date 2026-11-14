@@ -70,6 +70,7 @@ fn sidebar_row(store: Store, id: Id) -> View {
 #[component]
 pub fn Sidebar() -> View {
     let store = use_context::<Store>();
+    let terminals = use_context::<crate::terminal::Terminals>();
     let me = store.me_id();
     let channels = create_selector(move || {
         store.channels.with(|cs| cs.iter().filter(|c| c.kind == ChannelKind::Channel).map(|c| c.id).collect::<Vec<_>>())
@@ -115,6 +116,24 @@ pub fn Sidebar() -> View {
                     })
                 }
             }
+            // The admin's terminals on the server, when the server has them on.
+            (if store.terminal.get() {
+                view! {
+                    button(
+                        r#type="button",
+                        class="btn btn-icon btn-small",
+                        aria-label="Terminal",
+                        title="Terminal",
+                        aria-pressed=move || terminals.shown.get().to_string(),
+                        on:click=move |_| {
+                            store.sidebar_open.set(false);
+                            terminals.toggle();
+                        },
+                    ) { (icon("programming", "h-[18px] w-[18px]")) }
+                }
+            } else {
+                view! {}
+            })
             button(
                 r#type="button",
                 class="btn btn-icon btn-small md:hidden",
