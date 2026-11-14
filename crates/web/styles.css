@@ -450,6 +450,13 @@
 		outline: none;
 	}
 
+	/* On a phone, the size every field is written in there (iOS zooms into smaller ones), the @ with it. */
+	@media (max-width: 767px) {
+		.handle-field {
+			font-size: 16px;
+		}
+	}
+
 	textarea.field {
 		height: auto;
 		min-height: 5.5rem;
