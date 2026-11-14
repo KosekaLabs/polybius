@@ -421,7 +421,7 @@ pub async fn create_invite(db: &Db, created_by: Option<Id>) -> ApiResult<Invite>
 /// `POST /api/invites`: an admin invites someone.
 pub async fn invite(State(state): State<AppState>, CurrentUser(user): CurrentUser) -> ApiResult<Json<Invite>> {
     if !user.is_admin {
-        return Err(ApiError::Forbidden("Only an admin can invite people.".into()));
+        return Err(ApiError::Forbidden("Only the admin can invite people.".into()));
     }
     Ok(Json(create_invite(&state.db, Some(user.id)).await?))
 }
@@ -431,4 +431,110 @@ pub async fn is_empty(db: &Db) -> ApiResult<bool> {
     let conn = db.conn().await;
     let mut rows = conn.query("SELECT COUNT(*) FROM users WHERE is_agent = 0", ()).await?;
     Ok(rows.next().await?.map(|r| r.get::<i64>(0)).transpose()?.unwrap_or(0) == 0)
+}
+
+/// The workspace's admin, if it has one yet. There is only ever one (the database holds to it).
+pub async fn admin(db: &Db) -> ApiResult<Option<User>> {
+    Ok(user_where(db, "is_admin = ?1 AND is_agent = 0", 1).await?.map(|(user, _)| user))
+}
+
+/// Makes the person `username` the workspace's admin in place of the one before, in one transaction, so there is
+/// always strictly one. Answers the admin before (if any) and the new one.
+pub async fn transfer_admin(db: &Db, username: &str) -> ApiResult<(Option<User>, User)> {
+    let username = username.trim().trim_start_matches('@');
+    let Some((to, _)) = user_where(db, "username = ?1 AND is_agent = 0", username).await? else {
+        return Err(ApiError::NotFound(format!("No one in the workspace is called @{username}.")));
+    };
+    let before = admin(db).await?;
+    if to.is_admin {
+        return Err(ApiError::BadRequest(format!("@{username} is the admin already.")));
+    }
+    {
+        let conn = db.conn().await;
+        conn.execute("BEGIN", ()).await?;
+        let moved = async {
+            conn.execute("UPDATE users SET is_admin = 0 WHERE is_admin = 1", ()).await?;
+            conn.execute("UPDATE users SET is_admin = 1 WHERE id = ?1 AND is_agent = 0", [to.id]).await
+        }
+        .await;
+        match moved {
+            Ok(1) => conn.execute("COMMIT", ()).await?,
+            Ok(_) => {
+                let _ = conn.execute("ROLLBACK", ()).await;
+                return Err(ApiError::NotFound(format!("@{username} left the workspace.")));
+            }
+            Err(e) => {
+                let _ = conn.execute("ROLLBACK", ()).await;
+                return Err(e.into());
+            }
+        };
+    }
+    let before = match before {
+        Some(before) => user_by_id(db, before.id).await?,
+        None => None,
+    };
+    let to = user_by_id(db, to.id).await?.ok_or(ApiError::Internal)?;
+    Ok((before, to))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A database of its own, in a folder of its own, removed when the test ends.
+    async fn database(name: &str) -> (Db, std::path::PathBuf) {
+        let folder = std::env::temp_dir().join(format!("polybius-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        (Db::open(&folder.join("polybius.db").to_string_lossy()).await.unwrap(), folder)
+    }
+
+    async fn add(db: &Db, username: &str, admin: bool, agent: bool) -> turso::Result<u64> {
+        db.conn()
+            .await
+            .execute(
+                "INSERT INTO users (username, display_name, password_hash, is_admin, is_agent, created_at)
+                 VALUES (?1, ?1, '!', ?2, ?3, 0)",
+                (username, admin, agent),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn there_is_only_ever_one_admin() {
+        let (db, folder) = database("one-admin").await;
+        add(&db, "ada", true, false).await.unwrap();
+        add(&db, "bo", false, false).await.unwrap();
+        add(&db, "claude", false, true).await.unwrap();
+        // A second admin, a person or an agent, is refused by the database itself.
+        assert!(add(&db, "cy", true, false).await.is_err());
+        assert!(add(&db, "bot", true, true).await.is_err());
+        assert!(db.conn().await.execute("UPDATE users SET is_admin = 1 WHERE username = 'bo'", ()).await.is_err());
+        assert_eq!(admin(&db).await.unwrap().map(|u| u.username), Some("ada".into()));
+
+        // The role moves whole, in one go.
+        let (before, now) = transfer_admin(&db, "@bo").await.unwrap();
+        assert_eq!(before.map(|u| (u.username, u.is_admin)), Some(("ada".into(), false)));
+        assert_eq!((now.username.as_str(), now.is_admin), ("bo", true));
+        let admins: Vec<String> =
+            all_users(&db).await.unwrap().into_iter().filter(|u| u.is_admin).map(|u| u.username).collect();
+        assert_eq!(admins, ["bo"]);
+        // Never to an agent, to no one, or to the admin already.
+        assert!(matches!(transfer_admin(&db, "claude").await, Err(ApiError::NotFound(_))));
+        assert!(matches!(transfer_admin(&db, "nobody").await, Err(ApiError::NotFound(_))));
+        assert!(matches!(transfer_admin(&db, "bo").await, Err(ApiError::BadRequest(_))));
+        assert_eq!(admin(&db).await.unwrap().map(|u| u.username), Some("bo".into()));
+
+        // A workspace from before with two admins keeps the first of them.
+        let older = "DROP INDEX one_admin; UPDATE users SET is_admin = 1 WHERE username IN ('ada', 'bo', 'claude');
+                     PRAGMA user_version = 13;";
+        db.conn().await.execute_batch(older).await.unwrap();
+        drop(db);
+        let db = Db::open(&folder.join("polybius.db").to_string_lossy()).await.unwrap();
+        let admins: Vec<String> =
+            all_users(&db).await.unwrap().into_iter().filter(|u| u.is_admin).map(|u| u.username).collect();
+        assert_eq!(admins, ["ada"]);
+        drop(db);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 }

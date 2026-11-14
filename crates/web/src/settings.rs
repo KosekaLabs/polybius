@@ -578,7 +578,7 @@ fn space_card(store: Store) -> View {
             p(class="hint") { "A link creates one account and expires after seven days. Newcomers join the workspace's first channel." }
         }
     };
-    card("Workspace", "Only admins see this.", content)
+    card("Workspace", "Only the admin sees this.", content)
 }
 
 /// The workspace's backups (admins): where they go, how many are kept, the last ones, and one made now.
@@ -914,9 +914,9 @@ fn agent_card(store: Store) -> View {
                     ..EditAgent::default()
                 });
                 let hint = if setup.approvals == "admins" {
-                    "What it asks to do appears in the conversation, and only an admin can approve it."
+                    "What it asks to do appears in the conversation, and only the admin can approve it."
                 } else {
-                    "What it asks to do appears in the conversation, for anyone there (or an admin) to approve."
+                    "What it asks to do appears in the conversation, for anyone there (or the admin) to approve."
                 };
                 view! {
                     div {

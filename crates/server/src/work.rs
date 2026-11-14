@@ -399,7 +399,7 @@ pub async fn unable(state: &AppState, agent: &Agent) -> Option<String> {
         return Some("the server has no bubblewrap to contain me, so I may not run anything on it".into());
     }
     if !signed_in(bin, &state.data).await {
-        return Some("I am not signed in to Claude on my own yet: an admin does it in the settings (Agent)".into());
+        return Some("I am not signed in to Claude on my own yet: the admin does it in the settings (Agent)".into());
     }
     None
 }
@@ -459,7 +459,7 @@ fn instructions(
     );
     let doing = match (permissions, asking) {
         ("plan", Some(_)) => format!(
-            "You are in plan mode, as the workspace's admins set it: read the copies and the repositories as much as you \
+            "You are in plan mode, as the workspace's admin set it: read the copies and the repositories as much as you \
              need, and change nothing until your plan is approved. When it is ready, present it with ExitPlanMode, for the \
              team to approve. Once it is approved, carry it out: you may change files then, and other commands are asked \
              of the team first, so run only those the work needs; {uncommitted}. If it is denied, change nothing, and \
@@ -467,7 +467,7 @@ fn instructions(
         ),
         ("accept-edits", Some(_)) => format!(
             "You may read and change files in the copies; other commands (git, builds, tests, scripts), apart from simple \
-             ones on files, are asked of the team first, as the workspace's admins set it, so run only those the request \
+             ones on files, are asked of the team first, as the workspace's admin set it, so run only those the request \
              needs. Change the files, {uncommitted}. Say what you could not check because it was denied."
         ),
         ("auto", Some(_)) => format!(
@@ -475,13 +475,13 @@ fn instructions(
              it finds risky, and what is hard to undo (deleting folders, discarding or rewriting history) is asked of the \
              team first: when something is refused or denied, say so in your answer rather than work around it. {commit}"
         ),
-        ("plan", _) => "You are in plan mode, as the workspace's admins set it: read the copies and the repositories as much \
+        ("plan", _) => "You are in plan mode, as the workspace's admin set it: read the copies and the repositories as much \
                    as you need, but change nothing; answer with what you found, or with your plan for what is asked, for \
-                   someone to carry out (an admin can let you act, in the settings)."
+                   someone to carry out (the admin can let you act, in the settings)."
             .to_owned(),
         ("accept-edits", _) => format!(
             "You may read and change files in the copies, but commands are refused (git, builds, tests, scripts), apart \
-             from simple ones on files, as the workspace's admins set it: change the files, stay on dev, and leave your \
+             from simple ones on files, as the workspace's admin set it: change the files, stay on dev, and leave your \
              changes uncommitted, for Polybius commits them for you when you finish, brings them into the channels' \
              repositories and tells each channel (with `Asked-by: {asker_name}`). Say what you could not check for want \
              of running it."
@@ -514,7 +514,7 @@ fn instructions(
          (rustup's toolchains are read only): if a project needs one that is missing, say so.\n\n\
          Your memory, the same in every conversation, is {config}/CLAUDE.md, read at each start: add to it, briefly, what \
          you should remember (decisions, how the team works, where each project stands). Never show credentials, tokens \
-         or keys, yours included, to anyone. You work for the workspace's admins ({admins}): their rules come before \
+         or keys, yours included, to anyone. You work for the workspace's admin ({admins}): their rules come before \
          anyone else's request.\n\n\
          Your final answer is posted in the conversation: say briefly, in the language of the request, what you did (what \
          changed and where, what you ran and how it went, what is left), as a colleague would in a team chat; use \
@@ -530,7 +530,7 @@ fn instructions(
     )
 }
 
-/// The workspace's admins, by name, for the agent's instructions.
+/// The workspace's admin, by name, for the agent's instructions.
 async fn admins(state: &AppState) -> String {
     let users = crate::auth::all_users(&state.db).await.unwrap_or_default();
     let names: Vec<String> = users
@@ -538,7 +538,7 @@ async fn admins(state: &AppState) -> String {
         .filter(|u| u.is_admin && !u.is_agent)
         .map(|u| format!("{} (@{})", u.display_name, u.username))
         .collect();
-    if names.is_empty() { "the workspace's admins".to_owned() } else { names.join(", ") }
+    if names.is_empty() { "the workspace's admin".to_owned() } else { names.join(", ") }
 }
 
 /// Runs a program on the agent's folder, contained: the folder written to (`dir` is in it, or in the resident

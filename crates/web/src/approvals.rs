@@ -39,8 +39,8 @@ pub fn card(store: Store, request: PermissionRequest) -> View {
         ("allowed", by) => format!("Approved by {}.", by.unwrap_or("someone")),
         ("denied", by) => format!("Denied by {}.", by.unwrap_or("someone")),
         ("expired", _) => "Nobody answered in time, so it was not allowed.".to_owned(),
-        _ if admins_only => "Only an admin can approve or deny this.".to_owned(),
-        _ => "Anyone in this conversation, or an admin, can approve or deny this.".to_owned(),
+        _ if admins_only => "Only the admin can approve or deny this.".to_owned(),
+        _ => "Anyone in this conversation, or the admin, can approve or deny this.".to_owned(),
     };
     // A plan reads as the text it is; anything else, exactly as it would run.
     let what = if request.summary.is_empty() {

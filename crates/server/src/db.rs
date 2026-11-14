@@ -259,6 +259,13 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE agent_sessions ADD COLUMN seen_at INTEGER NOT NULL DEFAULT 0;
     UPDATE agent_sessions SET seen_at = updated_at;
     ",
+    // 14: strictly one admin. An agent is never the admin, and of several people marked so, the first stays the admin.
+    "
+    UPDATE users SET is_admin = 0 WHERE is_agent = 1;
+    UPDATE users SET is_admin = 0 WHERE is_admin = 1
+        AND id <> (SELECT MIN(id) FROM users WHERE is_admin = 1);
+    CREATE UNIQUE INDEX one_admin ON users(is_admin) WHERE is_admin = 1;
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:

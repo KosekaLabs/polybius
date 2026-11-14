@@ -407,7 +407,7 @@ async fn overview(state: &AppState) -> ApiResult<Backups> {
 }
 
 fn admin_only(me: &polybius_protocol::User) -> ApiResult<()> {
-    if me.is_admin { Ok(()) } else { Err(ApiError::Forbidden("Only an admin sees and sets the backups.".into())) }
+    if me.is_admin { Ok(()) } else { Err(ApiError::Forbidden("Only the admin sees and sets the backups.".into())) }
 }
 
 /// `GET /api/backups`: where backups go, the backups there, and how the last attempt went (admins only).

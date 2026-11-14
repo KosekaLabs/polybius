@@ -281,7 +281,7 @@ pub async fn stop(CurrentUser(me): CurrentUser, Json(form): Json<StopAgent>) -> 
     }
     let mine: Vec<&&Running> = here.iter().filter(|r| me.is_admin || r.job.asker_id == me.id).collect();
     if mine.is_empty() {
-        return Err(ApiError::Forbidden("Only the one who asked, or an admin, can stop it.".into()));
+        return Err(ApiError::Forbidden("Only the one who asked, or the admin, can stop it.".into()));
     }
     for entry in mine {
         entry.stop.send_if_modified(|who| {

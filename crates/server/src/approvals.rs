@@ -1,8 +1,8 @@
 //! What the agent asks to be allowed to do as it works, approved in the conversation. Outside bypass, what Claude Code
 //! would ask about as it works (a command its permission mode does not allow, carrying out its plan, one of the few
 //! actions that are hard to undo) comes to Polybius instead of being refused: the request appears as a card where the
-//! agent answers, and the people who may decide approve or deny it there. Who may decide is the admins' choice
-//! (`agent_approvals`): the conversation's members (and any admin), or the admins only.
+//! agent answers, and the people who may decide approve or deny it there. Who may decide is the admin's choice
+//! (`agent_approvals`): the conversation's members (and the admin), or the admin only.
 //!
 //! The way in is Claude Code's permission prompt tool: an MCP server, which is this very program (`polybius
 //! mcp-approve SOCKET`, bound read only into the container), relays each request over a socket the server opens for
@@ -39,9 +39,9 @@ use crate::{
 };
 
 /// Who approves what the agent asks, as people read it.
-pub const APPROVALS: [(&str, &str); 2] = [("members", "Members"), ("admins", "Admins only")];
+pub const APPROVALS: [(&str, &str); 2] = [("members", "Members"), ("admins", "The admin only")];
 
-/// Who approves when nobody chose: the conversation's members (and any admin).
+/// Who approves when nobody chose: the conversation's members (and the admin).
 pub const DEFAULT_APPROVALS: &str = "members";
 
 /// The permission prompt tool, as Claude Code names it: the `approve` tool of the MCP server `polybius`.
@@ -123,12 +123,12 @@ pub async fn choose(state: &AppState, typed: &str) -> ApiResult<()> {
     let chosen = match typed.as_str() {
         "" => Some(""),
         "members" | "member" => Some("members"),
-        "admins" | "admin" | "admins-only" => Some("admins"),
+        "admins" | "admin" | "admins-only" | "admin-only" => Some("admins"),
         _ => None,
     };
     let Some(chosen) = chosen.filter(|_| matches!(agent.backend, crate::agents::Backend::ClaudeCode { .. })) else {
         return Err(ApiError::BadRequest(
-            "The agent's requests are approved by members or admins (and only Claude Code asks).".into(),
+            "The agent's requests are approved by members or the admin only (and only Claude Code asks).".into(),
         ));
     };
     crate::db::set_setting(&state.db, "agent_approvals", (!chosen.is_empty()).then_some(chosen)).await
@@ -136,7 +136,7 @@ pub async fn choose(state: &AppState, typed: &str) -> ApiResult<()> {
 
 /// Who may approve, in words, for the command line and the instructions.
 pub fn deciders_in_words(approvals: &str) -> &'static str {
-    if approvals == "admins" { "an admin" } else { "anyone in the conversation, or an admin" }
+    if approvals == "admins" { "the admin" } else { "anyone in the conversation, or the admin" }
 }
 
 /// What the agent is told about asking, when what it would ask about comes to the conversation (`approvals`: who
@@ -426,14 +426,14 @@ async fn post(state: &AppState, place: &Place, tool: &str, action: &str, summary
     let wanted = lowercase_first(action);
     let body = if deciders == "admins" {
         let who = if admins_here.is_empty() {
-            "An admin".to_owned()
+            "The admin".to_owned()
         } else {
             admins_here.iter().map(|a| format!("@{}", a.username)).collect::<Vec<_>>().join(", ")
         };
-        format!("{who}: may I {wanted}?{shown}\nOnly an admin can approve or deny it, in Polybius.")
+        format!("{who}: may I {wanted}?{shown}\nOnly the admin can approve or deny it, in Polybius.")
     } else {
         format!(
-            "@{}: may I {wanted}?{shown}\nApprove or deny it in Polybius: anyone in this conversation, or an admin, can.",
+            "@{}: may I {wanted}?{shown}\nApprove or deny it in Polybius: anyone in this conversation, or the admin, can.",
             place.asker.username
         )
     };
@@ -445,7 +445,7 @@ async fn post(state: &AppState, place: &Place, tool: &str, action: &str, summary
             ChannelKind::Direct => "in a direct conversation".to_owned(),
         };
         let body = format!(
-            "{} asked me something {from}, and I need an admin's approval to {wanted}.{shown}\nApprove or deny it here.",
+            "{} asked me something {from}, and I need the admin's approval to {wanted}.{shown}\nApprove or deny it here.",
             place.asker.display_name
         );
         for admin in admins {
@@ -662,7 +662,7 @@ pub async fn decide(
             return Err(not_found());
         }
         if deciders == "admins" && !me.is_admin {
-            return Err(ApiError::Forbidden("Only an admin can approve or deny this.".into()));
+            return Err(ApiError::Forbidden("Only the admin can approve or deny this.".into()));
         }
         let outcome = if form.allow { "allowed" } else { "denied" };
         if !settle(&state.db, id, outcome, Some(&me)).await? {
@@ -823,7 +823,7 @@ mod tests {
     #[test]
     fn asked_or_refused() {
         assert_eq!(arguments(None), ["--permission-prompts", "none"]);
-        assert_eq!(deciders_in_words("admins"), "an admin");
-        assert_eq!(deciders_in_words("members"), "anyone in the conversation, or an admin");
+        assert_eq!(deciders_in_words("admins"), "the admin");
+        assert_eq!(deciders_in_words("members"), "anyone in the conversation, or the admin");
     }
 }

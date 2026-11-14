@@ -307,7 +307,7 @@ pub async fn setup(state: &AppState) -> ApiResult<Option<AgentSetup>> {
 /// The agent's Claude Code program, for signing in and out; an error if it answers through an API.
 fn claude_bin(me: &User) -> ApiResult<String> {
     if !me.is_admin {
-        return Err(ApiError::Forbidden("Only an admin signs the agent in or out.".into()));
+        return Err(ApiError::Forbidden("Only the admin signs the agent in or out.".into()));
     }
     match configured().map(|a| a.backend) {
         Some(Backend::ClaudeCode { bin, .. }) => Ok(bin),
@@ -385,7 +385,7 @@ pub async fn choose(state: &AppState, model: Option<&str>, effort: Option<&str>,
 /// `GET /api/agent`: the agent, as an admin sees it.
 pub async fn view(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<AgentSetup>> {
     if !me.is_admin {
-        return Err(ApiError::Forbidden("Only an admin sees and sets the agent.".into()));
+        return Err(ApiError::Forbidden("Only the admin sees and sets the agent.".into()));
     }
     setup(&state).await?.map(Json).ok_or_else(|| ApiError::NotFound("There is no agent in this workspace.".into()))
 }
@@ -398,7 +398,7 @@ pub async fn edit(
     Json(form): Json<EditAgent>,
 ) -> ApiResult<Json<AgentSetup>> {
     if !me.is_admin {
-        return Err(ApiError::Forbidden("Only an admin sees and sets the agent.".into()));
+        return Err(ApiError::Forbidden("Only the admin sees and sets the agent.".into()));
     }
     choose(&state, form.model.as_deref(), form.effort.as_deref(), form.permissions.as_deref()).await?;
     if let Some(approvals) = form.approvals.as_deref() {
@@ -617,10 +617,7 @@ async fn look_in(state: &AppState, name: &str, minutes: u64) -> Result<(), Strin
         .await
         .map_err(said)?
         .ok_or("the agent has no account")?;
-    let (admin, _) = user_where(&state.db, "is_admin = ?1 AND is_agent = 0 ORDER BY id LIMIT 1", 1)
-        .await
-        .map_err(said)?
-        .ok_or("the workspace has no admin")?;
+    let admin = crate::auth::admin(&state.db).await.map_err(said)?.ok_or("the workspace has no admin")?;
     let channel = crate::chat::all_channels(&state.db)
         .await
         .map_err(said)?
