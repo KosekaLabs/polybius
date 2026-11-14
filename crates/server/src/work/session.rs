@@ -583,10 +583,14 @@ impl Task {
         }
         self.empty_inbox();
         // Its own copies go, once all they held came in (removed inside a container: a link in them is never followed).
-        if !self.kept {
+        if !self.kept && self.own.is_dir() {
             let own = self.own.to_string_lossy().into_owned();
-            let parent = self.own.parent().unwrap_or(&self.own);
-            if let Err(problem) = in_folder(&self.state, parent, None, &["/usr/bin/rm", "-rf", "--", &own], None).await {
+            let find = ["/usr/bin/find", &own, "-mindepth", "1", "-delete"];
+            let removed = match in_folder(&self.state, &self.own, None, &find, None).await {
+                Ok(_) => std::fs::remove_dir(&self.own).map_err(|e| e.to_string()),
+                Err(problem) => Err(problem),
+            };
+            if let Err(problem) = removed {
                 tracing::warn!("The agent's own copies in channel {} could not be removed: {problem}", self.at.0);
             }
         }
@@ -648,10 +652,14 @@ impl Task {
             job.step("Bringing the changes in");
         }
         // What was left uncommitted comes in only when nothing is at work: a turn still asked for, or a background
-        // task, may still be writing it. Until then only the commits come in.
-        let leftovers = pending == 0 && !background;
+        // task, may still be writing it. Until then only the commits come in. Nor while a message is being sent in
+        // (its turn would begin on what is brought in, or put back): the place is held meanwhile, if it is free.
+        let lock = place_lock(self.at);
+        let held = if pending == 0 && !background { lock.try_lock().ok() } else { None };
+        let leftovers = held.is_some() && self.handle.shared().idle();
         let landing = if is_error { Landing::Branch("stopped") } else { Landing::Main };
         let changes = self.bring_in(landing, leftovers).await;
+        drop(held);
         self.offer().await;
         crate::jobs::ended(&self.state.db, self.at, is_error && !stopped).await;
         let answer = match (is_error, text.is_empty()) {

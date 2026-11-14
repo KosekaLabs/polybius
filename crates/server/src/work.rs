@@ -544,8 +544,8 @@ async fn admins(state: &AppState) -> String {
     if names.is_empty() { "the workspace's admin".to_owned() } else { names.join(", ") }
 }
 
-/// Runs a program on the agent's folder, contained: the folder written to (`dir` is in it, or in the resident
-/// sessions' copies, also written to), `repo` (a channel's
+/// Runs a program on the agent's folder, contained: the folder written to (`dir` is in it, or in one resident
+/// session's own copies, which are written to then), `repo` (a channel's
 /// repository) read only if given, no network, no hooks for git, and the clean environment Polybius always gives git.
 /// `program` is git, or the shell for the few file chores.
 async fn in_folder(
@@ -559,9 +559,13 @@ async fn in_folder(
     let mut command = jail(&bwrap, false);
     let agent = folder(&state.data);
     command.arg("--bind").arg(agent.as_os_str()).arg(agent.as_os_str());
+    // In a resident session's own copies, only that session's (never the others').
     let sessions_work = sessions_work(&state.data);
-    if sessions_work.is_dir() {
-        command.arg("--bind").arg(sessions_work.as_os_str()).arg(sessions_work.as_os_str());
+    if let Ok(inside) = dir.strip_prefix(&sessions_work)
+        && let Some(std::path::Component::Normal(own)) = inside.components().next()
+    {
+        let own = sessions_work.join(own);
+        command.arg("--bind").arg(own.as_os_str()).arg(own.as_os_str());
     }
     if let Some(repo) = repo {
         command.arg("--ro-bind").arg(repo.as_os_str()).arg(repo.as_os_str());
@@ -693,7 +697,16 @@ async fn prepare_in(
         && changed(state, &copy, &repo).await.unwrap_or(false)
         && let Err(problem) = bring_in(state, &copy, me, None, Landing::Branch("kept")).await
     {
-        let aside = path.with_file_name(format!("{}-kept-{}", copy_name(&copy.channel), crate::db::now()));
+        // (A session's own copy goes beside the sessions' folders, so closing the session never removes it.)
+        let kept = format!("{}-kept-{}", copy_name(&copy.channel), crate::db::now());
+        let aside = match work.strip_prefix(sessions_work(&state.data)) {
+            Ok(session) => {
+                let aside = sessions_work(&state.data).join("aside");
+                real_folders(&state.data, &aside)?;
+                aside.join(format!("{}-{kept}", session.to_string_lossy().replace('/', "-")))
+            }
+            Err(_) => path.with_file_name(kept),
+        };
         std::fs::rename(&path, &aside).map_err(|e| format!("could not set {} aside: {e}", path.display()))?;
         tracing::warn!(
             "What the agent left in its copy of channel {} could not be kept ({problem}): it is set aside, in {}",
@@ -1561,6 +1574,9 @@ mod tests {
         // The tree's files were made newer than the other session's builds, and the cache is this session's now.
         assert!(std::fs::metadata(tree.join("main.rs")).unwrap().modified().unwrap() > before);
         assert_eq!(std::fs::read_to_string(tree.join("target/.polybius-session")).unwrap(), "1-2\n");
+        // A build outside the slot makes it no session's.
+        assert_eq!(slotted(&folder, &tree, path, "trunk", &["serve"]), 0);
+        assert!(!tree.join("target/.polybius-session").exists());
         // Never the slot's own program again, however its folder is written in the PATH.
         assert_eq!(slotted(&folder, &tree, "{tools}:{tools}", "cargo", &["build"]), 127);
         assert_eq!(slotted(&folder, &tree, "{tools}/:{real}", "cargo", &["build"]), 127);
