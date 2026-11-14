@@ -387,6 +387,9 @@ pub async fn remove_member(
         let channel = channel_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?;
         state.live.send(audience(&channel), Event::ChannelUpdated(channel.clone()));
         state.live.send(Some(vec![user_id]), Event::ChannelLeft { channel_id: id });
+        // What they were writing there goes with them.
+        let told = state.live.drafts(|d| d.left(user_id, id));
+        crate::drafts::tell(&state, told);
         Ok(StatusCode::NO_CONTENT)
     })
     .await
