@@ -202,7 +202,8 @@ pub async fn workspace(State(state): State<AppState>, CurrentUser(me): CurrentUs
     let users = all_users(&state.db).await?;
     let channels = channels_where(&state.db, "c.id IN (SELECT channel_id FROM members WHERE user_id = ?1)", [me.id]).await?;
     let space = crate::space::space(&state.db).await?;
-    Ok(Json(Workspace { me, users, channels, space }))
+    let terminal = crate::terminal::offered(&me);
+    Ok(Json(Workspace { me, users, channels, space, terminal }))
 }
 
 /// `POST /api/channels`: an admin makes a channel.
