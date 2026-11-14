@@ -1,8 +1,12 @@
 //! Work in a place's resident session (`POLYBIUS_AGENT_RESIDENT=1`): one Claude Code process per place, kept between
 //! messages (see `crate::resident`). A message goes into the place's session if one is live there for the same person,
 //! or starts one (a session has the rights of whom it works for). The session's own task posts each answer as its turn
-//! ends and brings the changes in. A session holds the turn (other work waits) while a turn or its background tasks
-//! run, and gives it back once it is idle.
+//! ends and brings the changes in.
+//!
+//! Sessions work side by side, each in copies of its own: a clone of every channel its person may change, made from
+//! the channel's main branch when it starts and removed when it closes, at the copies' usual place in its container;
+//! the shared copies of the others, read only. A session holds a slot while a turn or its background tasks run, and
+//! gives it back once idle: a few at work at once at most (the work on the shared copies takes one too).
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -14,8 +18,8 @@ use polybius_protocol::{Channel, Event, Id, LineAnchor, Message, User};
 use tokio::sync::{mpsc, watch};
 
 use super::{
-    Copy, Done, Landing, Setup, TURN, bring_in_as, bubblewrap, claude_program, contained, place_in_words, prompt, real_folders,
-    reset, set_up,
+    Copy, Done, Landing, Setup, TURN, bring_in_as, bubblewrap, claude_program, contained, in_folder, place_in_words, prepare,
+    prepare_in, prompt, ready_folders, real_folders, reset, session_work, set_up_with, shared_as_it_is,
 };
 use crate::{
     AppState,
@@ -27,18 +31,8 @@ use crate::{
 /// How long a new session may take to begin.
 const BEGINNING: Duration = Duration::from_secs(120);
 
-/// The turn: one piece of work at a time, in the whole workspace.
-type Turn = tokio::sync::MutexGuard<'static, ()>;
-
-/// The turn, if no other work has it.
-fn try_turn() -> Option<Turn> {
-    TURN.try_lock().ok()
-}
-
-/// The turn, once no other work has it.
-async fn turn() -> Turn {
-    TURN.lock().await
-}
+/// A slot, held while a session is at work.
+type Slot = tokio::sync::SemaphorePermit<'static>;
 
 /// What the server keeps of a live session, beside its process.
 struct Handle {
@@ -57,8 +51,8 @@ impl Handle {
 
 /// What a session's task and the messages sent in share.
 struct Shared {
-    /// The turn, while the session works.
-    turn: Option<Turn>,
+    /// Its slot, while the session works.
+    slot: Option<Slot>,
     /// The turns asked for (or begun by itself) and not answered yet.
     turns: u32,
     /// Its background tasks run.
@@ -83,8 +77,9 @@ enum Note {
 }
 
 static HANDLES: LazyLock<Mutex<HashMap<Place, Arc<Handle>>>> = LazyLock::new(Default::default);
-/// One message at a time goes into a place's session, so what it has read is kept in order.
-static SENDING: LazyLock<Mutex<HashMap<Place, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
+/// One message at a time goes into a place's session, so what it has read is kept in order; and no session starts in
+/// a place while other work is under way there.
+static PLACES: LazyLock<Mutex<HashMap<Place, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
 
 fn handles() -> MutexGuard<'static, HashMap<Place, Arc<Handle>>> {
     HANDLES.lock().unwrap_or_else(PoisonError::into_inner)
@@ -94,9 +89,9 @@ fn handle(at: Place) -> Option<Arc<Handle>> {
     handles().get(&at).cloned()
 }
 
-/// A place's lock for sending in (only places with a message under way are kept).
-fn sending(at: Place) -> Arc<tokio::sync::Mutex<()>> {
-    let mut all = SENDING.lock().unwrap_or_else(PoisonError::into_inner);
+/// A place's lock, for sending in or working there (only places with something under way are kept).
+pub(super) fn place_lock(at: Place) -> Arc<tokio::sync::Mutex<()>> {
+    let mut all = PLACES.lock().unwrap_or_else(PoisonError::into_inner);
     all.retain(|_, lock| Arc::strong_count(lock) > 1);
     all.entry(at).or_default().clone()
 }
@@ -149,14 +144,14 @@ pub async fn resident_work(
 
 /// Why a message did not go into a live session.
 enum Undelivered {
-    /// The session is idle: the message needs the turn.
+    /// The session is idle: the message needs a slot.
     Idle,
     /// The session took nothing: it is ending, gone, or its input failed.
     Refused(String),
 }
 
 /// Sends a message into its place's session: straight in while the session works for the same person, otherwise with
-/// the turn, into the session or a new one. An answer only if it was stopped before it began.
+/// a slot, into the session or a new one. An answer only if it was stopped before it began.
 async fn send_in(
     state: &AppState,
     agent: &Agent,
@@ -169,18 +164,18 @@ async fn send_in(
         crate::auth::user_by_id(&state.db, message.author_id).await.map_err(|e| e.to_string())?.ok_or("the asker left")?;
     let at = job.place();
     let stopped = |who: String| Ok(Some(Done { answer: format!("{who} stopped this before I began."), changes: Vec::new() }));
-    let lock = sending(at);
+    let lock = place_lock(at);
     let _sending = lock.lock().await;
-    let mut turn = None;
+    let mut slot = None;
     if let Some(handle) = theirs(at, asker.id) {
-        let mut delivered = deliver(state, channel, message, &asker, at, &handle, &mut turn).await;
+        let mut delivered = deliver(state, channel, message, &asker, at, &handle, &mut slot).await;
         if matches!(delivered, Err(Undelivered::Idle)) {
-            match take_turn(job).await {
-                Ok(taken) => turn = Some(taken),
+            match take_slot(job).await {
+                Ok(taken) => slot = Some(taken),
                 Err(who) => return stopped(who),
             }
             job.started();
-            delivered = deliver(state, channel, message, &asker, at, &handle, &mut turn).await;
+            delivered = deliver(state, channel, message, &asker, at, &handle, &mut slot).await;
         }
         match delivered {
             Ok(()) => return Ok(None),
@@ -196,29 +191,29 @@ async fn send_in(
         () = retire(at) => {}
         who = job.stopped() => return stopped(who),
     }
-    if turn.is_none() {
-        match take_turn(job).await {
-            Ok(taken) => turn = Some(taken),
+    if slot.is_none() {
+        match take_slot(job).await {
+            Ok(taken) => slot = Some(taken),
             Err(who) => return stopped(who),
         }
         job.started();
     }
-    start(state, agent, me, channel, message, &asker, job, &mut turn).await.map(|()| None)
+    start(state, agent, me, channel, message, &asker, job, &mut slot).await.map(|()| None)
 }
 
-/// Waits for the turn; answers who stopped the job, if someone did meanwhile.
-async fn take_turn(job: &Job) -> Result<Turn, String> {
-    if let Some(turn) = try_turn() {
-        return Ok(turn);
+/// Waits for a slot; answers who stopped the job, if someone did meanwhile.
+async fn take_slot(job: &Job) -> Result<Slot, String> {
+    if let Some(slot) = super::try_slot() {
+        return Ok(slot);
     }
     job.waiting();
     tokio::select! {
-        turn = turn() => Ok(turn),
+        slot = super::slot() => Ok(slot),
         who = job.stopped() => Err(who),
     }
 }
 
-/// Sends a message into a live session. Without the turn, only into a session that holds it; with it, the turn becomes
+/// Sends a message into a live session. Without a slot, only into a session that holds one; with it, the slot becomes
 /// the session's (and comes back if the message could not be sent).
 async fn deliver(
     state: &AppState,
@@ -227,14 +222,14 @@ async fn deliver(
     asker: &User,
     at: Place,
     handle: &Handle,
-    turn: &mut Option<Turn>,
+    slot: &mut Option<Slot>,
 ) -> Result<(), Undelivered> {
     let gave = {
         let mut shared = handle.shared();
-        let gave = shared.turn.is_none();
+        let gave = shared.slot.is_none();
         if gave {
-            let Some(taken) = turn.take() else { return Err(Undelivered::Idle) };
-            shared.turn = Some(taken);
+            let Some(taken) = slot.take() else { return Err(Undelivered::Idle) };
+            shared.slot = Some(taken);
         }
         // (Counted before it is sent, so a quick answer finds it counted, and answers where its message asked.)
         shared.turns += 1;
@@ -257,7 +252,7 @@ async fn deliver(
         shared.turns = shared.turns.saturating_sub(1);
         shared.anchors.pop_back();
         if gave {
-            *turn = shared.turn.take();
+            *slot = shared.slot.take();
         }
         drop(shared);
         let _ = handle.notes.send(Note::Settle);
@@ -292,7 +287,30 @@ async fn read_in(
     Ok((prompt(&place_in_words(channel), session.is_some(), &edited, &conversation, &ask), seen, seen_at))
 }
 
-/// Starts a place's session, working for `asker`, with the turn, and sends it its first message. The copies are made
+/// A session's copies: its own clone of each channel `asker` may change (in `own`, made from the channel's main
+/// branch, what a session before it left there kept on a branch first), and the shared copy of every other, read only:
+/// made ready if no other work has the shared copies, as they are otherwise.
+async fn session_copies(state: &AppState, me: &User, asker: &User, own: &std::path::Path) -> Result<Vec<Copy>, String> {
+    let shared = TURN.try_lock().ok();
+    let mut copies = Vec::new();
+    for other in crate::chat::all_channels(&state.db).await.map_err(|e| e.to_string())? {
+        let writable = asker.is_admin || other.members.contains(&asker.id);
+        let id = other.id;
+        let copy = match (writable, &shared) {
+            (true, _) => prepare_in(state, me, other, true, own).await,
+            (false, Some(_)) => prepare(state, me, other, false).await,
+            (false, None) => shared_as_it_is(state, other).await,
+        };
+        match copy {
+            Ok(Some(copy)) => copies.push(copy),
+            Ok(None) => {}
+            Err(problem) => tracing::warn!("The agent's copy of channel {id} could not be made ready: {problem}"),
+        }
+    }
+    Ok(copies)
+}
+
+/// Starts a place's session, working for `asker`, with a slot, and sends it its first message. The copies are made
 /// ready here, when a session starts, not with each message.
 #[allow(clippy::too_many_arguments)]
 async fn start(
@@ -303,14 +321,18 @@ async fn start(
     message: &Message,
     asker: &User,
     job: &Job,
-    turn: &mut Option<Turn>,
+    slot: &mut Option<Slot>,
 ) -> Result<(), String> {
     let Backend::ClaudeCode { bin, model, effort } = &agent.backend else { return Err("not Claude Code".into()) };
     let bwrap = bubblewrap().ok_or("no bubblewrap")?;
     let claude = claude_program(bin)?;
     let at = job.place();
+    job.step("Getting the repositories ready");
+    ready_folders(&state.data)?;
+    let own = session_work(&state.data, at);
+    let copies = session_copies(state, me, asker, &own).await?;
     let Setup { copies, identity, permissions, desk, system, mounts, masks, sessions, .. } =
-        set_up(state, agent, me, channel, asker, job).await?;
+        set_up_with(state, agent, me, channel, asker, job, copies).await?;
     // Its inbox is its own, outside the agent's folder, and given to it read only.
     crate::inbox::empty_place(&state.data, at)?;
     let inbox = crate::inbox::place_folder(&state.data, at);
@@ -323,7 +345,7 @@ async fn start(
         None => (crate::jobs::new_session_id(), false),
     };
     let mut command =
-        contained(&bwrap, &claude, &state.data, &copies, &identity, &mounts, &masks, &sessions, desk.as_ref(), Some(&inbox));
+        contained(&bwrap, &claude, &state.data, &copies, &identity, &mounts, &masks, &sessions, desk.as_ref(), Some(at));
     command
         .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
         .args([if resuming { "--resume" } else { "--session-id" }, &id])
@@ -341,10 +363,10 @@ async fn start(
     let (notes, noted) = mpsc::unbounded_channel();
     let (finished, done) = watch::channel(false);
     let anchors = VecDeque::from([message.anchor.clone()]);
-    let shared = Shared { turn: None, turns: 1, background: false, anchors };
+    let shared = Shared { slot: None, turns: 1, background: false, anchors };
     let handle = Arc::new(Handle { notes, shared: Mutex::new(shared), done });
     resident::spawn(at, asker.id, command, state.data.clone(), events).map_err(|e| format!("I could not be started: {e}"))?;
-    handle.shared().turn = turn.take();
+    handle.shared().slot = slot.take();
     handles().insert(at, handle.clone());
     let task = Task {
         state: state.clone(),
@@ -353,6 +375,8 @@ async fn start(
         channel: channel.clone(),
         at,
         copies,
+        own,
+        kept: false,
         desk,
         handle: handle.clone(),
     };
@@ -364,8 +388,8 @@ async fn start(
         Err(_) => false,
     };
     if !began {
-        // The turn comes back, for the work to be done as before once the session has closed.
-        *turn = handle.shared().turn.take();
+        // The slot comes back, for the work to be done as before once the session has closed.
+        *slot = handle.shared().slot.take();
         close(at).await;
         return Err("its session did not begin".into());
     }
@@ -404,6 +428,10 @@ struct Task {
     channel: Channel,
     at: Place,
     copies: Vec<Copy>,
+    /// The folder of its own copies.
+    own: std::path::PathBuf,
+    /// Something could not come in: its copies are kept, for the next session there to keep it on a branch.
+    kept: bool,
     desk: Option<crate::approvals::Desk>,
     handle: Arc<Handle>,
 }
@@ -415,7 +443,7 @@ enum Wake {
     Happened(Option<Happening>),
 }
 
-/// If a session's task ends without finishing (it panicked), its turn goes back, its session is stopped, and its
+/// If a session's task ends without finishing (it panicked), its slot goes back, its session is stopped, and its
 /// handle goes.
 struct Cleanup {
     at: Place,
@@ -433,7 +461,7 @@ impl Drop for Cleanup {
             mine
         };
         if mine {
-            self.handle.shared().turn = None;
+            self.handle.shared().slot = None;
             resident::stop(self.at);
         }
     }
@@ -441,7 +469,7 @@ impl Drop for Cleanup {
 
 impl Task {
     /// Follows a session until it closes: its steps go to the place's job, each answer is posted with the changes
-    /// brought in, and the turn is held while it works.
+    /// brought in, and a slot is held while it works.
     async fn follow(
         mut self,
         mut happenings: mpsc::UnboundedReceiver<(Place, Happening)>,
@@ -486,7 +514,7 @@ impl Task {
                     self.busy(&mut job).await;
                 }
                 Wake::Happened(Some(Happening::Background { running })) => {
-                    // (A task left running keeps the session at work: it holds the turn.)
+                    // (A task left running keeps the session at work: it holds its slot.)
                     if running {
                         self.busy(&mut job).await;
                     }
@@ -506,10 +534,10 @@ impl Task {
             }
             self.settle(&mut job);
         }
-        // The session is gone: its turn goes back, its job ends, its desk closes and its inbox is emptied.
+        // The session is gone: its slot goes back, its job ends, its desk closes and its inbox is emptied.
         {
             let mut shared = self.handle.shared();
-            shared.turn = None;
+            shared.slot = None;
             shared.turns = 0;
             shared.background = false;
         }
@@ -520,6 +548,14 @@ impl Task {
             desk.close(&self.state).await;
         }
         self.empty_inbox();
+        // Its own copies go, once all they held came in (removed inside a container: a link in them is never followed).
+        if !self.kept {
+            let own = self.own.to_string_lossy().into_owned();
+            let parent = self.own.parent().unwrap_or(&self.own);
+            if let Err(problem) = in_folder(&self.state, parent, None, &["/usr/bin/rm", "-rf", "--", &own], None).await {
+                tracing::warn!("The agent's own copies in channel {} could not be removed: {problem}", self.at.0);
+            }
+        }
         {
             let mut handles = handles();
             if handles.get(&self.at).is_some_and(|h| Arc::ptr_eq(h, &self.handle)) {
@@ -529,8 +565,8 @@ impl Task {
         finished.send_replace(true);
     }
 
-    /// The job that shows the session at work, begun if none does (a turn it began by itself), with the turn held: a
-    /// turn never runs without it, so the session waits for it if other work has it (or until the session closes).
+    /// The job that shows the session at work, begun if none does (a turn it began by itself), with a slot held: a turn
+    /// never runs without one, so the session waits for one if none is free (or until the session closes).
     async fn busy<'a>(&self, job: &'a mut Option<Job>) -> &'a Job {
         let waiting = {
             let mut shared = self.handle.shared();
@@ -539,10 +575,10 @@ impl Task {
                 shared.anchors.push_back(None);
                 shared.turns = 1;
             }
-            if shared.turn.is_none() {
-                shared.turn = try_turn();
+            if shared.slot.is_none() {
+                shared.slot = super::try_slot();
             }
-            shared.turn.is_none()
+            shared.slot.is_none()
         };
         let job = job.get_or_insert_with(|| {
             self.thinking(true);
@@ -551,10 +587,10 @@ impl Task {
         if waiting {
             job.waiting();
             tokio::select! {
-                taken = turn() => {
+                taken = super::slot() => {
                     let mut shared = self.handle.shared();
-                    if shared.turn.is_none() {
-                        shared.turn = Some(taken);
+                    if shared.slot.is_none() {
+                        shared.slot = Some(taken);
                     }
                 }
                 () = resident::closed(self.at) => {}
@@ -635,14 +671,14 @@ impl Task {
         }
     }
 
-    /// Once the session is idle (no turn, no background task), the turn goes back to other work, its job ends, and its
+    /// Once the session is idle (no turn, no background task), its slot goes back to other work, its job ends, and its
     /// inbox is emptied.
     fn settle(&self, job: &mut Option<Job>) {
         let idle = {
             let mut shared = self.handle.shared();
             let idle = shared.idle();
             if idle {
-                shared.turn = None;
+                shared.slot = None;
                 shared.anchors.clear();
             }
             idle
@@ -658,7 +694,7 @@ impl Task {
 
     /// Empties the session's inbox, unless a message is being sent in (its files are going there).
     fn empty_inbox(&self) {
-        let lock = sending(self.at);
+        let lock = place_lock(self.at);
         if let Ok(_sending) = lock.try_lock()
             && let Err(problem) = crate::inbox::empty_place(&self.state.data, self.at)
         {
@@ -693,6 +729,7 @@ impl Task {
                 }
                 Err(problem) => {
                     tracing::error!("The agent's work in channel {} could not come in: {problem}", copy.channel.id);
+                    self.kept = true;
                     changes.push(format!(
                         "My changes to #{} could not come in yet ({problem}); they are kept for next time.",
                         copy.channel.name

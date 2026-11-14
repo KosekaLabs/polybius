@@ -49,17 +49,54 @@ pub const INSTRUCTIONS: &str = "AGENTS.md";
 /// hook or a helper over to the next piece of work).
 const SETTINGS: &str = "{}\n";
 
-/// One piece of work at a time: the server is small, and a build takes all it can.
+/// One piece of work at a time on the shared copies: the server is small, and a build takes all it can.
 static TURN: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 
+/// How many pieces of work may be under way at once: the resident sessions at work (each in copies of its own), and
+/// the one piece of work on the shared copies, if any.
+const SLOTS: u32 = 3;
+static AT_WORK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(SLOTS as usize);
+
+/// A slot, if one is free.
+fn try_slot() -> Option<tokio::sync::SemaphorePermit<'static>> {
+    AT_WORK.try_acquire().ok()
+}
+
+/// A slot, once one is free.
+async fn slot() -> tokio::sync::SemaphorePermit<'static> {
+    match AT_WORK.acquire().await {
+        Ok(slot) => slot,
+        // (The slots are never closed.)
+        Err(_) => std::future::pending().await,
+    }
+}
+
+/// Nothing under way: no piece of work, no resident session at work.
+pub struct Quiet {
+    _turn: tokio::sync::MutexGuard<'static, ()>,
+    _slots: Option<tokio::sync::SemaphorePermit<'static>>,
+}
+
 /// Waits until no piece of work runs, and holds that while the guard lives (a restart, so nothing is cut off half-way).
-pub async fn quiet() -> tokio::sync::MutexGuard<'static, ()> {
-    TURN.lock().await
+pub async fn quiet() -> Quiet {
+    let turn = TURN.lock().await;
+    Quiet { _turn: turn, _slots: AT_WORK.acquire_many(SLOTS).await.ok() }
 }
 
 /// The agent's own folder in the workspace.
 pub fn folder(data: &FsPath) -> PathBuf {
     data.join("agent")
+}
+
+/// Where each resident session's own copies are (`sessions-work/<channel>-<thread, or 0>/<copy>` in the agent's folder),
+/// hidden from the other sessions.
+fn sessions_work(data: &FsPath) -> PathBuf {
+    folder(data).join("sessions-work")
+}
+
+/// A resident session's own copies.
+fn session_work(data: &FsPath, place: crate::jobs::Place) -> PathBuf {
+    sessions_work(data).join(format!("{}-{}", place.0, place.1.unwrap_or(0)))
 }
 
 /// The agent's home, where it keeps what is its own.
@@ -319,7 +356,11 @@ pub async fn unable(state: &AppState, agent: &Agent) -> Option<String> {
 /// A channel's repository as the agent works in it: its copy, the main branch, and the commit the work starts from.
 struct Copy {
     channel: Channel,
+    /// Where the copy is on the server.
     path: PathBuf,
+    /// Where the agent sees it: the copies' usual place (`agent/work/<copy>`), where a resident session's own copy is
+    /// too, in its container.
+    shown: PathBuf,
     main: String,
     base: String,
     /// Whether the copy may be changed, and what is committed there comes in (the person who asked is in the channel,
@@ -346,7 +387,7 @@ fn instructions(
             format!(
                 "- #{}: {} (its repository {}/repositories/{}.git){rights}",
                 c.channel.name,
-                c.path.display(),
+                c.shown.display(),
                 data.display(),
                 c.channel.id
             )
@@ -502,17 +543,49 @@ async fn copy_git(
 /// right (a broken `.git`, a lock left by a killed run) is made anew. None if the repository has nothing on its main
 /// branch yet.
 async fn prepare(state: &AppState, me: &User, channel: Channel, writable: bool) -> Result<Option<Copy>, String> {
-    let repo = state.git.path_of(channel.id);
-    if !repo.is_dir() {
-        return Ok(None);
-    }
+    prepare_in(state, me, channel, writable, &folder(&state.data).join("work")).await
+}
+
+/// A channel's copy's name: its repository's, or its id.
+fn copy_name(channel: &Channel) -> String {
     let name = channel
         .repository
         .as_ref()
         .map(|r| r.name.clone())
         .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') && !n.starts_with('-'));
-    let work = folder(&state.data).join("work");
-    let path = work.join(name.unwrap_or_else(|| channel.id.to_string()));
+    name.unwrap_or_else(|| channel.id.to_string())
+}
+
+/// The shared copy of a channel as it is, read only, without making it ready (another piece of work has the shared
+/// copies). None if it has none yet.
+async fn shared_as_it_is(state: &AppState, channel: Channel) -> Result<Option<Copy>, String> {
+    let repo = state.git.path_of(channel.id);
+    let path = folder(&state.data).join("work").join(copy_name(&channel));
+    if !repo.is_dir() || !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+        return Ok(None);
+    }
+    let head = crate::repos::self_head(&state.git, &repo).await.map_err(|e| e.to_string())?;
+    let refs = state.git.refs(&repo).await.map_err(|e| e.to_string())?;
+    let Some((_, base)) = refs.get(&head).cloned() else { return Ok(None) };
+    let main = head.strip_prefix("refs/heads/").unwrap_or("dev").to_owned();
+    Ok(Some(Copy { channel, shown: path.clone(), path, main, base, writable: false }))
+}
+
+/// `prepare`, with the copy in the folder `work` (a resident session's own copies, say).
+async fn prepare_in(
+    state: &AppState,
+    me: &User,
+    channel: Channel,
+    writable: bool,
+    work: &FsPath,
+) -> Result<Option<Copy>, String> {
+    let repo = state.git.path_of(channel.id);
+    if !repo.is_dir() {
+        return Ok(None);
+    }
+    let name = copy_name(&channel);
+    let shown = folder(&state.data).join("work").join(&name);
+    let path = work.join(name);
     // What is being written is committed first, and the work starts from the main branch as it is then.
     let (main, base) = {
         let lock = state.git.push_lock(channel.id);
@@ -523,7 +596,7 @@ async fn prepare(state: &AppState, me: &User, channel: Channel, writable: bool) 
         let Some((_, base)) = refs.get(&head).cloned() else { return Ok(None) };
         (head.strip_prefix("refs/heads/").unwrap_or("dev").to_owned(), base)
     };
-    let copy = Copy { channel, path: path.clone(), main, base, writable };
+    let copy = Copy { channel, path: path.clone(), shown, main, base, writable };
     let sound = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
         && std::fs::symlink_metadata(path.join(".git")).is_ok_and(|m| m.is_dir());
     // What the last piece of work committed or left there, if it did not come in, is kept on a branch first.
@@ -534,13 +607,13 @@ async fn prepare(state: &AppState, me: &User, channel: Channel, writable: bool) 
         tracing::warn!("What the agent left in its copy of channel {} could not be kept: {problem}", copy.channel.id);
     }
     if !sound || reset(state, &copy, &repo, &copy.base).await.is_err() {
-        real_folders(&state.data, &work)?;
+        real_folders(&state.data, work)?;
         // (Removed inside a container: a link in it is never followed.)
         let target = path.to_string_lossy().into_owned();
-        in_folder(state, &work, None, &["/usr/bin/rm", "-rf", "--", &target], None).await?;
+        in_folder(state, work, None, &["/usr/bin/rm", "-rf", "--", &target], None).await?;
         let repo_text = repo.to_string_lossy().into_owned();
         let clone = ["clone", "--quiet", "--no-hardlinks", "--single-branch", "--branch", &copy.main, &repo_text, &target];
-        copy_git(state, &work, Some(&repo), &clone, None).await?;
+        copy_git(state, work, Some(&repo), &clone, None).await?;
         // The copy knows no remote: the agent reads the repository itself, and never pushes.
         copy_git(state, &path, None, &["remote", "remove", "origin"], None).await?;
         reset(state, &copy, &repo, &copy.base).await?;
@@ -587,7 +660,7 @@ fn contained(
     masks: &[PathBuf],
     sessions: &FsPath,
     desk: Option<&crate::approvals::Desk>,
-    inbox: Option<&FsPath>,
+    resident: Option<crate::jobs::Place>,
 ) -> tokio::process::Command {
     let home = home(data);
     let config = config_dir(data);
@@ -628,12 +701,18 @@ fn contained(
     for name in SESSION_FOLDERS {
         command.arg("--bind").arg(sessions.join(name).as_os_str()).arg(config.join(name).as_os_str());
     }
-    // A resident session's own inbox, read only: what is there is the server's.
-    if let Some(inbox) = inbox {
+    if let Some(place) = resident {
+        // A resident session's own inbox, read only: what is there is the server's.
+        let inbox = crate::inbox::place_folder(data, place);
         command.arg("--ro-bind").arg(inbox.as_os_str()).arg(inbox.as_os_str());
+        // Its own copies, at the copies' usual places (the other sessions' are hidden).
+        command.arg("--tmpfs").arg(sessions_work(data).as_os_str());
+        for copy in copies.iter().filter(|c| c.writable) {
+            command.arg("--bind").arg(copy.path.as_os_str()).arg(copy.shown.as_os_str());
+        }
     }
     for copy in copies.iter().filter(|c| !c.writable) {
-        command.arg("--ro-bind").arg(copy.path.as_os_str()).arg(copy.path.as_os_str());
+        command.arg("--ro-bind").arg(copy.path.as_os_str()).arg(copy.shown.as_os_str());
     }
     // The server folders an admin mounted (parents first), then what is hidden in them: an empty folder in its place.
     for mount in mounts {
@@ -820,6 +899,19 @@ async fn set_up(
             Err(problem) => tracing::warn!("The agent's copy of channel {id} could not be made ready: {problem}"),
         }
     }
+    set_up_with(state, agent, me, channel, asker, job, copies).await
+}
+
+/// `set_up`, with the copies made ready already.
+async fn set_up_with(
+    state: &AppState,
+    agent: &Agent,
+    me: &User,
+    channel: &Channel,
+    asker: &User,
+    job: &crate::jobs::Job,
+    copies: Vec<Copy>,
+) -> Result<Setup, String> {
     let identity = Identity::of(me, &state.public_origin);
     let place = place_in_words(channel);
     let permissions = crate::agents::permissions_in(&state.db).await;
@@ -893,9 +985,28 @@ pub async fn work(
             }
         }
     };
+    let stopped = |who: String| Ok(Done { answer: format!("{who} stopped this before I began."), changes: Vec::new() });
+    // The place is this work's alone meanwhile (no resident session starts there), and a slot is taken, beside the
+    // resident sessions at work.
+    let place_lock = session::place_lock(job.place());
+    let (_place, _slot) = match (place_lock.try_lock(), try_slot()) {
+        (Ok(place), Some(slot)) => (place, slot),
+        (place, slot) => {
+            job.waiting();
+            drop((place, slot));
+            tokio::select! {
+                taken = async { (place_lock.lock().await, self::slot().await) } => taken,
+                who = job.stopped() => return stopped(who),
+            }
+        }
+    };
+    // A resident session of this place ends first, once it has finished what it was doing: both would carry on the
+    // place's Claude Code session.
+    tokio::select! {
+        () = session::retire(job.place()) => {}
+        who = job.stopped() => return stopped(who),
+    }
     job.started();
-    // A resident session of this place ends first: both would carry on the place's Claude Code session.
-    session::close(job.place()).await;
     let Setup { copies, identity, place, permissions, desk, system, mounts, masks, sessions } =
         set_up(state, agent, me, channel, &asker, job).await?;
     // The place's session goes on if it has one (or starts anew if it cannot); a new one reads the whole conversation.
@@ -1104,7 +1215,9 @@ async fn bring_in_as(
     }
     // The commits leave the container as a bundle (written there, a link in its place never followed), so the
     // repository never reads the copy's own files, which the agent controls.
-    let outgoing = folder(&state.data).join("outgoing.bundle");
+    static BUNDLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let bundle = BUNDLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let outgoing = folder(&state.data).join(format!("outgoing-{bundle}.bundle"));
     let outgoing_text = outgoing.to_string_lossy().into_owned();
     in_folder(state, &copy.path, None, &["/usr/bin/rm", "-f", "--", &outgoing_text], None).await?;
     let not_base = format!("^{base}");
