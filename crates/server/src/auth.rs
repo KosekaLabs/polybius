@@ -525,12 +525,18 @@ mod tests {
         assert!(matches!(transfer_admin(&db, "bo").await, Err(ApiError::BadRequest(_))));
         assert_eq!(admin(&db).await.unwrap().map(|u| u.username), Some("bo".into()));
 
-        // A workspace from before with two admins keeps the first of them.
-        let older = "DROP INDEX one_admin; UPDATE users SET is_admin = 1 WHERE username IN ('ada', 'bo', 'claude');
-                     PRAGMA user_version = 13;";
-        db.conn().await.execute_batch(older).await.unwrap();
         drop(db);
-        let db = Db::open(&folder.join("polybius.db").to_string_lossy()).await.unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+
+        // A workspace from before with two admins, and an agent marked so, keeps the first of them.
+        let (_, folder) = database("one-admin-before").await;
+        let path = folder.join("older.db").to_string_lossy().into_owned();
+        let db = Db::open_before(&path, 14).await.unwrap();
+        for (username, agent) in [("ada", false), ("claude", true), ("bo", false)] {
+            add(&db, username, true, agent).await.unwrap();
+        }
+        drop(db);
+        let db = Db::open(&path).await.unwrap();
         let admins: Vec<String> =
             all_users(&db).await.unwrap().into_iter().filter(|u| u.is_admin).map(|u| u.username).collect();
         assert_eq!(admins, ["ada"]);

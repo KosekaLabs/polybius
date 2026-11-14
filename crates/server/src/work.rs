@@ -502,7 +502,9 @@ fn instructions(
          @{username}, in {place}; you see that conversation as a transcript, each message starting with its author's \
          name and the time.\n\n\
          You live at the workspace's root ({root}). Its {instructions} holds the workspace's rules for agents, above \
-         every project's own; each repository may have its own {instructions} too. Your copies of the channels' \
+         every project's own; each repository may have its own {instructions} too. The workspace's {instructions} is \
+         read only for you: to change it, write the whole new version to {proposal}; the admin is asked to approve it \
+         when your work ends. Your copies of the channels' \
          repositories, each on its main branch (dev: the team follows Phased Versioning, so there is no main or master), \
          with each repository itself, all its branches and history, to read:\n\
          {listed}\n\
@@ -524,6 +526,7 @@ fn instructions(
         asker = asker.display_name,
         root = data.display(),
         instructions = INSTRUCTIONS,
+        proposal = crate::instructions::proposal(data).display(),
         listed = listed.join("\n"),
         folder = folder(data).display(),
         config = config_dir(data).display(),
@@ -577,6 +580,35 @@ async fn in_folder(
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
     } else {
         Err(format!("{} failed: {}", program.get(1).unwrap_or(&program[0]), String::from_utf8_lossy(&output.stderr).trim()))
+    }
+}
+
+/// Takes the agent's proposal for the workspace's instructions, if it left one: moved aside (into `proposals/sent/`,
+/// so it is never proposed twice) and read, inside a container, as everything in its folder is (a link there leads
+/// nowhere the agent could not read itself). Its bytes, cut after `max` and one more (so a longer one shows).
+pub(crate) async fn take_proposal(state: &AppState, max: usize) -> Result<Option<Vec<u8>>, String> {
+    use base64::Engine;
+    let agent = folder(&state.data);
+    // (Nothing there: no container to start.)
+    if std::fs::symlink_metadata(agent.join("proposals")).is_err() {
+        return Ok(None);
+    }
+    let script = format!(
+        r#"f="proposals/{INSTRUCTIONS}"; s="proposals/sent/$1-{INSTRUCTIONS}"
+[ -e "$f" ] || [ -L "$f" ] || exit 0
+mkdir -p proposals/sent && mv -f -- "$f" "$s" || exit 1
+if [ -L "$s" ] || [ ! -f "$s" ]; then exit 0; fi
+printf 'proposal:'; head -c {limit} -- "$s" | base64 -w 0"#,
+        limit = max + 1
+    );
+    let at = crate::db::now().to_string();
+    let out = in_folder(state, &agent, None, &["/bin/sh", "-c", &script, "sh", &at], None).await?;
+    match out.strip_prefix("proposal:") {
+        Some(encoded) => base64::engine::general_purpose::STANDARD
+            .decode(encoded.trim())
+            .map(Some)
+            .map_err(|e| format!("the proposal could not be read: {e}")),
+        None => Ok(None),
     }
 }
 
@@ -1175,6 +1207,8 @@ pub async fn work(
             }
         }
     }
+    // A new version of the workspace's instructions it proposed goes to the admin.
+    crate::instructions::offer(state, channel, job.place().1, &asker, me).await;
     match answer {
         Ok(answer) if !answer.is_empty() => Ok(Done { answer, changes }),
         Ok(_) => Ok(Done { answer: "Done.".into(), changes }),

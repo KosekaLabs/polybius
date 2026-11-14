@@ -11,6 +11,9 @@
 //! nobody answers within 30 minutes, or still waiting when the work ends, is denied. Claude Code then reads only the
 //! server's own settings (none a project folder holds, where the agent could write rules allowing more), with what it
 //! always asks about added (`ASK`); a plan approved lets it change files on its own (accept edits) as it carries it out.
+//!
+//! The agent's proposals for the workspace's instructions come as cards too (see `instructions`), of their own kind:
+//! only the admin decides them, whatever the setting or the permission mode, and they wait a week for the answer.
 
 use std::{
     collections::HashMap,
@@ -309,7 +312,16 @@ async fn ask(state: &AppState, place: &Place, asked: &Mutex<Vec<Id>>, tool: &str
     }
     let (action, summary) = describe(tool, input);
     let deciders = approvals_in(&state.db).await;
-    let id = match post(state, place, tool, &action, &summary, deciders).await {
+    // (What the agent wants to do is its own text: no mention in it reaches anyone.)
+    let short = cut(&summary, 600).replace('@', "\u{FF20}");
+    let shown = if short.is_empty() {
+        String::new()
+    } else {
+        let fence = fence(&short);
+        format!("\n{fence}\n{short}\n{fence}\n")
+    };
+    let card = Card { kind: PERMISSION, tool, action: &action, summary: &summary, deciders, shown, proposal: None };
+    let id = match post(state, place, &card).await {
         Ok(id) => id,
         Err(e) => {
             tracing::error!("The agent's request could not be posted: {e}");
@@ -407,24 +419,40 @@ fn fence(text: &str) -> String {
     "`".repeat(longest.max(2) + 1)
 }
 
-/// Posts a request's card where the agent answers (and, when only admins decide and none is in that conversation, in
-/// each admin's direct conversation with the agent too), and tells everyone concerned. Answers the request's id (its
+/// What a request is: something the agent asks to do as it works, or a proposal for the workspace's instructions.
+const PERMISSION: &str = "permission";
+const PROPOSAL: &str = "instructions";
+
+/// Who decides a proposal, as its cards say: the admin, always.
+const THE_ADMIN: &str = "admin";
+
+/// One decision at a time on the proposals, from the check of the file to the record of what was done.
+static PROPOSALS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A request's card as it is posted: its kind, the tool, the action in words, exactly what (the summary), who decides,
+/// what the card's text shows of it, and for a proposal the file it replaces (none if there is none) and the whole new
+/// version, kept as shown.
+struct Card<'a> {
+    kind: &'a str,
+    tool: &'a str,
+    action: &'a str,
+    summary: &'a str,
+    deciders: &'a str,
+    shown: String,
+    proposal: Option<(Option<&'a str>, &'a str)>,
+}
+
+/// Posts a request's card where the agent answers (and, when only the admin decides and is not in that conversation,
+/// in the admin's direct conversation with the agent too), and tells everyone concerned. Answers the request's id (its
 /// first card's).
-async fn post(state: &AppState, place: &Place, tool: &str, action: &str, summary: &str, deciders: &str) -> ApiResult<Id> {
+async fn post(state: &AppState, place: &Place, card: &Card<'_>) -> ApiResult<Id> {
     let users = crate::auth::all_users(&state.db).await?;
     let channel = crate::chat::channel_by_id(&state.db, place.channel.id).await?.unwrap_or_else(|| place.channel.clone());
     let admins: Vec<&User> = users.iter().filter(|u| u.is_admin && !u.is_agent).collect();
     let admins_here: Vec<&User> = admins.iter().copied().filter(|a| channel.members.contains(&a.id)).collect();
-    // (What the agent wants to do is its own text: no mention in it reaches anyone.)
-    let short = cut(summary, 600).replace('@', "\u{FF20}");
-    let shown = if short.is_empty() {
-        String::new()
-    } else {
-        let fence = fence(&short);
-        format!("\n{fence}\n{short}\n{fence}\n")
-    };
-    let wanted = lowercase_first(action);
-    let body = if deciders == "admins" {
+    let admin_only = card.deciders != "members";
+    let (wanted, shown) = (lowercase_first(card.action), &card.shown);
+    let body = if admin_only {
         let who = if admins_here.is_empty() {
             "The admin".to_owned()
         } else {
@@ -437,9 +465,10 @@ async fn post(state: &AppState, place: &Place, tool: &str, action: &str, summary
             place.asker.username
         )
     };
-    let id = record(state, &channel, place.thread_root, &place.agent, &body, None, tool, action, summary, deciders).await?;
-    // Only admins decide, and none can see the conversation: each is asked in their own conversation with the agent.
-    if deciders == "admins" && admins_here.is_empty() {
+    let id = record(state, &channel, place.thread_root, &place.agent, &body, None, card).await?;
+    // Only the admin decides, and cannot see the conversation: the admin is asked in their own conversation with the
+    // agent.
+    if admin_only && admins_here.is_empty() {
         let from = match channel.kind {
             ChannelKind::Channel => format!("in #{}", channel.name),
             ChannelKind::Direct => "in a direct conversation".to_owned(),
@@ -455,8 +484,7 @@ async fn post(state: &AppState, place: &Place, tool: &str, action: &str, summary
             };
             match direct {
                 Ok((direct, _)) => {
-                    let copy = record(state, &direct, None, &place.agent, &body, Some(id), tool, action, summary, deciders);
-                    if let Err(e) = copy.await {
+                    if let Err(e) = record(state, &direct, None, &place.agent, &body, Some(id), card).await {
                         tracing::error!("Could not ask admin {} about the agent's request: {e}", admin.id);
                     }
                 }
@@ -467,9 +495,50 @@ async fn post(state: &AppState, place: &Place, tool: &str, action: &str, summary
     Ok(id)
 }
 
+/// Posts a card proposing a new version of the workspace's instructions (`base`: the file as it is, none if there is
+/// none; `content`: the whole new version, kept as the card shows it), for the admin alone to decide. Nobody deciding,
+/// it expires after a week.
+pub async fn propose(
+    state: &AppState,
+    place: &Place,
+    diff: &crate::instructions::Diff,
+    base: Option<&str>,
+    content: &str,
+) -> ApiResult<Id> {
+    let lines = |n: usize| if n == 1 { "1 line".to_owned() } else { format!("{n} lines") };
+    let shown = format!("\n({} added, {} removed: the card shows them.)\n", lines(diff.added), lines(diff.removed));
+    let action = format!("Change the workspace's {}", crate::work::INSTRUCTIONS);
+    let card = Card {
+        kind: PROPOSAL,
+        tool: crate::work::INSTRUCTIONS,
+        action: &action,
+        summary: &diff.text,
+        deciders: THE_ADMIN,
+        shown,
+        proposal: Some((base, content)),
+    };
+    let id = post(state, place, &card).await?;
+    expire_later(state.clone(), id, now());
+    Ok(id)
+}
+
+/// A proposal nobody decides expires once its week is up (counted from when it was made: the server may have
+/// restarted since).
+fn expire_later(state: AppState, id: Id, made: i64) {
+    let life = i64::try_from(crate::instructions::LIFE.as_millis()).unwrap_or(i64::MAX);
+    let left = u64::try_from(made.saturating_add(life).saturating_sub(now())).unwrap_or(0);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(left)).await;
+        let _one = PROPOSALS.lock().await;
+        if settle(&state.db, id, "expired", None).await.unwrap_or(false) {
+            retell(&state, id).await;
+        }
+    });
+}
+
 /// Writes one card of a request (`of`: the request it is a copy of) in `channel`, in the thread `thread_root` if it is
-/// still there, and tells the conversation's members (with notifications). Answers the card's id.
-#[allow(clippy::too_many_arguments)]
+/// still there, and tells the conversation's members (with notifications). A proposal's versions are kept with its
+/// first card. Answers the card's id.
 async fn record(
     state: &AppState,
     channel: &Channel,
@@ -477,10 +546,7 @@ async fn record(
     agent: &User,
     body: &str,
     of: Option<Id>,
-    tool: &str,
-    action: &str,
-    summary: &str,
-    deciders: &str,
+    card: &Card<'_>,
 ) -> ApiResult<Id> {
     let body: String = body.chars().take(crate::chat::MAX_BODY).collect();
     let (message_id, thread_root) = {
@@ -502,11 +568,18 @@ async fn record(
         let message_id = conn.last_insert_rowid();
         let request_id = of.unwrap_or(message_id);
         conn.execute(
-            "INSERT INTO agent_requests (message_id, request_id, tool, action, summary, deciders, state, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7)",
-            (message_id, request_id, tool, action, summary, deciders, created),
+            "INSERT INTO agent_requests (message_id, request_id, kind, tool, action, summary, deciders, state, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8)",
+            (message_id, request_id, card.kind, card.tool, card.action, card.summary, card.deciders, created),
         )
         .await?;
+        if let (None, Some((base, content))) = (of, card.proposal) {
+            conn.execute(
+                "INSERT INTO instructions_proposals (request_id, base, content) VALUES (?1, ?2, ?3)",
+                (message_id, base, content),
+            )
+            .await?;
+        }
         (message_id, thread_root)
     };
     let message = crate::chat::message_by_id(&state.db, message_id).await?.ok_or(ApiError::Internal)?;
@@ -519,7 +592,7 @@ async fn record(
     Ok(message_id)
 }
 
-/// Records a request's outcome (`allowed`, `denied`, `expired`), by `by` if someone decided, unless it has one already,
+/// Records a request's outcome (`allowed`, `denied`, `expired`, or `outdated` for a proposal), by `by` if someone decided, unless it has one already,
 /// and says it at the end of each of its cards' texts (what transcripts and notifications read). Answers whether this
 /// was it: the first decision wins.
 async fn settle(db: &Db, id: Id, outcome: &str, by: Option<&User>) -> ApiResult<bool> {
@@ -537,6 +610,7 @@ async fn settle(db: &Db, id: Id, outcome: &str, by: Option<&User>) -> ApiResult<
     let said = match outcome {
         "allowed" => format!("\n\nApproved by {name}."),
         "denied" => format!("\n\nDenied by {name}."),
+        "outdated" => format!("\n\nOutdated: {} changed since, so nothing was written.", crate::work::INSTRUCTIONS),
         _ => "\n\nExpired: nobody answered in time.".to_owned(),
     };
     conn.execute(
@@ -620,20 +694,46 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
     Ok(())
 }
 
-/// Requests left waiting when the server stopped are expired: nothing is waiting for their answer any more.
-pub async fn expire_left(db: &Db) {
-    let expired = db
+/// Requests left waiting when the server stopped are expired: nothing is waiting for their answer any more. Proposals
+/// still wait for the admin, until their week is up.
+pub async fn expire_left(state: &AppState) {
+    let expired = state
+        .db
         .conn()
         .await
-        .execute("UPDATE agent_requests SET state = 'expired', decided_at = ?1 WHERE state = 'pending'", [now()])
+        .execute(
+            "UPDATE agent_requests SET state = 'expired', decided_at = ?1 WHERE state = 'pending' AND kind <> ?2",
+            (now(), PROPOSAL),
+        )
         .await;
     if let Err(e) = expired {
         tracing::error!("Could not expire the agent's earlier requests: {e}");
     }
+    let waiting: ApiResult<Vec<(Id, i64)>> = async {
+        let conn = state.db.conn().await;
+        let mut rows = conn
+            .query(
+                "SELECT request_id, created_at FROM agent_requests
+                 WHERE kind = ?1 AND state = 'pending' AND message_id = request_id",
+                [PROPOSAL],
+            )
+            .await?;
+        let mut waiting = Vec::new();
+        while let Some(row) = rows.next().await? {
+            waiting.push((row.get(0)?, row.get(1)?));
+        }
+        Ok(waiting)
+    }
+    .await;
+    match waiting {
+        Ok(waiting) => waiting.into_iter().for_each(|(id, made)| expire_later(state.clone(), id, made)),
+        Err(e) => tracing::error!("Could not read the agent's waiting proposals: {e}"),
+    }
 }
 
 /// `POST /api/agent/requests/{id}`: someone who may decide approves or denies what the agent asked. In members mode,
-/// the conversation's members (in a direct conversation, its person) and any admin may; in admins mode, only admins.
+/// the conversation's members (in a direct conversation, its person) and the admin may; in admin mode, and for a
+/// proposal for the workspace's instructions always, only the admin.
 pub async fn decide(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -642,17 +742,17 @@ pub async fn decide(
 ) -> ApiResult<Json<PermissionRequest>> {
     to_completion(async move {
         let not_found = || ApiError::NotFound("This request does not exist.".into());
-        let (channel_id, deciders) = {
+        let (channel_id, deciders, kind) = {
             let conn = state.db.conn().await;
             let mut rows = conn
                 .query(
-                    "SELECT m.channel_id, r.deciders FROM agent_requests r JOIN messages m ON m.id = r.message_id
+                    "SELECT m.channel_id, r.deciders, r.kind FROM agent_requests r JOIN messages m ON m.id = r.message_id
                      WHERE r.message_id = ?1 AND r.request_id = ?1",
                     [id],
                 )
                 .await?;
             let Some(row) = rows.next().await? else { return Err(not_found()) };
-            (row.get::<Id>(0)?, row.get::<String>(1)?)
+            (row.get::<Id>(0)?, row.get::<String>(1)?, row.get::<String>(2)?)
         };
         let member = crate::chat::channel_by_id(&state.db, channel_id).await?.is_some_and(|c| c.members.contains(&me.id));
         if me.is_agent {
@@ -661,17 +761,15 @@ pub async fn decide(
         if !member && !me.is_admin {
             return Err(not_found());
         }
-        if deciders == "admins" && !me.is_admin {
+        if (deciders != "members" || kind != PERMISSION) && !me.is_admin {
             return Err(ApiError::Forbidden("Only the admin can approve or deny this.".into()));
+        }
+        if kind == PROPOSAL {
+            return decide_proposal(&state, id, &me, form.allow).await;
         }
         let outcome = if form.allow { "allowed" } else { "denied" };
         if !settle(&state.db, id, outcome, Some(&me)).await? {
-            let said = match recorded(&state.db, id).await? {
-                Some((state, Some(by))) if state == "allowed" => format!("{by} approved it already."),
-                Some((state, Some(by))) if state == "denied" => format!("{by} denied it already."),
-                _ => "It expired: nothing waits for an answer any more.".to_owned(),
-            };
-            return Err(ApiError::Conflict(said));
+            return Err(decided_already(&state.db, id).await);
         }
         tracing::info!("{} {outcome} the agent's request {id}", me.username);
         if let Some(answer) = waiting().remove(&id) {
@@ -683,6 +781,87 @@ pub async fn decide(
         card.and_then(|m| m.permission).map(Json).ok_or(ApiError::Internal)
     })
     .await
+}
+
+/// Why a request cannot be decided any more: someone did, or it expired.
+async fn decided_already(db: &Db, id: Id) -> ApiError {
+    let said = match recorded(db, id).await {
+        Ok(Some((state, Some(by)))) if state == "allowed" => format!("{by} approved it already."),
+        Ok(Some((state, Some(by)))) if state == "denied" => format!("{by} denied it already."),
+        Ok(Some((state, _))) if state == "outdated" => {
+            format!("{} changed since it was proposed: it no longer applies.", crate::work::INSTRUCTIONS)
+        }
+        Err(e) => return e,
+        _ => "It expired: nothing waits for an answer any more.".to_owned(),
+    };
+    ApiError::Conflict(said)
+}
+
+/// The admin (`me`, checked already) decides a proposal for the workspace's instructions. Approved, the version kept
+/// with its card is written, unless the file changed since (then it no longer applies), and the conversation hears it;
+/// denied, nothing changes.
+async fn decide_proposal(state: &AppState, id: Id, me: &User, allow: bool) -> ApiResult<Json<PermissionRequest>> {
+    let _one = PROPOSALS.lock().await;
+    let (base, content, made, state_now, channel_id, thread_root, agent_id) = {
+        let conn = state.db.conn().await;
+        let mut rows = conn
+            .query(
+                "SELECT p.base, p.content, r.created_at, r.state, m.channel_id, m.thread_root, m.author_id
+                 FROM agent_requests r JOIN instructions_proposals p ON p.request_id = r.request_id
+                 JOIN messages m ON m.id = r.message_id WHERE r.message_id = ?1",
+                [id],
+            )
+            .await?;
+        let Some(row) = rows.next().await? else { return Err(ApiError::Internal) };
+        let base: Option<String> = row.get(0)?;
+        let content: String = row.get(1)?;
+        let (made, state_now): (i64, String) = (row.get(2)?, row.get(3)?);
+        (base, content, made, state_now, row.get::<Id>(4)?, row.get::<Option<Id>>(5)?, row.get::<Id>(6)?)
+    };
+    if state_now != "pending" {
+        return Err(decided_already(&state.db, id).await);
+    }
+    let life = i64::try_from(crate::instructions::LIFE.as_millis()).unwrap_or(i64::MAX);
+    if now().saturating_sub(made) > life {
+        if settle(&state.db, id, "expired", None).await? {
+            retell(state, id).await;
+        }
+        return Err(decided_already(&state.db, id).await);
+    }
+    let outcome = if allow {
+        let data = state.data.clone();
+        let written =
+            tokio::task::spawn_blocking(move || crate::instructions::write(&data, base.as_deref(), &content, now())).await;
+        match written {
+            Ok(Ok(())) => "allowed",
+            Ok(Err(crate::instructions::Unwritten::Changed)) => "outdated",
+            Ok(Err(crate::instructions::Unwritten::Failed(problem))) => {
+                tracing::error!("The workspace's {} could not be written: {problem}", crate::work::INSTRUCTIONS);
+                return Err(ApiError::Internal);
+            }
+            Err(_) => return Err(ApiError::Internal),
+        }
+    } else {
+        "denied"
+    };
+    let by = (outcome != "outdated").then_some(me);
+    if !settle(&state.db, id, outcome, by).await? {
+        return Err(decided_already(&state.db, id).await);
+    }
+    tracing::info!("{} {outcome} the agent's proposal {id} for {}", me.username, crate::work::INSTRUCTIONS);
+    retell(state, id).await;
+    if outcome == "outdated" {
+        return Err(decided_already(&state.db, id).await);
+    }
+    if outcome == "allowed"
+        && let (Some(channel), Some(agent)) =
+            (crate::chat::channel_by_id(&state.db, channel_id).await?, crate::auth::user_by_id(&state.db, agent_id).await?)
+    {
+        let body = format!("{} updated, approved by {}.", crate::work::INSTRUCTIONS, me.display_name);
+        crate::agents::post_answer(state, &channel, &agent, thread_root, None, body).await;
+    }
+    let card = crate::chat::message_by_id(&state.db, id).await?;
+    card.and_then(|m| m.permission).map(Json).ok_or(ApiError::Internal)
 }
 
 /// `polybius mcp-approve SOCKET`, run by Claude Code in the container: the MCP server (over its standard input and
@@ -818,6 +997,88 @@ mod tests {
         assert_eq!(short["n"], 3);
         assert_eq!(lowercase_first("Run this command"), "run this command");
         assert_eq!(lowercase_first(""), "");
+    }
+
+    #[tokio::test]
+    async fn only_the_admin_decides_a_proposal() {
+        use crate::work::INSTRUCTIONS;
+        let data = std::env::temp_dir().join(format!("polybius-proposal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let file = data.join(INSTRUCTIONS);
+        std::fs::write(&file, "Be kind.\n").unwrap();
+        let state = crate::open_workspace(data.clone()).await.unwrap();
+        state
+            .db
+            .conn()
+            .await
+            .execute_batch(
+                "INSERT INTO users (username, display_name, password_hash, is_admin, is_agent, created_at)
+                 VALUES ('ada', 'Ada', '!', 1, 0, 0), ('bo', 'Bo', '!', 0, 0, 0), ('claude', 'Claude', '!', 0, 1, 0);
+                 INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', 'general', 1, 0);
+                 INSERT INTO members (channel_id, user_id, joined_at) VALUES (1, 1, 0), (1, 2, 0), (1, 3, 0);",
+            )
+            .await
+            .unwrap();
+        let users = crate::auth::all_users(&state.db).await.unwrap();
+        let (ada, bo, claude) = (users[0].clone(), users[1].clone(), users[2].clone());
+        let channel = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
+        let place = Place { channel, thread_root: None, asker: bo.clone(), agent: claude.clone() };
+        let proposed = |base: &'static str, content: &'static str| {
+            let (state, place) = (state.clone(), place.clone());
+            async move {
+                let diff = crate::instructions::diff(base, content);
+                propose(&state, &place, &diff, Some(base), content).await.unwrap()
+            }
+        };
+        let decide_as = |who: &User, id: Id, allow: bool| {
+            decide(State(state.clone()), CurrentUser(who.clone()), Path(id), Json(Decide { allow }))
+        };
+        let state_of = |id: Id| {
+            let db = state.db.clone();
+            async move { recorded(&db, id).await.unwrap().unwrap().0 }
+        };
+        let read = || std::fs::read_to_string(&file).unwrap();
+
+        // Neither a member (even the one who asked) nor the agent decides it, whatever the approvals setting.
+        let id = proposed("Be kind.\n", "Be kind.\nBe brief.\n").await;
+        assert!(matches!(decide_as(&bo, id, true).await, Err(ApiError::Forbidden(_))));
+        assert!(matches!(decide_as(&claude, id, true).await, Err(ApiError::Forbidden(_))));
+        assert_eq!((state_of(id).await.as_str(), read().as_str()), ("pending", "Be kind.\n"));
+        // The admin's approval writes exactly what the card was made with, and keeps the version before.
+        let card = decide_as(&ada, id, true).await.unwrap().0;
+        assert_eq!(
+            (card.state.as_str(), card.decided_by.as_deref(), card.deciders.as_str()),
+            ("allowed", Some("Ada"), "admin")
+        );
+        assert_eq!(card.summary, "@@ -1 +1,2 @@\n Be kind.\n+Be brief.\n");
+        assert_eq!(read(), "Be kind.\nBe brief.\n");
+        let kept: Vec<_> = std::fs::read_dir(crate::instructions::history(&data)).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), "Be kind.\n");
+        assert!(matches!(decide_as(&ada, id, false).await, Err(ApiError::Conflict(_))));
+        // A proposal made on the version before no longer applies: nothing is written.
+        let stale = proposed("Be kind.\n", "Be loud.\n").await;
+        assert!(matches!(decide_as(&ada, stale, true).await, Err(ApiError::Conflict(_))));
+        assert_eq!((state_of(stale).await.as_str(), read().as_str()), ("outdated", "Be kind.\nBe brief.\n"));
+        // Denied, nothing changes.
+        let denied = proposed("Be kind.\nBe brief.\n", "Be.\n").await;
+        assert_eq!(decide_as(&ada, denied, false).await.unwrap().0.state, "denied");
+        assert_eq!(read(), "Be kind.\nBe brief.\n");
+        // A proposal outlives a restart, and expires after its week.
+        let waiting = proposed("Be kind.\nBe brief.\n", "Be.\n").await;
+        expire_left(&state).await;
+        assert_eq!(state_of(waiting).await, "pending");
+        let week = i64::try_from(crate::instructions::LIFE.as_millis()).unwrap();
+        let aged = "UPDATE agent_requests SET created_at = created_at - ?1 WHERE request_id = ?2";
+        state.db.conn().await.execute(aged, (week + 1, waiting)).await.unwrap();
+        assert!(matches!(decide_as(&ada, waiting, true).await, Err(ApiError::Conflict(_))));
+        assert_eq!((state_of(waiting).await.as_str(), read().as_str()), ("expired", "Be kind.\nBe brief.\n"));
+        // The conversation heard the one approval.
+        let said = crate::chat::message_by_id(&state.db, id + 1).await.unwrap().unwrap();
+        assert_eq!(said.body, "AGENTS.md updated, approved by Ada.");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]

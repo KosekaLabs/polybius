@@ -652,6 +652,7 @@ impl Task {
         let leftovers = pending == 0 && !background;
         let landing = if is_error { Landing::Branch("stopped") } else { Landing::Main };
         let changes = self.bring_in(landing, leftovers).await;
+        self.offer().await;
         crate::jobs::ended(&self.state.db, self.at, is_error && !stopped).await;
         let answer = match (is_error, text.is_empty()) {
             (false, false) => text,
@@ -698,6 +699,7 @@ impl Task {
         // Half-done work never lands on the main branch: it comes in onto a branch of its own.
         let landing = if answer.is_some() { Landing::Branch("stopped") } else { Landing::Main };
         let changes = self.bring_in(landing, true).await;
+        self.offer().await;
         if answer.is_some() && stopped.is_none() {
             crate::jobs::ended(&self.state.db, self.at, true).await;
         }
@@ -788,6 +790,11 @@ impl Task {
             }
         }
         changes
+    }
+
+    /// A new version of the workspace's instructions it proposed goes to the admin.
+    async fn offer(&self) {
+        crate::instructions::offer(&self.state, &self.channel, self.at.1, &self.asker, &self.me).await;
     }
 
     /// Posts an answer in the place, as the agent.
