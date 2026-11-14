@@ -533,7 +533,7 @@ async fn prepare(state: &AppState, me: &User, channel: Channel, writable: bool) 
     {
         tracing::warn!("What the agent left in its copy of channel {} could not be kept: {problem}", copy.channel.id);
     }
-    if !sound || reset(state, &copy, &repo).await.is_err() {
+    if !sound || reset(state, &copy, &repo, &copy.base).await.is_err() {
         real_folders(&state.data, &work)?;
         // (Removed inside a container: a link in it is never followed.)
         let target = path.to_string_lossy().into_owned();
@@ -543,14 +543,14 @@ async fn prepare(state: &AppState, me: &User, channel: Channel, writable: bool) 
         copy_git(state, &work, Some(&repo), &clone, None).await?;
         // The copy knows no remote: the agent reads the repository itself, and never pushes.
         copy_git(state, &path, None, &["remote", "remove", "origin"], None).await?;
-        reset(state, &copy, &repo).await?;
+        reset(state, &copy, &repo, &copy.base).await?;
     }
     Ok(Some(copy))
 }
 
-/// Puts a copy back on its main branch's commit, with git's own files in it as git makes them (a hook, a setting, an
-/// alternate object store the agent left there are gone).
-async fn reset(state: &AppState, copy: &Copy, repo: &FsPath) -> Result<(), String> {
+/// Puts a copy back on its main branch, at the commit `to`, with git's own files in it as git makes them (a hook, a
+/// setting, an alternate object store the agent left there are gone).
+async fn reset(state: &AppState, copy: &Copy, repo: &FsPath, to: &str) -> Result<(), String> {
     let path = &copy.path;
     let clean = "rm -rf .git/hooks .git/info/attributes .git/objects/info/alternates .git/index.lock && \
                  printf '[core]\\n\\trepositoryformatversion = 0\\n\\tfilemode = true\\n\\tbare = false\\n\\tlogallrefupdates = true\\n' > .git/config";
@@ -558,8 +558,8 @@ async fn reset(state: &AppState, copy: &Copy, repo: &FsPath) -> Result<(), Strin
     let repo_text = repo.to_string_lossy().into_owned();
     let wanted = format!("refs/heads/{}", copy.main);
     copy_git(state, path, Some(repo), &["fetch", "--quiet", "--no-tags", &repo_text, &wanted], None).await?;
-    copy_git(state, path, None, &["checkout", "--quiet", "--force", "-B", &copy.main, &copy.base], None).await?;
-    copy_git(state, path, None, &["reset", "--quiet", "--hard", &copy.base], None).await?;
+    copy_git(state, path, None, &["checkout", "--quiet", "--force", "-B", &copy.main, to], None).await?;
+    copy_git(state, path, None, &["reset", "--quiet", "--hard", to], None).await?;
     // (Untracked files go; ignored ones, the builds' outputs, stay, so the next build is quick.)
     copy_git(state, path, None, &["clean", "--quiet", "-fd"], None).await?;
     Ok(())
@@ -1056,11 +1056,21 @@ async fn bring_in(
     asker: Option<&User>,
     landing: Landing,
 ) -> Result<Option<String>, String> {
-    bring_in_as(state, copy, me, asker, landing, true).await.map(|(said, _)| said)
+    bring_in_as(state, copy, me, asker, landing, true).await.map(|brought| brought.said)
+}
+
+/// What came of bringing a copy's work in.
+struct Brought {
+    /// Where it went, in words, if anywhere.
+    said: Option<String>,
+    /// The copy's commit, when it came onto the main branch or was there already.
+    tip: Option<String>,
+    /// It went onto a branch of its own.
+    branched: bool,
 }
 
 /// `bring_in`, with what was left uncommitted too (`leftovers`), or only the commits (while the agent still works
-/// there, in the background, say). Answers also the commit brought in, or found there already.
+/// there, in the background, say).
 async fn bring_in_as(
     state: &AppState,
     copy: &Copy,
@@ -1068,7 +1078,7 @@ async fn bring_in_as(
     asker: Option<&User>,
     landing: Landing,
     leftovers: bool,
-) -> Result<(Option<String>, Option<String>), String> {
+) -> Result<Brought, String> {
     let (channel, main, base) = (&copy.channel, copy.main.as_str(), copy.base.as_str());
     let identity = Identity::of(me, &state.public_origin);
     let asked_by = asker.map_or_else(|| "someone, earlier".to_owned(), |a| a.display_name.clone());
@@ -1079,10 +1089,10 @@ async fn bring_in_as(
     }
     let tip = copy_git(state, &copy.path, None, &["rev-parse", "HEAD"], None).await?;
     if !is_object_id(&tip) {
-        return Ok((None, None));
+        return Ok(Brought { said: None, tip: None, branched: false });
     }
     if tip == base {
-        return Ok((None, Some(tip)));
+        return Ok(Brought { said: None, tip: Some(tip), branched: false });
     }
     // Nothing new either when the main branch has it already (it came in earlier, from the same copy).
     let repo = state.git.path_of(channel.id);
@@ -1090,7 +1100,7 @@ async fn bring_in_as(
     if let Some((_, now)) = main_now
         && state.git.contains(&repo, &tip, &now).await == Some(true)
     {
-        return Ok((None, Some(tip)));
+        return Ok(Brought { said: None, tip: Some(tip), branched: false });
     }
     // The commits leave the container as a bundle (written there, a link in its place never followed), so the
     // repository never reads the copy's own files, which the agent controls.
@@ -1127,15 +1137,16 @@ async fn bring_in_as(
         Err(problem) => Err(problem),
     };
     let _ = state.git.run(&repo, &["update-ref", "-d", incoming], None, 1024).await;
-    if matches!(result, Ok(Some(_))) {
+    if result.is_ok() {
         // The agent tells the channel, so it joins it if it is not in it yet.
         let channel = crate::chat::add_member(state, channel.clone(), me.id).await.unwrap_or_else(|_| channel.clone());
         crate::announce::said_in_channel(state, me, channel.id, &channel.name, &repo, &before).await;
     }
-    result.map(|said| (said, Some(tip)))
+    result.map(|(said, onto_main)| Brought { said: Some(said), tip: onto_main.then_some(tip), branched: !onto_main })
 }
 
-/// Moves the channel's refs to take the agent's commits (`tip`, fetched), as `landing` says.
+/// Moves the channel's refs to take the agent's commits (`tip`, fetched), as `landing` says. Answers where they went,
+/// in words, and whether onto the main branch.
 #[allow(clippy::too_many_arguments)]
 async fn land(
     state: &AppState,
@@ -1147,7 +1158,7 @@ async fn land(
     now: &str,
     tip: &str,
     landing: Landing,
-) -> Result<Option<String>, String> {
+) -> Result<(String, bool), String> {
     let (channel, main, base) = (&copy.channel, copy.main.as_str(), copy.base.as_str());
     let range = format!("{now}..{tip}");
     let commits = state
@@ -1179,11 +1190,11 @@ async fn land(
         Landing::Branch(why) => {
             let branch = to_branch(why).await?;
             let reason = if why == "kept" { "from an earlier request that did not finish" } else { "unfinished" };
-            Ok(Some(format!("My {said} in {place} ({reason}) are on the branch {branch}, to look at.")))
+            Ok((format!("My {said} in {place} ({reason}) are on the branch {branch}, to look at."), false))
         }
         Landing::Main if !builds_on => {
             let branch = to_branch("rewritten").await?;
-            Ok(Some(format!("My {said} in {place} do not build on {main}, so they are on the branch {branch}, to look at.")))
+            Ok((format!("My {said} in {place} do not build on {main}, so they are on the branch {branch}, to look at."), false))
         }
         Landing::Main if now == base || state.git.contains(repo, now, tip).await == Some(true) => {
             let full = format!("refs/heads/{main}");
@@ -1195,7 +1206,7 @@ async fn land(
             if !moved.ok {
                 return Err(format!("{main} moved meanwhile: {}", moved.stderr.trim()));
             }
-            Ok(Some(format!("My {said} went onto {main} in {place}.")))
+            Ok((format!("My {said} went onto {main} in {place}."), true))
         }
         Landing::Main => {
             let merged = state
@@ -1232,15 +1243,18 @@ async fn land(
                 if !moved.ok {
                     return Err(format!("{main} moved meanwhile: {}", moved.stderr.trim()));
                 }
-                Ok(Some(format!("{main} in {place} moved while I worked, so my {said} came in with a merge.")))
+                Ok((format!("{main} in {place} moved while I worked, so my {said} came in with a merge."), true))
             } else {
                 // They clash with what changed meanwhile: a branch of their own, for someone to merge.
                 let clashing: Vec<&str> = parts.take(3).collect();
                 let branch = to_branch("clashing").await?;
                 let files = if clashing.is_empty() { String::new() } else { format!(" ({})", clashing.join(", ")) };
-                Ok(Some(format!(
-                    "{main} in {place} changed the same lines while I worked{files}, so my {said} are on the branch {branch}, to merge."
-                )))
+                Ok((
+                    format!(
+                        "{main} in {place} changed the same lines while I worked{files}, so my {said} are on the branch {branch}, to merge."
+                    ),
+                    false,
+                ))
             }
         }
     }
