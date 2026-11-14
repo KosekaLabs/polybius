@@ -754,6 +754,7 @@ async fn restart_with(
     let quiet = crate::work::safe_point(wait, told).await;
     set_step("Restarting");
     crate::folders::flush_all_drafts(state).await;
+    crate::drafts::flush(state).await;
     let writes = state.writes.lock().await;
     let conn = state.db.conn().await;
     let _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)", ()).await;

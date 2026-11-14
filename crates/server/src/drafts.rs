@@ -8,7 +8,8 @@
 //! comes from here in any case: a change to a draft's words is typing, which stops four seconds after the last one.
 //! Sending a message ends its draft for everyone.
 //!
-//! A draft belongs to one party in one place: a person's now, and later an agent's too.
+//! A draft belongs to one party in one place. A person's comes from their client; an agent's from its workspace tools
+//! (`agent_tools`), which write it, add files to it and send it.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -24,11 +25,11 @@ use crate::{AppState, db::Db};
 pub type Key = (Id, Id, Option<Id>);
 
 /// Where each file sits in a draft's text.
-const OBJECT: char = '\u{FFFC}';
+pub const OBJECT: char = '\u{FFFC}';
 /// How long a draft's text may be: a message's, with a character for each of its files.
 const MAX_BODY: usize = crate::chat::MAX_BODY + MAX_FILES;
 /// How many files a draft holds at most (as a message).
-const MAX_FILES: usize = 20;
+pub const MAX_FILES: usize = 20;
 /// How long typing lasts after a draft's words last changed.
 pub const TYPING_LASTS: i64 = 4_000;
 /// How often the drafts changed are written to the database.
@@ -54,7 +55,7 @@ impl Kept {
 }
 
 /// A draft's words: its text without the characters where its files sit.
-fn words(body: &str) -> String {
+pub fn words(body: &str) -> String {
     body.chars().filter(|c| *c != OBJECT).collect()
 }
 
@@ -299,6 +300,11 @@ impl Drafts {
     pub fn attachments(&self, key: Key) -> Vec<Attachment> {
         self.kept.get(&key).map(|k| k.attachments.clone()).unwrap_or_default()
     }
+
+    /// A draft as it is now, if there is one.
+    pub fn draft(&self, key: Key) -> Option<Draft> {
+        self.kept.get(&key).map(|kept| shown(key, kept))
+    }
 }
 
 fn ids(attachments: &[Attachment]) -> Vec<Id> {
@@ -461,6 +467,12 @@ pub async fn read(db: &Db) -> (Vec<Restored>, Vec<Id>) {
         }
     }
     (drafts, private)
+}
+
+/// Writes the drafts changed since they were last written, now (before the server stops or restarts).
+pub async fn flush(state: &AppState) {
+    let changes = state.live.drafts(Drafts::unwritten);
+    write(&state.db, changes).await;
 }
 
 /// Starts keeping the drafts: those stored are read first, then every second those changed are written.

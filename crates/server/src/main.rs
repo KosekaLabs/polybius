@@ -428,8 +428,9 @@ pub async fn serve(data: PathBuf) -> Result<()> {
             tracing::error!("The server stopped with an error: {e}");
         }
     }
-    // What is being written is committed before the server goes.
+    // What is being written is committed before the server goes, and the messages being written are kept.
     folders::flush_all_drafts(&state).await;
+    drafts::flush(&state).await;
     cli::forget_socket(&state);
     Ok(())
 }

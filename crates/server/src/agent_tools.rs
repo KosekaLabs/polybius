@@ -1,7 +1,8 @@
-//! The agent's own tools in the workspace: who is in it (`parties`), its channels (`channels`), and reading and posting
-//! in its conversations when it wants (`read`, `post`), to pass a message on ("tell Sam I liked the demo") or to tell
-//! someone what needs them. Everyone in the workspace, person or agent, is a party, and each has a role: the admin
-//! (exactly one), an agent, or a member.
+//! The agent's own tools in the workspace: who is in it (`parties`), its channels (`channels`), reading its
+//! conversations (`read`), and writing in them as people do, through a draft its members see live (`draft`, `attach`,
+//! `send`, see `drafting`), or at once (`post`), to answer, to pass a message on ("tell Sam I liked the demo") or to
+//! tell someone what needs them. It also sees what the others are writing (`drafts`). Everyone in the workspace, person
+//! or agent, is a party, and each has a role: the admin (exactly one), an agent, or a member.
 //!
 //! They reach Claude Code as an MCP server, which is this very program (`polybius mcp-workspace SOCKET`, bound read
 //! only into the container), beside the approvals relay: each call goes over a socket the server opens for that piece
@@ -9,26 +10,31 @@
 //! call may do is checked here, never taken from the container: the socket stands for its piece of work, and so for
 //! who asked it (the admin, for a scheduled look).
 //!
-//! - A direct message may go to any party. A channel message goes only to a channel the asker is in (the agent joins
-//!   it, as a mention would have it). At most 10 posts a minute in a piece of work, none empty, each recorded with who
-//!   asked.
+//! - The agent writes to any party (in its direct conversation with them), and in a channel only if the asker is in it
+//!   (the agent joins it, as a mention would have it). At most 10 messages a minute in a piece of work (posted or
+//!   sent), none empty, each recorded with who asked.
 //! - The agent reads only where it is a party (its own direct conversations, the channels it is in), and only what the
 //!   asker can see too (a member, the other party of that direct conversation, or the admin): what it reads goes back
-//!   to them.
+//!   to them. The same holds for the drafts it sees.
+//! - It attaches only files in its own folders (its copies, its inbox, its home), never through a link.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     io::{BufRead, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 
-use polybius_protocol::{AttachmentKind, Channel, Id, Message, NewMessage, User};
+use polybius_protocol::{Activity, AttachmentKind, Channel, ChannelKind, Id, Message, NewMessage, PlaceActivity, User};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-use crate::{AppState, auth::role, db::now};
+use crate::{AppState, auth::role, db::now, jobs::Place};
+
+mod drafting;
+
+pub use drafting::Folders;
 
 /// The tools' MCP server, as Claude Code names it: its tools are `mcp__polybius-workspace__parties` and so on.
 /// (Claude Code keeps the name `workspace` for one of its own, and leaves out a server called that.)
@@ -40,7 +46,7 @@ const SOCKET_IN_CONTAINER: &str = "/run/polybius/workspace.sock";
 /// The most a call may hold, in bytes (a message is at most 16,000 characters).
 const MAX_CALL: u64 = 128 * 1024;
 
-/// How many posts a piece of work may make in a minute.
+/// How many messages a piece of work may post or send in a minute.
 const MAX_POSTS: usize = 10;
 const POSTS_WINDOW: Duration = Duration::from_secs(60);
 
@@ -48,11 +54,13 @@ const POSTS_WINDOW: Duration = Duration::from_secs(60);
 const READ_DEFAULT: i64 = 50;
 const READ_MAX: i64 = 200;
 
-/// Whom a piece of work is for: who asked it (with whose rights it works), and the agent.
+/// Whom a piece of work is for: who asked it (with whose rights it works), and the agent, with its own folders (where
+/// it may attach files from).
 #[derive(Clone)]
 pub struct Caller {
     pub asker: User,
     pub agent: User,
+    pub folders: Folders,
 }
 
 /// The tools of one piece of work: the socket the container calls through (the server's own, in a private folder
@@ -61,12 +69,66 @@ pub struct Tools {
     socket: PathBuf,
     program: PathBuf,
     listening: tokio::task::JoinHandle<()>,
+    state: AppState,
+    agent: Id,
+    calls: Arc<Calls>,
 }
 
-/// What the calls of a piece of work share: when its latest posts were made, for the limit.
+/// What the calls of a piece of work share: when its latest messages were posted or sent, for the limit; where it
+/// wrote them, for its turn's answer; and where it is typing.
 #[derive(Default)]
 pub struct Calls {
     posted: Mutex<VecDeque<Instant>>,
+    /// The places it posted or sent a message in since its last turn ended.
+    wrote: Mutex<Vec<Place>>,
+    /// The places where it has a draft it wrote in this piece of work, and types, until its turn ends.
+    typing: Mutex<HashSet<Place>>,
+}
+
+fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Calls {
+    /// Counts a message about to go, unless the minute's are used up: when it was counted, to take it back if it fails.
+    /// (Counted before it goes, so calls side by side never pass the limit together.)
+    fn count(&self) -> Result<Instant, String> {
+        let mut posted = held(&self.posted);
+        let now = Instant::now();
+        while posted.front().is_some_and(|at| now.duration_since(*at) >= POSTS_WINDOW) {
+            posted.pop_front();
+        }
+        if posted.len() >= MAX_POSTS {
+            return Err(format!("You posted {MAX_POSTS} messages in the last minute: wait before posting again."));
+        }
+        posted.push_back(now);
+        Ok(now)
+    }
+
+    /// A message counted did not go: it counts for nothing.
+    fn uncount(&self, counted: Instant) {
+        let mut posted = held(&self.posted);
+        if let Some(at) = posted.iter().position(|at| *at == counted) {
+            posted.remove(at);
+        }
+    }
+
+    /// A turn ended in `at`: whether the agent posted or sent a message there during it (its answer, which is then not
+    /// posted again). What it wrote is forgotten, for the next turn.
+    pub fn wrote_in(&self, at: Place) -> bool {
+        std::mem::take(&mut *held(&self.wrote)).contains(&at)
+    }
+
+    /// A turn of `agent`'s ended: it no longer types where it left a draft (the draft stays, to finish or send later).
+    pub fn rest(&self, state: &AppState, agent: Id) {
+        let places: Vec<Place> = held(&self.typing).drain().collect();
+        for (channel_id, thread_root) in places {
+            let activity = PlaceActivity { channel_id, thread_root, user_id: agent, activity: Activity::Typing };
+            let now = now();
+            let changes = state.live.track(|tracker| tracker.activity(activity, false, Arc::from(Vec::new()), now));
+            state.live.tell(&changes);
+        }
+    }
 }
 
 impl Tools {
@@ -75,8 +137,9 @@ impl Tools {
         let program = crate::approvals::own_program()?;
         let (listener, socket) = crate::approvals::listen(state, "tools")?;
         let calls = Arc::new(Calls::default());
+        let agent = caller.agent.id;
         let listening = tokio::spawn({
-            let state = state.clone();
+            let (state, calls) = (state.clone(), calls.clone());
             async move {
                 loop {
                     let Ok((stream, _)) = listener.accept().await else {
@@ -91,7 +154,7 @@ impl Tools {
                 }
             }
         });
-        Ok(Tools { socket, program, listening })
+        Ok(Tools { socket, program, listening, state: state.clone(), agent, calls })
     }
 
     /// This program, which the container runs as the tools' server.
@@ -104,13 +167,24 @@ impl Tools {
     pub fn bind(&self, command: &mut tokio::process::Command) {
         command.arg("--bind").arg(self.socket.as_os_str()).arg(SOCKET_IN_CONTAINER);
     }
+
+    /// A turn ended in `at`: whether the agent posted or sent a message there during it (see `Calls::wrote_in`).
+    pub fn wrote_in(&self, at: Place) -> bool {
+        self.calls.wrote_in(at)
+    }
+
+    /// A turn ended: the agent no longer types where it left a draft (see `Calls::rest`).
+    pub fn rested(&self) {
+        self.calls.rest(&self.state, self.agent);
+    }
 }
 
 impl Drop for Tools {
-    /// (However the work ends, nothing listens on its socket afterwards.)
+    /// (However the work ends, nothing listens on its socket afterwards, and the agent types nowhere.)
     fn drop(&mut self) {
         self.listening.abort();
         let _ = std::fs::remove_file(&self.socket);
+        self.rested();
     }
 }
 
@@ -125,19 +199,58 @@ pub fn allowed() -> String {
     format!("mcp__{SERVER}")
 }
 
-/// What the agent is told about the tools (`asker`: who asked the work).
-pub fn told(asker: &User) -> String {
+/// What the agent is told about the tools (`asker`: who asked the work; `here`: how the tools name the place it was
+/// asked in, where it answers through its draft, if they can).
+pub fn told(asker: &User, here: Option<&str>) -> String {
     let asker = &asker.display_name;
+    let answer = match here {
+        Some(here) => format!(
+            "Answer this request that way, here ({here}): as soon as you start writing your answer, write it as your \
+             draft, add to it as you go and attach what helps, then send it. What you send here is your answer: your \
+             final words are posted for you only if you sent nothing here, so once it is sent, end with a word or two."
+        ),
+        None => "Your answer here is posted for you.".to_owned(),
+    };
     format!(
         "Your workspace tools (`mcp__{SERVER}__…`) let you see and reach the people here. Everyone in the workspace, \
          person or agent, is a party, with a role: the admin (one), an agent, or a member. `parties` and `channels` say \
          who is where, and which repositories you may change for whom; `read` reads your direct conversation with a \
-         party, or a channel you are in, when {asker} can see it too; `post` writes as you, to a party (in your direct \
-         conversation with them, opened if needed) or in a channel {asker} is in. Use them when asked (\"tell Sam I \
-         liked the demo\": post it to Sam, saying it is from {asker}), and on your own when something needs a person (a \
-         finished job, a problem). Use them sparingly, and never to reach what {asker} may not see or change. Whoever \
-         answers there is answered in that conversation, not here. Your answer here is posted for you: never post it."
+         party, or a channel you are in, when {asker} can see it too, and `drafts` what is being written there now \
+         (your own draft too). You write as people do, through a draft the others see live as you write it: `draft` \
+         sets your draft in a place (to a party, in your direct conversation with them, opened if needed; or in a \
+         channel {asker} is in), or adds to it with `append`; `attach` adds a file from your own folders (your copies, \
+         your inbox, your home) to it; `send` posts it, with its files. {answer} `post` writes a short message at once, \
+         for one-off messages elsewhere. Use the tools when asked (\"tell Sam I liked the demo\": tell Sam, saying it \
+         is from {asker}), and on your own when something needs a person (a finished job, a problem). Use them \
+         sparingly, and never to reach what {asker} may not see or change. Whoever answers elsewhere is answered in \
+         that conversation, not here."
     )
+}
+
+/// How the tools name the place a piece of work was asked in (a conversation, and the thread in it), for the agent to
+/// answer there: none if they cannot (a conversation with no one else).
+pub async fn address(state: &AppState, channel: &Channel, thread_root: Option<Id>, agent: Id) -> Option<String> {
+    let to = match channel.kind {
+        ChannelKind::Direct => {
+            let users = crate::auth::all_users(&state.db).await.ok()?;
+            let other = channel.members.iter().find(|m| **m != agent)?;
+            format!("@{}", users.iter().find(|u| u.id == *other)?.username)
+        }
+        ChannelKind::Channel => {
+            let channels = crate::chat::all_channels(&state.db).await.ok()?;
+            let named = channels.iter().filter(|c| c.name == channel.name).count();
+            if named > 1 { format!("#{}", channel.id) } else { format!("#{}", channel.name) }
+        }
+    };
+    Some(match thread_root {
+        Some(root) => format!("`to` {to} with `thread` {root}"),
+        None => format!("`to` {to}"),
+    })
+}
+
+/// Whether the agent has a draft, not sent yet, in a place.
+pub fn has_draft(state: &AppState, agent: Id, at: Place) -> bool {
+    state.live.drafts(|drafts| drafts.attachment_ids((agent, at.0, at.1)).is_some())
 }
 
 /// One call from the container: read (within the size cap), done, answered.
@@ -170,6 +283,10 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "channels" => channels(state).await,
         "read" => read(state, caller, arguments).await,
         "post" => post(state, caller, calls, arguments).await,
+        "draft" => drafting::draft(state, caller, calls, arguments).await,
+        "attach" => drafting::attach(state, caller, calls, arguments).await,
+        "send" => drafting::send(state, caller, calls, arguments).await,
+        "drafts" => drafting::drafts(state, caller, arguments).await,
         _ => Err(format!("There is no tool called {tool}.")),
     }
 }
@@ -233,7 +350,7 @@ async fn channels(state: &AppState) -> Result<Value, String> {
     Ok(json!({ "channels": listed }))
 }
 
-/// Where a tool reads or posts: a party (`@username`), for the agent's direct conversation with them, or a channel
+/// Where a tool reads or writes: a party (`@username`), for the agent's direct conversation with them, or a channel
 /// (`#name`, or `#id` when no channel is called that).
 enum Target {
     Party(User),
@@ -293,7 +410,60 @@ async fn thread_in(state: &AppState, channel: &Channel, root: Option<Id>) -> Res
     }
 }
 
-/// `post`: a message from the agent, to a party or in a channel, recorded with who asked. Answers its id.
+/// Whether the agent may write to `place` for whom it works: to any party but itself, in a channel the asker is in.
+fn may_write(caller: &Caller, place: &Target) -> Result<(), String> {
+    match place {
+        Target::Party(party) if party.id == caller.agent.id => Err("That is you: write to someone else.".into()),
+        Target::Channel(channel) if !channel.members.contains(&caller.asker.id) => Err(format!(
+            "{} is not in #{}, so you cannot write there for them: ask someone who is in it.",
+            caller.asker.display_name, channel.name
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Where the agent writes to `place`: the conversation (its direct one with a party, opened the first time; a channel,
+/// which it joins if it is not in it), how it is named, and the thread `thread` names in it.
+async fn enter(
+    state: &AppState,
+    agent: &User,
+    place: Target,
+    thread: Option<Id>,
+) -> Result<(Channel, String, Option<Id>), String> {
+    let (channel, said) = match place {
+        Target::Party(party) => {
+            let _gate = state.writes.lock().await;
+            let direct = crate::chat::direct_between(state, agent.id, party.id).await.map_err(failed)?.0;
+            (direct, format!("@{}", party.username))
+        }
+        Target::Channel(channel) => {
+            let said = format!("#{}", channel.name);
+            (crate::chat::add_member(state, channel, agent.id).await.map_err(failed)?, said)
+        }
+    };
+    let thread_root = thread_in(state, &channel, thread).await?;
+    Ok((channel, said, thread_root))
+}
+
+/// Keeps who asked for a message the agent posted or sent, and where it wrote it, for its turn's answer.
+async fn record(state: &AppState, calls: &Calls, asker: &User, posted: &Message, said: &str) {
+    held(&calls.wrote).push((posted.channel_id, posted.thread_root));
+    let recorded = state
+        .db
+        .conn()
+        .await
+        .execute(
+            "INSERT INTO agent_posts (message_id, channel_id, asked_by, created_at) VALUES (?1, ?2, ?3, ?4)",
+            (posted.id, posted.channel_id, asker.id, now()),
+        )
+        .await;
+    if let Err(e) = recorded {
+        tracing::error!("The agent's message {} could not be recorded: {e}", posted.id);
+    }
+    tracing::info!("The agent wrote message {} to {said}, for {}", posted.id, asker.username);
+}
+
+/// `post`: a message from the agent at once, to a party or in a channel, recorded with who asked. Answers its id.
 async fn post(state: &AppState, caller: &Caller, calls: &Calls, arguments: &Value) -> Result<Value, String> {
     let (asker, agent) = (&caller.asker, &caller.agent);
     let text = arguments["text"].as_str().unwrap_or_default().trim();
@@ -303,80 +473,26 @@ async fn post(state: &AppState, caller: &Caller, calls: &Calls, arguments: &Valu
     let to = arguments["to"].as_str().unwrap_or_default();
     let thread = id_in(arguments, "thread")?;
     let place = target(state, to).await?;
-    match &place {
-        Target::Party(party) if party.id == agent.id => return Err("That is you: post to someone else.".into()),
-        Target::Channel(channel) if !channel.members.contains(&asker.id) => {
-            return Err(format!(
-                "{} is not in #{}, so you cannot post there for them: ask someone who is in it.",
-                asker.display_name, channel.name
-            ));
-        }
-        _ => {}
-    }
-    // A post is counted before it is made, so calls side by side never pass the limit together; one that fails is not.
-    let counted = {
-        let mut posted = calls.posted.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = Instant::now();
-        while posted.front().is_some_and(|at| now.duration_since(*at) >= POSTS_WINDOW) {
-            posted.pop_front();
-        }
-        if posted.len() >= MAX_POSTS {
-            return Err(format!("You posted {MAX_POSTS} messages in the last minute: wait before posting again."));
-        }
-        posted.push_back(now);
-        now
-    };
-    let uncount = || {
-        let mut posted = calls.posted.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(at) = posted.iter().position(|at| *at == counted) {
-            posted.remove(at);
-        }
-    };
+    may_write(caller, &place)?;
+    let counted = calls.count()?;
     let made = async {
-        // The direct conversation is opened the first time; the agent joins a channel it is not in.
-        let (channel, said) = match place {
-            Target::Party(party) => {
-                let _gate = state.writes.lock().await;
-                let direct = crate::chat::direct_between(state, agent.id, party.id).await.map_err(failed)?.0;
-                (direct, format!("@{}", party.username))
-            }
-            Target::Channel(channel) => {
-                let said = format!("#{}", channel.name);
-                (crate::chat::add_member(state, channel, agent.id).await.map_err(failed)?, said)
-            }
-        };
-        let thread_root = thread_in(state, &channel, thread).await?;
+        let (channel, said, thread_root) = enter(state, agent, place, thread).await?;
         let form = NewMessage { body: text.to_owned(), thread_root, attachments: Vec::new(), anchor: None };
         let (posted, _) = crate::chat::post_anchored(state, channel.id, agent, form, None)
             .await
             .map_err(|e| format!("It could not be posted: {e}"))?;
-        Ok::<_, String>((posted, channel, said, thread_root))
+        Ok::<_, String>((posted, said))
     };
-    let (posted, channel, said, thread_root) = made.await.inspect_err(|_| uncount())?;
-    let recorded = state
-        .db
-        .conn()
-        .await
-        .execute(
-            "INSERT INTO agent_posts (message_id, channel_id, asked_by, created_at) VALUES (?1, ?2, ?3, ?4)",
-            (posted.id, channel.id, asker.id, now()),
-        )
-        .await;
-    if let Err(e) = recorded {
-        tracing::error!("The agent's post {} could not be recorded: {e}", posted.id);
-    }
-    tracing::info!("The agent posted message {} to {said}, for {}", posted.id, asker.username);
-    Ok(json!({ "id": posted.id, "to": said, "thread": thread_root }))
+    let (posted, said) = made.await.inspect_err(|_| calls.uncount(counted))?;
+    record(state, calls, asker, &posted, &said).await;
+    Ok(json!({ "id": posted.id, "to": said, "thread": posted.thread_root }))
 }
 
-/// `read`: a page of a conversation the agent is in and the asker can see too, oldest first.
-async fn read(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Value, String> {
+/// Where the agent reads `from` for whom it works: its direct conversation with a party (none if there is none yet),
+/// or a channel it is in, only when the asker can see it too. With how it is named.
+async fn readable(state: &AppState, caller: &Caller, from: &str) -> Result<(Option<Channel>, String), String> {
     let (asker, agent) = (&caller.asker, &caller.agent);
-    let from = arguments["from"].as_str().unwrap_or_default();
-    let thread = id_in(arguments, "thread")?;
-    let before = id_in(arguments, "before")?.unwrap_or(Id::MAX);
-    let limit = arguments["limit"].as_i64().unwrap_or(READ_DEFAULT).clamp(1, READ_MAX);
-    let (channel, said) = match target(state, from).await? {
+    match target(state, from).await? {
         Target::Party(party) => {
             if party.id == agent.id {
                 return Err("That is you: read someone's conversation with you.".into());
@@ -388,11 +504,8 @@ async fn read(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Va
                     party.display_name, asker.display_name
                 ));
             }
-            let said = format!("@{}", party.username);
-            match crate::chat::direct_of(&state.db, agent.id, party.id).await.map_err(failed)? {
-                Some(direct) => (direct, said),
-                None => return Ok(json!({ "from": said, "messages": [], "older": false })),
-            }
+            let direct = crate::chat::direct_of(&state.db, agent.id, party.id).await.map_err(failed)?;
+            Ok((direct, format!("@{}", party.username)))
         }
         Target::Channel(channel) => {
             if !channel.members.contains(&agent.id) {
@@ -405,9 +518,19 @@ async fn read(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Va
                 ));
             }
             let said = format!("#{}", channel.name);
-            (channel, said)
+            Ok((Some(channel), said))
         }
-    };
+    }
+}
+
+/// `read`: a page of a conversation the agent is in and the asker can see too, oldest first.
+async fn read(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Value, String> {
+    let from = arguments["from"].as_str().unwrap_or_default();
+    let thread = id_in(arguments, "thread")?;
+    let before = id_in(arguments, "before")?.unwrap_or(Id::MAX);
+    let limit = arguments["limit"].as_i64().unwrap_or(READ_DEFAULT).clamp(1, READ_MAX);
+    let (channel, said) = readable(state, caller, from).await?;
+    let Some(channel) = channel else { return Ok(json!({ "from": said, "messages": [], "older": false })) };
     let thread_root = thread_in(state, &channel, thread).await?;
     // (One more than asked says whether there are older ones.)
     let mut messages =
@@ -419,6 +542,12 @@ async fn read(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Va
     let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
     let shown: Vec<Value> = messages.iter().map(|m| message(m, &users)).collect();
     Ok(json!({ "from": said, "thread": thread_root, "messages": shown, "older": older }))
+}
+
+/// A time as the tools show it: in UTC, to the minute (`seconds`: to the second).
+fn time(at: i64, seconds: bool) -> String {
+    let time = crate::db::utc(at);
+    format!("{} UTC", &time[..if seconds { 19 } else { 16 }])
 }
 
 /// A message as `read` shows it: who wrote it (with their role), when, what it says, and what it carries, by name.
@@ -433,13 +562,12 @@ fn message(m: &Message, users: &[User]) -> Value {
             _ => a.name.clone(),
         })
         .collect();
-    let time = crate::db::utc(m.created_at);
     let mut shown = json!({
         "id": m.id,
         "author": author.map_or("Someone", |u| u.display_name.as_str()),
         "username": author.map(|u| u.username.as_str()),
         "role": author.map(role),
-        "time": format!("{} UTC", &time[..16]),
+        "time": time(m.created_at, false),
         "text": m.body,
     });
     if !attachments.is_empty() {
@@ -458,6 +586,7 @@ fn message(m: &Message, users: &[User]) -> Value {
 fn listing() -> Value {
     let place = "`@username` for your direct conversation with that party, or `#channel` (its name, or `#ID` when two \
                  share a name)";
+    let thread = json!({ "type": "integer", "description": "A thread's first message id, for that thread." });
     json!({ "tools": [
         {
             "name": "parties",
@@ -489,9 +618,10 @@ fn listing() -> Value {
         },
         {
             "name": "post",
-            "description": "Posts a message as you, to a party (in your direct conversation with them, opened if needed) \
-                or in a channel the person you work for is in, in a thread if given. When you pass a message on, say \
-                whom it is from. At most 10 a minute. Answers the message's id.",
+            "description": "Posts a short message as you at once, to a party (in your direct conversation with them, \
+                opened if needed) or in a channel the person you work for is in, in a thread if given: for one-off \
+                messages; answer through `draft` and `send`. When you pass a message on, say whom it is from. At most 10 \
+                messages a minute, sent ones included. Answers the message's id.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -500,6 +630,67 @@ fn listing() -> Value {
                     "thread": { "type": "integer", "description": "A thread's first message id, to answer in that thread." },
                 },
                 "required": ["to", "text"],
+            },
+        },
+        {
+            "name": "draft",
+            "description": "Writes your draft in a place, which its members see live as you write it, as people's: to a \
+                party (in your direct conversation with them, opened if needed) or in a channel the person you work for \
+                is in, in a thread if given. Sets its text, or adds to it with `append` (write as you go); its files stay. \
+                Empty, with no files, it is gone; `discard` drops it whole, its files too. Nothing is posted until you \
+                `send` it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "to": { "type": "string", "description": format!("Where: {place}.") },
+                    "text": { "type": "string", "description": "The text, in Markdown: 16,000 characters at most in all." },
+                    "thread": thread,
+                    "append": { "type": "boolean", "description": "Add the text to the end of the draft, rather than replace it." },
+                    "discard": { "type": "boolean", "description": "Drop the draft, its files too (the text is not needed)." },
+                },
+                "required": ["to"],
+            },
+        },
+        {
+            "name": "attach",
+            "description": "Adds a file to your draft in a place (made if there is none): a file in your own folders \
+                (your copies of the repositories, your inbox, your home), never through a link, 100 MB at most, 20 files \
+                a message at most. Images show in the conversation; other files are offered to download.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "to": { "type": "string", "description": format!("Where: {place}.") },
+                    "path": { "type": "string", "description": "The file's path: absolute, or from the workspace's root." },
+                    "thread": thread,
+                },
+                "required": ["to", "path"],
+            },
+        },
+        {
+            "name": "send",
+            "description": "Sends your draft in a place: it becomes a message as you, with its files, recorded with \
+                whom you work for. Counts among the 10 messages a minute. Answers the message's id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "to": { "type": "string", "description": format!("Where: {place}.") },
+                    "thread": thread,
+                },
+                "required": ["to"],
+            },
+        },
+        {
+            "name": "drafts",
+            "description": "What is being written now in a conversation you are in (your direct conversation with a \
+                party, or a channel you are in), when the person you work for can see it too: the others' live drafts, \
+                in the order they began (those who keep theirs private are left out), and yours there.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "from": { "type": "string", "description": format!("Where: {place}.") },
+                    "thread": { "type": "integer", "description": "A thread's first message id: only the drafts in that thread." },
+                },
+                "required": ["from"],
             },
         },
     ] })
@@ -512,7 +703,7 @@ pub fn relay(socket: Option<&String>) -> mabe::Result<()> {
     let Some(socket) = socket.cloned() else { mabe::bail!("Usage: polybius mcp-workspace SOCKET") };
     let out = Arc::new(Mutex::new(std::io::stdout()));
     let say = |out: &Mutex<std::io::Stdout>, message: Value| {
-        let mut out = out.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out = held(out);
         let _ = writeln!(out, "{message}").and_then(|()| out.flush());
     };
     for line in std::io::stdin().lock().lines() {
@@ -569,7 +760,7 @@ mod tests {
 
     /// A workspace of its own: Ada (the admin), Bo and Cy (members), and the agent; #general (Ada, Bo, the agent),
     /// #design (Cy alone) and #team (Bo, Cy, the agent); a direct conversation between Bo and Cy.
-    async fn workspace(name: &str) -> (AppState, PathBuf, Vec<User>) {
+    pub(super) async fn workspace(name: &str) -> (AppState, PathBuf, Vec<User>) {
         let data = std::env::temp_dir().join(format!("polybius-tools-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
@@ -596,15 +787,17 @@ mod tests {
         (state, data, users)
     }
 
-    fn caller(users: &[User], asker: usize) -> Caller {
-        Caller { asker: users[asker].clone(), agent: users[3].clone() }
+    pub(super) fn caller(users: &[User], asker: usize) -> Caller {
+        Caller { asker: users[asker].clone(), agent: users[3].clone(), folders: Folders::default() }
     }
 
     #[test]
     fn the_tools_are_listed() {
         let listed = listing();
         let names: Vec<&str> = listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["parties", "channels", "read", "post"]);
+        assert_eq!(names, ["parties", "channels", "read", "post", "draft", "attach", "send", "drafts"]);
+        assert_eq!(listed["tools"][5]["inputSchema"]["required"], json!(["to", "path"]));
+        assert_eq!(listed["tools"][6]["inputSchema"]["required"], json!(["to"]));
         assert_eq!(listed["tools"][3]["inputSchema"]["required"], json!(["to", "text"]));
         assert_eq!(listed["tools"][2]["inputSchema"]["required"], json!(["from"]));
         let (name, config) = server();

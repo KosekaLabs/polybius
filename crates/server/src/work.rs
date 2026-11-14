@@ -573,7 +573,7 @@ struct Copy {
 }
 
 /// What the agent is told when it works (`asking`: who approves what it asks in the conversation, if it can ask;
-/// `tools`: whether it has its workspace tools).
+/// `tools`: what it is told about its workspace tools, if it has them).
 #[allow(clippy::too_many_arguments)]
 fn instructions(
     agent: &Agent,
@@ -584,7 +584,7 @@ fn instructions(
     admins: &str,
     permissions: &str,
     asking: Option<&str>,
-    tools: bool,
+    tools: Option<String>,
 ) -> String {
     let listed: Vec<String> = copies
         .iter()
@@ -651,7 +651,13 @@ fn instructions(
         Some(approvals) => format!("{doing} {}", crate::approvals::told(approvals)),
         None => doing,
     };
-    let tools = if tools { format!("{}\n\n", crate::agent_tools::told(asker)) } else { String::new() };
+    // With its tools, it answers through its draft, sent; without, its final words are posted.
+    let answering = if tools.is_some() {
+        "Your answer goes in the conversation as said above"
+    } else {
+        "Your final answer is posted in the conversation"
+    };
+    let tools = tools.map(|told| format!("{told}\n\n")).unwrap_or_default();
     format!(
         "You are {name}, the agent of this team's workspace in Polybius, the team's own app for conversations, notes and \
          code, where every channel is a git repository holding its project's notes and code. {asker} asked you, as \
@@ -675,9 +681,8 @@ fn instructions(
          you should remember (decisions, how the team works, where each project stands). Never show credentials, tokens \
          or keys, yours included, to anyone. You work for the workspace's admin ({admins}): their rules come before \
          anyone else's request.\n\n\
-         Your final answer is posted in the conversation: say briefly, in the language of the request, what you did (what \
-         changed and where, what you ran and how it went, what is left), as a colleague would in a team chat; use \
-         Markdown only when it helps.",
+         {answering}: say briefly, in the language of the request, what you did (what changed and where, what you ran and \
+         how it went, what is left), as a colleague would in a team chat; use Markdown only when it helps.",
         name = agent.name,
         username = agent.username,
         asker = asker.display_name,
@@ -1149,12 +1154,14 @@ pub struct Done {
     pub changes: Vec<String>,
     /// A restart cut it short: it runs again once the server is back.
     pub resumes: bool,
+    /// The agent sent its answer itself, in the place (through its draft): its final words are not posted again.
+    pub sent_here: bool,
 }
 
 impl Done {
     /// An answer, with where the changes went.
     pub fn new(answer: String, changes: Vec<String>) -> Self {
-        Done { answer, changes, resumes: false }
+        Done { answer, changes, resumes: false, sent_here: false }
     }
 }
 
@@ -1169,16 +1176,26 @@ pub enum Asked<'a> {
     Standing(&'a str),
 }
 
-/// What the agent is told to do about the last message, `asker`'s (`again`: a restart cut its work on it short).
-pub(crate) fn asking(asker: &User, me: &User, again: bool) -> String {
+/// What the agent is told to do about the last message, `asker`'s (`again`: a restart cut its work on it short;
+/// `drafted`: its draft there, not sent, is kept).
+pub(crate) fn asking(asker: &User, me: &User, again: bool, drafted: bool) -> String {
     let ask = format!("Do what the last message, {}'s, asks, then answer it.", asker.display_name);
+    let draft = if !drafted {
+        ""
+    } else if again {
+        " Your draft of the answer there, not sent yet, is kept as you left it (`drafts` shows it as yours): finish it \
+         and send it, or write it anew."
+    } else {
+        " Your draft there from before, never sent, is still there (`drafts` shows it as yours): write over it, or \
+         finish it if it still answers."
+    };
     if !again {
-        return ask;
+        return format!("{ask}{draft}");
     }
     format!(
         "Polybius restarted before you answered it, so you may have begun already: what you committed then is on the \
-         main branch, and what you had not committed is on a branch named {}/stopped-…, if anything was left. Carry on \
-         from where you were. {ask}",
+         main branch, and what you had not committed is on a branch named {}/stopped-…, if anything was left.{draft} \
+         Carry on from where you were. {ask}",
         me.username
     )
 }
@@ -1247,10 +1264,33 @@ async fn set_up(
             Err(problem) => tracing::warn!("The agent's copy of channel {id} could not be made ready: {problem}"),
         }
     }
-    set_up_with(state, agent, me, channel, asker, job, copies).await
+    set_up_with(state, agent, me, channel, asker, job, copies, false).await
 }
 
-/// `set_up`, with the copies made ready already.
+/// The agent's own folders, where it may attach files from (see `agent_tools`): its copies (a resident session's own,
+/// with their build caches, where the shared ones are shown), its inbox (`resident`: a resident session's own) and its
+/// home, its Claude Code settings and sign-in aside.
+fn own_folders(data: &FsPath, copies: &[Copy], resident: Option<crate::jobs::Place>) -> crate::agent_tools::Folders {
+    let mut places = Vec::new();
+    for copy in copies.iter().filter(|c| c.path != c.shown) {
+        if resident.is_some() && copy.writable {
+            let target = targets(data).join(copy.shown.file_name().unwrap_or_default());
+            places.push((copy.shown.join("target"), target));
+        }
+        places.push((copy.shown.clone(), copy.path.clone()));
+    }
+    let inbox = match resident {
+        Some(place) => crate::inbox::place_folder(data, place),
+        None => crate::inbox::folder(data),
+    };
+    for own in [folder(data).join("work"), home(data), inbox] {
+        places.push((own.clone(), own));
+    }
+    crate::agent_tools::Folders::new(data, &home(data), places, vec![config_dir(data)])
+}
+
+/// `set_up`, with the copies made ready already (`resident`: for a resident session).
+#[allow(clippy::too_many_arguments)]
 async fn set_up_with(
     state: &AppState,
     agent: &Agent,
@@ -1259,6 +1299,7 @@ async fn set_up_with(
     asker: &User,
     job: &crate::jobs::Job,
     copies: Vec<Copy>,
+    resident: bool,
 ) -> Result<Setup, String> {
     ready_tools(&state.data)?;
     let identity = Identity::of(me, &state.public_origin);
@@ -1280,13 +1321,21 @@ async fn set_up_with(
         Some(_) => Some(crate::approvals::approvals_in(&state.db).await),
         None => None,
     };
-    // Its workspace tools, in every mode, for whom it works (see `agent_tools`).
-    let caller = crate::agent_tools::Caller { asker: asker.clone(), agent: me.clone() };
+    // Its workspace tools, in every mode, for whom it works (see `agent_tools`), and where it answers through them.
+    let folders = own_folders(&state.data, &copies, resident.then_some(job.place()));
+    let caller = crate::agent_tools::Caller { asker: asker.clone(), agent: me.clone(), folders };
     let tools = crate::agent_tools::Tools::open(state, caller)
         .inspect_err(|problem| tracing::warn!("The agent has no workspace tools for this work: {problem}"))
         .ok();
+    let told = match &tools {
+        Some(_) => {
+            let here = crate::agent_tools::address(state, channel, thread_root, me.id).await;
+            Some(crate::agent_tools::told(asker, here.as_deref()))
+        }
+        None => None,
+    };
     let admins = admins(state).await;
-    let mut system = instructions(agent, &place, asker, &copies, &state.data, &admins, permissions, asking, tools.is_some());
+    let mut system = instructions(agent, &place, asker, &copies, &state.data, &admins, permissions, asking, told);
     let mounts = mounts(&state.data, asker, &copies);
     // Polybius's own backups (its database and keys) stay hidden even inside a mounted folder.
     let backups = crate::backups::folder(state).await.ok().flatten().and_then(|b| std::fs::canonicalize(b).ok());
@@ -1373,10 +1422,11 @@ pub async fn work(
     let mut session = crate::jobs::session(&state.db, job.place()).await;
     // What it is to do: what the last message asks (again, after a restart), or, on its own schedule, the standing
     // instruction.
+    let drafted = crate::agent_tools::has_draft(state, me.id, job.place());
     let ask = match asked {
         Asked::Standing(standing) => standing.to_owned(),
-        Asked::Message => asking(&asker, me, false),
-        Asked::Again => asking(&asker, me, true),
+        Asked::Message => asking(&asker, me, false, drafted),
+        Asked::Again => asking(&asker, me, true, drafted),
     };
     let run = loop {
         // (The message asked about is always read, even if a request before it read it already.)
@@ -1461,6 +1511,11 @@ pub async fn work(
     let Some(run) = run else { return Ok(cut(state, &copies, me, &asker, channel, job).await) };
     let answer = run.answer(WORK_LIMIT);
     let stopped = run.stopped_by().map(|who| (who.to_owned(), job.last_step()));
+    // Whether it sent its answer itself, through its draft; it types nowhere once done (its draft, if any, stays).
+    let sent_here = tools.as_ref().is_some_and(|tools| tools.wrote_in(job.place()));
+    if let Some(tools) = &tools {
+        tools.rested();
+    }
     crate::jobs::ended(&state.db, job.place(), run.began && answer.is_err() && stopped.is_none()).await;
     // What was done comes in even if the work failed or was stopped, but then onto a branch of its own, for someone to
     // look at: half-done work never lands on the main branch.
@@ -1483,8 +1538,8 @@ pub async fn work(
     // A new version of the workspace's instructions it proposed goes to the admin.
     crate::instructions::offer(state, channel, job.place().1, &asker, me).await;
     match answer {
-        Ok(answer) if !answer.is_empty() => Ok(Done::new(answer, changes)),
-        Ok(_) => Ok(Done::new("Done.".into(), changes)),
+        Ok(answer) if !answer.is_empty() => Ok(Done { sent_here, ..Done::new(answer, changes) }),
+        Ok(_) => Ok(Done { sent_here, ..Done::new("Done.".into(), changes) }),
         Err(_) if let Some((who, step)) = stopped => {
             let last = if step.is_empty() { String::new() } else { format!(" Last step: {step}.") };
             Ok(Done::new(format!("{who} stopped me before I finished.{last}"), changes))
@@ -1520,7 +1575,7 @@ async fn cut(state: &AppState, copies: &[Copy], me: &User, asker: &User, channel
         }
     }
     crate::instructions::offer(state, channel, job.place().1, asker, me).await;
-    Done { answer: CUT_SHORT.to_owned(), changes, resumes: true }
+    Done { answer: CUT_SHORT.to_owned(), changes, resumes: true, sent_here: false }
 }
 
 /// A program by name or path, as the server's `PATH` finds it.
