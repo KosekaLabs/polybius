@@ -1,7 +1,7 @@
 //! Channels as projects: creating one (its name written freely, its icon, the people invited from the start), its
 //! details (renaming it, its topic and icon, its people: inviting, removing, leaving, and adding its project folder or
 //! its repository), and the icon picker over the whole Solar set. A direct conversation opens from its party in the
-//! sidebar (`parties.rs`).
+//! sidebar, or from the parties' + (`parties.rs`).
 
 use polybius_protocol::{AddMember, Channel, ChannelKind, EditChannel, Event, Id, NewChannel};
 use sycamore::prelude::*;
@@ -14,8 +14,13 @@ use crate::{
     ui::{channel_badge, dialog, icon},
 };
 
-/// Someone to choose (to invite): a pill with their picture, names and role.
-fn person_pill(store: Store, user_id: Id, chosen: impl Fn() -> bool + Copy + 'static, on_click: impl Fn() + 'static) -> View {
+/// Someone to choose (to invite, to talk with): a pill with their picture, names and role.
+pub fn person_pill(
+    store: Store,
+    user_id: Id,
+    chosen: impl Fn() -> bool + Copy + 'static,
+    on_click: impl Fn() + 'static,
+) -> View {
     let (name, username) = store.user(user_id).map_or((String::new(), String::new()), |u| (u.display_name, u.username));
     let tag = role_tag_of(store, user_id);
     view! {
@@ -354,6 +359,7 @@ pub fn Dialogs() -> View {
             None => view! {},
             Some(kind) => untrack(|| match kind {
                 Dialog::NewChannel => dialog(close, "New channel", false, new_channel(store)),
+                Dialog::NewDirect => dialog(close, "New conversation", false, crate::parties::new_conversation(store)),
                 Dialog::Channel(id) => dialog(close, "Channel", false, channel_details(store, id)),
                 Dialog::EntryIcon(id) => dialog(close, "Icon", false, crate::notes::entry_icon(store, id)),
             }),

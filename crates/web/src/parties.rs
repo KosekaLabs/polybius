@@ -1,5 +1,6 @@
 //! The parties: everyone in the workspace, person or agent, each with a role (`admin`, `agent` or `member`) shown in a
-//! small tag beside their name. The sidebar lists them, each opening one's direct conversation with them, with what each
+//! small tag beside their name. The sidebar lists them, oneself first (one's notes to self), each opening one's direct
+//! conversation with them (as does the + beside them, from a search), with what each
 //! is doing wherever it happens (never where): a person typing, recording or attaching a file, and online, away or last
 //! seen; an agent thinking, its step where one may see it, its subagents running, and Stop for whoever may stop its
 //! work. In a conversation, what people do there shows above the message box; an agent's thinking never does.
@@ -13,8 +14,8 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     api,
-    store::{Screen, Store},
-    ui::{avatar, icon},
+    store::{Dialog, Screen, Store},
+    ui::{avatar, icon, input_value},
 };
 
 /// A role, small and quiet beside a name.
@@ -273,11 +274,13 @@ pub fn stop_control(store: Store, which: impl Fn(&AgentJob) -> bool + Copy + 'st
 const WAITING: &str = "Waiting for another job to finish";
 
 /// A party in the sidebar: their picture (with a dot when a person is here), their name and role, what they are doing,
-/// a drop when their conversation with one has something new, and for an agent at work, Stop.
+/// a drop when their conversation with one has something new, and for an agent at work, Stop. Oneself is marked "you",
+/// and opens one's notes to self.
 fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
     let direct = create_selector(move || direct_with(store, user_id));
     let name = create_selector(move || store.user(user_id).map(|u| u.display_name).unwrap_or_default());
     let agent = store.user(user_id).is_some_and(|u| u.is_agent);
+    let myself = user_id == store.me_id();
     // The step shown is that of the agent's work one may see: one that works, else one that waits its turn.
     let step = create_selector(move || {
         store.jobs.with(|jobs| {
@@ -291,10 +294,12 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
     let line = create_selector(move || {
         let step = step.get_clone();
         let line = store.statuses.with(|all| status_line(all.get(&user_id), step.as_deref()));
-        line.or_else(|| step.filter(|s| s == WAITING))
+        line.or_else(|| step.filter(|s| s == WAITING)).or_else(|| myself.then(|| "Notes to self".to_owned()))
     });
     let tip = move || {
-        if agent {
+        if myself {
+            "Your notes to self".to_owned()
+        } else if agent {
             let step = step.get_clone().filter(|s| !s.is_empty());
             let thinking = store.statuses.with(|all| all.get(&user_id).is_some_and(|s| s.thinking));
             match (thinking, step) {
@@ -316,7 +321,11 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
         (false, false) => "row-pill party-row",
     };
     let picture = face(store, user_id, "h-6 w-6 text-[10px]");
-    let tag = role_tag_of(store, user_id);
+    let tag = if myself {
+        view! { span(class="role-tag") { "you" } }
+    } else {
+        role_tag_of(store, user_id)
+    };
     let stop = if agent {
         stop_control(store, move |j| j.user_id == user_id, true)
     } else {
@@ -349,28 +358,76 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
     }
 }
 
-/// The sidebar's parties: every party but oneself, agents first, then people by name.
+/// The sidebar's parties: oneself first, then the agents, then the people by name; and a + to start a conversation
+/// from a search.
 pub fn parties_section(store: Store) -> View {
     let now = clock();
     let parties = create_selector(move || {
         let me = store.me_id();
-        let mut list: Vec<(bool, String, Id)> = store
-            .users
-            .with(|us| us.iter().filter(|u| u.id != me).map(|u| (!u.is_agent, u.display_name.to_lowercase(), u.id)).collect());
+        let mut list: Vec<(u8, String, Id)> = store.users.with(|us| {
+            us.iter()
+                .map(|u| (if u.id == me { 0 } else { 1 + u8::from(!u.is_agent) }, u.display_name.to_lowercase(), u.id))
+                .collect()
+        });
         list.sort();
         list.into_iter().map(|(_, _, id)| id).collect::<Vec<_>>()
+    });
+    let alone = create_selector(move || {
+        let me = store.me_id();
+        store.users.with(|us| us.iter().all(|u| u.id == me))
     });
     view! {
         div(class="flex items-center justify-between pt-2 pb-1/2") {
             span(class="section-label") { "Parties" }
+            button(
+                r#type="button",
+                class="btn btn-icon btn-small",
+                aria-label="New conversation",
+                title="New conversation",
+                on:click=move |_| store.dialog.set(Some(Dialog::NewDirect)),
+            ) { (icon("add-circle", "h-[18px] w-[18px]")) }
         }
         div(class="space-y-1/5") {
             Keyed(list=parties, view=move |id| party_row(store, id, now), key=|id| *id)
-            (if parties.with(Vec::is_empty) {
+            (if alone.get() {
                 view! { p(class="px-1 py-1 text-xs text-faint") { "No one else yet: the admin invites people in." } }
             } else {
                 view! {}
             })
+        }
+    }
+}
+
+/// Starting a direct conversation from a search: the agents first, then people by name, oneself last (notes to self).
+pub fn new_conversation(store: Store) -> View {
+    let query = create_signal(String::new());
+    let people = create_memo(move || {
+        let me = store.me_id();
+        let q = query.with(|q| q.trim().to_lowercase());
+        store.users.with(|us| {
+            let mut list: Vec<(u8, String, Id)> = us
+                .iter()
+                .filter(|u| q.is_empty() || u.display_name.to_lowercase().contains(&q) || u.username.contains(&q))
+                .map(|u| (if u.id == me { 2 } else { u8::from(!u.is_agent) }, u.display_name.to_lowercase(), u.id))
+                .collect();
+            list.sort();
+            list.into_iter().map(|(_, _, id)| id).collect::<Vec<_>>()
+        })
+    });
+    let start = move |user_id: Id| {
+        store.dialog.set(None);
+        open_direct(store, user_id);
+    };
+    view! {
+        div(class="space-y-1") {
+            input(class="field", placeholder="Search people", autocomplete="off", on:input=move |e: web_sys::Event| query.set(input_value(&e)))
+            div(class="space-y-1/5") {
+                Keyed(
+                    list=people,
+                    view=move |id| crate::channels::person_pill(store, id, || false, move || start(id)),
+                    key=|id| *id,
+                )
+            }
         }
     }
 }
