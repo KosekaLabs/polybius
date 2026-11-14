@@ -36,6 +36,7 @@
 	--pbx-rim: var(--glass-rim, rgb(255 255 255 / 0.6));
 	--pbx-shade: var(--glass-shade, rgb(var(--pbx-text-rgb) / 0.06));
 	--pbx-sheen: var(--glass-sheen, linear-gradient(165deg, rgb(255 255 255 / 0.4), rgb(255 255 255 / 0) 60%));
+	--pbx-lift: var(--glass-lift, 0 4px 14px -6px rgb(0 0 0 / 0.14));
 	--pbx-hover: var(--hover, rgb(var(--pbx-text-rgb) / 0.06));
 	--pbx-tint: var(--tint, rgb(var(--bg, 255 255 255) / 0.36));
 	--pbx-warm: var(--warm-border, color-mix(in srgb, var(--pbx-accent) 45%, var(--pbx-border)));
@@ -651,14 +652,15 @@
 	height: 14px;
 }
 
-.pbx-menu {
+/* The + menu, and the list of parties an @ opens: the same glass over the box. */
+.pbx-menu,
+.pbx-mentions {
 	position: absolute;
 	z-index: 5;
 	left: 0;
 	bottom: calc(100% + var(--pbx-s) / 2);
 	display: flex;
 	flex-direction: column;
-	min-width: 168px;
 	padding: calc(var(--pbx-s) / 2);
 	border: 1px solid var(--pbx-edge);
 	border-radius: var(--pbx-r);
@@ -671,6 +673,134 @@
 	backdrop-filter: var(--pbx-blur);
 	transform-origin: bottom left;
 	animation: pbx-menu-in 0.18s var(--pbx-ease-out);
+}
+
+.pbx-menu {
+	min-width: 168px;
+}
+
+/* At most eight rows, and never up into the conversation's header: on a phone, the keyboard leaves little room. */
+.pbx-mentions {
+	width: min(352px, 100%);
+	max-height: max(
+		96px,
+		min(360px, calc(var(--app-height, 100dvh) - var(--composer-height, 90px) - var(--header-height, 64px) - var(--pbx-s)))
+	);
+	overflow-y: auto;
+	overscroll-behavior: contain;
+	scrollbar-width: none;
+}
+
+.pbx-mentions[hidden] {
+	display: none;
+}
+
+.pbx-mentions::-webkit-scrollbar {
+	display: none;
+}
+
+.pbx .pbx-party {
+	display: flex;
+	flex: none;
+	align-items: center;
+	gap: var(--pbx-s);
+	min-height: 36px;
+	padding: calc(var(--pbx-s) / 2) var(--pbx-s) calc(var(--pbx-s) / 2) calc(var(--pbx-s) / 2);
+	border-radius: 9999px;
+	color: var(--pbx-text);
+	font-size: 0.875rem;
+	line-height: 1.25;
+	cursor: pointer;
+	-webkit-user-select: none;
+	user-select: none;
+	transition:
+		background-color 0.28s var(--pbx-ease),
+		box-shadow 0.28s var(--pbx-ease);
+}
+
+/* The row selected looks like the sidebar's open conversation: a pill of glass. */
+.pbx .pbx-party[aria-selected="true"] {
+	background-color: color-mix(in srgb, rgb(var(--pbx-surface-rgb)) 70%, transparent);
+	background-image: var(--pbx-sheen);
+	box-shadow:
+		inset 0 0 0 1px var(--pbx-edge),
+		var(--pbx-lift);
+}
+
+/* A face as the app draws people: their picture, else their initials on one of the theme's gradients; an agent's star
+   on the accent. */
+.pbx-face {
+	display: grid;
+	flex: none;
+	place-items: center;
+	width: 26px;
+	height: 26px;
+	overflow: hidden;
+	border-radius: 50%;
+	background-image: linear-gradient(140deg, var(--pulse-a, #7c7c7c), var(--pulse-b, #3a3a3a));
+	color: var(--avatar-text, #fff);
+	font-size: 10px;
+	font-weight: 600;
+	line-height: 1;
+	text-shadow: var(--avatar-shade, 0 1px 2px rgb(0 0 0 / 0.3));
+}
+
+.pbx-face[data-tone="1"] {
+	background-image: linear-gradient(140deg, var(--pulse-b, #3a3a3a), var(--pulse-c, #9e9e9e));
+}
+
+.pbx-face[data-tone="2"] {
+	background-image: linear-gradient(140deg, var(--pulse-c, #9e9e9e), var(--pulse-a, #7c7c7c));
+}
+
+.pbx-face[data-agent] {
+	background-color: var(--pbx-accent);
+	background-image: var(--pbx-sheen);
+	color: var(--pbx-bg);
+	text-shadow: none;
+}
+
+.pbx-face img {
+	width: 100%;
+	height: 100%;
+	object-fit: cover;
+}
+
+.pbx-face .pbx-icon {
+	width: 55%;
+	height: 55%;
+}
+
+.pbx-party-who {
+	display: flex;
+	flex: 1 1 auto;
+	align-items: baseline;
+	gap: calc(var(--pbx-s) / 2);
+	min-width: 0;
+}
+
+.pbx-party-name,
+.pbx-party-handle {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.pbx-party-name {
+	flex: 0 1 auto;
+	font-weight: 500;
+}
+
+.pbx-party-handle {
+	flex: 0 1 auto;
+	color: var(--pbx-muted);
+}
+
+.pbx-party-role {
+	flex: none;
+	color: var(--pbx-faint);
+	font-size: 0.75rem;
 }
 
 @keyframes pbx-menu-in {
@@ -767,6 +897,17 @@
 
 	.pbx-caret {
 		display: none;
+	}
+
+	/* Rows a finger finds, their faces still one half-space from the pill's edge. */
+	.pbx .pbx-party {
+		min-height: 44px;
+	}
+
+	.pbx-face {
+		width: 34px;
+		height: 34px;
+		font-size: 12px;
 	}
 }
 

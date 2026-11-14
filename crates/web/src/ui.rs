@@ -21,7 +21,7 @@ pub fn icon(name: impl AsRef<str>, class: &str) -> View {
 }
 
 /// Up to two initials of a name.
-fn initials(name: &str) -> String {
+pub fn initials(name: &str) -> String {
     let mut letters = name.split_whitespace().filter_map(|w| w.chars().find(|c| c.is_alphanumeric()));
     let first = letters.next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "?".into());
     match letters.next() {
