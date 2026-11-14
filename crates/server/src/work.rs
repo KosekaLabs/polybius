@@ -92,10 +92,10 @@ pub fn folder(data: &FsPath) -> PathBuf {
     data.join("agent")
 }
 
-/// Where each resident session's own copies are (`sessions-work/<channel>-<thread, or 0>/<copy>` in the agent's folder),
-/// hidden from the other sessions.
+/// Where each resident session's own copies are (`agent-sessions-work/<channel>-<thread, or 0>/<copy>` in the data
+/// folder): outside the agent's folder, so a container sees only the copies bound into it.
 fn sessions_work(data: &FsPath) -> PathBuf {
-    folder(data).join("sessions-work")
+    data.join("agent-sessions-work")
 }
 
 /// A resident session's own copies.
@@ -103,10 +103,10 @@ fn session_work(data: &FsPath, place: crate::jobs::Place) -> PathBuf {
     sessions_work(data).join(format!("{}-{}", place.0, place.1.unwrap_or(0)))
 }
 
-/// The build caches the resident sessions share, one per copy (`targets/<copy>` in the agent's folder), each at its
-/// copy's `target` in their containers.
+/// The build caches the resident sessions share, one per copy (`agent-targets/<copy>` in the data folder, outside the
+/// agent's), each bound at its copy's `target` in the containers of the sessions that may change that copy.
 fn targets(data: &FsPath) -> PathBuf {
-    folder(data).join("targets")
+    data.join("agent-targets")
 }
 
 /// The build slot's programs, outside the agent's folder (read only in the containers, at `TOOLS_IN_CONTAINER`).
@@ -541,7 +541,8 @@ async fn admins(state: &AppState) -> String {
     if names.is_empty() { "the workspace's admins".to_owned() } else { names.join(", ") }
 }
 
-/// Runs a program on the agent's folder, contained: the folder written to (`dir` is in it), `repo` (a channel's
+/// Runs a program on the agent's folder, contained: the folder written to (`dir` is in it, or in the resident
+/// sessions' copies, also written to), `repo` (a channel's
 /// repository) read only if given, no network, no hooks for git, and the clean environment Polybius always gives git.
 /// `program` is git, or the shell for the few file chores.
 async fn in_folder(
@@ -555,6 +556,10 @@ async fn in_folder(
     let mut command = jail(&bwrap, false);
     let agent = folder(&state.data);
     command.arg("--bind").arg(agent.as_os_str()).arg(agent.as_os_str());
+    let sessions_work = sessions_work(&state.data);
+    if sessions_work.is_dir() {
+        command.arg("--bind").arg(sessions_work.as_os_str()).arg(sessions_work.as_os_str());
+    }
     if let Some(repo) = repo {
         command.arg("--ro-bind").arg(repo.as_os_str()).arg(repo.as_os_str());
     }
@@ -648,14 +653,22 @@ async fn prepare_in(
         (head.strip_prefix("refs/heads/").unwrap_or("dev").to_owned(), base)
     };
     let copy = Copy { channel, path: path.clone(), shown, main, base, writable };
-    let sound = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
+    let mut sound = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
         && std::fs::symlink_metadata(path.join(".git")).is_ok_and(|m| m.is_dir());
-    // What the last piece of work committed or left there, if it did not come in, is kept on a branch first.
+    // What the last piece of work committed or left there, if it did not come in, is kept on a branch first; if it
+    // cannot be, the copy is set aside as it is, and a new one made.
     if sound
         && changed(state, &copy, &repo).await.unwrap_or(false)
         && let Err(problem) = bring_in(state, &copy, me, None, Landing::Branch("kept")).await
     {
-        tracing::warn!("What the agent left in its copy of channel {} could not be kept: {problem}", copy.channel.id);
+        let aside = path.with_file_name(format!("{}-kept-{}", copy_name(&copy.channel), crate::db::now()));
+        std::fs::rename(&path, &aside).map_err(|e| format!("could not set {} aside: {e}", path.display()))?;
+        tracing::warn!(
+            "What the agent left in its copy of channel {} could not be kept ({problem}): it is set aside, in {}",
+            copy.channel.id,
+            aside.display()
+        );
+        sound = false;
     }
     if !sound || reset(state, &copy, &repo, &copy.base).await.is_err() {
         real_folders(&state.data, work)?;
@@ -756,9 +769,7 @@ fn contained(
         // A resident session's own inbox, read only: what is there is the server's.
         let inbox = crate::inbox::place_folder(data, place);
         command.arg("--ro-bind").arg(inbox.as_os_str()).arg(inbox.as_os_str());
-        // Its own copies, at the copies' usual places (the other sessions' are hidden), each with the build cache all
-        // the sessions share for it.
-        command.arg("--tmpfs").arg(sessions_work(data).as_os_str());
+        // Its own copies, at the copies' usual places, each with the build cache the sessions share for it.
         for copy in copies.iter().filter(|c| c.writable) {
             command.arg("--bind").arg(copy.path.as_os_str()).arg(copy.shown.as_os_str());
             let target = targets(data).join(copy.shown.file_name().unwrap_or_default());
@@ -1039,40 +1050,31 @@ pub async fn work(
     let claude = claude_program(bin)?;
     let asker =
         crate::auth::user_by_id(&state.db, message.author_id).await.map_err(|e| e.to_string())?.ok_or("the asker left")?;
-    // Another piece of work first, if one is under way (this one can be stopped while it waits).
-    let _turn = match TURN.try_lock() {
-        Ok(turn) => turn,
-        Err(_) => {
-            job.waiting();
-            tokio::select! {
-                turn = TURN.lock() => turn,
-                who = job.stopped() => {
-                    return Ok(Done { answer: format!("{who} stopped this before I began."), changes: Vec::new() });
-                }
-            }
-        }
-    };
     let stopped = |who: String| Ok(Done { answer: format!("{who} stopped this before I began."), changes: Vec::new() });
-    // The place is this work's alone meanwhile (no resident session starts there), and a slot is taken, beside the
-    // resident sessions at work.
+    // The place is this work's alone meanwhile (no resident session starts there), and a resident session of this
+    // place ends first, once it has finished what it was doing: both would carry on the place's Claude Code session.
+    // Then another piece of work on the shared copies first, if one is under way, and a slot, beside the resident
+    // sessions at work. (It can be stopped while it waits.)
     let place_lock = session::place_lock(job.place());
-    let (_place, _slot) = match (place_lock.try_lock(), try_slot()) {
-        (Ok(place), Some(slot)) => (place, slot),
-        (place, slot) => {
+    let ready = match (place_lock.try_lock(), crate::resident::is_live(job.place()), TURN.try_lock(), try_slot()) {
+        (Ok(place), false, Ok(turn), Some(slot)) => Some((place, turn, slot)),
+        _ => None,
+    };
+    let (_place, _turn, _slot) = match ready {
+        Some(ready) => ready,
+        None => {
             job.waiting();
-            drop((place, slot));
+            let taken = async {
+                let place = place_lock.lock().await;
+                session::retire(job.place()).await;
+                (place, TURN.lock().await, self::slot().await)
+            };
             tokio::select! {
-                taken = async { (place_lock.lock().await, self::slot().await) } => taken,
+                taken = taken => taken,
                 who = job.stopped() => return stopped(who),
             }
         }
     };
-    // A resident session of this place ends first, once it has finished what it was doing: both would carry on the
-    // place's Claude Code session.
-    tokio::select! {
-        () = session::retire(job.place()) => {}
-        who = job.stopped() => return stopped(who),
-    }
     job.started();
     let Setup { copies, identity, place, permissions, desk, system, mounts, masks, sessions } =
         set_up(state, agent, me, channel, &asker, job).await?;
