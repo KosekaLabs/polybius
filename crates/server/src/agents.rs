@@ -659,7 +659,7 @@ async fn with_transcripts(state: &AppState, message: Message) -> Message {
 }
 
 /// An answer cut to what a message holds, saying so, rather than refused.
-fn fit(text: String) -> String {
+pub(crate) fn fit(text: String) -> String {
     const NOTE: &str = "\n\n(My answer was longer than a message holds, so it stops here.)";
     if text.chars().count() <= crate::chat::MAX_BODY {
         return text;

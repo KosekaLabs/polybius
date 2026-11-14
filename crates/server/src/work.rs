@@ -850,6 +850,124 @@ async fn set_up(
     Ok(Setup { copies, identity, place, permissions, desk, system, mounts, masks, sessions })
 }
 
+/// What a resident session's own task keeps.
+struct AtWork {
+    state: AppState,
+    me: User,
+    asker: User,
+    channel: Channel,
+    copies: Vec<Copy>,
+    desk: Option<crate::approvals::Desk>,
+}
+
+impl AtWork {
+    /// Takes a session's happenings: its steps go to the place's job, each answer is posted with the changes brought
+    /// in, and it holds the turn while a turn or background tasks run.
+    async fn follow(
+        self,
+        at: crate::jobs::Place,
+        mut happenings: tokio::sync::mpsc::UnboundedReceiver<(crate::jobs::Place, crate::resident::Happening)>,
+    ) {
+        use crate::resident::Happening;
+        let mut job: Option<crate::jobs::Job> = None;
+        let mut turn: Option<tokio::sync::MutexGuard<'static, ()>> = None;
+        let mut background = false;
+        loop {
+            let stopped = async {
+                match &job {
+                    Some(job) => job.stopped().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let happening = tokio::select! {
+                happening = happenings.recv() => happening.map(|(_, h)| h),
+                _ = stopped => {
+                    crate::resident::stop(at);
+                    continue;
+                }
+            };
+            match happening {
+                Some(Happening::Step(step)) => self.busy(at, &mut job, &mut turn).await.step(&step),
+                Some(Happening::Woke) => {
+                    self.busy(at, &mut job, &mut turn).await;
+                }
+                Some(Happening::Background { running }) => background = running,
+                Some(Happening::Result { text, is_error }) => {
+                    // While background tasks run, only real commits come in, never what is half done.
+                    let landing = if background || is_error { None } else { Some(Landing::Main) };
+                    let changes = self.bring_in_all(landing).await;
+                    let answer = match (text.is_empty(), is_error) {
+                        (_, true) => format!("I stopped before I could answer ({text})."),
+                        (true, false) => "Done.".to_owned(),
+                        (false, false) => text,
+                    };
+                    self.post(at, answer, &changes).await;
+                }
+                Some(Happening::Closed) | None => break,
+                Some(Happening::Other) => {}
+            }
+            // Idle: no turn, nothing in the background. The turn goes back to other work.
+            let idle = matches!(crate::resident::state(at), Some(s) if !s.turn && !s.background) || !background && job.is_some() && crate::resident::state(at).is_none();
+            if idle {
+                job = None;
+                turn = None;
+            }
+        }
+        drop(turn);
+        if let Some(desk) = self.desk {
+            desk.close(&self.state).await;
+        }
+    }
+
+    /// The place's job, begun if none is, with the turn held.
+    async fn busy<'a>(
+        &self,
+        at: crate::jobs::Place,
+        job: &'a mut Option<crate::jobs::Job>,
+        turn: &mut Option<tokio::sync::MutexGuard<'static, ()>>,
+    ) -> &'a crate::jobs::Job {
+        if turn.is_none() {
+            *turn = Some(TURN.lock().await);
+        }
+        job.get_or_insert_with(|| {
+            let job = crate::jobs::Job::begin(&self.state, &self.channel, at, self.me.id, self.asker.id);
+            job.started();
+            job
+        })
+    }
+
+    /// Brings the changes in: onto the main branch as work does, or, with no landing, only what is committed.
+    async fn bring_in_all(&self, landing: Option<Landing>) -> Vec<String> {
+        let mut changes = Vec::new();
+        for copy in self.copies.iter().filter(|c| c.writable) {
+            // (To do: with no landing, only real commits should come in; for now leftovers come in too.)
+            let landing = landing.unwrap_or(Landing::Main);
+            match bring_in(&self.state, copy, &self.me, Some(&self.asker), landing).await {
+                Ok(Some(said)) => changes.push(said),
+                Ok(None) => {}
+                Err(problem) => {
+                    tracing::error!("The agent's work in channel {} could not come in: {problem}", copy.channel.id);
+                }
+            }
+        }
+        changes
+    }
+
+    /// Posts an answer in the place, as the agent.
+    async fn post(&self, at: crate::jobs::Place, answer: String, changes: &[String]) {
+        let body = if changes.is_empty() { answer } else { format!("{answer}\n\n_{}_", changes.join(" ")) };
+        let form = polybius_protocol::NewMessage {
+            body: crate::agents::fit(body),
+            thread_root: at.1,
+            attachments: Vec::new(),
+            anchor: None,
+        };
+        if let Err(e) = crate::chat::post_anchored(&self.state, self.channel.id, &self.me, form, None).await {
+            tracing::error!("Could not post the agent's answer: {e}");
+        }
+    }
+}
+
 /// A piece of work in the place's resident session: the message goes into it if it is live, or a session starts.
 /// The answer comes from the session later (`None`); if no session can take the message, it is done as `work` does it.
 #[allow(dead_code)] // (Not wired in yet.)
@@ -922,9 +1040,10 @@ async fn resident_send(
         if let Some(effort) = effort {
             command.args(["--effort", effort]);
         }
-        // Its happenings are taken by the session's own task (next step: steps, answers, changes, the desk).
-        let (events, mut happenings) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(async move { while happenings.recv().await.is_some() {} });
+        // Its happenings are taken by the session's own task, which keeps the copies and the desk.
+        let (events, happenings) = tokio::sync::mpsc::unbounded_channel();
+        let at_work = AtWork { state: state.clone(), me: me.clone(), asker: asker.clone(), channel: channel.clone(), copies, desk };
+        tokio::spawn(at_work.follow(at, happenings));
         job.step("Starting");
         crate::resident::spawn(at, command, state.data.clone(), events).map_err(|e| format!("I could not be started: {e}"))?;
         crate::jobs::keep(&state.db, at, &id, seen, seen_at).await;
