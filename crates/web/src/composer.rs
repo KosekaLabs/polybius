@@ -4,11 +4,12 @@
 //!
 //! The island keeps what is being written; this side keeps it in the store's drafts (the text, with one U+FFFC object
 //! character where each file sits, and the uploaded files in that order), so switching away and back loses nothing,
-//! uploads the files it is given, and posts the message.
+//! uploads the files it is given, and posts the message. It also tells the island who may be mentioned there, for the
+//! list an `@` opens.
 
 use std::cell::Cell;
 
-use polybius_protocol::{Attachment, AttachmentKind, Id, Message, NewMessage};
+use polybius_protocol::{Attachment, AttachmentKind, ChannelKind, Id, Message, NewMessage, User};
 use serde::{Deserialize, Serialize};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
@@ -114,6 +115,61 @@ fn content_of(text: &str, pending: &[Attachment]) -> Content {
         text.push(OBJECT);
     }
     Content { text, files: pending.iter().map(FileRef::of).collect() }
+}
+
+/// A party the island offers when an `@` starts a word: the handle a mention writes, the name, the role, and the face
+/// (the profile picture's address; else an agent's star; else the initials on one of the theme's gradients).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+struct Party {
+    username: String,
+    name: String,
+    role: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    picture: Option<String>,
+    initials: String,
+    tone: i64,
+    agent: bool,
+}
+
+impl Party {
+    fn of(user: &User) -> Self {
+        let role = if user.is_agent {
+            "agent"
+        } else if user.is_admin {
+            "admin"
+        } else {
+            "member"
+        };
+        Self {
+            username: user.username.clone(),
+            name: user.display_name.clone(),
+            role,
+            picture: user.avatar.map(|version| format!("/api/users/{}/avatar?v={version}", user.id)),
+            initials: crate::ui::initials(&user.display_name),
+            tone: user.id.rem_euclid(3),
+            agent: user.is_agent,
+        }
+    }
+}
+
+/// Who may be mentioned in a conversation, the writer left out: those who read it (a channel's members, the people of
+/// a direct conversation), and in a channel the agents too, since a mention there brings one in (in a direct
+/// conversation between people, an agent can neither read nor answer). It all comes from the workspace the client
+/// holds, which lists only the conversations its person is in.
+fn parties(store: Store, channel_id: Id) -> Vec<Party> {
+    let me = store.me_id();
+    let Some((kind, members)) =
+        store.channels.with(|cs| cs.iter().find(|c| c.id == channel_id).map(|c| (c.kind, c.members.clone())))
+    else {
+        return Vec::new();
+    };
+    store.users.with(|users| {
+        users
+            .iter()
+            .filter(|u| u.id != me && (members.contains(&u.id) || (kind == ChannelKind::Channel && u.is_agent)))
+            .map(Party::of)
+            .collect()
+    })
 }
 
 fn to_js<T: Serialize>(value: &T) -> JsValue {
@@ -359,7 +415,8 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             set(
                 "labels",
                 &to_js(&serde_json::json!({
-                    "more": "Add", "attach": "File", "record": "Record", "send": "Send", "pause": "Pause", "resume": "Resume"
+                    "more": "Add", "attach": "File", "record": "Record", "send": "Send", "pause": "Pause", "resume": "Resume",
+                    "parties": "Parties to mention"
                 })),
             );
             set("initial", &to_js(&content_of(&draft.text, &draft.pending)));
@@ -433,6 +490,15 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         }
         for attachment in draft.pending.iter().filter(|a| !shown.files.iter().any(|f| f.id == Some(a.id))) {
             call(&prompt, "insertFile", &[to_js(&FileRef::of(attachment))]);
+        }
+    });
+
+    // The parties an `@` offers follow the conversation's members and their profiles.
+    let offered = create_selector(move || parties(store, channel_id));
+    create_effect(move || {
+        let list = offered.get_clone();
+        if let Some(prompt) = handle.get_clone() {
+            call(&prompt, "setParties", &[to_js(&list)]);
         }
     });
 
