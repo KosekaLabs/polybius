@@ -3,7 +3,8 @@
 //! (after the first connection too: something may have happened between the first load and the socket opening). When
 //! it cannot open because the session ended, the person is taken back to the sign-in screen. The connection also tells
 //! the server whether the page is in front of its person, so notifications reach only those who would not see the
-//! message otherwise.
+//! message otherwise, when its person uses the page (at most every half a minute), for whether they are online or away,
+//! and what they start or stop doing in a conversation (`activity.rs`).
 
 use std::cell::RefCell;
 
@@ -18,8 +19,52 @@ use wasm_bindgen_futures::spawn_local;
 use crate::store::{Phase, Store};
 
 thread_local! {
-    /// Where the page's visibility goes: the connection open now, if any.
-    static VISIBILITY: RefCell<Option<UnboundedSender<&'static str>>> = const { RefCell::new(None) };
+    /// Where what the page tells the server goes: the connection open now, if any.
+    static OUTGOING: RefCell<Option<UnboundedSender<String>>> = const { RefCell::new(None) };
+}
+
+/// How often, at most, the page says its person uses it.
+const USE_EVERY_MS: f64 = 30_000.0;
+
+/// Tells the server something over the connection open now (nothing if none is: what goes on is told again when one
+/// opens).
+pub fn say(text: String) {
+    OUTGOING.with(|slot| {
+        if let Some(sender) = slot.borrow().as_ref() {
+            let _ = sender.unbounded_send(text);
+        }
+    });
+}
+
+/// Says when the person uses the page (a key, a click, a touch, the pointer or the wheel moving), at most every half a
+/// minute (listening once for the page's life).
+fn report_use() {
+    thread_local! {
+        static LISTENING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static LAST: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+    }
+    if LISTENING.with(|l| l.replace(true)) {
+        return;
+    }
+    let Some(window) = web_sys::window() else { return };
+    let on_use = Closure::<dyn FnMut()>::new(|| {
+        let now = js_sys::Date::now();
+        if now - LAST.with(std::cell::Cell::get) >= USE_EVERY_MS {
+            LAST.with(|last| last.set(now));
+            say("active".to_owned());
+        }
+    });
+    let options = web_sys::AddEventListenerOptions::new();
+    options.set_passive(true);
+    options.set_capture(true);
+    for kind in ["keydown", "pointerdown", "pointermove", "wheel", "touchstart"] {
+        let _ = window.add_event_listener_with_callback_and_add_event_listener_options(
+            kind,
+            on_use.as_ref().unchecked_ref(),
+            &options,
+        );
+    }
+    on_use.forget(); // lives as long as the page
 }
 
 /// The page's visibility, as the server wants it.
@@ -35,21 +80,15 @@ fn report_visibility() {
         return;
     }
     let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
-    let on_change = Closure::<dyn FnMut()>::new(|| {
-        VISIBILITY.with(|slot| {
-            if let Some(sender) = slot.borrow().as_ref() {
-                let _ = sender.unbounded_send(visibility());
-            }
-        });
-    });
+    let on_change = Closure::<dyn FnMut()>::new(|| say(visibility().to_owned()));
     let _ = document.add_event_listener_with_callback("visibilitychange", on_change.as_ref().unchecked_ref());
     on_change.forget(); // lives as long as the page
 }
 
-/// What the connection's loop waits for: an event from the server, the page's visibility changing, or the end.
+/// What the connection's loop waits for: an event from the server, something to tell it, or the end.
 enum Input {
     Received(Result<Message, WebSocketError>),
-    Visibility(&'static str),
+    Say(String),
     Closed,
 }
 
@@ -73,6 +112,7 @@ async fn opened(socket: &WebSocket) -> bool {
 
 pub fn connect(store: Store) {
     report_visibility();
+    report_use();
     // A new sign-in starts a new connection; the previous one (if its loop still runs) stops at its next event.
     let generation = store.live_generation.get_untracked().wrapping_add(1);
     store.live_generation.set(generation);
@@ -88,11 +128,11 @@ pub fn connect(store: Store) {
                 delay = 1_000;
                 store.reload().await;
                 let (mut outgoing, incoming) = socket.split();
-                let (sender, changes) = unbounded();
-                VISIBILITY.with(|slot| *slot.borrow_mut() = Some(sender));
+                let (sender, said) = unbounded();
+                OUTGOING.with(|slot| *slot.borrow_mut() = Some(sender));
                 let _ = outgoing.send(Message::Text(visibility().into())).await;
                 let received = incoming.map(Input::Received).chain(stream::once(std::future::ready(Input::Closed)));
-                let mut inputs = stream::select(received, changes.map(Input::Visibility));
+                let mut inputs = stream::select(received, said.map(Input::Say));
                 while let Some(input) = inputs.next().await {
                     match input {
                         Input::Received(Ok(Message::Text(text))) => {
@@ -104,15 +144,15 @@ pub fn connect(store: Store) {
                             }
                         }
                         Input::Received(Ok(Message::Bytes(_))) => {}
-                        Input::Visibility(state) => {
-                            if outgoing.send(Message::Text(state.into())).await.is_err() {
+                        Input::Say(text) => {
+                            if outgoing.send(Message::Text(text)).await.is_err() {
                                 break;
                             }
                         }
                         Input::Received(Err(_)) | Input::Closed => break,
                     }
                 }
-                VISIBILITY.with(|slot| *slot.borrow_mut() = None);
+                OUTGOING.with(|slot| *slot.borrow_mut() = None);
                 // Only the current connection speaks for the live state; an older one leaving says nothing.
                 if current() {
                     store.online.set(false);

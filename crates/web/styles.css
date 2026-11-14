@@ -536,6 +536,55 @@
 		text-transform: uppercase;
 	}
 
+	/* A party in the sidebar: their row beside an agent's Stop, and the line under their name. */
+	.party-row {
+		flex: 1 1 auto;
+		min-width: 0;
+	}
+
+	.party-line {
+		display: block;
+		overflow: hidden;
+		color: rgb(var(--muted));
+		font-size: 0.6875rem;
+		font-weight: 400;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	/* A party's role, beside their name: small and quiet. */
+	.role-tag {
+		flex: none;
+		padding: 0 var(--space-1-2);
+		border-radius: 9999px;
+		box-shadow: inset 0 0 0 1px rgb(var(--border));
+		color: rgb(var(--faint));
+		font-size: 0.625rem;
+		font-weight: 500;
+		letter-spacing: 0.02em;
+		line-height: 0.875rem;
+		white-space: nowrap;
+	}
+
+	/* Whether a person is here: a dot on their picture, online or away. */
+	.presence {
+		position: absolute;
+		right: -1px;
+		bottom: -1px;
+		width: 0.5rem;
+		height: 0.5rem;
+		border-radius: 9999px;
+		box-shadow: 0 0 0 2px rgb(var(--surface));
+	}
+
+	.presence.online {
+		background: var(--ready);
+	}
+
+	.presence.away {
+		background: rgb(var(--faint));
+	}
+
 	/* A "new" marker, the connection's light, a recording's light. */
 	.dot {
 		flex-shrink: 0;

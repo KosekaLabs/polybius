@@ -1,6 +1,5 @@
-//! The conversations: the sidebar (the space, its channels and direct conversations, one's own profile), the
-//! conversation open (its header over a blur gradient, its messages, the composer floating at the bottom) and the
-//! thread, in a pane of its own.
+//! The conversations: the sidebar (the space, its channels and parties, one's own profile), the conversation open (its
+//! header over a blur gradient, its messages, the composer floating at the bottom) and the thread, in a pane of its own.
 
 use polybius_protocol::{ChannelKind, EditMessage, Id, Message};
 use sycamore::prelude::*;
@@ -17,18 +16,9 @@ use crate::{
 /// Messages from the same person within this many milliseconds share one header.
 const GROUP_MS: i64 = 5 * 60 * 1000;
 
-/// A conversation in the sidebar: a pill with its icon (a channel's badge, the other person's picture), its name, and
-/// a drop when something new was posted.
+/// A channel in the sidebar: a pill with its badge, its name, and a drop when something new was posted.
 fn sidebar_row(store: Store, id: Id) -> View {
-    let shown = create_selector(move || {
-        store.channel(id).map(|c| {
-            let picture = match c.kind {
-                ChannelKind::Channel => None,
-                ChannelKind::Direct => Some(store.other_member(&c).unwrap_or_else(|| store.me_id())),
-            };
-            (store.title(&c), c.icon.clone(), picture)
-        })
-    });
+    let shown = create_selector(move || store.channel(id).map(|c| (store.title(&c), c.icon.clone())));
     let class = move || {
         let active = store.current.get() == Some(id) && store.screen.get() == Screen::Chat;
         let unread = store.unread.with(|u| u.contains(&id));
@@ -46,11 +36,8 @@ fn sidebar_row(store: Store, id: Id) -> View {
             on:click=move |_| store.open(id),
         ) {
             (match shown.get_clone() {
-                Some((title, channel_icon, picture)) => {
-                    let lead = match picture {
-                        Some(user) => avatar(store, user, "h-6 w-6 text-[10px]"),
-                        None => channel_badge(channel_icon, "h-6 w-6", "h-3.5 w-3.5"),
-                    };
+                Some((title, channel_icon)) => {
+                    let lead = channel_badge(channel_icon, "h-6 w-6", "h-3.5 w-3.5");
                     view! {
                         (lead)
                         span(class="min-w-0 flex-1 truncate") { (title) }
@@ -74,25 +61,6 @@ pub fn Sidebar() -> View {
     let me = store.me_id();
     let channels = create_selector(move || {
         store.channels.with(|cs| cs.iter().filter(|c| c.kind == ChannelKind::Channel).map(|c| c.id).collect::<Vec<_>>())
-    });
-    // Agents first (Claude is in everyone's sidebar), then people by name, notes to self last.
-    let directs = create_selector(move || {
-        let mut ds: Vec<(u8, String, Id)> = store.channels.with(|cs| {
-            cs.iter()
-                .filter(|c| c.kind == ChannelKind::Direct)
-                .map(|c| {
-                    let other = store.other_member(c);
-                    let rank = match other.and_then(|id| store.user(id)) {
-                        Some(u) if u.is_agent => 0,
-                        Some(_) => 1,
-                        None => 2,
-                    };
-                    (rank, store.title(c).to_lowercase(), c.id)
-                })
-                .collect()
-        });
-        ds.sort();
-        ds.into_iter().map(|(_, _, id)| id).collect::<Vec<_>>()
     });
     let space_name = create_selector(move || store.space.with(|s| s.name.clone()));
     let profile = create_selector(move || store.me.with(|m| m.as_ref().map(|u| (u.display_name.clone(), u.username.clone()))));
@@ -167,19 +135,7 @@ pub fn Sidebar() -> View {
                     view! {}
                 })
             }
-            div(class="flex items-center justify-between pt-2 pb-1/2") {
-                span(class="section-label") { "Direct" }
-                button(
-                    r#type="button",
-                    class="btn btn-icon btn-small",
-                    aria-label="New direct conversation",
-                    title="New direct conversation",
-                    on:click=move |_| store.dialog.set(Some(Dialog::NewDirect)),
-                ) { (icon("add-circle", "h-[18px] w-[18px]")) }
-            }
-            div(class="space-y-1/5") {
-                Keyed(list=directs, view=move |id| sidebar_row(store, id), key=|id| *id)
-            }
+            (crate::parties::parties_section(store))
         }
         div(class="p-1 pt-0") {
             button(
@@ -191,7 +147,10 @@ pub fn Sidebar() -> View {
                 span(class="min-w-0 flex-1 leading-tight") {
                     (match profile.get_clone() {
                         Some((name, username)) => view! {
-                            span(class="block truncate text-sm font-medium text-text") { (name) }
+                            span(class="flex min-w-0 items-center gap-1/2") {
+                                span(class="truncate text-sm font-medium text-text") { (name) }
+                                (crate::parties::role_tag_of(store, me))
+                            }
                             span(class="block truncate text-xs text-faint") { "@" (username) }
                         },
                         None => view! {},
@@ -232,7 +191,6 @@ fn message_view(store: Store, initial: Message, with_header: bool, in_thread: bo
     let text = create_selector(move || current.with(|m| m.as_ref().map(|m| (m.body.clone(), m.edited_at.is_some()))));
     let replies = create_selector(move || current.with(|m| m.as_ref().map_or(0, |m| m.reply_count)));
     let name = create_selector(move || store.user(author).map_or_else(|| "Someone".to_owned(), |u| u.display_name));
-    let is_agent = store.users.with_untracked(|us| us.iter().any(|u| u.id == author && u.is_agent));
     let mine = author == store.me.with_untracked(|me| me.as_ref().map_or(0, |u| u.id));
     // A push is said by a card, and is not edited.
     let push = initial.push.as_ref().map(|push| crate::code::push_card(store, push));
@@ -353,7 +311,7 @@ fn message_view(store: Store, initial: Message, with_header: bool, in_thread: bo
         view! {
             p(class="flex items-baseline gap-1") {
                 span(class="text-sm font-semibold text-text") { (name.get_clone()) }
-                (if is_agent { view! { span(class="rounded-full bg-[var(--mention)] px-1/2 py-1/5 text-[10px] font-semibold uppercase tracking-wide text-[var(--accent-strong)]") { "Agent" } } } else { view! {} })
+                (crate::parties::role_tag_of(store, author))
                 span(class="text-xs text-faint") { (time::clock(at)) }
             }
         }
@@ -527,16 +485,37 @@ fn conversation_header(store: Store) -> View {
                 (match shown.get_clone() {
                     Some((id, kind, title, topic, channel_icon, (has_folder, has_code), members, other)) => {
                         let lead = match other {
-                            Some(user) => avatar(store, user, "h-9 w-9 text-xs"),
+                            Some(user) => crate::parties::face(store, user, "h-9 w-9 text-xs"),
                             None => channel_badge(channel_icon, "h-9 w-9", "h-[18px] w-[18px]"),
                         };
-                        let subtitle = match (kind, other.and_then(|u| store.user(u))) {
-                            (ChannelKind::Direct, Some(u)) if u.is_agent => "Agent · answers every message here".to_owned(),
-                            (ChannelKind::Direct, Some(u)) => format!("@{}", u.username),
-                            _ => topic,
+                        // A direct conversation's other party: their role beside their name, and whether they are here.
+                        let party = other.filter(|u| *u != store.me_id()).and_then(|u| store.user(u));
+                        let tag = match &party {
+                            Some(u) => crate::parties::role_tag(u.role()),
+                            None => view! {},
+                        };
+                        let subtitle = match (kind, party) {
+                            (ChannelKind::Direct, Some(u)) if u.is_agent => {
+                                view! { p(class="truncate text-xs text-muted") { "Answers every message here" } }
+                            }
+                            (ChannelKind::Direct, Some(u)) => {
+                                let now = crate::parties::clock();
+                                let party = u.id;
+                                let presence = move || {
+                                    let at = now.get();
+                                    store.statuses.with(|all| crate::parties::presence_words(all.get(&party), at))
+                                };
+                                let handle = format!("@{} · ", u.username);
+                                view! { p(class="truncate text-xs text-muted") { (handle) (presence()) } }
+                            }
+                            (ChannelKind::Direct, None) => view! { p(class="truncate text-xs text-muted") { "Notes to yourself" } },
+                            _ if topic.is_empty() => view! {},
+                            _ => view! { p(class="truncate text-xs text-muted") { (topic) } },
                         };
                         let people = members.iter().copied().take(3).collect::<Vec<_>>();
                         let count = members.len();
+                        // Stop, while the agent works here (in the conversation or any of its threads).
+                        let stop = crate::parties::stop_control(store, move |j| j.channel_id == id, false);
                         view! {
                             (lead)
                             button(
@@ -545,12 +524,13 @@ fn conversation_header(store: Store) -> View {
                                 disabled=kind == ChannelKind::Direct,
                                 on:click=move |_| store.dialog.set(Some(Dialog::Channel(id))),
                             ) {
-                                h1(class="truncate text-[15px] font-semibold leading-tight tracking-tight") { (title) }
-                                (if subtitle.is_empty() { view! {} } else {
-                                    let subtitle = subtitle.clone();
-                                    view! { p(class="truncate text-xs text-muted") { (subtitle) } }
-                                })
+                                span(class="flex min-w-0 items-center gap-1/2") {
+                                    h1(class="truncate text-[15px] font-semibold leading-tight tracking-tight") { (title) }
+                                    (tag)
+                                }
+                                (subtitle)
                             }
+                            (stop)
                             (pane_switch(store, has_folder, has_code))
                             (if kind == ChannelKind::Channel {
                                 view! {
@@ -753,6 +733,12 @@ pub fn ThreadPanel() -> View {
             let place = store.channel(channel_id).map(|c| store.title(&c)).unwrap_or_default();
             let root_view = message_view(store, root.clone(), true, true, editing);
             let composer_view = composer(store, channel_id, Some(root_id), "Reply".to_string());
+            // Stop, while the agent works in this thread.
+            let stop = crate::parties::stop_control(
+                store,
+                move |j| j.channel_id == channel_id && j.thread_root == Some(root_id),
+                false,
+            );
             view! {
                 aside(class="thread-pane glass pane") {
                     div(class="relative z-30 flex items-center gap-1 px-2 pt-1 pb-1") {
@@ -760,6 +746,7 @@ pub fn ThreadPanel() -> View {
                             h2(class="text-[15px] font-semibold tracking-tight") { "Thread" }
                             p(class="truncate text-xs text-muted") { (place) }
                         }
+                        (stop)
                         button(
                             r#type="button",
                             class="btn btn-icon btn-small",
