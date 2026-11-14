@@ -50,22 +50,27 @@ impl Handle {
     }
 }
 
-/// What a session's task and the messages sent in share.
+/// What a session's task and the messages sent in share: the session's state as its events said (see
+/// `resident::State`), and where its answers go.
 struct Shared {
     /// Its slot, while the session works.
     slot: Option<Slot>,
-    /// The turns asked for (or begun by itself) and not answered yet.
-    turns: u32,
+    /// The messages sent in and not taken yet.
+    pending: u32,
+    /// A turn runs.
+    running: bool,
     /// Its background tasks run.
     background: bool,
-    /// Where each of those turns answers, oldest first: the line of a pull request's changes its message commented on,
-    /// if any.
+    /// Where the answer to each message sent in goes, oldest first: the line of a pull request's changes it commented
+    /// on, if any.
     anchors: VecDeque<Option<LineAnchor>>,
+    /// How many of those messages were taken into a turn: the turn's answer goes where the first of them asked.
+    taken: usize,
 }
 
 impl Shared {
     fn idle(&self) -> bool {
-        self.turns == 0 && !self.background
+        self.pending == 0 && !self.running && !self.background
     }
 }
 
@@ -233,7 +238,7 @@ async fn deliver(
             shared.slot = Some(taken);
         }
         // (Counted before it is sent, so a quick answer finds it counted, and answers where its message asked.)
-        shared.turns += 1;
+        shared.pending += 1;
         shared.anchors.push_back(message.anchor.clone());
         gave
     };
@@ -250,7 +255,7 @@ async fn deliver(
     .await;
     if let Err(problem) = sent {
         let mut shared = handle.shared();
-        shared.turns = shared.turns.saturating_sub(1);
+        shared.pending = shared.pending.saturating_sub(1);
         shared.anchors.pop_back();
         if gave {
             *slot = shared.slot.take();
@@ -353,6 +358,8 @@ async fn start(
         contained(&bwrap, &claude, &state.data, &copies, &identity, &mounts, &masks, &sessions, desk.as_ref(), Some(at));
     command
         .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
+        // (It echoes each message as it takes it: the session waits for none once all are echoed.)
+        .arg("--replay-user-messages")
         .args([if resuming { "--resume" } else { "--session-id" }, &id])
         .args(["--permission-mode", crate::agents::claude_mode(permissions)])
         .args(crate::approvals::arguments(desk.as_ref()))
@@ -368,7 +375,7 @@ async fn start(
     let (notes, noted) = mpsc::unbounded_channel();
     let (finished, done) = watch::channel(false);
     let anchors = VecDeque::from([message.anchor.clone()]);
-    let shared = Shared { slot: None, turns: 1, background: false, anchors };
+    let shared = Shared { slot: None, pending: 1, running: false, background: false, anchors, taken: 0 };
     let handle = Arc::new(Handle { notes, shared: Mutex::new(shared), done });
     resident::spawn(at, asker.id, command, state.data.clone(), events).map_err(|e| format!("I could not be started: {e}"))?;
     handle.shared().slot = slot.take();
@@ -443,14 +450,6 @@ struct Task {
     marked: std::collections::HashSet<Id>,
     desk: Option<crate::approvals::Desk>,
     handle: Arc<Handle>,
-}
-
-/// What makes a session at work: a step of a turn, a turn it begins by itself, a task it leaves running.
-#[derive(Clone, Copy)]
-enum Turn {
-    Step,
-    Woke,
-    Background,
 }
 
 /// What wakes a session's task.
@@ -538,17 +537,24 @@ impl Task {
                     stopped = Some((who, last));
                     resident::stop(self.at);
                 }
-                Wake::Happened(Some(Happening::Began)) => began = true,
-                Wake::Happened(Some(Happening::Step(step))) => self.busy(&mut job, Turn::Step).step(&step),
-                Wake::Happened(Some(Happening::Woke)) => {
-                    self.busy(&mut job, Turn::Woke);
+                Wake::Happened(Some(Happening::Turn)) => {
+                    began = true;
+                    self.handle.shared().running = true;
+                    self.busy(&mut job);
                 }
+                Wake::Happened(Some(Happening::Taken)) => {
+                    let mut shared = self.handle.shared();
+                    shared.pending = shared.pending.saturating_sub(1);
+                    shared.taken = (shared.taken + 1).min(shared.anchors.len());
+                }
+                // (A subagent's steps come while its task runs, after the turn that started it.)
+                Wake::Happened(Some(Happening::Step(step))) => self.busy(&mut job).step(&step),
                 Wake::Happened(Some(Happening::Background { running })) => {
                     // (A task left running keeps the session at work: it holds its slot.)
-                    if running {
-                        self.busy(&mut job, Turn::Background);
-                    }
                     self.handle.shared().background = running;
+                    if running {
+                        self.busy(&mut job);
+                    }
                 }
                 Wake::Happened(Some(Happening::Result { text, is_error })) => {
                     self.answered(job.as_ref(), text, is_error, stopped.is_some()).await;
@@ -572,7 +578,8 @@ impl Task {
         {
             let mut shared = self.handle.shared();
             shared.slot = None;
-            shared.turns = 0;
+            shared.pending = 0;
+            shared.running = false;
             shared.background = false;
         }
         if job.take().is_some() {
@@ -604,22 +611,10 @@ impl Task {
     }
 
     /// The job that shows the session at work, begun if none does (a turn it began by itself), with a slot held if one
-    /// is free: a turn never runs without one, so the session waits for one in its loop otherwise. A step means a turn
-    /// runs; a turn it begins by itself (`woke`) is one more, even beside another, so neither's end takes the other's
-    /// half-done work for finished.
-    fn busy<'a>(&self, job: &'a mut Option<Job>, turn: Turn) -> &'a Job {
+    /// is free: a turn never runs without one, so the session waits for one in its loop otherwise.
+    fn busy<'a>(&self, job: &'a mut Option<Job>) -> &'a Job {
         let waiting = {
             let mut shared = self.handle.shared();
-            let begun = match turn {
-                Turn::Woke => true,
-                Turn::Step => shared.turns == 0,
-                Turn::Background => false,
-            };
-            if begun {
-                // (A turn it began by itself answers where it is.)
-                shared.anchors.push_back(None);
-                shared.turns += 1;
-            }
             if shared.slot.is_none() {
                 shared.slot = super::try_slot();
             }
@@ -641,12 +636,15 @@ impl Task {
         shared.slot.is_none() && !shared.idle()
     }
 
-    /// A turn's end: the changes come in, and its answer is posted where its message asked.
+    /// A turn's end: the changes come in, and its answer is posted where the first message it took asked (where it is,
+    /// for a turn it began by itself).
     async fn answered(&mut self, job: Option<&Job>, text: String, is_error: bool, stopped: bool) {
         let (pending, background, anchor) = {
             let mut shared = self.handle.shared();
-            shared.turns = shared.turns.saturating_sub(1);
-            (shared.turns, shared.background, shared.anchors.pop_front().flatten())
+            shared.running = false;
+            let taken = std::mem::take(&mut shared.taken);
+            let anchor = shared.anchors.drain(..taken).next().flatten();
+            (shared.pending, shared.background, anchor)
         };
         if let Some(job) = job {
             job.step("Bringing the changes in");
@@ -654,9 +652,10 @@ impl Task {
         // What was left uncommitted comes in only when nothing is at work: a turn still asked for, or a background
         // task, may still be writing it. Until then only the commits come in. Nor while a message is being sent in
         // (its turn would begin on what is brought in, or put back): the place is held meanwhile, if it is free.
+        // (Nor if the session's next turn has begun already: its lines are read before they come here.)
         let lock = place_lock(self.at);
         let held = if pending == 0 && !background { lock.try_lock().ok() } else { None };
-        let leftovers = held.is_some() && self.handle.shared().idle();
+        let leftovers = held.is_some() && self.handle.shared().idle() && !resident::at_work(self.at);
         let landing = if is_error { Landing::Branch("stopped") } else { Landing::Main };
         let changes = self.bring_in(landing, leftovers).await;
         drop(held);
@@ -718,15 +717,18 @@ impl Task {
         }
     }
 
-    /// Once the session is idle (no turn, no background task), its slot goes back to other work, its job ends, and its
-    /// inbox is emptied.
+    /// Once the session is idle (no message waiting, no turn, no background task), its slot goes back to other work,
+    /// its job ends, and its inbox is emptied. Not while the lines it wrote since, read already, say it is at work: a
+    /// background task's end comes just before the turn it begins for it, and that turn comes here next.
     fn settle(&self, job: &mut Option<Job>) {
+        let at_work = resident::at_work(self.at);
         let idle = {
             let mut shared = self.handle.shared();
-            let idle = shared.idle();
+            let idle = shared.idle() && !at_work;
             if idle {
                 shared.slot = None;
                 shared.anchors.clear();
+                shared.taken = 0;
             }
             idle
         };

@@ -1,7 +1,14 @@
 //! Resident agent sessions: one Claude Code process per place (a direct conversation, a thread), kept alive between
-//! messages. Messages go in on its input as JSON lines, its events come out on its output, one `result` per turn. When a
-//! background task of its own ends, it begins a turn by itself. A session works for one person (with their rights), and
-//! closes when idle, when stuck, at its hard limit, when retired (once idle), or when stopped.
+//! messages. Messages go in on its input as JSON lines, its events come out on its output. A session works for one
+//! person (with their rights), and closes when idle, when stuck, at its hard limit, when retired (once idle), or when
+//! stopped.
+//!
+//! What Claude Code does, as it was seen: every turn starts with an `init` and ends with a `result`, one turn at a time.
+//! A message sent between turns begins one; a message sent while a turn runs is taken into it, and gets no turn of its
+//! own. It echoes each message as it takes it (`--replay-user-messages`). When one of its background tasks ends, the
+//! news goes into the turn under way, or begins a turn after it, or one by itself if none runs. So a session is at work
+//! while a message waits to be taken, while a turn runs, and while a background task runs; nothing is counted from the
+//! notifications or the steps, which also come from its subagents.
 
 use std::{
     collections::HashMap,
@@ -57,14 +64,14 @@ pub const LIMITS: Limits = Limits {
 /// What a session's event means to us.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Happening {
-    /// Its session began: Claude Code loaded (or made) it.
-    Began,
-    /// A tool use, in words ("Reading crates/server/src/work.rs").
+    /// A turn began (its `init`), for a message or by itself. The first one means its session began.
+    Turn,
+    /// A message sent in was taken, into a turn of its own or the one under way.
+    Taken,
+    /// A tool use, in words ("Reading crates/server/src/work.rs"): its own, or a subagent's.
     Step(String),
     /// A turn's end: its answer, and whether it failed.
     Result { text: String, is_error: bool },
-    /// A background task ended and the session begins a turn by itself.
-    Woke,
     /// Its background tasks changed: whether any are still running.
     Background { running: bool },
     /// The session closed: why, if it was closed (none: it exited on its own).
@@ -76,8 +83,10 @@ pub enum Happening {
 /// A session's state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct State {
-    /// The turns asked for (or begun by itself) and not answered yet.
-    pub turns: u32,
+    /// The messages sent in and not taken yet.
+    pub pending: u32,
+    /// A turn runs: from its `init` to its `result`.
+    pub running: bool,
     /// Background tasks are running.
     pub background: bool,
     /// Its session began.
@@ -90,12 +99,12 @@ pub struct State {
 
 impl State {
     fn new(now: Instant) -> Self {
-        State { turns: 0, background: false, began: false, last: now, spawned: now }
+        State { pending: 0, running: false, background: false, began: false, last: now, spawned: now }
     }
 
-    /// Whether it has nothing to do: no turn running, no background task.
+    /// Whether it has nothing to do: no message waiting, no turn running, no background task.
     pub fn idle(&self) -> bool {
-        self.turns == 0 && !self.background
+        self.pending == 0 && !self.running && !self.background
     }
 }
 
@@ -192,6 +201,11 @@ pub fn is_live(place: Place) -> bool {
     live().contains_key(&place)
 }
 
+/// Whether a place's live session is at work, as the last line it read says.
+pub fn at_work(place: Place) -> bool {
+    find(place).is_some_and(|session| !session.state().idle())
+}
+
 /// Whom a place's live session works for.
 pub fn asker(place: Place) -> Option<Id> {
     find(place).map(|session| session.asker)
@@ -283,7 +297,7 @@ pub async fn send(place: Place, text: &str) -> Result<(), Refused> {
             return Err(Refused::Ending);
         }
         // (Counted before it is written, so a quick answer finds it counted.)
-        state.turns += 1;
+        state.pending += 1;
         state.last = now;
     }
     let written = tokio::time::timeout(limits.write, async {
@@ -297,7 +311,7 @@ pub async fn send(place: Place, text: &str) -> Result<(), Refused> {
         Err(_) => "it took too long".to_owned(),
     };
     let mut state = session.state();
-    state.turns = state.turns.saturating_sub(1);
+    state.pending = state.pending.saturating_sub(1);
     Err(Refused::Failed(problem))
 }
 
@@ -343,17 +357,19 @@ fn user_line(text: &str) -> String {
     serde_json::json!({ "type": "user", "message": { "role": "user", "content": text } }).to_string()
 }
 
-/// What a happening changes in a session's state. A step means a turn runs; a turn it begins by itself is one more,
-/// even beside another.
+/// What a happening changes in a session's state: a turn runs from its `init` to its `result`, and a message waits
+/// until it is taken.
 pub fn apply(state: &mut State, happening: &Happening, now: Instant) {
     state.last = now;
     match happening {
-        Happening::Began => state.began = true,
-        Happening::Step(_) => state.turns = state.turns.max(1),
-        Happening::Woke => state.turns += 1,
-        Happening::Result { .. } => state.turns = state.turns.saturating_sub(1),
+        Happening::Turn => {
+            state.began = true;
+            state.running = true;
+        }
+        Happening::Taken => state.pending = state.pending.saturating_sub(1),
+        Happening::Result { .. } => state.running = false,
         Happening::Background { running } => state.background = *running,
-        Happening::Closed { .. } | Happening::Other => {}
+        Happening::Step(_) | Happening::Closed { .. } | Happening::Other => {}
     }
 }
 
@@ -370,7 +386,7 @@ pub fn closing(state: &State, now: Instant, limits: &Limits) -> Option<Why> {
         return Some(Why::Idle);
     }
     // (A turn says something often; one silent this long has ended without a result, or is stuck.)
-    if state.turns > 0 && quiet >= limits.silent {
+    if (state.running || state.pending > 0) && quiet >= limits.silent {
         return Some(Why::Silent);
     }
     None
@@ -397,9 +413,13 @@ pub fn parse(line: &str, data: &Path) -> Vec<Happening> {
             let text = event["result"].as_str().map(str::to_owned).unwrap_or_else(|| errors.join("; "));
             vec![Happening::Result { text: text.trim().to_owned(), is_error }]
         }
+        // (Its echo of a message sent in. The news of a background task taken into a turn is echoed too, and is not
+        // one.)
+        Some("user") if event["isReplay"] == true && event["origin"]["kind"] != "task-notification" => {
+            vec![Happening::Taken]
+        }
         Some("system") => match event["subtype"].as_str() {
-            Some("init") => vec![Happening::Began],
-            Some("task_notification") => vec![Happening::Woke],
+            Some("init") => vec![Happening::Turn],
             Some("background_tasks_changed") => vec![Happening::Background { running: any_running(&event) }],
             _ => vec![Happening::Other],
         },
@@ -416,16 +436,17 @@ fn any_running(event: &Value) -> bool {
 /// Takes one line of a session's output: its state follows, and what it means goes to `events`.
 fn take(session: &Session, place: Place, line: &str, data: &Path, events: &mpsc::UnboundedSender<(Place, Happening)>) {
     for happening in parse(line, data) {
-        let idle = {
+        let (idle, first) = {
             let mut state = session.state();
+            let first = happening == Happening::Turn && !state.began;
             apply(&mut state, &happening, Instant::now());
-            state.idle()
+            (state.idle(), first)
         };
         // (A retiring session that has nothing left to do closes now.)
         if idle && session.retiring.load(Ordering::SeqCst) {
             session.check.notify_one();
         }
-        if happening == Happening::Began {
+        if first {
             session.phase.send_replace(Phase::Began);
         }
         if happening != Happening::Other {
@@ -448,21 +469,24 @@ async fn run(
     let mut tick = tokio::time::interval(limits.tick);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let (why, stdin) = loop {
+        // (What it has written already is read before it looks at whether to close: a background task's end and the
+        // turn it begins for it come together, and it is idle only in between.)
         let due = tokio::select! {
+            biased;
+            () = session.stop.notified() => Some(Why::Stopped),
             line = lines.next_line() => {
                 let Ok(Some(line)) = line else { break (None, session.stdin.lock().await.take()) };
                 take(&session, place, &line, &data, &events);
                 None
             }
-            _ = tick.tick() => {
-                let state = *session.state();
-                session.closing(&state, Instant::now())
-            }
             () = session.check.notified() => {
                 let state = *session.state();
                 session.closing(&state, Instant::now())
             }
-            () = session.stop.notified() => Some(Why::Stopped),
+            _ = tick.tick() => {
+                let state = *session.state();
+                session.closing(&state, Instant::now())
+            }
         };
         let Some(why) = due else { continue };
         // Stopped, it is killed now, which also ends a write under way. Otherwise its input is taken only between
@@ -558,7 +582,13 @@ mod tests {
         );
         // (Shapes as Claude Code gives them.)
         let notification = r#"{"type": "system", "subtype": "task_notification", "task_id": "b1", "status": "completed", "summary": "Background command completed (exit code 0)"}"#;
-        assert_eq!(parse(notification, &data()), vec![Happening::Woke]);
+        assert_eq!(parse(notification, &data()), vec![Happening::Other]);
+        let echo = r#"{"type": "user", "message": {"role": "user", "content": "Say hello."}, "parent_tool_use_id": null, "isReplay": true}"#;
+        assert_eq!(parse(echo, &data()), vec![Happening::Taken]);
+        let news = r#"{"type": "user", "message": {"role": "user", "content": "<task-notification>"}, "parent_tool_use_id": null, "isReplay": true, "origin": {"kind": "task-notification", "producer": "session-task"}}"#;
+        assert_eq!(parse(news, &data()), vec![Happening::Other]);
+        let output = r#"{"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}, "parent_tool_use_id": null}"#;
+        assert_eq!(parse(output, &data()), vec![Happening::Other]);
         let running = r#"{"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": "b1", "run_id": "r1", "task_type": "local_bash", "description": "Sleep 8 seconds"}]}"#;
         assert_eq!(parse(running, &data()), vec![Happening::Background { running: true }]);
         let none = r#"{"type": "system", "subtype": "background_tasks_changed", "tasks": []}"#;
@@ -570,7 +600,7 @@ mod tests {
         let thinking =
             r#"{"type": "system", "subtype": "thinking_tokens", "estimated_tokens": 50, "estimated_tokens_delta": 50}"#;
         assert_eq!(parse(thinking, &data()), vec![Happening::Other]);
-        assert_eq!(parse(r#"{"type":"system","subtype":"init","session_id":"s"}"#, &data()), vec![Happening::Began]);
+        assert_eq!(parse(r#"{"type":"system","subtype":"init","session_id":"s"}"#, &data()), vec![Happening::Turn]);
         assert_eq!(parse("not an event", &data()), Vec::new());
     }
 
@@ -583,29 +613,90 @@ mod tests {
         assert_eq!(back["message"]["content"], "say \"hi\"\nthen go");
     }
 
-    #[test]
-    fn turns_are_counted() {
+    /// The state after each of `lines`, read in turn, from a state with `sent` messages sent in.
+    fn follow(sent: u32, lines: &[&str]) -> Vec<(u32, bool, bool)> {
         let now = Instant::now();
-        let mut state = State::new(now);
-        // A turn it began by itself counts once, however many steps it takes.
-        apply(&mut state, &Happening::Woke, now);
-        apply(&mut state, &Happening::Step("Running cargo test".into()), now);
-        assert_eq!(state.turns, 1);
-        apply(&mut state, &Happening::Background { running: true }, now);
-        apply(&mut state, &Happening::Result { text: String::new(), is_error: false }, now);
-        assert_eq!(state.turns, 0);
-        assert!(!state.idle());
-        apply(&mut state, &Happening::Background { running: false }, now);
-        assert!(state.idle());
-        // (A result never counts below none.)
-        apply(&mut state, &Happening::Result { text: String::new(), is_error: false }, now);
-        assert_eq!(state.turns, 0);
-        // A turn it begins by itself while a message's turn runs is one more: the first result leaves it at work.
-        state.turns = 1;
-        apply(&mut state, &Happening::Woke, now);
-        apply(&mut state, &Happening::Result { text: String::new(), is_error: false }, now);
-        assert_eq!(state.turns, 1);
-        assert!(!state.idle());
+        let mut state = State { pending: sent, ..State::new(now) };
+        let mut seen = Vec::new();
+        for line in lines {
+            for happening in parse(line, &data()) {
+                apply(&mut state, &happening, now);
+            }
+            seen.push((state.pending, state.running, state.background));
+        }
+        seen
+    }
+
+    // Lines as Claude Code wrote them, cut short. (pending, running, background) after each.
+    const INIT: &str = r#"{"type":"system","subtype":"init","session_id":"s"}"#;
+    const ECHO: &str = r#"{"type":"user","message":{"role":"user","content":"Say hello."},"isReplay":true}"#;
+    const DONE: &str = r#"{"type":"result","subtype":"success","is_error":false,"result":"hello"}"#;
+    const BY_ITSELF: &str =
+        r#"{"type":"result","subtype":"success","is_error":false,"result":"it ended","origin":{"kind":"task-notification"}}"#;
+    const BASH: &str = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"sleep 6"}}]},"parent_tool_use_id":null}"#;
+    const RUNNING: &str =
+        r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","task_type":"local_bash"}]}"#;
+    const NONE: &str = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#;
+    const ENDED: &str = r#"{"type":"system","subtype":"task_notification","task_id":"b1","status":"completed"}"#;
+
+    #[test]
+    fn a_turn_runs_from_its_init_to_its_result() {
+        // Two messages sent at once: a turn each, one after the other.
+        let seen = follow(2, &[INIT, ECHO, DONE, INIT, ECHO, DONE]);
+        assert_eq!(
+            seen,
+            [(2, true, false), (1, true, false), (1, false, false), (1, true, false), (0, true, false), (0, false, false)]
+        );
+
+        // A background task left running, which ends while no turn runs: it begins a turn by itself.
+        let seen = follow(1, &[INIT, ECHO, BASH, RUNNING, DONE, ENDED, NONE, INIT, BY_ITSELF]);
+        assert_eq!(seen[4], (0, false, true));
+        assert_eq!(seen[6], (0, false, false));
+        assert_eq!(seen[8], (0, false, false));
+
+        // A message sent as the task ends: its turn first, then the one begun by itself (or the other way round).
+        let seen = follow(1, &[ENDED, NONE, INIT, ECHO, DONE, INIT, BY_ITSELF]);
+        assert_eq!(seen[4], (0, false, false));
+        assert_eq!(seen[6], (0, false, false));
+        let seen = follow(1, &[ENDED, NONE, INIT, BY_ITSELF, INIT, ECHO, DONE]);
+        assert_eq!(seen[3], (1, false, false), "a message not taken yet keeps it at work");
+        assert_eq!(seen[6], (0, false, false));
+    }
+
+    #[test]
+    fn what_comes_during_a_turn_goes_into_it() {
+        // Messages sent while a turn runs are taken into it: one result for all of them.
+        let seen = follow(1, &[INIT, ECHO, BASH, ECHO, ECHO, DONE]);
+        assert_eq!(
+            seen,
+            [(1, true, false), (0, true, false), (0, true, false), (0, true, false), (0, true, false), (0, false, false)]
+        );
+        let seen = follow(3, &[INIT, ECHO, BASH, ECHO, ECHO, DONE]);
+        assert_eq!(seen[5], (0, false, false));
+
+        // A background task's end in the middle of a turn: its news is taken into it (and echoed, not as a message).
+        let news = r#"{"type":"user","message":{"role":"user","content":"<task-notification>"},"isReplay":true,"origin":{"kind":"task-notification"}}"#;
+        let seen = follow(1, &[RUNNING, INIT, ECHO, BASH, ENDED, NONE, news, DONE]);
+        assert_eq!(seen[7], (0, false, false));
+    }
+
+    #[test]
+    fn a_subagent_in_the_background_counts_as_its_task_only() {
+        // Its steps, and the notifications of its own commands, come while no turn runs.
+        let agent =
+            r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a1","task_type":"local_agent"}]}"#;
+        let its_step = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"ls /"}}]},"parent_tool_use_id":"toolu_a1"}"#;
+        let its_command =
+            r#"{"type":"system","subtype":"task_started","task_id":"b9","owned_by_subagent":true,"is_backgrounded":false}"#;
+        let its_command_ended = r#"{"type":"system","subtype":"task_notification","task_id":"b9","status":"completed"}"#;
+        let its_end = r#"{"type":"system","subtype":"task_notification","task_id":"a1","status":"completed"}"#;
+        let lines = [INIT, ECHO, agent, DONE, its_step, its_command, its_command_ended, its_end, NONE, INIT, BY_ITSELF];
+        let seen = follow(1, &lines);
+        assert_eq!(seen[6], (0, false, true));
+        assert_eq!(seen[10], (0, false, false));
+        // Then two messages, each answered: nothing is left.
+        let seen = follow(2, &[INIT, ECHO, DONE, INIT, ECHO, DONE]);
+        assert_eq!(seen[5], (0, false, false));
     }
 
     #[test]
@@ -615,9 +706,13 @@ mod tests {
         let quiet = State::new(start);
         assert_eq!(closing(&quiet, start + Duration::from_secs(60), &limits), None);
         assert_eq!(closing(&quiet, start + limits.idle, &limits), Some(Why::Idle));
-        let busy = State { turns: 1, ..quiet };
+        let busy = State { running: true, ..quiet };
         assert_eq!(closing(&busy, start + limits.idle, &limits), None);
         assert_eq!(closing(&busy, start + limits.silent, &limits), Some(Why::Silent));
+        // A message never taken is stuck too.
+        let unread = State { pending: 1, ..quiet };
+        assert_eq!(closing(&unread, start + limits.idle, &limits), None);
+        assert_eq!(closing(&unread, start + limits.silent, &limits), Some(Why::Silent));
         let waiting = State { background: true, ..quiet };
         assert_eq!(closing(&waiting, start + limits.silent, &limits), None);
         assert_eq!(closing(&waiting, start + limits.limit, &limits), Some(Why::Limit));
@@ -625,28 +720,72 @@ mod tests {
         assert_eq!(closing(&recent, start + limits.limit, &limits), Some(Why::Limit));
     }
 
-    /// A stand-in for Claude Code: it answers each message line with a tool use and a result. A message saying
-    /// "background" leaves a task running, answers, and when the task ends begins a turn by itself; one saying "exit"
+    /// A stand-in for Claude Code, which writes what it was seen to write: an `init` at each turn's start, its echo of
+    /// each message it takes, one `result` at each turn's end. A message saying "background" leaves a task running,
+    /// answers, and when the task ends begins a turn by itself; "hold" leaves one running until the next message comes;
+    /// "slow" takes the next message into its turn (and the held task's news, if any); "subagent" leaves a subagent at
+    /// work, whose steps and commands come after the turn's end, then begins a turn by itself for its report; "exit"
     /// ends it.
     const FAKE_CLAUDE: &str = r#"
-first=1
+held=0
+init() { echo '{"type":"system","subtype":"init","session_id":"s"}'; }
+echo_it() { echo '{"type":"user","message":{"role":"user","content":"a message"},"parent_tool_use_id":null,"isReplay":true}'; }
+answer() { echo "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"$1\"}"; }
+by_itself() { echo "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"$1\",\"origin\":{\"kind\":\"task-notification\"}}"; }
+step() { echo "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"$1\"}}]},\"parent_tool_use_id\":$2}"; }
+started() { echo "{\"type\":\"system\",\"subtype\":\"background_tasks_changed\",\"tasks\":[{\"task_id\":\"$1\",\"task_type\":\"$2\"}]}"; echo "{\"type\":\"system\",\"subtype\":\"task_started\",\"task_id\":\"$1\",\"is_backgrounded\":true}"; }
+ended() { echo "{\"type\":\"system\",\"subtype\":\"task_notification\",\"task_id\":\"$1\",\"status\":\"completed\"}"; echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'; }
 while IFS= read -r line; do
-  if [ "$first" = 1 ]; then echo '{"type":"system","subtype":"init","session_id":"s"}'; first=0; fi
   case "$line" in
     *exit*) exit 0 ;;
+  esac
+  init
+  echo_it
+  case "$line" in
     *background*)
-      echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"sleep 1","run_in_background":true}}]}}'
-      echo '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","run_id":"r1","task_type":"local_bash","description":"Sleep"}]}'
-      echo '{"type":"result","subtype":"success","is_error":false,"result":"Started it."}'
+      step 'sleep 1' null
+      started b1 local_bash
+      answer 'Started it.'
       sleep 1
-      echo '{"type":"system","subtype":"task_notification","task_id":"b1","status":"completed","summary":"done"}'
-      echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'
-      echo '{"type":"result","subtype":"success","is_error":false,"result":"It finished."}'
+      ended b1
+      init
+      by_itself 'It finished.'
+      ;;
+    *hold*)
+      step 'sleep 60' null
+      started b2 local_bash
+      answer 'Started it.'
+      held=1
+      ;;
+    *slow*)
+      step 'sleep 1' null
+      echo '{"type":"system","subtype":"task_started","task_id":"f1","is_backgrounded":false}'
+      news=$held
+      if [ "$held" = 1 ]; then ended b2; held=0; fi
+      IFS= read -r more
+      echo_it
+      echo '{"type":"system","subtype":"task_notification","task_id":"f1","status":"completed"}'
+      if [ "$news" = 1 ]; then echo '{"type":"user","message":{"role":"user","content":"<task-notification>"},"isReplay":true,"origin":{"kind":"task-notification"}}'; fi
+      answer 'Slept.'
+      ;;
+    *subagent*)
+      echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Agent","input":{"description":"List","prompt":"ls /"}}]},"parent_tool_use_id":null}'
+      started a1 local_agent
+      answer 'Started it.'
+      sleep 0.2
+      step 'ls /' '"toolu_a1"'
+      echo '{"type":"system","subtype":"task_started","task_id":"b9","owned_by_subagent":true,"is_backgrounded":false}'
+      echo '{"type":"system","subtype":"task_notification","task_id":"b9","status":"completed"}'
+      echo '{"type":"assistant","message":{"content":[{"type":"text","text":"bin etc"}]},"parent_tool_use_id":"toolu_a1"}'
+      sleep 0.5
+      ended a1
+      init
+      by_itself 'Its report.'
       ;;
     *)
       echo 'a warning, not an event'
       echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"/srv/polybius/agent/work/x/a.rs"}}]}}'
-      echo '{"type":"result","subtype":"success","is_error":false,"result":"Done."}'
+      if [ "$held" = 1 ]; then ended b2; held=0; answer 'Done.'; init; by_itself 'It finished.'; else answer 'Done.'; fi
       ;;
   esac
 done
@@ -696,21 +835,25 @@ done
 
         send(place, "hello").await.unwrap();
         assert!(began(place).await);
-        assert_eq!(next(&mut events).await, Happening::Began);
+        assert_eq!(next(&mut events).await, Happening::Turn);
+        assert_eq!(next(&mut events).await, Happening::Taken);
         assert!(matches!(next(&mut events).await, Happening::Step(s) if s == "Reading x/a.rs"));
         assert_eq!(next(&mut events).await, Happening::Result { text: "Done.".into(), is_error: false });
         assert!(state(place).unwrap().idle());
 
         send(place, "go on in the background").await.unwrap();
+        assert_eq!(next(&mut events).await, Happening::Turn);
+        assert_eq!(next(&mut events).await, Happening::Taken);
         assert!(matches!(next(&mut events).await, Happening::Step(_)));
         assert_eq!(next(&mut events).await, Happening::Background { running: true });
         assert_eq!(next(&mut events).await, Happening::Result { text: "Started it.".into(), is_error: false });
         // Answered, but its task still runs: it is not idle, and does not close.
         let waiting = state(place).unwrap();
-        assert_eq!((waiting.turns, waiting.background), (0, true));
+        assert_eq!((waiting.pending, waiting.running, waiting.background), (0, false, true));
         assert_eq!(closing(&waiting, waiting.last + QUICK.idle, &QUICK), None);
-        assert_eq!(next(&mut events).await, Happening::Woke);
+        // The task ends while no turn runs: it begins one by itself.
         assert_eq!(next(&mut events).await, Happening::Background { running: false });
+        assert_eq!(next(&mut events).await, Happening::Turn);
         assert_eq!(next(&mut events).await, Happening::Result { text: "It finished.".into(), is_error: false });
         let done = state(place).unwrap();
         assert!(done.idle());
@@ -729,7 +872,8 @@ done
         let (sender, mut events) = mpsc::unbounded_channel();
         spawn_with(place, 7, fake_claude("stop"), data(), sender, QUICK).unwrap();
         send(place, "go on in the background").await.unwrap();
-        assert_eq!(next(&mut events).await, Happening::Began);
+        assert_eq!(next(&mut events).await, Happening::Turn);
+        assert_eq!(next(&mut events).await, Happening::Taken);
         assert!(matches!(next(&mut events).await, Happening::Step(_)));
         // Stopped while its task runs, it is killed at once.
         close(place).await;
@@ -740,7 +884,7 @@ done
                     assert_eq!(why, Some(Why::Stopped));
                     break;
                 }
-                Happening::Woke => panic!("a stopped session went on"),
+                Happening::Result { text, .. } if text == "It finished." => panic!("a stopped session went on"),
                 _ => {}
             }
         }
@@ -778,7 +922,7 @@ done
         let (sender, mut events) = mpsc::unbounded_channel();
         spawn_with(place, 7, fake_claude("retire"), data(), sender, QUICK).unwrap();
         send(place, "go on in the background").await.unwrap();
-        assert_eq!(next(&mut events).await, Happening::Began);
+        assert_eq!(next(&mut events).await, Happening::Turn);
         let retiring = tokio::spawn(retire(place));
         tokio::time::sleep(Duration::from_millis(100)).await;
         // Retiring, it takes no new message, but finishes what it was doing.
@@ -834,5 +978,93 @@ done
         }
         assert!(seen.contains(&Happening::Result { text: "It finished.".into(), is_error: false }));
         std::fs::remove_dir_all(folder("limit")).unwrap();
+    }
+    /// Reads a session's events until it has answered `answers` times; the answers' texts.
+    async fn until_answered(events: &mut mpsc::UnboundedReceiver<(Place, Happening)>, answers: usize) -> Vec<String> {
+        let mut said = Vec::new();
+        while said.len() < answers {
+            match next(events).await {
+                Happening::Result { text, .. } => said.push(text),
+                Happening::Closed { why } => panic!("it closed ({why:?})"),
+                _ => {}
+            }
+        }
+        said
+    }
+
+    /// Limits under which a session held at work wrongly is taken as stuck before it would close as idle.
+    const WATCHFUL: Limits = Limits { idle: Duration::from_millis(600), silent: Duration::from_millis(1500), ..QUICK };
+
+    /// Waits until the session closes, and says why.
+    async fn closed(events: &mut mpsc::UnboundedReceiver<(Place, Happening)>) -> Option<Why> {
+        loop {
+            if let Happening::Closed { why } = next(events).await {
+                return why;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_subagent_finishing_in_the_background_leaves_nothing_at_work() {
+        let place = (9007, None);
+        let (sender, mut events) = mpsc::unbounded_channel();
+        spawn_with(place, 7, fake_claude("subagent"), data(), sender, WATCHFUL).unwrap();
+        send(place, "ask a subagent").await.unwrap();
+        assert_eq!(until_answered(&mut events, 1).await, ["Started it."]);
+        // Its steps come while no turn runs: only its task keeps the session at work.
+        loop {
+            if let Happening::Step(step) = next(&mut events).await {
+                assert!(step.starts_with("Running"), "{step}");
+                break;
+            }
+        }
+        let working = state(place).unwrap();
+        assert_eq!((working.pending, working.running, working.background), (0, false, true));
+        // Its report begins a turn; then two short messages, each answered.
+        assert_eq!(until_answered(&mut events, 1).await, ["Its report."]);
+        assert!(state(place).unwrap().idle());
+        send(place, "thanks").await.unwrap();
+        assert_eq!(until_answered(&mut events, 1).await, ["Done."]);
+        send(place, "bye").await.unwrap();
+        assert_eq!(until_answered(&mut events, 1).await, ["Done."]);
+        assert!(state(place).unwrap().idle());
+        assert_eq!(closed(&mut events).await, Some(Why::Idle));
+        std::fs::remove_dir_all(folder("subagent")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_message_sent_as_a_background_task_ends() {
+        let place = (9008, None);
+        let (sender, mut events) = mpsc::unbounded_channel();
+        spawn_with(place, 7, fake_claude("race"), data(), sender, WATCHFUL).unwrap();
+        send(place, "hold it").await.unwrap();
+        assert_eq!(until_answered(&mut events, 1).await, ["Started it."]);
+        // The message's turn, then the one it begins by itself for the task.
+        send(place, "hello").await.unwrap();
+        assert_eq!(until_answered(&mut events, 2).await, ["Done.", "It finished."]);
+        assert!(state(place).unwrap().idle());
+        assert_eq!(closed(&mut events).await, Some(Why::Idle));
+        std::fs::remove_dir_all(folder("race")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_message_and_news_during_a_turn_go_into_it() {
+        let place = (9009, None);
+        let (sender, mut events) = mpsc::unbounded_channel();
+        spawn_with(place, 7, fake_claude("fold"), data(), sender, WATCHFUL).unwrap();
+        send(place, "hold it").await.unwrap();
+        assert_eq!(until_answered(&mut events, 1).await, ["Started it."]);
+        send(place, "slow down").await.unwrap();
+        loop {
+            if let Happening::Step(_) = next(&mut events).await {
+                break;
+            }
+        }
+        // Sent while the turn runs, the message is taken into it, as is the held task's news: one answer for all.
+        send(place, "and this too").await.unwrap();
+        assert_eq!(until_answered(&mut events, 1).await, ["Slept."]);
+        assert!(state(place).unwrap().idle());
+        assert_eq!(closed(&mut events).await, Some(Why::Idle));
+        std::fs::remove_dir_all(folder("fold")).unwrap();
     }
 }
