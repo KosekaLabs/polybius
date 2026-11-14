@@ -1,7 +1,7 @@
 //! Resident agent sessions: one Claude Code process per place (a direct conversation, a thread), kept alive between
 //! messages. Messages go in on its input as JSON lines, its events come out on its output, one `result` per turn. When a
-//! background task of its own ends, it begins a turn by itself. A session closes when idle, at a hard limit, or when
-//! stopped.
+//! background task of its own ends, it begins a turn by itself. A session works for one person (with their rights), and
+//! closes when idle, at a hard limit, or when stopped.
 
 use std::{
     collections::HashMap,
@@ -11,27 +11,45 @@ use std::{
     time::{Duration, Instant},
 };
 
+use polybius_protocol::Id;
 use serde_json::Value;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
-    sync::{Notify, mpsc},
+    sync::{Notify, mpsc, watch},
 };
 
 use crate::jobs::{Place, step};
 
-/// How long a session may sit with nothing to do before it closes.
-pub const IDLE: Duration = Duration::from_secs(15 * 60);
-/// How long a session may live at most, from its spawn.
-pub const LIMIT: Duration = Duration::from_secs(3 * 60 * 60);
-/// How long a closing session has to exit on its own before it is killed.
-const GRACE: Duration = Duration::from_secs(30);
-/// How often a session checks whether it should close.
-const TICK: Duration = Duration::from_secs(30);
+/// How long a session lives and waits.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// How long it may sit with nothing to do before it closes.
+    pub idle: Duration,
+    /// How long a turn may say nothing before the session is taken as stuck, and closes.
+    pub silent: Duration,
+    /// How long it may live at most, from its spawn.
+    pub limit: Duration,
+    /// How long a closing session has to exit on its own before it is killed.
+    pub grace: Duration,
+    /// How often it checks whether it should close.
+    pub tick: Duration,
+}
+
+/// The limits every session has.
+pub const LIMITS: Limits = Limits {
+    idle: Duration::from_secs(15 * 60),
+    silent: Duration::from_secs(30 * 60),
+    limit: Duration::from_secs(3 * 60 * 60),
+    grace: Duration::from_secs(30),
+    tick: Duration::from_secs(30),
+};
 
 /// What a session's event means to us.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Happening {
+    /// Its session began: Claude Code loaded (or made) it.
+    Began,
     /// A tool use, in words ("Reading crates/server/src/work.rs").
     Step(String),
     /// A turn's end: its answer, and whether it failed.
@@ -40,8 +58,8 @@ pub enum Happening {
     Woke,
     /// Its background tasks changed: whether any are still running.
     Background { running: bool },
-    /// The session closed (it exited, or was closed).
-    Closed,
+    /// The session closed: why, if it was closed (none: it exited on its own).
+    Closed { why: Option<Why> },
     /// Anything else.
     Other,
 }
@@ -49,28 +67,60 @@ pub enum Happening {
 /// A session's state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct State {
-    /// A turn is running.
-    pub turn: bool,
+    /// The turns asked for (or begun by itself) and not answered yet.
+    pub turns: u32,
     /// Background tasks are running.
     pub background: bool,
+    /// Its session began.
+    pub began: bool,
     /// The last time something happened.
     pub last: Instant,
     /// When it was spawned.
     pub spawned: Instant,
 }
 
+impl State {
+    fn new(now: Instant) -> Self {
+        State { turns: 0, background: false, began: false, last: now, spawned: now }
+    }
+
+    /// Whether it has nothing to do: no turn running, no background task.
+    pub fn idle(&self) -> bool {
+        self.turns == 0 && !self.background
+    }
+}
+
 /// Why a session closes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Why {
     Idle,
+    Silent,
     Limit,
     Stopped,
 }
 
+/// Where a session is in its life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Starting,
+    Began,
+    Closed,
+}
+
 struct Session {
+    asker: Id,
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     state: Mutex<State>,
     stop: Notify,
+    phase: watch::Sender<Phase>,
+    /// The end of what it wrote on its error output.
+    stderr: Mutex<Vec<u8>>,
+}
+
+impl Session {
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 static LIVE: LazyLock<Mutex<HashMap<Place, Arc<Session>>>> = LazyLock::new(Default::default);
@@ -85,7 +135,7 @@ fn find(place: Place) -> Option<Arc<Session>> {
 
 /// Whether resident sessions are switched on (`POLYBIUS_AGENT_RESIDENT=1`); otherwise each message starts a process.
 pub fn enabled() -> bool {
-    std::env::var("POLYBIUS_AGENT_RESIDENT").is_ok_and(|v| v == "1")
+    std::env::var("POLYBIUS_AGENT_RESIDENT").is_ok_and(|v| v.trim() == "1")
 }
 
 /// Whether a place has a live session.
@@ -93,37 +143,69 @@ pub fn is_live(place: Place) -> bool {
     live().contains_key(&place)
 }
 
-/// A live session's state.
-pub fn state(place: Place) -> Option<State> {
-    find(place).map(|session| *session.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+/// Whom a place's live session works for.
+pub fn asker(place: Place) -> Option<Id> {
+    find(place).map(|session| session.asker)
 }
 
-/// Spawns a session for a place from a command the caller built (sandboxed, with the stream-json flags). Its
-/// happenings go to `events`. A place has one session at most.
+/// Spawns a session for a place, working for `asker`, from a command the caller built (sandboxed, with the
+/// stream-json flags). Its happenings go to `events`. A place has one session at most.
 pub fn spawn(
     place: Place,
+    asker: Id,
+    command: Command,
+    data: PathBuf,
+    events: mpsc::UnboundedSender<(Place, Happening)>,
+) -> std::io::Result<()> {
+    spawn_with(place, asker, command, data, events, LIMITS)
+}
+
+/// `spawn`, with limits of its own.
+pub fn spawn_with(
+    place: Place,
+    asker: Id,
     mut command: Command,
     data: PathBuf,
     events: mpsc::UnboundedSender<(Place, Happening)>,
+    limits: Limits,
 ) -> std::io::Result<()> {
     if is_live(place) {
         return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a session is already live here"));
     }
-    // (Its error output is not kept yet.)
-    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     let mut child = command.spawn()?;
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         let _ = child.start_kill();
         return Err(std::io::Error::other("the session's input or output is missing"));
     };
-    let now = Instant::now();
     let session = Arc::new(Session {
+        asker,
         stdin: tokio::sync::Mutex::new(Some(stdin)),
-        state: Mutex::new(State { turn: false, background: false, last: now, spawned: now }),
+        state: Mutex::new(State::new(Instant::now())),
         stop: Notify::new(),
+        phase: watch::Sender::new(Phase::Starting),
+        stderr: Mutex::new(Vec::new()),
     });
+    // What it says on its error output is read alongside (so it never waits on a full pipe), its end kept.
+    if let Some(mut stream) = child.stderr.take() {
+        let session = session.clone();
+        tokio::spawn(async move {
+            let mut buffer = [0u8; 4096];
+            while let Ok(n) = stream.read(&mut buffer).await {
+                if n == 0 {
+                    break;
+                }
+                let mut kept = session.stderr.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                kept.extend_from_slice(&buffer[..n]);
+                if kept.len() > 16 * 1024 {
+                    let excess = kept.len() - 8 * 1024;
+                    kept.drain(..excess);
+                }
+            }
+        });
+    }
     live().insert(place, session.clone());
-    tokio::spawn(run(place, child, stdout, session, data, events));
+    tokio::spawn(run(place, child, stdout, session, data, events, limits));
     Ok(())
 }
 
@@ -135,18 +217,28 @@ pub async fn send(place: Place, text: &str) -> std::io::Result<()> {
     let mut line = user_line(text);
     line.push('\n');
     let mut stdin = session.stdin.lock().await;
-    let Some(stdin) = stdin.as_mut() else {
+    let Some(pipe) = stdin.as_mut() else {
         return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the session is closing"));
     };
-    stdin.write_all(line.as_bytes()).await?;
-    stdin.flush().await?;
-    let mut state = session.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    state.turn = true;
-    state.last = Instant::now();
+    // (Counted before it is written, so a quick answer finds it counted.)
+    {
+        let mut state = session.state();
+        state.turns += 1;
+        state.last = Instant::now();
+    }
+    let written = async {
+        pipe.write_all(line.as_bytes()).await?;
+        pipe.flush().await
+    };
+    if let Err(e) = written.await {
+        let mut state = session.state();
+        state.turns = state.turns.saturating_sub(1);
+        return Err(e);
+    }
     Ok(())
 }
 
-/// Stops a place's session. Returns whether one was live.
+/// Stops a place's session now (its process is killed). Returns whether one was live.
 pub fn stop(place: Place) -> bool {
     match find(place) {
         Some(session) => {
@@ -158,18 +250,53 @@ pub fn stop(place: Place) -> bool {
     }
 }
 
+/// Stops a place's session, and waits until it has closed.
+pub async fn close(place: Place) {
+    let Some(session) = find(place) else { return };
+    session.stop.notify_one();
+    let mut phase = session.phase.subscribe();
+    let _ = phase.wait_for(|p| *p == Phase::Closed).await;
+}
+
+/// Waits until a place's session begins; false if it closed first (or there is none).
+pub async fn began(place: Place) -> bool {
+    let Some(session) = find(place) else { return false };
+    let mut phase = session.phase.subscribe();
+    matches!(phase.wait_for(|p| *p != Phase::Starting).await.map(|p| *p), Ok(Phase::Began))
+}
+
 /// A user message, as the line Claude Code reads on its input (without the line's end).
 fn user_line(text: &str) -> String {
     serde_json::json!({ "type": "user", "message": { "role": "user", "content": text } }).to_string()
 }
 
+/// What a happening changes in a session's state. A step means a turn runs, even one it began by itself.
+pub fn apply(state: &mut State, happening: &Happening, now: Instant) {
+    state.last = now;
+    match happening {
+        Happening::Began => state.began = true,
+        Happening::Step(_) | Happening::Woke => state.turns = state.turns.max(1),
+        Happening::Result { .. } => state.turns = state.turns.saturating_sub(1),
+        Happening::Background { running } => state.background = *running,
+        Happening::Closed { .. } | Happening::Other => {}
+    }
+}
+
 /// Whether a session should close now, and why.
-pub fn closing(state: &State, now: Instant) -> Option<Why> {
-    if now.saturating_duration_since(state.spawned) >= LIMIT {
+pub fn closing(state: &State, now: Instant, limits: &Limits) -> Option<Why> {
+    if now.saturating_duration_since(state.spawned) >= limits.limit {
         return Some(Why::Limit);
     }
-    if !state.turn && !state.background && now.saturating_duration_since(state.last) >= IDLE {
+    if state.background {
+        return None;
+    }
+    let quiet = now.saturating_duration_since(state.last);
+    if state.idle() && quiet >= limits.idle {
         return Some(Why::Idle);
+    }
+    // (A turn says something often; one silent this long has ended without a result, or is stuck.)
+    if state.turns > 0 && quiet >= limits.silent {
+        return Some(Why::Silent);
     }
     None
 }
@@ -187,11 +314,16 @@ pub fn parse(line: &str, data: &Path) -> Vec<Happening> {
                 .map(|b| Happening::Step(step(b["name"].as_str().unwrap_or_default(), &b["input"], data)))
                 .collect()
         }
-        Some("result") => vec![Happening::Result {
-            text: event["result"].as_str().unwrap_or_default().to_owned(),
-            is_error: event["is_error"].as_bool().unwrap_or(false),
-        }],
+        Some("result") => {
+            let is_error = event["is_error"].as_bool().unwrap_or(false);
+            // (A failed turn may say why in its errors rather than its result.)
+            let errors: Vec<&str> =
+                event["errors"].as_array().map(|e| e.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+            let text = event["result"].as_str().map(str::to_owned).unwrap_or_else(|| errors.join("; "));
+            vec![Happening::Result { text: text.trim().to_owned(), is_error }]
+        }
         Some("system") => match event["subtype"].as_str() {
+            Some("init") => vec![Happening::Began],
             Some("task_notification") => vec![Happening::Woke],
             Some("background_tasks_changed") => vec![Happening::Background { running: any_running(&event) }],
             _ => vec![Happening::Other],
@@ -214,45 +346,54 @@ async fn run(
     session: Arc<Session>,
     data: PathBuf,
     events: mpsc::UnboundedSender<(Place, Happening)>,
+    limits: Limits,
 ) {
     let mut lines = BufReader::new(stdout).lines();
-    let mut tick = tokio::time::interval(TICK);
+    let mut tick = tokio::time::interval(limits.tick);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let why = loop {
         tokio::select! {
             line = lines.next_line() => {
                 let Ok(Some(line)) = line else { break None };
                 for happening in parse(&line, &data) {
-                    {
-                        let mut state = session.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        state.last = Instant::now();
-                        match &happening {
-                            Happening::Step(_) | Happening::Woke => state.turn = true,
-                            Happening::Result { .. } => state.turn = false,
-                            Happening::Background { running } => state.background = *running,
-                            _ => {}
-                        }
+                    apply(&mut session.state(), &happening, Instant::now());
+                    if happening == Happening::Began {
+                        session.phase.send_replace(Phase::Began);
                     }
-                    if !matches!(happening, Happening::Other) {
+                    if happening != Happening::Other {
                         let _ = events.send((place, happening));
                     }
                 }
             }
             _ = tick.tick() => {
-                let state = *session.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(why) = closing(&state, Instant::now()) {
+                let state = *session.state();
+                if let Some(why) = closing(&state, Instant::now(), &limits) {
                     break Some(why);
                 }
             }
             () = session.stop.notified() => break Some(Why::Stopped),
         }
     };
-    // Closing its input asks it to end; it has a while to do so, then is killed.
+    // Closing its input asks it to end; it has a while to do so, then is killed. Stopped, it is killed now.
     session.stdin.lock().await.take();
-    if why.is_some() {
-        tracing::info!("closing the agent session of {place:?} ({why:?})");
+    if why == Some(Why::Stopped) {
+        let _ = child.start_kill();
     }
-    if tokio::time::timeout(GRACE, child.wait()).await.is_err() {
+    if tokio::time::timeout(limits.grace, child.wait()).await.is_err() {
         let _ = child.kill().await;
+    }
+    let began = session.state().began;
+    match why {
+        Some(why) => tracing::info!("The agent's session in channel {} closed ({why:?})", place.0),
+        None => {
+            let stderr = String::from_utf8_lossy(&session.stderr.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+                .lines()
+                .rfind(|l| !l.trim().is_empty())
+                .unwrap_or("no output")
+                .to_owned();
+            let when = if began { "" } else { " before its session began" };
+            tracing::warn!("The agent's session in channel {} ended on its own{when}: {stderr}", place.0);
+        }
     }
     {
         let mut live = live();
@@ -260,7 +401,8 @@ async fn run(
             live.remove(&place);
         }
     }
-    let _ = events.send((place, Happening::Closed));
+    session.phase.send_replace(Phase::Closed);
+    let _ = events.send((place, Happening::Closed { why }));
 }
 
 #[cfg(test)]
@@ -290,6 +432,10 @@ mod tests {
             parse(r#"{"type":"result","is_error":true,"result":"Failed."}"#, &data()),
             vec![Happening::Result { text: "Failed.".into(), is_error: true }]
         );
+        assert_eq!(
+            parse(r#"{"type":"result","is_error":true,"errors":["one","two"]}"#, &data()),
+            vec![Happening::Result { text: "one; two".into(), is_error: true }]
+        );
         // (Shapes as Claude Code gives them.)
         let notification = r#"{"type": "system", "subtype": "task_notification", "task_id": "b1", "status": "completed", "summary": "Background command completed (exit code 0)"}"#;
         assert_eq!(parse(notification, &data()), vec![Happening::Woke]);
@@ -304,7 +450,7 @@ mod tests {
         let thinking =
             r#"{"type": "system", "subtype": "thinking_tokens", "estimated_tokens": 50, "estimated_tokens_delta": 50}"#;
         assert_eq!(parse(thinking, &data()), vec![Happening::Other]);
-        assert_eq!(parse(r#"{"type":"system","subtype":"init"}"#, &data()), vec![Happening::Other]);
+        assert_eq!(parse(r#"{"type":"system","subtype":"init","session_id":"s"}"#, &data()), vec![Happening::Began]);
         assert_eq!(parse("not an event", &data()), Vec::new());
     }
 
@@ -318,17 +464,38 @@ mod tests {
     }
 
     #[test]
+    fn turns_are_counted() {
+        let now = Instant::now();
+        let mut state = State::new(now);
+        // A turn it began by itself counts once, however many steps it takes.
+        apply(&mut state, &Happening::Woke, now);
+        apply(&mut state, &Happening::Step("Running cargo test".into()), now);
+        assert_eq!(state.turns, 1);
+        apply(&mut state, &Happening::Background { running: true }, now);
+        apply(&mut state, &Happening::Result { text: String::new(), is_error: false }, now);
+        assert_eq!(state.turns, 0);
+        assert!(!state.idle());
+        apply(&mut state, &Happening::Background { running: false }, now);
+        assert!(state.idle());
+        // (A result never counts below none.)
+        apply(&mut state, &Happening::Result { text: String::new(), is_error: false }, now);
+        assert_eq!(state.turns, 0);
+    }
+
+    #[test]
     fn when_sessions_close() {
         let start = Instant::now();
-        let quiet = State { turn: false, background: false, last: start, spawned: start };
-        assert_eq!(closing(&quiet, start + Duration::from_secs(60)), None);
-        assert_eq!(closing(&quiet, start + IDLE), Some(Why::Idle));
-        let busy = State { turn: true, ..quiet };
-        assert_eq!(closing(&busy, start + IDLE), None);
+        let limits = LIMITS;
+        let quiet = State::new(start);
+        assert_eq!(closing(&quiet, start + Duration::from_secs(60), &limits), None);
+        assert_eq!(closing(&quiet, start + limits.idle, &limits), Some(Why::Idle));
+        let busy = State { turns: 1, ..quiet };
+        assert_eq!(closing(&busy, start + limits.idle, &limits), None);
+        assert_eq!(closing(&busy, start + limits.silent, &limits), Some(Why::Silent));
         let waiting = State { background: true, ..quiet };
-        assert_eq!(closing(&waiting, start + IDLE), None);
-        assert_eq!(closing(&busy, start + LIMIT), Some(Why::Limit));
-        let recent = State { last: start + LIMIT - Duration::from_secs(1), ..quiet };
-        assert_eq!(closing(&recent, start + LIMIT), Some(Why::Limit));
+        assert_eq!(closing(&waiting, start + limits.silent, &limits), None);
+        assert_eq!(closing(&waiting, start + limits.limit, &limits), Some(Why::Limit));
+        let recent = State { last: start + limits.limit - Duration::from_secs(1), ..quiet };
+        assert_eq!(closing(&recent, start + limits.limit, &limits), Some(Why::Limit));
     }
 }
