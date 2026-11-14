@@ -90,7 +90,7 @@ pub async fn edit(
     Json(form): Json<EditSpace>,
 ) -> ApiResult<Json<Space>> {
     if !me.is_admin {
-        return Err(ApiError::Forbidden("Only an admin can change the workspace.".into()));
+        return Err(ApiError::Forbidden("Only the admin can change the workspace.".into()));
     }
     to_completion(async move {
         let name = form.name.as_deref().map(|n| clean_name(n, 64, "A workspace's name")).transpose()?;
@@ -160,7 +160,7 @@ pub async fn remove(State(state): State<AppState>, CurrentUser(me): CurrentUser,
         let font = space(&state.db).await?.fonts.into_iter().find(|f| f.id == id);
         let font = font.ok_or_else(|| ApiError::NotFound("This font does not exist.".into()))?;
         if font.uploaded_by != me.id && !me.is_admin {
-            return Err(ApiError::Forbidden("Only whoever uploaded a font, or an admin, can remove it.".into()));
+            return Err(ApiError::Forbidden("Only whoever uploaded a font, or the admin, can remove it.".into()));
         }
         state.db.conn().await.execute("DELETE FROM fonts WHERE id = ?1", [id]).await?;
         if setting(&state.db, "space_font").await?.as_deref() == Some(id.to_string().as_str()) {

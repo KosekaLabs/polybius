@@ -239,7 +239,7 @@ async fn overview(db: &Db) -> ApiResult<Address> {
 /// `GET /api/address`: where people reach Polybius (admins only).
 pub async fn view(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Address>> {
     if !me.is_admin {
-        return Err(ApiError::Forbidden("Only an admin sees and sets the address.".into()));
+        return Err(ApiError::Forbidden("Only the admin sees and sets the address.".into()));
     }
     Ok(Json(overview(&state.db).await?))
 }
@@ -251,7 +251,7 @@ pub async fn edit(
     Json(form): Json<EditAddress>,
 ) -> ApiResult<Json<Address>> {
     if !me.is_admin {
-        return Err(ApiError::Forbidden("Only an admin sees and sets the address.".into()));
+        return Err(ApiError::Forbidden("Only the admin sees and sets the address.".into()));
     }
     to_completion(async move {
         change(&state, form.port).await?;

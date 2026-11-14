@@ -213,7 +213,7 @@ pub async fn create_channel(
 ) -> ApiResult<(StatusCode, Json<Channel>)> {
     to_completion(async move {
         if !me.is_admin {
-            return Err(ApiError::Forbidden("Only an admin makes a channel.".into()));
+            return Err(ApiError::Forbidden("Only the admin makes a channel.".into()));
         }
         let channel = make_channel(&state, &me, &form.name, &form.topic, form.icon.as_deref(), form.members).await?;
         Ok((StatusCode::CREATED, Json(channel)))
@@ -312,7 +312,7 @@ pub async fn edit_channel(
         channel_to_change(&state.db, id, &me).await?;
         // What a channel is called and shows is an admin's to change.
         if !me.is_admin {
-            return Err(ApiError::Forbidden("Only an admin changes a channel's name, topic or icon.".into()));
+            return Err(ApiError::Forbidden("Only the admin changes a channel's name, topic or icon.".into()));
         }
         {
             let conn = state.db.conn().await;
@@ -344,7 +344,7 @@ pub async fn invite_member(
         let _gate = state.writes.lock().await;
         let channel = channel_to_change(&state.db, id, &me).await?;
         if !me.is_admin {
-            return Err(ApiError::Forbidden("Only an admin invites someone into a channel.".into()));
+            return Err(ApiError::Forbidden("Only the admin invites someone into a channel.".into()));
         }
         if user_by_id(&state.db, form.user_id).await?.is_none() {
             return Err(ApiError::NotFound("This person is not in the workspace.".into()));
@@ -365,7 +365,7 @@ pub async fn remove_member(
         let _gate = state.writes.lock().await;
         let channel = channel_to_change(&state.db, id, &me).await?;
         if user_id != me.id && channel.created_by != me.id && !me.is_admin {
-            return Err(ApiError::Forbidden("Only the channel's creator or an admin can remove someone.".into()));
+            return Err(ApiError::Forbidden("Only the channel's creator or the admin can remove someone.".into()));
         }
         if !channel.members.contains(&user_id) {
             return Err(ApiError::NotFound("This person is not in the channel.".into()));
@@ -708,11 +708,11 @@ pub async fn delete_message(
         let _gate = state.writes.lock().await;
         let (message, channel) = accessible_message(&state.db, id, &me).await?;
         if message.author_id != me.id && !me.is_admin {
-            return Err(ApiError::Forbidden("Only its author or an admin can delete a message.".into()));
+            return Err(ApiError::Forbidden("Only its author or the admin can delete a message.".into()));
         }
         // A push is the channel's record of what happened to its code: only an admin removes it.
         if message.push.is_some() && !me.is_admin {
-            return Err(ApiError::Forbidden("Only an admin can delete a push from the conversation.".into()));
+            return Err(ApiError::Forbidden("Only the admin can delete a push from the conversation.".into()));
         }
         // A pull request's card holds its discussion: it is closed, not deleted.
         if message.pull.is_some() {

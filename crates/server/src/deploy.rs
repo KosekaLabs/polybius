@@ -975,7 +975,7 @@ pub async fn described(state: &AppState) -> ApiResult<String> {
 }
 
 fn admin_only(me: &User) -> ApiResult<()> {
-    if me.is_admin { Ok(()) } else { Err(ApiError::Forbidden("Only an admin deploys Polybius.".into())) }
+    if me.is_admin { Ok(()) } else { Err(ApiError::Forbidden("Only the admin deploys Polybius.".into())) }
 }
 
 /// `GET /api/deploy`: the deployment (admins only).

@@ -143,7 +143,7 @@ pub fn Sidebar() -> View {
             div(class="space-y-1/5") {
                 Keyed(list=channels, view=move |id| sidebar_row(store, id), key=|id| *id)
                 (if channels.with(Vec::is_empty) {
-                    view! { p(class="px-1 py-1 text-xs text-faint") { "No channel yet: an admin makes them, and invites you in." } }
+                    view! { p(class="px-1 py-1 text-xs text-faint") { "No channel yet: the admin makes them, and invites you in." } }
                 } else {
                     view! {}
                 })

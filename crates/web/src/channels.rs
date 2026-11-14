@@ -275,7 +275,7 @@ fn channel_details(store: Store, id: Id) -> View {
     view! {
         div(class="space-y-2") {
             (if may_edit { view! {} } else {
-                view! { p(class="hint mt-0") { "Only an admin changes a channel's name, topic and icon, and invites people into it." } }
+                view! { p(class="hint mt-0") { "Only the admin changes a channel's name, topic and icon, and invites people into it." } }
             })
             form(class="space-y-2", on:submit=save) {
                 (identity_fields(name, topic, chosen_icon, picking, !may_edit))

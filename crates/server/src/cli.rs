@@ -20,6 +20,8 @@ Usage: polybius [--data DIR] [COMMAND]
 Commands:
   serve                        Runs the server (what `polybius` alone does).
   invite                       Prints a link that makes one account (valid a week).
+  admin                        Says who the workspace's admin is (there is always strictly one).
+  admin transfer USERNAME      Makes another member the admin, in place of the one before, in one step.
   channels                     Lists the channels, with their numbers.
   import CHANNEL PATH          Brings a project into a channel (by number or name; a name no channel has makes the
                                channel): a git repository's folder or a bundle file (`git bundle create x.bundle
@@ -42,7 +44,7 @@ Commands:
                                (anything, within its container: the default). Outside bypass, what it would ask
                                about is asked in the conversation.
   agent approvals WHO|default  Sets who approves what it asks in the conversation: members (the conversation's
-                               members, or any admin: the default) or admins (admins only).
+                               members, or the admin: the default) or admin (the admin only).
   agent sign-in                Signs the agent in to Claude on its own (once, in a terminal), so it can work in the
                                workspace's repositories, contained on the server.
   deploy                       Builds Polybius from its channel's repository (its branch dev) on the server, then
@@ -215,23 +217,12 @@ pub fn forget_socket(state: &AppState) {
     let _ = std::fs::remove_file(socket_path(&state.data));
 }
 
-/// The workspace's first admin, as whom the command line acts (the server's owner stands for the workspace's).
+/// The workspace's admin, as whom the command line acts (the server's owner stands for the workspace's).
 async fn first_admin(state: &AppState) -> std::result::Result<User, String> {
-    let id: Option<Id> = {
-        let conn = state.db.conn().await;
-        let mut rows = conn
-            .query("SELECT id FROM users WHERE is_admin = 1 AND is_agent = 0 ORDER BY id LIMIT 1", ())
-            .await
-            .map_err(|e| e.to_string())?;
-        match rows.next().await.map_err(|e| e.to_string())? {
-            Some(row) => Some(row.get(0).map_err(|e| e.to_string())?),
-            None => None,
-        }
-    };
-    let Some(id) = id else {
-        return Err("The workspace has no admin yet: make the first account with `polybius invite`.".into());
-    };
-    crate::auth::user_by_id(&state.db, id).await.map_err(said)?.ok_or_else(|| "The admin could not be found.".into())
+    crate::auth::admin(&state.db)
+        .await
+        .map_err(said)?
+        .ok_or_else(|| "The workspace has no admin yet: make the first account with `polybius invite`.".into())
 }
 
 /// An error, as the command line says it.
@@ -262,6 +253,18 @@ async fn execute(state: &AppState, words: &[String], serving: bool) -> std::resu
             let invite = crate::auth::create_invite(&state.db, by).await.map_err(said)?;
             let link = format!("{url}/?invite={}", invite.token);
             Ok(if first { format!("{link}\nIt makes the first account: the workspace's admin.") } else { link })
+        }
+        ("admin", []) => match crate::auth::admin(&state.db).await.map_err(said)? {
+            Some(admin) => Ok(format!("{} (@{}) is the workspace's admin.", admin.display_name, admin.username)),
+            None => Ok("The workspace has no admin yet: the first account made with `polybius invite` is.".into()),
+        },
+        ("admin", ["transfer", username]) => {
+            let (before, admin) = crate::auth::transfer_admin(&state.db, username).await.map_err(said)?;
+            for user in before.iter().chain([&admin]) {
+                state.live.send_all(polybius_protocol::Event::UserUpdated(user.clone()));
+            }
+            let was = before.map(|b| format!(", in place of {} (@{})", b.display_name, b.username)).unwrap_or_default();
+            Ok(format!("{} (@{}) is now the workspace's admin{was}.", admin.display_name, admin.username))
         }
         ("channels", []) => {
             let conn = state.db.conn().await;

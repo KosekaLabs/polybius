@@ -338,7 +338,7 @@ pub async fn edit(
         let body = form.body.as_deref().map(clean_description).transpose()?;
         let (pull, _) = accessible_pull(&state, id, &me).await?;
         if (title.is_some() || body.is_some()) && pull.author_id != me.id && !me.is_admin {
-            return Err(ApiError::Forbidden("Only its author or an admin can rewrite a pull request.".into()));
+            return Err(ApiError::Forbidden("Only its author or the admin can rewrite a pull request.".into()));
         }
         // What git says is read first, while nothing else is held.
         let wanted = form.state.filter(|wanted| *wanted != pull.state);
