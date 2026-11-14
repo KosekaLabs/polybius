@@ -53,7 +53,7 @@ const SETTINGS: &str = "{}\n";
 static TURN: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 /// How many pieces of work may be under way at once: the resident sessions at work (each in copies of its own), and
-/// the one piece of work on the shared copies, if any.
+/// the one piece of work on the shared copies, if any. Their builds take turns in the build slot.
 const SLOTS: u32 = 3;
 static AT_WORK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(SLOTS as usize);
 
@@ -97,6 +97,53 @@ fn sessions_work(data: &FsPath) -> PathBuf {
 /// A resident session's own copies.
 fn session_work(data: &FsPath, place: crate::jobs::Place) -> PathBuf {
     sessions_work(data).join(format!("{}-{}", place.0, place.1.unwrap_or(0)))
+}
+
+/// The build caches the resident sessions share, one per copy (`targets/<copy>` in the agent's folder), each at its
+/// copy's `target` in their containers.
+fn targets(data: &FsPath) -> PathBuf {
+    folder(data).join("targets")
+}
+
+/// The build slot's programs, outside the agent's folder (read only in the containers, at `TOOLS_IN_CONTAINER`).
+fn tools(data: &FsPath) -> PathBuf {
+    data.join("agent-tools")
+}
+
+/// Where the build slot's programs are in a container.
+const TOOLS_IN_CONTAINER: &str = "/opt/polybius/bin";
+
+/// The build slot's lock, outside the agent's folder (read only in the containers: a lock needs no more).
+fn build_lock(data: &FsPath) -> PathBuf {
+    data.join("agent-locks").join("build.lock")
+}
+
+/// The build slot's program: cargo, trunk and npm, each a name for it.
+const BUILD_SLOT: &str = include_str!("work/build-slot.sh");
+
+/// Makes the build slot ready: its programs, and its lock.
+fn ready_tools(data: &FsPath) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let tools = tools(data);
+    real_folders(data, &tools)?;
+    for name in ["cargo", "trunk", "npm"] {
+        let path = tools.join(name);
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(BUILD_SLOT) {
+            std::fs::write(&path, BUILD_SLOT).map_err(|e| format!("could not write {}: {e}", path.display()))?;
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("could not make {} a program: {e}", path.display()))?;
+    }
+    let lock = build_lock(data);
+    if let Some(locks) = lock.parent() {
+        real_folders(data, locks)?;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&lock)
+        .map(drop)
+        .map_err(|e| format!("could not make {}: {e}", lock.display()))
 }
 
 /// The agent's home, where it keeps what is its own.
@@ -705,11 +752,18 @@ fn contained(
         // A resident session's own inbox, read only: what is there is the server's.
         let inbox = crate::inbox::place_folder(data, place);
         command.arg("--ro-bind").arg(inbox.as_os_str()).arg(inbox.as_os_str());
-        // Its own copies, at the copies' usual places (the other sessions' are hidden).
+        // Its own copies, at the copies' usual places (the other sessions' are hidden), each with the build cache all
+        // the sessions share for it.
         command.arg("--tmpfs").arg(sessions_work(data).as_os_str());
         for copy in copies.iter().filter(|c| c.writable) {
             command.arg("--bind").arg(copy.path.as_os_str()).arg(copy.shown.as_os_str());
+            let target = targets(data).join(copy.shown.file_name().unwrap_or_default());
+            command.arg("--bind").arg(target.as_os_str()).arg(copy.shown.join("target").as_os_str());
         }
+        // The build slot: its programs, and its lock.
+        command.arg("--ro-bind").arg(tools(data).as_os_str()).arg(TOOLS_IN_CONTAINER);
+        let lock = build_lock(data);
+        command.arg("--ro-bind").arg(lock.as_os_str()).arg(lock.as_os_str());
     }
     for copy in copies.iter().filter(|c| !c.writable) {
         command.arg("--ro-bind").arg(copy.path.as_os_str()).arg(copy.shown.as_os_str());
@@ -745,8 +799,11 @@ fn contained(
     };
     set("HOME", home.as_os_str());
     let npm = home.join(".npm-global");
-    // (The agent's own global npm tools come last, so nothing it leaves there can stand in for a system program.)
-    set("PATH", format!("/opt/cargo/bin:/opt/node/bin:/usr/local/bin:/usr/bin:/bin:{}/bin", npm.display()).as_ref());
+    // (The agent's own global npm tools come last, so nothing it leaves there can stand in for a system program. A
+    // resident session's builds go through the build slot first.)
+    let slotted = if resident.is_some() { format!("{TOOLS_IN_CONTAINER}:") } else { String::new() };
+    let path = format!("{slotted}/opt/cargo/bin:/opt/node/bin:/usr/local/bin:/usr/bin:/bin:{}/bin", npm.display());
+    set("PATH", path.as_ref());
     // npm keeps its cache, and what it installs globally, in the agent's home (Node itself is read only).
     set("npm_config_cache", home.join(".npm").as_os_str());
     set("npm_config_prefix", npm.as_os_str());
@@ -762,6 +819,12 @@ fn contained(
     set("TERM", "dumb".as_ref());
     for (key, value) in identity.env() {
         set(&key, value.as_ref());
+    }
+    if let Some(place) = resident {
+        set("POLYBIUS_TOOLS", TOOLS_IN_CONTAINER.as_ref());
+        set("POLYBIUS_BUILD_LOCK", build_lock(data).as_os_str());
+        set("POLYBIUS_WORK", folder(data).join("work").as_os_str());
+        set("POLYBIUS_SESSION", format!("{}-{}", place.0, place.1.unwrap_or(0)).as_ref());
     }
     if let Some(desk) = desk {
         desk.bind(&mut command);
@@ -1370,5 +1433,78 @@ async fn land(
                 ))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs one of the build slot's programs as a container would, with stand-ins for the real ones that note how
+    /// they were run (and whether in the slot).
+    fn slotted(folder: &FsPath, from: &FsPath, program: &str, args: &[&str]) {
+        let tools = folder.join("tools");
+        let path = format!("{}:{}:/usr/bin:/bin", tools.display(), folder.join("real").display());
+        let ran = std::process::Command::new(tools.join(program))
+            .args(args)
+            .current_dir(from)
+            .env_clear()
+            .env("PATH", path)
+            .env("POLYBIUS_TOOLS", &tools)
+            .env("POLYBIUS_BUILD_LOCK", folder.join("build.lock"))
+            .env("POLYBIUS_WORK", folder.join("work"))
+            .env("POLYBIUS_SESSION", "1-2")
+            .env("LOG", folder.join("log"))
+            .status()
+            .unwrap();
+        assert!(ran.success());
+    }
+
+    #[test]
+    fn builds_take_turns_in_the_build_slot() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = std::env::temp_dir().join(format!("polybius-slot-{}", std::process::id()));
+        let (tools, real, tree) = (folder.join("tools"), folder.join("real"), folder.join("work/project"));
+        for made in [&tools, &real, &tree.join("target")] {
+            std::fs::create_dir_all(made).unwrap();
+        }
+        let stand_in = "#!/bin/sh\necho \"${0##*/} $* (${POLYBIUS_BUILD_SLOT:-outside})\" >>\"$LOG\"\n";
+        for name in ["cargo", "trunk", "npm"] {
+            for (dir, text) in [(&tools, BUILD_SLOT), (&real, stand_in)] {
+                std::fs::write(dir.join(name), text).unwrap();
+                std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        std::fs::write(folder.join("build.lock"), "").unwrap();
+        // A tree whose build cache another session used last.
+        std::fs::write(tree.join("main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(tree.join("target/.polybius-session"), "3-0\n").unwrap();
+        let git = |args: &[&str]| std::process::Command::new("git").args(args).current_dir(&tree).output().unwrap();
+        git(&["init", "--quiet"]);
+        git(&["add", "main.rs"]);
+        std::process::Command::new("touch").args(["-d", "2001-01-01", "main.rs"]).current_dir(&tree).status().unwrap();
+        let before = std::fs::metadata(tree.join("main.rs")).unwrap().modified().unwrap();
+
+        slotted(&folder, &tree, "cargo", &["run", "--bin", "it's", "--", "--port", "1"]);
+        slotted(&folder, &tree, "trunk", &["serve"]);
+        slotted(&folder, &tree, "trunk", &["build"]);
+        slotted(&folder, &tree, "npm", &["run", "dev"]);
+        slotted(&folder, &tree, "npm", &["install"]);
+        let log = std::fs::read_to_string(folder.join("log")).unwrap();
+        assert_eq!(
+            log.lines().collect::<Vec<_>>(),
+            [
+                "cargo build --bin it's (held)",
+                "cargo run --bin it's -- --port 1 (outside)",
+                "trunk serve (outside)",
+                "trunk build (held)",
+                "npm run dev (outside)",
+                "npm install (held)",
+            ]
+        );
+        // The tree's files were made newer than the other session's builds, and the cache is this session's now.
+        assert!(std::fs::metadata(tree.join("main.rs")).unwrap().modified().unwrap() > before);
+        assert_eq!(std::fs::read_to_string(tree.join("target/.polybius-session")).unwrap(), "1-2\n");
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }
