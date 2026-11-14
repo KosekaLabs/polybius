@@ -6,7 +6,8 @@
 //! Sessions work side by side, each in copies of its own: a clone of every channel its person may change, made from
 //! the channel's main branch when it starts and removed when it closes, at the copies' usual place in its container;
 //! the shared copies of the others, read only. A session holds a slot while a turn or its background tasks run, and
-//! gives it back once idle: a few at work at once at most (the work on the shared copies takes one too).
+//! gives it back once idle: a few at work at once at most (the work on the shared copies takes one too). Their builds
+//! take turns in the build slot, and share each copy's build cache.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -19,7 +20,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::{
     Copy, Done, Landing, Setup, TURN, bring_in_as, bubblewrap, claude_program, contained, in_folder, place_in_words, prepare,
-    prepare_in, prompt, ready_folders, real_folders, reset, session_work, set_up_with, shared_as_it_is,
+    prepare_in, prompt, ready_folders, ready_tools, real_folders, reset, session_work, set_up_with, shared_as_it_is, targets,
 };
 use crate::{
     AppState,
@@ -331,6 +332,11 @@ async fn start(
     ready_folders(&state.data)?;
     let own = session_work(&state.data, at);
     let copies = session_copies(state, me, asker, &own).await?;
+    // Each copy's build cache, and the build slot.
+    for copy in copies.iter().filter(|c| c.writable) {
+        real_folders(&state.data, &targets(&state.data).join(copy.shown.file_name().unwrap_or_default()))?;
+    }
+    ready_tools(&state.data)?;
     let Setup { copies, identity, permissions, desk, system, mounts, masks, sessions, .. } =
         set_up_with(state, agent, me, channel, asker, job, copies).await?;
     // Its inbox is its own, outside the agent's folder, and given to it read only.
