@@ -1,65 +1,111 @@
 #!/bin/sh
-# The build slot of the agent's resident sessions: cargo, trunk and npm come here first (this folder is first on the
-# PATH), take the slot, a lock every session shares, then run as usual, so only one build runs at a time. What serves
-# or watches runs outside the slot, which it would hold as long as it runs: `cargo run` builds in it, then runs outside.
+# The agent's build slot: cargo, trunk and npm come here first (this folder is on the PATH before the real ones).
+# What builds takes the slot, a lock every container shares, so only one build runs at a time; everything else (what
+# runs, serves or watches) runs outside it, as it is.
 #
-# POLYBIUS_TOOLS is this folder, POLYBIUS_BUILD_LOCK the lock, POLYBIUS_WORK the folder of the copies and
-# POLYBIUS_SESSION the session's name.
+# POLYBIUS_TOOLS is this folder and POLYBIUS_BUILD_LOCK the lock. In a resident session, POLYBIUS_WORK is the folder of
+# the copies and POLYBIUS_SESSION the session's name.
 
 name=${0##*/}
-PATH=${PATH#"${POLYBIUS_TOOLS:-}":}
-export PATH
 
-# The build cache is shared by every session, at the same path in each. When another session built there last, this
+# This folder leaves the PATH, wherever it is in it, so the real program is found, never this one again.
+set -f
+kept=
+IFS=:
+for folder in $PATH; do
+    [ "$folder" = "${POLYBIUS_TOOLS:-}" ] && continue
+    kept=${kept:+$kept:}$folder
+done
+unset IFS
+set +f
+PATH=$kept
+export PATH
+real=$(command -v "$name") || {
+    echo "$name: not found" >&2
+    exit 127
+}
+case "$real" in
+    "${POLYBIUS_TOOLS:-/nonexistent}"/*)
+        echo "$name: only the build slot is on the PATH" >&2
+        exit 127
+        ;;
+esac
+
+# The subcommand, past the leading options; and the tree, from `-C` or `--manifest-path` if given.
+tree=$PWD
+command=
+expect=
+for argument in "$@"; do
+    case "$expect" in
+        dir) tree=$argument ;;
+        manifest) tree=$(dirname -- "$argument") ;;
+    esac
+    if [ -n "$expect" ]; then
+        expect=
+        continue
+    fi
+    case "$argument" in
+        -C) expect=dir ;;
+        --manifest-path) expect=manifest ;;
+        --manifest-path=*) tree=$(dirname -- "${argument#--manifest-path=}") ;;
+        --config | --color | -Z | --prefix | --workspace-root) expect=other ;;
+        -* | +*) ;;
+        *)
+            if [ -z "$command" ]; then
+                command=$argument
+            elif [ "$command" = run ] || [ "$command" = run-script ]; then
+                command="$command $argument"
+                break
+            else
+                break
+            fi
+            ;;
+    esac
+done
+
+case "$tree" in
+    /*) ;;
+    *) tree=$PWD/$tree ;;
+esac
+
+# The build cache is shared by the sessions, at the same path in each. When another session built there last, this
 # tree's files are made newer than what it built, so cargo builds them again rather than take the other's.
 fresh() {
-    case "$PWD/" in
+    [ -n "${POLYBIUS_SESSION:-}" ] && [ -n "${POLYBIUS_WORK:-}" ] || return 0
+    case "$tree/" in
         "$POLYBIUS_WORK"/*/*) ;;
         *) return 0 ;;
     esac
-    rest=${PWD#"$POLYBIUS_WORK"/}
-    tree=$POLYBIUS_WORK/${rest%%/*}
-    [ -d "$tree/target" ] || return 0
-    [ "$(cat "$tree/target/.polybius-session" 2>/dev/null)" = "$POLYBIUS_SESSION" ] && return 0
-    git -C "$tree" ls-files -z 2>/dev/null | xargs -0 -r touch -c -- 2>/dev/null
-    { printf '%s\n' "$POLYBIUS_SESSION" >"$tree/target/.polybius-session"; } 2>/dev/null
+    rest=${tree#"$POLYBIUS_WORK"/}
+    root=$POLYBIUS_WORK/${rest%%/*}
+    [ -d "$root/target" ] || return 0
+    [ "$(cat "$root/target/.polybius-session" 2>/dev/null)" = "$POLYBIUS_SESSION" ] && return 0
+    git -C "$root" ls-files -z 2>/dev/null | xargs -0 -r touch -c -- 2>/dev/null
+    { printf '%s\n' "$POLYBIUS_SESSION" >"$root/target/.polybius-session"; } 2>/dev/null
     return 0
 }
 
-case "${POLYBIUS_BUILD_SLOT:-}" in
-    # In the slot now (taken just below).
-    taken)
-        fresh
-        POLYBIUS_BUILD_SLOT=held exec "$name" "$@"
-        ;;
-    # Run by a build that holds the slot already.
-    ?*) exec "$name" "$@" ;;
+# What takes the slot.
+slotted=
+case "$name $command" in
+    "cargo build" | "cargo b" | "cargo check" | "cargo c" | "cargo clippy" | "cargo test" | "cargo t") slotted=1 ;;
+    "cargo doc" | "cargo d" | "cargo bench" | "cargo install") slotted=1 ;;
+    "trunk build") slotted=1 ;;
+    "npm install" | "npm i" | "npm ci" | "npm test" | "npm t") slotted=1 ;;
+    "npm run build" | "npm run check" | "npm run-script build" | "npm run-script check") slotted=1 ;;
 esac
-[ -n "${POLYBIUS_BUILD_LOCK:-}" ] || exec "$name" "$@"
 
-# Runs this program with these arguments in the slot.
-slot() {
-    POLYBIUS_BUILD_SLOT=taken flock "$POLYBIUS_BUILD_LOCK" "$0" "$@"
-}
-
-case "$name ${1:-}" in
-    "cargo run")
-        shift
-        built=
-        for argument in "$@"; do
-            [ "$argument" = -- ] && break
-            built="$built '$(printf '%s' "$argument" | sed "s/'/'\\\\''/g")'"
-        done
-        eval "slot build $built" || exit
-        exec cargo run "$@"
-        ;;
-    "trunk build") ;;
-    "trunk "*) exec trunk "$@" ;;
-    "npm start") exec npm "$@" ;;
-    "npm run" | "npm run-script")
-        case "${2:-}" in
-            dev | serve | start | preview | watch*) exec npm "$@" ;;
-        esac
-        ;;
-esac
-slot "$@"
+if [ "$name" != npm ]; then
+    fresh
+fi
+# Run by a build that holds the slot already, or not a build: as it is.
+if [ -z "$slotted" ] || [ -n "${POLYBIUS_BUILD_SLOT:-}" ] || [ -z "${POLYBIUS_BUILD_LOCK:-}" ]; then
+    exec "$real" "$@"
+fi
+# The lock is the slot's alone (`-o`: what the build leaves running does not keep it), waited for an hour at most.
+POLYBIUS_BUILD_SLOT=held flock -o -w 3600 -E 75 "$POLYBIUS_BUILD_LOCK" "$real" "$@"
+status=$?
+if [ "$status" = 75 ]; then
+    echo "$name: the build slot stayed taken by another build for an hour; try again later." >&2
+fi
+exit "$status"
