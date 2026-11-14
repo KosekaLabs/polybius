@@ -2,7 +2,8 @@
 //! online while some device of theirs was used in the last five minutes, away while Polybius is open but untouched,
 //! and offline once no connection of theirs is left (when they were last here is kept, in the database too). What a
 //! person does in a conversation (typing, recording, attaching a file) is told to its members as it starts and stops;
-//! the client renews it every few seconds, and it lapses on its own otherwise. An agent is thinking while a turn of its
+//! the client renews it every few seconds, and it lapses on its own otherwise (typing is read from their drafts,
+//! `drafts.rs`, and lapses four seconds after the last change). An agent is thinking while a turn of its
 //! runs anywhere, and its background tasks are counted. Everyone sees each party's status, never where they are.
 
 use std::{
@@ -130,13 +131,25 @@ impl Tracker {
     /// Someone began or renewed (`active`), or ended, something in a conversation; `audience` is who hears of it if it
     /// begins.
     pub fn activity(&mut self, activity: PlaceActivity, active: bool, audience: Arc<[Id]>, now: Timestamp) -> Changes {
+        self.activity_for(activity, active, audience, now, ACTIVITY_LASTS)
+    }
+
+    /// The same, for something that lasts `lasts` milliseconds unless renewed (typing, read from a draft's changes).
+    pub fn activity_for(
+        &mut self,
+        activity: PlaceActivity,
+        active: bool,
+        audience: Arc<[Id]>,
+        now: Timestamp,
+        lasts: i64,
+    ) -> Changes {
         let mut activities = Vec::new();
         if active {
             match self.doing.get_mut(&activity) {
-                Some(doing) => doing.until = now + ACTIVITY_LASTS,
+                Some(doing) => doing.until = now + lasts,
                 None => {
                     activities.push((activity, true, audience.clone()));
-                    self.doing.insert(activity, Doing { until: now + ACTIVITY_LASTS, audience });
+                    self.doing.insert(activity, Doing { until: now + lasts, audience });
                 }
             }
         } else if let Some(doing) = self.doing.remove(&activity) {

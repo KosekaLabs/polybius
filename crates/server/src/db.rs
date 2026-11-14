@@ -302,6 +302,22 @@ const MIGRATIONS: &[&str] = &[
         created_at INTEGER NOT NULL
     );
     ",
+    // 19: what each party is writing in each place (the conversation, and the thread in it: 0 for none), with its
+    // files' ids in order, so a draft survives a reload and a restart; and whether each person's drafts show live to
+    // the others (on unless they turn it off).
+    "
+    CREATE TABLE drafts (
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        channel_id INTEGER NOT NULL,
+        thread_root INTEGER NOT NULL DEFAULT 0,
+        body TEXT NOT NULL,
+        attachments TEXT NOT NULL DEFAULT '',
+        started_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (user_id, channel_id, thread_root)
+    );
+    ALTER TABLE users ADD COLUMN live_drafts INTEGER NOT NULL DEFAULT 1;
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:

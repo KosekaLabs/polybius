@@ -783,6 +783,8 @@ impl Store {
                     all.push(activity);
                 }
             }),
+            // (Drafts others write show from the next version of the client.)
+            Event::Draft(_) | Event::DraftEnded { .. } => {}
         }
     }
 }

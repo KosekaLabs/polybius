@@ -160,11 +160,58 @@ pub struct ActivitySignal {
     pub active: bool,
 }
 
-/// What `PATCH /api/me` takes: the name shown and the username, each changed only if given.
+/// What a party is writing in a place (a conversation, or a thread in it), kept on the server until it is sent or
+/// emptied. Its writer finds it again after a reload; the place's other members see it live while its writer shares
+/// their drafts (the default), as a faded bubble at the bottom.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Draft {
+    pub user_id: Id,
+    pub channel_id: Id,
+    #[serde(default)]
+    pub thread_root: Option<Id>,
+    /// The text, with one U+FFFC object character where each file sits.
+    pub body: String,
+    /// The files already uploaded for it, in the order of those characters.
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+    /// Whether its writer is recording a voice message there.
+    #[serde(default)]
+    pub recording: bool,
+    /// When it began: several drafts in a place show in that order.
+    pub started_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+/// A draft as its writer's client sends it over the live connection, as it changes (a few times a second at most):
+/// `{"draft": {…}}`. An empty draft, not recording, is gone.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftUpdate {
+    pub channel_id: Id,
+    #[serde(default)]
+    pub thread_root: Option<Id>,
+    #[serde(default)]
+    pub body: String,
+    /// The uploaded files' ids, in order.
+    #[serde(default)]
+    pub attachments: Vec<Id>,
+    #[serde(default)]
+    pub recording: bool,
+}
+
+/// What wraps a `DraftUpdate` on the live connection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftSignal {
+    pub draft: DraftUpdate,
+}
+
+/// What `PATCH /api/me` takes: the name shown, the username, and whether one's drafts show live, each changed only if
+/// given.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EditProfile {
     pub display_name: Option<String>,
     pub username: Option<String>,
+    #[serde(default)]
+    pub live_drafts: Option<bool>,
 }
 
 /// What `POST /api/me/password` takes.
@@ -421,6 +468,17 @@ pub struct Workspace {
     /// What people are doing now in the conversations the person is in.
     #[serde(default)]
     pub activities: Vec<PlaceActivity>,
+    /// The person's own drafts, and the drafts the others share live in the conversations the person is in, by when
+    /// they began.
+    #[serde(default)]
+    pub drafts: Vec<Draft>,
+    /// Whether the person's drafts show live to the others (else they see only that the person is typing).
+    #[serde(default = "yes")]
+    pub live_drafts: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// A thread: its first message and the replies, oldest first.
@@ -486,6 +544,16 @@ pub enum Event {
     Activity {
         activity: PlaceActivity,
         active: bool,
+    },
+    /// What someone writes in a place began or changed (sent to its other members, while they share it).
+    Draft(Draft),
+    /// A draft is gone: emptied, kept to its writer from now on, or sent (`posted`: the message it became).
+    DraftEnded {
+        user_id: Id,
+        channel_id: Id,
+        thread_root: Option<Id>,
+        #[serde(default)]
+        posted: Option<Id>,
     },
 }
 

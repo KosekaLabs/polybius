@@ -3,7 +3,8 @@
 //! reloads what it shows. A connection whose session ended (signed out, expired) closes within a minute. A client says
 //! whether its page is in front of its person (`visible` or `hidden`), so notifications go only to those who would not
 //! see the message otherwise, and when its person uses it (`active`) or starts or stops doing something in a
-//! conversation (an `ActivitySignal`), for who is here and what they are doing (`presence.rs`).
+//! conversation (an `ActivitySignal`), for who is here and what they are doing (`presence.rs`). It also sends what its
+//! person writes as it changes (a `DraftSignal`), for the drafts others see live (`drafts.rs`).
 
 use std::{
     collections::{HashMap, HashSet},
@@ -22,12 +23,13 @@ use axum::{
     response::Response,
 };
 use futures_util::{SinkExt, StreamExt};
-use polybius_protocol::{ActivitySignal, Event, Id, PlaceActivity};
+use polybius_protocol::{ActivitySignal, DraftSignal, Event, Id, PlaceActivity};
 use tokio::sync::broadcast;
 
 use crate::{
     AppState,
     auth::CurrentUser,
+    drafts::Drafts,
     presence::{Changes, Tracker},
 };
 
@@ -38,11 +40,12 @@ struct Envelope {
     event: Arc<Event>,
 }
 
-/// The server's broadcast of events, and who is here and what they are doing.
+/// The server's broadcast of events, who is here and what they are doing, and what they are writing.
 #[derive(Clone)]
 pub struct Live {
     tx: broadcast::Sender<Envelope>,
     tracker: Arc<Mutex<Tracker>>,
+    drafts: Arc<Mutex<Drafts>>,
     next_connection: Arc<AtomicU64>,
 }
 
@@ -51,7 +54,12 @@ const MEMBERS_KEPT: Duration = Duration::from_secs(30);
 
 impl Live {
     pub fn new() -> Self {
-        Self { tx: broadcast::channel(1024).0, tracker: Arc::default(), next_connection: Arc::default() }
+        Self {
+            tx: broadcast::channel(1024).0,
+            tracker: Arc::default(),
+            drafts: Arc::default(),
+            next_connection: Arc::default(),
+        }
     }
 
     /// The people with Polybius open and visible on some device.
@@ -63,6 +71,18 @@ impl Live {
     pub fn track<T>(&self, change: impl FnOnce(&mut Tracker) -> T) -> T {
         let mut tracker = self.tracker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         change(&mut tracker)
+    }
+
+    /// Reads or changes the drafts.
+    pub fn drafts<T>(&self, change: impl FnOnce(&mut Drafts) -> T) -> T {
+        let mut drafts = self.drafts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        change(&mut drafts)
+    }
+
+    /// Hears every event sent from now on, with its audience (for tests).
+    #[cfg(test)]
+    pub fn listen(&self) -> Listener {
+        Listener(self.tx.subscribe())
     }
 
     /// Tells what changed: a party's status to everyone, what someone does in a conversation to its members.
@@ -137,10 +157,17 @@ async fn forward(socket: WebSocket, mut events: broadcast::Receiver<Envelope>, m
                         "visible" => state.live.track(|tracker| tracker.visible(connection, true, now)),
                         "hidden" => state.live.track(|tracker| tracker.visible(connection, false, now)),
                         "active" => state.live.track(|tracker| tracker.used(connection, now)),
-                        other => match serde_json::from_str::<ActivitySignal>(other) {
-                            Ok(signal) => activity(&state, connection, me, signal, &mut members).await,
-                            Err(_) => Changes::default(),
-                        },
+                        other => {
+                            if let Ok(signal) = serde_json::from_str::<ActivitySignal>(other) {
+                                activity(&state, connection, me, signal, &mut members).await
+                            } else if let Ok(DraftSignal { draft }) = serde_json::from_str::<DraftSignal>(other) {
+                                let audience = members_of(&state, draft.channel_id, &mut members).await;
+                                crate::drafts::take(&state, connection, me, draft, audience).await;
+                                state.live.track(|tracker| tracker.used(connection, now))
+                            } else {
+                                Changes::default()
+                            }
+                        }
                     };
                     crate::presence::tell(&state, changes).await;
                 }
@@ -151,6 +178,7 @@ async fn forward(socket: WebSocket, mut events: broadcast::Receiver<Envelope>, m
     }
     let left = state.live.track(|tracker| tracker.disconnect(connection, crate::db::now()));
     crate::presence::tell(&state, left).await;
+    crate::drafts::disconnected(&state, me, connection);
     let _ = outgoing.close().await;
 }
 
@@ -173,12 +201,7 @@ async fn activity(
         Some((read, audience)) if read.elapsed() < MEMBERS_KEPT => audience.clone(),
         // (Ending something needs no audience: it goes to those who heard it begin.)
         _ if !signal.active => Arc::from(Vec::new()),
-        _ => {
-            let channel = crate::chat::channel_by_id(&state.db, signal.channel_id).await.ok().flatten();
-            let audience: Arc<[Id]> = channel.map(|c| c.members).unwrap_or_default().into();
-            members.insert(signal.channel_id, (Instant::now(), audience.clone()));
-            audience
-        }
+        _ => members_of(state, signal.channel_id, members).await,
     };
     if signal.active && !audience.contains(&me) {
         return Changes::default();
@@ -189,4 +212,33 @@ async fn activity(
         changes.extend(tracker.activity(activity, signal.active, audience, now));
         changes
     })
+}
+
+/// A conversation's members, as read in the last half a minute (kept in `members`), else read again.
+async fn members_of(state: &AppState, channel_id: Id, members: &mut HashMap<Id, (Instant, Arc<[Id]>)>) -> Arc<[Id]> {
+    if let Some((read, audience)) = members.get(&channel_id)
+        && read.elapsed() < MEMBERS_KEPT
+    {
+        return audience.clone();
+    }
+    let channel = crate::chat::channel_by_id(&state.db, channel_id).await.ok().flatten();
+    let audience: Arc<[Id]> = channel.map(|c| c.members).unwrap_or_default().into();
+    members.insert(channel_id, (Instant::now(), audience.clone()));
+    audience
+}
+
+/// Every event sent since it began listening, with its audience (for tests).
+#[cfg(test)]
+pub struct Listener(broadcast::Receiver<Envelope>);
+
+#[cfg(test)]
+impl Listener {
+    /// The events heard since last asked: each with who may receive it (`None`: everyone).
+    pub fn drain(&mut self) -> Vec<(Option<Vec<Id>>, Event)> {
+        let mut heard = Vec::new();
+        while let Ok(envelope) = self.0.try_recv() {
+            heard.push((envelope.audience.map(|a| a.to_vec()), (*envelope.event).clone()));
+        }
+        heard
+    }
 }

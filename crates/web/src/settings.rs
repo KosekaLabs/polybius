@@ -138,7 +138,11 @@ fn profile(store: Store) -> View {
     };
     let save = move |e: web_sys::SubmitEvent| {
         e.prevent_default();
-        let form = EditProfile { display_name: Some(display_name.get_clone()), username: Some(username.get_clone()) };
+        let form = EditProfile {
+            display_name: Some(display_name.get_clone()),
+            username: Some(username.get_clone()),
+            ..EditProfile::default()
+        };
         spawn_local(async move {
             match api::patch::<User>("/api/me", &form).await {
                 Ok(user) => {

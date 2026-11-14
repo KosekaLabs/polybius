@@ -15,6 +15,7 @@ mod comments;
 mod conflicts;
 mod db;
 mod deploy;
+mod drafts;
 mod edits;
 mod error;
 mod files;
@@ -371,6 +372,7 @@ pub async fn serve(data: PathBuf) -> Result<()> {
     backups::schedule(state.clone());
     agents::schedule(&state);
     presence::start(&state).await;
+    drafts::start(&state).await;
     cli::listen(state.clone());
     address::ensure_front(&state.db).await;
 
