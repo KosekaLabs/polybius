@@ -23,6 +23,7 @@ mod resolve;
 mod review;
 mod settings;
 mod store;
+mod terminal;
 mod time;
 mod ui;
 mod welcome;
