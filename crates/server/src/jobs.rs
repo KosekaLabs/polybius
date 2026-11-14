@@ -60,8 +60,13 @@ pub async fn session(db: &crate::db::Db, place: Place) -> Option<Session> {
     Some(Session { id: row.get(0).ok()?, seen: row.get(1).ok()?, seen_at: row.get(2).ok()? })
 }
 
-/// Keeps a place's session, read up to the message `seen` at the time `seen_at`.
+/// Keeps a place's session, read up to the message `seen` at the time `seen_at`. What the same session has read never
+/// goes back: a message sent in earlier may be kept after a later one.
 pub async fn keep(db: &crate::db::Db, place: Place, id: &str, seen: Id, seen_at: i64) {
+    let (seen, seen_at) = match session(db, place).await {
+        Some(kept) if kept.id == id && kept.seen > seen => (kept.seen, kept.seen_at),
+        _ => (seen, seen_at),
+    };
     let conn = db.conn().await;
     let kept = conn
         .execute(
@@ -536,5 +541,25 @@ mod tests {
         assert!(!stopped.never_began());
         let gone = run(Some(json!({ "is_error": true, "errors": ["No conversation found"] })), false);
         assert_eq!(gone.answer("3 hours").unwrap_err(), "Claude Code answered with an error: No conversation found");
+    }
+
+    #[tokio::test]
+    async fn what_a_session_read_never_goes_back() {
+        let folder = std::env::temp_dir().join(format!("polybius-keep-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let db = crate::db::Db::open(&folder.join("polybius.db").to_string_lossy()).await.unwrap();
+        let place = (3, Some(4));
+        keep(&db, place, "one", 10, 100).await;
+        keep(&db, place, "one", 8, 90).await;
+        let kept = session(&db, place).await.unwrap();
+        assert_eq!((kept.seen, kept.seen_at), (10, 100));
+        keep(&db, place, "one", 12, 120).await;
+        assert_eq!(session(&db, place).await.unwrap().seen, 12);
+        // A new session has read only what it was given.
+        keep(&db, place, "two", 9, 130).await;
+        let kept = session(&db, place).await.unwrap();
+        assert_eq!((kept.id.as_str(), kept.seen), ("two", 9));
+        drop(db);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }
