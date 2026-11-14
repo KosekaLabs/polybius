@@ -16,7 +16,9 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::{
-    api, markdown,
+    api,
+    highlight::{self, Lang},
+    markdown,
     store::{CodeView, Pane, Store},
     time,
     ui::icon,
@@ -921,6 +923,7 @@ fn file(store: Store, channel: Id, info: Signal<Load<RepositoryView>>, name: Str
         });
     }
     let markdown_file = is_markdown(&file_name);
+    let lang = Lang::from_path(&file_name);
     let toggle = if markdown_file {
         view! {
             div(class="segmented glass-chip") {
@@ -942,7 +945,7 @@ fn file(store: Store, channel: Id, info: Signal<Load<RepositoryView>>, name: Str
             let html = markdown::render_repo(&text, &markdown::RepoContext { channel_id: channel, rev: &rev, folder });
             view! { article(class="readme note-body", dangerously_set_inner_html=html, on:click=move |e| follow(store, e)) }
         }
-        Load::Ready(Content::Text(text)) => source(&text),
+        Load::Ready(Content::Text(text)) => source(&text, lang),
     };
     view! {
         div(class="space-y-1 px-1 pb-2 sm:px-1") {
@@ -955,14 +958,14 @@ fn file(store: Store, channel: Id, info: Signal<Load<RepositoryView>>, name: Str
     }
 }
 
-/// A text file with its line numbers.
-fn source(text: &str) -> View {
+/// A text file with its line numbers, highlighted in `lang` if it is known.
+fn source(text: &str, lang: Option<Lang>) -> View {
     let lines: Vec<&str> = text.lines().collect();
     if lines.len() > MAX_LINES {
         return view! { p(class="px-1 py-2 text-sm text-muted") { "This file is too long to show here: download it to read it." } };
     }
     let numbers = (1..=lines.len().max(1)).map(|n| n.to_string()).collect::<Vec<_>>().join("\n");
-    let code = escape(&lines.join("\n"));
+    let code = highlight::to_html(&lines.join("\n"), lang);
     view! {
         div(class="code-view") {
             pre(class="numbers", aria-hidden="true") { (numbers) }
@@ -1146,12 +1149,13 @@ pub(crate) fn file_change(change: FileChange) -> View {
     let open = create_signal(lines > 0 && lines <= 400);
     let has_patch = change.patch.is_some();
     let head = file_head(&change, open, has_patch, view! {});
-    let html = change.patch.as_deref().map(crate::review::patch_html).unwrap_or_default();
+    let (patch, path) = (change.patch, change.path);
     let body = move || {
         if !open.get() {
             return view! {};
         }
-        let html = html.clone();
+        // Highlighted when it opens.
+        let html = patch.as_deref().map(|patch| crate::review::patch_html(patch, &path)).unwrap_or_default();
         view! { div(class="diff", dangerously_set_inner_html=html) }
     };
     view! {

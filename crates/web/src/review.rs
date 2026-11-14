@@ -13,6 +13,7 @@ use wasm_bindgen_futures::spawn_local;
 use crate::{
     api,
     code::{escape, file_head, when},
+    highlight::{self, Highlighter, Lang},
     store::Store,
     ui::{avatar, icon},
 };
@@ -92,9 +93,43 @@ pub fn rows(patch: &str) -> Vec<Row> {
     rows
 }
 
-/// A row as HTML: its numbers before and after, then the line. A row that can be commented on carries its index, which
-/// a click on its numbers reads.
-pub fn row_html(index: usize, row: &Row, commentable: bool) -> String {
+/// Each row's line as HTML, highlighted in the language of the file at `path` if it is known. Each side of the changes
+/// is read on its own, so that what a line leaves open (a comment, a long string) carries to the next line of its side.
+pub fn cells(rows: &[Row], path: &str) -> Vec<String> {
+    let length: usize = rows.iter().map(|row| row.text.len()).sum();
+    let Some(lang) = Lang::from_path(path).filter(|_| length <= highlight::MAX_LENGTH) else {
+        return rows.iter().map(|row| escape(&row.text)).collect();
+    };
+    let (mut before, mut after) = (Highlighter::new(lang), Highlighter::new(lang));
+    let mut unused = String::new();
+    rows.iter()
+        .map(|row| {
+            // A line's first character says how it changed; the code follows.
+            let (mark, line) = row.text.split_at(usize::from(row.text.starts_with([' ', '+', '-'])));
+            let mut html = escape(mark);
+            match row.kind {
+                RowKind::Hunk => {
+                    // A hunk starts further on in the file, where nothing is known to be open.
+                    (before, after) = (Highlighter::new(lang), Highlighter::new(lang));
+                    return escape(&row.text);
+                }
+                RowKind::Note => return escape(&row.text),
+                RowKind::Added => after.line(line, &mut html),
+                RowKind::Removed => before.line(line, &mut html),
+                RowKind::Kept => {
+                    after.line(line, &mut html);
+                    unused.clear();
+                    before.line(line, &mut unused);
+                }
+            }
+            html
+        })
+        .collect()
+}
+
+/// A row as HTML: its numbers before and after, then its line (`cell`, as HTML). A row that can be commented on carries
+/// its index, which a click on its numbers reads.
+pub fn row_html(index: usize, row: &Row, commentable: bool, cell: &str) -> String {
     let class = match row.kind {
         RowKind::Hunk => "dl hunk",
         RowKind::Kept => "dl",
@@ -106,7 +141,7 @@ pub fn row_html(index: usize, row: &Row, commentable: bool) -> String {
     let spot = row.spot().filter(|_| commentable);
     let data = if spot.is_some() { format!(" data-i=\"{index}\"") } else { String::new() };
     // The number of the line a comment would be about opens the box from the keyboard too.
-    let cell = |side: Side, n: Option<i64>| match spot {
+    let number_cell = |side: Side, n: Option<i64>| match spot {
         Some((s, line)) if s == side => {
             let label = match side {
                 Side::New => format!("Comment on line {line}"),
@@ -117,33 +152,34 @@ pub fn row_html(index: usize, row: &Row, commentable: bool) -> String {
         _ => format!("<span>{}</span>", number(n)),
     };
     format!(
-        "<div class=\"{class}\"{data}>{}{}<span>{}</span></div>",
-        cell(Side::Old, row.old),
-        cell(Side::New, row.new),
-        escape(&row.text)
+        "<div class=\"{class}\"{data}>{}{}<span>{cell}</span></div>",
+        number_cell(Side::Old, row.old),
+        number_cell(Side::New, row.new)
     )
 }
 
-/// A patch as HTML rows (a commit's, where nothing is commented on).
-pub fn patch_html(patch: &str) -> String {
-    rows(patch).iter().enumerate().map(|(i, row)| row_html(i, row, false)).collect()
+/// A patch of the file at `path` as HTML rows (a commit's, where nothing is commented on).
+pub fn patch_html(patch: &str, path: &str) -> String {
+    let rows = rows(patch);
+    let cells = cells(&rows, path);
+    rows.iter().zip(&cells).enumerate().map(|(i, (row, cell))| row_html(i, row, false, cell)).collect()
 }
 
-/// The lines a comment quotes, as rows.
-fn quoted_rows(excerpt: &[PatchLine]) -> String {
-    excerpt
+/// The lines a comment quotes, of the file at `path`, as rows.
+fn quoted_rows(excerpt: &[PatchLine], path: &str) -> String {
+    let rows: Vec<Row> = excerpt
         .iter()
-        .enumerate()
-        .map(|(i, line)| {
+        .map(|line| {
             let (kind, mark) = match line.kind {
                 LineKind::Kept => (RowKind::Kept, ' '),
                 LineKind::Added => (RowKind::Added, '+'),
                 LineKind::Removed => (RowKind::Removed, '-'),
             };
-            let row = Row { kind, old: line.old, new: line.new, text: format!("{mark}{}", line.text) };
-            row_html(i, &row, false)
+            Row { kind, old: line.old, new: line.new, text: format!("{mark}{}", line.text) }
         })
-        .collect()
+        .collect();
+    let cells = cells(&rows, path);
+    rows.iter().zip(&cells).enumerate().map(|(i, (row, cell))| row_html(i, row, false, cell)).collect()
 }
 
 /// Where a comment is, in words: "line 12 of src/main.rs" (and "before the changes" for a line removed).
@@ -157,7 +193,7 @@ pub fn place_words(anchor: &LineAnchor) -> String {
 /// The lines a comment quotes, under the file and the line: in its thread, and among the comments on an earlier
 /// version. `open`, if given, makes the head a way to the line in the pull request's changes.
 pub fn quote(anchor: &LineAnchor, open: Option<Rc<dyn Fn()>>) -> View {
-    let html = quoted_rows(&anchor.excerpt);
+    let html = quoted_rows(&anchor.excerpt, &anchor.path);
     let path = anchor.path.clone();
     let place = place_words(anchor);
     let head = view! {
@@ -372,6 +408,8 @@ pub fn reviewed_change(review: Review, change: FileChange) -> View {
                 return view! {};
             }
             let (rows, path, old_path) = (rows.clone(), path.clone(), old_path.clone());
+            // Highlighted when the file opens.
+            let cells = Rc::new(cells(&rows, &path));
             let (on_click, on_key) = (on_click.clone(), on_key.clone());
             view! {
                 div(class="diff commentable", on:click=on_click, on:keydown=on_key) {
@@ -379,7 +417,7 @@ pub fn reviewed_change(review: Review, change: FileChange) -> View {
                         list=layout,
                         view=move |piece| match piece {
                             Piece::Rows(from, to) => {
-                                let html: String = (from..to).map(|i| row_html(i, &rows[i], true)).collect();
+                                let html: String = (from..to).map(|i| row_html(i, &rows[i], true, &cells[i])).collect();
                                 view! { div(dangerously_set_inner_html=html) }
                             }
                             Piece::Talk(row) => talk(review, path.clone(), old_path.clone(), rows[row].spot(), row, placed),
@@ -597,6 +635,20 @@ fn composer(review: Review, path: String, old_path: String, side: Side, line: i6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cells_are_highlighted_side_by_side() {
+        let found = rows("@@ -1,3 +1,3 @@\n /* a\n-<b> */\n+<c>\n d */ x\n");
+        let html = cells(&found, "src/lib.rs");
+        assert_eq!(html[0], "@@ -1,3 +1,3 @@");
+        assert_eq!(html[1], " <span class=\"hl-comment\">/* a</span>");
+        // The comment is closed in the version before, and goes on in the one after.
+        assert_eq!(html[2], "-<span class=\"hl-comment\">&lt;b&gt; */</span>");
+        assert_eq!(html[3], "+<span class=\"hl-comment\">&lt;c&gt;</span>");
+        assert_eq!(html[4], " <span class=\"hl-comment\">d */</span> x");
+        // A file in no language known stays plain, escaped.
+        assert_eq!(cells(&found, "notes.txt")[2], "-&lt;b&gt; */");
+    }
 
     #[test]
     fn rows_number_their_lines() {

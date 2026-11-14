@@ -2,9 +2,12 @@
 //! never run (in a repository's document, only its text and its relative images are kept, as GitHub-style READMEs are
 //! full of it); links keep only safe schemes; `@username` mentions of people in the workspace are marked; in notes,
 //! `[[wiki links]]` open other notes of the folder and relative images come from it; in a repository's document,
-//! relative links open in the repository and relative images come from it.
+//! relative links open in the repository and relative images come from it. A fenced code block whose language is known
+//! is highlighted.
 
-use pulldown_cmark::{CowStr, Event, LinkType, Options, Parser, Tag, TagEnd, TextMergeStream, html};
+use pulldown_cmark::{CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd, TextMergeStream, html};
+
+use crate::highlight::{self, Lang};
 
 /// Where a note lives, to resolve its links and images; `None` for a message.
 pub struct NoteContext<'a> {
@@ -360,6 +363,8 @@ fn render_in(source: &str, usernames: &[String], context: Context) -> String {
     let mut in_link = 0usize;
     // In a repository's document, an HTML block's lines, gathered to be read as one.
     let mut html_block: Option<String> = None;
+    // A fenced code block in a language known here: its code, gathered to be highlighted whole.
+    let mut code_block: Option<(Lang, String)> = None;
     for event in TextMergeStream::new(Parser::new_ext(source, options)) {
         match event {
             Event::Start(Tag::HtmlBlock) if repo.is_some() => html_block = Some(String::new()),
@@ -384,11 +389,29 @@ fn render_in(source: &str, usernames: &[String], context: Context) -> String {
             },
             Event::Start(Tag::CodeBlock(kind)) => {
                 in_code += 1;
-                events.push(Event::Start(Tag::CodeBlock(kind.into_static())));
+                match &kind {
+                    CodeBlockKind::Fenced(info) if let Some(lang) = Lang::from_tag(info) => {
+                        code_block = Some((lang, String::new()));
+                    }
+                    _ => events.push(Event::Start(Tag::CodeBlock(kind.into_static()))),
+                }
             }
             Event::End(TagEnd::CodeBlock) => {
                 in_code = in_code.saturating_sub(1);
-                events.push(Event::End(TagEnd::CodeBlock));
+                match code_block.take() {
+                    // Its spans are the highlighter's own, and every character of the code in them is escaped.
+                    Some((lang, code)) => events.push(Event::Html(CowStr::from(format!(
+                        "<pre><code class=\"language-{}\">{}</code></pre>\n",
+                        lang.name(),
+                        highlight::to_html(&code, Some(lang))
+                    )))),
+                    None => events.push(Event::End(TagEnd::CodeBlock)),
+                }
+            }
+            Event::Text(text) if code_block.is_some() => {
+                if let Some((_, code)) = code_block.as_mut() {
+                    code.push_str(&text);
+                }
             }
             Event::Text(text) if in_code == 0 && in_link == 0 => autolinks(&text, usernames, &mut events),
             Event::Text(text) if in_code == 0 => mentions(&text, usernames, &mut events),
@@ -464,6 +487,20 @@ mod tests {
         let html = render("<script>alert(1)</script> hi", &[], None);
         assert!(!html.contains("<script>"));
         assert!(html.contains("&lt;script&gt;"));
+    }
+
+    #[test]
+    fn code_blocks_are_highlighted_and_escaped() {
+        let html = render("```rust\nlet s = \"</code><script>alert(1)</script>\";\n```", &[], None);
+        assert!(html.starts_with(r#"<pre><code class="language-rust"><span class="hl-keyword">let</span>"#));
+        assert!(html.contains("&lt;/code&gt;&lt;script&gt;") && !html.contains("<script>"));
+        assert!(html.ends_with("</code></pre>\n"));
+        // An unknown language, or none, stays plain.
+        assert_eq!(
+            render("```nothing\n<b>\n```", &[], None),
+            "<pre><code class=\"language-nothing\">&lt;b&gt;\n</code></pre>\n"
+        );
+        assert_eq!(render("    let x;\n", &[], None), "<pre><code>let x;\n</code></pre>\n");
     }
 
     #[test]

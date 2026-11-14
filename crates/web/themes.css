@@ -2,7 +2,8 @@
  * Polybius's themes: four palettes (Mono, Clay, Heather, Tide), each in a light and a dark mode, chosen by the root's
  * `data-theme` and `data-mode`. Every colour of the interface is one of the tokens below, so a component written once
  * looks right in all eight. The base colours are bare RGB triplets ("r g b"): Tailwind and the scripts wrap them as
- * `rgb(var(--x) / alpha)`. The materials are whole colour, gradient or shadow values.
+ * `rgb(var(--x) / alpha)`. The materials are whole colour, gradient or shadow values. The code colours (`--code-…`)
+ * are highlighted code's, each readable on the palette's background and surface.
  *
  * Loaded as a plain stylesheet, before the Tailwind one (styles.css).
  */
@@ -150,6 +151,15 @@
 	--swatch-a: #ffffff;
 	--swatch-b: #0a0a0a;
 	--swatch-c: #9a9a9a;
+
+	--code-keyword: #7a3b52;
+	--code-string: #3f6a4c;
+	--code-comment: #6e6e6e;
+	--code-number: #8a5523;
+	--code-function: #2f5c86;
+	--code-type: #6a4a8c;
+	--code-property: #2e6a66;
+	--code-meta: #6b6257;
 }
 
 :root[data-theme="mono"][data-mode="dark"] {
@@ -192,6 +202,15 @@
 	--swatch-a: #0a0a0a;
 	--swatch-b: #f5f5f5;
 	--swatch-c: #5a5a5a;
+
+	--code-keyword: #e0a8bd;
+	--code-string: #a4c8ac;
+	--code-comment: #8c8c8c;
+	--code-number: #e2b98d;
+	--code-function: #a5c3e2;
+	--code-type: #c9b3e4;
+	--code-property: #9fcdc7;
+	--code-meta: #c2b6a6;
 }
 
 /* ------------------------------------------------------------------------------------------------------------------
@@ -238,6 +257,15 @@
 	--swatch-a: #f0a36b;
 	--swatch-b: #c4683f;
 	--swatch-c: #f5c79b;
+
+	--code-keyword: #a24a27;
+	--code-string: #50702a;
+	--code-comment: #756759;
+	--code-number: #8d5710;
+	--code-function: #3a6891;
+	--code-type: #8a4a6e;
+	--code-property: #3e6b6b;
+	--code-meta: #6c5a96;
 }
 
 :root[data-theme="clay"][data-mode="dark"] {
@@ -280,6 +308,15 @@
 	--swatch-a: #e0a07c;
 	--swatch-b: #3a2c24;
 	--swatch-c: #c7939c;
+
+	--code-keyword: #e7a07c;
+	--code-string: #b8c98a;
+	--code-comment: #9a8c7e;
+	--code-number: #e6bc72;
+	--code-function: #9fbad4;
+	--code-type: #dba6c2;
+	--code-property: #93c7c0;
+	--code-meta: #c2b0e2;
 }
 
 /* ------------------------------------------------------------------------------------------------------------------
@@ -326,6 +363,15 @@
 	--swatch-a: #c9a5d6;
 	--swatch-b: #8e5f8c;
 	--swatch-c: #e7b3c0;
+
+	--code-keyword: #7e477c;
+	--code-string: #486e43;
+	--code-comment: #726271;
+	--code-number: #9d4c45;
+	--code-function: #3f6994;
+	--code-type: #2b6e69;
+	--code-property: #735836;
+	--code-meta: #5d6680;
 }
 
 :root[data-theme="heather"][data-mode="dark"] {
@@ -368,6 +414,15 @@
 	--swatch-a: #c79ec1;
 	--swatch-b: #362835;
 	--swatch-c: #c98f8b;
+
+	--code-keyword: #d8aad4;
+	--code-string: #aacb9f;
+	--code-comment: #998a98;
+	--code-number: #eba59c;
+	--code-function: #9fbad4;
+	--code-type: #8fcbc2;
+	--code-property: #dabd9c;
+	--code-meta: #b4bcd2;
 }
 
 /* ------------------------------------------------------------------------------------------------------------------
@@ -414,6 +469,15 @@
 	--swatch-a: #9cc0d9;
 	--swatch-b: #4d7898;
 	--swatch-c: #e3cdb2;
+
+	--code-keyword: #31608a;
+	--code-string: #4b6f36;
+	--code-comment: #606b72;
+	--code-number: #9a512c;
+	--code-function: #2a6a6e;
+	--code-type: #7a538e;
+	--code-property: #8b4b66;
+	--code-meta: #7e5e1f;
 }
 
 :root[data-theme="tide"][data-mode="dark"] {
@@ -456,6 +520,15 @@
 	--swatch-a: #8db4d0;
 	--swatch-b: #202e39;
 	--swatch-c: #c9a382;
+
+	--code-keyword: #93bfde;
+	--code-string: #b4cd94;
+	--code-comment: #87949b;
+	--code-number: #e3a582;
+	--code-function: #8cd0cb;
+	--code-type: #c8aae2;
+	--code-property: #e5a9c2;
+	--code-meta: #e3c487;
 }
 
 /* ------------------------------------------------------------------------------------------------------------------
