@@ -261,6 +261,11 @@ pub fn any() -> bool {
     !running().is_empty()
 }
 
+/// Every piece of work under way, waiting ones included, as their members see them.
+pub fn snapshot() -> Vec<AgentJob> {
+    running().iter().map(|r| r.job.clone()).collect()
+}
+
 /// `GET /api/agent/jobs`: the pieces of work under way in the conversations one is in.
 pub async fn list(CurrentUser(me): CurrentUser) -> Json<Vec<AgentJob>> {
     Json(running().iter().filter(|r| r.audience.contains(&me.id)).map(|r| r.job.clone()).collect())

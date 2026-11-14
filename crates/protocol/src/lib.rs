@@ -69,6 +69,97 @@ pub struct User {
     pub avatar: Option<i64>,
 }
 
+impl User {
+    /// Their role in the workspace.
+    pub fn role(&self) -> Role {
+        if self.is_agent {
+            Role::Agent
+        } else if self.is_admin {
+            Role::Admin
+        } else {
+            Role::Member
+        }
+    }
+}
+
+/// What a party (a person or an agent in the workspace) is: its one admin, an agent, or a member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Admin,
+    Agent,
+    Member,
+}
+
+impl Role {
+    /// The word shown beside a party's name.
+    pub fn label(self) -> &'static str {
+        match self {
+            Role::Admin => "admin",
+            Role::Agent => "agent",
+            Role::Member => "member",
+        }
+    }
+}
+
+/// Whether a person has Polybius open: on some device and in use (`online`), open but idle for a while (`away`), or
+/// not open anywhere (`offline`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Presence {
+    Online,
+    Away,
+    #[default]
+    Offline,
+}
+
+/// What a person is doing in a conversation: writing a message, recording a voice message, or sending a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Activity {
+    Typing,
+    Attaching,
+    Recording,
+}
+
+/// A party as everyone sees them, wherever they are: whether they are here (and when they were last), what they are
+/// doing now (never where), and for an agent, whether a turn of its runs and how many of its subagents run.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartyStatus {
+    pub user_id: Id,
+    pub presence: Presence,
+    /// The last time they were here, once they have been.
+    #[serde(default)]
+    pub last_seen: Option<Timestamp>,
+    #[serde(default)]
+    pub activity: Option<Activity>,
+    #[serde(default)]
+    pub thinking: bool,
+    #[serde(default)]
+    pub subagents: u32,
+}
+
+/// What a person is doing in a conversation (or a thread in it), as the others there see it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PlaceActivity {
+    pub channel_id: Id,
+    pub thread_root: Option<Id>,
+    pub user_id: Id,
+    pub activity: Activity,
+}
+
+/// What a client says over its live connection when its person starts or stops doing something in a conversation (it
+/// renews what goes on every few seconds; the server lets it lapse otherwise). The client also sends the bare words
+/// `visible` and `hidden` when its page shows or hides, and `active` when its person uses it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivitySignal {
+    pub channel_id: Id,
+    #[serde(default)]
+    pub thread_root: Option<Id>,
+    pub activity: Activity,
+    pub active: bool,
+}
+
 /// What `PATCH /api/me` takes: the name shown and the username, each changed only if given.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EditProfile {
@@ -324,6 +415,12 @@ pub struct Workspace {
     /// Whether the person has a terminal on the server: the admin, when the server has them on (`POLYBIUS_TERMINAL=1`).
     #[serde(default)]
     pub terminal: bool,
+    /// Every party's status, as it is now.
+    #[serde(default)]
+    pub statuses: Vec<PartyStatus>,
+    /// What people are doing now in the conversations the person is in.
+    #[serde(default)]
+    pub activities: Vec<PlaceActivity>,
 }
 
 /// A thread: its first message and the replies, oldest first.
@@ -382,6 +479,13 @@ pub enum Event {
         path: String,
         #[serde(default)]
         content: bool,
+    },
+    /// A party's status changed (sent to everyone).
+    PartyStatus(PartyStatus),
+    /// Someone started (`active`) or stopped doing something in a conversation (sent to its members).
+    Activity {
+        activity: PlaceActivity,
+        active: bool,
     },
 }
 

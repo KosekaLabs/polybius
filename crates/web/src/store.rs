@@ -10,8 +10,8 @@ use std::{
 
 use gloo_timers::future::TimeoutFuture;
 use polybius_protocol::{
-    AgentJob, Attachment, Channel, ChannelKind, ConflictFile, Entry, Event, Id, Message, Resolved, Side, Space, Thread, User,
-    Workspace,
+    AgentJob, Attachment, Channel, ChannelKind, ConflictFile, Entry, Event, Id, Message, PartyStatus, PlaceActivity, Resolved,
+    Side, Space, Thread, User, Workspace,
 };
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -233,6 +233,10 @@ pub struct Store {
     pub live_generation: Signal<u32>,
     /// Whether the person has a terminal on the server (the admin, when the server has them on).
     pub terminal: Signal<bool>,
+    /// Each party's status: whether they are here, what they are doing (never where), an agent's work.
+    pub statuses: Signal<HashMap<Id, PartyStatus>>,
+    /// What people are doing now in the conversations the person is in.
+    pub activities: Signal<Vec<PlaceActivity>>,
 }
 
 const PAGE: usize = 50;
@@ -303,6 +307,8 @@ impl Store {
             thinking: create_signal(Vec::new()),
             jobs: create_signal(Vec::new()),
             terminal: create_signal(false),
+            statuses: create_signal(HashMap::new()),
+            activities: create_signal(Vec::new()),
         }
     }
 
@@ -402,6 +408,8 @@ impl Store {
         crate::appearance::apply_font(&workspace.space);
         self.space.set(workspace.space);
         self.terminal.set(workspace.terminal);
+        self.statuses.set(workspace.statuses.into_iter().map(|s| (s.user_id, s)).collect());
+        self.activities.set(workspace.activities);
         self.mark_unread_from_seen();
         if !initial && let Some(id) = self.current.get_untracked().filter(|id| self.channel(*id).is_some()) {
             self.refresh_conversation(id);
@@ -795,6 +803,15 @@ impl Store {
                 crate::appearance::apply_font(&space);
                 self.space.set(space);
             }
+            Event::PartyStatus(status) => self.statuses.update(|all| {
+                all.insert(status.user_id, status);
+            }),
+            Event::Activity { activity, active } => self.activities.update(|all| {
+                all.retain(|a| *a != activity);
+                if active {
+                    all.push(activity);
+                }
+            }),
         }
     }
 }

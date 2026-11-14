@@ -2,7 +2,8 @@
 //! forwards the events meant for its person. A client that falls too far behind is disconnected; it reconnects and
 //! reloads what it shows. A connection whose session ended (signed out, expired) closes within a minute. A client says
 //! whether its page is in front of its person (`visible` or `hidden`), so notifications go only to those who would not
-//! see the message otherwise.
+//! see the message otherwise, and when its person uses it (`active`) or starts or stops doing something in a
+//! conversation (an `ActivitySignal`), for who is here and what they are doing (`presence.rs`).
 
 use std::{
     collections::{HashMap, HashSet},
@@ -10,6 +11,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -20,10 +22,14 @@ use axum::{
     response::Response,
 };
 use futures_util::{SinkExt, StreamExt};
-use polybius_protocol::{Event, Id};
+use polybius_protocol::{ActivitySignal, Event, Id, PlaceActivity};
 use tokio::sync::broadcast;
 
-use crate::{AppState, auth::CurrentUser};
+use crate::{
+    AppState,
+    auth::CurrentUser,
+    presence::{Changes, Tracker},
+};
 
 /// An event and who may receive it (`None`: everyone signed in).
 #[derive(Clone)]
@@ -32,34 +38,40 @@ struct Envelope {
     event: Arc<Event>,
 }
 
-/// The server's broadcast of events, and who has Polybius open in front of them.
+/// The server's broadcast of events, and who is here and what they are doing.
 #[derive(Clone)]
 pub struct Live {
     tx: broadcast::Sender<Envelope>,
-    /// Each open connection: its person, and whether its page is visible.
-    presence: Arc<Mutex<HashMap<u64, (Id, bool)>>>,
+    tracker: Arc<Mutex<Tracker>>,
     next_connection: Arc<AtomicU64>,
 }
 
+/// How long a connection trusts what it read of a conversation's members, before it reads them again.
+const MEMBERS_KEPT: Duration = Duration::from_secs(30);
+
 impl Live {
     pub fn new() -> Self {
-        Self { tx: broadcast::channel(1024).0, presence: Arc::default(), next_connection: Arc::default() }
+        Self { tx: broadcast::channel(1024).0, tracker: Arc::default(), next_connection: Arc::default() }
     }
 
     /// The people with Polybius open and visible on some device.
     pub fn present(&self) -> HashSet<Id> {
-        self.presence
-            .lock()
-            .map(|p| p.values().filter(|(_, visible)| *visible).map(|(id, _)| *id).collect())
-            .unwrap_or_default()
+        self.track(|tracker| tracker.present())
     }
 
-    fn set_presence(&self, connection: u64, entry: Option<(Id, bool)>) {
-        if let Ok(mut presence) = self.presence.lock() {
-            match entry {
-                Some(entry) => presence.insert(connection, entry),
-                None => presence.remove(&connection),
-            };
+    /// Reads or changes who is here and what they are doing.
+    pub fn track<T>(&self, change: impl FnOnce(&mut Tracker) -> T) -> T {
+        let mut tracker = self.tracker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        change(&mut tracker)
+    }
+
+    /// Tells what changed: a party's status to everyone, what someone does in a conversation to its members.
+    pub fn tell(&self, changes: &Changes) {
+        for status in &changes.statuses {
+            self.send_all(Event::PartyStatus(status.clone()));
+        }
+        for (activity, active, audience) in &changes.activities {
+            self.send(Some(audience.to_vec()), Event::Activity { activity: *activity, active: *active });
         }
     }
 
@@ -91,7 +103,9 @@ async fn forward(socket: WebSocket, mut events: broadcast::Receiver<Envelope>, m
     let (mut outgoing, mut incoming) = socket.split();
     // A page that just connected is in front of its person until it says otherwise.
     let connection = state.live.next_connection.fetch_add(1, Ordering::Relaxed);
-    state.live.set_presence(connection, Some((me, true)));
+    let joined = state.live.track(|tracker| tracker.connect(connection, me, crate::db::now()));
+    crate::presence::tell(&state, joined).await;
+    let mut members: HashMap<Id, (Instant, Arc<[Id]>)> = HashMap::new();
     let mut check = tokio::time::interval(std::time::Duration::from_secs(60));
     check.tick().await; // the first tick is immediate; the session was just checked
     loop {
@@ -115,17 +129,64 @@ async fn forward(socket: WebSocket, mut events: broadcast::Receiver<Envelope>, m
                 Err(_) => break,
             },
             message = incoming.next() => match message {
-                // The client says whether its page is visible; axum answers pings. It closes, or the connection drops.
-                Some(Ok(WsMessage::Text(text))) => match text.as_str() {
-                    "visible" => state.live.set_presence(connection, Some((me, true))),
-                    "hidden" => state.live.set_presence(connection, Some((me, false))),
-                    _ => {}
-                },
+                // The client says whether its page is visible, when its person uses it, and what they start or stop
+                // doing; axum answers pings. It closes, or the connection drops.
+                Some(Ok(WsMessage::Text(text))) => {
+                    let now = crate::db::now();
+                    let changes = match text.as_str() {
+                        "visible" => state.live.track(|tracker| tracker.visible(connection, true, now)),
+                        "hidden" => state.live.track(|tracker| tracker.visible(connection, false, now)),
+                        "active" => state.live.track(|tracker| tracker.used(connection, now)),
+                        other => match serde_json::from_str::<ActivitySignal>(other) {
+                            Ok(signal) => activity(&state, connection, me, signal, &mut members).await,
+                            Err(_) => Changes::default(),
+                        },
+                    };
+                    crate::presence::tell(&state, changes).await;
+                }
                 Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => break,
                 Some(Ok(_)) => {}
             },
         }
     }
-    state.live.set_presence(connection, None);
+    let left = state.live.track(|tracker| tracker.disconnect(connection, crate::db::now()));
+    crate::presence::tell(&state, left).await;
     let _ = outgoing.close().await;
+}
+
+/// What a person starts or stops doing in a conversation, which counts as using Polybius. It is told to the
+/// conversation's members, if the person is one of them (read again every half a minute, kept in `members` meanwhile).
+async fn activity(
+    state: &AppState,
+    connection: u64,
+    me: Id,
+    signal: ActivitySignal,
+    members: &mut HashMap<Id, (Instant, Arc<[Id]>)>,
+) -> Changes {
+    let activity = PlaceActivity {
+        channel_id: signal.channel_id,
+        thread_root: signal.thread_root,
+        user_id: me,
+        activity: signal.activity,
+    };
+    let audience = match members.get(&signal.channel_id) {
+        Some((read, audience)) if read.elapsed() < MEMBERS_KEPT => audience.clone(),
+        // (Ending something needs no audience: it goes to those who heard it begin.)
+        _ if !signal.active => Arc::from(Vec::new()),
+        _ => {
+            let channel = crate::chat::channel_by_id(&state.db, signal.channel_id).await.ok().flatten();
+            let audience: Arc<[Id]> = channel.map(|c| c.members).unwrap_or_default().into();
+            members.insert(signal.channel_id, (Instant::now(), audience.clone()));
+            audience
+        }
+    };
+    if signal.active && !audience.contains(&me) {
+        return Changes::default();
+    }
+    let now = crate::db::now();
+    state.live.track(|tracker| {
+        let mut changes = tracker.used(connection, now);
+        changes.extend(tracker.activity(activity, signal.active, audience, now));
+        changes
+    })
 }

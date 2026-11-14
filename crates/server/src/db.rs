@@ -287,6 +287,10 @@ const MIGRATIONS: &[&str] = &[
         created_at INTEGER NOT NULL
     );
     ",
+    // 17: when each person was last here (their last use of Polybius before they left).
+    "
+    ALTER TABLE users ADD COLUMN last_seen INTEGER;
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:

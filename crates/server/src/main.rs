@@ -23,6 +23,7 @@ mod inbox;
 mod instructions;
 mod jobs;
 mod live;
+mod presence;
 mod profile;
 mod pulls;
 mod push;
@@ -368,6 +369,7 @@ pub async fn serve(data: PathBuf) -> Result<()> {
     approvals::expire_left(&state).await;
     backups::schedule(state.clone());
     agents::schedule(&state);
+    presence::start(&state).await;
     cli::listen(state.clone());
     address::ensure_front(&state.db).await;
 
