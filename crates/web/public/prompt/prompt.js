@@ -1,15 +1,20 @@
 // The message box: a self-contained editor for writing a message, which the composer (composer.rs) mounts into an empty
 // element. Markdown is styled as it is typed while every character stays where it was written, so what is sent is what
 // is shown. Files sit inside the text as small pills, one character each. A + menu offers a file or a recording, and a
-// round button sends.
+// round button sends. An @ starting a word lists the parties who may be mentioned, narrowed as the word grows.
 //
 //   const box = window.polybiusPrompt.mount(host, {placeholder, labels, initial, onSubmit, onChange, onAttach, onFiles,
 //                                                  onRecord})
 //   box.insertFile(file)  box.updateFile(key, patch)  box.removeFile(key)  box.getContent()  box.setContent(content)
-//   box.clear()  box.focus()  box.setRecording({state, label})  box.setDisabled(flag)  box.destroy()
+//   box.clear()  box.focus()  box.setRecording({state, label})  box.setDisabled(flag)  box.setParties(parties)
+//   box.destroy()
 //
 // Content is {text, files}: the text holds one U+FFFC OBJECT REPLACEMENT CHARACTER where each file sits, and `files`
 // lists the files' descriptions ({key, name, mime, size, kind, url, pending, …}) in the order of those characters.
+//
+// Parties are [{username, name, role, picture, initials, tone, agent}]: the handle a mention writes, the name shown,
+// the role in small text, and the face (the picture's address; else an agent's star; else the initials on gradient
+// `tone`, 0 to 2). Choosing one, by click, tap, Enter or Tab, writes `@username` and a space in place of the word.
 //
 // How it works: the browser types and deletes plain text in the editor itself, which keeps input methods, spelling and
 // phone keyboards working; after each change the box reads the text back, works out how it should look and replaces
@@ -22,7 +27,15 @@ const ICONS = new URL("../icons/solar/linear/", import.meta.url).href
 
 window.polybiusPrompt = {mount}
 
-const DEFAULT_LABELS = {more: "Add", attach: "File", record: "Record", send: "Send", pause: "Pause", resume: "Resume"}
+const DEFAULT_LABELS = {
+	more: "Add",
+	attach: "File",
+	record: "Record",
+	send: "Send",
+	pause: "Pause",
+	resume: "Resume",
+	parties: "Mention",
+}
 
 // Where a chip keeps the description of its file.
 const FILE = Symbol("file")
@@ -77,6 +90,7 @@ function whenStyled(callback) {
 let clipboard = null
 
 const boxes = new Set()
+let boxesMounted = 0 // numbers each box's list of parties, for the ids it needs
 let linksLive = false
 
 function setLinksLive(live) {
@@ -476,6 +490,73 @@ function domPrint(parent) {
 }
 
 // ====================================================================================================================
+// Mentions: who is offered when an @ starts a word, best matches first.
+// ====================================================================================================================
+
+// What a handle is made of, and what may not stand just before its @ (as for the mentions marked in the text).
+const HANDLE_CHAR = /[\p{L}\p{N}_.-]/u
+const BEFORE_MENTION = /[\p{L}\p{N}_@]/u
+const MENTION_ROWS = 8
+const collator = new Intl.Collator(undefined, {sensitivity: "base"})
+
+// Text as it is matched: lowercase, without accents.
+const fold = (text) =>
+	String(text ?? "")
+		.normalize("NFD")
+		.replace(/\p{M}/gu, "")
+		.toLowerCase()
+
+// A party as the host gave it, made consistent, with what matching reads ready.
+function prepareParty(given) {
+	const username = given.username
+	const name = typeof given.name === "string" && given.name.trim() ? given.name : username
+	const folded = fold(name)
+	return {
+		party: {...given, username, name},
+		handle: fold(username),
+		name: folded,
+		words: folded.split(/[^\p{L}\p{N}]+/u).filter(Boolean),
+	}
+}
+
+// The parties for what is written after the @: those whose handle, name or a word of whose name starts with it, then
+// those it is found inside; alphabetical among equals; at most MENTION_ROWS.
+function rankParties(prepared, query) {
+	const wanted = fold(query)
+	const found = []
+	for (const entry of prepared) {
+		if (
+			!wanted ||
+			entry.handle.startsWith(wanted) ||
+			entry.name.startsWith(wanted) ||
+			entry.words.some((word) => word.startsWith(wanted))
+		)
+			found.push({rank: 0, entry})
+		else if (entry.handle.includes(wanted) || entry.name.includes(wanted)) found.push({rank: 1, entry})
+	}
+	found.sort(
+		(a, b) =>
+			a.rank - b.rank ||
+			collator.compare(a.entry.party.name, b.entry.party.name) ||
+			collator.compare(a.entry.party.username, b.entry.party.username)
+	)
+	return found.slice(0, MENTION_ROWS).map((item) => item.entry.party)
+}
+
+// Whether the character at `offset` is code: in a code block (or on its fences), or in a code span on its line (an odd
+// number of backticks before it there, even one not closed yet).
+function inCode(text, offset) {
+	const kind = classify(text.slice(0, offset).split("\n")).pop()
+	if (kind === "open" || kind === "code" || kind === "close") return true
+	let ticks = 0
+	for (let i = text.lastIndexOf("\n", offset - 1) + 1; i < offset; i++) {
+		if (text[i] === "\\" && ESCAPABLE.includes(text[i + 1] ?? "\0")) i++
+		else if (text[i] === "`") ticks++
+	}
+	return ticks % 2 === 1
+}
+
+// ====================================================================================================================
 // Small pieces of DOM.
 // ====================================================================================================================
 
@@ -650,6 +731,7 @@ function mount(host, options) {
 	const menu = element("div", "pbx-menu")
 	const attachItem = menuItem(labels.attach, "document")
 	const recordItem = menuItem(labels.record, "microphone")
+	const mentions = element("div", "pbx-mentions")
 
 	placeholder.textContent = placeholderText
 	for (const decoration of [placeholder, bandTop, bandBottom, caret]) decoration.setAttribute("aria-hidden", "true")
@@ -662,6 +744,10 @@ function mount(host, options) {
 	menu.setAttribute("role", "menu")
 	menu.hidden = true
 	menu.append(attachItem, recordItem)
+	mentions.id = `pbx-parties-${++boxesMounted}`
+	mentions.setAttribute("role", "listbox")
+	mentions.setAttribute("aria-label", labels.parties)
+	mentions.hidden = true
 
 	editor.contentEditable = EDITABLE
 	editor.setAttribute("role", "textbox")
@@ -670,9 +756,10 @@ function mount(host, options) {
 	editor.setAttribute("aria-placeholder", placeholderText)
 	editor.setAttribute("autocapitalize", "sentences")
 	editor.setAttribute("enterkeyhint", isTouch() ? "enter" : "send")
+	editor.setAttribute("aria-autocomplete", "list")
 	editor.spellcheck = true
 
-	root.append(glass, editor, placeholder, bandTop, bandBottom, caret, more, recording, send, menu)
+	root.append(glass, editor, placeholder, bandTop, bandBottom, caret, more, recording, send, menu, mentions)
 
 	// ---- State -----------------------------------------------------------------------------------------------------
 
@@ -695,6 +782,11 @@ function mount(host, options) {
 	let lastPointer = "mouse"
 	let chipCache = new Map()
 	let destroyed = false
+	let parties = [] // who may be mentioned, ready for matching (prepareParty)
+	let mention = null // the mention being written while its list shows: {start, end, query}, start at its @
+	let offered = [] // the parties the list shows
+	let chosen = 0 // the row selected in it
+	let dismissed = -1 // where the @ is whose list Escape closed, so it stays closed while the caret is in that word
 
 	let caretFrame = 0
 	let caretFollow = false
@@ -1170,6 +1262,7 @@ function mount(host, options) {
 
 	function openMenu() {
 		if (disabled || menuOpen) return
+		hideMentions()
 		menuOpen = true
 		menu.hidden = false
 		root.setAttribute("data-menu", "")
@@ -1204,6 +1297,152 @@ function mount(host, options) {
 		event.preventDefault()
 		const next = event.key === "ArrowDown" ? (index + 1) % items.length : (index - 1 + items.length) % items.length
 		items[index < 0 ? (event.key === "ArrowDown" ? 0 : items.length - 1) : next].focus()
+	}
+
+	// ---- Mentions: the list of parties over the box ----------------------------------------------------------------
+
+	// The mention the caret is writing, if any: an @ starting a word (not in an address like a@b, nor in code), then
+	// a handle's characters up to the caret. {start, end, query}: from the @ to the end of the word, and what is written
+	// between the @ and the caret.
+	function mentionAtCaret() {
+		if (disabled || lifting || !focused()) return null
+		const state = scan()
+		const range = readSelection(state)
+		if (!range || range.start !== range.end) return null
+		const text = state.text
+		const caret = range.end
+		let from = caret
+		while (from > 0 && HANDLE_CHAR.test(text[from - 1])) from--
+		const at = from - 1
+		if (at < 0 || text[at] !== "@" || (at > 0 && BEFORE_MENTION.test(text[at - 1])) || inCode(text, at)) return null
+		let end = caret
+		while (end < text.length && HANDLE_CHAR.test(text[end])) end++
+		return {start: at, end, query: text.slice(from, caret)}
+	}
+
+	// Shows, narrows or hides the list as the text and the caret change. Only typing opens it (the caret put into a
+	// mention already written leaves it closed); moving the caret out of the word, or a word nobody matches, closes it.
+	function updateMentions(typed) {
+		if (destroyed) return
+		if (menuOpen) return hideMentions()
+		const found = mentionAtCaret()
+		if (!found) {
+			dismissed = -1
+			return hideMentions()
+		}
+		if (found.start === dismissed || (mentions.hidden && !typed)) return hideMentions()
+		const list = rankParties(parties, found.query)
+		if (!list.length) return hideMentions()
+		const same =
+			!mentions.hidden &&
+			mention?.start === found.start &&
+			list.length === offered.length &&
+			list.every((party, index) => party === offered[index])
+		mention = found
+		if (!same) {
+			offered = list
+			chosen = 0
+			mentions.replaceChildren(...list.map(partyRow))
+			mentions.scrollTop = 0
+		}
+		if (mentions.hidden) {
+			mentions.hidden = false
+			root.setAttribute("data-mentions", "")
+			editor.setAttribute("aria-controls", mentions.id)
+		}
+		placeMentions()
+		markChosen(true)
+	}
+
+	function hideMentions() {
+		mention = null
+		if (mentions.hidden) return
+		mentions.hidden = true
+		mentions.replaceChildren()
+		offered = []
+		root.removeAttribute("data-mentions")
+		editor.removeAttribute("aria-controls")
+		editor.removeAttribute("aria-activedescendant")
+	}
+
+	// A row of the list: the party's face, name, handle and role.
+	function partyRow(party, index) {
+		const row = element("div", "pbx-party")
+		row.id = `${mentions.id}-${index}`
+		row.dataset.index = String(index)
+		row.setAttribute("role", "option")
+		const face = element("span", "pbx-face")
+		face.setAttribute("aria-hidden", "true")
+		if (typeof party.picture === "string" && party.picture) {
+			const picture = element("img")
+			picture.alt = ""
+			picture.draggable = false
+			picture.src = party.picture
+			face.append(picture)
+		} else if (party.agent) {
+			face.setAttribute("data-agent", "")
+			face.append(icon("stars-minimalistic"))
+		} else {
+			face.dataset.tone = String(clamp(Math.trunc(Number(party.tone) || 0), 0, 2))
+			face.textContent = typeof party.initials === "string" && party.initials ? party.initials : "?"
+		}
+		const who = element("span", "pbx-party-who")
+		const name = element("span", "pbx-party-name")
+		name.textContent = party.name
+		const handle = element("span", "pbx-party-handle")
+		handle.textContent = `@${party.username}`
+		who.append(name, handle)
+		row.append(face, who)
+		if (typeof party.role === "string" && party.role) {
+			const role = element("span", "pbx-party-role")
+			role.textContent = party.role
+			row.append(role)
+		}
+		return row
+	}
+
+	// Marks the row selected (and, if `reveal`, scrolls the list so it is in full view).
+	function markChosen(reveal) {
+		const rows = mentions.children
+		for (let index = 0; index < rows.length; index++) rows[index].setAttribute("aria-selected", String(index === chosen))
+		const row = rows[chosen]
+		if (!row) return
+		editor.setAttribute("aria-activedescendant", row.id)
+		if (!reveal) return
+		const edge = parseFloat(getComputedStyle(mentions).paddingTop) || 0
+		const top = row.offsetTop - edge
+		const bottom = row.offsetTop + row.offsetHeight + edge
+		if (top < mentions.scrollTop) mentions.scrollTop = top
+		else if (bottom > mentions.scrollTop + mentions.clientHeight) mentions.scrollTop = bottom - mentions.clientHeight
+	}
+
+	function moveChosen(step) {
+		if (!offered.length) return
+		chosen = (chosen + step + offered.length) % offered.length
+		markChosen(true)
+	}
+
+	// The list stands over the box with its faces under the @, as far as the box's width allows.
+	function placeMentions() {
+		if (mentions.hidden || !mention) return
+		const box = root.getBoundingClientRect()
+		const at = charBox(scan(), mention.start)
+		const room = Math.max(0, box.width - mentions.offsetWidth)
+		const left = at ? clamp(at.left - box.left - cssNumber(getComputedStyle(root), "--pbx-s", 10), 0, room) : 0
+		mentions.style.left = `${Math.round(left)}px`
+	}
+
+	// Writes the party chosen in place of the mention being written: `@username` and a space (the one already after the
+	// word, if there is one), the caret after it. One step to undo.
+	function chooseMention(index) {
+		const party = offered[index]
+		const target = mention
+		if (!party || !target || disabled) return
+		hideMentions()
+		if (!focused()) editor.focus({preventScroll: true})
+		const handle = `@${party.username}`
+		const spaced = current().text[target.end] === " "
+		edit(target.start, target.end, spaced ? handle : `${handle} `, [], "mention", collapsed(target.start + handle.length + 1))
 	}
 
 	// ---- Chips: reveal on touch, remove ----------------------------------------------------------------------------
@@ -1381,6 +1620,7 @@ function mount(host, options) {
 			if (!flat) paintRamp(state.band, state, state.direction, state.band.offsetHeight, style)
 		}
 		placeCaret(false)
+		placeMentions()
 	}
 
 	const sizes = new ResizeObserver(layout)
@@ -1418,6 +1658,27 @@ function mount(host, options) {
 			}
 			if (letter === "b" || letter === "i" || letter === "u") {
 				event.preventDefault()
+				return
+			}
+		}
+		// While the list of parties shows, the arrows move in it, Enter and Tab choose (Enter never sends then), and
+		// Escape closes it.
+		if (!mentions.hidden) {
+			const plain = !event.shiftKey && !command && !event.altKey
+			if ((key === "ArrowDown" || key === "ArrowUp") && plain) {
+				event.preventDefault()
+				moveChosen(key === "ArrowDown" ? 1 : -1)
+				return
+			}
+			if (key === "Enter" || (key === "Tab" && plain)) {
+				event.preventDefault()
+				chooseMention(chosen)
+				return
+			}
+			if (key === "Escape") {
+				event.preventDefault()
+				dismissed = mention ? mention.start : -1
+				hideMentions()
 				return
 			}
 		}
@@ -1470,7 +1731,10 @@ function mount(host, options) {
 		}
 		if (type === "insertParagraph" || type === "insertLineBreak") {
 			event.preventDefault()
-			if (!swallowEnter) insertNewline()
+			// (A phone's keyboard may send its Enter only this way: with the list of parties showing, it chooses.)
+			if (swallowEnter) return
+			if (!mentions.hidden) chooseMention(chosen)
+			else insertNewline()
 			return
 		}
 		if (type === "insertFromPaste" || type === "insertFromPasteAsQuotation" || type === "insertFromYank") {
@@ -1502,11 +1766,13 @@ function mount(host, options) {
 			placeholder.toggleAttribute("data-shown", editor.textContent.length === 0)
 			updateReady()
 			scheduleCaret(false)
+			updateMentions(true)
 			return
 		}
 		const kind = pendingKind || "type"
 		pendingKind = null
 		takeIn(kind)
+		updateMentions(true)
 	})
 
 	listen(editor, "compositionstart", () => {
@@ -1518,7 +1784,9 @@ function mount(host, options) {
 		composing = false
 		// Some browsers send the composition's last input after this event: the text is taken in once they are done.
 		setTimeout(() => {
-			if (!destroyed && !composing && !lifting) takeIn("type")
+			if (destroyed || composing || lifting) return
+			takeIn("type")
+			updateMentions(false)
 		}, 0)
 	})
 
@@ -1623,6 +1891,8 @@ function mount(host, options) {
 	listen(editor, "blur", () => {
 		root.removeAttribute("data-focus")
 		hideCaret()
+		dismissed = -1
+		hideMentions()
 	})
 
 	listen(editor, "scroll", () => scheduleCaret(false))
@@ -1636,6 +1906,7 @@ function mount(host, options) {
 		}
 		markSelectedChips()
 		scheduleCaret(true)
+		updateMentions(false)
 	})
 
 	listen(coarsePointer, "change", () => editor.setAttribute("enterkeyhint", isTouch() ? "enter" : "send"))
@@ -1671,10 +1942,25 @@ function mount(host, options) {
 
 	// ---- Events: the buttons and the menu, which never take the focus from the text --------------------------------
 
-	for (const control of [more, recording, send, menu]) {
+	for (const control of [more, recording, send, menu, mentions]) {
 		listen(control, "pointerdown", (event) => event.preventDefault())
 		listen(control, "mousedown", (event) => event.preventDefault())
 	}
+	const partyIndex = (event) => {
+		const row = event.target.closest?.(".pbx-party")
+		return row && mentions.contains(row) ? Number(row.dataset.index) : -1
+	}
+	listen(mentions, "click", (event) => {
+		const index = partyIndex(event)
+		if (index >= 0) chooseMention(index)
+	})
+	listen(mentions, "pointermove", (event) => {
+		if (event.pointerType !== "mouse") return
+		const index = partyIndex(event)
+		if (index < 0 || index === chosen) return
+		chosen = index
+		markChosen(false)
+	})
 	listen(more, "click", () => (menuOpen ? closeMenu() : openMenu()))
 	listen(send, "click", () => submit())
 	listen(recording, "click", () => {
@@ -1698,6 +1984,7 @@ function mount(host, options) {
 
 	function setContent(content) {
 		if (destroyed) return
+		hideMentions()
 		model = normalise(content)
 		remembered = null
 		resetHistory()
@@ -1798,6 +2085,7 @@ function mount(host, options) {
 
 	function clear() {
 		if (destroyed) return
+		hideMentions()
 		const showing = !lifting && editor.firstChild !== null
 		model = {text: "", files: []}
 		remembered = null
@@ -1867,16 +2155,27 @@ function mount(host, options) {
 			recording.disabled = flag
 			if (flag) {
 				closeMenu()
+				hideMentions()
 				hideRevealed()
 			}
 		}
 		updateReady()
 	}
 
+	// Who may be mentioned: the list follows at once if it shows.
+	function setParties(list) {
+		if (destroyed) return
+		parties = (Array.isArray(list) ? list : [])
+			.filter((party) => party && typeof party === "object" && typeof party.username === "string" && party.username)
+			.map(prepareParty)
+		updateMentions(false)
+	}
+
 	function destroy() {
 		if (destroyed) return
 		destroyed = true
 		closeMenu()
+		hideMentions()
 		endLift()
 		cancelAnimationFrame(caretFrame)
 		clearTimeout(typingTimer)
@@ -1916,6 +2215,7 @@ function mount(host, options) {
 		focus,
 		setRecording,
 		setDisabled,
+		setParties,
 		destroy,
 	}
 }
