@@ -382,6 +382,7 @@ async fn start(
         copies,
         own,
         kept: false,
+        marked: Default::default(),
         desk,
         handle: handle.clone(),
     };
@@ -437,12 +438,24 @@ struct Task {
     own: std::path::PathBuf,
     /// Something could not come in: its copies are kept, for the next session there to keep it on a branch.
     kept: bool,
+    /// The copies whose commits went onto a branch of their own while it was at work, to go back to the main branch
+    /// once it is idle.
+    marked: std::collections::HashSet<Id>,
     desk: Option<crate::approvals::Desk>,
     handle: Arc<Handle>,
 }
 
+/// What makes a session at work: a step of a turn, a turn it begins by itself, a task it leaves running.
+#[derive(Clone, Copy)]
+enum Turn {
+    Step,
+    Woke,
+    Background,
+}
+
 /// What wakes a session's task.
 enum Wake {
+    Slot(Slot),
     Noted(Note),
     Stopped(String),
     Happened(Option<Happening>),
@@ -493,7 +506,9 @@ impl Task {
                     _ => std::future::pending().await,
                 }
             };
+            let wants_slot = self.wants_slot();
             let wake = tokio::select! {
+                slot = super::slot(), if wants_slot => Wake::Slot(slot),
                 Some(note) = notes.recv() => Wake::Noted(note),
                 who = stopping => Wake::Stopped(who),
                 happening = happenings.recv() => Wake::Happened(happening.map(|(_, h)| h)),
@@ -508,20 +523,30 @@ impl Task {
                     }
                 }
                 Wake::Noted(Note::Settle) => {}
+                Wake::Slot(slot) => {
+                    let mut shared = self.handle.shared();
+                    if shared.slot.is_none() && !shared.idle() {
+                        shared.slot = Some(slot);
+                        drop(shared);
+                        if let Some(job) = &job {
+                            job.started();
+                        }
+                    }
+                }
                 Wake::Stopped(who) => {
                     let last = job.as_ref().map(Job::last_step).unwrap_or_default();
                     stopped = Some((who, last));
                     resident::stop(self.at);
                 }
                 Wake::Happened(Some(Happening::Began)) => began = true,
-                Wake::Happened(Some(Happening::Step(step))) => self.busy(&mut job).await.step(&step),
+                Wake::Happened(Some(Happening::Step(step))) => self.busy(&mut job, Turn::Step).step(&step),
                 Wake::Happened(Some(Happening::Woke)) => {
-                    self.busy(&mut job).await;
+                    self.busy(&mut job, Turn::Woke);
                 }
                 Wake::Happened(Some(Happening::Background { running })) => {
                     // (A task left running keeps the session at work: it holds its slot.)
                     if running {
-                        self.busy(&mut job).await;
+                        self.busy(&mut job, Turn::Background);
                     }
                     self.handle.shared().background = running;
                 }
@@ -535,7 +560,11 @@ impl Task {
                     break;
                 }
                 Wake::Happened(Some(Happening::Other)) => {}
-                Wake::Happened(None) => break,
+                // (Gone without saying it closed: its copies are kept, for the next session there to keep what they hold.)
+                Wake::Happened(None) => {
+                    self.kept = true;
+                    break;
+                }
             }
             self.settle(&mut job);
         }
@@ -570,15 +599,22 @@ impl Task {
         finished.send_replace(true);
     }
 
-    /// The job that shows the session at work, begun if none does (a turn it began by itself), with a slot held: a turn
-    /// never runs without one, so the session waits for one if none is free (or until the session closes).
-    async fn busy<'a>(&self, job: &'a mut Option<Job>) -> &'a Job {
+    /// The job that shows the session at work, begun if none does (a turn it began by itself), with a slot held if one
+    /// is free: a turn never runs without one, so the session waits for one in its loop otherwise. A step means a turn
+    /// runs; a turn it begins by itself (`woke`) is one more, even beside another, so neither's end takes the other's
+    /// half-done work for finished.
+    fn busy<'a>(&self, job: &'a mut Option<Job>, turn: Turn) -> &'a Job {
         let waiting = {
             let mut shared = self.handle.shared();
-            if shared.turns == 0 {
+            let begun = match turn {
+                Turn::Woke => true,
+                Turn::Step => shared.turns == 0,
+                Turn::Background => false,
+            };
+            if begun {
                 // (A turn it began by itself answers where it is.)
                 shared.anchors.push_back(None);
-                shared.turns = 1;
+                shared.turns += 1;
             }
             if shared.slot.is_none() {
                 shared.slot = super::try_slot();
@@ -591,18 +627,14 @@ impl Task {
         });
         if waiting {
             job.waiting();
-            tokio::select! {
-                taken = super::slot() => {
-                    let mut shared = self.handle.shared();
-                    if shared.slot.is_none() {
-                        shared.slot = Some(taken);
-                    }
-                }
-                () = resident::closed(self.at) => {}
-            }
-            job.started();
         }
         job
+    }
+
+    /// Whether the session is at work without a slot, and waits for one.
+    fn wants_slot(&self) -> bool {
+        let shared = self.handle.shared();
+        shared.slot.is_none() && !shared.idle()
     }
 
     /// A turn's end: the changes come in, and its answer is posted where its message asked.
@@ -714,9 +746,22 @@ impl Task {
     async fn bring_in(&mut self, landing: Landing, leftovers: bool) -> Vec<String> {
         let mut changes = Vec::new();
         for copy in self.copies.iter_mut().filter(|c| c.writable) {
+            // A copy whose commits went onto a branch of their own goes back to the main branch only when nothing is at
+            // work (that would wipe what is being written); until then, nothing more of it comes in, and then what was
+            // done on top of them comes in onto a branch too.
+            let marked = self.marked.contains(&copy.channel.id);
+            if marked && !leftovers {
+                continue;
+            }
+            let landing = if marked { Landing::Branch("stopped") } else { landing };
             match bring_in_as(&self.state, copy, &self.me, Some(&self.asker), landing, leftovers).await {
+                Ok(brought) if (brought.branched || marked) && !leftovers => {
+                    self.marked.insert(copy.channel.id);
+                    changes.extend(brought.said);
+                }
                 Ok(brought) => {
-                    if brought.branched {
+                    if brought.branched || marked {
+                        self.marked.remove(&copy.channel.id);
                         let repo = self.state.git.path_of(copy.channel.id);
                         let full = format!("refs/heads/{}", copy.main);
                         let main = self.state.git.refs(&repo).await.ok().and_then(|refs| refs.get(&full).cloned());
