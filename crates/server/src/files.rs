@@ -142,6 +142,79 @@ async fn sniff_audio(path: &FsPath) -> Option<&'static str> {
     }
 }
 
+/// The type of an image, from its first bytes (a file an agent attaches comes with no type).
+fn sniff_image(head: &[u8]) -> Option<&'static str> {
+    let at = |range: std::ops::Range<usize>| head.get(range).unwrap_or_default();
+    if head.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("image/png")
+    } else if head.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if head.starts_with(b"RIFF") && at(8..12) == b"WEBP" {
+        Some("image/webp")
+    } else if at(4..8) == b"ftyp" && matches!(at(8..12), b"avif" | b"avis") {
+        Some("image/avif")
+    } else {
+        None
+    }
+}
+
+/// Stores a file an agent attaches to its draft, read from `source` (which the caller opened safely), as an upload of
+/// it would be: at most `limit` bytes, never empty, shown as an image if its first bytes say it is one, else a file to
+/// download. Answers it, not sent yet, or why it could not be stored.
+pub async fn store_from(
+    state: &AppState,
+    uploader: Id,
+    name: &str,
+    source: std::fs::File,
+    limit: usize,
+) -> Result<Attachment, String> {
+    let temporary = TempFile { path: state.files.join(temporary_name("attach")), kept: false };
+    let path = temporary.path.clone();
+    let copied = tokio::task::spawn_blocking(move || -> std::io::Result<(u64, Vec<u8>)> {
+        use std::io::{Read, Write};
+        let mut out = std::fs::File::create(&path)?;
+        let size = std::io::copy(&mut source.take(limit as u64 + 1), &mut out)?;
+        out.flush()?;
+        let mut head = vec![0u8; 12];
+        let read = std::fs::File::open(&path)?.read(&mut head)?;
+        head.truncate(read);
+        Ok((size, head))
+    })
+    .await
+    .map_err(|e| format!("The file could not be read ({e})."))?;
+    let (size, head) = copied.map_err(|e| format!("The file could not be read ({e})."))?;
+    if size == 0 {
+        return Err("The file is empty.".into());
+    }
+    if size > limit as u64 {
+        return Err(format!("A file is at most {} MB.", limit / 1024 / 1024));
+    }
+    let (kind, mime) = match sniff_image(&head) {
+        Some(image) => (AttachmentKind::Image, image.to_owned()),
+        None => (AttachmentKind::File, "application/octet-stream".to_owned()),
+    };
+    let name = clean_name(name);
+    let size = i64::try_from(size).unwrap_or(i64::MAX);
+    let id = {
+        let conn = state.db.conn().await;
+        conn.execute(
+            "INSERT INTO attachments (uploader_id, name, mime, size, kind, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            (uploader, name.as_str(), mime.as_str(), size, kind_name(kind), now()),
+        )
+        .await
+        .map_err(|e| format!("The file could not be kept ({e})."))?;
+        conn.last_insert_rowid()
+    };
+    if let Err(e) = temporary.persist(&file_path(&state.files, id)).await {
+        tracing::error!("Could not store the agent's file {id}: {e}");
+        let _ = state.db.conn().await.execute("DELETE FROM attachments WHERE id = ?1", [id]).await;
+        return Err("The file could not be kept.".into());
+    }
+    Ok(Attachment { id, name, mime, size, kind, duration_ms: None, transcript: None })
+}
+
 /// A name for a temporary file no one else uses at the same time.
 pub fn temporary_name(prefix: &str) -> String {
     let mut bytes = [0u8; 12];

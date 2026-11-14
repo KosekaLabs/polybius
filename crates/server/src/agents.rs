@@ -540,20 +540,22 @@ async fn carry(state: &AppState, config: &Agent, agent: &User, channel: Channel,
     };
     let resumes = matches!(&worked, Some(Ok(done)) if done.resumes);
     let body = match worked {
-        Some(Ok(done)) => answer_body(done.answer, &done.changes),
+        Some(Ok(done)) => turn_body(done.answer, &done.changes, done.sent_here),
         Some(Err(problem)) => {
             tracing::warn!("The agent could not work on message {}: {problem}", message.id);
-            format!("I couldn't do it just now ({problem}).")
+            Some(format!("I couldn't do it just now ({problem})."))
         }
-        None => match answer(state, config, &channel, &message, unable.as_deref()).await {
+        None => Some(match answer(state, config, &channel, &message, unable.as_deref()).await {
             Ok(text) => fit(text),
             Err(problem) => {
                 tracing::warn!("The agent could not answer message {}: {problem}", message.id);
                 format!("I couldn't answer just now ({problem}).")
             }
-        },
+        }),
     };
-    post_answer(state, &channel, agent, place.1, message.anchor.clone(), body).await;
+    if let Some(body) = body {
+        post_answer(state, &channel, agent, place.1, message.anchor.clone(), body).await;
+    }
     if resumes {
         crate::pending::set_aside(&[message.id]);
     } else {
@@ -690,9 +692,9 @@ async fn look_in(state: &AppState, name: &str, minutes: u64) -> Result<(), Strin
     let standing = format!(
         "No one has written: this is your scheduled look at #{name}, every {minutes} minutes, set up by the workspace's \
          admin {admin}. Do what the workspace's {instructions} says to do on these looks for this channel: follow what \
-         is under way and act on what is due. If nothing needs a person, answer only the word quiet; otherwise say \
-         briefly what they should know or decide (what is for someone in particular may go to them directly, with \
-         your workspace tools' `post`).",
+         is under way and act on what is due. If nothing needs a person, send nothing and answer only the word quiet; \
+         otherwise say briefly, here, what they should know or decide (what is for someone in particular may go to \
+         them directly, with your workspace tools).",
         admin = admin.display_name,
         instructions = crate::work::INSTRUCTIONS
     );
@@ -706,13 +708,18 @@ async fn look_in(state: &AppState, name: &str, minutes: u64) -> Result<(), Strin
     state.live.send(crate::chat::audience(&channel), thinking(false));
     let done = done?;
     let quiet = done.answer.trim().trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case("quiet");
-    // (A look a restart cut short does not run again: the next one comes on time. Only where its changes went is said.)
-    if (quiet || done.resumes) && done.changes.is_empty() {
-        return Ok(());
-    }
-    let answer = if done.resumes { "A restart of Polybius cut this look short.".to_owned() } else { done.answer };
-    let body = if done.changes.is_empty() { answer } else { format!("{answer}\n\n_{}_", done.changes.join(" ")) };
-    let form = NewMessage { body: fit(body), thread_root: Some(root), attachments: Vec::new(), anchor: None };
+    // (A look a restart cut short does not run again: the next one comes on time. Only where its changes went is said,
+    // as when the agent sent what it had to say itself.)
+    let body = if done.sent_here {
+        changes_only(&done.changes)
+    } else if (quiet || done.resumes) && done.changes.is_empty() {
+        None
+    } else {
+        let answer = if done.resumes { "A restart of Polybius cut this look short.".to_owned() } else { done.answer };
+        Some(answer_body(answer, &done.changes))
+    };
+    let Some(body) = body else { return Ok(()) };
+    let form = NewMessage { body, thread_root: Some(root), attachments: Vec::new(), anchor: None };
     crate::chat::post_anchored(state, channel.id, &agent, form, None).await.map_err(said)?;
     Ok(())
 }
@@ -740,6 +747,17 @@ async fn with_transcripts(state: &AppState, message: Message) -> Message {
 /// An answer as it is posted: the answer, then where its changes went.
 pub(crate) fn answer_body(answer: String, changes: &[String]) -> String {
     if changes.is_empty() { fit(answer) } else { fit(format!("{answer}\n\n_{}_", changes.join(" "))) }
+}
+
+/// What is posted after the agent sent its answer itself: where its changes went, if anywhere.
+pub(crate) fn changes_only(changes: &[String]) -> Option<String> {
+    (!changes.is_empty()).then(|| fit(format!("_{}_", changes.join(" "))))
+}
+
+/// What is posted when a turn ends: its answer, then where its changes went; or, when the agent sent its answer itself
+/// in the place through its draft (`sent_here`), only where its changes went, if anywhere.
+pub(crate) fn turn_body(answer: String, changes: &[String], sent_here: bool) -> Option<String> {
+    if sent_here { changes_only(changes) } else { Some(answer_body(answer, changes)) }
 }
 
 /// Posts the agent's answer in a place. An answer to a comment on a line of a pull request's changes stays on that

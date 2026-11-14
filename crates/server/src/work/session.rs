@@ -29,7 +29,7 @@ use super::{
 };
 use crate::{
     AppState,
-    agents::{Agent, Backend, answer_body, post_answer},
+    agents::{Agent, Backend, answer_body, post_answer, turn_body},
     jobs::{Job, Place},
     resident::{self, Happening, Refused, Why},
 };
@@ -243,7 +243,7 @@ async fn send_in(
 ) -> Result<Option<Done>, String> {
     let asker =
         crate::auth::user_by_id(&state.db, message.author_id).await.map_err(|e| e.to_string())?.ok_or("the asker left")?;
-    let ask = asking(&asker, me, again);
+    let ask = asking(&asker, me, again, crate::agent_tools::has_draft(state, me.id, job.place()));
     let stopped = |who: String| Ok(Some(Done::new(format!("{who} stopped this before I began."), Vec::new())));
     loop {
         if super::paused() {
@@ -455,7 +455,7 @@ async fn start(
         real_folders(&state.data, &targets(&state.data).join(copy.shown.file_name().unwrap_or_default()))?;
     }
     let Setup { copies, identity, permissions, desk, tools, system, mounts, masks, sessions, .. } =
-        set_up_with(state, agent, me, channel, asker, job, copies).await?;
+        set_up_with(state, agent, me, channel, asker, job, copies, true).await?;
     // Its inbox is its own, outside the agent's folder, and given to it read only.
     crate::inbox::empty_place(&state.data, at)?;
     let inbox = crate::inbox::place_folder(&state.data, at);
@@ -517,7 +517,7 @@ async fn start(
         restarting: false,
         marked: Default::default(),
         desk,
-        _tools: tools,
+        tools,
         handle: handle.clone(),
     };
     tokio::spawn(task.follow(happenings, noted, finished));
@@ -671,7 +671,7 @@ struct Task {
     marked: std::collections::HashSet<Id>,
     desk: Option<crate::approvals::Desk>,
     /// Its workspace tools, open while it lives.
-    _tools: Option<crate::agent_tools::Tools>,
+    tools: Option<crate::agent_tools::Tools>,
     handle: Arc<Handle>,
 }
 
@@ -867,7 +867,8 @@ impl Task {
     }
 
     /// A turn's end: the changes come in, and its answer is posted where the first message it took asked (where it is,
-    /// for a turn it began by itself).
+    /// for a turn it began by itself), unless the agent sent it there itself, through its draft: then only where its
+    /// changes went is said.
     async fn answered(&mut self, job: Option<&Job>, text: String, is_error: bool, stopped: bool) {
         let (pending, background, answered) = {
             let mut shared = self.handle.shared();
@@ -889,6 +890,8 @@ impl Task {
         drop(held);
         self.offer().await;
         crate::jobs::ended(&self.state.db, self.at, is_error && !stopped).await;
+        // (Its own answer, sent through its draft, is not posted again; an error still is.)
+        let sent_here = self.rested() && !is_error;
         let answer = match (is_error, text.is_empty()) {
             (false, false) => text,
             (false, true) => "Done.".to_owned(),
@@ -902,7 +905,10 @@ impl Task {
                 }
             }
         };
-        self.post(answered.anchor.clone(), answer_body(answer, &changes)).await;
+        let body = turn_body(answer, &changes, sent_here);
+        if let Some(body) = body {
+            self.post(answered.anchor.clone(), body).await;
+        }
         self.forget(&answered, answered.last_call).await;
         if (pending > 0 || background)
             && let Some(job) = job
@@ -915,6 +921,7 @@ impl Task {
     /// Stopped for a restart, its commits come onto the main branch and what it left uncommitted onto a branch of its
     /// own, and what it was asked runs again after the restart.
     async fn closed(&mut self, why: Option<Why>, stopped: Option<(String, String)>) {
+        self.rested();
         let (working, answered) = {
             let mut shared = self.handle.shared();
             (!shared.idle(), shared.answer_all())
@@ -1067,6 +1074,14 @@ impl Task {
     /// Tells the place's members whether the agent is at work there.
     fn thinking(&self, active: bool) {
         thinking(&self.state, &self.channel, &self.me, self.at, active);
+    }
+
+    /// A turn ended: the agent types nowhere (its drafts stay). Answers whether it sent a message in its place during
+    /// the turn (its answer, then).
+    fn rested(&self) -> bool {
+        let Some(tools) = &self.tools else { return false };
+        tools.rested();
+        tools.wrote_in(self.at)
     }
 }
 
