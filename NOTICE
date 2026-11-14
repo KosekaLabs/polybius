@@ -26,6 +26,13 @@ This product includes the following third-party works, under their own licenses:
 - Geist (crates/web/public/fonts/geist.woff2), Copyright 2024 The Geist Project
   Authors, licensed under the SIL Open Font License 1.1
   (crates/web/public/fonts/OFL-Geist.txt).
+- xterm.js (@xterm/xterm 6.0.0), Copyright (c) 2017-2019 The xterm.js authors,
+  (c) 2014-2016 SourceLair Private Company and (c) 2012-2013 Christopher
+  Jeffrey, and its fit addon (@xterm/addon-fit 0.11.0), Copyright (c) 2019 The
+  xterm.js authors, both licensed under the MIT License. Their builds
+  (xterm.js, xterm.css, addon-fit.js) are in crates/web/public/vendor/xterm/,
+  copied unchanged from the npm packages, with their licenses (LICENSE,
+  LICENSE-addon-fit).
 
 - Excalidraw (@excalidraw/excalidraw 0.18.1), Copyright (c) 2020 Excalidraw,
   licensed under the MIT License. It is bundled, with the libraries it uses, in
