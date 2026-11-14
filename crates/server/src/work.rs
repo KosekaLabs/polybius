@@ -419,7 +419,8 @@ struct Copy {
     writable: bool,
 }
 
-/// What the agent is told when it works (`asking`: who approves what it asks in the conversation, if it can ask).
+/// What the agent is told when it works (`asking`: who approves what it asks in the conversation, if it can ask;
+/// `tools`: whether it has its workspace tools).
 #[allow(clippy::too_many_arguments)]
 fn instructions(
     agent: &Agent,
@@ -430,6 +431,7 @@ fn instructions(
     admins: &str,
     permissions: &str,
     asking: Option<&str>,
+    tools: bool,
 ) -> String {
     let listed: Vec<String> = copies
         .iter()
@@ -496,6 +498,7 @@ fn instructions(
         Some(approvals) => format!("{doing} {}", crate::approvals::told(approvals)),
         None => doing,
     };
+    let tools = if tools { format!("{}\n\n", crate::agent_tools::told(asker)) } else { String::new() };
     format!(
         "You are {name}, the agent of this team's workspace in Polybius, the team's own app for conversations, notes and \
          code, where every channel is a git repository holding its project's notes and code. {asker} asked you, as \
@@ -509,6 +512,7 @@ fn instructions(
          with each repository itself, all its branches and history, to read:\n\
          {listed}\n\
          {doing} Use subagents for the work when it is large or splits well; never a swarm.\n\n\
+         {tools}\
          The server is small and shared: run heavy commands with `nice -n 19` (builds use two jobs at most), keep builds \
          to what the request needs, and stop any server or watcher you start before you finish. You are contained: you \
          see only the workspace's root as described and your own folder ({folder}), nothing else of the server, so never \
@@ -756,8 +760,8 @@ fn node_folder(user_home: Option<&FsPath>) -> Option<PathBuf> {
 }
 
 /// The container's command: Claude Code inside bubblewrap, at the workspace's root, seeing only what it needs. The
-/// copies of channels the asker may not change are read only. With a desk, it can ask the conversation too; with an
-/// inbox of its own (a resident session's), it reads it there.
+/// copies of channels the asker may not change are read only. With a desk, it can ask the conversation too; with its
+/// workspace tools, reach the workspace's people; with an inbox of its own (a resident session's), it reads it there.
 #[allow(clippy::too_many_arguments)]
 fn contained(
     bwrap: &FsPath,
@@ -769,6 +773,7 @@ fn contained(
     masks: &[PathBuf],
     sessions: &FsPath,
     desk: Option<&crate::approvals::Desk>,
+    agent_tools: Option<&crate::agent_tools::Tools>,
     resident: Option<crate::jobs::Place>,
 ) -> tokio::process::Command {
     let home = home(data);
@@ -885,11 +890,40 @@ fn contained(
         set("POLYBIUS_WORK", folder(data).join("work").as_os_str());
         set("POLYBIUS_SESSION", format!("{}-{}", place.0, place.1.unwrap_or(0)).as_ref());
     }
+    // This program, read only, for the MCP servers the container runs it as (the approvals relay, the workspace
+    // tools), and the socket of each.
+    let program = agent_tools.map(crate::agent_tools::Tools::program).or(desk.map(crate::approvals::Desk::program));
+    if let Some(program) = program {
+        command.arg("--ro-bind").arg(program.as_os_str()).arg(crate::approvals::RELAY_IN_CONTAINER);
+    }
     if let Some(desk) = desk {
         desk.bind(&mut command);
     }
+    if let Some(agent_tools) = agent_tools {
+        agent_tools.bind(&mut command);
+    }
     command.arg(claude.as_os_str());
     command
+}
+
+/// Claude Code's MCP servers, in one `--mcp-config`: the workspace tools (allowed in every permission mode), and the
+/// approvals relay with a desk.
+fn mcp(desk: Option<&crate::approvals::Desk>, tools: Option<&crate::agent_tools::Tools>) -> Vec<String> {
+    let mut servers = serde_json::Map::new();
+    let mut arguments = Vec::new();
+    if desk.is_some() {
+        let (name, server) = crate::approvals::server();
+        servers.insert(name.to_owned(), server);
+    }
+    if tools.is_some() {
+        let (name, server) = crate::agent_tools::server();
+        servers.insert(name.to_owned(), server);
+        arguments.extend(["--allowedTools".to_owned(), crate::agent_tools::allowed()]);
+    }
+    if !servers.is_empty() {
+        arguments.extend(["--mcp-config".to_owned(), serde_json::json!({ "mcpServers": servers }).to_string()]);
+    }
+    arguments
 }
 
 /// Claude Code's folders that hold a conversation's sessions (its transcripts, tasks, plans and shell state).
@@ -985,21 +1019,23 @@ fn place_in_words(channel: &Channel) -> String {
     }
 }
 
-/// What a piece of work needs before Claude Code starts: the copies, the approvals desk, the system prompt, the
-/// mounts and the place's sessions.
+/// What a piece of work needs before Claude Code starts: the copies, the approvals desk, the workspace tools, the system
+/// prompt, the mounts and the place's sessions.
 struct Setup {
     copies: Vec<Copy>,
     identity: Identity,
     place: String,
     permissions: &'static str,
     desk: Option<crate::approvals::Desk>,
+    tools: Option<crate::agent_tools::Tools>,
     system: String,
     mounts: Vec<Mount>,
     masks: Vec<PathBuf>,
     sessions: PathBuf,
 }
 
-/// Gets a piece of work ready: the copies made ready, the approvals desk opened, the system prompt written.
+/// Gets a piece of work ready: the copies made ready, the approvals desk and the workspace tools opened, the system
+/// prompt written.
 async fn set_up(
     state: &AppState,
     agent: &Agent,
@@ -1054,7 +1090,13 @@ async fn set_up_with(
         Some(_) => Some(crate::approvals::approvals_in(&state.db).await),
         None => None,
     };
-    let mut system = instructions(agent, &place, asker, &copies, &state.data, &admins(state).await, permissions, asking);
+    // Its workspace tools, in every mode, for whom it works (see `agent_tools`).
+    let caller = crate::agent_tools::Caller { asker: asker.clone(), agent: me.clone() };
+    let tools = crate::agent_tools::Tools::open(state, caller)
+        .inspect_err(|problem| tracing::warn!("The agent has no workspace tools for this work: {problem}"))
+        .ok();
+    let admins = admins(state).await;
+    let mut system = instructions(agent, &place, asker, &copies, &state.data, &admins, permissions, asking, tools.is_some());
     let mounts = mounts(&state.data, asker, &copies);
     // Polybius's own backups (its database and keys) stay hidden even inside a mounted folder.
     let backups = crate::backups::folder(state).await.ok().flatten().and_then(|b| std::fs::canonicalize(b).ok());
@@ -1075,7 +1117,7 @@ async fn set_up_with(
     // This place's own sessions, and no other place's: a conversation never reads another's.
     let sessions = place_sessions(&state.data, job.place())?;
     let system = format!("{system}\n\n{}", crate::jobs::CONTINUING);
-    Ok(Setup { copies, identity, place, permissions, desk, system, mounts, masks, sessions })
+    Ok(Setup { copies, identity, place, permissions, desk, tools, system, mounts, masks, sessions })
 }
 
 /// The agent works on what `message` asks in `channel` (a channel or a direct conversation), carrying on the session of
@@ -1121,7 +1163,7 @@ pub async fn work(
         }
     };
     job.started();
-    let Setup { copies, identity, place, permissions, desk, system, mounts, masks, sessions } =
+    let Setup { copies, identity, place, permissions, desk, tools, system, mounts, masks, sessions } =
         set_up(state, agent, me, channel, &asker, job).await?;
     // The place's session goes on if it has one (or starts anew if it cannot); a new one reads the whole conversation.
     let mut session = crate::jobs::session(&state.db, job.place()).await;
@@ -1151,14 +1193,16 @@ pub async fn work(
             None => (crate::jobs::new_session_id(), false),
         };
         let prompt = prompt(&place, resuming, &edited, &conversation, &ask);
+        let (desk, tools) = (desk.as_ref(), tools.as_ref());
         let mut command =
-            contained(&bwrap, &claude, &state.data, &copies, &identity, &mounts, &masks, &sessions, desk.as_ref(), None);
+            contained(&bwrap, &claude, &state.data, &copies, &identity, &mounts, &masks, &sessions, desk, tools, None);
         command
             .args(["-p", "--output-format", "stream-json", "--verbose"])
             .args([if resuming { "--resume" } else { "--session-id" }, &id])
             // What the mode would ask about is asked in the conversation, or refused when nobody can be asked.
             .args(["--permission-mode", crate::agents::claude_mode(permissions)])
-            .args(crate::approvals::arguments(desk.as_ref()))
+            .args(crate::approvals::arguments(desk))
+            .args(mcp(desk, tools))
             .args(["--strict-mcp-config", "--append-system-prompt", &system])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

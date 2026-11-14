@@ -388,19 +388,12 @@ pub async fn remove_member(
 /// The direct conversation between `me` and `other` (`me` alone for notes to self), created the first time. Returns it
 /// and whether it was just created.
 pub async fn direct_between(state: &AppState, me: Id, other: Id) -> ApiResult<(Channel, bool)> {
+    if let Some(existing) = direct_of(&state.db, me, other).await? {
+        return Ok((existing, false));
+    }
     let mut wanted = vec![me, other];
     wanted.sort_unstable();
     wanted.dedup();
-    let mine =
-        channels_where(&state.db, "c.kind = 'direct' AND c.id IN (SELECT channel_id FROM members WHERE user_id = ?1)", [me])
-            .await?;
-    if let Some(existing) = mine.into_iter().find(|c| {
-        let mut members = c.members.clone();
-        members.sort_unstable();
-        members == wanted
-    }) {
-        return Ok((existing, false));
-    }
     let id = {
         let conn = state.db.conn().await;
         let created = now();
@@ -419,6 +412,20 @@ pub async fn direct_between(state: &AppState, me: Id, other: Id) -> ApiResult<(C
     let channel = channel_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?;
     state.live.send(audience(&channel), Event::ChannelUpdated(channel.clone()));
     Ok((channel, true))
+}
+
+/// The direct conversation between `me` and `other` (`me` alone for notes to self), if there is one.
+pub async fn direct_of(db: &Db, me: Id, other: Id) -> ApiResult<Option<Channel>> {
+    let mut wanted = vec![me, other];
+    wanted.sort_unstable();
+    wanted.dedup();
+    let mine =
+        channels_where(db, "c.kind = 'direct' AND c.id IN (SELECT channel_id FROM members WHERE user_id = ?1)", [me]).await?;
+    Ok(mine.into_iter().find(|c| {
+        let mut members = c.members.clone();
+        members.sort_unstable();
+        members == wanted
+    }))
 }
 
 /// `POST /api/directs`: the direct conversation with someone (yourself included, for notes to self), created the first
@@ -454,27 +461,55 @@ pub async fn list_messages(
     Query(page): Query<Page>,
 ) -> ApiResult<Json<Vec<Message>>> {
     accessible_channel(&state.db, id, &me).await?;
-    let limit = page.limit.unwrap_or(50).clamp(1, MAX_PAGE);
+    let limit = page.limit.unwrap_or(50);
     let before = page.before.unwrap_or(i64::MAX);
-    let conn = state.db.conn().await;
-    let mut rows = conn
-        .query(
-            format!(
-                "SELECT {MESSAGE_COLUMNS} FROM messages m
-                 WHERE m.channel_id = ?1 AND m.thread_root IS NULL AND m.id < ?2 ORDER BY m.id DESC LIMIT ?3"
-            ),
-            (id, before, limit),
-        )
-        .await?;
-    let mut messages = Vec::new();
-    while let Some(row) = rows.next().await? {
-        messages.push(message_from(&row)?);
-    }
-    drop(rows);
-    drop(conn);
+    Ok(Json(messages_before(&state.db, id, None, before, limit).await?))
+}
+
+/// A page of a conversation's messages older than `before`, oldest first: outside threads, or a thread's (its first
+/// message and its replies). At most `limit` of them (and never more than a page holds).
+pub async fn messages_before(
+    db: &Db,
+    channel_id: Id,
+    thread_root: Option<Id>,
+    before: Id,
+    limit: i64,
+) -> ApiResult<Vec<Message>> {
+    let limit = limit.clamp(1, MAX_PAGE);
+    let mut messages = {
+        let conn = db.conn().await;
+        let mut rows = match thread_root {
+            Some(root) => {
+                conn.query(
+                    format!(
+                        "SELECT {MESSAGE_COLUMNS} FROM messages m
+                         WHERE m.channel_id = ?1 AND (m.id = ?2 OR m.thread_root = ?2) AND m.id < ?3
+                         ORDER BY m.id DESC LIMIT ?4"
+                    ),
+                    (channel_id, root, before, limit),
+                )
+                .await?
+            }
+            None => {
+                conn.query(
+                    format!(
+                        "SELECT {MESSAGE_COLUMNS} FROM messages m
+                         WHERE m.channel_id = ?1 AND m.thread_root IS NULL AND m.id < ?2 ORDER BY m.id DESC LIMIT ?3"
+                    ),
+                    (channel_id, before, limit),
+                )
+                .await?
+            }
+        };
+        let mut messages = Vec::new();
+        while let Some(row) = rows.next().await? {
+            messages.push(message_from(&row)?);
+        }
+        messages
+    };
     messages.reverse();
-    complete(&state.db, &mut messages).await?;
-    Ok(Json(messages))
+    complete(db, &mut messages).await?;
+    Ok(messages)
 }
 
 /// `POST /api/channels/{id}/messages`: posts a message, or a reply in a thread.
