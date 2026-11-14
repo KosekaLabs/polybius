@@ -15,10 +15,10 @@ use serde_json::Value;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
-    sync::{mpsc, Notify},
+    sync::{Notify, mpsc},
 };
 
-use crate::jobs::{step, Place};
+use crate::jobs::{Place, step};
 
 /// How long a session may sit with nothing to do before it closes.
 pub const IDLE: Duration = Duration::from_secs(15 * 60);
@@ -195,21 +195,10 @@ pub fn parse(line: &str, data: &Path) -> Vec<Happening> {
     }
 }
 
-/// Whether a `background_tasks_changed` event says any task is still running: from its count when it gives one,
-/// otherwise from the tasks it lists, any of them not yet ended.
+/// Whether a `background_tasks_changed` event says any task is still running: it lists the tasks that run, and an
+/// empty list means none.
 fn any_running(event: &Value) -> bool {
-    for key in ["running", "running_count", "count"] {
-        if let Some(n) = event[key].as_u64() {
-            return n > 0;
-        }
-    }
-    let tasks = event["tasks"].as_array().or_else(|| event["background_tasks"].as_array());
-    tasks.is_some_and(|tasks| {
-        tasks.iter().any(|task| match task["status"].as_str() {
-            Some(status) => matches!(status, "running" | "pending" | "started"),
-            None => true,
-        })
-    })
+    event["tasks"].as_array().is_some_and(|tasks| !tasks.is_empty())
 }
 
 /// Reads a session's events until it exits or closes, keeps its state, and closes it when due.
@@ -296,15 +285,20 @@ mod tests {
             parse(r#"{"type":"result","is_error":true,"result":"Failed."}"#, &data()),
             vec![Happening::Result { text: "Failed.".into(), is_error: true }]
         );
-        assert_eq!(parse(r#"{"type":"system","subtype":"task_notification"}"#, &data()), vec![Happening::Woke]);
-        assert_eq!(
-            parse(r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"status":"running"}]}"#, &data()),
-            vec![Happening::Background { running: true }]
-        );
-        assert_eq!(
-            parse(r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#, &data()),
-            vec![Happening::Background { running: false }]
-        );
+        // (Shapes as Claude Code gives them.)
+        let notification = r#"{"type": "system", "subtype": "task_notification", "task_id": "b1", "status": "completed", "summary": "Background command completed (exit code 0)"}"#;
+        assert_eq!(parse(notification, &data()), vec![Happening::Woke]);
+        let running = r#"{"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": "b1", "run_id": "r1", "task_type": "local_bash", "description": "Sleep 8 seconds"}]}"#;
+        assert_eq!(parse(running, &data()), vec![Happening::Background { running: true }]);
+        let none = r#"{"type": "system", "subtype": "background_tasks_changed", "tasks": []}"#;
+        assert_eq!(parse(none, &data()), vec![Happening::Background { running: false }]);
+        let started = r#"{"type": "system", "subtype": "task_started", "task_id": "b1", "is_backgrounded": true}"#;
+        assert_eq!(parse(started, &data()), vec![Happening::Other]);
+        let updated = r#"{"type": "system", "subtype": "task_updated", "task_id": "b1", "patch": {"status": "completed"}}"#;
+        assert_eq!(parse(updated, &data()), vec![Happening::Other]);
+        let thinking =
+            r#"{"type": "system", "subtype": "thinking_tokens", "estimated_tokens": 50, "estimated_tokens_delta": 50}"#;
+        assert_eq!(parse(thinking, &data()), vec![Happening::Other]);
         assert_eq!(parse(r#"{"type":"system","subtype":"init"}"#, &data()), vec![Happening::Other]);
         assert_eq!(parse("not an event", &data()), Vec::new());
     }
