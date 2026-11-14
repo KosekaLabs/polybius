@@ -754,34 +754,43 @@ pub struct Done {
 /// The agent works on what `message` asks in `channel` (a channel or a direct conversation), carrying on the session of
 /// `job`'s place, and its commits come into the channels' repositories. `job` tells its members how it goes; it asks
 /// what it needs approved in the same place.
-pub async fn work(
+/// What it is given to read: the conversation (or what was said since it last read it, edited messages first), then
+/// what it is to do.
+fn prompt(place: &str, resuming: bool, edited: &str, conversation: &str, ask: &str) -> String {
+    let prompt = if resuming {
+        format!(
+            "This is {place} again. What was said there since you last read it, oldest first (your own answers as they \
+             were posted):\n\n{edited}{conversation}\n{ask}"
+        )
+    } else {
+        format!("This is {place}. The conversation so far, oldest first:\n\n{conversation}\n{ask}")
+    };
+    // Claude Code reads the file named by `@path` in its prompt, so no `@` from the chat reaches it as typed.
+    prompt.replace('@', "\u{FF20}")
+}
+
+/// What a piece of work needs before Claude Code starts: the copies, the approvals desk, the system prompt, the
+/// mounts and the place's sessions.
+struct Setup {
+    copies: Vec<Copy>,
+    identity: Identity,
+    place: String,
+    permissions: &'static str,
+    desk: Option<crate::approvals::Desk>,
+    system: String,
+    mounts: Vec<Mount>,
+    masks: Vec<PathBuf>,
+    sessions: PathBuf,
+}
+
+async fn set_up(
     state: &AppState,
     agent: &Agent,
     me: &User,
     channel: &Channel,
-    message: &Message,
+    asker: &User,
     job: &crate::jobs::Job,
-    standing: Option<&str>,
-) -> Result<Done, String> {
-    let Backend::ClaudeCode { bin, model, effort } = &agent.backend else { return Err("not Claude Code".into()) };
-    let bwrap = bubblewrap().ok_or("no bubblewrap")?;
-    let claude = claude_program(bin)?;
-    let asker =
-        crate::auth::user_by_id(&state.db, message.author_id).await.map_err(|e| e.to_string())?.ok_or("the asker left")?;
-    // Another piece of work first, if one is under way (this one can be stopped while it waits).
-    let _turn = match TURN.try_lock() {
-        Ok(turn) => turn,
-        Err(_) => {
-            job.waiting();
-            tokio::select! {
-                turn = TURN.lock() => turn,
-                who = job.stopped() => {
-                    return Ok(Done { answer: format!("{who} stopped this before I began."), changes: Vec::new() });
-                }
-            }
-        }
-    };
-    job.started();
+) -> Result<Setup, String> {
     job.step("Getting the repositories ready");
     ready_folders(&state.data)?;
     // Every channel's copy, up to date: the whole picture. Only the asker's channels can be changed.
@@ -817,8 +826,8 @@ pub async fn work(
         Some(_) => Some(crate::approvals::approvals_in(&state.db).await),
         None => None,
     };
-    let mut system = instructions(agent, &place, &asker, &copies, &state.data, &admins(state).await, permissions, asking);
-    let mounts = mounts(&state.data, &asker, &copies);
+    let mut system = instructions(agent, &place, asker, &copies, &state.data, &admins(state).await, permissions, asking);
+    let mounts = mounts(&state.data, asker, &copies);
     // Polybius's own backups (its database and keys) stay hidden even inside a mounted folder.
     let backups = crate::backups::folder(state).await.ok().flatten().and_then(|b| std::fs::canonicalize(b).ok());
     let mounts: Vec<Mount> = mounts.into_iter().filter(|m| backups.as_ref().is_none_or(|b| !m.path.starts_with(b))).collect();
@@ -838,6 +847,127 @@ pub async fn work(
     // This place's own sessions, and no other place's: a conversation never reads another's.
     let sessions = place_sessions(&state.data, job.place())?;
     let system = format!("{system}\n\n{}", crate::jobs::CONTINUING);
+    Ok(Setup { copies, identity, place, permissions, desk, system, mounts, masks, sessions })
+}
+
+/// A piece of work in the place's resident session: the message goes into it if it is live, or a session starts.
+/// The answer comes from the session later (`None`); if no session can take the message, it is done as `work` does it.
+#[allow(dead_code)] // (Not wired in yet.)
+pub async fn resident_work(
+    state: &AppState,
+    agent: &Agent,
+    me: &User,
+    channel: &Channel,
+    message: &Message,
+    job: &crate::jobs::Job,
+) -> Result<Option<Done>, String> {
+    match resident_send(state, agent, me, channel, message, job).await {
+        Ok(()) => Ok(None),
+        Err(problem) => {
+            tracing::warn!("The agent's resident session in channel {} failed ({problem}): it works as before", channel.id);
+            work(state, agent, me, channel, message, job, None).await.map(Some)
+        }
+    }
+}
+
+#[allow(dead_code)]
+async fn resident_send(
+    state: &AppState,
+    agent: &Agent,
+    me: &User,
+    channel: &Channel,
+    message: &Message,
+    job: &crate::jobs::Job,
+) -> Result<(), String> {
+    let Backend::ClaudeCode { bin, model, effort } = &agent.backend else { return Err("not Claude Code".into()) };
+    let asker =
+        crate::auth::user_by_id(&state.db, message.author_id).await.map_err(|e| e.to_string())?.ok_or("the asker left")?;
+    let at = job.place();
+    let ask = format!("Do what the last message, {}'s, asks, then answer it.", asker.display_name);
+    let place_words = match channel.kind {
+        ChannelKind::Channel => format!("the channel #{}", channel.name),
+        ChannelKind::Direct => "a direct conversation with you".to_owned(),
+    };
+    let session = crate::jobs::session(&state.db, at).await;
+    let live = crate::resident::is_live(at);
+    // A live session has read up to `seen`; a new one resumes the place's session if it has one.
+    let since = session.as_ref().map(|s| s.seen.min(message.id - 1));
+    let seen_at = crate::db::now();
+    // (Attachments are not given to a resident session yet.)
+    let (conversation, seen) = crate::agents::transcript_since(state, channel, message, since, None).await?;
+    let edited = match (&session, since) {
+        (Some(session), Some(since)) => crate::agents::edited_since(state, channel, message, since, session.seen_at).await?,
+        _ => String::new(),
+    };
+    let resuming = session.is_some();
+    let prompt = prompt(&place_words, resuming, &edited, &conversation, &ask);
+    if !live {
+        // The copies are made ready only when a session starts.
+        let bwrap = bubblewrap().ok_or("no bubblewrap")?;
+        let claude = claude_program(bin)?;
+        let Setup { copies, identity, permissions, desk, system, mounts, masks, sessions, .. } =
+            set_up(state, agent, me, channel, &asker, job).await?;
+        let id = session.as_ref().map_or_else(crate::jobs::new_session_id, |s| s.id.clone());
+        let mut command =
+            contained(&bwrap, &claude, &state.data, &copies, &identity, &mounts, &masks, &sessions, desk.as_ref());
+        command
+            .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
+            .args([if resuming { "--resume" } else { "--session-id" }, &id])
+            .args(["--permission-mode", crate::agents::claude_mode(permissions)])
+            .args(crate::approvals::arguments(desk.as_ref()))
+            .args(["--strict-mcp-config", "--append-system-prompt", &system]);
+        if let Some(model) = model {
+            command.args(["--model", model]);
+        }
+        if let Some(effort) = effort {
+            command.args(["--effort", effort]);
+        }
+        // Its happenings are taken by the session's own task (next step: steps, answers, changes, the desk).
+        let (events, mut happenings) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move { while happenings.recv().await.is_some() {} });
+        job.step("Starting");
+        crate::resident::spawn(at, command, state.data.clone(), events).map_err(|e| format!("I could not be started: {e}"))?;
+        crate::jobs::keep(&state.db, at, &id, seen, seen_at).await;
+        crate::resident::send(at, &prompt).await.map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    crate::resident::send(at, &prompt).await.map_err(|e| e.to_string())?;
+    if let Some(session) = session {
+        crate::jobs::keep(&state.db, at, &session.id, seen, seen_at).await;
+    }
+    Ok(())
+}
+
+pub async fn work(
+    state: &AppState,
+    agent: &Agent,
+    me: &User,
+    channel: &Channel,
+    message: &Message,
+    job: &crate::jobs::Job,
+    standing: Option<&str>,
+) -> Result<Done, String> {
+    let Backend::ClaudeCode { bin, model, effort } = &agent.backend else { return Err("not Claude Code".into()) };
+    let bwrap = bubblewrap().ok_or("no bubblewrap")?;
+    let claude = claude_program(bin)?;
+    let asker =
+        crate::auth::user_by_id(&state.db, message.author_id).await.map_err(|e| e.to_string())?.ok_or("the asker left")?;
+    // Another piece of work first, if one is under way (this one can be stopped while it waits).
+    let _turn = match TURN.try_lock() {
+        Ok(turn) => turn,
+        Err(_) => {
+            job.waiting();
+            tokio::select! {
+                turn = TURN.lock() => turn,
+                who = job.stopped() => {
+                    return Ok(Done { answer: format!("{who} stopped this before I began."), changes: Vec::new() });
+                }
+            }
+        }
+    };
+    job.started();
+    let Setup { copies, identity, place, permissions, desk, system, mounts, masks, sessions } =
+        set_up(state, agent, me, channel, &asker, job).await?;
     // The place's session goes on if it has one (or starts anew if it cannot); a new one reads the whole conversation.
     let mut session = crate::jobs::session(&state.db, job.place()).await;
     // What it is to do: what the last message asks, or, on its own schedule, the standing instruction.
@@ -865,16 +995,7 @@ pub async fn work(
             Some(session) => (session.id.clone(), true),
             None => (crate::jobs::new_session_id(), false),
         };
-        let prompt = if resuming {
-            format!(
-                "This is {place} again. What was said there since you last read it, oldest first (your own answers as \
-                 they were posted):\n\n{edited}{conversation}\n{ask}"
-            )
-        } else {
-            format!("This is {place}. The conversation so far, oldest first:\n\n{conversation}\n{ask}")
-        };
-        // Claude Code reads the file named by `@path` in its prompt, so no `@` from the chat reaches it as typed.
-        let prompt = prompt.replace('@', "\u{FF20}");
+        let prompt = prompt(&place, resuming, &edited, &conversation, &ask);
         let mut command =
             contained(&bwrap, &claude, &state.data, &copies, &identity, &mounts, &masks, &sessions, desk.as_ref());
         command

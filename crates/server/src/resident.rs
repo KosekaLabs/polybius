@@ -83,6 +83,11 @@ fn find(place: Place) -> Option<Arc<Session>> {
     live().get(&place).cloned()
 }
 
+/// Whether resident sessions are switched on (`POLYBIUS_AGENT_RESIDENT=1`); otherwise each message starts a process.
+pub fn enabled() -> bool {
+    std::env::var("POLYBIUS_AGENT_RESIDENT").is_ok_and(|v| v == "1")
+}
+
 /// Whether a place has a live session.
 pub fn is_live(place: Place) -> bool {
     live().contains_key(&place)
