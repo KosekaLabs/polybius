@@ -225,6 +225,28 @@ pub async fn check_unsent(db: &Db, uploader: Id, attachments: &[Id]) -> ApiResul
     Ok(())
 }
 
+/// The attachments among `ids` that are `uploader`'s own and not sent yet, in the order asked (for a draft).
+pub async fn unsent_of(db: &Db, uploader: Id, ids: &[Id]) -> ApiResult<Vec<Attachment>> {
+    let conn = db.conn().await;
+    let mut found = Vec::new();
+    for id in ids {
+        let mut rows = conn
+            .query(
+                format!(
+                    "SELECT {ATTACHMENT_COLUMNS} FROM attachments WHERE id = ?1 AND uploader_id = ?2 AND message_id IS NULL"
+                ),
+                (*id, uploader),
+            )
+            .await?;
+        if let Some(row) = rows.next().await?
+            && !found.iter().any(|a: &Attachment| a.id == *id)
+        {
+            found.push(attachment_from(&row)?);
+        }
+    }
+    Ok(found)
+}
+
 /// Ties uploaded attachments to the message just posted. Only the uploader's own attachments, not yet sent, are taken;
 /// if one was taken meanwhile (the same file sent twice at once), none stays tied and the caller deletes the message.
 pub async fn link(db: &Db, message_id: Id, uploader: Id, attachments: &[Id]) -> ApiResult<()> {
@@ -356,8 +378,19 @@ async fn attachment_by_id(db: &Db, id: Id) -> ApiResult<Option<(Attachment, Id, 
     })
 }
 
-/// `GET /api/files/{id}`: an attachment's bytes, for whoever may read its message (or its uploader, before it is
-/// sent).
+/// Whether the attachment `id`, not sent yet, is in a draft `uploader` shares in a place `reader` is in.
+pub async fn in_draft_for(state: &AppState, uploader: Id, id: Id, reader: Id) -> ApiResult<bool> {
+    for channel_id in state.live.drafts(|d| d.showing(uploader, id)) {
+        let channel = crate::chat::channel_by_id(&state.db, channel_id).await?;
+        if channel.is_some_and(|c| c.members.contains(&reader)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// `GET /api/files/{id}`: an attachment's bytes, for whoever may read its message. Before it is sent, for its uploader,
+/// and for the members of a place where a draft they share holds it (they see it as they will once it is sent).
 pub async fn serve(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -371,6 +404,7 @@ pub async fn serve(
             crate::chat::accessible_message(&state.db, message_id, &me).await?;
         }
         None if uploader == me.id => {}
+        None if in_draft_for(&state, uploader, id, me.id).await? => {}
         None => return Err(not_found()),
     }
     let mut response =

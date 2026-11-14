@@ -64,7 +64,7 @@ async fn updated(state: &AppState, id: Id) -> ApiResult<User> {
     Ok(user)
 }
 
-/// `PATCH /api/me`: changes the name shown and the username, each only if given.
+/// `PATCH /api/me`: changes the name shown, the username, and whether one's drafts show live, each only if given.
 pub async fn edit(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -89,6 +89,9 @@ pub async fn edit(
             if let Some(username) = &username {
                 conn.execute("UPDATE users SET username = ?1 WHERE id = ?2", (username.as_str(), me.id)).await?;
             }
+        }
+        if let Some(shared) = form.live_drafts {
+            crate::drafts::share(&state, me.id, shared).await?;
         }
         Ok(Json(updated(&state, me.id).await?))
     })

@@ -206,7 +206,10 @@ pub async fn workspace(State(state): State<AppState>, CurrentUser(me): CurrentUs
     let now = crate::db::now();
     let (statuses, activities) =
         state.live.track(|tracker| (users.iter().map(|u| tracker.status(u.id, now)).collect(), tracker.activities_for(me.id)));
-    Ok(Json(Workspace { me, users, channels, space, terminal, statuses, activities }))
+    let places: std::collections::HashSet<Id> = channels.iter().map(|c| c.id).collect();
+    let drafts = state.live.drafts(|d| d.seen_by(me.id, &places));
+    let live_drafts = crate::drafts::shares(&state.db, me.id).await;
+    Ok(Json(Workspace { me, users, channels, space, terminal, statuses, activities, drafts, live_drafts }))
 }
 
 /// `POST /api/channels`: an admin makes a channel.
@@ -627,6 +630,8 @@ pub async fn post_anchored(
         None => None,
     };
     state.live.send(audience(&channel), Event::MessagePosted { message: message.clone(), root });
+    // The draft it was written in is gone, for everyone: it is this message now.
+    crate::drafts::posted(state, me.id, id, &[form.thread_root, thread_root], message.id).await;
     crate::push::notify(state, &channel, &message, me);
     Ok((message, channel))
 }
