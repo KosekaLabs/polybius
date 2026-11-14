@@ -1,100 +1,12 @@
-//! The theme, the mode and the font: applied to the root element (`data-theme`, `data-mode`, `--font-chosen`),
-//! remembered on this device, and kept in step with the system when the mode is `System`. index.html applies the
-//! remembered theme before the first paint; this module takes over once the app runs.
+//! The theme and the mode: applied to the root element (`data-theme`, `data-mode`), remembered on this device, and kept
+//! in step with the system when the mode is `System`. index.html applies the remembered theme before the first paint;
+//! this module takes over once the app runs. The fonts are Polybius's own (themes.css), the same for everyone.
 
-use polybius_protocol::{Id, Mode, Space, Theme};
+use polybius_protocol::{Mode, Theme};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 
 const THEME_KEY: &str = "polybius-theme";
 const MODE_KEY: &str = "polybius-mode";
-const FONT_KEY: &str = "polybius-font";
-
-/// The font someone reads Polybius in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FontChoice {
-    /// The one the space chose (Geist, unless an admin set another).
-    Space,
-    /// Geist, which ships with the app.
-    Geist,
-    /// The device's own.
-    System,
-    /// One of the space's fonts.
-    Uploaded(Id),
-}
-
-/// The font chosen on this device.
-pub fn font_choice() -> FontChoice {
-    match storage().and_then(|s| s.get_item(FONT_KEY).ok().flatten()).as_deref() {
-        Some("geist") => FontChoice::Geist,
-        Some("system") => FontChoice::System,
-        Some(id) => id.parse().map_or(FontChoice::Space, FontChoice::Uploaded),
-        None => FontChoice::Space,
-    }
-}
-
-/// Remembers the font chosen on this device, and applies it.
-pub fn set_font_choice(choice: FontChoice, space: &Space) {
-    if let Some(s) = storage() {
-        let value = match choice {
-            FontChoice::Space => "space".to_owned(),
-            FontChoice::Geist => "geist".to_owned(),
-            FontChoice::System => "system".to_owned(),
-            FontChoice::Uploaded(id) => id.to_string(),
-        };
-        let _ = s.set_item(FONT_KEY, &value);
-    }
-    apply_font(space);
-}
-
-/// The family name an uploaded font gets in the page.
-pub fn font_family(id: Id) -> String {
-    format!("Polybius Font {id}")
-}
-
-/// The `@font-face` rules of the space's fonts, so each can be shown in its own face (in the settings) and chosen.
-fn font_faces(space: &Space) -> String {
-    space
-        .fonts
-        .iter()
-        .map(|f| {
-            format!(
-                "@font-face{{font-family:\"{}\";src:url(\"/api/fonts/{}\");font-weight:100 900;font-display:swap}}",
-                font_family(f.id),
-                f.id
-            )
-        })
-        .collect()
-}
-
-/// Applies the font chosen on this device (or the space's), declaring the space's fonts to the page.
-pub fn apply_font(space: &Space) {
-    let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
-    let style = match document.get_element_by_id("polybius-fonts") {
-        Some(style) => style,
-        None => {
-            let Ok(style) = document.create_element("style") else { return };
-            style.set_id("polybius-fonts");
-            if let Some(head) = document.head() {
-                let _ = head.append_child(&style);
-            }
-            style
-        }
-    };
-    style.set_text_content(Some(&font_faces(space)));
-    let exists = |id: Id| space.fonts.iter().any(|f| f.id == id);
-    let chosen = match font_choice() {
-        FontChoice::Space => space.font.filter(|id| exists(*id)).map(|id| format!("\"{}\"", font_family(id))),
-        FontChoice::Geist => None,
-        FontChoice::System => Some("system-ui".to_owned()),
-        FontChoice::Uploaded(id) if exists(id) => Some(format!("\"{}\"", font_family(id))),
-        FontChoice::Uploaded(_) => space.font.filter(|id| exists(*id)).map(|id| format!("\"{}\"", font_family(id))),
-    };
-    let Some(root) = document.document_element().and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok()) else { return };
-    let _ = match chosen {
-        Some(family) => root.style().set_property("--font-chosen", &family),
-        None => root.style().remove_property("--font-chosen").map(|_| ()),
-    };
-}
 
 /// Runs `change` as a view transition where the browser has them (the page cross-fades into the new theme), else at
 /// once.

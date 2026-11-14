@@ -1,9 +1,9 @@
 //! Backups of the whole workspace: its database, the channels' repositories (with their drafts and icons beside them),
-//! the attachments, the profile pictures, the fonts, the key that signs notifications and the settings file, copied
-//! into a folder of their own, named by the moment it was made (in UTC), in the backups' place (`/data/backup/polybius/`
-//! at Koseka). Polybius makes one a day by itself once a place is set (by `POLYBIUS_BACKUPS`, set at installation, or
-//! by an admin in the settings), and one whenever it is asked (the settings, or `polybius backup`); it keeps the last
-//! few, fourteen unless told otherwise.
+//! the attachments, the profile pictures, the key that signs notifications and the settings file, copied into a folder
+//! of their own, named by the moment it was made (in UTC), in the backups' place (`/data/backup/polybius/` at Koseka).
+//! Polybius makes one a day by itself once a place is set (by `POLYBIUS_BACKUPS`, set at installation, or by an admin
+//! in the settings), and one whenever it is asked (the settings, or `polybius backup`); it keeps the last few, fourteen
+//! unless told otherwise.
 //!
 //! Each backup is whole, yet costs only what changed: a file the last backup has, unchanged, is linked to it rather
 //! than copied (git's objects and the attachments never change). The database is copied while it is held, so the copy
@@ -261,11 +261,11 @@ async fn copy_workspace(state: &AppState, folder: &FsPath, started: &mut Option<
             copied.new += part.new;
         }
     }
-    // The files no one changes in place (attachments, pictures, fonts, the folders brought in), and the keys.
+    // The files no one changes in place (attachments, pictures, the folders brought in), and the keys.
     let (data, target_folder, last_folder) = (state.data.clone(), target.clone(), last.clone());
     let rest = tokio::task::spawn_blocking(move || {
         let mut copied = Copied::default();
-        for name in ["files", "avatars", "fonts", "folders"] {
+        for name in ["files", "avatars", "folders"] {
             let from = data.join(name);
             if from.is_dir() {
                 let last = last_folder.as_ref().map(|l| l.join(name));
@@ -455,19 +455,10 @@ pub async fn backup_now(State(state): State<AppState>, CurrentUser(me): CurrentU
     .await
 }
 
-/// What a restore replaces in the workspace's folder.
-const RESTORED: [&str; 10] = [
-    "polybius.db",
-    "polybius.db-wal",
-    "polybius.db-shm",
-    "repositories",
-    "files",
-    "avatars",
-    "fonts",
-    "folders",
-    "push.key",
-    "env",
-];
+/// What a restore replaces in the workspace's folder. Anything else in a backup is left out (an older backup's
+/// `fonts/`, from when a workspace could upload its own), and anything else in the folder stays as it is.
+const RESTORED: [&str; 9] =
+    ["polybius.db", "polybius.db-wal", "polybius.db-shm", "repositories", "files", "avatars", "folders", "push.key", "env"];
 
 /// Puts a backup back in place of the workspace's data (`polybius restore`, the server stopped). The backup is first
 /// copied whole beside the data (`.restoring-{moment}/`; never linked: the database changes in place), and only then
@@ -565,6 +556,30 @@ mod tests {
         for not in ["2026-11-13-030000.partial", "archive", "2026-11-13", "2026_11_13-030000"] {
             assert!(!is_backup_name(not), "{not}");
         }
+    }
+
+    #[test]
+    fn older_backups_restore_without_their_fonts() {
+        let root = std::env::temp_dir().join(format!("polybius-restore-test-{}", now()));
+        let (data, backup) = (root.join("data"), root.join("backup"));
+        for dir in [data.join("files"), data.join("fonts"), backup.join("files"), backup.join("fonts")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(data.join("polybius.db"), b"now").unwrap();
+        std::fs::write(data.join("files/1"), b"now").unwrap();
+        std::fs::write(data.join("fonts/1"), b"left").unwrap();
+        std::fs::write(backup.join("backup.json"), b"{}").unwrap();
+        std::fs::write(backup.join("polybius.db"), b"then").unwrap();
+        std::fs::write(backup.join("files/1"), b"then").unwrap();
+        std::fs::write(backup.join("fonts/2"), b"uploaded").unwrap();
+        let aside = restore(&data, &backup).unwrap();
+        assert_eq!(std::fs::read(data.join("polybius.db")).unwrap(), b"then");
+        assert_eq!(std::fs::read(data.join("files/1")).unwrap(), b"then");
+        assert_eq!(std::fs::read(aside.join("files/1")).unwrap(), b"now");
+        // The backup's fonts are not brought back, and the folder's own stay where they are.
+        assert!(!data.join("fonts/2").exists());
+        assert_eq!(std::fs::read(data.join("fonts/1")).unwrap(), b"left");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -1,6 +1,6 @@
-//! The settings: one's profile (picture, name, username), password, the appearance on this device (theme,
-//! mode, font, and importing a font into the space), the space itself (for admins: its name, its default font,
-//! invites, its backups and its address), and signing out. Polybius never asks for an email address.
+//! The settings: one's profile (picture, name, username), password, the appearance on this device (theme and
+//! mode), the space itself (for admins: its name, invites, its backups and its address), and signing out. Polybius
+//! never asks for an email address.
 
 use polybius_protocol::{
     Address, AgentCode, AgentSetup, AgentSignIn, Backup, Backups, ChangePassword, EditAddress, EditAgent, EditBackups,
@@ -11,8 +11,7 @@ use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::{
-    api,
-    appearance::{self, FontChoice},
+    api, appearance,
     store::Store,
     ui::{avatar, icon},
 };
@@ -375,16 +374,10 @@ fn password(store: Store) -> View {
     card("Password", "", content)
 }
 
-fn appearance_card(store: Store) -> View {
+fn appearance_card() -> View {
     let (theme0, mode0) = appearance::remembered();
     let theme = create_signal(theme0);
     let mode = create_signal(mode0);
-    let font = create_signal(appearance::font_choice());
-    let picker = create_node_ref();
-    let importing = create_signal(false);
-    let me = store.me.with_untracked(|m| m.as_ref().map_or(0, |u| u.id));
-    let is_admin = store.me.with_untracked(|m| m.as_ref().is_some_and(|u| u.is_admin));
-
     let pick_theme = move |t: Theme| {
         theme.set(t);
         appearance::change(t, mode.get_untracked());
@@ -393,81 +386,6 @@ fn appearance_card(store: Store) -> View {
         mode.set(m);
         appearance::change(theme.get_untracked(), m);
     };
-    let pick_font = move |choice: FontChoice| {
-        font.set(choice);
-        appearance::set_font_choice(choice, &store.space.get_clone_untracked());
-    };
-    let on_font = move |e: web_sys::Event| {
-        let Some(file) = picked_file(&e) else { return };
-        importing.set(true);
-        spawn_local(async move {
-            let path = format!("/api/fonts?name={}", crate::markdown::encode(&file.name()));
-            match api::send_blob::<Space>("POST", &path, &file).await {
-                Ok(space) => {
-                    let newest = space.fonts.iter().map(|f| f.id).max();
-                    store.apply(polybius_protocol::Event::SpaceUpdated(space));
-                    // The settings may be closed by now: the choice is kept all the same.
-                    if let Some(id) = newest {
-                        let choice = FontChoice::Uploaded(id);
-                        appearance::set_font_choice(choice, &store.space.get_clone_untracked());
-                        if font.is_alive() {
-                            font.set(choice);
-                        }
-                    }
-                }
-                Err(e) => store.fail(e),
-            }
-            if importing.is_alive() {
-                importing.set(false);
-            }
-        });
-    };
-    let remove_font = move |id: polybius_protocol::Id| {
-        let confirmed = web_sys::window()
-            .and_then(|w| w.confirm_with_message("Remove this font from the workspace, for everyone?").ok())
-            .unwrap_or(false);
-        if !confirmed {
-            return;
-        }
-        spawn_local(async move {
-            match api::delete::<Space>(&format!("/api/fonts/{id}")).await {
-                Ok(space) => store.apply(polybius_protocol::Event::SpaceUpdated(space)),
-                Err(e) => store.fail(e),
-            }
-        });
-    };
-    let space_font_name = move || {
-        store
-            .space
-            .with(|s| s.font.and_then(|id| s.fonts.iter().find(|f| f.id == id)).map_or("Geist".to_owned(), |f| f.name.clone()))
-    };
-    let font_row = move |choice: FontChoice, name: String, family: String, removable: Option<polybius_protocol::Id>| {
-        let badge_style = format!("font-family: {family}");
-        let name_style = badge_style.clone();
-        view! {
-            div(class=move || if font.get() == choice { "menu-item bg-[var(--hover)]" } else { "menu-item" }) {
-                button(
-                    r#type="button",
-                    class="flex min-w-0 flex-1 items-center gap-1 text-left",
-                    aria-pressed=move || (font.get() == choice).to_string(),
-                    on:click=move |_| pick_font(choice),
-                ) {
-                    span(class="grid h-8 w-8 flex-none place-items-center rounded-full glass-chip text-[15px]", style=badge_style) { "Aa" }
-                    span(class="min-w-0 flex-1 truncate", style=name_style) { (name) }
-                    span(class=move || if font.get() == choice { "text-accent" } else { "text-transparent" }) { (icon("check-circle", "h-5 w-5")) }
-                }
-                (match removable {
-                    Some(id) => view! {
-                        button(r#type="button", class="btn btn-icon btn-small btn-danger", aria-label="Remove the font", title="Remove the font", on:click=move |_| remove_font(id)) {
-                            (icon("trash-bin-minimalistic", "h-4 w-4"))
-                        }
-                    },
-                    None => view! {},
-                })
-            }
-        }
-    };
-
     let content = view! {
         div {
             span(class="label") { "Theme" }
@@ -502,25 +420,6 @@ fn appearance_card(store: Store) -> View {
                 }).collect::<Vec<_>>())
             }
         }
-        div {
-            div(class="flex items-center justify-between pb-1/2") {
-                span(class="label mb-0") { "Font" }
-                input(r#ref=picker, r#type="file", accept=".woff2,.woff,.ttf,.otf,font/woff2,font/woff,font/ttf,font/otf", class="hidden", on:change=on_font)
-                button(r#type="button", class="btn btn-small btn-glass", disabled=move || importing.get(), on:click=move |_| {
-                    if let Some(input) = picker.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) { input.click(); }
-                }) { (icon("upload-minimalistic", "h-4 w-4")) (if importing.get() { "Importing…" } else { "Import a font" }) }
-            }
-            div(class="space-y-1/5") {
-                (font_row(FontChoice::Space, format!("The workspace's ({})", space_font_name()), "inherit".into(), None))
-                (font_row(FontChoice::Geist, "Geist".into(), "Geist".into(), None))
-                (font_row(FontChoice::System, "This device's".into(), "system-ui".into(), None))
-                (store.space.with(|s| s.fonts.clone()).into_iter().map(|f| {
-                    let removable = (f.uploaded_by == me || is_admin).then_some(f.id);
-                    font_row(FontChoice::Uploaded(f.id), f.name.clone(), format!("\"{}\"", appearance::font_family(f.id)), removable)
-                }).collect::<Vec<_>>())
-            }
-            p(class="hint") { "The font is chosen for this device. An imported font (WOFF2, WOFF, TTF or OTF) is shared with the whole workspace." }
-        }
     };
     card("Appearance", "", content)
 }
@@ -531,16 +430,7 @@ fn space_card(store: Store) -> View {
     let saved = create_selector(move || store.space.with(|s| s.name.clone()));
     let rename = move |e: web_sys::SubmitEvent| {
         e.prevent_default();
-        let form = EditSpace { name: Some(name.get_clone()), font: None };
-        spawn_local(async move {
-            match api::patch::<Space>("/api/space", &form).await {
-                Ok(space) => store.apply(polybius_protocol::Event::SpaceUpdated(space)),
-                Err(e) => store.fail(e),
-            }
-        });
-    };
-    let set_font = move |id: polybius_protocol::Id| {
-        let form = EditSpace { name: None, font: Some(id) };
+        let form = EditSpace { name: Some(name.get_clone()) };
         spawn_local(async move {
             match api::patch::<Space>("/api/space", &form).await {
                 Ok(space) => store.apply(polybius_protocol::Event::SpaceUpdated(space)),
@@ -560,9 +450,6 @@ fn space_card(store: Store) -> View {
             }
         });
     };
-    let fonts = create_selector(move || {
-        store.space.with(|s| (s.font, s.fonts.iter().map(|f| (f.id, f.name.clone())).collect::<Vec<_>>()))
-    });
     let content = view! {
         form(class="flex items-end gap-1", on:submit=rename) {
             label(class="block min-w-0 flex-1") {
@@ -574,23 +461,6 @@ fn space_card(store: Store) -> View {
             } else {
                 view! {}
             })
-        }
-        div {
-            span(class="label") { "Default font" }
-            div(class="flex flex-wrap gap-1") {
-                (move || {
-                    let (current, list) = fonts.get_clone();
-                    let mut choices = vec![(0, "Geist".to_owned())];
-                    choices.extend(list);
-                    choices.into_iter().map(|(id, label)| {
-                        let pressed = current.unwrap_or(0) == id;
-                        view! {
-                            button(r#type="button", class="segment glass-chip", aria-pressed=pressed.to_string(), on:click=move |_| set_font(id)) { (label) }
-                        }
-                    }).collect::<Vec<_>>()
-                })
-            }
-            p(class="hint") { "What everyone sees unless they choose another font. Import a font under Appearance first." }
         }
         div {
             span(class="label") { "Invite someone" }
@@ -1091,7 +961,7 @@ pub fn Settings() -> View {
     // changed (the profile, the space), losing what is being typed in it.
     let is_admin = store.me.with_untracked(|m| m.as_ref().is_some_and(|u| u.is_admin));
     let profile_card = profile(store);
-    let appearance = appearance_card(store);
+    let appearance = appearance_card();
     let notifications = notifications_card(store);
     let password_card = password(store);
     let space = if is_admin {

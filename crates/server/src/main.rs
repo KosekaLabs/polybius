@@ -71,8 +71,6 @@ pub struct AppState {
     pub folders: PathBuf,
     /// Where profile pictures are kept, each named by its owner's id.
     pub avatars: PathBuf,
-    /// Where the space's fonts are kept, each named by its id.
-    pub fonts: PathBuf,
     /// Git, and the hosted repositories (`repositories/` in the data folder).
     pub git: std::sync::Arc<repos::Git>,
     /// The key that signs notifications to people's devices (none if it could not be made: notifications are off).
@@ -190,8 +188,6 @@ fn api() -> Router<AppState> {
         .route("/push/test", post(push::test))
         .route("/workspace", get(chat::workspace))
         .route("/space", patch(space::edit))
-        .route("/fonts", post(space::upload).layer(DefaultBodyLimit::max(16 * 1024 * 1024)))
-        .route("/fonts/{id}", get(space::serve).delete(space::remove))
         .route("/channels", post(chat::create_channel))
         .route("/channels/{id}", patch(chat::edit_channel))
         .route("/channels/{id}/members", post(chat::invite_member))
@@ -288,8 +284,7 @@ pub async fn open_workspace(data: PathBuf) -> Result<AppState> {
     let files = data.join("files");
     let folders = data.join("folders");
     let avatars = data.join("avatars");
-    let fonts = data.join("fonts");
-    for dir in [&files, &folders, &avatars, &fonts] {
+    for dir in [&files, &folders, &avatars] {
         std::fs::create_dir_all(dir).context(format!("Could not create the data folder {}.", dir.display()))?;
     }
     // The data folder ignores itself, so a workspace's data can never be committed by mistake when it lives inside a
@@ -299,7 +294,7 @@ pub async fn open_workspace(data: PathBuf) -> Result<AppState> {
         std::fs::write(&ignore, "# Polybius's data: never committed.\n*\n")
             .context("Could not write the data folder's .gitignore.")?;
     }
-    for dir in [&files, &avatars, &fonts] {
+    for dir in [&files, &avatars] {
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.flatten() {
                 if entry.file_name().to_string_lossy().ends_with(".part") {
@@ -334,7 +329,6 @@ pub async fn open_workspace(data: PathBuf) -> Result<AppState> {
         files,
         folders,
         avatars,
-        fonts,
         push,
         secure_cookies: url.starts_with("https://"),
         public_origin: origin_of(&url),

@@ -42,7 +42,7 @@ export default {
 				record: token("record"),
 			},
 			fontFamily: {
-				// The font chosen in the settings (one the space uploaded, Koseka Sans for Koseka), else Geist (themes.css).
+				// Geist, and Geist Mono for code: Polybius's own, the same for everyone (themes.css).
 				sans: ["var(--font-sans)"],
 				mono: ["var(--font-mono)"],
 			},
