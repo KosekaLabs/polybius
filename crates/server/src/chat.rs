@@ -737,8 +737,11 @@ pub async fn edit_message(
             .await
             .execute("UPDATE messages SET body = ?1, edited_at = ?2 WHERE id = ?3", (body.as_str(), now(), id))
             .await?;
+        let before = message.body;
         let message = message_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?;
         state.live.send(audience(&channel), Event::MessageEdited(message.clone()));
+        // An edit that newly mentions the agent asks it, as a new message would.
+        crate::agents::consider_edit(&state, &channel, &before, &message, &me);
         Ok(Json(message))
     })
     .await

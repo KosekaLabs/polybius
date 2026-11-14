@@ -437,6 +437,12 @@ pub fn mentions(body: &str, username: &str) -> bool {
     })
 }
 
+/// Whether an edit from `before` to `after` newly asks for the agent: only in a channel, when the mention of
+/// `@username` is new. A direct conversation is left out: every message there already asks it.
+fn newly_addressed(before: &str, after: &str, channel: &Channel, username: &str) -> bool {
+    channel.kind == ChannelKind::Channel && !mentions(before, username) && mentions(after, username)
+}
+
 /// Makes sure the configured agent is in the workspace, and that everyone has a direct conversation with it. Returns
 /// whether it is.
 pub async fn ensure(state: &AppState) -> bool {
@@ -474,6 +480,26 @@ pub async fn open_direct_with(state: &AppState, user_id: Id) {
 /// Called after every message posted by a person: if it asks for the agent, the agent answers in the background. The
 /// request is kept until its answer is posted (see `pending`).
 pub fn consider(state: &AppState, channel: &Channel, message: &Message, author: &User) {
+    ask_if(state, channel, message, author, |config, agent, channel, message| {
+        addressed(&message.body, channel, agent.id, &config.username)
+    });
+}
+
+/// Called after every edit by a person: an edit that newly mentions the agent in a channel asks it, as a new message
+/// mentioning it would. In a direct conversation every message already asks it, and an edit there reaches the session
+/// working on it (see `edited_since`); an edit of a message that already mentioned it asks nothing more.
+pub fn consider_edit(state: &AppState, channel: &Channel, before: &str, message: &Message, author: &User) {
+    let before = before.to_owned();
+    ask_if(state, channel, message, author, move |config, _, channel, message| {
+        newly_addressed(&before, &message.body, channel, &config.username)
+    });
+}
+
+/// The agent answers `message` in the background if `asks` says the message asks for it, and the author is a person.
+fn ask_if<F>(state: &AppState, channel: &Channel, message: &Message, author: &User, asks: F)
+where
+    F: FnOnce(&Agent, &User, &Channel, &Message) -> bool + Send + 'static,
+{
     // Without a configuration (removed since the agent joined), it stays quiet rather than answer with errors.
     if configured().is_none() || author.is_agent {
         return;
@@ -485,7 +511,7 @@ pub fn consider(state: &AppState, channel: &Channel, message: &Message, author: 
         else {
             return;
         };
-        if !addressed(&message.body, &channel, agent.id, &config.username) {
+        if !asks(&config, &agent, &channel, &message) {
             return;
         }
         // Mentioned in a channel it is not in: the mention invites it.
@@ -1137,6 +1163,18 @@ mod tests {
         assert!(addressed("hello", &channel(ChannelKind::Direct, vec![1, 9]), 9, "claude"));
         // A direct conversation between people never reaches it, mention or not.
         assert!(!addressed("@claude what do you think?", &channel(ChannelKind::Direct, vec![1, 2]), 9, "claude"));
+    }
+
+    #[test]
+    fn edits_that_add_a_mention() {
+        let general = channel(ChannelKind::Channel, vec![1, 2]);
+        assert!(newly_addressed("can you help?", "@claude can you help?", &general, "claude"));
+        // Already asked, or no longer asked: nothing new.
+        assert!(!newly_addressed("@claude help", "@claude, help please", &general, "claude"));
+        assert!(!newly_addressed("@claude help", "help", &general, "claude"));
+        assert!(!newly_addressed("help", "@claude.smith help", &general, "claude"));
+        // In a direct conversation every message already asks it.
+        assert!(!newly_addressed("help", "@claude help", &channel(ChannelKind::Direct, vec![1, 9]), "claude"));
     }
 
     fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
