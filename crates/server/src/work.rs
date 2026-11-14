@@ -16,6 +16,10 @@
 //! takes its commits from a bundle. Claude Code's settings are the server's own, read only. The network is still the
 //! server's (Claude and the package registries need it). It signs in on its own (`polybius agent sign-in`), so it never
 //! uses anyone else's session; until then, or without bubblewrap, it only talks.
+//!
+//! Here each message (or scheduled look) is one run, on the shared copies, one such run at a time. With resident
+//! sessions (`POLYBIUS_AGENT_RESIDENT=1`, see `session`), a conversation or a thread keeps its Claude Code session
+//! running between messages instead, in copies of its own, beside the others.
 
 use std::{
     path::{Path as FsPath, PathBuf},

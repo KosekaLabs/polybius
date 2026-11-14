@@ -1,7 +1,7 @@
 //! Resident agent sessions: one Claude Code process per place (a direct conversation, a thread), kept alive between
 //! messages. Messages go in on its input as JSON lines, its events come out on its output, one `result` per turn. When a
 //! background task of its own ends, it begins a turn by itself. A session works for one person (with their rights), and
-//! closes when idle, when stuck, near its hard limit (once idle), or when stopped.
+//! closes when idle, when stuck, at its hard limit, when retired (once idle), or when stopped.
 
 use std::{
     collections::HashMap,
