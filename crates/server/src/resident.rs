@@ -331,13 +331,6 @@ pub async fn retire(place: Place) {
     let _ = phase.wait_for(|p| *p == Phase::Closed).await;
 }
 
-/// Waits until a place's session has closed (at once if there is none).
-pub async fn closed(place: Place) {
-    let Some(session) = find(place) else { return };
-    let mut phase = session.phase.subscribe();
-    let _ = phase.wait_for(|p| *p == Phase::Closed).await;
-}
-
 /// Waits until a place's session begins; false if it closed first (or there is none).
 pub async fn began(place: Place) -> bool {
     let Some(session) = find(place) else { return false };
@@ -350,12 +343,14 @@ fn user_line(text: &str) -> String {
     serde_json::json!({ "type": "user", "message": { "role": "user", "content": text } }).to_string()
 }
 
-/// What a happening changes in a session's state. A step means a turn runs, even one it began by itself.
+/// What a happening changes in a session's state. A step means a turn runs; a turn it begins by itself is one more,
+/// even beside another.
 pub fn apply(state: &mut State, happening: &Happening, now: Instant) {
     state.last = now;
     match happening {
         Happening::Began => state.began = true,
-        Happening::Step(_) | Happening::Woke => state.turns = state.turns.max(1),
+        Happening::Step(_) => state.turns = state.turns.max(1),
+        Happening::Woke => state.turns += 1,
         Happening::Result { .. } => state.turns = state.turns.saturating_sub(1),
         Happening::Background { running } => state.background = *running,
         Happening::Closed { .. } | Happening::Other => {}
@@ -605,6 +600,12 @@ mod tests {
         // (A result never counts below none.)
         apply(&mut state, &Happening::Result { text: String::new(), is_error: false }, now);
         assert_eq!(state.turns, 0);
+        // A turn it begins by itself while a message's turn runs is one more: the first result leaves it at work.
+        state.turns = 1;
+        apply(&mut state, &Happening::Woke, now);
+        apply(&mut state, &Happening::Result { text: String::new(), is_error: false }, now);
+        assert_eq!(state.turns, 1);
+        assert!(!state.idle());
     }
 
     #[test]
