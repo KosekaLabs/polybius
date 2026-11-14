@@ -28,6 +28,7 @@ mod push;
 mod repos;
 mod resident;
 mod space;
+mod terminal;
 mod voice;
 mod work;
 
@@ -241,6 +242,7 @@ fn api() -> Router<AppState> {
             get(folders::raw).post(folders::upload_raw).layer(DefaultBodyLimit::max(files::MAX_UPLOAD)),
         )
         .route("/live", get(live::connect))
+        .merge(terminal::routes(terminal::shared()))
 }
 
 /// Where the web client is served from (`POLYBIUS_WEB`).
