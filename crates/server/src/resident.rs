@@ -1,20 +1,23 @@
 //! Resident agent sessions: one Claude Code process per place (a direct conversation, a thread), kept alive between
 //! messages. Messages go in on its input as JSON lines, its events come out on its output, one `result` per turn. When a
 //! background task of its own ends, it begins a turn by itself. A session works for one person (with their rights), and
-//! closes when idle, at a hard limit, or when stopped.
+//! closes when idle, when stuck, near its hard limit (once idle), or when stopped.
 
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use polybius_protocol::Id;
 use serde_json::Value;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines},
     process::{Child, ChildStdin, ChildStdout, Command},
     sync::{Notify, mpsc, watch},
 };
@@ -30,8 +33,12 @@ pub struct Limits {
     pub silent: Duration,
     /// How long it may live at most, from its spawn.
     pub limit: Duration,
-    /// How long a closing session has to exit on its own before it is killed.
+    /// How long before its limit it takes no more messages (they go to a new session), so a turn can end in time.
+    pub last_call: Duration,
+    /// How long a closing session has to answer and exit on its own before it is killed.
     pub grace: Duration,
+    /// How long a message may take to be written to it.
+    pub write: Duration,
     /// How often it checks whether it should close.
     pub tick: Duration,
 }
@@ -41,7 +48,9 @@ pub const LIMITS: Limits = Limits {
     idle: Duration::from_secs(15 * 60),
     silent: Duration::from_secs(30 * 60),
     limit: Duration::from_secs(3 * 60 * 60),
+    last_call: Duration::from_secs(20 * 60),
     grace: Duration::from_secs(30),
+    write: Duration::from_secs(30),
     tick: Duration::from_secs(30),
 };
 
@@ -93,10 +102,37 @@ impl State {
 /// Why a session closes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Why {
+    /// It had nothing to do for a while.
     Idle,
+    /// A turn said nothing for too long.
     Silent,
+    /// It reached its hard limit.
     Limit,
+    /// It was asked to end once idle, and is.
+    Retired,
+    /// It was stopped, and killed.
     Stopped,
+}
+
+/// Why a message was not sent into a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refused {
+    /// No session is live there.
+    Gone,
+    /// It is ending (closing, retiring, or near its limit): the message goes to a new one.
+    Ending,
+    /// The message could not be written to it.
+    Failed(String),
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refused::Gone => f.write_str("no session is live there"),
+            Refused::Ending => f.write_str("the session is ending"),
+            Refused::Failed(problem) => write!(f, "the message could not be written: {problem}"),
+        }
+    }
 }
 
 /// Where a session is in its life.
@@ -109,9 +145,14 @@ enum Phase {
 
 struct Session {
     asker: Id,
+    limits: Limits,
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     state: Mutex<State>,
+    /// It is asked to end once idle.
+    retiring: AtomicBool,
     stop: Notify,
+    /// Its reader looks again at whether it should close.
+    check: Notify,
     phase: watch::Sender<Phase>,
     /// The end of what it wrote on its error output.
     stderr: Mutex<Vec<u8>>,
@@ -120,6 +161,14 @@ struct Session {
 impl Session {
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether it should close now, and why.
+    fn closing(&self, state: &State, now: Instant) -> Option<Why> {
+        match closing(state, now, &self.limits) {
+            None if self.retiring.load(Ordering::SeqCst) && state.idle() => Some(Why::Retired),
+            why => why,
+        }
     }
 }
 
@@ -180,9 +229,12 @@ pub fn spawn_with(
     };
     let session = Arc::new(Session {
         asker,
+        limits,
         stdin: tokio::sync::Mutex::new(Some(stdin)),
         state: Mutex::new(State::new(Instant::now())),
+        retiring: AtomicBool::new(false),
         stop: Notify::new(),
+        check: Notify::new(),
         phase: watch::Sender::new(Phase::Starting),
         stderr: Mutex::new(Vec::new()),
     });
@@ -205,37 +257,48 @@ pub fn spawn_with(
         });
     }
     live().insert(place, session.clone());
-    tokio::spawn(run(place, child, stdout, session, data, events, limits));
+    tokio::spawn(run(place, child, stdout, session, data, events));
     Ok(())
 }
 
-/// Sends a message to a place's session, as one user message line.
-pub async fn send(place: Place, text: &str) -> std::io::Result<()> {
-    let Some(session) = find(place) else {
-        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no session is live here"));
-    };
+/// Sends a message to a place's session, as one user message line. A session about to close (idle too long, stuck,
+/// retiring, or near its limit) takes none: the message goes to a new session.
+pub async fn send(place: Place, text: &str) -> Result<(), Refused> {
+    let Some(session) = find(place) else { return Err(Refused::Gone) };
+    let limits = session.limits;
     let mut line = user_line(text);
     line.push('\n');
-    let mut stdin = session.stdin.lock().await;
-    let Some(pipe) = stdin.as_mut() else {
-        return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the session is closing"));
+    // (A write that hangs, its session no longer reading, is cut off in time, so neither waits for long.)
+    let Ok(mut stdin) = tokio::time::timeout(limits.write, session.stdin.lock()).await else {
+        return Err(Refused::Failed("another message is still being written".into()));
     };
-    // (Counted before it is written, so a quick answer finds it counted.)
+    let Some(pipe) = stdin.as_mut() else { return Err(Refused::Ending) };
+    // Looked at under the input's lock, which a closing session takes first: a message is either taken, and
+    // answered, or refused.
     {
         let mut state = session.state();
+        let now = Instant::now();
+        let last_call = now.saturating_duration_since(state.spawned) >= limits.limit.saturating_sub(limits.last_call);
+        if last_call || session.closing(&state, now).is_some() || session.retiring.load(Ordering::SeqCst) {
+            return Err(Refused::Ending);
+        }
+        // (Counted before it is written, so a quick answer finds it counted.)
         state.turns += 1;
-        state.last = Instant::now();
+        state.last = now;
     }
-    let written = async {
+    let written = tokio::time::timeout(limits.write, async {
         pipe.write_all(line.as_bytes()).await?;
         pipe.flush().await
+    })
+    .await;
+    let problem = match written {
+        Ok(Ok(())) => return Ok(()),
+        Ok(Err(e)) => e.to_string(),
+        Err(_) => "it took too long".to_owned(),
     };
-    if let Err(e) = written.await {
-        let mut state = session.state();
-        state.turns = state.turns.saturating_sub(1);
-        return Err(e);
-    }
-    Ok(())
+    let mut state = session.state();
+    state.turns = state.turns.saturating_sub(1);
+    Err(Refused::Failed(problem))
 }
 
 /// Stops a place's session now (its process is killed). Returns whether one was live.
@@ -254,6 +317,23 @@ pub fn stop(place: Place) -> bool {
 pub async fn close(place: Place) {
     let Some(session) = find(place) else { return };
     session.stop.notify_one();
+    let mut phase = session.phase.subscribe();
+    let _ = phase.wait_for(|p| *p == Phase::Closed).await;
+}
+
+/// Asks a place's session to end once it is idle (its turns answered, its background tasks done), taking no more
+/// messages meanwhile, and waits until it has closed.
+pub async fn retire(place: Place) {
+    let Some(session) = find(place) else { return };
+    session.retiring.store(true, Ordering::SeqCst);
+    session.check.notify_one();
+    let mut phase = session.phase.subscribe();
+    let _ = phase.wait_for(|p| *p == Phase::Closed).await;
+}
+
+/// Waits until a place's session has closed (at once if there is none).
+pub async fn closed(place: Place) {
+    let Some(session) = find(place) else { return };
     let mut phase = session.phase.subscribe();
     let _ = phase.wait_for(|p| *p == Phase::Closed).await;
 }
@@ -338,6 +418,27 @@ fn any_running(event: &Value) -> bool {
     event["tasks"].as_array().is_some_and(|tasks| !tasks.is_empty())
 }
 
+/// Takes one line of a session's output: its state follows, and what it means goes to `events`.
+fn take(session: &Session, place: Place, line: &str, data: &Path, events: &mpsc::UnboundedSender<(Place, Happening)>) {
+    for happening in parse(line, data) {
+        let idle = {
+            let mut state = session.state();
+            apply(&mut state, &happening, Instant::now());
+            state.idle()
+        };
+        // (A retiring session that has nothing left to do closes now.)
+        if idle && session.retiring.load(Ordering::SeqCst) {
+            session.check.notify_one();
+        }
+        if happening == Happening::Began {
+            session.phase.send_replace(Phase::Began);
+        }
+        if happening != Happening::Other {
+            let _ = events.send((place, happening));
+        }
+    }
+}
+
 /// Reads a session's events until it exits or closes, keeps its state, and closes it when due.
 async fn run(
     place: Place,
@@ -346,37 +447,57 @@ async fn run(
     session: Arc<Session>,
     data: PathBuf,
     events: mpsc::UnboundedSender<(Place, Happening)>,
-    limits: Limits,
 ) {
-    let mut lines = BufReader::new(stdout).lines();
+    let limits = session.limits;
+    let mut lines: Lines<BufReader<ChildStdout>> = BufReader::new(stdout).lines();
     let mut tick = tokio::time::interval(limits.tick);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let why = loop {
-        tokio::select! {
+    let (why, stdin) = loop {
+        let due = tokio::select! {
             line = lines.next_line() => {
-                let Ok(Some(line)) = line else { break None };
-                for happening in parse(&line, &data) {
-                    apply(&mut session.state(), &happening, Instant::now());
-                    if happening == Happening::Began {
-                        session.phase.send_replace(Phase::Began);
-                    }
-                    if happening != Happening::Other {
-                        let _ = events.send((place, happening));
-                    }
-                }
+                let Ok(Some(line)) = line else { break (None, session.stdin.lock().await.take()) };
+                take(&session, place, &line, &data, &events);
+                None
             }
             _ = tick.tick() => {
                 let state = *session.state();
-                if let Some(why) = closing(&state, Instant::now(), &limits) {
-                    break Some(why);
-                }
+                session.closing(&state, Instant::now())
             }
-            () = session.stop.notified() => break Some(Why::Stopped),
+            () = session.check.notified() => {
+                let state = *session.state();
+                session.closing(&state, Instant::now())
+            }
+            () = session.stop.notified() => Some(Why::Stopped),
+        };
+        let Some(why) = due else { continue };
+        // Stopped, it is killed now, which also ends a write under way. Otherwise its input is taken only between
+        // messages: one being written is taken (it made the session busy again), and the session looked at again.
+        if why == Why::Stopped {
+            let _ = child.start_kill();
+            break (Some(why), session.stdin.lock().await.take());
+        }
+        let Ok(mut stdin) = session.stdin.try_lock() else {
+            if matches!(why, Why::Limit | Why::Silent) {
+                let _ = child.start_kill();
+                break (Some(why), session.stdin.lock().await.take());
+            }
+            continue;
+        };
+        // (A message taken just before is looked at too: it made the session busy, and it is not closed now.)
+        let state = *session.state();
+        if session.closing(&state, Instant::now()) == Some(why) {
+            break (Some(why), stdin.take());
         }
     };
-    // Closing its input asks it to end; it has a while to do so, then is killed. Stopped, it is killed now.
-    session.stdin.lock().await.take();
-    if why == Some(Why::Stopped) {
+    // Closing its input asks it to end. It has a while to answer what it was given and exit, its output still read;
+    // then it is killed.
+    drop(stdin);
+    let draining = async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            take(&session, place, &line, &data, &events);
+        }
+    };
+    if tokio::time::timeout(limits.grace, draining).await.is_err() {
         let _ = child.start_kill();
     }
     if tokio::time::timeout(limits.grace, child.wait()).await.is_err() {
@@ -551,7 +672,9 @@ done
         idle: Duration::from_millis(600),
         silent: Duration::from_secs(20),
         limit: Duration::from_secs(60),
+        last_call: Duration::from_secs(1),
         grace: Duration::from_secs(5),
+        write: Duration::from_secs(2),
         tick: Duration::from_millis(50),
     };
 
@@ -634,5 +757,81 @@ done
         assert!(!is_live(place));
         std::fs::remove_dir_all(folder("stop")).unwrap();
         std::fs::remove_dir_all(folder("exit")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_session_near_its_limit_takes_no_message() {
+        let place = (9003, None);
+        let (sender, _events) = mpsc::unbounded_channel();
+        let limits = Limits { last_call: QUICK.limit, ..QUICK };
+        spawn_with(place, 7, fake_claude("last-call"), data(), sender, limits).unwrap();
+        assert_eq!(send(place, "hello").await, Err(Refused::Ending));
+        assert_eq!(send((9003, Some(404)), "hello").await, Err(Refused::Gone));
+        close(place).await;
+        std::fs::remove_dir_all(folder("last-call")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_retiring_session_answers_then_closes() {
+        let place = (9004, None);
+        let (sender, mut events) = mpsc::unbounded_channel();
+        spawn_with(place, 7, fake_claude("retire"), data(), sender, QUICK).unwrap();
+        send(place, "go on in the background").await.unwrap();
+        assert_eq!(next(&mut events).await, Happening::Began);
+        let retiring = tokio::spawn(retire(place));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Retiring, it takes no new message, but finishes what it was doing.
+        assert_eq!(send(place, "hello").await, Err(Refused::Ending));
+        let mut seen = Vec::new();
+        loop {
+            match next(&mut events).await {
+                Happening::Closed { why } => {
+                    assert_eq!(why, Some(Why::Retired));
+                    break;
+                }
+                happening => seen.push(happening),
+            }
+        }
+        assert!(seen.contains(&Happening::Result { text: "It finished.".into(), is_error: false }));
+        tokio::time::timeout(Duration::from_secs(2), retiring).await.unwrap().unwrap();
+        std::fs::remove_dir_all(folder("retire")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stuck_write_never_holds_a_stop_back() {
+        let place = (9005, None);
+        let (sender, mut events) = mpsc::unbounded_channel();
+        // It never reads its input, so a long message fills the pipe and its write hangs.
+        let mut deaf = Command::new("sleep");
+        deaf.arg("30");
+        spawn_with(place, 7, deaf, data(), sender, QUICK).unwrap();
+        let long = "x".repeat(1 << 20);
+        let writing = tokio::spawn(async move { send(place, &long).await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::timeout(Duration::from_millis(1500), close(place)).await.expect("a stop in time");
+        assert_eq!(next(&mut events).await, Happening::Closed { why: Some(Why::Stopped) });
+        assert!(matches!(writing.await.unwrap(), Err(Refused::Failed(_))));
+    }
+
+    #[tokio::test]
+    async fn a_closing_session_still_answers_what_it_was_given() {
+        let place = (9006, None);
+        let (sender, mut events) = mpsc::unbounded_channel();
+        // It reaches its limit while its background task runs: its input is closed, and its answer still read.
+        let limits = Limits { limit: Duration::from_millis(500), last_call: Duration::ZERO, ..QUICK };
+        spawn_with(place, 7, fake_claude("limit"), data(), sender, limits).unwrap();
+        send(place, "go on in the background").await.unwrap();
+        let mut seen = Vec::new();
+        loop {
+            match next(&mut events).await {
+                Happening::Closed { why } => {
+                    assert_eq!(why, Some(Why::Limit));
+                    break;
+                }
+                happening => seen.push(happening),
+            }
+        }
+        assert!(seen.contains(&Happening::Result { text: "It finished.".into(), is_error: false }));
+        std::fs::remove_dir_all(folder("limit")).unwrap();
     }
 }

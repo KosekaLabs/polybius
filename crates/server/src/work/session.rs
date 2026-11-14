@@ -5,7 +5,7 @@
 //! run, and gives it back once it is idle.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
@@ -15,13 +15,13 @@ use tokio::sync::{mpsc, watch};
 
 use super::{
     Copy, Done, Landing, Setup, TURN, bring_in_as, bubblewrap, claude_program, contained, place_in_words, prompt, real_folders,
-    set_up,
+    reset, set_up,
 };
 use crate::{
     AppState,
     agents::{Agent, Backend, answer_body, post_answer},
     jobs::{Job, Place},
-    resident::{self, Happening, Why},
+    resident::{self, Happening, Refused, Why},
 };
 
 /// How long a new session may take to begin.
@@ -29,6 +29,16 @@ const BEGINNING: Duration = Duration::from_secs(120);
 
 /// The turn: one piece of work at a time, in the whole workspace.
 type Turn = tokio::sync::MutexGuard<'static, ()>;
+
+/// The turn, if no other work has it.
+fn try_turn() -> Option<Turn> {
+    TURN.try_lock().ok()
+}
+
+/// The turn, once no other work has it.
+async fn turn() -> Turn {
+    TURN.lock().await
+}
 
 /// What the server keeps of a live session, beside its process.
 struct Handle {
@@ -53,8 +63,9 @@ struct Shared {
     turns: u32,
     /// Its background tasks run.
     background: bool,
-    /// Where the next answer goes: the line of a pull request's changes the last message commented on, if any.
-    anchor: Option<LineAnchor>,
+    /// Where each of those turns answers, oldest first: the line of a pull request's changes its message commented on,
+    /// if any.
+    anchors: VecDeque<Option<LineAnchor>>,
 }
 
 impl Shared {
@@ -95,6 +106,12 @@ fn theirs(at: Place, asker: Id) -> Option<Arc<Handle>> {
     if resident::asker(at) == Some(asker) { handle(at) } else { None }
 }
 
+/// Tells a place's members whether the agent is at work there.
+fn thinking(state: &AppState, channel: &Channel, agent: &User, at: Place, active: bool) {
+    let event = Event::Thinking { channel_id: at.0, thread_root: at.1, user_id: agent.id, active };
+    state.live.send(crate::chat::audience(channel), event);
+}
+
 /// The agent works on what `message` asks in its place's resident session: the message goes into the session, or a
 /// session starts. The session answers as each turn ends (`None`); if no session can take the message, it is done as
 /// `work` does it.
@@ -109,8 +126,12 @@ pub async fn resident_work(
     match send_in(state, agent, me, channel, message, &job).await {
         Ok(None) => {
             // Its job goes to the session's task, which carries it until the session is idle.
-            if let Some(handle) = handle(job.place()) {
-                let _ = handle.notes.send(Note::Job(Box::new(job)));
+            match handle(job.place()) {
+                Some(handle) => {
+                    let _ = handle.notes.send(Note::Job(Box::new(job)));
+                }
+                // (The session is gone already, its answer posted.)
+                None => thinking(state, channel, me, job.place(), false),
             }
             Ok(None)
         }
@@ -126,6 +147,14 @@ pub async fn resident_work(
     }
 }
 
+/// Why a message did not go into a live session.
+enum Undelivered {
+    /// The session is idle: the message needs the turn.
+    Idle,
+    /// The session took nothing: it is ending, gone, or its input failed.
+    Refused(String),
+}
+
 /// Sends a message into its place's session: straight in while the session works for the same person, otherwise with
 /// the turn, into the session or a new one. An answer only if it was stopped before it began.
 async fn send_in(
@@ -139,43 +168,52 @@ async fn send_in(
     let asker =
         crate::auth::user_by_id(&state.db, message.author_id).await.map_err(|e| e.to_string())?.ok_or("the asker left")?;
     let at = job.place();
+    let stopped = |who: String| Ok(Some(Done { answer: format!("{who} stopped this before I began."), changes: Vec::new() }));
     let lock = sending(at);
     let _sending = lock.lock().await;
     let mut turn = None;
-    if let Some(handle) = theirs(at, asker.id)
-        && deliver(state, channel, message, &asker, at, &handle, &mut turn).await.is_ok()
-    {
-        return Ok(None);
-    }
-    // It waits for the turn (and can be stopped while it waits).
-    match take_turn(job).await {
-        Ok(taken) => turn = Some(taken),
-        Err(who) => {
-            return Ok(Some(Done { answer: format!("{who} stopped this before I began."), changes: Vec::new() }));
-        }
-    }
-    job.started();
     if let Some(handle) = theirs(at, asker.id) {
-        match deliver(state, channel, message, &asker, at, &handle, &mut turn).await {
-            Ok(()) => return Ok(None),
-            Err(problem) => {
-                tracing::warn!("The agent's session in channel {} could not take a message ({problem})", at.0);
+        let mut delivered = deliver(state, channel, message, &asker, at, &handle, &mut turn).await;
+        if matches!(delivered, Err(Undelivered::Idle)) {
+            match take_turn(job).await {
+                Ok(taken) => turn = Some(taken),
+                Err(who) => return stopped(who),
             }
+            job.started();
+            delivered = deliver(state, channel, message, &asker, at, &handle, &mut turn).await;
+        }
+        match delivered {
+            Ok(()) => return Ok(None),
+            Err(Undelivered::Refused(problem)) => {
+                tracing::info!("The agent's session in channel {} took no message ({problem}): a new one starts", at.0);
+            }
+            Err(Undelivered::Idle) => {}
         }
     }
-    // Another person's session, or one that failed, closes first.
-    close(at).await;
+    // The place's session, if any, ends first, once it has finished what it was doing: another person's, one near its
+    // limit, or one that failed.
+    tokio::select! {
+        () = retire(at) => {}
+        who = job.stopped() => return stopped(who),
+    }
+    if turn.is_none() {
+        match take_turn(job).await {
+            Ok(taken) => turn = Some(taken),
+            Err(who) => return stopped(who),
+        }
+        job.started();
+    }
     start(state, agent, me, channel, message, &asker, job, &mut turn).await.map(|()| None)
 }
 
 /// Waits for the turn; answers who stopped the job, if someone did meanwhile.
 async fn take_turn(job: &Job) -> Result<Turn, String> {
-    if let Ok(turn) = TURN.try_lock() {
+    if let Some(turn) = try_turn() {
         return Ok(turn);
     }
     job.waiting();
     tokio::select! {
-        turn = TURN.lock() => Ok(turn),
+        turn = turn() => Ok(turn),
         who = job.stopped() => Err(who),
     }
 }
@@ -190,37 +228,42 @@ async fn deliver(
     at: Place,
     handle: &Handle,
     turn: &mut Option<Turn>,
-) -> Result<(), String> {
+) -> Result<(), Undelivered> {
     let gave = {
         let mut shared = handle.shared();
         let gave = shared.turn.is_none();
         if gave {
-            let Some(taken) = turn.take() else { return Err("the session is idle, so the message waits for the turn".into()) };
+            let Some(taken) = turn.take() else { return Err(Undelivered::Idle) };
             shared.turn = Some(taken);
         }
-        // (Counted before it is sent, so a quick answer finds it counted.)
+        // (Counted before it is sent, so a quick answer finds it counted, and answers where its message asked.)
         shared.turns += 1;
-        shared.anchor = message.anchor.clone();
+        shared.anchors.push_back(message.anchor.clone());
         gave
     };
     let sent = async {
         let session = crate::jobs::session(&state.db, at).await.ok_or("the place's session is not kept")?;
         let (prompt, seen, seen_at) = read_in(state, channel, message, asker, at, Some(&session)).await?;
-        resident::send(at, &prompt).await.map_err(|e| e.to_string())?;
+        resident::send(at, &prompt).await.map_err(|refused| match refused {
+            Refused::Ending => "it is ending".to_owned(),
+            refused => refused.to_string(),
+        })?;
         crate::jobs::keep(&state.db, at, &session.id, seen, seen_at).await;
         Ok::<(), String>(())
     }
     .await;
-    if sent.is_err() {
+    if let Err(problem) = sent {
         let mut shared = handle.shared();
         shared.turns = shared.turns.saturating_sub(1);
+        shared.anchors.pop_back();
         if gave {
             *turn = shared.turn.take();
         }
         drop(shared);
         let _ = handle.notes.send(Note::Settle);
+        return Err(Undelivered::Refused(problem));
     }
-    sent
+    Ok(())
 }
 
 /// What a message brings its session: what was said since it last read the place (the files attached given in its
@@ -297,7 +340,8 @@ async fn start(
     let (events, happenings) = mpsc::unbounded_channel();
     let (notes, noted) = mpsc::unbounded_channel();
     let (finished, done) = watch::channel(false);
-    let shared = Shared { turn: None, turns: 1, background: false, anchor: message.anchor.clone() };
+    let anchors = VecDeque::from([message.anchor.clone()]);
+    let shared = Shared { turn: None, turns: 1, background: false, anchors };
     let handle = Arc::new(Handle { notes, shared: Mutex::new(shared), done });
     resident::spawn(at, asker.id, command, state.data.clone(), events).map_err(|e| format!("I could not be started: {e}"))?;
     handle.shared().turn = turn.take();
@@ -313,7 +357,8 @@ async fn start(
         handle: handle.clone(),
     };
     tokio::spawn(task.follow(happenings, noted, finished));
-    // Its first message; then it begins, or cannot (a session that cannot be resumed, say).
+    // Its first message (written in time, or not at all); then it begins, or cannot (a session that cannot be
+    // resumed, say).
     let began = match resident::send(at, &prompt).await {
         Ok(()) => tokio::time::timeout(BEGINNING, resident::began(at)).await.unwrap_or(false),
         Err(_) => false,
@@ -328,14 +373,27 @@ async fn start(
     Ok(())
 }
 
-/// Closes a place's session, if one is live, and waits until its task has finished (its last changes in).
-pub(super) async fn close(at: Place) {
-    let handle = handle(at);
-    resident::close(at).await;
+/// Waits until a place's session task has finished (its last changes in), if it has one.
+async fn finished(handle: Option<Arc<Handle>>) {
     if let Some(handle) = handle {
         let mut done = handle.done.clone();
         let _ = done.wait_for(|done| *done).await;
     }
+}
+
+/// Closes a place's session now, if one is live, and waits until its task has finished.
+pub(super) async fn close(at: Place) {
+    let handle = handle(at);
+    resident::close(at).await;
+    finished(handle).await;
+}
+
+/// Ends a place's session once it is idle (it finishes its turns and background tasks first), and waits until its
+/// task has finished.
+pub(super) async fn retire(at: Place) {
+    let handle = handle(at);
+    resident::retire(at).await;
+    finished(handle).await;
 }
 
 /// A session's own task, and what it keeps to answer and bring the changes in.
@@ -357,6 +415,30 @@ enum Wake {
     Happened(Option<Happening>),
 }
 
+/// If a session's task ends without finishing (it panicked), its turn goes back, its session is stopped, and its
+/// handle goes.
+struct Cleanup {
+    at: Place,
+    handle: Arc<Handle>,
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let mine = {
+            let mut handles = handles();
+            let mine = handles.get(&self.at).is_some_and(|h| Arc::ptr_eq(h, &self.handle));
+            if mine {
+                handles.remove(&self.at);
+            }
+            mine
+        };
+        if mine {
+            self.handle.shared().turn = None;
+            resident::stop(self.at);
+        }
+    }
+}
+
 impl Task {
     /// Follows a session until it closes: its steps go to the place's job, each answer is posted with the changes
     /// brought in, and the turn is held while it works.
@@ -366,6 +448,7 @@ impl Task {
         mut notes: mpsc::UnboundedReceiver<Note>,
         finished: watch::Sender<bool>,
     ) {
+        let _cleanup = Cleanup { at: self.at, handle: self.handle.clone() };
         let mut job: Option<Job> = None;
         let mut began = false;
         // Who stopped it, and its last step then.
@@ -398,11 +481,17 @@ impl Task {
                     resident::stop(self.at);
                 }
                 Wake::Happened(Some(Happening::Began)) => began = true,
-                Wake::Happened(Some(Happening::Step(step))) => self.busy(&mut job).step(&step),
+                Wake::Happened(Some(Happening::Step(step))) => self.busy(&mut job).await.step(&step),
                 Wake::Happened(Some(Happening::Woke)) => {
-                    self.busy(&mut job);
+                    self.busy(&mut job).await;
                 }
-                Wake::Happened(Some(Happening::Background { running })) => self.handle.shared().background = running,
+                Wake::Happened(Some(Happening::Background { running })) => {
+                    // (A task left running keeps the session at work: it holds the turn.)
+                    if running {
+                        self.busy(&mut job).await;
+                    }
+                    self.handle.shared().background = running;
+                }
                 Wake::Happened(Some(Happening::Result { text, is_error })) => {
                     self.answered(job.as_ref(), text, is_error, stopped.is_some()).await;
                 }
@@ -440,35 +529,56 @@ impl Task {
         finished.send_replace(true);
     }
 
-    /// The job that shows the session at work, begun if none does (a turn it began by itself), with the turn held.
-    fn busy<'a>(&self, job: &'a mut Option<Job>) -> &'a Job {
-        {
+    /// The job that shows the session at work, begun if none does (a turn it began by itself), with the turn held: a
+    /// turn never runs without it, so the session waits for it if other work has it (or until the session closes).
+    async fn busy<'a>(&self, job: &'a mut Option<Job>) -> &'a Job {
+        let waiting = {
             let mut shared = self.handle.shared();
-            shared.turns = shared.turns.max(1);
-            // (A turn it began by itself while idle takes the turn if no other work has it.)
-            if shared.turn.is_none() {
-                shared.turn = TURN.try_lock().ok();
+            if shared.turns == 0 {
+                // (A turn it began by itself answers where it is.)
+                shared.anchors.push_back(None);
+                shared.turns = 1;
             }
-        }
-        job.get_or_insert_with(|| {
+            if shared.turn.is_none() {
+                shared.turn = try_turn();
+            }
+            shared.turn.is_none()
+        };
+        let job = job.get_or_insert_with(|| {
             self.thinking(true);
             Job::begin(&self.state, &self.channel, self.at, self.me.id, self.asker.id)
-        })
+        });
+        if waiting {
+            job.waiting();
+            tokio::select! {
+                taken = turn() => {
+                    let mut shared = self.handle.shared();
+                    if shared.turn.is_none() {
+                        shared.turn = Some(taken);
+                    }
+                }
+                () = resident::closed(self.at) => {}
+            }
+            job.started();
+        }
+        job
     }
 
-    /// A turn's end: the changes come in, and its answer is posted.
+    /// A turn's end: the changes come in, and its answer is posted where its message asked.
     async fn answered(&mut self, job: Option<&Job>, text: String, is_error: bool, stopped: bool) {
-        let background = {
+        let (pending, background, anchor) = {
             let mut shared = self.handle.shared();
             shared.turns = shared.turns.saturating_sub(1);
-            shared.background
+            (shared.turns, shared.background, shared.anchors.pop_front().flatten())
         };
         if let Some(job) = job {
             job.step("Bringing the changes in");
         }
-        // While its background tasks run, only what it committed comes in: it may still be writing the rest.
+        // What was left uncommitted comes in only when nothing is at work: a turn still asked for, or a background
+        // task, may still be writing it. Until then only the commits come in.
+        let leftovers = pending == 0 && !background;
         let landing = if is_error { Landing::Branch("stopped") } else { Landing::Main };
-        let changes = self.bring_in(landing, !background).await;
+        let changes = self.bring_in(landing, leftovers).await;
         crate::jobs::ended(&self.state.db, self.at, is_error && !stopped).await;
         let answer = match (is_error, text.is_empty()) {
             (false, false) => text,
@@ -483,15 +593,20 @@ impl Task {
                 }
             }
         };
-        self.post(answer_body(answer, &changes)).await;
-        if background && let Some(job) = job {
-            job.step("Waiting for its background tasks");
+        self.post(anchor, answer_body(answer, &changes)).await;
+        if (pending > 0 || background)
+            && let Some(job) = job
+        {
+            job.step(if pending > 0 { "Working on the next message" } else { "Waiting for its background tasks" });
         }
     }
 
     /// The session's end, after it began: what it left comes in, and an answer says why it ended if it was at work.
     async fn closed(&mut self, why: Option<Why>, stopped: Option<(String, String)>) {
-        let working = !self.handle.shared().idle();
+        let (working, anchor) = {
+            let shared = self.handle.shared();
+            (!shared.idle(), shared.anchors.front().cloned().flatten())
+        };
         let answer = match (&stopped, working) {
             (Some((who, step)), _) => {
                 let last = if step.is_empty() { String::new() } else { format!(" Last step: {step}.") };
@@ -514,8 +629,8 @@ impl Task {
             crate::jobs::ended(&self.state.db, self.at, true).await;
         }
         match answer {
-            Some(answer) => self.post(answer_body(answer, &changes)).await,
-            None if !changes.is_empty() => self.post(answer_body("My session closed.".into(), &changes)).await,
+            Some(answer) => self.post(anchor, answer_body(answer, &changes)).await,
+            None if !changes.is_empty() => self.post(None, answer_body("My session closed.".into(), &changes)).await,
             None => {}
         }
     }
@@ -528,6 +643,7 @@ impl Task {
             let idle = shared.idle();
             if idle {
                 shared.turn = None;
+                shared.anchors.clear();
             }
             idle
         };
@@ -551,16 +667,29 @@ impl Task {
     }
 
     /// Brings the changes in from every copy it may change: what was left uncommitted too (`leftovers`), or only the
-    /// commits. What came in is where the next changes start from.
+    /// commits. What came onto the main branch is where the next changes start from. What went onto a branch of its
+    /// own never reaches the main branch through a later turn: the copy goes back to the main branch, and its next
+    /// changes are told from where they started.
     async fn bring_in(&mut self, landing: Landing, leftovers: bool) -> Vec<String> {
         let mut changes = Vec::new();
         for copy in self.copies.iter_mut().filter(|c| c.writable) {
             match bring_in_as(&self.state, copy, &self.me, Some(&self.asker), landing, leftovers).await {
-                Ok((said, tip)) => {
-                    if let Some(tip) = tip {
+                Ok(brought) => {
+                    if brought.branched {
+                        let repo = self.state.git.path_of(copy.channel.id);
+                        let full = format!("refs/heads/{}", copy.main);
+                        let main = self.state.git.refs(&repo).await.ok().and_then(|refs| refs.get(&full).cloned());
+                        let back = match main {
+                            Some((_, main)) => reset(&self.state, copy, &repo, &main).await,
+                            None => Err("the main branch is gone".into()),
+                        };
+                        if let Err(problem) = back {
+                            tracing::error!("The agent's copy of channel {} could not go back: {problem}", copy.channel.id);
+                        }
+                    } else if let Some(tip) = brought.tip {
                         copy.base = tip;
                     }
-                    changes.extend(said);
+                    changes.extend(brought.said);
                 }
                 Err(problem) => {
                     tracing::error!("The agent's work in channel {} could not come in: {problem}", copy.channel.id);
@@ -575,14 +704,12 @@ impl Task {
     }
 
     /// Posts an answer in the place, as the agent.
-    async fn post(&self, body: String) {
-        let anchor = self.handle.shared().anchor.clone();
+    async fn post(&self, anchor: Option<LineAnchor>, body: String) {
         post_answer(&self.state, &self.channel, &self.me, self.at.1, anchor, body).await;
     }
 
     /// Tells the place's members whether the agent is at work there.
     fn thinking(&self, active: bool) {
-        let event = Event::Thinking { channel_id: self.at.0, thread_root: self.at.1, user_id: self.me.id, active };
-        self.state.live.send(crate::chat::audience(&self.channel), event);
+        thinking(&self.state, &self.channel, &self.me, self.at, active);
     }
 }
