@@ -23,6 +23,7 @@ mod inbox;
 mod instructions;
 mod jobs;
 mod live;
+mod pending;
 mod presence;
 mod profile;
 mod pulls;
@@ -384,6 +385,8 @@ pub async fn serve(data: PathBuf) -> Result<()> {
 
     let first = tokio::net::TcpListener::bind(addr).await.context(format!("Could not listen on {addr}."))?;
     deploy::started(&state);
+    // What was asked of the agent and not answered when the server stopped runs again.
+    pending::resume(&state);
     tracing::info!("Polybius serving the web client from {}, data in {}", web.display(), state.data.display());
     let (stop, stopped) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {

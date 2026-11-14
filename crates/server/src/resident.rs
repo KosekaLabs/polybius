@@ -203,6 +203,11 @@ pub fn is_live(place: Place) -> bool {
     live().contains_key(&place)
 }
 
+/// The places with a live session.
+pub fn live_places() -> Vec<Place> {
+    live().keys().copied().collect()
+}
+
 /// Whether a place's live session is at work, as the last line it read says.
 pub fn at_work(place: Place) -> bool {
     find(place).is_some_and(|session| !session.state().idle())
@@ -575,10 +580,10 @@ async fn run(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn data() -> PathBuf {
+    pub(crate) fn data() -> PathBuf {
         PathBuf::from("/srv/polybius")
     }
 
@@ -831,12 +836,12 @@ done
 "#;
 
     /// A folder of the test's own.
-    fn folder(name: &str) -> PathBuf {
+    pub(crate) fn folder(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("polybius-resident-{}-{name}", std::process::id()))
     }
 
     /// The stand-in's command, its script written into the test's folder.
-    fn fake_claude(name: &str) -> Command {
+    pub(crate) fn fake_claude(name: &str) -> Command {
         let folder = folder(name);
         std::fs::create_dir_all(&folder).unwrap();
         let script = folder.join("claude.sh");
@@ -847,7 +852,7 @@ done
     }
 
     /// Limits short enough for a test.
-    const QUICK: Limits = Limits {
+    pub(crate) const QUICK: Limits = Limits {
         idle: Duration::from_millis(600),
         silent: Duration::from_secs(20),
         limit: Duration::from_secs(60),
@@ -857,7 +862,7 @@ done
         tick: Duration::from_millis(50),
     };
 
-    async fn next(events: &mut mpsc::UnboundedReceiver<(Place, Happening)>) -> Happening {
+    pub(crate) async fn next(events: &mut mpsc::UnboundedReceiver<(Place, Happening)>) -> Happening {
         let (_, happening) =
             tokio::time::timeout(Duration::from_secs(10), events.recv()).await.expect("an event in time").expect("an event");
         happening

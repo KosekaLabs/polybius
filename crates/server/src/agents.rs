@@ -471,7 +471,8 @@ pub async fn open_direct_with(state: &AppState, user_id: Id) {
     }
 }
 
-/// Called after every message posted by a person: if it asks for the agent, the agent answers in the background.
+/// Called after every message posted by a person: if it asks for the agent, the agent answers in the background. The
+/// request is kept until its answer is posted (see `pending`).
 pub fn consider(state: &AppState, channel: &Channel, message: &Message, author: &User) {
     // Without a configuration (removed since the agent joined), it stays quiet rather than answer with errors.
     if configured().is_none() || author.is_agent {
@@ -495,51 +496,92 @@ pub fn consider(state: &AppState, channel: &Channel, message: &Message, author: 
                 return;
             }
         };
-        let message = with_transcripts(&state, message).await;
-        // In a channel the answer goes into the message's thread; in a direct conversation, it follows the message.
-        let thread_root = match channel.kind {
-            ChannelKind::Channel => Some(message.thread_root.unwrap_or(message.id)),
-            ChannelKind::Direct => message.thread_root,
-        };
-        let place = (channel.id, thread_root);
-        let thinking = |active| Event::Thinking { channel_id: place.0, thread_root: place.1, user_id: agent.id, active };
-        state.live.send(crate::chat::audience(&channel), thinking(true));
-        // It works in the workspace if it can (from a channel or a direct conversation alike); otherwise it talks.
-        let unable = crate::work::unable(&state, &config).await;
-        let worked = match &unable {
-            None => {
-                // Its members see how the work goes, and the one who asked (or an admin) may stop it.
-                let job = crate::jobs::Job::begin(&state, &channel, place, agent.id, message.author_id);
-                if crate::resident::enabled() {
-                    match crate::work::resident_work(&state, &config, &agent, &channel, &message, job).await {
-                        // The place's session answers, as each turn ends.
-                        Ok(None) => return,
-                        Ok(Some(done)) => Some(Ok(done)),
-                        Err(problem) => Some(Err(problem)),
-                    }
-                } else {
-                    Some(crate::work::work(&state, &config, &agent, &channel, &message, &job, None).await)
-                }
-            }
-            Some(_) => None,
-        };
-        let body = match worked {
-            Some(Ok(done)) => answer_body(done.answer, &done.changes),
-            Some(Err(problem)) => {
-                tracing::warn!("The agent could not work on message {}: {problem}", message.id);
-                format!("I couldn't do it just now ({problem}).")
-            }
-            None => match answer(&state, &config, &channel, &message, unable.as_deref()).await {
-                Ok(text) => fit(text),
-                Err(problem) => {
-                    tracing::warn!("The agent could not answer message {}: {problem}", message.id);
-                    format!("I couldn't answer just now ({problem}).")
-                }
-            },
-        };
-        post_answer(&state, &channel, &agent, thread_root, message.anchor.clone(), body).await;
-        state.live.send(crate::chat::audience(&channel), thinking(false));
+        crate::pending::accept(&state.db, message.id, place_of(&channel, &message), message.author_id).await;
+        carry(&state, &config, &agent, channel, message, false).await;
     });
+}
+
+/// Where the agent answers a message: in a channel, the message's thread; in a direct conversation, where it is.
+fn place_of(channel: &Channel, message: &Message) -> crate::jobs::Place {
+    let thread_root = match channel.kind {
+        ChannelKind::Channel => Some(message.thread_root.unwrap_or(message.id)),
+        ChannelKind::Direct => message.thread_root,
+    };
+    (channel.id, thread_root)
+}
+
+/// The agent answers a request kept (see `pending`): it works in the workspace if it can, otherwise it talks. The
+/// request is forgotten once its answer is posted, unless a restart cut it short (it runs again after the restart).
+/// `again`: a restart cut it short before.
+async fn carry(state: &AppState, config: &Agent, agent: &User, channel: Channel, message: Message, again: bool) {
+    let message = with_transcripts(state, message).await;
+    let place = place_of(&channel, &message);
+    let thinking = |active| Event::Thinking { channel_id: place.0, thread_root: place.1, user_id: agent.id, active };
+    state.live.send(crate::chat::audience(&channel), thinking(true));
+    // It works in the workspace if it can (from a channel or a direct conversation alike); otherwise it talks.
+    let unable = crate::work::unable(state, config).await;
+    let worked = match &unable {
+        None => {
+            // Its members see how the work goes, and the one who asked (or an admin) may stop it.
+            let job = crate::jobs::Job::begin(state, &channel, place, agent.id, message.author_id);
+            if crate::resident::enabled() {
+                match crate::work::resident_work(state, config, agent, &channel, &message, job, again).await {
+                    // The place's session answers, as each turn ends, and forgets the request then.
+                    Ok(None) => return,
+                    Ok(Some(done)) => Some(Ok(done)),
+                    Err(problem) => Some(Err(problem)),
+                }
+            } else {
+                let asked = if again { crate::work::Asked::Again } else { crate::work::Asked::Message };
+                Some(crate::work::work(state, config, agent, &channel, &message, &job, asked).await)
+            }
+        }
+        Some(_) => None,
+    };
+    let resumes = matches!(&worked, Some(Ok(done)) if done.resumes);
+    let body = match worked {
+        Some(Ok(done)) => answer_body(done.answer, &done.changes),
+        Some(Err(problem)) => {
+            tracing::warn!("The agent could not work on message {}: {problem}", message.id);
+            format!("I couldn't do it just now ({problem}).")
+        }
+        None => match answer(state, config, &channel, &message, unable.as_deref()).await {
+            Ok(text) => fit(text),
+            Err(problem) => {
+                tracing::warn!("The agent could not answer message {}: {problem}", message.id);
+                format!("I couldn't answer just now ({problem}).")
+            }
+        },
+    };
+    post_answer(state, &channel, agent, place.1, message.anchor.clone(), body).await;
+    if resumes {
+        crate::pending::set_aside(&[message.id]);
+    } else {
+        crate::pending::answered(&state.db, &[message.id]).await;
+    }
+    state.live.send(crate::chat::audience(&channel), thinking(false));
+}
+
+/// Runs a request kept again (at start-up, or when a restart did not happen after all), in its place. One whose
+/// message or conversation is gone is dropped.
+pub(crate) async fn carry_again(state: AppState, pending: crate::pending::Pending) {
+    let Some(config) = configured_in(&state.db).await else {
+        tracing::warn!("No agent to run again the request of message {}: it stays kept", pending.message);
+        return;
+    };
+    let Ok(Some((agent, _))) = user_where(&state.db, "username = ?1 AND is_agent = 1", config.username.as_str()).await else {
+        tracing::warn!("The agent has no account to run again the request of message {}", pending.message);
+        return;
+    };
+    let channel = crate::chat::channel_by_id(&state.db, pending.place.0).await;
+    let message = crate::chat::message_by_id(&state.db, pending.message).await;
+    let (Ok(Some(channel)), Ok(Some(message))) = (channel, message) else {
+        tracing::info!("The request of message {} to the agent is gone: it is dropped", pending.message);
+        crate::pending::answered(&state.db, &[pending.message]).await;
+        return;
+    };
+    tracing::info!("The agent runs again the request of message {} in channel {}", message.id, channel.id);
+    carry(&state, &config, &agent, channel, message, true).await;
 }
 
 /// Scheduled work: the agent looks in on channels on its own every so often (`POLYBIUS_AGENT_SCHEDULE`: entries
@@ -658,15 +700,18 @@ async fn look_in(state: &AppState, name: &str, minutes: u64) -> Result<(), Strin
     let job = crate::jobs::Job::begin(state, &channel, place, agent.id, admin.id);
     let thinking = |active| Event::Thinking { channel_id: place.0, thread_root: place.1, user_id: agent.id, active };
     state.live.send(crate::chat::audience(&channel), thinking(true));
-    let done = crate::work::work(state, &config, &agent, &channel, &message, &job, Some(&standing)).await;
+    let done =
+        crate::work::work(state, &config, &agent, &channel, &message, &job, crate::work::Asked::Standing(&standing)).await;
     // (Its members' progress line goes away even when the look was quiet and nothing is posted.)
     state.live.send(crate::chat::audience(&channel), thinking(false));
     let done = done?;
     let quiet = done.answer.trim().trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case("quiet");
-    if quiet && done.changes.is_empty() {
+    // (A look a restart cut short does not run again: the next one comes on time. Only where its changes went is said.)
+    if (quiet || done.resumes) && done.changes.is_empty() {
         return Ok(());
     }
-    let body = if done.changes.is_empty() { done.answer } else { format!("{}\n\n_{}_", done.answer, done.changes.join(" ")) };
+    let answer = if done.resumes { "A restart of Polybius cut this look short.".to_owned() } else { done.answer };
+    let body = if done.changes.is_empty() { answer } else { format!("{answer}\n\n_{}_", done.changes.join(" ")) };
     let form = NewMessage { body: fit(body), thread_root: Some(root), attachments: Vec::new(), anchor: None };
     crate::chat::post_anchored(state, channel.id, &agent, form, None).await.map_err(said)?;
     Ok(())
