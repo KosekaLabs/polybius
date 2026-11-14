@@ -19,6 +19,7 @@ mod error;
 mod files;
 mod folders;
 mod inbox;
+mod instructions;
 mod jobs;
 mod live;
 mod profile;
@@ -361,7 +362,7 @@ pub async fn serve(data: PathBuf) -> Result<()> {
     let addr = address::listen_address(&state.db).await.context("Could not read the workspace's port.")?;
     let web = web_folder();
     agents::ensure(&state).await;
-    approvals::expire_left(&state.db).await;
+    approvals::expire_left(&state).await;
     backups::schedule(state.clone());
     agents::schedule(&state);
     cli::listen(state.clone());

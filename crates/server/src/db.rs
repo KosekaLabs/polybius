@@ -266,6 +266,17 @@ const MIGRATIONS: &[&str] = &[
         AND id <> (SELECT MIN(id) FROM users WHERE is_admin = 1);
     CREATE UNIQUE INDEX one_admin ON users(is_admin) WHERE is_admin = 1;
     ",
+    // 15: the agent's proposals for the workspace's instructions, decided by the admin alone: what kind each request
+    // is (`permission`, or `instructions`), and for a proposal the file as it was when its card was made (none if there
+    // was none) and the whole new version, as the card shows it.
+    "
+    ALTER TABLE agent_requests ADD COLUMN kind TEXT NOT NULL DEFAULT 'permission';
+    CREATE TABLE instructions_proposals (
+        request_id INTEGER PRIMARY KEY,
+        base TEXT,
+        content TEXT NOT NULL
+    );
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:
@@ -279,12 +290,23 @@ pub struct Db {
 impl Db {
     /// Opens (or creates) the database file at `path` and runs the migrations it lacks.
     pub async fn open(path: &str) -> Result<Self> {
+        Self::open_at(path, MIGRATIONS.len()).await
+    }
+
+    /// Opens the database file at `path` with the schema of its first `steps` migrations (a test's older workspace).
+    async fn open_at(path: &str, steps: usize) -> Result<Self> {
         let db = turso::Builder::new_local(path).build().await.context(format!("Could not open the database {path}."))?;
         let conn = db.connect().context("Could not connect to the database.")?;
         conn.busy_timeout(Duration::from_secs(5)).context("Could not set the database's busy timeout.")?;
         let db = Self { conn: Arc::new(Mutex::new(conn)) };
-        db.migrate().await?;
+        db.migrate(steps).await?;
         Ok(db)
+    }
+
+    /// A workspace's database as it was before migration `version` (a test's older workspace).
+    #[cfg(test)]
+    pub async fn open_before(path: &str, version: usize) -> Result<Self> {
+        Self::open_at(path, version - 1).await
     }
 
     /// The connection, for one request's statements.
@@ -292,7 +314,7 @@ impl Db {
         self.conn.lock().await
     }
 
-    async fn migrate(&self) -> Result<()> {
+    async fn migrate(&self, steps: usize) -> Result<()> {
         let conn = self.conn().await;
         let mut rows = conn.query("PRAGMA user_version", ()).await.context("Could not read the schema version.")?;
         let done: i64 = match rows.next().await.context("Could not read the schema version.")? {
@@ -301,7 +323,7 @@ impl Db {
         };
         drop(rows);
         let done = usize::try_from(done).unwrap_or(0);
-        for (step, sql) in MIGRATIONS.iter().enumerate().skip(done) {
+        for (step, sql) in MIGRATIONS.iter().enumerate().take(steps).skip(done) {
             let version = step + 1;
             conn.execute_batch(format!("BEGIN; {sql} PRAGMA user_version = {version}; COMMIT;"))
                 .await
