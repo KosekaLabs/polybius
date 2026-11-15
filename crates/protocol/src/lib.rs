@@ -123,7 +123,8 @@ pub enum Activity {
 }
 
 /// A party as everyone sees them, wherever they are: whether they are here (and when they were last), what they are
-/// doing now (never where), and for an agent, whether a turn of its runs and how many of its subagents run.
+/// doing now (never where), and for an agent, whether a turn of its runs, whether a tool use of its own is under way in
+/// it, and how many of its subagents run.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartyStatus {
     pub user_id: Id,
@@ -135,6 +136,8 @@ pub struct PartyStatus {
     pub activity: Option<Activity>,
     #[serde(default)]
     pub thinking: bool,
+    #[serde(default)]
+    pub tools: bool,
     #[serde(default)]
     pub subagents: u32,
 }
@@ -1273,7 +1276,7 @@ pub struct AgentJob {
     pub waiting: bool,
 }
 
-/// What `POST /api/agent/stop` takes: where the work to stop is (the one who asked for it, or an admin, may stop it).
+/// What `POST /api/agent/stop` takes: where the work to stop is (only the admin may stop it).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StopAgent {
     pub channel_id: Id,

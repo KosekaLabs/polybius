@@ -54,6 +54,15 @@ impl Changes {
     }
 }
 
+/// What an agent is doing: whether a turn of its runs, whether a tool use of its own is under way in one, and how many
+/// background tasks (its subagents among them) run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AtWork {
+    pub thinking: bool,
+    pub tools: bool,
+    pub tasks: u32,
+}
+
 /// Who is here and what they are doing, kept in memory (`Live` holds it).
 #[derive(Default)]
 pub struct Tracker {
@@ -63,8 +72,8 @@ pub struct Tracker {
     /// When each person connected now last used Polybius.
     used: HashMap<Id, Timestamp>,
     doing: HashMap<PlaceActivity, Doing>,
-    /// The agents at work: whether a turn runs, and how many background tasks.
-    agents: HashMap<Id, (bool, u32)>,
+    /// The agents at work.
+    agents: HashMap<Id, AtWork>,
     /// The status each party was last told with.
     told: HashMap<Id, PartyStatus>,
 }
@@ -160,8 +169,8 @@ impl Tracker {
 
     /// What each agent at work is doing now: whether a turn of its runs, and how many background tasks (an agent left out
     /// is idle).
-    pub fn agents(&mut self, at_work: HashMap<Id, (bool, u32)>, now: Timestamp) -> Changes {
-        self.agents = at_work.into_iter().filter(|(_, (thinking, tasks))| *thinking || *tasks > 0).collect();
+    pub fn agents(&mut self, at_work: HashMap<Id, AtWork>, now: Timestamp) -> Changes {
+        self.agents = at_work.into_iter().filter(|(_, work)| work.thinking || work.tasks > 0).collect();
         self.changes(now, Vec::new(), Vec::new())
     }
 
@@ -187,8 +196,16 @@ impl Tracker {
         };
         // (Recording shows before attaching, attaching before typing.)
         let activity = self.doing.keys().filter(|a| a.user_id == user).map(|a| a.activity).max();
-        let (thinking, subagents) = self.agents.get(&user).copied().unwrap_or_default();
-        PartyStatus { user_id: user, presence, last_seen: self.last_seen.get(&user).copied(), activity, thinking, subagents }
+        let work = self.agents.get(&user).copied().unwrap_or_default();
+        PartyStatus {
+            user_id: user,
+            presence,
+            last_seen: self.last_seen.get(&user).copied(),
+            activity,
+            thinking: work.thinking,
+            tools: work.thinking && work.tools,
+            subagents: work.tasks,
+        }
     }
 
     /// What is going on in the conversations `user` hears of.
@@ -235,26 +252,31 @@ impl Tracker {
 }
 
 /// What each agent at work is doing now, from the pieces of work under way and the live sessions: a turn runs where a
-/// piece of work is not waiting its turn (and, in a live session, a turn has begun or a message waits for one), and the
-/// live sessions' background tasks are counted.
-fn agents_at_work() -> HashMap<Id, (bool, u32)> {
-    let sessions: HashMap<crate::jobs::Place, (bool, usize)> =
-        crate::resident::activity().into_iter().map(|(place, turn, tasks)| (place, (turn, tasks))).collect();
+/// piece of work is not waiting its turn (and, in a live session, a turn has begun or a message waits for one), a tool
+/// use of its own is under way in such a turn, and the live sessions' background tasks are counted.
+fn agents_at_work() -> HashMap<Id, AtWork> {
+    let sessions: HashMap<crate::jobs::Place, (bool, bool, usize)> =
+        crate::resident::activity().into_iter().map(|(place, turn, tools, tasks)| (place, (turn, tools, tasks))).collect();
+    let using_tools: HashSet<crate::jobs::Place> = crate::jobs::using_tools().into_iter().collect();
     // Each place once: its agent, and whether a piece of work of its there is not waiting.
     let mut places: HashMap<crate::jobs::Place, (Id, bool)> = HashMap::new();
     for job in crate::jobs::snapshot() {
         let place = places.entry((job.channel_id, job.thread_root)).or_insert((job.user_id, false));
         place.1 |= !job.waiting;
     }
-    let mut agents: HashMap<Id, (bool, u32)> = HashMap::new();
+    let mut agents: HashMap<Id, AtWork> = HashMap::new();
     for (place, (agent, working)) in places {
         let entry = agents.entry(agent).or_default();
         match sessions.get(&place) {
-            Some((turn, tasks)) => {
-                entry.0 |= working && *turn;
-                entry.1 += u32::try_from(*tasks).unwrap_or(u32::MAX);
+            Some((turn, tools, tasks)) => {
+                entry.thinking |= working && *turn;
+                entry.tools |= working && *tools;
+                entry.tasks += u32::try_from(*tasks).unwrap_or(u32::MAX);
             }
-            None => entry.0 |= working,
+            None => {
+                entry.thinking |= working;
+                entry.tools |= working && using_tools.contains(&place);
+            }
         }
     }
     agents
@@ -446,15 +468,22 @@ mod tests {
     #[test]
     fn agents_at_work_are_told() {
         let mut tracker = Tracker::default();
-        let at_work = |thinking, tasks| HashMap::from([(AGENT, (thinking, tasks))]);
-        let changes = tracker.agents(at_work(true, 0), 0);
+        let at_work = |thinking, tools, tasks| HashMap::from([(AGENT, AtWork { thinking, tools, tasks })]);
+        let changes = tracker.agents(at_work(true, false, 0), 0);
         assert!(changes.statuses[0].thinking);
-        assert_eq!(tracker.agents(at_work(true, 0), 1), Changes::default());
-        let tasks = tracker.agents(at_work(false, 2), 2);
-        assert_eq!((tasks.statuses[0].thinking, tasks.statuses[0].subagents), (false, 2));
-        let idle = tracker.agents(HashMap::new(), 3);
+        assert!(!changes.statuses[0].tools);
+        assert_eq!(tracker.agents(at_work(true, false, 0), 1), Changes::default());
+        // A tool use of its own is told as it begins and as it ends.
+        let tools = tracker.agents(at_work(true, true, 0), 2);
+        assert!(tools.statuses[0].thinking && tools.statuses[0].tools);
+        let back = tracker.agents(at_work(true, false, 0), 3);
+        assert!(back.statuses[0].thinking && !back.statuses[0].tools);
+        // (Never a tool use outside a turn.)
+        let tasks = tracker.agents(at_work(false, true, 2), 4);
+        assert_eq!((tasks.statuses[0].thinking, tasks.statuses[0].tools, tasks.statuses[0].subagents), (false, false, 2));
+        let idle = tracker.agents(HashMap::new(), 5);
         assert_eq!((idle.statuses[0].thinking, idle.statuses[0].subagents), (false, 0));
-        assert_eq!(tracker.agents(HashMap::new(), 4), Changes::default());
+        assert_eq!(tracker.agents(HashMap::new(), 6), Changes::default());
     }
 
     #[test]
