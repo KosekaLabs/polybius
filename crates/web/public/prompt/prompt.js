@@ -26,9 +26,15 @@
 // How it works: the browser types and deletes plain text in the editor itself, which keeps input methods, spelling and
 // phone keyboards working; after each change the box reads the text back, works out how it should look and replaces
 // what is on screen only if that differs. New lines, pastes, files and deletions that touch a file are done by the box,
-// on the text, which it then draws again. Its stylesheet (prompt.css) sits beside it and loads with the first box.
+// on the text, which it then draws again. A file is one character for the caret too: on a line holding one, the box
+// moves the caret itself (by character, word, line and to the text's ends), so it stops on each side of every file;
+// beside a file where the text has nothing to hold the caret, an anchor (an invisible character that is not part of the
+// text) gives the caret a place, so it shows there and typing lands there. Its stylesheet (prompt.css) sits beside it
+// and loads with the first box.
 
 const OBJECT = "￼"
+// An anchor's one character, a zero-width space: a place for the caret beside a chip where the text has none.
+const ANCHOR = "\u200b"
 const STYLESHEET = new URL("prompt.css", import.meta.url).href
 const ICONS = new URL("../icons/solar/linear/", import.meta.url).href
 
@@ -473,8 +479,9 @@ function lineParts(line, kind, out) {
 	}
 }
 
-// How content should look, as a tree of strings, spans, code blocks, chips ({chip: file}) and the empty last line
-// ({tail: true}). Lines are not blocks of their own: the text flows with its line feeds, and only a code block is one.
+// How content should look, as a tree of strings, spans, code blocks, chips ({chip: file}), anchors ({anchor: true}) and
+// the empty last line ({tail: true}). Lines are not blocks of their own: the text flows with its line feeds, and only a
+// code block is one.
 function layoutOf(text, files) {
 	const lines = text.split("\n")
 	const kinds = classify(lines)
@@ -492,25 +499,35 @@ function layoutOf(text, files) {
 	})
 	// A trailing line feed would show no line of its own: a marked <br> makes the empty last line.
 	if (lines.length > 1 && lines[lines.length - 1] === "") into.push({tail: true})
-	const queue = {files, next: 0}
+	const queue = {files, next: 0, text, at: 0}
 	return withChips(top, queue)
 }
 
-// The tree with each OBJECT character replaced by the chip of the next file.
+// The tree with each OBJECT character replaced by the chip of the next file, with an anchor before a chip that has no
+// text before it on its line (it starts the text or a line, or follows another chip) and after one that ends the text.
+// The strings of the tree are the text in order, so `queue.at` follows where each one starts.
 function withChips(nodes, queue) {
 	const out = []
 	for (const node of nodes) {
 		if (typeof node === "string") {
 			if (!node.includes(OBJECT)) {
 				out.push(node)
+				queue.at += node.length
 				continue
 			}
 			node.split(OBJECT).forEach((piece, index) => {
 				if (index > 0) {
 					const file = queue.files[queue.next++]
-					if (file) out.push({chip: file})
+					if (file) {
+						const previous = queue.text[queue.at - 1]
+						if (previous === undefined || previous === "\n" || previous === OBJECT) out.push({anchor: true})
+						out.push({chip: file})
+						if (queue.at === queue.text.length - 1) out.push({anchor: true})
+					}
+					queue.at++
 				}
 				if (piece) out.push(piece)
+				queue.at += piece.length
 			})
 		} else if (node.kids) out.push({...node, kids: withChips(node.kids, queue)})
 		else out.push(node)
@@ -524,6 +541,7 @@ function treePrint(nodes) {
 	for (const node of nodes) {
 		if (typeof node === "string") out += node
 		else if (node.chip) out += "\u0001c"
+		else if (node.anchor) out += "\u0001a"
 		else if (node.tail) out += "\u0001t"
 		else out += `\u0002${node.tag.toUpperCase()}.${node.cls}|${node.href ?? ""}\u0003${treePrint(node.kids)}\u0004`
 	}
@@ -536,6 +554,8 @@ function domPrint(parent) {
 		if (node.nodeType === Node.TEXT_NODE) out += node.data
 		else if (node.nodeType !== Node.ELEMENT_NODE) continue
 		else if (node.classList.contains("pbx-chip")) out += node[FILE] ? "\u0001c" : "\u0001?"
+		// (An anchor something was typed into is drawn again, without it.)
+		else if (node.classList.contains("pbx-anchor")) out += node.textContent === ANCHOR ? "\u0001a" : "\u0001?"
 		else if (node.tagName === "BR") out += node.hasAttribute("data-pbx-tail") ? "\u0001t" : "\u0001b"
 		else out += `\u0002${node.tagName}.${node.className}|${node.getAttribute("data-href") ?? ""}\u0003${domPrint(node)}\u0004`
 	}
@@ -709,6 +729,275 @@ function drawPreview(preview, file, placed) {
 }
 
 // ====================================================================================================================
+// The text on screen: drawing a tree, reading the editor back as text and files, and turning offsets in the text into
+// places in the editor and back. A chip is one character. An anchor is none: a span holding one zero-width space,
+// which gives the caret a place in text beside a chip where the text has none (before a chip that starts a line or
+// follows another, after one that ends the text), so that it shows there and what is typed lands there.
+// ====================================================================================================================
+
+// Draws a tree into `parent`. The chips drawn before (`previous`, by file) are kept, each used once; `cache` gets those
+// drawn now.
+function buildTree(nodes, parent, cache, previous) {
+	let plain = ""
+	const flush = () => {
+		if (plain) parent.append(plain)
+		plain = ""
+	}
+	for (const node of nodes) {
+		if (typeof node === "string") {
+			plain += node
+			continue
+		}
+		flush()
+		if (node.chip) {
+			let chip = previous.get(node.chip)
+			if (!chip || cache.has(node.chip)) chip = makeChip(node.chip)
+			else drawChip(chip, node.chip)
+			cache.set(node.chip, chip)
+			parent.append(chip)
+		} else if (node.anchor) {
+			const anchor = element("span", "pbx-anchor")
+			anchor.append(ANCHOR)
+			parent.append(anchor)
+		} else if (node.tail) {
+			const line = element("br")
+			line.setAttribute("data-pbx-tail", "")
+			parent.append(line)
+		} else {
+			const part = element(node.tag, node.cls)
+			if (node.href) part.setAttribute("data-href", node.href)
+			buildTree(node.kids, part, cache, previous)
+			parent.append(part)
+		}
+	}
+	flush()
+}
+
+// Whether a character of a text node is no character of the text: an OBJECT character outside a chip (dragged in, say)
+// belongs to no file, and an anchor's own character is only a place.
+const dropped = (item, char) => char === OBJECT || (item.anchor && char === ANCHOR)
+
+// A text node's characters that are the text's.
+function keptOf(item, raw) {
+	if (!raw.includes(OBJECT) && !(item.anchor && raw.includes(ANCHOR))) return raw
+	let kept = ""
+	for (const char of raw) if (!dropped(item, char)) kept += char
+	return kept
+}
+
+// Where, in a text node, the character `kept` of its own text is (past what is dropped before it), or its end.
+function rawIndex(item, kept) {
+	const raw = item.raw
+	let seen = 0
+	for (let i = 0; i < raw.length; i++) {
+		if (dropped(item, raw[i])) continue
+		if (seen === kept) return i
+		seen++
+	}
+	return raw.length
+}
+
+const keptLength = (item, offset) => keptOf(item, item.raw.slice(0, offset)).length
+
+const before = (node) => ({node: node.parentNode, offset: Array.prototype.indexOf.call(node.parentNode.childNodes, node)})
+const after = (node) => {
+	const point = before(node)
+	point.offset++
+	return point
+}
+
+const isText = (node) => node.nodeType === Node.TEXT_NODE
+
+// Whether a DOM position is in text the browser types into: a text node of the editor's own, not a chip's.
+const inOwnText = (node) => !!node && isText(node) && !node.parentElement?.closest(".pbx-chip")
+
+// The editor's text and files as shown, and where each piece of it sits.
+function scanEditor(editor) {
+	const items = []
+	const files = []
+	let text = ""
+	const visit = (parent, anchor) => {
+		for (let node = parent.firstChild; node; node = node.nextSibling) {
+			if (isText(node)) {
+				const item = {kind: "text", node, from: text.length, len: 0, raw: node.data, anchor}
+				const kept = keptOf(item, node.data)
+				item.len = kept.length
+				items.push(item)
+				text += kept
+			} else if (node.nodeType !== Node.ELEMENT_NODE) continue
+			else if (node.classList.contains("pbx-chip")) {
+				if (!node[FILE]) continue
+				items.push({kind: "chip", node, from: text.length, len: 1})
+				files.push(node[FILE])
+				text += OBJECT
+			} else if (node.classList.contains("pbx-anchor")) visit(node, true)
+			else if (node.tagName === "BR") {
+				if (node.hasAttribute("data-pbx-tail")) items.push({kind: "tail", node, from: text.length, len: 0})
+				else {
+					items.push({kind: "br", node, from: text.length, len: 1})
+					text += "\n"
+				}
+			} else {
+				// A block the browser made: it starts a line.
+				if (/^(DIV|P)$/.test(node.tagName) && !node.classList.contains("pbx-block") && text && !text.endsWith("\n")) {
+					items.push({kind: "break", node, from: text.length, len: 1})
+					text += "\n"
+				}
+				visit(node, anchor)
+			}
+		}
+	}
+	visit(editor, false)
+	// A line break the browser leaves at the very end holds an empty editor open; it is no line.
+	const last = items[items.length - 1]
+	if (last && last.kind === "br") {
+		last.kind = "tail"
+		last.len = 0
+		text = text.slice(0, -1)
+	}
+	return {text, files, items}
+}
+
+// A DOM position as a character offset.
+function offsetIn(editor, state, node, offset) {
+	if (node !== editor && !editor.contains(node)) return state.text.length
+	const chip = (node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement)?.closest(".pbx-chip")
+	if (chip && editor.contains(chip)) {
+		const item = state.items.find((candidate) => candidate.node === chip)
+		if (item) return item.from + (node === chip && offset === 0 ? 0 : 1)
+	}
+	if (isText(node)) {
+		const item = state.items.find((candidate) => candidate.node === node)
+		if (item) return item.from + keptLength(item, offset)
+	}
+	const child = node.childNodes[offset] ?? null
+	if (child) {
+		for (const item of state.items) {
+			if (item.node === child || child.contains(item.node)) return item.from
+			if (child.compareDocumentPosition(item.node) & Node.DOCUMENT_POSITION_FOLLOWING) return item.from
+		}
+		return state.text.length
+	}
+	let end = null
+	for (const item of state.items) {
+		if (node.contains(item.node)) end = item.from + item.len
+		else if (node.compareDocumentPosition(item.node) & Node.DOCUMENT_POSITION_FOLLOWING) return end ?? item.from
+	}
+	return end ?? state.text.length
+}
+
+// A character offset as a DOM position, in text wherever there is text to hold it, so that what is typed lands where
+// the caret shows: beside a chip, at the start of its anchor, else at the end of the text just before it or the start
+// of the text just after it; right after a line feed, at the start of the next line; never inside a chip.
+function pointIn(editor, state, offset) {
+	const {items, text} = state
+	const chipAfter = text[offset] === OBJECT
+	const chipBefore = offset > 0 && text[offset - 1] === OBJECT
+	if (chipAfter || chipBefore) {
+		const anchor = items.find((item) => item.kind === "text" && item.anchor && item.len === 0 && item.from === offset)
+		if (anchor) return {node: anchor.node, offset: 0}
+		const touching = chipAfter
+			? items.find((item) => item.kind === "text" && item.len > 0 && item.from + item.len === offset)
+			: items.find((item) => item.kind === "text" && item.len > 0 && item.from === offset)
+		if (touching) return {node: touching.node, offset: rawIndex(touching, offset - touching.from)}
+		const chip = items.find((item) => item.kind === "chip" && item.from === (chipAfter ? offset : offset - 1))
+		if (chip) return chipAfter ? before(chip.node) : after(chip.node)
+	}
+	const afterBreak = offset > 0 && text[offset - 1] === "\n"
+	let chosen = null
+	for (const item of items) {
+		if (item.from > offset) break
+		let point = null
+		if (item.kind === "text") {
+			if (item.len > 0 && offset <= item.from + item.len) point = {node: item.node, offset: rawIndex(item, offset - item.from)}
+		} else if (item.kind === "tail") {
+			if (offset === item.from) point = before(item.node)
+		} else if (item.kind === "break") {
+			if (offset === item.from) point = before(item.node)
+			else if (offset === item.from + 1) point = {node: item.node, offset: 0}
+		} else if (offset === item.from) point = before(item.node)
+		else if (offset === item.from + 1) point = after(item.node)
+		if (!point) continue
+		if (!afterBreak) return point
+		chosen = point
+	}
+	return chosen ?? {node: editor, offset: offset === 0 ? 0 : editor.childNodes.length}
+}
+
+// ====================================================================================================================
+// Moving through the text: where the caret goes by one character, one word or one line of the text. A chip is one
+// character and a word of its own.
+// ====================================================================================================================
+
+const APPLE = /Mac|iPhone|iPad|iPod/.test(navigator.userAgentData?.platform || navigator.platform || "")
+const graphemes = typeof Intl.Segmenter === "function" ? new Intl.Segmenter(undefined, {granularity: "grapheme"}) : null
+
+// The offset one character after `offset` (a letter with its accents, an emoji, a chip).
+function nextStop(text, offset) {
+	if (offset >= text.length) return text.length
+	if (text[offset] === OBJECT) return offset + 1
+	if (graphemes) {
+		const segment = graphemes.segment(text).containing(offset)
+		if (segment) return segment.index + segment.segment.length
+	}
+	const code = text.charCodeAt(offset)
+	return offset + (code >= 0xd800 && code <= 0xdbff && offset + 1 < text.length ? 2 : 1)
+}
+
+// The offset one character before `offset`.
+function previousStop(text, offset) {
+	if (offset <= 0) return 0
+	if (text[offset - 1] === OBJECT) return offset - 1
+	if (graphemes) {
+		const segment = graphemes.segment(text).containing(offset - 1)
+		// (An accent typed right after a chip makes one character with it for the browser; the chip stays one.)
+		if (segment) return text[segment.index] === OBJECT && segment.index < offset - 1 ? segment.index + 1 : segment.index
+	}
+	const code = text.charCodeAt(offset - 1)
+	return offset - (code >= 0xdc00 && code <= 0xdfff && offset >= 2 ? 2 : 1)
+}
+
+const WORD_CHAR = /[\p{L}\p{N}\p{M}_]/u
+const charKind = (char) => (char === OBJECT ? "file" : /\s/.test(char) ? "space" : WORD_CHAR.test(char) ? "word" : "mark")
+
+// Where a move by one word backward lands: past spaces and line feeds, then past one word (letters and digits, or a
+// run of other marks, or one chip).
+function wordBefore(text, offset) {
+	let at = offset
+	while (at > 0 && charKind(text[at - 1]) === "space") at--
+	if (at === 0) return 0
+	const kind = charKind(text[at - 1])
+	if (kind === "file") return at - 1
+	while (at > 0 && charKind(text[at - 1]) === kind) at--
+	return at
+}
+
+// Where a move by one word forward lands: at the end of the next word on Apple's systems, at the start of the word
+// after it elsewhere.
+function wordAfter(text, offset, toEnd = APPLE) {
+	let at = offset
+	const pass = () => {
+		const kind = charKind(text[at])
+		if (kind === "file") at++
+		else while (at < text.length && charKind(text[at]) === kind) at++
+	}
+	if (toEnd) {
+		while (at < text.length && charKind(text[at]) === "space") at++
+		if (at < text.length) pass()
+		return at
+	}
+	if (at < text.length && charKind(text[at]) !== "space") pass()
+	while (at < text.length && charKind(text[at]) === "space") at++
+	return at
+}
+
+const lineStartOf = (text, offset) => (offset > 0 ? text.lastIndexOf("\n", offset - 1) + 1 : 0)
+function lineEndOf(text, offset) {
+	const end = text.indexOf("\n", offset)
+	return end < 0 ? text.length : end
+}
+
+// ====================================================================================================================
 // A blur that grows toward an edge, from stacked masked layers (the bands over the text's edges).
 // ====================================================================================================================
 
@@ -864,6 +1153,7 @@ function mount(host, options) {
 	let previewTimer = 0 // a mouse resting on a chip: the preview shows when it runs
 	let press = null // a finger held on a chip: {chip, x, y, timer}
 	let pressed = false // a press showed a preview: the click that may follow it does nothing
+	let pointerHeld = false // a mouse button or a finger is down on the text: the browser is placing the caret
 
 	let caretFrame = 0
 	let caretFollow = false
@@ -893,125 +1183,9 @@ function mount(host, options) {
 
 	// ---- Reading the screen ----------------------------------------------------------------------------------------
 
-	// The editor's text and files as shown, and where each piece of it sits.
-	function scan() {
-		const items = []
-		const files = []
-		let text = ""
-		const visit = (parent) => {
-			for (let node = parent.firstChild; node; node = node.nextSibling) {
-				if (node.nodeType === Node.TEXT_NODE) {
-					const raw = node.data
-					// An OBJECT character outside a chip (dragged in, say) belongs to no file: it is dropped.
-					const kept = raw.includes(OBJECT) ? raw.split(OBJECT).join("") : raw
-					items.push({kind: "text", node, from: text.length, len: kept.length, raw})
-					text += kept
-				} else if (node.nodeType !== Node.ELEMENT_NODE) continue
-				else if (node.classList.contains("pbx-chip")) {
-					if (!node[FILE]) continue
-					items.push({kind: "chip", node, from: text.length, len: 1})
-					files.push(node[FILE])
-					text += OBJECT
-				} else if (node.tagName === "BR") {
-					if (node.hasAttribute("data-pbx-tail")) items.push({kind: "tail", node, from: text.length, len: 0})
-					else {
-						items.push({kind: "br", node, from: text.length, len: 1})
-						text += "\n"
-					}
-				} else {
-					// A block the browser made: it starts a line.
-					if (/^(DIV|P)$/.test(node.tagName) && !node.classList.contains("pbx-block") && text && !text.endsWith("\n")) {
-						items.push({kind: "break", node, from: text.length, len: 1})
-						text += "\n"
-					}
-					visit(node)
-				}
-			}
-		}
-		visit(editor)
-		// A line break the browser leaves at the very end holds an empty editor open; it is no line.
-		const last = items[items.length - 1]
-		if (last && last.kind === "br") {
-			last.kind = "tail"
-			last.len = 0
-			text = text.slice(0, -1)
-		}
-		return {text, files, items}
-	}
-
-	function rawIndex(raw, kept) {
-		if (!raw.includes(OBJECT)) return kept
-		let seen = 0
-		for (let i = 0; i < raw.length; i++) {
-			if (seen === kept) return i
-			if (raw[i] !== OBJECT) seen++
-		}
-		return raw.length
-	}
-
-	function keptLength(raw, offset) {
-		const part = raw.slice(0, offset)
-		return part.includes(OBJECT) ? part.split(OBJECT).join("").length : part.length
-	}
-
-	const before = (node) => ({node: node.parentNode, offset: Array.prototype.indexOf.call(node.parentNode.childNodes, node)})
-	const after = (node) => {
-		const point = before(node)
-		point.offset++
-		return point
-	}
-
-	// A DOM position as a character offset.
-	function offsetOf(state, node, offset) {
-		if (node !== editor && !editor.contains(node)) return state.text.length
-		const chip = (node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement)?.closest(".pbx-chip")
-		if (chip && editor.contains(chip)) {
-			const item = state.items.find((candidate) => candidate.node === chip)
-			if (item) return item.from + (node === chip && offset === 0 ? 0 : 1)
-		}
-		if (node.nodeType === Node.TEXT_NODE) {
-			const item = state.items.find((candidate) => candidate.node === node)
-			if (item) return item.from + keptLength(item.raw, offset)
-		}
-		const child = node.childNodes[offset] ?? null
-		if (child) {
-			for (const item of state.items) {
-				if (item.node === child || child.contains(item.node)) return item.from
-				if (child.compareDocumentPosition(item.node) & Node.DOCUMENT_POSITION_FOLLOWING) return item.from
-			}
-			return state.text.length
-		}
-		let end = null
-		for (const item of state.items) {
-			if (node.contains(item.node)) end = item.from + item.len
-			else if (node.compareDocumentPosition(item.node) & Node.DOCUMENT_POSITION_FOLLOWING) return end ?? item.from
-		}
-		return end ?? state.text.length
-	}
-
-	// A character offset as a DOM position: right after a line feed, at the start of the next line; never inside a chip.
-	function pointAt(state, offset) {
-		const afterBreak = offset > 0 && state.text[offset - 1] === "\n"
-		let chosen = null
-		for (const item of state.items) {
-			if (item.from > offset) break
-			let point = null
-			if (item.kind === "text") {
-				if (item.len > 0 && offset <= item.from + item.len)
-					point = {node: item.node, offset: rawIndex(item.raw, offset - item.from)}
-			} else if (item.kind === "tail") {
-				if (offset === item.from) point = before(item.node)
-			} else if (item.kind === "break") {
-				if (offset === item.from) point = before(item.node)
-				else if (offset === item.from + 1) point = {node: item.node, offset: 0}
-			} else if (offset === item.from) point = before(item.node)
-			else if (offset === item.from + 1) point = after(item.node)
-			if (!point) continue
-			if (!afterBreak) return point
-			chosen = point
-		}
-		return chosen ?? {node: editor, offset: offset === 0 ? 0 : editor.childNodes.length}
-	}
+	const scan = () => scanEditor(editor)
+	const offsetOf = (state, node, offset) => offsetIn(editor, state, node, offset)
+	const pointAt = (state, offset) => pointIn(editor, state, offset)
 
 	function selectionInEditor() {
 		const selection = getSelection()
@@ -1056,38 +1230,6 @@ function mount(host, options) {
 
 	// ---- Drawing ---------------------------------------------------------------------------------------------------
 
-	function build(nodes, parent, cache) {
-		let plain = ""
-		const flush = () => {
-			if (plain) parent.append(plain)
-			plain = ""
-		}
-		for (const node of nodes) {
-			if (typeof node === "string") {
-				plain += node
-				continue
-			}
-			flush()
-			if (node.chip) {
-				let chip = chipCache.get(node.chip)
-				if (!chip || cache.has(node.chip)) chip = makeChip(node.chip)
-				else drawChip(chip, node.chip)
-				cache.set(node.chip, chip)
-				parent.append(chip)
-			} else if (node.tail) {
-				const line = element("br")
-				line.setAttribute("data-pbx-tail", "")
-				parent.append(line)
-			} else {
-				const part = element(node.tag, node.cls)
-				if (node.href) part.setAttribute("data-href", node.href)
-				build(node.kids, part, cache)
-				parent.append(part)
-			}
-		}
-		flush()
-	}
-
 	// Draws the content. Unless `force`, the screen is replaced only when it would look different, which leaves the
 	// browser's caret, spelling marks and keyboard suggestions alone while typing inside a word. `range` is the selection
 	// to put back (by default the one there is).
@@ -1102,7 +1244,7 @@ function mount(host, options) {
 		const keep = range !== undefined ? range : hasFocus ? readSelection() : null
 		const fragment = document.createDocumentFragment()
 		const cache = new Map()
-		build(tree, fragment, cache)
+		buildTree(tree, fragment, cache, chipCache)
 		chipCache = cache
 		editor.replaceChildren(fragment)
 		if (keep && hasFocus) writeSelection(keep)
@@ -1280,17 +1422,54 @@ function mount(host, options) {
 		edit(offset, offset + 1, "", [], "chip", kept)
 	}
 
-	// A deletion that would touch a chip is done here: a chip goes like one character.
+	// Where a deletion of the given kind from `offset` reaches, worked out on the text, or null to leave it to the browser.
+	function deletionSpan(state, type, offset) {
+		const text = state.text
+		switch (type) {
+			case "deleteContentBackward":
+				return [previousStop(text, offset), offset]
+			case "deleteContentForward":
+				return [offset, nextStop(text, offset)]
+			case "deleteWordBackward":
+				return [wordBefore(text, offset), offset]
+			case "deleteWordForward":
+				return [offset, wordAfter(text, offset)]
+			case "deleteSoftLineBackward":
+				return [screenLineEdge(state, offset, false, preferUpper), offset]
+			case "deleteSoftLineForward":
+				return [offset, screenLineEdge(state, offset, true, preferUpper)]
+			case "deleteHardLineBackward":
+				return [lineStartOf(text, offset), offset]
+			case "deleteHardLineForward":
+				return [offset, lineEndOf(text, offset)]
+			default:
+				return null
+		}
+	}
+
+	// A deletion the browser would get wrong is done here, on the text: one that touches a chip (a chip goes like one
+	// character), and one from a place that is no text of the editor's own (an anchor, a place between elements), where
+	// the browser would delete only the anchor's invisible character, or nothing. Whether it did it.
 	function deleteWithChips(event, type) {
 		const state = scan()
 		const range = readSelection(state)
 		if (!range) return false
+		const text = state.text
 		let start = range.start
 		let end = range.end
 		if (start === end) {
-			if (type === "deleteContentBackward" && state.text[start - 1] === OBJECT) start--
-			else if (type === "deleteContentForward" && state.text[end] === OBJECT) end++
-			else {
+			const node = selectionInEditor()?.focusNode
+			const besideChip = text[start - 1] === OBJECT || text[start] === OBJECT
+			const placeOnly = besideChip && (!inOwnText(node) || !!node.parentElement?.closest(".pbx-anchor"))
+			if (type === "deleteContentBackward" && text[start - 1] === OBJECT) start--
+			else if (type === "deleteContentForward" && text[end] === OBJECT) end++
+			else if (placeOnly) {
+				const span = deletionSpan(state, type, start)
+				if (!span) return false
+				event.preventDefault()
+				if (span[0] !== span[1]) edit(span[0], span[1], "", [], "delete", collapsed(span[0]))
+				return true
+			} else {
 				const target = event.getTargetRanges ? event.getTargetRanges()[0] : null
 				if (target) {
 					const a = offsetOf(state, target.startContainer, target.startOffset)
@@ -1300,10 +1479,82 @@ function mount(host, options) {
 				}
 			}
 		}
-		if (start === end || !state.text.slice(start, end).includes(OBJECT)) return false
+		if (start === end || !text.slice(start, end).includes(OBJECT)) return false
 		event.preventDefault()
 		edit(start, end, "", [], "delete", collapsed(start))
 		return true
+	}
+
+	// Whether what is typed now lands where the caret shows if the browser types it: over no chip, and beside one only
+	// from text of the editor's own (from elsewhere, the browser may put it on the chip's other side).
+	function typesInPlace() {
+		const selection = selectionInEditor()
+		if (!selection) return true
+		const state = scan()
+		const range = readSelection(state)
+		if (!range) return true
+		if (range.start !== range.end) return !state.text.slice(range.start, range.end).includes(OBJECT)
+		if (inOwnText(selection.focusNode)) return true
+		return state.text[range.start] !== OBJECT && state.text[range.start - 1] !== OBJECT
+	}
+
+	// Moves the caret (with Shift, the selection's moving end) on a line holding a file, by a character, a word, a line on
+	// screen or the whole text, a file being one character: browsers skip the place on one side of a file, or reach the
+	// start of a line it starts only through its anchor's invisible character. Elsewhere the browser moves it as it
+	// always does. Whether it moved it.
+	function moveCaret(event, wasUpper) {
+		if (disabled) return false
+		const key = event.key
+		const forward = key === "ArrowRight" || key === "ArrowDown" || key === "End"
+		const sideways = key === "ArrowLeft" || key === "ArrowRight"
+		const edge = key === "Home" || key === "End"
+		const {ctrlKey: ctrl, metaKey: meta, altKey: alt} = event
+		const only = (modifier) => modifier && [ctrl, meta, alt].filter(Boolean).length === 1
+		const none = !ctrl && !meta && !alt
+		let how = null
+		if (sideways && none) how = "character"
+		else if (sideways && only(APPLE ? alt : ctrl)) how = "word"
+		else if ((edge && none) || (sideways && APPLE && only(meta))) how = "line"
+		else if ((edge && !APPLE && only(ctrl)) || ((key === "ArrowUp" || key === "ArrowDown") && APPLE && only(meta))) how = "text"
+		if (!how) return false
+		const state = scan()
+		const range = readSelection(state)
+		if (!range) return false
+		const text = state.text
+		const focus = range.backward ? range.start : range.end
+		const anchor = range.backward ? range.end : range.start
+		let target
+		if (how === "text") target = forward ? text.length : 0
+		else if (how === "line") target = screenLineEdge(state, focus, forward, wasUpper)
+		else if (how === "word") target = forward ? wordAfter(text, focus) : wordBefore(text, focus)
+		else if (!event.shiftKey && range.start !== range.end) target = forward ? range.end : range.start
+		else target = forward ? nextStop(text, focus) : previousStop(text, focus)
+		const low = lineStartOf(text, Math.min(range.start, target))
+		const high = lineEndOf(text, Math.max(range.end, target))
+		if (!text.slice(low, high).includes(OBJECT)) return false
+		event.preventDefault()
+		const next = event.shiftKey
+			? {start: Math.min(anchor, target), end: Math.max(anchor, target), backward: target < anchor}
+			: collapsed(target)
+		preferUpper = how === "line" && forward
+		writeSelection(next, state)
+		remembered = next
+		scheduleCaret(true)
+		return true
+	}
+
+	// A caret the browser left where there is no text (between elements, or on a chip clicked beside) goes into the text
+	// at the same place, where what is typed lands.
+	function settleCaret() {
+		if (pointerHeld || composing || lifting || disabled || !focused()) return
+		const selection = selectionInEditor()
+		if (!selection || !selection.isCollapsed || inOwnText(selection.focusNode)) return
+		const state = scan()
+		const point = pointAt(state, offsetOf(state, selection.focusNode, selection.focusOffset))
+		if (!isText(point.node)) return
+		try {
+			selection.setBaseAndExtent(point.node, point.offset, point.node, point.offset)
+		} catch {}
 	}
 
 	function caretInCode() {
@@ -1566,27 +1817,101 @@ function mount(host, options) {
 		}, 600)
 	}
 
+	// The boxes of the character at `index` of a text item, as the browser measures them.
+	function charRects(item, index) {
+		let start = rawIndex(item, index - item.from)
+		let end = start + 1
+		const code = item.raw.charCodeAt(start)
+		if (code >= 0xd800 && code <= 0xdbff) end++
+		else if (code >= 0xdc00 && code <= 0xdfff && start > 0) start--
+		const range = document.createRange()
+		range.setStart(item.node, start)
+		range.setEnd(item.node, Math.min(end, item.raw.length))
+		return Array.from(range.getClientRects())
+	}
+
 	// The box of the character at `index`, or null.
 	function charBox(state, index) {
 		for (const item of state.items) {
 			if (item.kind !== "text" || index < item.from || index >= item.from + item.len) continue
-			let start = rawIndex(item.raw, index - item.from)
-			let end = start + 1
-			const code = item.raw.charCodeAt(start)
-			if (code >= 0xd800 && code <= 0xdbff) end++
-			else if (code >= 0xdc00 && code <= 0xdfff && start > 0) start--
-			const range = document.createRange()
-			range.setStart(item.node, start)
-			range.setEnd(item.node, Math.min(end, item.raw.length))
-			const rects = range.getClientRects()
+			const rects = charRects(item, index)
 			const box = rects[rects.length - 1]
 			return box && box.height > 0 ? box : null
 		}
 		return null
 	}
 
-	// Where the caret at `offset` shows: {x, top, height} in the viewport.
-	function caretSpot(state, offset) {
+	// The box of what shows the character at `index` (a chip, or the character's own), or null.
+	function shownBox(state, index) {
+		if (state.text[index] !== OBJECT) return charBox(state, index)
+		const item = state.items.find((candidate) => candidate.kind === "chip" && candidate.from === index)
+		const box = item?.node.getBoundingClientRect()
+		return box && box.height > 0 ? box : null
+	}
+
+	const lineHeight = () => {
+		const style = getComputedStyle(editor)
+		return parseFloat(style.lineHeight) || 1.5 * (parseFloat(style.fontSize) || 16)
+	}
+
+	// Where the empty line the caret at `offset` is on shows: {x, middle}, or null. A place just after a line feed is
+	// also the end of the line before, and browsers measure it as either, or both, or (for a line feed) not at all. So
+	// the boxes measured around it are sorted: the line is the first below the line feed that ends the line before.
+	// Failing any box, it is counted, in lines, from the nearest character that shows.
+	function emptyLineSpot(state, offset) {
+		const text = state.text
+		const boxes = []
+		const take = (rects) => {
+			for (const rect of rects) if (rect.height > 0) boxes.push(rect)
+		}
+		const point = pointAt(state, offset)
+		try {
+			const range = document.createRange()
+			range.setStart(point.node, point.offset)
+			range.collapse(true)
+			take(range.getClientRects())
+		} catch {}
+		const touching = boxes.length
+		for (const item of state.items) {
+			if (item.kind === "tail" && item.from === offset) take([item.node.getBoundingClientRect()])
+			else if (item.kind === "text" && text[offset] === "\n" && offset >= item.from && offset < item.from + item.len)
+				take(charRects(item, offset))
+		}
+		const above = offset > 0 ? charBox(state, offset - 1) : null
+		let best = null
+		if (above) {
+			for (const box of boxes) if (box.top + box.height / 2 > above.bottom && (!best || box.top < best.top)) best = box
+		} else if (offset === 0) {
+			for (const box of boxes) if (!best || box.top < best.top) best = box
+		} else {
+			// (Without the line before to go by: of the boxes at the place itself, the lower.)
+			boxes.slice(0, touching).forEach((box) => {
+				if (!best || box.top > best.top) best = box
+			})
+			if (!best && boxes.length > touching) best = boxes[touching]
+		}
+		if (best) return {x: best.left, middle: best.top + best.height / 2}
+
+		let previous = offset - 1
+		while (previous >= 0 && text[previous] === "\n") previous--
+		let next = offset
+		while (next < text.length && text[next] === "\n") next++
+		const from = previous >= 0 ? shownBox(state, previous) : null
+		const to = !from && next < text.length ? shownBox(state, next) : null
+		if (!from && !to) return null
+		const lines = from ? offset - 1 - previous : offset - next
+		const anchor = from || to
+		const holder = (isText(point.node) ? point.node.parentElement : point.node)?.closest(".pbx-block") || editor
+		const view = holder.getBoundingClientRect()
+		const style = getComputedStyle(holder)
+		const pitch = parseFloat(style.lineHeight) || lineHeight()
+		const x = view.left + (parseFloat(style.borderLeftWidth) || 0) + (parseFloat(style.paddingLeft) || 0)
+		return {x, middle: anchor.top + anchor.height / 2 + lines * pitch}
+	}
+
+	// Where the caret at `offset` shows: {x, top, height} in the viewport. Where a line wraps, the offset ends one line
+	// and starts the next: `upper` chooses the first.
+	function caretSpot(state, offset, upper = preferUpper) {
 		const text = state.text
 		const fontSize = parseFloat(getComputedStyle(editor).fontSize) || 16
 		const tall = 1.2 * fontSize
@@ -1610,41 +1935,50 @@ function mount(host, options) {
 		if (left && right) {
 			const middle = (box) => box.top + box.height / 2
 			const sameLine = Math.abs(middle(left) - middle(right)) < Math.min(left.height, right.height) / 2
-			let upper = sameLine
+			let onUpper = sameLine
 			if (!sameLine) {
-				// Where a line wraps, the offset ends one line and starts the next.
-				if (preferUpper) upper = true
-				else if (clickY !== null) upper = Math.abs(clickY - middle(left)) < Math.abs(clickY - middle(right))
-				else upper = false
+				if (upper) onUpper = true
+				else if (clickY !== null) onUpper = Math.abs(clickY - middle(left)) < Math.abs(clickY - middle(right))
+				else onUpper = false
 			}
-			return upper ? {x: left.right, top: left.top, height: left.height} : {x: right.left, top: right.top, height: right.height}
+			return onUpper
+				? {x: left.right, top: left.top, height: left.height}
+				: {x: right.left, top: right.top, height: right.height}
 		}
 		if (left) return {x: left.right, top: left.top, height: left.height}
 		if (right) return {x: right.left, top: right.top, height: right.height}
 
 		// An empty line: at its start, centred in it.
-		const point = pointAt(state, offset)
-		let box = null
-		try {
-			const range = document.createRange()
-			range.setStart(point.node, point.offset)
-			range.collapse(true)
-			box = Array.from(range.getClientRects()).find((rect) => rect.height > 0) ?? null
-		} catch {}
-		if (!box && point.node.nodeType === Node.ELEMENT_NODE) {
-			const following = point.node.childNodes[point.offset]
-			if (following && following.nodeName === "BR") box = following.getBoundingClientRect()
-		}
-		if (!box && next === "\n") box = charBox(state, offset)
-		if (box && box.height > 0) return {x: box.left, top: box.top + box.height / 2 - tall / 2, height: tall}
+		const empty = text ? emptyLineSpot(state, offset) : null
+		if (empty) return {x: empty.x, top: empty.middle - tall / 2, height: tall}
 
 		// The empty editor: the content box's top-left.
 		const view = editor.getBoundingClientRect()
 		const style = getComputedStyle(editor)
-		const lineHeight = parseFloat(style.lineHeight) || 1.5 * fontSize
 		const x = view.left + editor.clientLeft + parseFloat(style.paddingLeft)
 		const top = view.top + editor.clientTop + parseFloat(style.paddingTop) - editor.scrollTop
-		return {x, top: top + lineHeight / 2 - tall / 2, height: tall}
+		return {x, top: top + lineHeight() / 2 - tall / 2, height: tall}
+	}
+
+	// The start or the end of the line on screen that the caret at `offset` is on (a wrapped line's part), within its line
+	// of text.
+	function screenLineEdge(state, offset, forward, upper) {
+		const text = state.text
+		const start = lineStartOf(text, offset)
+		const end = lineEndOf(text, offset)
+		const spot = caretSpot(state, offset, upper)
+		const middle = spot.top + spot.height / 2
+		const reach = lineHeight() / 2
+		const onLine = (index) => {
+			const box = shownBox(state, index)
+			return !box || Math.abs(box.top + box.height / 2 - middle) < reach
+		}
+		if (forward) {
+			for (let index = offset; index < end; index++) if (!onLine(index)) return index
+			return end
+		}
+		for (let index = offset - 1; index >= start; index--) if (!onLine(index)) return index + 1
+		return start
 	}
 
 	// Scrolls the text just enough that the caret is in full view, clear of the faded edges. Whether it scrolled.
@@ -1713,7 +2047,9 @@ function mount(host, options) {
 
 	listen(editor, "keydown", (event) => {
 		hidePreview()
-		if (event.key !== "End") preferUpper = false
+		// (Where the caret showed: at the end of a wrapped line's upper part after End.)
+		const wasUpper = preferUpper
+		preferUpper = false
 		clickY = null
 		if (!disabled) markTyping()
 		if (event.isComposing || event.keyCode === 229) {
@@ -1773,23 +2109,9 @@ function mount(host, options) {
 			else submit()
 			return
 		}
-		if ((key === "Home" || key === "End") && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
-			if (key === "End") preferUpper = true
-			// Chrome sends Home and End on a line with a chip to the whole text's ends: such a line is done here.
-			const range = readSelection()
-			if (!range) return
-			const text = model.text
-			const offset = range.backward ? range.start : range.end
-			const start = text.lastIndexOf("\n", offset - 1) + 1
-			const lineFeed = text.indexOf("\n", offset)
-			const end = lineFeed < 0 ? text.length : lineFeed
-			if (!text.slice(start, end).includes(OBJECT)) return
-			event.preventDefault()
-			const target = collapsed(key === "Home" ? start : end)
-			writeSelection(target)
-			remembered = target
-			scheduleCaret(true)
-		}
+		if (moveCaret(event, wasUpper)) return
+		// The end of a line on screen: where a line wraps, the caret shows at the end of its upper part.
+		if (key === "End" || (APPLE && event.metaKey && key === "ArrowRight")) preferUpper = true
 	})
 
 	listen(editor, "beforeinput", (event) => {
@@ -1832,8 +2154,17 @@ function mount(host, options) {
 			insertPlain(event.data, "paste")
 			return
 		}
+		if (type === "insertText" && event.data && !typesInPlace()) {
+			event.preventDefault()
+			insertPlain(event.data, "type")
+			updateMentions(true)
+			return
+		}
 		if (type.startsWith("delete")) {
-			if (deleteWithChips(event, type)) return
+			if (deleteWithChips(event, type)) {
+				updateMentions(true)
+				return
+			}
 			pendingKind = "delete"
 		} else pendingKind = type === "insertText" ? "type" : "other"
 		pendingBefore = readSelection()
@@ -1923,6 +2254,7 @@ function mount(host, options) {
 
 	listen(editor, "pointerdown", (event) => {
 		lastPointer = event.pointerType || "mouse"
+		if (event.isPrimary) pointerHeld = true
 		preferUpper = false
 		clickY = lastPointer === "mouse" ? event.clientY : null
 		const chip = event.target.closest?.(".pbx-chip")
@@ -1988,8 +2320,16 @@ function mount(host, options) {
 	listen(document, "pointermove", (event) => {
 		if (press && Math.hypot(event.clientX - press.x, event.clientY - press.y) > 10) endPress()
 	})
-	listen(document, "pointerup", endPress)
-	listen(document, "pointercancel", endPress)
+	const letGo = () => {
+		endPress()
+		if (!pointerHeld) return
+		pointerHeld = false
+		setTimeout(() => {
+			if (!destroyed) settleCaret()
+		}, 0)
+	}
+	listen(document, "pointerup", letGo)
+	listen(document, "pointercancel", letGo)
 
 	// A long press on a chip shows its preview, not the system's menu.
 	listen(editor, "contextmenu", (event) => {
@@ -2019,6 +2359,7 @@ function mount(host, options) {
 	})
 
 	listen(editor, "blur", () => {
+		pointerHeld = false
 		root.removeAttribute("data-focus")
 		hideCaret()
 		dismissed = -1
@@ -2036,6 +2377,7 @@ function mount(host, options) {
 
 	listen(document, "selectionchange", () => {
 		if (destroyed) return
+		settleCaret()
 		if (focused() && !composing && !lifting) {
 			const range = readSelection()
 			if (range) remembered = range
