@@ -243,7 +243,9 @@ async fn send_in(
 ) -> Result<Option<Done>, String> {
     let asker =
         crate::auth::user_by_id(&state.db, message.author_id).await.map_err(|e| e.to_string())?.ok_or("the asker left")?;
-    let ask = asking(&asker, me, again, crate::agent_tools::has_draft(state, me.id, job.place()));
+    let since = again.then_some(message.created_at);
+    let unsent = crate::agent_tools::unsent(state, me, &asker, job.place(), since).await;
+    let ask = asking(&asker, me, again, unsent.as_deref());
     let stopped = |who: String| Ok(Some(Done::new(format!("{who} stopped this before I began."), Vec::new())));
     loop {
         if super::paused() {

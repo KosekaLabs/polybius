@@ -34,6 +34,7 @@ use crate::{
     AppState,
     auth::role,
     drafts::{MAX_FILES, OBJECT, words},
+    jobs::Place,
 };
 
 /// The agent writes through no live connection: its drafts are never recording.
@@ -375,6 +376,89 @@ pub(super) async fn drafts(state: &AppState, caller: &Caller, arguments: &Value)
     }))
 }
 
+/// How much of a draft's words the agent is told as its work begins: their end, when there are more (`drafts` shows
+/// them whole).
+const TOLD_OF_A_DRAFT: usize = 4_000;
+
+/// A draft as the agent is told of it: how long it is and its files, then its words (their end, if long), quoted.
+fn told_of(draft: &Draft, with_words: bool) -> String {
+    let text = words(&draft.body).trim().to_owned();
+    let length = text.chars().count();
+    let files = names(Some(draft));
+    let mut told = if length == 0 { "no words".to_owned() } else { format!("{length} characters") };
+    match files.len() {
+        0 => {}
+        1 => told.push_str(&format!(" and the file {}", files[0])),
+        _ => told.push_str(&format!(" and the files {}", files.join(", "))),
+    }
+    if !with_words || text.is_empty() {
+        told.push('.');
+        return told;
+    }
+    let shown: String = if length > TOLD_OF_A_DRAFT {
+        told.push_str(&format!(", ending (its last {TOLD_OF_A_DRAFT} characters; `drafts` shows it whole):"));
+        text.chars().skip(length - TOLD_OF_A_DRAFT).collect()
+    } else {
+        told.push_str(", reading:");
+        text
+    };
+    for line in shown.lines() {
+        told.push_str(if line.is_empty() { "\n>" } else { "\n> " });
+        told.push_str(line);
+    }
+    told
+}
+
+/// What the agent is told, as a piece of work for `asker` begins in `at`, of the drafts it has not sent: the one there,
+/// its words and its files, to go on from it; and when the work runs again after a restart (`again`: when it was
+/// asked), those it began elsewhere since then, except where another request kept waits (they are that one's). Their
+/// words are told only where `asker` can see them, as `drafts` would show them; elsewhere, where they are and how long.
+/// None if there are none.
+pub async fn unsent(state: &AppState, agent: &User, asker: &User, at: Place, again: Option<i64>) -> Option<String> {
+    // (Its own drafts, wherever they are.)
+    let mine = state.live.drafts(|d| d.seen_by(agent.id, &HashSet::new()));
+    let mut told = Vec::new();
+    if let Some(here) = mine.iter().find(|d| (d.channel_id, d.thread_root) == at) {
+        told.push(if again.is_some() {
+            format!(
+                "Your draft of the answer there, not sent yet, is kept as you left it: go on from it rather than start \
+                 over (add to it with `draft` and `append`, or write over it), then send it. It holds {}",
+                told_of(here, true)
+            )
+        } else {
+            format!(
+                "Your draft there from before, never sent, is still there: write over it, or finish it if it still \
+                 answers. It holds {}",
+                told_of(here, true)
+            )
+        });
+    }
+    if let Some(since) = again {
+        let others: Vec<Place> =
+            crate::pending::all(&state.db).await.into_iter().map(|p| p.place).filter(|p| *p != at).collect();
+        let mut elsewhere = Vec::new();
+        for draft in &mine {
+            let place = (draft.channel_id, draft.thread_root);
+            if place == at || draft.started_at < since || others.contains(&place) {
+                continue;
+            }
+            let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, draft.channel_id).await else { continue };
+            let Some(to) = super::address(state, &channel, draft.thread_root, agent.id).await else { continue };
+            let seen = asker.is_admin || channel.members.contains(&asker.id);
+            let hidden = if seen { String::new() } else { format!(", which {} cannot see", asker.display_name) };
+            elsewhere.push(format!("- {to}{hidden}: {}", told_of(draft, seen)));
+        }
+        if !elsewhere.is_empty() {
+            told.push(format!(
+                "Since it was asked, you also began these drafts elsewhere, not sent yet: finish and send each, or \
+                 discard it (`draft` with `discard`) if it no longer serves.\n{}",
+                elsewhere.join("\n")
+            ));
+        }
+    }
+    (!told.is_empty()).then(|| told.join("\n\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use polybius_protocol::Event;
@@ -417,6 +501,11 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Whether the agent has a draft, not sent yet, in a place.
+    fn has_draft(state: &AppState, at: Place) -> bool {
+        state.live.drafts(|d| d.draft((AGENT, at.0, at.1))).is_some()
     }
 
     fn typing_now(state: &AppState) -> bool {
@@ -595,11 +684,7 @@ mod tests {
         }
         let refused = call(&state, &bo, &busy, "send", &json!({ "to": "@cy" })).await.unwrap_err();
         assert!(refused.contains("last minute"), "{refused}");
-        assert!(crate::agent_tools::has_draft(
-            &state,
-            AGENT,
-            (crate::chat::direct_of(&state.db, AGENT, 3).await.unwrap().unwrap().id, None)
-        ));
+        assert!(has_draft(&state, (crate::chat::direct_of(&state.db, AGENT, 3).await.unwrap().unwrap().id, None)));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -651,22 +736,26 @@ mod tests {
         calls.rest(&state, AGENT);
         assert_eq!(typed(&heard.drain()), [(1, None, false)]);
         assert!(!typing_now(&state));
-        assert!(crate::agent_tools::has_draft(&state, AGENT, (1, None)));
+        assert!(has_draft(&state, (1, None)));
         // A restart: kept in the database, and read back with its file.
         crate::drafts::flush(&state).await;
         let (stored, _) = crate::drafts::read(&state.db).await;
         assert_eq!(stored.len(), 1);
         let (key, body, files, ..) = &stored[0];
         assert_eq!((*key, body.as_str(), files.len()), ((AGENT, 1, None), "Half an answer\u{FFFC}", 1));
-        // What it runs again is told so.
+        // What it runs again is told so, with its words and its file (see `a_rerun_goes_on_from_its_drafts`).
         let (asker, agent) = (&users[1], &users[3]);
-        assert!(crate::work::asking(asker, agent, true, true).contains("draft of the answer there, not sent yet"));
-        assert!(crate::work::asking(asker, agent, false, true).contains("never sent"));
-        assert!(!crate::work::asking(asker, agent, true, false).contains("draft"));
+        let told = unsent(&state, agent, asker, (1, None), Some(0)).await.unwrap();
+        assert!(told.contains("draft of the answer there, not sent yet"), "{told}");
+        assert!(told.contains("14 characters and the file plot.png, reading:\n> Half an answer"), "{told}");
+        let again = crate::work::asking(asker, agent, true, Some(&told));
+        assert!(again.starts_with("Polybius restarted") && again.ends_with(&format!("\n\n{told}")), "{again}");
+        assert!(unsent(&state, agent, asker, (1, None), None).await.unwrap().contains("never sent"));
+        assert!(!crate::work::asking(asker, agent, true, None).contains("draft"));
         // Until the agent discards it, its file too.
         let got = call(&state, &bo, &calls, "draft", &json!({ "to": "#general", "discard": true })).await.unwrap();
         assert_eq!(got["draft"], "empty, so gone");
-        assert!(!crate::agent_tools::has_draft(&state, AGENT, (1, None)));
+        assert!(!has_draft(&state, (1, None)));
         let kept: i64 = {
             let conn = state.db.conn().await;
             let mut rows = conn.query("SELECT COUNT(*) FROM attachments WHERE uploader_id = 4", ()).await.unwrap();
@@ -675,6 +764,86 @@ mod tests {
         assert_eq!(kept, 0);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_rerun_goes_on_from_its_drafts() {
+        let (state, data, users) = workspace("rerun").await;
+        let calls = Calls::default();
+        let bo = Caller { folders: folders(&data), ..caller(&users, 1) };
+        let (ada_user, bo_user, agent) = (&users[0], &users[1], &users[3]);
+        std::fs::write(data.join("agent/home/plot.png"), PNG).unwrap();
+        // A draft from before the request.
+        call(&state, &bo, &calls, "draft", &json!({ "to": "@ada", "text": "An older note" })).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let since = crate::db::now();
+        // Asked in #general, it began its answer there with a file, a message to Cy (named as its prompt shows `@`), a
+        // reply in a thread of #team; and a draft in #team where another request waits.
+        call(&state, &bo, &calls, "draft", &json!({ "to": "#general", "text": "Half an answer" })).await.unwrap();
+        call(&state, &bo, &calls, "attach", &json!({ "to": "#general", "path": "~/plot.png" })).await.unwrap();
+        call(&state, &bo, &calls, "draft", &json!({ "to": "\u{FF20}cy", "text": "From Bo: lunch at noon?" })).await.unwrap();
+        call(&state, &bo, &calls, "draft", &json!({ "to": "#team", "thread": 1, "text": "Noon works." })).await.unwrap();
+        call(&state, &bo, &calls, "draft", &json!({ "to": "#team", "text": "Another request's answer" })).await.unwrap();
+        crate::pending::accept(&state.db, 99, (3, None), 3).await;
+
+        // A restart: the drafts are read back from the database, their files with them.
+        crate::drafts::flush(&state).await;
+        let (stored, private) = crate::drafts::read(&state.db).await;
+        assert_eq!(stored.len(), 5);
+        state.live.drafts(|d| {
+            *d = crate::drafts::Drafts::default();
+            d.restore(stored, private);
+        });
+
+        // Run again, it is told its draft there, word for word with its file, and those it began elsewhere since.
+        let told = unsent(&state, agent, bo_user, (1, None), Some(since)).await.unwrap();
+        assert!(told.starts_with("Your draft of the answer there, not sent yet"), "{told}");
+        assert!(told.contains("It holds 14 characters and the file plot.png, reading:\n> Half an answer"), "{told}");
+        assert!(told.contains("\n- `to` #team with `thread` 1: 11 characters, reading:\n> Noon works."), "{told}");
+        // Bo cannot see the agent's conversation with Cy: where it is and how long, not its words.
+        assert!(told.contains("\n- `to` @cy, which Bo cannot see: 23 characters."), "{told}");
+        assert!(!told.contains("lunch at noon"), "{told}");
+        // Not the one from before it was asked, nor the one of the other request.
+        assert!(!told.contains("older note") && !told.contains("Another request"), "{told}");
+        // The admin sees every conversation.
+        let for_ada = unsent(&state, agent, ada_user, (1, None), Some(since)).await.unwrap();
+        assert!(for_ada.contains("\n- `to` @cy: 23 characters, reading:\n> From Bo: lunch at noon?"), "{for_ada}");
+        // A new request (after a stop, say) is told only of its draft there; with none, nothing.
+        let next = unsent(&state, agent, bo_user, (1, None), None).await.unwrap();
+        assert!(next.contains("never sent") && !next.contains("elsewhere"), "{next}");
+        assert_eq!(unsent(&state, agent, bo_user, (3, Some(2)), None).await, None);
+
+        // What it goes on with is sent with its file, as it was attached before the restart.
+        call(&state, &bo, &calls, "draft", &json!({ "to": "#general", "text": " and the rest.", "append": true }))
+            .await
+            .unwrap();
+        let sent = call(&state, &bo, &calls, "send", &json!({ "to": "#general" })).await.unwrap();
+        let message = crate::chat::message_by_id(&state.db, sent["id"].as_i64().unwrap()).await.unwrap().unwrap();
+        assert_eq!(message.body, "Half an answer and the rest.");
+        assert_eq!(message.attachments.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["plot.png"]);
+        call(&state, &bo, &calls, "send", &json!({ "to": "\u{FF20}cy" })).await.unwrap();
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn long_drafts_are_told_by_their_end() {
+        let draft = |body: String| Draft {
+            user_id: AGENT,
+            channel_id: 1,
+            thread_root: None,
+            body,
+            attachments: Vec::new(),
+            recording: false,
+            started_at: 0,
+            updated_at: 0,
+        };
+        assert_eq!(told_of(&draft("One\n\nTwo".into()), true), "8 characters, reading:\n> One\n>\n> Two");
+        assert_eq!(told_of(&draft("One".into()), false), "3 characters.");
+        assert_eq!(told_of(&draft(String::new()), true), "no words.");
+        let long = told_of(&draft(format!("{}END", "a".repeat(5_000))), true);
+        assert!(long.starts_with("5003 characters, ending (its last 4000 characters; `drafts` shows it whole):"), "{long}");
+        assert!(long.ends_with("aEND") && long.matches('a').count() < 4_100, "{long}");
     }
 
     #[tokio::test]
