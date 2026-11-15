@@ -1072,35 +1072,15 @@
 		}
 	}
 
-	/* How many subagents run, always in an agent's entry, after what it does: their number and a robot, fainter at 0. */
-	.side-count {
-		display: inline-flex;
-		flex: none;
-		align-items: baseline;
-		gap: 2px;
-		color: rgb(var(--muted));
-		font-variant-numeric: tabular-nums;
-		transition: color var(--mid) var(--ease);
-	}
-
-	/* The robot's visible bottom sits on the count's baseline, as the bottom of a 2 or an H does. On a baseline, the
-	   icon's box ends at the baseline, and the drawing stops 1.25 of its 24 units above that box's bottom, so it moves
-	   down by that much. */
-	.side-count > .icon {
-		transform: translateY(calc(100% * 1.25 / 24));
-	}
-
-	/* The same for the devices: the phone's drawing stops 1.25 of its 24 units above its box, the laptop's 2.25. */
+	/* A device's visible bottom sits on the line's baseline, as the bottom of a 2 or an H does. On a baseline, the
+	   icon's box ends at the baseline, and the phone's drawing stops 1.25 of its 24 units above that box's bottom, the
+	   laptop's 2.25, so each moves down by that much. */
 	.side-devices > .mark-phone {
 		transform: translateY(calc(100% * 1.25 / 24));
 	}
 
 	.side-devices > .mark-computer {
 		transform: translateY(calc(100% * 2.25 / 24));
-	}
-
-	.side-count.idle {
-		color: rgb(var(--faint));
 	}
 
 	/* The devices a person is on (a phone, a computer), first on the line under their name: quiet, and quieter while
@@ -1181,6 +1161,41 @@
 		letter-spacing: 0.02em;
 		line-height: 1;
 		white-space: nowrap;
+	}
+
+	/* How many subagents an agent has at work, a tag of its own after its role while any run: their number, then a
+	   robot. Shaped like the role, in the accent, softly. It fades in as the first starts and out as the last ends. */
+	.count-tag {
+		background: rgb(var(--accent) / 0.18);
+		color: var(--accent-strong);
+		font-variant-numeric: tabular-nums;
+		transition-property: opacity, display;
+		transition-duration: var(--mid);
+		transition-timing-function: var(--ease-out);
+		transition-behavior: allow-discrete;
+	}
+
+	.count-tag.gone {
+		display: none;
+		opacity: 0;
+	}
+
+	@starting-style {
+		.count-tag {
+			opacity: 0;
+		}
+	}
+
+	/* The number and the robot on one line, as tall as the role's and centred the same way, so the number sits on the
+	   role's baseline. The robot's visible bottom sits on that baseline too: an empty box's baseline is its bottom, and
+	   the drawing stops 1.25 of its 24 units above it, so it moves down by that much. Its negative top margin keeps it
+	   from making the line taller. */
+	.count-tag-line > .icon {
+		width: 1em;
+		height: 1em;
+		margin-top: -1em;
+		margin-left: 2px;
+		transform: translateY(calc(100% * 1.25 / 24));
 	}
 
 	/* Whether a person is here: a dot on their picture, online or away. */

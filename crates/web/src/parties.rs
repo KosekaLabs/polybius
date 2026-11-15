@@ -1,14 +1,14 @@
 //! The parties: everyone in the workspace, person or agent, each with a role (`admin`, `agent` or `member`) shown in a
 //! small tag. The sidebar lists everyone but oneself (one's own element, at its bottom, opens one's notes to self),
 //! each opening one's direct conversation with them (as does the + beside them, from a search). Beside each name, their
-//! tag; under it, for a person who is here, small marks of the devices they are on (a phone, a computer, or both, the
-//! phone first), then what they are doing wherever it happens (never where): a person writing, recording or attaching a
-//! file, else online, away or last seen; an agent thinking or using tools, then always how many of its subagents run
-//! and a robot. Of someone writing, the server says only to whom, as one may know it: to oneself ("Writing…"), to an
-//! agent ("Grinding…"), or anything else ("Chatting…"). For the admin, an agent at work has Stop inside its entry. Each
-//! entry opens its party's profile (`profile.rs`) from a button shown on hover, at its end (left of Stop, when Stop
-//! shows), or from a long press on a touch screen. In a conversation, what people do there shows above one's editable
-//! bubble, unless their live draft shows it; an agent's work never does.
+//! tag, and for an agent while subagents of its run, a tag of their number and a robot; under it, for a person who is
+//! here, small marks of the devices they are on (a phone, a computer, or both, the phone first), then what they are
+//! doing wherever it happens (never where): a person writing, recording or attaching a file, else online, away or last
+//! seen; an agent thinking or using tools. Of someone writing, the server says only to whom, as one may know it: to
+//! oneself ("Writing…"), to an agent ("Grinding…"), or anything else ("Chatting…"). For the admin, an agent at work has
+//! Stop inside its entry. Each entry opens its party's profile (`profile.rs`) from a button shown on hover, at its end
+//! (left of Stop, when Stop shows), or from a long press on a touch screen. In a conversation, what people do there
+//! shows above one's editable bubble, unless their live draft shows it; an agent's work never does.
 
 use gloo_timers::callback::Interval;
 use polybius_protocol::{
@@ -221,6 +221,33 @@ fn subagents_words(count: u32) -> String {
     }
 }
 
+/// How many of an agent's subagents run, as a tag of its own after its role while any do: their number, then a robot.
+/// It fades in as the first starts and out as the last ends, showing the last number meanwhile.
+fn subagents_tag(store: Store, user_id: Id) -> View {
+    let count = create_selector(move || store.statuses.with(|all| all.get(&user_id).map_or(0, |s| s.subagents)));
+    let shown = create_signal(count.get_untracked());
+    create_effect(move || {
+        let n = count.get();
+        if n > 0 {
+            shown.set(n);
+        }
+    });
+    let words = create_selector(move || subagents_words(shown.get()));
+    view! {
+        span(
+            class=move || if count.get() > 0 { "role-tag count-tag" } else { "role-tag count-tag gone" },
+            role="img",
+            title=move || words.get_clone(),
+            aria-label=move || words.get_clone(),
+        ) {
+            span(class="count-tag-line") {
+                (shown.get().to_string())
+                (icon("linear/bot", ""))
+            }
+        }
+    }
+}
+
 /// What people are doing in a place, in words: `Amon is writing…`, `Amon and Kai are writing…`, `Ada is recording…`.
 /// Each person shows once, with what shows first (recording, then attaching, then writing).
 pub fn describe(people: &[(String, Activity)]) -> Option<String> {
@@ -343,9 +370,9 @@ fn stop_button(store: Store, targets: ReadSignal<Vec<(u64, Id, Option<Id>)>>) ->
     }
 }
 
-/// A party in the sidebar: their picture (with a dot when a person is here), their name with their role right beside it,
-/// and under them the devices a person who is here is on, then what they are doing (for an agent, then how many of its
-/// subagents run, always shown); a ring around the picture when their conversation with one has something new, and a
+/// A party in the sidebar: their picture (with a dot when a person is here), their name with their role right beside it
+/// (and for an agent, how many of its subagents run, while any do), and under them the devices a person who is here is
+/// on, then what they are doing; a ring around the picture when their conversation with one has something new, and a
 /// stop over it while a voice message from that conversation plays; for the admin, Stop inside an agent's entry while
 /// it works; and the button that opens their profile.
 fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
@@ -356,8 +383,7 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
         let at = now.get();
         store.statuses.with(|all| line_under_name(all.get(&user_id), agent, at))
     });
-    // (Only an agent has subagents.)
-    let subagents = create_selector(move || store.statuses.with(|all| all.get(&user_id).map_or(0, |s| s.subagents)));
+    let has_line = create_selector(move || line.with(Option::is_some));
     let targets = if agent { stop_targets(store, user_id) } else { *create_signal(Vec::new()) };
     let active = move || direct.get().is_some_and(|id| store.current.get() == Some(id) && store.screen.get() == Screen::Chat);
     let unread =
@@ -376,6 +402,12 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
     // While a voice message from one's conversation with them plays, a stop over the picture (a button of its own).
     let stop_voice = crate::player::stop_over_picture(store, move || direct.get());
     let tag = role_tag_of(store, user_id);
+    // (Only an agent has subagents.)
+    let count = if agent {
+        subagents_tag(store, user_id)
+    } else {
+        view! {}
+    };
     let stop = if agent {
         stop_button(store, targets)
     } else {
@@ -408,33 +440,17 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
                     span(class="flex min-w-0 items-center gap-1/2") {
                         span(class="truncate") { (name.get_clone()) }
                         (tag)
+                        (count)
                     }
-                    (if !agent && line.with(Option::is_none) {
-                        view! {}
-                    } else {
+                    (if has_line.get() {
                         view! {
                             span(class="side-line") {
                                 (device_marks(store, user_id))
-                                (match line.get_clone() {
-                                    Some(text) => view! { span(class="truncate") { (text) } },
-                                    None => view! {},
-                                })
-                                (if agent {
-                                    let n = subagents.get();
-                                    let title = subagents_words(n);
-                                    let label = title.clone();
-                                    let class = if n == 0 { "side-count idle" } else { "side-count" };
-                                    view! {
-                                        span(class=class, title=title, aria-label=label) {
-                                            (n.to_string())
-                                            (icon("linear/bot", "h-3 w-3"))
-                                        }
-                                    }
-                                } else {
-                                    view! {}
-                                })
+                                span(class="truncate") { (line.get_clone().unwrap_or_default()) }
                             }
                         }
+                    } else {
+                        view! {}
                     })
                 }
             }
