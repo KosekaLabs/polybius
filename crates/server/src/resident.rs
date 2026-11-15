@@ -167,6 +167,8 @@ struct Session {
     stderr: Mutex<Vec<u8>>,
     /// How many background tasks it last said run (read only by `activity`).
     tasks: AtomicUsize,
+    /// How many of its own tool uses are under way in the turn that runs (read only by `activity`).
+    tools: AtomicUsize,
 }
 
 impl Session {
@@ -218,16 +220,17 @@ pub fn asker(place: Place) -> Option<Id> {
     find(place).map(|session| session.asker)
 }
 
-/// What each live session is doing, read only: its place, whether a turn runs or a message waits for one, and how
-/// many background tasks run.
-pub fn activity() -> Vec<(Place, bool, usize)> {
+/// What each live session is doing, read only: its place, whether a turn runs or a message waits for one, whether a
+/// tool use of its own is under way in the turn, and how many background tasks run.
+pub fn activity() -> Vec<(Place, bool, bool, usize)> {
     let sessions: Vec<(Place, Arc<Session>)> = live().iter().map(|(place, s)| (*place, s.clone())).collect();
     sessions
         .into_iter()
         .map(|(place, session)| {
             let state = *session.state();
             let tasks = if state.background { session.tasks.load(Ordering::SeqCst) } else { 0 };
-            (place, state.running || state.pending > 0, tasks)
+            let tools = state.running && session.tools.load(Ordering::SeqCst) > 0;
+            (place, state.running || state.pending > 0, tools, tasks)
         })
         .collect()
 }
@@ -273,6 +276,7 @@ pub fn spawn_with(
         phase: watch::Sender::new(Phase::Starting),
         stderr: Mutex::new(Vec::new()),
         tasks: AtomicUsize::new(0),
+        tools: AtomicUsize::new(0),
     });
     // What it says on its error output is read alongside (so it never waits on a full pipe), its end kept.
     if let Some(mut stream) = child.stderr.take() {
@@ -464,12 +468,28 @@ fn tasks_running(line: &str) -> Option<usize> {
     (event["subtype"] == "background_tasks_changed").then(|| event["tasks"].as_array().map_or(0, Vec::len))
 }
 
+/// How many of its own tool uses a line begins and ends (none for a line that holds neither).
+fn tool_calls(line: &str) -> Option<(usize, usize)> {
+    if !line.contains("tool_use") && !line.contains("tool_result") {
+        return None;
+    }
+    let event = serde_json::from_str::<Value>(line).ok()?;
+    Some(crate::jobs::own_tool_calls(&event)).filter(|(began, ended)| began + ended > 0)
+}
+
 /// Takes one line of a session's output: its state follows, and what it means goes to `events`.
 fn take(session: &Session, place: Place, line: &str, data: &Path, events: &mpsc::UnboundedSender<(Place, Happening)>) {
     if let Some(count) = tasks_running(line) {
         session.tasks.store(count, Ordering::SeqCst);
     }
+    if let Some((began, ended)) = tool_calls(line) {
+        let _ = session.tools.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| Some(n.saturating_sub(ended) + began));
+    }
     for happening in parse(line, data) {
+        // (A turn starts and ends with none of its tool uses under way, whatever was missed.)
+        if matches!(happening, Happening::Turn | Happening::Result { .. }) {
+            session.tools.store(0, Ordering::SeqCst);
+        }
         let (idle, first) = {
             let mut state = session.state();
             let first = happening == Happening::Turn && !state.began;
@@ -645,6 +665,15 @@ pub(crate) mod tests {
         let none = r#"{"type": "system", "subtype": "background_tasks_changed", "tasks": []}"#;
         assert_eq!(tasks_running(none), Some(0));
         assert_eq!(tasks_running(r#"{"type":"system","subtype":"init"}"#), None);
+        // Its own tool uses, and their results; a subagent's are not counted.
+        let uses = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a"},{"type":"tool_use","id":"b"}]}}"#;
+        assert_eq!(tool_calls(uses), Some((2, 0)));
+        let result =
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a"}]},"parent_tool_use_id":null}"#;
+        assert_eq!(tool_calls(result), Some((0, 1)));
+        let theirs = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"c"}]},"parent_tool_use_id":"b"}"#;
+        assert_eq!(tool_calls(theirs), None);
+        assert_eq!(tool_calls(r#"{"type":"assistant","message":{"content":[{"type":"text","text":"tool_use"}]}}"#), None);
         assert_eq!(tasks_running(r#"{"type":"assistant","note":"background_tasks_changed"}"#), None);
     }
 

@@ -2,7 +2,8 @@
 //! thread in one) has its own Claude Code session, which every request there carries on (`--resume`), reading only what
 //! was said since it last read the conversation: so a long piece of work goes on over many messages, from any device,
 //! as it would in Claude Code itself. While it works, its members see what it is doing now ("Running cargo test") and
-//! for how long, as Claude Code's stream tells it; the one who asked, or an admin, may stop it.
+//! for how long, as Claude Code's stream tells it, and everyone whether it thinks or uses a tool; only the admin may
+//! stop it.
 
 use std::{
     path::Path as FsPath,
@@ -126,12 +127,13 @@ pub fn new_session_id() -> String {
     format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
 }
 
-/// A piece of work under way, as the server keeps it: what its members see, who they are, and how to stop it (the
-/// name of who stopped it, once someone has).
+/// A piece of work under way, as the server keeps it: what its members see, who they are, how many of the agent's own
+/// tool uses are under way in it, and how to stop it (the name of who stopped it, once someone has).
 struct Running {
     id: u64,
     job: AgentJob,
     audience: Vec<Id>,
+    tools: usize,
     stop: watch::Sender<Option<String>>,
 }
 
@@ -168,7 +170,7 @@ impl Job {
         };
         let audience = channel.members.clone();
         state.live.send(Some(audience.clone()), Event::AgentJob(job.clone()));
-        running().push(Running { id, job, audience, stop });
+        running().push(Running { id, job, audience, tools: 0, stop });
         Self { id, place, state: state.clone(), stop: stopped }
     }
 
@@ -195,6 +197,13 @@ impl Job {
     pub fn step(&self, step: &str) {
         let step = shortened(step);
         self.update(|job| job.step = step);
+    }
+
+    /// Some of the agent's own tool uses began, or ended (their results came back).
+    pub fn tools(&self, began: usize, ended: usize) {
+        if let Some(entry) = running().iter_mut().find(|r| r.id == self.id) {
+            entry.tools = entry.tools.saturating_sub(ended) + began;
+        }
     }
 
     /// It waits for another piece of work to finish first.
@@ -248,29 +257,48 @@ pub fn snapshot() -> Vec<AgentJob> {
     running().iter().map(|r| r.job.clone()).collect()
 }
 
+/// The places where a piece of work under way, not waiting its turn, has a tool use of the agent's own under way.
+pub fn using_tools() -> Vec<Place> {
+    running().iter().filter(|r| !r.job.waiting && r.tools > 0).map(|r| (r.job.channel_id, r.job.thread_root)).collect()
+}
+
+/// How many of the agent's own tool uses a stream event begins (an assistant message's tool uses) and ends (a user
+/// message's tool results). Its subagents' events (those with a `parent_tool_use_id`) count for neither.
+pub fn own_tool_calls(event: &Value) -> (usize, usize) {
+    if !event["parent_tool_use_id"].is_null() {
+        return (0, 0);
+    }
+    let count = |kind: &str| {
+        event["message"]["content"].as_array().map_or(0, |blocks| blocks.iter().filter(|b| b["type"] == kind).count())
+    };
+    match event["type"].as_str() {
+        Some("assistant") => (count("tool_use"), 0),
+        Some("user") => (0, count("tool_result")),
+        _ => (0, 0),
+    }
+}
+
 /// `GET /api/agent/jobs`: the pieces of work under way in the conversations one is in.
 pub async fn list(CurrentUser(me): CurrentUser) -> Json<Vec<AgentJob>> {
     Json(running().iter().filter(|r| r.audience.contains(&me.id)).map(|r| r.job.clone()).collect())
 }
 
-/// `POST /api/agent/stop`: stops the work under way in a place (the one who asked for it, or an admin). What it did so
-/// far comes in onto a branch of its own, and its answer says who stopped it.
+/// `POST /api/agent/stop`: stops the work under way in a place (only the admin may). What it did so far comes in onto a
+/// branch of its own, and its answer says who stopped it.
 pub async fn stop(CurrentUser(me): CurrentUser, Json(form): Json<StopAgent>) -> ApiResult<()> {
+    if !me.is_admin {
+        return Err(ApiError::Forbidden("Only the admin can stop the agent's work.".into()));
+    }
     let list = running();
     let here: Vec<&Running> = list
         .iter()
         .filter(|r| (r.job.channel_id, r.job.thread_root) == (form.channel_id, form.thread_root))
         .filter(|r| form.id.is_none_or(|id| r.id == id))
-        .filter(|r| me.is_admin || r.audience.contains(&me.id))
         .collect();
     if here.is_empty() {
         return Err(ApiError::NotFound("Nothing is under way there.".into()));
     }
-    let mine: Vec<&&Running> = here.iter().filter(|r| me.is_admin || r.job.asker_id == me.id).collect();
-    if mine.is_empty() {
-        return Err(ApiError::Forbidden("Only the one who asked, or the admin, can stop it.".into()));
-    }
-    for entry in mine {
+    for entry in here {
         entry.stop.send_if_modified(|who| {
             if who.is_some() {
                 return false;
@@ -377,6 +405,10 @@ pub async fn follow(mut child: tokio::process::Child, job: &Job, data: &FsPath, 
             }
             // (Anything that is not an event, a warning say, is not part of the stream.)
             let Ok(event) = serde_json::from_slice::<Value>(&line) else { continue };
+            let (uses, results) = own_tool_calls(&event);
+            if uses + results > 0 {
+                job.tools(uses, results);
+            }
             match event["type"].as_str() {
                 Some("system") if event["subtype"] == "init" => began = true,
                 Some("assistant") => {
@@ -502,6 +534,59 @@ mod tests {
         assert_eq!(step("TodoWrite", &todos, data), "Running the tests");
         assert_eq!(step("mcp__x__y", &json!({}), data), "Using mcp__x__y");
         assert_eq!(shortened(&"a".repeat(300)).chars().count(), STEP_LENGTH);
+    }
+
+    #[test]
+    fn own_tool_uses_are_counted() {
+        let uses = json!({ "type": "assistant", "parent_tool_use_id": null, "message": { "content": [
+            { "type": "text", "text": "Let me look." },
+            { "type": "tool_use", "id": "t1", "name": "Read", "input": {} },
+            { "type": "tool_use", "id": "t2", "name": "Bash", "input": {} },
+        ] } });
+        assert_eq!(own_tool_calls(&uses), (2, 0));
+        let result = json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": "t1" }] } });
+        assert_eq!(own_tool_calls(&result), (0, 1));
+        // A subagent's tool uses are its own, not the agent's.
+        let subagent = json!({ "type": "assistant", "parent_tool_use_id": "t9", "message": { "content": [
+            { "type": "tool_use", "id": "s1", "name": "Read", "input": {} },
+        ] } });
+        assert_eq!(own_tool_calls(&subagent), (0, 0));
+        // A message sent in (its text, not tool results), and anything else, count for nothing.
+        assert_eq!(own_tool_calls(&json!({ "type": "user", "message": { "content": "Hello" } })), (0, 0));
+        assert_eq!(own_tool_calls(&json!({ "type": "system", "subtype": "init" })), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn only_the_admin_stops_the_work() {
+        let user = |id: Id, is_admin: bool| -> polybius_protocol::User {
+            serde_json::from_value(
+                json!({ "id": id, "username": format!("u{id}"), "display_name": format!("U{id}"), "is_admin": is_admin }),
+            )
+            .unwrap()
+        };
+        // Work asked for by a member, in a place of its own.
+        let (channel_id, asker, admin) = (987_001, 41, 42);
+        let (sender, stopped) = watch::channel(None);
+        let job = AgentJob {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            channel_id,
+            thread_root: None,
+            user_id: 40,
+            asker_id: asker,
+            started_at: 0,
+            step: String::new(),
+            waiting: false,
+        };
+        let id = job.id;
+        running().push(Running { id, job, audience: vec![asker, admin], tools: 0, stop: sender });
+        let form = || Json(StopAgent { channel_id, thread_root: None, id: None });
+        // Not even the one who asked for it.
+        let denied = stop(CurrentUser(user(asker, false)), form()).await;
+        assert!(matches!(denied, Err(ApiError::Forbidden(_))));
+        assert_eq!(*stopped.borrow(), None);
+        stop(CurrentUser(user(admin, true)), form()).await.unwrap();
+        assert_eq!(stopped.borrow().as_deref(), Some("U42"));
+        running().retain(|r| r.id != id);
     }
 
     #[test]
