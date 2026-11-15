@@ -289,6 +289,7 @@ fn api() -> Router<AppState> {
         .route("/agents/{id}/stop", post(jobs::stop_agent))
         .route("/agents/{id}/looks", get(looks::view).put(looks::edit))
         .route("/agents/{id}/subagents", get(subagents::view).put(subagents::edit))
+        .route("/agents/{id}/archived", get(archive::view_access).put(archive::edit_access))
         .route("/pulls/{id}/merge", post(pulls::merge))
         .route("/pulls/{id}/comments", get(comments::list))
         .route("/pulls/{id}/conflicts", get(conflicts::list))

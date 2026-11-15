@@ -6,6 +6,7 @@ mod app;
 mod appearance;
 mod approvals;
 mod archive;
+mod archived_reading;
 mod attachments;
 mod channels;
 mod chat;
