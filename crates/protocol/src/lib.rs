@@ -435,6 +435,29 @@ pub struct NewMessage {
     pub anchor: Option<NewAnchor>,
 }
 
+/// How far a party has read in a place (a conversation, or a thread in it: none for its messages outside threads): the
+/// newest message they have read there, and when (`GET /api/channels/{id}/reads`, and live as `Event::Read`). A mark
+/// only ever moves forward. A person reads where their page shows a place in front of them, and up to what they post;
+/// an agent, up to what it is given to read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadMark {
+    pub user_id: Id,
+    pub channel_id: Id,
+    #[serde(default)]
+    pub thread_root: Option<Id>,
+    pub message_id: Id,
+    pub at: Timestamp,
+}
+
+/// What `POST /api/channels/{id}/reads` takes: the person has read the place (the conversation, or the thread in it)
+/// up to this message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkRead {
+    #[serde(default)]
+    pub thread_root: Option<Id>,
+    pub message_id: Id,
+}
+
 /// What `PATCH /api/messages/{id}` takes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EditMessage {
@@ -555,6 +578,8 @@ pub enum Event {
         #[serde(default)]
         posted: Option<Id>,
     },
+    /// A party read a place further (sent to the conversation's members).
+    Read(ReadMark),
 }
 
 /// What an entry of a conversation's files is, which decides how it opens.

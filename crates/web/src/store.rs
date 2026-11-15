@@ -11,7 +11,7 @@ use std::{
 use gloo_timers::future::TimeoutFuture;
 use polybius_protocol::{
     AgentJob, Attachment, Channel, ChannelKind, ConflictFile, Draft as SharedDraft, Entry, Event, Id, Message, PartyStatus,
-    PlaceActivity, Resolved, Side, Space, Thread, User, Workspace,
+    PlaceActivity, ReadMark, Resolved, Side, Space, Thread, User, Workspace,
 };
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -245,6 +245,10 @@ pub struct Store {
     /// The message whose actions a long press shows on a touch screen (one at a time): its id, and whether it is the
     /// one in the thread pane (a thread's first message is in the conversation too).
     pub held: Signal<Option<(Id, bool)>>,
+    /// How far each party has read in the conversation open, outside threads and in each thread (`reads.rs`).
+    pub reads: Signal<Vec<ReadMark>>,
+    /// Whether the page is in front of its person (shown and focused), so what it shows counts as read.
+    pub in_front: Signal<bool>,
 }
 
 const PAGE: usize = 50;
@@ -320,6 +324,8 @@ impl Store {
             live_drafts: create_signal(true),
             server_version: create_signal(None),
             held: create_signal(None),
+            reads: create_signal(Vec::new()),
+            in_front: create_signal(false),
         }
     }
 
@@ -523,6 +529,7 @@ impl Store {
     /// than a page holds, the page replaces what was shown (older messages load on demand), so no gap is left.
     fn refresh_conversation(self, id: Id) {
         let newest_shown = self.messages.with_untracked(|m| m.last().map(|m| m.id));
+        self.load_reads(id);
         spawn_local(async move {
             if let Ok(messages) = api::get::<Vec<Message>>(&format!("/api/channels/{id}/messages?limit={PAGE}")).await
                 && self.current.get_untracked() == Some(id)
@@ -547,10 +554,27 @@ impl Store {
         });
     }
 
+    /// Loads how far each party has read in a conversation, if it is still the one open when it arrives (what arrived
+    /// live meanwhile is kept where it is further).
+    fn load_reads(self, id: Id) {
+        spawn_local(async move {
+            if let Ok(marks) = api::get::<Vec<ReadMark>>(&format!("/api/channels/{id}/reads")).await
+                && self.current.get_untracked() == Some(id)
+            {
+                self.reads.update(|known| {
+                    for mark in marks {
+                        crate::reads::take(known, mark);
+                    }
+                });
+            }
+        });
+    }
+
     /// Opens a conversation and loads its latest messages.
     pub fn open(self, id: Id) {
         if self.current.get_untracked() != Some(id) {
             self.thread.set(None);
+            self.reads.set(Vec::new());
             self.messages.set(Vec::new());
             self.more_before.set(false);
             self.tree.set(Vec::new());
@@ -577,6 +601,7 @@ impl Store {
         if let Some(s) = storage() {
             let _ = s.set_item(LAST_CHANNEL_KEY, &id.to_string());
         }
+        self.load_reads(id);
         spawn_local(async move {
             match api::get::<Vec<Message>>(&format!("/api/channels/{id}/messages?limit={PAGE}")).await {
                 Ok(messages) if self.current.get_untracked() == Some(id) => {
@@ -760,6 +785,7 @@ impl Store {
                 if self.current.get_untracked() == Some(channel_id) {
                     self.current.set(None);
                     self.messages.set(Vec::new());
+                    self.reads.set(Vec::new());
                     self.thread.set(None);
                     let next = self.channels.with_untracked(|cs| cs.first().map(|c| c.id));
                     if let Some(next) = next {
@@ -818,6 +844,11 @@ impl Store {
             Event::DraftEnded { user_id, channel_id, thread_root, .. } => self.shared_drafts.update(|all| {
                 all.retain(|d| (d.user_id, d.channel_id, d.thread_root) != (user_id, channel_id, thread_root));
             }),
+            Event::Read(mark) => {
+                if self.current.get_untracked() == Some(mark.channel_id) {
+                    self.reads.update(|known| crate::reads::take(known, mark));
+                }
+            }
         }
     }
 }
