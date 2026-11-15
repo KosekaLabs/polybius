@@ -96,6 +96,12 @@ pub fn channel_face(
     }
 }
 
+/// A sidebar entry's picture, in a frame that draws a ring around it while the entry has something new (its row is
+/// `.unread`: styles.css). A person's presence dot stays above the ring.
+pub fn ring_frame(picture: View) -> View {
+    view! { span(class="ring-frame") { (picture) } }
+}
+
 /// A dialog floating over the app, over a blur: a pane of glass rising in. Clicking outside it, or Escape, calls
 /// `close` (which takes it away: it is called from events, never from an effect, since closing disposes the dialog).
 pub fn dialog(close: impl Fn() + Copy + 'static, title: &'static str, wide: bool, content: View) -> View {

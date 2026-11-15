@@ -19,7 +19,7 @@ use crate::{
     composer::composer,
     store::{Dialog, Pane, Screen, Store},
     time,
-    ui::{avatar, channel_face, icon},
+    ui::{avatar, channel_face, icon, ring_frame},
 };
 
 /// Messages from the same person within this many milliseconds share one header.
@@ -114,8 +114,8 @@ fn hold_for_settings(store: Store, id: Id) -> impl Fn(web_sys::PointerEvent) + C
 }
 
 /// A channel in the sidebar: a pill with its picture or badge, its name, and under it what people are doing there now,
-/// else its topic; a drop when something new was posted. For whoever manages it, a gear on hover in the drop's place
-/// opens its settings (a long press does on a touch screen).
+/// else its topic; a ring around the picture when something new was posted. For whoever manages it, a gear on hover at
+/// the pill's end opens its settings (a long press does on a touch screen).
 fn sidebar_row(store: Store, id: Id) -> View {
     let shown = create_selector(move || store.channel(id).map(|c| (store.title(&c), c.picture, c.icon.clone())));
     let manages = create_selector(move || {
@@ -156,7 +156,7 @@ fn sidebar_row(store: Store, id: Id) -> View {
         ) {
             (match shown.get_clone() {
                 Some((title, picture, channel_icon)) => {
-                    let lead = channel_face(id, picture, channel_icon, "h-9 w-9", "h-[18px] w-[18px]");
+                    let lead = ring_frame(channel_face(id, picture, channel_icon, "h-9 w-9", "h-[18px] w-[18px]"));
                     view! {
                         (lead)
                         span(class="min-w-0 flex-1 leading-tight") {
@@ -169,11 +169,6 @@ fn sidebar_row(store: Store, id: Id) -> View {
                     }
                 }
                 None => view! {},
-            })
-            (if store.unread.with(|u| u.contains(&id)) && store.current.get() != Some(id) {
-                view! { span(class="dot") }
-            } else {
-                view! {}
             })
         }
         (if manages.get() {

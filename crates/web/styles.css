@@ -246,7 +246,7 @@
 			transform 0.42s var(--ease-out),
 			box-shadow 0.3s var(--ease);
 		/* The line every control on the right of the sidebar is centred on (an agent's Stop, the settings' gear, a
-		 * section's +, the drop for something new, the header's buttons): this far in from the edge of its rows. */
+		 * section's +, the header's buttons): this far in from the edge of its rows. */
 		--side-axis: 1.5rem;
 	}
 
@@ -768,7 +768,7 @@
 	}
 
 	/* A channel's gear, for whoever manages it: shown while its entry is hovered, or while it has the keyboard's focus,
-	 * in the drop's place; the name keeps clear of it meanwhile. A touch screen opens the settings with a long press. */
+	 * at the pill's end; the name keeps clear of it meanwhile. A touch screen opens the settings with a long press. */
 	.side-gear {
 		opacity: 0;
 		pointer-events: none;
@@ -788,10 +788,6 @@
 
 		.side-entry.manageable:hover > .side-row {
 			padding-right: calc(2.25rem + var(--space));
-		}
-
-		.side-entry.manageable:hover > .side-row > .dot {
-			display: none;
 		}
 	}
 
@@ -815,13 +811,33 @@
 		color: rgb(var(--accent));
 	}
 
-	/* The drop for something new, on the same axis (past the row's own padding); beside an action, just before it. */
-	.side-row > .dot {
-		margin-right: calc(var(--side-axis) - var(--space) - 0.25rem);
+	/* Something new from a party or in a channel: a ring around the entry's picture, a small gap away from it. A person's
+	 * presence dot sits above the ring, so the ring stops at the dot's border. */
+	.ring-frame {
+		position: relative;
+		display: inline-flex;
+		flex: none;
+		isolation: isolate;
+		border-radius: 9999px;
 	}
 
-	.side-row.has-action > .dot {
-		margin-right: 0;
+	.ring-frame::before {
+		content: "";
+		position: absolute;
+		inset: -4px;
+		border: 2px solid rgb(var(--accent));
+		border-radius: 9999px;
+		opacity: 0;
+		pointer-events: none;
+		transition: opacity 0.28s var(--ease);
+	}
+
+	.side-row.unread .ring-frame::before {
+		opacity: 1;
+	}
+
+	.ring-frame .presence {
+		z-index: 1;
 	}
 
 	/* How many subagents run, always in an agent's entry, after what it does: a robot and their number, fainter at 0. */
