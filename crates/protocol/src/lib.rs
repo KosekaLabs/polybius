@@ -287,13 +287,15 @@ pub struct EditParty {
     pub display_name: Option<String>,
 }
 
-/// A channel as a list names it: its id, its name and its icon.
+/// A channel as a list names it: its id, its name and its icon, and whether the party it is listed for manages it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelName {
     pub id: Id,
     pub name: String,
     #[serde(default)]
     pub icon: Option<String>,
+    #[serde(default)]
+    pub manages: bool,
 }
 
 /// The channels a party is in (not the direct conversations), as the admin sees them in the settings
@@ -392,12 +394,23 @@ pub struct Channel {
     /// Its repository (code beside the conversation), if a member added one.
     #[serde(default)]
     pub repository: Option<Repository>,
+    /// The members the admin lets manage it (the admin always may).
+    #[serde(default)]
+    pub managers: Vec<Id>,
 }
 
 impl Channel {
     /// The name people see: its display name, else its slug.
     pub fn shown_name(&self) -> &str {
         if self.display_name.is_empty() { &self.name } else { &self.display_name }
+    }
+
+    /// Whether `user` manages it (its display name, icon and topic, who is in it): the admin, and the members of it the
+    /// admin lets. Never an agent, and a direct conversation has nothing to manage.
+    pub fn manageable_by(&self, user: &User) -> bool {
+        self.kind == ChannelKind::Channel
+            && !user.is_agent
+            && (user.is_admin || (self.members.contains(&user.id) && self.managers.contains(&user.id)))
     }
 }
 

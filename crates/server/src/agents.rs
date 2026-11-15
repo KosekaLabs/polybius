@@ -1137,6 +1137,7 @@ mod tests {
             has_folder: false,
             created_by: 1,
             repository: None,
+            managers: Vec::new(),
         }
     }
 

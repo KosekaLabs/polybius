@@ -230,6 +230,7 @@ fn api() -> Router<AppState> {
         .route("/channels/{id}", patch(chat::edit_channel))
         .route("/channels/{id}/members", post(chat::invite_member))
         .route("/channels/{id}/members/{user_id}", delete(chat::remove_member))
+        .route("/channels/{id}/managers/{user_id}", put(chat::grant_manager).delete(chat::revoke_manager))
         .route("/channels/{id}/repository", get(repos::view))
         .route("/channels/{id}/repository/import", post(repos::import))
         .route("/channels/{id}/repository/tree", get(repos::tree))

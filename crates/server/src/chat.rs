@@ -52,7 +52,12 @@ fn kind_from(text: &str) -> ChannelKind {
     if text == "direct" { ChannelKind::Direct } else { ChannelKind::Channel }
 }
 
-/// Reads channels by a condition on `channels` (aliased `c`), with their members.
+/// The ids in a list SQLite's `group_concat` made (none for no list).
+fn ids(list: Option<String>) -> Vec<Id> {
+    list.unwrap_or_default().split(',').filter_map(|id| id.trim().parse().ok()).collect()
+}
+
+/// Reads channels by a condition on `channels` (aliased `c`), with their members and managers.
 async fn channels_where(db: &Db, condition: &str, params: impl turso::IntoParams) -> ApiResult<Vec<Channel>> {
     let conn = db.conn().await;
     let mut rows = conn
@@ -61,7 +66,8 @@ async fn channels_where(db: &Db, condition: &str, params: impl turso::IntoParams
                 "SELECT c.id, c.kind, c.name, c.topic, (SELECT group_concat(user_id) FROM members WHERE channel_id = c.id),
                         (SELECT MAX(id) FROM messages WHERE channel_id = c.id AND thread_root IS NULL),
                         c.icon, c.has_folder, c.created_by, r.kind, r.name, r.remote,
-                        COALESCE(NULLIF(c.display_name, ''), c.name) AS shown
+                        COALESCE(NULLIF(c.display_name, ''), c.name) AS shown,
+                        (SELECT group_concat(user_id) FROM members WHERE channel_id = c.id AND may_manage = 1)
                  FROM channels c LEFT JOIN repositories r ON r.channel_id = c.id
                  WHERE {condition} ORDER BY lower(shown), c.id"
             ),
@@ -71,18 +77,20 @@ async fn channels_where(db: &Db, condition: &str, params: impl turso::IntoParams
     let mut channels = Vec::new();
     while let Some(row) = rows.next().await? {
         let members: Option<String> = row.get(4)?;
+        let managers: Option<String> = row.get(13)?;
         channels.push(Channel {
             id: row.get(0)?,
             kind: kind_from(&row.get::<String>(1)?),
             name: row.get(2)?,
             display_name: row.get(12)?,
             topic: row.get(3)?,
-            members: members.unwrap_or_default().split(',').filter_map(|id| id.trim().parse().ok()).collect(),
+            members: ids(members),
             last_message_id: row.get(5)?,
             icon: row.get(6)?,
             has_folder: row.get(7)?,
             created_by: row.get(8)?,
             repository: crate::repos::repository_from(row.get(9)?, row.get(10)?, row.get(11)?),
+            managers: ids(managers),
         });
     }
     Ok(channels)
@@ -339,7 +347,18 @@ async fn channel_to_change(db: &Db, id: Id, me: &User) -> ApiResult<Channel> {
     Ok(channel)
 }
 
-/// `PATCH /api/channels/{id}`: an admin changes the channel's display name, topic or icon (its slug never changes).
+/// The channel `id` for a change only those who manage it make (`Channel::manageable_by`): its name, icon or topic,
+/// who is in it.
+async fn channel_to_manage(db: &Db, id: Id, me: &User, what: &str) -> ApiResult<Channel> {
+    let channel = channel_to_change(db, id, me).await?;
+    if !channel.manageable_by(me) {
+        return Err(ApiError::Forbidden(format!("Only the admin, and those the admin lets manage this channel, {what}.")));
+    }
+    Ok(channel)
+}
+
+/// `PATCH /api/channels/{id}`: whoever manages the channel changes its display name, topic or icon (its slug never
+/// changes).
 pub async fn edit_channel(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -351,11 +370,7 @@ pub async fn edit_channel(
         let topic = form.topic.as_deref().map(clean_topic);
         let icon = form.icon.as_deref().map(clean_icon).transpose()?;
         let _gate = state.writes.lock().await;
-        channel_to_change(&state.db, id, &me).await?;
-        // What a channel is called and shows is an admin's to change.
-        if !me.is_admin {
-            return Err(ApiError::Forbidden("Only the admin changes a channel's name, topic or icon.".into()));
-        }
+        channel_to_manage(&state.db, id, &me, "change its name, icon or topic").await?;
         {
             let conn = state.db.conn().await;
             if let Some(name) = &name {
@@ -375,7 +390,7 @@ pub async fn edit_channel(
     .await
 }
 
-/// `POST /api/channels/{id}/members`: an admin invites someone into the channel.
+/// `POST /api/channels/{id}/members`: whoever manages the channel invites someone into it.
 pub async fn invite_member(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -384,10 +399,7 @@ pub async fn invite_member(
 ) -> ApiResult<Json<Channel>> {
     to_completion(async move {
         let _gate = state.writes.lock().await;
-        let channel = channel_to_change(&state.db, id, &me).await?;
-        if !me.is_admin {
-            return Err(ApiError::Forbidden("Only the admin invites someone into a channel.".into()));
-        }
+        let channel = channel_to_manage(&state.db, id, &me, "invite people into it").await?;
         if user_by_id(&state.db, form.user_id).await?.is_none() {
             return Err(ApiError::NotFound("This person is not in the workspace.".into()));
         }
@@ -396,8 +408,8 @@ pub async fn invite_member(
     .await
 }
 
-/// `DELETE /api/channels/{id}/members/{user_id}`: someone leaves the channel, or its creator (or an admin) removes
-/// them. The last person in a channel cannot leave it (it would be lost to everyone).
+/// `DELETE /api/channels/{id}/members/{user_id}`: someone leaves the channel, or its creator (or whoever manages it)
+/// removes them. The last person in a channel cannot leave it (it would be lost to everyone).
 pub async fn remove_member(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -406,8 +418,10 @@ pub async fn remove_member(
     to_completion(async move {
         let _gate = state.writes.lock().await;
         let channel = channel_to_change(&state.db, id, &me).await?;
-        if user_id != me.id && channel.created_by != me.id && !me.is_admin {
-            return Err(ApiError::Forbidden("Only the channel's creator or the admin can remove someone.".into()));
+        if user_id != me.id && channel.created_by != me.id && !channel.manageable_by(&me) {
+            return Err(ApiError::Forbidden(
+                "Only the channel's creator, the admin, and those the admin lets manage it can remove someone.".into(),
+            ));
         }
         if !channel.members.contains(&user_id) {
             return Err(ApiError::NotFound("This person is not in the channel.".into()));
@@ -426,6 +440,60 @@ pub async fn remove_member(
         let told = state.live.drafts(|d| d.left(user_id, id));
         crate::drafts::tell(&state, told);
         Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+/// `PUT /api/channels/{id}/managers/{user_id}` and `DELETE …`: the admin lets a member of the channel manage it, or no
+/// longer.
+pub async fn grant_manager(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path((id, user_id)): Path<(Id, Id)>,
+) -> ApiResult<Json<Channel>> {
+    set_manager(state, me, id, user_id, true).await
+}
+
+/// (See `grant_manager`.)
+pub async fn revoke_manager(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path((id, user_id)): Path<(Id, Id)>,
+) -> ApiResult<Json<Channel>> {
+    set_manager(state, me, id, user_id, false).await
+}
+
+/// Lets `user_id` manage the channel `id`, or no longer, as the admin `me` wants.
+async fn set_manager(state: AppState, me: User, id: Id, user_id: Id, manages: bool) -> ApiResult<Json<Channel>> {
+    if !me.is_admin {
+        return Err(ApiError::Forbidden("Only the admin decides who manages a channel.".into()));
+    }
+    to_completion(async move {
+        let _gate = state.writes.lock().await;
+        // (The admin decides it for any channel, from the settings, even one they are not in.)
+        let channel = channel_by_id(&state.db, id)
+            .await?
+            .filter(|c| c.kind == ChannelKind::Channel)
+            .ok_or_else(|| ApiError::NotFound("This channel does not exist.".into()))?;
+        let user = user_by_id(&state.db, user_id)
+            .await?
+            .ok_or_else(|| ApiError::NotFound("This person is not in the workspace.".into()))?;
+        if user.is_agent || user.is_admin {
+            let why = if user.is_agent { "An agent never manages a channel." } else { "The admin manages every channel." };
+            return Err(ApiError::BadRequest(why.into()));
+        }
+        if !channel.members.contains(&user_id) {
+            return Err(ApiError::BadRequest(format!("{} is not in this channel.", user.display_name)));
+        }
+        state
+            .db
+            .conn()
+            .await
+            .execute("UPDATE members SET may_manage = ?1 WHERE channel_id = ?2 AND user_id = ?3", (manages, id, user_id))
+            .await?;
+        let channel = channel_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?;
+        state.live.send(audience(&channel), Event::ChannelUpdated(channel.clone()));
+        Ok(Json(channel))
     })
     .await
 }
@@ -967,6 +1035,53 @@ mod tests {
         let refused = edit_channel(State(state.clone()), CurrentUser(ada.clone()), Path(first.id), Json(rename("-Site"))).await;
         assert!(matches!(refused, Err(ApiError::BadRequest(_))));
         assert_eq!(channel_by_id(&state.db, first.id).await.unwrap().unwrap().display_name, "Site");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn the_admin_and_the_members_it_lets_manage_a_channel() {
+        let (state, data, users) = crate::deploy::tests::people("channel-managers").await;
+        let (ada, bo, cy, claude) = (&users[0], &users[1], &users[2], &users[3]);
+        let channel = make_channel(&state, ada, "Design", "", None, vec![bo.id, cy.id, claude.id]).await.unwrap();
+        let id = channel.id;
+        let me = |who: &User| CurrentUser(who.clone());
+        let rename = |name: &str| Json(EditChannel { display_name: Some(name.into()), ..EditChannel::default() });
+        let edit = |who: &User, name: &str| edit_channel(State(state.clone()), me(who), Path(id), rename(name));
+        let shown = || async { channel_by_id(&state.db, id).await.unwrap().unwrap().display_name };
+
+        // The admin manages it; a member, not yet, nor the agent.
+        assert!(edit(ada, "Design team").await.is_ok());
+        assert!(matches!(edit(bo, "Bo room").await, Err(ApiError::Forbidden(_))));
+        assert!(matches!(edit(claude, "Claude room").await, Err(ApiError::Forbidden(_))));
+        assert_eq!(shown().await, "Design team");
+
+        // Only the admin lets someone manage it, and only a person in it.
+        let grant = |who: &User, user: Id| grant_manager(State(state.clone()), me(who), Path((id, user)));
+        assert!(matches!(grant(bo, bo.id).await, Err(ApiError::Forbidden(_))));
+        assert!(matches!(grant(ada, claude.id).await, Err(ApiError::BadRequest(_))));
+        assert!(matches!(grant(ada, ada.id).await, Err(ApiError::BadRequest(_))));
+        let granted = grant(ada, bo.id).await.unwrap().0;
+        assert_eq!(granted.managers, [bo.id]);
+
+        // Then Bo manages it (its name, who is in it), and Cy still does not.
+        assert!(edit(bo, "Design").await.is_ok());
+        assert_eq!(shown().await, "Design");
+        assert!(matches!(edit(cy, "Cy room").await, Err(ApiError::Forbidden(_))));
+        let removed = remove_member(State(state.clone()), me(bo), Path((id, cy.id))).await;
+        assert!(removed.is_ok());
+        let invite = |who: &User, user: Id| invite_member(State(state.clone()), me(who), Path(id), Json(AddMember { user_id: user }));
+        assert!(invite(bo, cy.id).await.is_ok());
+        assert!(matches!(invite(cy, cy.id).await, Err(ApiError::Forbidden(_))));
+        assert!(matches!(remove_member(State(state.clone()), me(cy), Path((id, bo.id))).await, Err(ApiError::Forbidden(_))));
+
+        // Revoked, Bo no longer does; and a manager who leaves and comes back starts without it.
+        assert!(revoke_manager(State(state.clone()), me(ada), Path((id, bo.id))).await.unwrap().0.managers.is_empty());
+        assert!(matches!(edit(bo, "Bo room").await, Err(ApiError::Forbidden(_))));
+        let _ = grant(ada, bo.id).await.unwrap();
+        remove_member(State(state.clone()), me(bo), Path((id, bo.id))).await.unwrap();
+        let _ = invite(ada, bo.id).await.unwrap();
+        assert!(channel_by_id(&state.db, id).await.unwrap().unwrap().managers.is_empty());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
