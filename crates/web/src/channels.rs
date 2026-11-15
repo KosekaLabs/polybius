@@ -175,7 +175,7 @@ fn new_channel(store: Store) -> View {
     view! {
         form(class="space-y-2", on:submit=create) {
             p(class="text-sm text-muted") {
-                "A channel is a project: only the people in it see it, its messages and its files. Anyone in it can invite others."
+                "A channel is a project: only the people in it see it, its messages and its files. The admin, and those the admin lets manage it, invite others."
             }
             (identity_fields(
                 name,
