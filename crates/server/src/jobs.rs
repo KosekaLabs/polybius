@@ -3,9 +3,11 @@
 //! was said since it last read the conversation: so a long piece of work goes on over many messages, from any device,
 //! as it would in Claude Code itself. While it works, its members see what it is doing now ("Running cargo test") and
 //! for how long, as Claude Code's stream tells it, and everyone whether it thinks or uses a tool; only the admin may
-//! stop it.
+//! stop it: all of an agent's work at once, in every place (in the settings, Agents), or the work in one place. What a
+//! stop cuts short is answered as stopped, and never runs again after a restart.
 
 use std::{
+    collections::HashSet,
     path::Path as FsPath,
     sync::{
         LazyLock, Mutex,
@@ -14,8 +16,11 @@ use std::{
     time::Duration,
 };
 
-use axum::Json;
-use polybius_protocol::{AgentJob, Channel, Event, Id, StopAgent};
+use axum::{
+    Json,
+    extract::{Path, State},
+};
+use polybius_protocol::{AgentJob, AgentWork, Channel, Event, Id, StopAgent, StoppedWork};
 use serde_json::Value;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
@@ -299,29 +304,94 @@ pub async fn stop(CurrentUser(me): CurrentUser, Json(form): Json<StopAgent>) -> 
         return Err(ApiError::NotFound("Nothing is under way there.".into()));
     }
     for entry in here {
-        entry.stop.send_if_modified(|who| {
-            if who.is_some() {
-                return false;
-            }
-            *who = Some(me.display_name.clone());
-            true
-        });
+        stop_as(entry, &me.display_name);
     }
     tracing::info!("{} stopped the agent's work in channel {}", me.username, form.channel_id);
     Ok(())
+}
+
+/// Tells a piece of work that `who` stops it; answers whether that is news (no one had stopped it yet).
+fn stop_as(entry: &Running, who: &str) -> bool {
+    entry.stop.send_if_modified(|by| {
+        if by.is_some() {
+            return false;
+        }
+        *by = Some(who.to_owned());
+        true
+    })
+}
+
+/// In how many places each agent has work under way, by its id: work nobody has stopped yet (waiting ones included),
+/// and where all its work is being stopped. The agents with none are left out.
+fn work_of_agents(list: &[Running]) -> Vec<AgentWork> {
+    let mut agents: std::collections::BTreeMap<Id, (HashSet<Place>, HashSet<Place>)> = Default::default();
+    for entry in list {
+        let place = (entry.job.channel_id, entry.job.thread_root);
+        let (under_way, stopping) = agents.entry(entry.job.user_id).or_default();
+        if entry.stop.borrow().is_none() {
+            under_way.insert(place);
+        } else {
+            stopping.insert(place);
+        }
+    }
+    let count = |places: usize| u32::try_from(places).unwrap_or(u32::MAX);
+    agents
+        .into_iter()
+        .map(|(user_id, (under_way, stopping))| AgentWork {
+            user_id,
+            places: count(under_way.len()),
+            stopping: count(stopping.difference(&under_way).count()),
+        })
+        .collect()
+}
+
+/// Stops all of `agent`'s work under way, in every place, as `who`: its turns, waiting ones included, and the subagents
+/// and background tasks they run with them. Answers in how many places it stopped something (work already being
+/// stopped is left to end).
+fn stop_agent_work(list: &[Running], agent: Id, who: &str) -> u32 {
+    let mut places = HashSet::new();
+    for entry in list.iter().filter(|r| r.job.user_id == agent) {
+        if stop_as(entry, who) {
+            places.insert((entry.job.channel_id, entry.job.thread_root));
+        }
+    }
+    u32::try_from(places.len()).unwrap_or(u32::MAX)
+}
+
+/// `GET /api/agents/work`: in how many places each agent has work under way, wherever it is (the admin only, who stops
+/// it from the settings).
+pub async fn work(CurrentUser(me): CurrentUser) -> ApiResult<Json<Vec<AgentWork>>> {
+    if !me.is_admin {
+        return Err(ApiError::Forbidden("Only the admin sees where the agents' work stands.".into()));
+    }
+    Ok(Json(work_of_agents(&running())))
+}
+
+/// `POST /api/agents/{id}/stop`: stops all of an agent's work under way, in every place (only the admin may). Each
+/// piece's answer says who stopped it, what it did so far comes in onto a branch of its own, and what it was asked
+/// never runs again after a restart, as with any stop.
+pub async fn stop_agent(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+) -> ApiResult<Json<StoppedWork>> {
+    if !me.is_admin {
+        return Err(ApiError::Forbidden("Only the admin can stop the agent's work.".into()));
+    }
+    let agent = crate::auth::user_by_id(&state.db, id)
+        .await?
+        .filter(|u| u.is_agent)
+        .ok_or_else(|| ApiError::NotFound("There is no such agent.".into()))?;
+    let places = stop_agent_work(&running(), agent.id, &me.display_name);
+    tracing::info!("{} stopped the work of {} in {places} places", me.username, agent.username);
+    Ok(Json(StoppedWork { places }))
 }
 
 /// Stops every piece of work under way in a channel's places, as `who` (the channel is being archived or deleted).
 /// What each did so far comes in onto a branch of its own, as with any stop.
 pub fn stop_in(channel_id: Id, who: &str) {
     for entry in running().iter().filter(|r| r.job.channel_id == channel_id) {
-        entry.stop.send_if_modified(|by| {
-            if by.is_some() {
-                return false;
-            }
-            *by = Some(who.to_owned());
-            true
-        });
+        stop_as(entry, who);
     }
 }
 
@@ -609,6 +679,48 @@ mod tests {
         stop(CurrentUser(user(admin, true)), form()).await.unwrap();
         assert_eq!(stopped.borrow().as_deref(), Some("U42"));
         running().retain(|r| r.id != id);
+    }
+
+    #[tokio::test]
+    async fn the_admin_stops_all_of_an_agents_work() {
+        // (A list of its own: other tests use the server's.)
+        let piece = |agent: Id, channel_id: Id, thread_root: Option<Id>, waiting: bool| {
+            let (stop, stopped) = watch::channel(None);
+            let job = AgentJob {
+                id: NEXT.fetch_add(1, Ordering::Relaxed),
+                channel_id,
+                thread_root,
+                user_id: agent,
+                asker_id: 41,
+                started_at: 0,
+                step: String::new(),
+                waiting,
+            };
+            (Running { id: job.id, job, audience: vec![41], tools: 0, stop }, stopped)
+        };
+        // Agent 40 at work in two places (one with a second piece waiting its turn there), agent 50 in one.
+        let (a, a_stopped) = piece(40, 7, None, false);
+        let (b, b_stopped) = piece(40, 8, Some(80), false);
+        let (c, c_stopped) = piece(40, 8, Some(80), true);
+        let (d, d_stopped) = piece(50, 7, Some(70), false);
+        let list = vec![a, b, c, d];
+        let shown = |agent: Id| work_of_agents(&list).into_iter().find(|w| w.user_id == agent);
+        assert_eq!(shown(40), Some(AgentWork { user_id: 40, places: 2, stopping: 0 }));
+        assert_eq!(stop_agent_work(&list, 40, "Ada"), 2);
+        for stopped in [&a_stopped, &b_stopped, &c_stopped] {
+            assert_eq!(stopped.borrow().as_deref(), Some("Ada"));
+        }
+        // The other agent's work goes on.
+        assert_eq!(*d_stopped.borrow(), None);
+        assert_eq!(shown(40), Some(AgentWork { user_id: 40, places: 0, stopping: 2 }));
+        assert_eq!(shown(50), Some(AgentWork { user_id: 50, places: 1, stopping: 0 }));
+        // Work being stopped already is not stopped again: nothing new to stop.
+        assert_eq!(stop_agent_work(&list, 40, "Bo"), 0);
+        assert_eq!(a_stopped.borrow().as_deref(), Some("Ada"));
+        // Only the admin sees where the agents' work stands.
+        let member: polybius_protocol::User =
+            serde_json::from_value(json!({ "id": 41, "username": "u41", "display_name": "U41", "is_admin": false })).unwrap();
+        assert!(matches!(work(CurrentUser(member)).await, Err(ApiError::Forbidden(_))));
     }
 
     #[test]

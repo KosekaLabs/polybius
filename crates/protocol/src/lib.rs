@@ -1689,6 +1689,23 @@ pub struct StopAgent {
     pub id: Option<u64>,
 }
 
+/// What `GET /api/agents/work` answers for each agent with work under way (the admin only): in how many places
+/// (a channel's thread, a direct conversation, or a thread in one) it has work nobody has stopped yet, waiting ones
+/// included, and in how many more its work is being stopped (it ends once what it did has come in).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentWork {
+    pub user_id: Id,
+    pub places: u32,
+    #[serde(default)]
+    pub stopping: u32,
+}
+
+/// What `POST /api/agents/{id}/stop` answers: in how many places the agent's work was stopped.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoppedWork {
+    pub places: u32,
+}
+
 /// What `PUT /api/agent` takes: the model, the effort, the permission mode and who approves its requests, each only if
 /// given (an empty one: back to the default).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
