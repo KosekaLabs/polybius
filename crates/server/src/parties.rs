@@ -29,7 +29,7 @@ pub async fn list(State(state): State<AppState>, CurrentUser(me): CurrentUser) -
             channels: channels
                 .iter()
                 .filter(|c| c.members.contains(&user.id))
-                .map(|c| ChannelName { id: c.id, name: c.name.clone(), icon: c.icon.clone() })
+                .map(|c| ChannelName { id: c.id, name: c.shown_name().to_owned(), icon: c.icon.clone() })
                 .collect(),
         })
         .collect();

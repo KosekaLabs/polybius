@@ -341,6 +341,12 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE users ADD COLUMN github_login TEXT;
     ALTER TABLE users ADD COLUMN github_id INTEGER;
     ",
+    // 23: a channel's name stays as its slug, its fixed name, and the name people see becomes its own column, starting
+    // as the slug.
+    "
+    ALTER TABLE channels ADD COLUMN display_name TEXT NOT NULL DEFAULT '';
+    UPDATE channels SET display_name = name WHERE kind = 'channel';
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:

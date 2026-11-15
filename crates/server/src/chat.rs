@@ -60,9 +60,10 @@ async fn channels_where(db: &Db, condition: &str, params: impl turso::IntoParams
             format!(
                 "SELECT c.id, c.kind, c.name, c.topic, (SELECT group_concat(user_id) FROM members WHERE channel_id = c.id),
                         (SELECT MAX(id) FROM messages WHERE channel_id = c.id AND thread_root IS NULL),
-                        c.icon, c.has_folder, c.created_by, r.kind, r.name, r.remote
+                        c.icon, c.has_folder, c.created_by, r.kind, r.name, r.remote,
+                        COALESCE(NULLIF(c.display_name, ''), c.name) AS shown
                  FROM channels c LEFT JOIN repositories r ON r.channel_id = c.id
-                 WHERE {condition} ORDER BY lower(c.name), c.id"
+                 WHERE {condition} ORDER BY lower(shown), c.id"
             ),
             params,
         )
@@ -74,6 +75,7 @@ async fn channels_where(db: &Db, condition: &str, params: impl turso::IntoParams
             id: row.get(0)?,
             kind: kind_from(&row.get::<String>(1)?),
             name: row.get(2)?,
+            display_name: row.get(12)?,
             topic: row.get(3)?,
             members: members.unwrap_or_default().split(',').filter_map(|id| id.trim().parse().ok()).collect(),
             last_message_id: row.get(5)?,
@@ -161,14 +163,39 @@ fn clean_body(body: &str) -> ApiResult<String> {
     Ok(body.to_owned())
 }
 
-/// A channel's name, as its members write it: 1 to 80 characters, spaces collapsed, no control characters. Two
-/// channels may share a name (they are told apart by their members and icons).
+/// A channel's display name, as it is kept (`channel_display_name` says what it may hold). Two channels may share one:
+/// their slugs tell them apart.
 fn clean_channel_name(raw: &str) -> ApiResult<String> {
-    let name = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
-        return Err(ApiError::BadRequest("A channel's name is 1 to 80 characters.".into()));
+    polybius_protocol::channel_display_name(raw).map_err(|problem| ApiError::BadRequest(problem.into()))
+}
+
+/// The slug a display name makes: its letters and digits in lowercase, with one hyphen for each run of anything else
+/// (`Website redesign` makes `website-redesign`).
+pub fn slug_of(display_name: &str) -> String {
+    let mut slug = String::new();
+    for c in display_name.chars().flat_map(char::to_lowercase) {
+        if c.is_alphanumeric() {
+            slug.push(c);
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
     }
-    Ok(name)
+    let slug = slug.trim_end_matches('-');
+    if slug.is_empty() { "channel".to_owned() } else { slug.to_owned() }
+}
+
+/// A new channel's slug: its display name's, with a number after it when another channel has it already.
+async fn free_slug(conn: &turso::Connection, display_name: &str) -> ApiResult<String> {
+    let slug = slug_of(display_name);
+    for candidate in std::iter::once(slug.clone()).chain((2..1000).map(|n| format!("{slug}-{n}"))) {
+        let mut rows = conn
+            .query("SELECT 1 FROM channels WHERE kind = 'channel' AND lower(name) = lower(?1)", [candidate.as_str()])
+            .await?;
+        if rows.next().await?.is_none() {
+            return Ok(candidate);
+        }
+    }
+    Err(ApiError::Conflict(format!("Too many channels are called {display_name}.")))
 }
 
 /// A channel's topic: at most 250 characters, on one line.
@@ -223,23 +250,23 @@ pub async fn create_channel(
         if !me.is_admin {
             return Err(ApiError::Forbidden("Only the admin makes a channel.".into()));
         }
-        let channel = make_channel(&state, &me, &form.name, &form.topic, form.icon.as_deref(), form.members).await?;
+        let channel = make_channel(&state, &me, &form.display_name, &form.topic, form.icon.as_deref(), form.members).await?;
         Ok((StatusCode::CREATED, Json(channel)))
     })
     .await
 }
 
-/// Makes a channel, by `me` (an admin, or the command line as the first one), with `members` and `me` in it, and its
-/// repository with it.
+/// Makes a channel called `display_name`, by `me` (an admin, or the command line as the first one), with `members` and
+/// `me` in it, its slug made from its name, and its repository with it.
 pub async fn make_channel(
     state: &AppState,
     me: &User,
-    name: &str,
+    display_name: &str,
     topic: &str,
     icon: Option<&str>,
     mut members: Vec<Id>,
 ) -> ApiResult<Channel> {
-    let name = clean_channel_name(name)?;
+    let display_name = clean_channel_name(display_name)?;
     let topic = clean_topic(topic);
     let icon = clean_icon(icon.unwrap_or_default())?;
     members.push(me.id);
@@ -257,11 +284,18 @@ pub async fn make_channel(
         let conn = state.db.conn().await;
         let created = now();
         conn.execute("BEGIN", ()).await?;
+        let slug = match free_slug(&conn, &display_name).await {
+            Ok(slug) => slug,
+            Err(e) => {
+                let _ = conn.execute("ROLLBACK", ()).await;
+                return Err(e);
+            }
+        };
         let inserted = async {
             conn.execute(
-                "INSERT INTO channels (kind, name, topic, icon, created_by, created_at)
-                 VALUES ('channel', ?1, ?2, ?3, ?4, ?5)",
-                (name.as_str(), topic.as_str(), icon.as_deref(), me.id, created),
+                "INSERT INTO channels (kind, name, display_name, topic, icon, created_by, created_at)
+                 VALUES ('channel', ?1, ?2, ?3, ?4, ?5, ?6)",
+                (slug.as_str(), display_name.as_str(), topic.as_str(), icon.as_deref(), me.id, created),
             )
             .await?;
             let id = conn.last_insert_rowid();
@@ -305,7 +339,7 @@ async fn channel_to_change(db: &Db, id: Id, me: &User) -> ApiResult<Channel> {
     Ok(channel)
 }
 
-/// `PATCH /api/channels/{id}`: an admin renames the channel, or changes its topic or icon.
+/// `PATCH /api/channels/{id}`: an admin changes the channel's display name, topic or icon (its slug never changes).
 pub async fn edit_channel(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -313,7 +347,7 @@ pub async fn edit_channel(
     Json(form): Json<EditChannel>,
 ) -> ApiResult<Json<Channel>> {
     to_completion(async move {
-        let name = form.name.as_deref().map(clean_channel_name).transpose()?;
+        let name = form.display_name.as_deref().map(clean_channel_name).transpose()?;
         let topic = form.topic.as_deref().map(clean_topic);
         let icon = form.icon.as_deref().map(clean_icon).transpose()?;
         let _gate = state.writes.lock().await;
@@ -325,7 +359,7 @@ pub async fn edit_channel(
         {
             let conn = state.db.conn().await;
             if let Some(name) = &name {
-                conn.execute("UPDATE channels SET name = ?1 WHERE id = ?2", (name.as_str(), id)).await?;
+                conn.execute("UPDATE channels SET display_name = ?1 WHERE id = ?2", (name.as_str(), id)).await?;
             }
             if let Some(topic) = &topic {
                 conn.execute("UPDATE channels SET topic = ?1 WHERE id = ?2", (topic.as_str(), id)).await?;
@@ -862,4 +896,108 @@ pub async fn recent_messages(db: &Db, channel_id: Id, limit: i64) -> ApiResult<V
     messages.reverse();
     complete(db, &mut messages).await?;
     Ok(messages)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_names_hold_letters_digits_spaces_and_three_marks() {
+        for (given, kept) in [
+            ("Website redesign", "Website redesign"),
+            ("  design  ", "design"),
+            ("v1.2_notes-draft", "v1.2_notes-draft"),
+            ("Café 2", "Café 2"),
+            ("日本 チーム", "日本 チーム"),
+            ("a", "a"),
+            ("7", "7"),
+            ("a  b", "a  b"),
+        ] {
+            assert_eq!(clean_channel_name(given).unwrap(), kept, "{given}");
+        }
+        assert_eq!(clean_channel_name(&"é".repeat(64)).unwrap().chars().count(), 64);
+        for refused in [
+            "",
+            "   ",
+            "-design",
+            "design.",
+            "_x_",
+            ". .",
+            "a/b",
+            "a#b",
+            "hey!",
+            "tab\there",
+            "line\nbreak",
+            "emoji 🙂",
+            &"a".repeat(65),
+        ] {
+            assert!(clean_channel_name(refused).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn slugs_are_made_from_display_names() {
+        assert_eq!(slug_of("Website redesign"), "website-redesign");
+        assert_eq!(slug_of("v1.2_notes - draft"), "v1-2-notes-draft");
+        assert_eq!(slug_of("Café"), "café");
+        assert_eq!(slug_of("General"), "general");
+        assert_eq!(slug_of("--"), "channel");
+    }
+
+    #[tokio::test]
+    async fn a_channel_keeps_its_slug_when_renamed() {
+        let (state, data, users) = crate::deploy::tests::people("channel-slug").await;
+        let ada = &users[0];
+        let first = make_channel(&state, ada, "  Website redesign ", "", None, Vec::new()).await.unwrap();
+        assert_eq!((first.name.as_str(), first.display_name.as_str()), ("website-redesign", "Website redesign"));
+        // Another channel called the same gets a slug of its own.
+        let second = make_channel(&state, ada, "website Redesign", "", None, Vec::new()).await.unwrap();
+        assert_eq!(second.name, "website-redesign-2");
+
+        // Renamed, it shows its new name and keeps its slug.
+        let rename = |name: &str| EditChannel { display_name: Some(name.into()), ..EditChannel::default() };
+        let renamed =
+            edit_channel(State(state.clone()), CurrentUser(ada.clone()), Path(first.id), Json(rename("Site"))).await.unwrap().0;
+        assert_eq!(
+            (renamed.name.as_str(), renamed.display_name.as_str(), renamed.shown_name()),
+            ("website-redesign", "Site", "Site")
+        );
+        // A name it may not have changes nothing.
+        let refused = edit_channel(State(state.clone()), CurrentUser(ada.clone()), Path(first.id), Json(rename("-Site"))).await;
+        assert!(matches!(refused, Err(ApiError::BadRequest(_))));
+        assert_eq!(channel_by_id(&state.db, first.id).await.unwrap().unwrap().display_name, "Site");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn channels_from_before_show_their_name() {
+        // A workspace from before display names, with a channel.
+        let folder = std::env::temp_dir().join(format!("polybius-display-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("polybius.db").to_string_lossy().into_owned();
+        {
+            let db = Db::open_before(&path, 23).await.unwrap();
+            db.conn()
+                .await
+                .execute_batch(
+                    "INSERT INTO users (username, display_name, password_hash, is_admin, created_at)
+                     VALUES ('ada', 'Ada', '!', 1, 0);
+                     INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', 'polybius', 1, 0);
+                     INSERT INTO channels (kind, name, created_by, created_at) VALUES ('direct', '', 1, 0);",
+                )
+                .await
+                .unwrap();
+        }
+        // Its slug stays, and its display name starts as the same.
+        let db = Db::open(&path).await.unwrap();
+        let channel = channel_by_id(&db, 1).await.unwrap().unwrap();
+        assert_eq!((channel.name.as_str(), channel.display_name.as_str()), ("polybius", "polybius"));
+        let direct = channel_by_id(&db, 2).await.unwrap().unwrap();
+        assert_eq!((direct.name.as_str(), direct.display_name.as_str()), ("", ""));
+        drop(db);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 }
