@@ -39,12 +39,20 @@
 			;(() => {
 				const viewport = window.visualViewport
 				if (!viewport) return
+				// The tallest the visible part has been at each width (an orientation, a window's size).
+				const tallest = new Map()
 				const fit = () => {
 					// (Zoomed in, the visual viewport is smaller in CSS pixels: its height at scale 1 is what the app fills.)
 					const height = viewport.height * viewport.scale
+					const width = Math.round(window.innerWidth)
+					const full = Math.max(tallest.get(width) || 0, height)
+					tallest.set(width, full)
 					document.documentElement.style.setProperty("--app-height", `${Math.round(height)}px`)
-					// The keyboard is up when it takes a good part of the screen: the bottom inset is then hidden behind it.
-					document.documentElement.classList.toggle("keyboard", window.innerHeight - height > 120)
+					// The keyboard is up when it takes a good part of the screen: the bottom inset is then hidden behind it,
+					// and the composer sits right on the keyboard. Measured against the window, and against the tallest the
+					// visible part has been at this width, since some browsers (iOS, in a home-screen app) shrink the
+					// window with the keyboard. (Elsewhere a shorter view leaves the bottom inset 0 anyway.)
+					document.documentElement.classList.toggle("keyboard", Math.max(window.innerHeight, full) - height > 120)
 					if (window.scrollY) window.scrollTo(0, 0)
 				}
 				viewport.addEventListener("resize", fit)
