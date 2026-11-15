@@ -353,10 +353,10 @@ impl Store {
         self.channels.with(|channels| channels.iter().find(|c| c.id == id).cloned())
     }
 
-    /// How a conversation is called: its name for a channel, the other person's name for a direct one.
+    /// How a conversation is called: its display name for a channel, the other person's name for a direct one.
     pub fn title(&self, channel: &Channel) -> String {
         match channel.kind {
-            ChannelKind::Channel => channel.name.clone(),
+            ChannelKind::Channel => channel.shown_name().to_owned(),
             ChannelKind::Direct => {
                 let me = self.me_id();
                 let others: Vec<String> = channel
@@ -458,7 +458,7 @@ impl Store {
         self.me.set(Some(workspace.me));
         self.users.set(workspace.users);
         let mut channels = workspace.channels;
-        channels.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
+        channels.sort_by(|a, b| a.shown_name().to_lowercase().cmp(&b.shown_name().to_lowercase()).then(a.id.cmp(&b.id)));
         self.channels.set(channels);
         self.space.set(workspace.space);
         self.terminal.set(workspace.terminal);
@@ -814,7 +814,9 @@ impl Store {
                         Some(existing) => *existing = channel,
                         None => list.push(channel),
                     }
-                    list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
+                    list.sort_by(|a, b| {
+                        a.shown_name().to_lowercase().cmp(&b.shown_name().to_lowercase()).then(a.id.cmp(&b.id))
+                    });
                 });
             }
             Event::ChannelLeft { channel_id } => {

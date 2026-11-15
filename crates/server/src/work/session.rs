@@ -10,8 +10,9 @@
 //! take turns in the build slot, and share each copy's build cache.
 //!
 //! What a session is asked stays kept (see `crate::pending`) until its answer is posted. Before a restart, the sessions
-//! finish what they were doing and close (see `super::safe_point`): one still at work at the end of the wait is told
-//! the restart comes, then stopped, and what it was asked runs again after the restart.
+//! finish what they were doing and close (see `super::safe_point`), taking messages as usual meanwhile: each one at work
+//! is told once that a restart waits for it; one still at work at the end of the wait is told the restart comes, then
+//! stopped, and what it was asked runs again after the restart.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -97,6 +98,8 @@ enum Ask {
     /// A person's request: its message, and where its answer goes (the line of a pull request's changes it commented
     /// on, if any).
     Request { message: Id, anchor: Option<LineAnchor> },
+    /// Polybius's note that a restart waits for the session.
+    Note,
     /// Polybius's last call before a restart.
     LastCall,
 }
@@ -123,6 +126,7 @@ impl Answered {
                     }
                     answered.requests.push(message);
                 }
+                Ask::Note => {}
                 Ask::LastCall => answered.last_call = true,
             }
         }
@@ -213,7 +217,7 @@ pub async fn resident_work(
 enum Undelivered {
     /// The session is idle: the message needs a slot.
     Idle,
-    /// A restart waits for the agent: nothing new goes in.
+    /// A restart holds its safe point: nothing new goes in.
     Paused,
     /// The session took nothing: it is ending, gone, or its input failed.
     Refused(String),
@@ -223,14 +227,14 @@ enum Undelivered {
 enum Sent {
     /// It went into the place's session (a new one, maybe).
     In,
-    /// A restart waits for the agent: the message waits too.
+    /// A restart holds its safe point: the message waits too.
     Paused,
     /// Someone stopped it first: who.
     Stopped(String),
 }
 
 /// Sends a message into its place's session: straight in while the session works for the same person, otherwise with
-/// a slot, into the session or a new one. While a restart waits for the agent, the message waits (it is kept, and runs
+/// a slot, into the session or a new one. While a restart holds its safe point, the message waits (it is kept, and runs
 /// again after the restart if that comes first). An answer only if it was stopped before it began.
 async fn send_in(
     state: &AppState,
@@ -326,7 +330,7 @@ async fn take_slot(job: &Job) -> Result<Slot, String> {
 
 /// Sends a message into a live session (`me`: the agent). Without a slot, only into a session that holds one; with it,
 /// the slot becomes the session's (and comes back if the message could not be sent). Nothing goes in while a restart
-/// waits.
+/// holds its safe point.
 #[allow(clippy::too_many_arguments)]
 async fn deliver(
     state: &AppState,
@@ -432,7 +436,7 @@ async fn session_copies(state: &AppState, me: &User, asker: &User, own: &std::pa
 
 /// Starts a place's session, working for `asker`, with a slot, and sends it its first message (`ask`: what it is to do
 /// about it). The copies are made ready here, when a session starts, not with each message. None starts while a
-/// restart waits.
+/// restart holds its safe point.
 #[allow(clippy::too_many_arguments)]
 async fn start(
     state: &AppState,
@@ -583,10 +587,21 @@ pub(super) fn busy(among: fn(Place) -> bool) -> Vec<Place> {
     places
 }
 
-/// Tells a place's session that the server restarts soon (`notice`): its turn under way takes the message, or it
-/// begins one for it. Only a session running something is told (one only bringing its changes in would begin a turn
-/// for nothing). Answers whether it was sent.
+/// Tells a place's session that a restart waits for it (`note`): to finish or commit what is under way, and start
+/// nothing long. See `tell`.
+pub(super) async fn note(at: Place, text: &str) -> bool {
+    tell(at, text, Ask::Note).await
+}
+
+/// Tells a place's session that the server restarts soon (`notice`). See `tell`.
 pub(super) async fn last_call(at: Place, notice: &str) -> bool {
+    tell(at, notice, Ask::LastCall).await
+}
+
+/// Tells a place's session something of Polybius's own (`ask`, saying `text`): its turn under way takes the message,
+/// or it begins one for it. Only a session running something is told (one only bringing its changes in would begin a
+/// turn for nothing). Answers whether it was sent.
+async fn tell(at: Place, text: &str, ask: Ask) -> bool {
     if !resident::at_work(at) {
         return false;
     }
@@ -594,15 +609,16 @@ pub(super) async fn last_call(at: Place, notice: &str) -> bool {
     if let Some(handle) = &handle {
         let mut shared = handle.shared();
         shared.pending += 1;
-        shared.asks.push_back(Ask::LastCall);
+        shared.asks.push_back(ask.clone());
     }
-    let sent = resident::send(at, notice).await;
+    let sent = resident::send(at, text).await;
     if let (Err(problem), Some(handle)) = (&sent, &handle) {
-        tracing::warn!("The agent's session in channel {} could not be told the restart comes: {problem}", at.0);
+        tracing::warn!("The agent's session in channel {} could not be told of the restart: {problem}", at.0);
         let mut shared = handle.shared();
         shared.pending = shared.pending.saturating_sub(1);
-        if let Some(call) = shared.asks.iter().rposition(|a| matches!(a, Ask::LastCall)) {
-            shared.asks.remove(call);
+        let kind = std::mem::discriminant(&ask);
+        if let Some(told) = shared.asks.iter().rposition(|a| std::mem::discriminant(a) == kind) {
+            shared.asks.remove(told);
         }
         drop(shared);
         let _ = handle.notes.send(Note::Settle);
@@ -1110,9 +1126,9 @@ mod tests {
             commit: "a".repeat(40),
             excerpt: Vec::new(),
         };
-        let asks = [request(1, None), request(2, Some(line.clone())), Ask::LastCall, request(3, Some(line.clone()))];
-        let mut shared = Shared { slot: None, pending: 0, running: true, background: false, asks: asks.into(), taken: 2 };
-        // A turn that took two messages answers both, where the first asked.
+        let asks = [request(1, None), Ask::Note, request(2, Some(line.clone())), Ask::LastCall, request(3, Some(line.clone()))];
+        let mut shared = Shared { slot: None, pending: 0, running: true, background: false, asks: asks.into(), taken: 3 };
+        // A turn that took two messages (and the note that a restart waits) answers both, where the first asked.
         assert_eq!(shared.answer(), Answered { anchor: None, requests: vec![1, 2], last_call: false });
         assert!(!shared.running);
         // One that took the last call before a restart says so: what it answers runs again after the restart.

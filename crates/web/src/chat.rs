@@ -162,9 +162,7 @@ pub fn Sidebar() -> View {
     view! {
         // The workspace's icon lines up with the pictures and badges of the rows below: the same inset, the same size.
         div(class="pane-bar top flex items-center gap-1 px-1 pt-2 pb-1", data-size-var="--bar-top") {
-            span(class="ml-1/2 grid h-9 w-9 flex-none place-items-center rounded-full glass-chip") {
-                img(src="/icons/icon.svg", alt="", class="h-5 w-5")
-            }
+            (crate::ui::workspace_icon(store, "ml-1/2 h-9 w-9", "h-5 w-5"))
             div(class="min-w-0 flex-1") {
                 p(class="truncate text-[15px] font-semibold tracking-tight") { (space_name.get_clone()) }
                 p(class="flex items-center gap-1/2 text-xs text-faint") {
@@ -911,7 +909,7 @@ fn conversation_body(
         };
     };
     let placeholder = match channel.kind {
-        ChannelKind::Channel => format!("Message {}", channel.name),
+        ChannelKind::Channel => format!("Message {}", channel.shown_name()),
         ChannelKind::Direct => format!("Message {}", store.title(&channel)),
     };
     let hint = match channel.kind {

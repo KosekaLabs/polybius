@@ -20,7 +20,7 @@
 //! Here each message (or scheduled look) is one run, on the shared copies, one such run at a time. With resident
 //! sessions (`POLYBIUS_AGENT_RESIDENT=1`, see `session`), a conversation or a thread keeps its Claude Code session
 //! running between messages instead, in copies of its own, beside the others. A restart waits for all of it to reach a
-//! safe point first (see `safe_point`).
+//! safe point first, the conversations going on meanwhile (see `safe_point`).
 
 use std::{
     path::{Path as FsPath, PathBuf},
@@ -79,8 +79,8 @@ async fn slot() -> tokio::sync::SemaphorePermit<'static> {
 /// Where a restart's wait for the agent stands (see `safe_point`).
 #[derive(Clone, Copy, Default)]
 struct Gate {
-    /// A restart waits for the agent: no new piece of work starts, and the requests wait (they are kept, and run again
-    /// after the restart if it comes first).
+    /// A restart holds its safe point (or its wait reached its cap): no new piece of work starts, and the requests wait
+    /// (they are kept, and run again after the restart if it comes first). While the restart only waits, they go on.
     paused: bool,
     /// The requests let in before, still starting: they are waited for too.
     starting: usize,
@@ -100,7 +100,7 @@ impl Drop for Starting {
     }
 }
 
-/// Leave to start a piece of work, unless a restart waits for the agent.
+/// Leave to start a piece of work, unless a restart holds its safe point.
 fn starting() -> Option<Starting> {
     let mut let_in = false;
     GATE.send_if_modified(|gate| {
@@ -114,12 +114,12 @@ fn starting() -> Option<Starting> {
     let_in.then_some(Starting(()))
 }
 
-/// Whether a restart waits for the agent.
+/// Whether a restart holds its safe point: nothing new starts.
 pub(crate) fn paused() -> bool {
     GATE.borrow().paused
 }
 
-/// Waits until no restart waits for the agent.
+/// Waits until no restart holds its safe point.
 async fn unpaused() {
     let mut gate = GATE.subscribe();
     let _ = gate.wait_for(|gate| !gate.paused).await;
@@ -135,6 +135,8 @@ async fn cut_short() {
 pub struct Wait {
     /// How long it waits for the agent to finish on its own.
     pub cap: Duration,
+    /// What the sessions at work are told as it begins to wait, once each: a restart waits for them.
+    pub note: String,
     /// Then how long the sessions still at work have, once told that the restart comes.
     pub last_call: Duration,
     /// What they are told.
@@ -181,15 +183,16 @@ fn at_work(among: fn(crate::jobs::Place) -> bool) -> usize {
     starting + session::busy(among).len() + usize::from(TURN.try_lock().is_err())
 }
 
-/// Waits for a safe point to restart at, and holds it. From now on no piece of work starts: the requests wait, kept, to
-/// run again after the restart. Every resident session finishes what it was doing (its turns answered, its background
-/// tasks done, its changes brought in onto the main branch as usual), and so does the work on the shared copies; then
-/// the sessions close. The wait has a cap: past it, each session still at work is told that the restart comes, to
-/// commit what is done and say where it stands, and has `last_call` more. Past that, it is stopped: its commits come
-/// onto the main branch, what it left uncommitted onto a branch of its own, and what it was asked runs again after the
-/// restart (the work on the shared copies alike). `told` hears how the wait goes.
+/// Waits for a safe point to restart at, and holds it. The wait holds only the restart, never the conversations: while
+/// it waits, what is asked of the agent is taken and answered as usual. Each resident session at work is told once
+/// (`note`) that a restart waits for it, to finish or commit what is under way and start nothing long. Once nothing is
+/// at work (every turn answered, every background task done, every change brought in onto the main branch as usual),
+/// the point is safe: from then on nothing new starts (the requests wait, kept, to run again after the restart), and
+/// the sessions close. The wait has a cap: past it, nothing new starts either, and each session still at work is told
+/// that the restart comes, to commit what is done and say where it stands, and has `last_call` more. Past that, it is
+/// stopped: its commits come onto the main branch, what it left uncommitted onto a branch of its own, and what it was
+/// asked runs again after the restart (the work on the shared copies alike). `told` hears how the wait goes.
 pub async fn safe_point(wait: &Wait, mut told: impl FnMut(Waiting)) -> Quiet {
-    GATE.send_modify(|gate| gate.paused = true);
     let mut shown = None;
     let mut tell = |now: Waiting| {
         if shown != Some(now) {
@@ -197,19 +200,29 @@ pub async fn safe_point(wait: &Wait, mut told: impl FnMut(Waiting)) -> Quiet {
             told(now);
         }
     };
+    let mut noted = std::collections::HashSet::new();
     let deadline = Instant::now() + wait.cap;
     let mut done = loop {
-        let working = at_work(wait.among);
-        if working == 0 {
+        if hold_if_idle(wait.among) {
             break true;
         }
-        tell(Waiting::Working(working));
+        for at in session::busy(wait.among) {
+            if !noted.contains(&at) && session::note(at, &wait.note).await {
+                noted.insert(at);
+            }
+        }
+        let working = at_work(wait.among);
+        if working > 0 {
+            tell(Waiting::Working(working));
+        }
         if Instant::now() >= deadline {
             break false;
         }
         tokio::time::sleep(wait.poll).await;
     };
     if !done {
+        // Past the cap, nothing new starts: the restart comes soon.
+        GATE.send_modify(|gate| gate.paused = true);
         let mut notified = 0;
         for at in session::busy(wait.among) {
             if session::last_call(at, &wait.notice).await {
@@ -238,6 +251,20 @@ pub async fn safe_point(wait: &Wait, mut told: impl FnMut(Waiting)) -> Quiet {
     }
     let turn = tokio::time::timeout(wait.closing, TURN.lock()).await.ok();
     Quiet { _turn: turn }
+}
+
+/// Holds a safe point if nothing is at work (among the places `among` takes): from then on nothing new starts. A
+/// request let in just before is seen, and then nothing is held. Answers whether it holds one.
+fn hold_if_idle(among: fn(crate::jobs::Place) -> bool) -> bool {
+    if at_work(among) > 0 {
+        return false;
+    }
+    GATE.send_modify(|gate| gate.paused = true);
+    if at_work(among) == 0 {
+        return true;
+    }
+    GATE.send_modify(|gate| gate.paused = false);
+    false
 }
 
 /// The agent's own folder in the workspace.
@@ -1365,7 +1392,7 @@ async fn set_up_with(
     };
     // Its workspace tools, in every mode, for whom it works (see `agent_tools`), and where it answers through them.
     let folders = own_folders(&state.data, &copies, resident.then_some(job.place()));
-    let caller = crate::agent_tools::Caller { asker: asker.clone(), agent: me.clone(), folders };
+    let caller = crate::agent_tools::Caller { asker: asker.clone(), agent: me.clone(), folders, place: Some(job.place()) };
     let tools = crate::agent_tools::Tools::open(state, caller)
         .inspect_err(|problem| tracing::warn!("The agent has no workspace tools for this work: {problem}"))
         .ok();
@@ -1456,7 +1483,7 @@ pub async fn work(
                 }
             }
         };
-        // While a restart waits for the agent, nothing new starts: this waits too (it is kept, and runs again after
+        // While a restart holds its safe point, nothing new starts: this waits too (it is kept, and runs again after
         // the restart if that comes first). Looked at once the shared copies are this work's, which the restart waits
         // for.
         if !paused() {
@@ -2007,6 +2034,7 @@ pub(crate) mod tests {
     pub(crate) fn quick_wait(among: fn(crate::jobs::Place) -> bool, cap: Duration) -> Wait {
         Wait {
             cap,
+            note: "A deploy is waiting to restart Polybius: finish what is under way, then end your turn.".into(),
             last_call: Duration::from_secs(3),
             notice: "Polybius restarts in 3 seconds: commit what is done now, and say where you are.".into(),
             closing: Duration::from_secs(10),
@@ -2036,25 +2064,49 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_restart_waits_until_the_agent_is_idle_and_holds_new_work() {
+    async fn a_restart_waits_until_the_agent_is_idle_and_the_conversations_go_on() {
         let _one = one_restart_at_a_time().await;
-        let place = (9101, None);
+        let (busy, other) = ((9101, None), (9104, None));
         let (sender, mut events) = mpsc::unbounded_channel();
-        resident::spawn_with(place, 7, fake_claude("safe-point"), data(), sender, QUICK).unwrap();
+        resident::spawn_with(busy, 7, fake_claude("safe-point"), data(), sender, QUICK).unwrap();
         // A request let in before the restart begins: the restart waits for it to show as under way.
         let early = starting().expect("no restart waits yet");
-        resident::send(place, "go on in the background").await.unwrap();
+        resident::send(busy, "go on in the background").await.unwrap();
         let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let waiting = {
             let told = told.clone();
             tokio::spawn(async move {
-                let wait = quick_wait(|at| at.0 == 9101, Duration::from_secs(20));
+                let wait = quick_wait(|at| at.0 == 9101 || at.0 == 9104, Duration::from_secs(20));
                 safe_point(&wait, move |stage| told.lock().unwrap().push(stage)).await
             })
         };
         tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(told.lock().unwrap().first(), Some(&Waiting::Working(2)), "the session and the early request");
+        // While it waits, the conversations go on: requests are let in, and a session answers a new message.
+        assert!(!paused());
+        drop(starting().expect("a request is let in while the restart waits"));
+        let (sender, mut other_events) = mpsc::unbounded_channel();
+        resident::spawn_with(other, 7, fake_claude("safe-point-other"), data(), sender, QUICK).unwrap();
+        resident::send(other, "hello").await.unwrap();
+        loop {
+            if let Happening::Result { text, .. } = next(&mut other_events).await {
+                assert_eq!(text, "Done.");
+                break;
+            }
+        }
+        assert!(!waiting.is_finished() && !paused(), "the restart still waits, holding nothing");
+        drop(early);
+        // The busy session was told once that a restart waits: it finishes its turn, its background task and the note,
+        // then closes; only then is the point safe.
+        let (answers, why) = until_closed(&mut events).await;
+        assert_eq!(answers, ["Started it.", "It finished.", "Noted."]);
+        assert_eq!(why, Some(resident::Why::Retired));
+        let quiet = tokio::time::timeout(Duration::from_secs(10), waiting).await.unwrap().unwrap();
+        assert!(!resident::is_live(busy) && !resident::is_live(other));
+        assert_eq!(told.lock().unwrap().last(), Some(&Waiting::Closing));
+        assert!(!told.lock().unwrap().iter().any(|stage| matches!(stage, Waiting::LastCall(_))));
+        // Once the point is safe, nothing new starts until the restart.
         assert!(paused());
-        // While it waits, nothing new starts: a request waits for the restart.
         assert!(starting().is_none());
         let later = tokio::spawn(async {
             loop {
@@ -2064,24 +2116,16 @@ pub(crate) mod tests {
                 }
             }
         });
-        assert_eq!(told.lock().unwrap().first(), Some(&Waiting::Working(2)), "the session and the early request");
-        drop(early);
-        // The session finishes its turn and its background task, then closes; only then is the point safe.
-        let (answers, why) = until_closed(&mut events).await;
-        assert_eq!(answers, ["Started it.", "It finished."]);
-        assert_eq!(why, Some(resident::Why::Retired));
-        let quiet = tokio::time::timeout(Duration::from_secs(10), waiting).await.unwrap().unwrap();
-        assert!(!resident::is_live(place));
-        assert_eq!(told.lock().unwrap().last(), Some(&Waiting::Closing));
-        assert!(!told.lock().unwrap().iter().any(|stage| matches!(stage, Waiting::LastCall(_))));
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(!later.is_finished(), "a request waits while the restart holds");
+        assert!(!later.is_finished(), "a request waits while the restart holds its safe point");
         // The restart did not happen: the agent works again, and the request that waited goes on.
         drop(quiet);
         let let_in = tokio::time::timeout(Duration::from_secs(2), later).await.unwrap().unwrap();
         assert!(!paused());
         drop(let_in);
+        let _ = until_closed(&mut other_events).await;
         std::fs::remove_dir_all(folder("safe-point")).unwrap();
+        std::fs::remove_dir_all(folder("safe-point-other")).unwrap();
     }
 
     #[tokio::test]
@@ -2112,11 +2156,12 @@ pub(crate) mod tests {
             let told = told.clone();
             safe_point(&wait, move |stage| told.lock().unwrap().push(stage)).await
         };
-        // Past the cap, both were told; the one that took it answered and finished, the other was stopped in the end.
+        // Both were told that a restart waits (one only took it). Past the cap, both were told it comes; the one that
+        // took it answered and finished, the other was stopped in the end.
         assert_eq!(*told.lock().unwrap(), [Waiting::Working(2), Waiting::LastCall(2), Waiting::Closing]);
         assert!(started.elapsed() >= wait.cap + wait.last_call);
         let (answers, why) = until_closed(&mut held_events).await;
-        assert_eq!(answers, ["Done.", "It finished."]);
+        assert_eq!(answers, ["Noted.", "Done.", "It finished."]);
         assert_eq!(why, Some(resident::Why::Stopped));
         assert_eq!(until_closed(&mut deaf_events).await, (Vec::new(), Some(resident::Why::Stopped)));
         // The work on the shared copies is cut short too, until the restart.

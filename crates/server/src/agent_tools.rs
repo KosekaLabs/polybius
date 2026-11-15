@@ -19,8 +19,9 @@
 //!   to them. The same holds for the drafts it sees.
 //! - It attaches only files in its own folders (its copies, its inbox, its home), never through a link.
 //! - It deploys only if the admin let it, and only for someone who may deploy too (the admin, or a party the admin let),
-//!   so no one gets through it a deploy they could not start themselves. The deploy starts in the background; the
-//!   restart waits for the agent's work to end.
+//!   so no one gets through it a deploy they could not start themselves, and not while its own background tasks run
+//!   (the restart would wait for them). The deploy starts in the background; the restart waits for the agent's work to
+//!   end.
 
 use std::{
     collections::{HashSet, VecDeque},
@@ -59,12 +60,13 @@ const READ_DEFAULT: i64 = 50;
 const READ_MAX: i64 = 200;
 
 /// Whom a piece of work is for: who asked it (with whose rights it works), and the agent, with its own folders (where
-/// it may attach files from).
+/// it may attach files from), and the place it works in.
 #[derive(Clone)]
 pub struct Caller {
     pub asker: User,
     pub agent: User,
     pub folders: Folders,
+    pub place: Option<Place>,
 }
 
 /// The tools of one piece of work: the socket the container calls through (the server's own, in a private folder
@@ -349,6 +351,7 @@ async fn channels(state: &AppState) -> Result<Value, String> {
             json!({
                 "id": c.id,
                 "name": format!("#{}", c.name),
+                "display_name": c.shown_name(),
                 "topic": c.topic,
                 "repository": has_repository(state, c),
                 "members": members,
@@ -359,7 +362,7 @@ async fn channels(state: &AppState) -> Result<Value, String> {
 }
 
 /// Where a tool reads or writes: a party (`@username`), for the agent's direct conversation with them, or a channel
-/// (`#name`, or `#id` when no channel is called that).
+/// (`#name`: its slug, else its display name when no other channel has it, else its id).
 enum Target {
     Party(User),
     Channel(Channel),
@@ -379,22 +382,30 @@ async fn target(state: &AppState, given: &str) -> Result<Target, String> {
     let Some(name) = given.strip_prefix('#') else {
         return Err("Give a party as @username, or a channel as #name.".into());
     };
-    let name = name.trim();
     let channels = crate::chat::all_channels(&state.db).await.map_err(failed)?;
-    let mut called: Vec<Channel> = channels.iter().filter(|c| c.name == name).cloned().collect();
-    if called.is_empty() {
-        called = channels.iter().filter(|c| c.name.to_lowercase() == name.to_lowercase()).cloned().collect();
+    find_channel(channels, name.trim()).map(Target::Channel)
+}
+
+/// The channel a name gives: the one with that slug (as written, else in any case), else the one with that display
+/// name (likewise), else the one with that id.
+fn find_channel(channels: Vec<Channel>, name: &str) -> Result<Channel, String> {
+    let lower = name.to_lowercase();
+    let ways: [&dyn Fn(&Channel) -> bool; 4] =
+        [&|c| c.name == name, &|c| c.name.to_lowercase() == lower, &|c| c.shown_name() == name, &|c| {
+            c.shown_name().to_lowercase() == lower
+        }];
+    for way in ways {
+        let mut called: Vec<&Channel> = channels.iter().filter(|c| way(c)).collect();
+        match called.len() {
+            0 => continue,
+            1 => return Ok(called.remove(0).clone()),
+            _ => return Err(format!("Several channels are called #{name}: name one by its id (#ID), from `channels`.")),
+        }
     }
-    match called.len() {
-        1 => Ok(Target::Channel(called.remove(0))),
-        0 => name
-            .parse::<Id>()
-            .ok()
-            .and_then(|id| channels.into_iter().find(|c| c.id == id))
-            .map(Target::Channel)
-            .ok_or_else(|| format!("There is no channel #{name}: `channels` lists them.")),
-        _ => Err(format!("Several channels are called #{name}: name one by its id (#ID), from `channels`.")),
-    }
+    name.parse::<Id>()
+        .ok()
+        .and_then(|id| channels.into_iter().find(|c| c.id == id))
+        .ok_or_else(|| format!("There is no channel #{name}: `channels` lists them."))
 }
 
 /// A message id a tool is given, if any.
@@ -505,8 +516,9 @@ async fn as_now(state: &AppState, user: &User) -> Result<User, String> {
 }
 
 /// `deploy`: deploys Polybius from its channel's branch, if the agent may deploy and so may whom it works for (the
-/// admin, or a party the admin let). It starts in the background and answers at once; the restart waits for the
-/// agent's work to end, which the answer says.
+/// admin, or a party the admin let), and its session has no background task running (the restart would wait for it).
+/// It starts in the background and answers at once; the restart waits for the agent's work to end, which the answer
+/// says.
 async fn deploy(state: &AppState, caller: &Caller) -> Result<Value, String> {
     let (agent, asker) = (as_now(state, &caller.agent).await?, as_now(state, &caller.asker).await?);
     if !crate::deploy::may_deploy(&agent) {
@@ -515,6 +527,13 @@ async fn deploy(state: &AppState, caller: &Caller) -> Result<Value, String> {
     if !crate::deploy::may_deploy(&asker) {
         return Err(format!(
             "{} may not deploy Polybius, so you cannot deploy it for them: the admin, or someone the admin lets, can.",
+            asker.display_name
+        ));
+    }
+    if caller.place.is_some_and(crate::resident::in_background) {
+        return Err(format!(
+            "Not now: your subagents or background commands are still running here, and the restart would wait for them. \
+             Wait until they finish, or say so to {}.",
             asker.display_name
         ));
     }
@@ -628,8 +647,8 @@ fn message(m: &Message, users: &[User]) -> Value {
 
 /// The tools as the MCP server lists them.
 fn listing() -> Value {
-    let place = "`@username` for your direct conversation with that party, or `#channel` (its name, or `#ID` when two \
-                 share a name)";
+    let place = "`@username` for your direct conversation with that party, or `#channel` (its fixed name, or its \
+                 display name when no other channel has it, or `#ID`)";
     let thread = json!({ "type": "integer", "description": "A thread's first message id, for that thread." });
     json!({ "tools": [
         {
@@ -641,8 +660,8 @@ fn listing() -> Value {
         },
         {
             "name": "channels",
-            "description": "Every channel of the workspace: its id, name, topic, whether it has a repository, and its \
-                members with their roles.",
+            "description": "Every channel of the workspace: its id, its fixed name (`#name`, which never changes), the \
+                name people see, its topic, whether it has a repository, and its members with their roles.",
             "inputSchema": { "type": "object", "properties": {} },
         },
         {
@@ -741,9 +760,10 @@ fn listing() -> Value {
             "name": "deploy",
             "description": "Deploys Polybius: builds the branch of the channel whose repository is its source, then \
                 restarts into the new version. Only when you may deploy and so may the person you work for (the admin, \
-                or someone the admin lets). It starts in the background and answers at once; Polybius restarts only \
-                once your work ends, so after calling it, say that it started and end your turn at once (do not wait \
-                for it or check on it). The channel hears how it goes.",
+                or someone the admin lets), and not while your own subagents or background commands run. It starts \
+                in the background and answers at once; Polybius restarts only once your work ends, so after calling \
+                it, say that it started and end your turn at once (do not wait for it or check on it). The channel \
+                hears how it goes.",
             "inputSchema": { "type": "object", "properties": {} },
         },
     ] })
@@ -841,7 +861,41 @@ mod tests {
     }
 
     pub(super) fn caller(users: &[User], asker: usize) -> Caller {
-        Caller { asker: users[asker].clone(), agent: users[3].clone(), folders: Folders::default() }
+        Caller { asker: users[asker].clone(), agent: users[3].clone(), folders: Folders::default(), place: None }
+    }
+
+    #[tokio::test]
+    async fn channels_are_found_by_slug_display_name_or_id() {
+        let (state, data, _) = workspace("find-channel").await;
+        state
+            .db
+            .conn()
+            .await
+            .execute_batch(
+                "UPDATE channels SET display_name = 'Website redesign' WHERE id = 2;
+                 UPDATE channels SET display_name = 'Crew' WHERE id IN (1, 3);",
+            )
+            .await
+            .unwrap();
+        let channels = crate::chat::all_channels(&state.db).await.unwrap();
+        let found = |name: &str| find_channel(channels.clone(), name).map(|c| c.id);
+        // By its slug, as written or in any case.
+        assert_eq!(found("design"), Ok(2));
+        assert_eq!(found("DESIGN"), Ok(2));
+        assert_eq!(found("general"), Ok(1));
+        // By its display name, when no other channel has it.
+        assert_eq!(found("Website redesign"), Ok(2));
+        assert_eq!(found("website REDESIGN"), Ok(2));
+        assert!(found("Crew").unwrap_err().contains("Several channels"));
+        // By its id, else not at all.
+        assert_eq!(found("3"), Ok(3));
+        assert!(found("nowhere").unwrap_err().contains("There is no channel"));
+        // The channels' list names each by its slug, and by the name people see.
+        let listed = super::channels(&state).await.unwrap();
+        let design = listed["channels"].as_array().unwrap().iter().find(|c| c["id"] == 2).unwrap().clone();
+        assert_eq!((design["name"].as_str(), design["display_name"].as_str()), (Some("#design"), Some("Website redesign")));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]
@@ -863,6 +917,10 @@ mod tests {
 
     #[tokio::test]
     async fn the_agent_deploys_only_for_someone_who_may() {
+        use crate::resident::{
+            Happening,
+            tests::{QUICK, data as data_root, fake_claude, folder, next},
+        };
         let _one = crate::deploy::tests::one_deploy_at_a_time().await;
         let (state, data, users) = workspace("deploy").await;
         let calls = Calls::default();
@@ -887,6 +945,20 @@ mod tests {
         let got = call(&state, &bo, &calls, "parties", &json!({})).await.unwrap();
         let may: Vec<bool> = got["parties"].as_array().unwrap().iter().map(|p| p["may_deploy"].as_bool().unwrap()).collect();
         assert_eq!(may, [true, true, false, true]);
+        // Not while its own background tasks run (the restart would wait for them): it is told to wait, or to say so.
+        let place = (9301, None);
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        crate::resident::spawn_with(place, users[0].id, fake_claude("deploy"), data_root(), sender, QUICK).unwrap();
+        crate::resident::send(place, "hold it").await.unwrap();
+        while !matches!(next(&mut events).await, Happening::Background { running: true }) {}
+        let busy = Caller { place: Some(place), ..ada.clone() };
+        let refused = deploy(&busy).await;
+        assert!(refused.starts_with("Not now: your subagents") && refused.ends_with("say so to Ada."), "{refused}");
+        // Elsewhere, or once they are done, it goes on as before.
+        let elsewhere = Caller { place: Some((9302, None)), ..ada.clone() };
+        assert!(deploy(&elsewhere).await.contains("Choose the channel whose repository is Polybius's source"));
+        crate::resident::close(place).await;
+        let _ = std::fs::remove_dir_all(folder("deploy"));
         // Taken back from the agent: no more, for anyone.
         crate::deploy::grant(&state, users[3].id, false).await.unwrap();
         assert!(deploy(&ada).await.starts_with("You may not deploy Polybius"));

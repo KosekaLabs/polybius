@@ -534,6 +534,60 @@ fn appearance_card() -> View {
     card("Appearance", "", content)
 }
 
+/// The workspace's icon, in its card (the admin): added, changed or removed. A picture is made square, as a profile
+/// picture is.
+fn space_icon(store: Store) -> View {
+    let has_icon = create_selector(move || store.space.with(|s| s.icon.is_some()));
+    let picker = create_node_ref();
+    let uploading = create_signal(false);
+    let take = move |space: Space| store.apply(polybius_protocol::Event::SpaceUpdated(space));
+    let on_picture = move |e: web_sys::Event| {
+        let Some(file) = picked_file(&e) else { return };
+        uploading.set(true);
+        spawn_local(async move {
+            let picture = square_picture(&file).await;
+            match api::send_blob::<Space>("PUT", "/api/space/icon", &picture).await {
+                Ok(space) => take(space),
+                Err(e) => store.fail(e),
+            }
+            if uploading.is_alive() {
+                uploading.set(false);
+            }
+        });
+    };
+    let remove = move |_| {
+        spawn_local(async move {
+            match api::delete::<Space>("/api/space/icon").await {
+                Ok(space) => take(space),
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    view! {
+        div {
+            span(class="label") { "Icon" }
+            div(class="flex items-center gap-2") {
+                (crate::ui::workspace_icon(store, "h-20 w-20", "h-10 w-10"))
+                div(class="flex flex-wrap gap-1") {
+                    input(r#ref=picker, r#type="file", accept="image/png,image/jpeg,image/gif,image/webp,image/*", class="hidden", on:change=on_picture)
+                    button(r#type="button", class="btn btn-glass", disabled=move || uploading.get(), on:click=move |_| {
+                        if let Some(input) = picker.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) { input.click(); }
+                    }) {
+                        (icon("camera-add", "h-[18px] w-[18px]"))
+                        (if uploading.get() { "Uploading…" } else if has_icon.get() { "Change the icon" } else { "Add an icon" })
+                    }
+                    (if has_icon.get() {
+                        view! { button(r#type="button", class="btn btn-danger", on:click=remove) { "Remove" } }
+                    } else {
+                        view! {}
+                    })
+                }
+            }
+            p(class="hint") { "Shown at the top of everyone's sidebar. A picture is cropped to a square; without one, Polybius's own icon shows." }
+        }
+    }
+}
+
 fn space_card(store: Store) -> View {
     let name = create_signal(store.space.with_untracked(|s| s.name.clone()));
     let invite_link = create_signal(None::<String>);
@@ -561,6 +615,7 @@ fn space_card(store: Store) -> View {
         });
     };
     let content = view! {
+        (space_icon(store))
         form(class="flex items-end gap-1", on:submit=rename) {
             label(class="block min-w-0 flex-1") {
                 span(class="label") { "Name" }

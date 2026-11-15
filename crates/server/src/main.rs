@@ -222,6 +222,10 @@ fn api() -> Router<AppState> {
         .route("/push/test", post(push::test))
         .route("/workspace", get(chat::workspace))
         .route("/space", patch(space::edit))
+        .route(
+            "/space/icon",
+            get(space::icon).put(space::set_icon).delete(space::remove_icon).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
         .route("/channels", post(chat::create_channel))
         .route("/channels/{id}", patch(chat::edit_channel))
         .route("/channels/{id}/members", post(chat::invite_member))
