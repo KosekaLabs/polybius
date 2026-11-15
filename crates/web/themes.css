@@ -112,11 +112,17 @@
 	--focus-rim: color-mix(in srgb, var(--warm-border) 85%, rgb(var(--text)));
 }
 
-/* A new theme cross-fades in (appearance.rs starts the view transition). */
+/* A new theme cross-fades in (appearance.rs starts the view transition); so does another view, quicker (ui.rs,
+   `cross_fade`, which marks the root meanwhile). */
 ::view-transition-old(root),
 ::view-transition-new(root) {
 	animation-duration: var(--theme-change);
 	animation-timing-function: var(--ease-soft);
+}
+
+:root[data-switching]::view-transition-old(root),
+:root[data-switching]::view-transition-new(root) {
+	animation-duration: var(--mid);
 }
 
 /* ------------------------------------------------------------------------------------------------------------------
