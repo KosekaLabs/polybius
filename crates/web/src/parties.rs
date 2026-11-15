@@ -1,15 +1,13 @@
 //! The parties: everyone in the workspace, person or agent, each with a role (`admin`, `agent` or `member`) shown in a
-//! small tag beside their name. The sidebar lists them, oneself first (one's notes to self), each opening one's direct
-//! conversation with them (as does the + beside them, from a search), with what each
-//! is doing wherever it happens (never where): a person typing, recording or attaching a file, and online, away or last
-//! seen; an agent thinking, its step where one may see it, its subagents running, and Stop for whoever may stop its
-//! work. In a conversation, what people do there shows above one's editable bubble, unless their live draft shows it;
-//! an agent's thinking never does.
+//! small tag. The sidebar lists everyone but oneself (one's own element, at its bottom, opens one's notes to self), each
+//! opening one's direct conversation with them (as does the + beside them, from a search). Under each name, their tag
+//! and what they are doing wherever it happens (never where): a person typing, recording or attaching a file, else
+//! online, away or last seen; an agent thinking or using tools, with how many of its subagents run. For the admin, an
+//! agent at work has Stop inside its entry. In a conversation, what people do there shows above one's editable bubble,
+//! unless their live draft shows it; an agent's work never does.
 
 use gloo_timers::callback::Interval;
-use polybius_protocol::{
-    Activity, AgentJob, Channel, ChannelKind, Event, Id, NewDirect, PartyStatus, Presence, Role, StopAgent,
-};
+use polybius_protocol::{Activity, Channel, ChannelKind, Event, Id, NewDirect, PartyStatus, Presence, Role, StopAgent};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -113,28 +111,35 @@ fn doing(activity: Activity) -> &'static str {
     }
 }
 
-/// The line under a party's name in the sidebar, if they are doing anything: what a person (or, later, an agent writing
-/// through a draft) is doing, else an agent's work: its step when one may see it (else that it thinks), and how many of
-/// its subagents run.
-pub fn status_line(status: Option<&PartyStatus>, step: Option<&str>) -> Option<String> {
+/// What an agent is doing, in a word or two: using tools while a tool use of its own is under way, else thinking while
+/// a turn of its runs. None while it rests, or while only its subagents work (their count shows apart).
+pub fn agent_state(status: Option<&PartyStatus>) -> Option<&'static str> {
     let status = status?;
-    if let Some(activity) = status.activity {
+    if status.tools {
+        Some("Using tools")
+    } else if status.thinking {
+        Some("Thinking")
+    } else {
+        None
+    }
+}
+
+/// The words under a party's name in the sidebar, beside their tag: what they are doing (a person typing, or an agent
+/// writing through a draft), else an agent's state or a person's presence. None for an agent at rest.
+pub fn line_under_name(status: Option<&PartyStatus>, agent: bool, now: f64) -> Option<String> {
+    if let Some(activity) = status.and_then(|s| s.activity) {
         let mut words = doing(activity).to_owned();
         if let Some(first) = words.get_mut(..1) {
             first.make_ascii_uppercase();
         }
         return Some(format!("{words}…"));
     }
-    let mut parts = Vec::new();
-    if status.thinking {
-        parts.push(step.filter(|s| !s.is_empty()).map_or_else(|| "Thinking".to_owned(), str::to_owned));
-    }
-    match status.subagents {
-        0 => {}
-        1 => parts.push("1 subagent".to_owned()),
-        n => parts.push(format!("{n} subagents")),
-    }
-    (!parts.is_empty()).then(|| parts.join(" · "))
+    if agent { agent_state(status).map(str::to_owned) } else { Some(presence_words(status, now)) }
+}
+
+/// How many subagents run, said in full for a tooltip and a screen reader.
+fn subagents_words(count: u32) -> String {
+    if count == 1 { "1 subagent at work".to_owned() } else { format!("{count} subagents at work") }
 }
 
 /// What people are doing in a place, in words: `Amon is typing…`, `Amon and Kai are typing…`, `Ada is recording…`.
@@ -162,8 +167,8 @@ pub fn describe(people: &[(String, Activity)]) -> Option<String> {
     (!phrases.is_empty()).then(|| phrases.join(" · "))
 }
 
-/// One's direct conversation with someone, once there is one.
-fn direct_with(store: Store, user_id: Id) -> Option<Id> {
+/// One's direct conversation with someone, once there is one (with oneself: one's notes to self).
+pub fn direct_with(store: Store, user_id: Id) -> Option<Id> {
     let me = store.me_id();
     store.channels.with(|cs| {
         cs.iter()
@@ -176,8 +181,8 @@ fn direct_with(store: Store, user_id: Id) -> Option<Id> {
     })
 }
 
-/// Opens one's direct conversation with someone, starting it if there is none yet.
-fn open_direct(store: Store, user_id: Id) {
+/// Opens one's direct conversation with someone (with oneself: one's notes to self), starting it if there is none yet.
+pub fn open_direct(store: Store, user_id: Id) {
     if let Some(id) = direct_with(store, user_id) {
         store.open(id);
         return;
@@ -193,19 +198,21 @@ fn open_direct(store: Store, user_id: Id) {
     });
 }
 
-/// Stop, for the agent's pieces of work that `which` picks, among those the person may stop (the ones they asked for;
-/// every one, for the admin): an icon (`compact`), or the word. None while there is nothing to stop.
-pub fn stop_control(store: Store, which: impl Fn(&AgentJob) -> bool + Copy + 'static, compact: bool) -> View {
-    let targets = create_selector(move || {
-        let me = store.me_id();
-        let admin = store.is_admin();
-        store.jobs.with(|jobs| {
-            jobs.iter()
-                .filter(|j| which(j) && (admin || j.asker_id == me))
-                .map(|j| (j.id, j.channel_id, j.thread_root))
-                .collect::<Vec<_>>()
-        })
-    });
+/// The pieces of work of an agent's that the admin may stop from its entry: every one under way where the admin is.
+/// Always none for anyone else, as the server allows only the admin to stop the agent's work.
+fn stop_targets(store: Store, agent: Id) -> ReadSignal<Vec<(u64, Id, Option<Id>)>> {
+    create_selector(move || {
+        if !store.is_admin() {
+            return Vec::new();
+        }
+        store
+            .jobs
+            .with(|jobs| jobs.iter().filter(|j| j.user_id == agent).map(|j| (j.id, j.channel_id, j.thread_root)).collect())
+    })
+}
+
+/// Stop, inside an agent's entry on its right edge, while there is work to stop: a red square in a circle.
+fn stop_button(store: Store, targets: ReadSignal<Vec<(u64, Id, Option<Id>)>>) -> View {
     // Once pressed, it stays pressed until the work it stopped has ended.
     let stopping = create_signal(false);
     create_effect(move || {
@@ -242,118 +249,85 @@ pub fn stop_control(store: Store, which: impl Fn(&AgentJob) -> bool + Copy + 'st
     view! {
         (if targets.with(Vec::is_empty) {
             view! {}
-        } else if compact {
+        } else {
             view! {
                 button(
                     r#type="button",
-                    class="btn btn-icon btn-small btn-danger shrink-0",
+                    class="btn btn-icon btn-danger side-action",
                     aria-label="Stop the agent's work",
                     title=if stopping.get() { "Stopping" } else { "Stop the agent's work" },
                     disabled=stopping.get(),
                     on:click=stop,
                 ) { (icon("bold/stop", "h-4 w-4")) }
             }
-        } else {
-            view! {
-                button(
-                    r#type="button",
-                    class="btn btn-small btn-danger shrink-0",
-                    aria-label="Stop the agent's work here",
-                    title="Stop the agent's work here",
-                    disabled=stopping.get(),
-                    on:click=stop,
-                ) {
-                    (icon("bold/stop", "h-4 w-4"))
-                    span(class="hidden sm:inline") { (if stopping.get() { "Stopping" } else { "Stop" }) }
-                }
-            }
         })
     }
 }
 
-/// What the agent's work one may see says while it waits for another piece of work to finish.
-const WAITING: &str = "Waiting for another job to finish";
-
-/// A party in the sidebar: their picture (with a dot when a person is here), their name and role, what they are doing,
-/// a drop when their conversation with one has something new, and for an agent at work, Stop. Oneself is marked "you",
-/// and opens one's notes to self.
+/// A party in the sidebar: their picture (with a dot when a person is here), their name, and under it their role and
+/// what they are doing (for an agent, how many of its subagents run too), a drop when their conversation with one has
+/// something new, and for the admin, Stop inside an agent's entry while it works.
 fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
     let direct = create_selector(move || direct_with(store, user_id));
     let name = create_selector(move || store.user(user_id).map(|u| u.display_name).unwrap_or_default());
     let agent = store.user(user_id).is_some_and(|u| u.is_agent);
-    let myself = user_id == store.me_id();
-    // The step shown is that of the agent's work one may see: one that works, else one that waits its turn.
-    let step = create_selector(move || {
-        store.jobs.with(|jobs| {
-            let mine = |j: &&AgentJob| j.user_id == user_id;
-            match jobs.iter().filter(mine).find(|j| !j.waiting) {
-                Some(working) => Some(working.step.clone()),
-                None => jobs.iter().any(|j| mine(&j)).then(|| WAITING.to_owned()),
-            }
-        })
-    });
     let line = create_selector(move || {
-        if myself {
-            return Some("Notes to self".to_owned());
-        }
-        let step = step.get_clone();
-        let line = store.statuses.with(|all| status_line(all.get(&user_id), step.as_deref()));
-        line.or_else(|| step.filter(|s| s == WAITING))
+        let at = now.get();
+        store.statuses.with(|all| line_under_name(all.get(&user_id), agent, at))
     });
-    let tip = move || {
-        if myself {
-            "Your notes to self".to_owned()
-        } else if agent {
-            let step = step.get_clone().filter(|s| !s.is_empty());
-            let thinking = store.statuses.with(|all| all.get(&user_id).is_some_and(|s| s.thinking));
-            match (thinking, step) {
-                (true, Some(step)) => format!("Thinking: {step}"),
-                (true, None) => "Thinking".to_owned(),
-                _ => "Agent".to_owned(),
-            }
-        } else {
-            let at = now.get();
-            store.statuses.with(|all| presence_words(all.get(&user_id), at))
-        }
-    };
+    // (Only an agent has subagents.)
+    let subagents = create_selector(move || store.statuses.with(|all| all.get(&user_id).map_or(0, |s| s.subagents)));
+    let targets = if agent { stop_targets(store, user_id) } else { *create_signal(Vec::new()) };
     let active = move || direct.get().is_some_and(|id| store.current.get() == Some(id) && store.screen.get() == Screen::Chat);
     let unread =
         move || direct.get().is_some_and(|id| store.unread.with(|u| u.contains(&id)) && store.current.get() != Some(id));
-    let class = move || match (active(), unread()) {
-        (true, _) => "row-pill party-row active",
-        (false, true) => "row-pill party-row unread",
-        (false, false) => "row-pill party-row",
+    let class = move || {
+        let state = match (active(), unread()) {
+            (true, _) => " active",
+            (false, true) => " unread",
+            (false, false) => "",
+        };
+        let room = if targets.with(Vec::is_empty) { "" } else { " has-action" };
+        format!("row-pill side-row{state}{room}")
     };
-    let picture = face(store, user_id, "h-6 w-6 text-[10px]");
-    let tag = if myself {
-        view! { span(class="role-tag") { "you" } }
-    } else {
-        role_tag_of(store, user_id)
-    };
+    let picture = face(store, user_id, "h-9 w-9 text-xs");
+    let tag = role_tag_of(store, user_id);
     let stop = if agent {
-        stop_control(store, move |j| j.user_id == user_id, true)
+        stop_button(store, targets)
     } else {
         view! {}
     };
     view! {
-        div(class="flex items-center gap-1/3") {
+        div(class="side-entry") {
             button(
                 r#type="button",
                 class=class,
-                title=tip,
                 aria-current=move || if active() { "page" } else { "false" },
                 on:click=move |_| open_direct(store, user_id),
             ) {
                 (picture)
                 span(class="min-w-0 flex-1 leading-tight") {
-                    span(class="flex min-w-0 items-center gap-1/2") {
-                        span(class="truncate") { (name.get_clone()) }
+                    span(class="block truncate") { (name.get_clone()) }
+                    span(class="side-line") {
                         (tag)
+                        (match line.get_clone() {
+                            Some(text) => view! { span(class="truncate") { (text) } },
+                            None => view! {},
+                        })
+                        (match subagents.get() {
+                            0 => view! {},
+                            n => {
+                                let title = subagents_words(n);
+                                let label = title.clone();
+                                view! {
+                                    span(class="side-count", title=title, aria-label=label) {
+                                        (icon("stars-minimalistic", "h-3 w-3"))
+                                        (n.to_string())
+                                    }
+                                }
+                            }
+                        })
                     }
-                    (match line.get_clone() {
-                        Some(text) => view! { span(class="party-line") { (text) } },
-                        None => view! {},
-                    })
                 }
                 (if unread() { view! { span(class="dot") } } else { view! {} })
             }
@@ -362,38 +336,32 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
     }
 }
 
-/// The sidebar's parties: oneself first, then the agents, then the people by name; and a + to start a conversation
-/// from a search.
+/// The sidebar's parties, everyone but oneself: the agents first, then the people by name; and a + to start a
+/// conversation from a search.
 pub fn parties_section(store: Store) -> View {
     let now = clock();
     let parties = create_selector(move || {
         let me = store.me_id();
-        let mut list: Vec<(u8, String, Id)> = store.users.with(|us| {
-            us.iter()
-                .map(|u| (if u.id == me { 0 } else { 1 + u8::from(!u.is_agent) }, u.display_name.to_lowercase(), u.id))
-                .collect()
-        });
+        let mut list: Vec<(bool, String, Id)> = store
+            .users
+            .with(|us| us.iter().filter(|u| u.id != me).map(|u| (!u.is_agent, u.display_name.to_lowercase(), u.id)).collect());
         list.sort();
         list.into_iter().map(|(_, _, id)| id).collect::<Vec<_>>()
     });
-    let alone = create_selector(move || {
-        let me = store.me_id();
-        store.users.with(|us| us.iter().all(|u| u.id == me))
-    });
     view! {
-        div(class="flex items-center justify-between pt-2 pb-1/2") {
+        div(class="side-heading pt-2") {
             span(class="section-label") { "Parties" }
             button(
                 r#type="button",
-                class="btn btn-icon btn-small",
+                class="btn btn-icon side-add",
                 aria-label="New conversation",
                 title="New conversation",
                 on:click=move |_| store.dialog.set(Some(Dialog::NewDirect)),
-            ) { (icon("add-circle", "h-[18px] w-[18px]")) }
+            ) { (icon("add-circle", "h-5 w-5")) }
         }
         div(class="space-y-1/5") {
             Keyed(list=parties, view=move |id| party_row(store, id, now), key=|id| *id)
-            (if alone.get() {
+            (if parties.with(Vec::is_empty) {
                 view! { p(class="px-1 py-1 text-xs text-faint") { "No one else yet: the admin invites people in." } }
             } else {
                 view! {}
@@ -504,19 +472,37 @@ mod tests {
 
     #[test]
     fn lines_under_names() {
+        // What someone does comes first, for a person or an agent writing through a draft.
         let typing = PartyStatus { activity: Some(Activity::Typing), ..PartyStatus::default() };
-        assert_eq!(status_line(Some(&typing), None).as_deref(), Some("Typing…"));
+        assert_eq!(line_under_name(Some(&typing), false, 0.0).as_deref(), Some("Typing…"));
         let attaching = PartyStatus { activity: Some(Activity::Attaching), ..PartyStatus::default() };
-        assert_eq!(status_line(Some(&attaching), None).as_deref(), Some("Attaching a file…"));
+        assert_eq!(line_under_name(Some(&attaching), false, 0.0).as_deref(), Some("Attaching a file…"));
+        let drafting = PartyStatus { activity: Some(Activity::Typing), thinking: true, ..PartyStatus::default() };
+        assert_eq!(line_under_name(Some(&drafting), true, 0.0).as_deref(), Some("Typing…"));
+        // Else a person's presence.
+        let away = PartyStatus { presence: Presence::Away, ..PartyStatus::default() };
+        assert_eq!(line_under_name(Some(&away), false, 0.0).as_deref(), Some("Away"));
+        assert_eq!(line_under_name(None, false, 0.0).as_deref(), Some("Offline"));
+        // Else an agent's state, and nothing while it rests.
         let thinking = PartyStatus { thinking: true, ..PartyStatus::default() };
-        assert_eq!(status_line(Some(&thinking), None).as_deref(), Some("Thinking"));
-        assert_eq!(status_line(Some(&thinking), Some("Running cargo test")).as_deref(), Some("Running cargo test"));
-        let both = PartyStatus { thinking: true, subagents: 2, ..PartyStatus::default() };
-        assert_eq!(status_line(Some(&both), Some("")).as_deref(), Some("Thinking · 2 subagents"));
-        let tasks = PartyStatus { subagents: 1, ..PartyStatus::default() };
-        assert_eq!(status_line(Some(&tasks), Some("Reading a file")).as_deref(), Some("1 subagent"));
-        assert_eq!(status_line(Some(&PartyStatus::default()), None), None);
-        assert_eq!(status_line(None, None), None);
+        assert_eq!(line_under_name(Some(&thinking), true, 0.0).as_deref(), Some("Thinking"));
+        assert_eq!(line_under_name(Some(&PartyStatus::default()), true, 0.0), None);
+        assert_eq!(line_under_name(None, true, 0.0), None);
+    }
+
+    #[test]
+    fn an_agent_thinks_or_uses_tools() {
+        let thinking = PartyStatus { thinking: true, ..PartyStatus::default() };
+        assert_eq!(agent_state(Some(&thinking)), Some("Thinking"));
+        let tools = PartyStatus { thinking: true, tools: true, ..PartyStatus::default() };
+        assert_eq!(agent_state(Some(&tools)), Some("Using tools"));
+        // Its subagents alone at work leave it at rest: their count shows apart.
+        let tasks = PartyStatus { subagents: 2, ..PartyStatus::default() };
+        assert_eq!(agent_state(Some(&tasks)), None);
+        assert_eq!(agent_state(Some(&PartyStatus::default())), None);
+        assert_eq!(agent_state(None), None);
+        assert_eq!(subagents_words(1), "1 subagent at work");
+        assert_eq!(subagents_words(3), "3 subagents at work");
     }
 
     #[test]

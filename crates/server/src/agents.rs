@@ -548,7 +548,7 @@ async fn carry(state: &AppState, config: &Agent, agent: &User, channel: Channel,
     let unable = crate::work::unable(state, config).await;
     let worked = match &unable {
         None => {
-            // Its members see how the work goes, and the one who asked (or an admin) may stop it.
+            // Its members see how the work goes, and the admin may stop it.
             let job = crate::jobs::Job::begin(state, &channel, place, agent.id, message.author_id);
             if crate::resident::enabled() {
                 match crate::work::resident_work(state, config, agent, &channel, &message, job, again).await {
