@@ -13,12 +13,14 @@
 //! One deploy at a time. Its log is `deploy.log` in the workspace's folder; what a restart is for, and the commit of the
 //! version kept for a rollback, are in `deploy.json` beside it.
 //!
-//! A restart (a deploy's, or a rollback's) waits for the agent to reach a safe point first (see `work::safe_point`): no
-//! new piece of work starts meanwhile (what is asked of the agent waits, kept, and runs again once the server is back),
-//! and the work under way finishes and comes in as usual, 10 minutes at most. Then the sessions still at work are told
-//! the restart comes in 2 minutes, to commit what is done and say where they stand; past those, they are stopped, their
-//! commits come onto the main branch, what they left uncommitted onto a branch of its own, and what they were asked
-//! runs again after the restart. The deploy's state says what it waits for.
+//! A restart (a deploy's, or a rollback's) waits for the agent to reach a safe point first (see `work::safe_point`). The
+//! wait holds only the restart, never the conversations: what is asked of the agent meanwhile is answered as usual. The
+//! sessions at work are told once that a restart waits, to finish or commit what is under way and start nothing long,
+//! and the work under way finishes and comes in as usual, 10 minutes at most. Then nothing new starts (what is asked
+//! waits, kept, and runs again once the server is back), and the sessions still at work are told the restart comes in 2
+//! minutes, to commit what is done and say where they stand; past those, they are stopped, their commits come onto the
+//! main branch, what they left uncommitted onto a branch of its own, and what they were asked runs again after the
+//! restart. The conversation the deploy was asked in hears once that it waits, and the deploy's state says for what.
 //!
 //! Who deploys: the admin, and the parties the admin lets (`may_deploy`, members or agents). The agent deploys only for
 //! someone who may deploy too, and the channel hears for whom ("Deploying abc1234, asked by Ada…"). Only the admin
@@ -224,11 +226,15 @@ fn conversations(count: usize) -> String {
     if count == 1 { "1 conversation".to_owned() } else { format!("{count} conversations") }
 }
 
-/// How a restart waits for the agent.
-fn agent_wait() -> crate::work::Wait {
+/// How a restart waits for the agent (`what`: "deploy" or "rollback", as the sessions are told).
+fn agent_wait(what: &str) -> crate::work::Wait {
     let minutes = LAST_CALL.as_secs() / 60;
     crate::work::Wait {
         cap: AGENT_WAIT,
+        note: format!(
+            "A {what} is waiting to restart Polybius: finish or commit what is under way, then end your turn; don't start \
+             long work until the restart."
+        ),
         last_call: LAST_CALL,
         notice: format!("Polybius restarts in {minutes} minutes: commit what is done now, and say where you are."),
         closing: CLOSING,
@@ -251,6 +257,25 @@ fn waiting(stage: crate::work::Waiting) {
     };
     tracing::info!("{now}");
     set_step(&now);
+}
+
+/// What hears how a restart's wait goes: the deploy's state and log, and, once, the conversation the restart was asked
+/// in (`channel`, as `by`), which hears that it waits: "Deploy ready: waiting for the agent to finish (2
+/// conversations)…" (`what`: "Deploy" or "Rollback").
+fn watcher(state: &AppState, channel: Option<Id>, by: Id, what: &'static str) -> impl FnMut(crate::work::Waiting) + use<> {
+    let state = state.clone();
+    let mut said = false;
+    move |stage| {
+        waiting(stage);
+        if let crate::work::Waiting::Working(count) = stage
+            && !said
+        {
+            said = true;
+            let body = format!("{what} ready: waiting for the agent to finish ({})…", conversations(count));
+            let state = state.clone();
+            tokio::spawn(async move { say(&state, channel, by, &body).await });
+        }
+    }
 }
 
 /// The server's binary, as it was started: once a deploy renames it, the system names it by its new name, so it is
@@ -509,7 +534,7 @@ async fn run(state: &AppState, who: &User, asker: Option<Id>, ready: Ready, star
     }
     note(&log, &format!("Installed {} and {}: restarting.", installed.exe.display(), installed.web.display()));
     step(commit, "Restarting", started_at);
-    let problem = restart(state).await;
+    let problem = restart(state, Some(ready.channel.id), who.id, "Deploy").await;
     // Still here: the new version could not be started, and the one that runs stays.
     installed.undo();
     let _ = write_record(&state.data, &before);
@@ -765,9 +790,11 @@ fn install(binary: &Path, site: &Path) -> std::io::Result<Installed> {
 
 /// Restarts the server into the binary now in its place: once the agent is at a safe point (see the top), the drafts
 /// committed and nothing being written, the process is replaced by the new program, with the same arguments and
-/// environment. Answers only if it could not.
-async fn restart(state: &AppState) -> String {
-    restart_with(state, &agent_wait(), waiting, replace_process).await
+/// environment. The conversation `channel` hears once, as `by`, that the restart (`what`: "Deploy" or "Rollback") waits
+/// for the agent. Answers only if it could not.
+async fn restart(state: &AppState, channel: Option<Id>, by: Id, what: &'static str) -> String {
+    let wait = agent_wait(&what.to_lowercase());
+    restart_with(state, &wait, watcher(state, channel, by, what), replace_process).await
 }
 
 /// `restart`, waiting for the agent as `wait` says (`told` hears how it goes), and replacing the process with `exec`.
@@ -856,7 +883,7 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>
         let problem = match swapped.and_then(|()| write_record(&state.data, &restart_for)) {
             Ok(()) => {
                 set_phase(DeployState::Running { commit: commit.clone(), step: "Restarting".into(), started_at });
-                let problem = restart(&state).await;
+                let problem = restart(&state, channel, who.id, "Rollback").await;
                 // Still here: what ran stays.
                 let _ = exchange(&exe);
                 if std::fs::symlink_metadata(beside(&web, ".old")).is_ok() {
@@ -1387,10 +1414,10 @@ pub(crate) mod tests {
             },
         )
         .await;
-        // It restarted only once the session had finished its work and closed, nothing new starting meanwhile.
+        // It restarted only once the session had finished its work (told once that a restart waits) and closed.
         assert_eq!(problem, "no restart in a test");
         let (answers, live, paused) = at_restart.unwrap();
-        assert_eq!(answers, ["Started it.", "It finished."]);
+        assert_eq!(answers, ["Started it.", "It finished.", "Noted."]);
         assert!(!live && paused);
         assert_eq!(told.first(), Some(&crate::work::Waiting::Working(1)));
         assert_eq!(told.last(), Some(&crate::work::Waiting::Closing));
@@ -1400,5 +1427,45 @@ pub(crate) mod tests {
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
         let _ = std::fs::remove_dir_all(folder("restart"));
+    }
+
+    #[tokio::test]
+    async fn the_conversation_hears_once_that_the_deploy_waits() {
+        use crate::work::Waiting;
+        let (state, data, users) = people("waits").await;
+        state
+            .db
+            .conn()
+            .await
+            .execute("INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', 'polybius', 1, 0)", ())
+            .await
+            .unwrap();
+        let channel = crate::chat::all_channels(&state.db).await.unwrap()[0].id;
+        let mut told = watcher(&state, Some(channel), users[0].id, "Deploy");
+        for stage in [Waiting::Working(2), Waiting::Working(1), Waiting::Working(3), Waiting::LastCall(1), Waiting::Closing] {
+            told(stage);
+        }
+        let said = || async {
+            let conn = state.db.conn().await;
+            let mut rows = conn.query("SELECT body FROM messages WHERE channel_id = ?1", [channel]).await.unwrap();
+            let mut said = Vec::new();
+            while let Some(row) = rows.next().await.unwrap() {
+                said.push(row.get::<String>(0).unwrap());
+            }
+            said
+        };
+        let mut heard = Vec::new();
+        for _ in 0..50 {
+            heard = said().await;
+            if !heard.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(heard, ["Deploy ready: waiting for the agent to finish (2 conversations)…"]);
+        assert_eq!(said().await, heard, "said once, not again");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 }
