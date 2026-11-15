@@ -215,7 +215,8 @@ mod tests {
             // Its ball in the settings, in both modes.
             let ball = format!(".swatch[data-palette=\"{}\"]", theme.id());
             assert!(blocks.contains_key(&ball), "no ball for {}", theme.id());
-            assert!(blocks.contains_key(&format!(":root[data-mode=\"dark\"] {ball}")), "no dark ball for {}", theme.id());
+            let dark = format!(":root[data-mode=\"dark\"] {ball}:not([data-shown=\"light\"]), {ball}[data-shown=\"dark\"]");
+            assert!(blocks.contains_key(&dark), "no dark ball for {}", theme.id());
         }
     }
 
