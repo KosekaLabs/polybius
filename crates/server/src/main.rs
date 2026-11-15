@@ -231,6 +231,13 @@ fn api() -> Router<AppState> {
         .route("/channels/{id}/members", post(chat::invite_member))
         .route("/channels/{id}/members/{user_id}", delete(chat::remove_member))
         .route("/channels/{id}/managers/{user_id}", put(chat::grant_manager).delete(chat::revoke_manager))
+        .route(
+            "/channels/{id}/picture",
+            get(chat::picture)
+                .put(chat::set_picture)
+                .delete(chat::remove_picture)
+                .layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
         .route("/channels/{id}/repository", get(repos::view))
         .route("/channels/{id}/repository/import", post(repos::import))
         .route("/channels/{id}/repository/tree", get(repos::tree))

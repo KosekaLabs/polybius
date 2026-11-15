@@ -1138,6 +1138,7 @@ mod tests {
             created_by: 1,
             repository: None,
             managers: Vec::new(),
+            picture: None,
         }
     }
 

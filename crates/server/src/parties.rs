@@ -33,6 +33,7 @@ pub async fn list(State(state): State<AppState>, CurrentUser(me): CurrentUser) -
                     id: c.id,
                     name: c.shown_name().to_owned(),
                     icon: c.icon.clone(),
+                    picture: c.picture,
                     manages: c.managers.contains(&user.id),
                 })
                 .collect(),
