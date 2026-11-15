@@ -224,8 +224,9 @@ pub fn Sidebar() -> View {
 
     // The list scrolls under the header and the footer, through their blur gradients.
     view! {
-        // The workspace's icon lines up with the pictures and badges of the rows below: the same inset, the same size.
-        div(class="pane-bar top flex items-center gap-1 px-1 pt-2 pb-1", data-size-var="--bar-top") {
+        // The workspace's icon lines up with the pictures and badges of the rows below: the same inset, the same size;
+        // it sits in the top corner as one's own picture sits in the bottom one (`.pane-head`, `.side-foot`).
+        div(class="pane-bar top pane-head flex items-center gap-1 px-1 pb-1", data-size-var="--bar-top") {
             (crate::ui::workspace_icon(store, "ml-1/2 h-9 w-9", "h-5 w-5"))
             div(class="min-w-0 flex-1") {
                 p(class="truncate text-[15px] font-semibold tracking-tight") { (space_name.get_clone()) }
@@ -858,8 +859,8 @@ fn conversation_header(store: Store) -> View {
         })
     });
     view! {
-        header(class="absolute inset-x-0 top-0 z-30 px-[var(--space)] pt-[calc(var(--space)+env(safe-area-inset-top))] pb-1/3", data-size-var="--header-height") {
-            div(class="mx-auto flex h-12 w-full max-w-[60rem] items-center gap-1 pl-1/3") {
+        header(class="main-head absolute inset-x-0 top-0 z-30 px-[var(--space)] pb-1/3", data-size-var="--header-height") {
+            div(class="mx-auto flex h-[var(--entry-height)] w-full max-w-[60rem] items-center gap-1 pl-1/3") {
                 (crate::app::menu_button(store))
                 (match shown.get_clone() {
                     Some((id, kind, title, topic, channel_icon, (has_folder, has_code), members, other)) => {
@@ -1177,7 +1178,7 @@ pub fn ThreadPanel() -> View {
             view! {
                 aside(class=move || if leaving.get() { "thread-pane glass pane layered leaving" } else { "thread-pane glass pane layered" }) {
                     // The replies scroll under the header, through its blur, and under the composer, through its own.
-                    div(class="pane-bar top flex items-center gap-1 px-2 pt-1 pb-1", data-size-var="--bar-top") {
+                    div(class="pane-bar top pane-head flex items-center gap-1 px-2 pb-1", data-size-var="--bar-top") {
                         div(class="min-w-0 flex-1 pl-1/3") {
                             h2(class="text-[15px] font-semibold tracking-tight") { "Thread" }
                             p(class="truncate text-xs text-muted") { (place) }
