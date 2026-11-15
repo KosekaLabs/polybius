@@ -1,10 +1,11 @@
 //! A party's profile, in a glass dialog over the app (from the button on their sidebar entry, a long press on it, or
 //! their direct conversation's header): their picture, name, role, handle, bio and GitHub account; then, for all the
 //! projects one shares with them or for one of them, the commits that count as theirs over the last 53 weeks (a
-//! calendar, as GitHub draws one) and the time they spent in Polybius (as a phone's screen time): the hours of each of
-//! the last 7 days, the hours of the day they are usually here over the last 30, and for a person, how much of it was
-//! on a phone and how much on a computer. The server says only what one shares with them; times are in one's own time
-//! zone.
+//! calendar, as GitHub draws one); and the time they spent in Polybius (as a phone's screen time), over a period of its
+//! own filter (all time, a year, a quarter, a month or a week, each with arrows to the one before and after): its total
+//! and daily average, its bars (by day, week or month), the hours of the day they are usually here, and for a person,
+//! how much of it was on a phone and how much on a computer. The server says only what one shares with them; times are
+//! in one's own time zone.
 //!
 //! The charts draw with the theme's tokens only: the calendar's steps go from the surface to the strong accent (one
 //! hue, light to dark, or dark to light in a dark mode), the bars are the accent, and a phone's share is the accent on a
@@ -12,7 +13,7 @@
 
 use std::collections::HashMap;
 
-use polybius_protocol::{Id, PartyProfile, Timestamp};
+use polybius_protocol::{Id, PartyProfile, TimeConnected, Timestamp};
 use sycamore::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -22,7 +23,7 @@ use crate::{
     menu::{Choice, Look, menu},
     parties::{face, role_tag},
     store::Store,
-    ui::icon,
+    ui::{Segment, icon},
 };
 
 /// A day, in milliseconds.
@@ -32,6 +33,8 @@ pub const WEEKS: i64 = 53;
 
 const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const MONTH_NAMES: [&str; 12] =
+    ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 
 /// The day a moment falls on where the person is: days since 1 January 1970 there. `offset` is the time zone's offset
 /// then, in minutes behind UTC (as browsers give it: -60 for an hour ahead).
@@ -156,30 +159,195 @@ pub fn heat_level(count: u32, scale: u32) -> u8 {
     u8::try_from(level).unwrap_or(4)
 }
 
-/// The seconds of each of the last 7 days, where the person is: the oldest first, today last.
-pub fn seconds_by_day(quarters: &[(Timestamp, u32)], today: i64, offset: impl Fn(Timestamp) -> i64) -> [u64; 7] {
-    let mut days = [0; 7];
-    for (at, seconds) in quarters {
-        let back = today - local_day(*at, offset(*at));
-        if let Ok(back) = usize::try_from(back)
-            && back < 7
-        {
-            days[6 - back] += u64::from(*seconds);
-        }
-    }
-    days
+/// A period time connected is shown for, as its filter offers them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Period {
+    All,
+    Year,
+    Quarter,
+    Month,
+    Week,
 }
 
-/// The seconds in each hour of the day (where the person is), over the 30 days up to today.
-pub fn seconds_by_hour(quarters: &[(Timestamp, u32)], today: i64, offset: impl Fn(Timestamp) -> i64) -> [u64; 24] {
-    let mut hours = [0; 24];
-    for (at, seconds) in quarters {
-        let offset = offset(*at);
-        if (0..30).contains(&(today - local_day(*at, offset))) {
-            hours[local_hour(*at, offset)] += u64::from(*seconds);
+impl Period {
+    pub const ALL: [Self; 5] = [Self::All, Self::Year, Self::Quarter, Self::Month, Self::Week];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::All => "All time",
+            Self::Year => "Year",
+            Self::Quarter => "Quarter",
+            Self::Month => "Month",
+            Self::Week => "Week",
         }
     }
+
+    /// Its name in "previous …" and "next …".
+    fn noun(self) -> &'static str {
+        match self {
+            Self::All => "period",
+            Self::Year => "year",
+            Self::Quarter => "quarter",
+            Self::Month => "month",
+            Self::Week => "week",
+        }
+    }
+}
+
+/// The day of a date: days since 1 January 1970 (Howard Hinnant's algorithm, the inverse of `civil`).
+pub fn days_from_civil(year: i64, month: usize, day: i64) -> i64 {
+    let month = i64::try_from(month).unwrap_or(1);
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let yoe = year - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// The first day of the month `months` after (before, when negative) the month of `year` and `month`.
+fn month_start(year: i64, month: usize, months: i64) -> i64 {
+    let index = year * 12 + i64::try_from(month).unwrap_or(1) - 1 + months;
+    days_from_civil(index.div_euclid(12), usize::try_from(index.rem_euclid(12) + 1).unwrap_or(1), 1)
+}
+
+/// How many days of time connected are kept (the server keeps 400): an "all time" period starts no earlier.
+pub const KEPT_DAYS: i64 = 400;
+
+/// The days of the period `back` periods before the current one (today's): its first day, and the day after its last.
+/// All time runs from the first day with time (`first`, none: today), within what is kept, through today.
+pub fn period_days(period: Period, back: i64, today: i64, first: Option<i64>) -> (i64, i64) {
+    let (year, month, _) = civil(today);
+    match period {
+        Period::All => (first.unwrap_or(today).clamp(today - KEPT_DAYS + 1, today), today + 1),
+        Period::Week => {
+            let monday = today - i64::try_from(weekday(today)).unwrap_or(0) - 7 * back;
+            (monday, monday + 7)
+        }
+        Period::Month => (month_start(year, month, -back), month_start(year, month, 1 - back)),
+        Period::Quarter => {
+            let first_month = (month - 1) / 3 * 3 + 1;
+            (month_start(year, first_month, -3 * back), month_start(year, first_month, 3 - 3 * back))
+        }
+        Period::Year => (days_from_civil(year - back, 1, 1), days_from_civil(year - back + 1, 1, 1)),
+    }
+}
+
+/// A period in words: `9–15 Nov 2026`, `30 Nov – 6 Dec 2026`, `November 2026`, `Q4 2026`, `2026`, `All time`.
+pub fn period_words(period: Period, start: i64, end: i64) -> String {
+    let (year, month, date) = civil(start);
+    match period {
+        Period::All => "All time".to_owned(),
+        Period::Year => year.to_string(),
+        Period::Quarter => format!("Q{} {year}", (month - 1) / 3 + 1),
+        Period::Month => format!("{} {year}", MONTH_NAMES[month - 1]),
+        Period::Week => {
+            let (last_year, last_month, last_date) = civil(end - 1);
+            if (year, month) == (last_year, last_month) {
+                format!("{date}–{last_date} {} {year}", MONTHS[month - 1])
+            } else if year == last_year {
+                format!("{date} {} – {last_date} {} {year}", MONTHS[month - 1], MONTHS[last_month - 1])
+            } else {
+                format!("{date} {} {year} – {last_date} {} {last_year}", MONTHS[month - 1], MONTHS[last_month - 1])
+            }
+        }
+    }
+}
+
+/// A bar of a period's chart: its days (the first, and the day after its last), its name under the axis (often none, so
+/// names do not crowd), and what its tooltip says it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bar {
+    pub start: i64,
+    pub end: i64,
+    pub name: String,
+    pub label: String,
+}
+
+/// The bars of a period from `start` to `end`: a day each for a week or a month, a week each (from Monday, within the
+/// period) for a quarter, a month each for a year or all time.
+pub fn bars(period: Period, start: i64, end: i64, today: i64) -> Vec<Bar> {
+    let mut bars = Vec::new();
+    match period {
+        Period::Week | Period::Month => {
+            for day in start..end {
+                let (_, _, date) = civil(day);
+                let name = match period {
+                    Period::Week => WEEKDAYS[weekday(day)].to_owned(),
+                    _ if matches!(date, 1 | 8 | 15 | 22 | 29) => date.to_string(),
+                    _ => String::new(),
+                };
+                bars.push(Bar { start: day, end: day + 1, name, label: day_words(day, today) });
+            }
+        }
+        Period::Quarter => {
+            let mut day = start;
+            while day < end {
+                let next = (day - i64::try_from(weekday(day)).unwrap_or(0) + 7).min(end);
+                let (_, month, date) = civil(day);
+                // (Each month named at its first week.)
+                let opens = (day..next).find(|d| civil(*d).2 == 1).map(|d| civil(d).1);
+                let name = match opens {
+                    Some(month) => MONTHS[month - 1].to_owned(),
+                    None if day == start => MONTHS[month - 1].to_owned(),
+                    None => String::new(),
+                };
+                let (_, last_month, last_date) = civil(next - 1);
+                let label = if last_month == month {
+                    format!("{date}–{last_date} {}", MONTHS[month - 1])
+                } else {
+                    format!("{date} {} – {last_date} {}", MONTHS[month - 1], MONTHS[last_month - 1])
+                };
+                bars.push(Bar { start: day, end: next, name, label });
+                day = next;
+            }
+        }
+        Period::Year | Period::All => {
+            let (mut year, mut month, _) = civil(start);
+            loop {
+                let first = days_from_civil(year, month, 1);
+                if first >= end {
+                    break;
+                }
+                let next = month_start(year, month, 1);
+                let name = MONTH_NAMES[month - 1].chars().next().map(String::from).unwrap_or_default();
+                let label = format!("{} {year}", MONTH_NAMES[month - 1]);
+                bars.push(Bar { start: first.max(start), end: next.min(end), name, label });
+                (year, month, _) = civil(next);
+            }
+        }
+    }
+    bars
+}
+
+/// The seconds of each bar, from the period's buckets, where the person is (`offset` gives the time zone's offset at
+/// a moment).
+pub fn seconds_by_bar(buckets: &[(Timestamp, u32)], bars: &[Bar], offset: impl Fn(Timestamp) -> i64) -> Vec<u64> {
+    let mut seconds = vec![0; bars.len()];
+    for (at, s) in buckets {
+        let day = local_day(*at, offset(*at));
+        if let Some(i) = bars.iter().position(|b| (b.start..b.end).contains(&day)) {
+            seconds[i] += u64::from(*s);
+        }
+    }
+    seconds
+}
+
+/// The seconds in each hour of the day (where the person is), over the period's buckets.
+pub fn seconds_by_hour(buckets: &[(Timestamp, u32)], offset: impl Fn(Timestamp) -> i64) -> [u64; 24] {
+    let mut hours = [0; 24];
+    for (at, seconds) in buckets {
+        hours[local_hour(*at, offset(*at))] += u64::from(*seconds);
+    }
     hours
+}
+
+/// How many days of a period a daily average divides by: those from its start (or from when recording began, if
+/// later) to its end (or through today, if sooner), one at least.
+pub fn days_counted(start: i64, end: i64, today: i64, since_day: Option<i64>) -> u64 {
+    let from = since_day.map_or(start, |since| start.max(since));
+    u64::try_from((end.min(today + 1) - from).max(1)).unwrap_or(1)
 }
 
 /// A length of time in words: `45 min`, `1 h`, `12 h 30 min` (to the minute, below).
@@ -209,15 +377,6 @@ pub fn time_axis(most: u64) -> (u64, u64) {
     let step = STEPS.iter().copied().find(|step| most <= step * 4).unwrap_or(43_200);
     let top = most.div_ceil(step).max(1) * step;
     (top, step)
-}
-
-/// How many of the last 7 days hold records (the days since recording began, today included): what a daily average
-/// divides by.
-pub fn days_recorded(since_day: Option<i64>, today: i64) -> u64 {
-    match since_day {
-        Some(day) => u64::try_from((today - day + 1).clamp(1, 7)).unwrap_or(7),
-        None => 7,
-    }
 }
 
 /// An axis length in words, for its labels: `30 min`, `2 h`.
@@ -320,16 +479,18 @@ pub fn party_profile(store: Store, id: Id) -> View {
     };
     let agent = store.user(id).is_some_and(|u| u.is_agent);
     let figures = move || match profile.get_clone() {
-        Some(data) => {
-            let calendar = calendar_section(&data, shown_tip, frame);
-            let time = time_section(&data, agent);
-            let footer = footer(store, &data, agent);
-            view! { (calendar) (time) (footer) }
-        }
+        Some(data) => calendar_section(&data, shown_tip, frame),
         None => match problem.get_clone() {
             Some(problem) => view! { p(class="text-sm text-record") { (problem) } },
             None => view! { p(class="text-sm text-faint") { "Loading…" } },
         },
+    };
+    // Time connected has its own filter (a period), so it is built once, apart from the projects' figures.
+    let since = create_signal(None::<Timestamp>);
+    let time = time_section(id, agent, since);
+    let about = move || match profile.get_clone() {
+        Some(data) => footer(store, &data, since.get(), agent),
+        None => view! {},
     };
     view! {
         div(class="space-y-2") {
@@ -337,13 +498,18 @@ pub fn party_profile(store: Store, id: Id) -> View {
             (filter(project, profile))
             div(
                 r#ref=frame,
-                class=move || if loading.get() && profile.with(Option::is_some) { "profile-figures refreshing" } else { "profile-figures" },
+                class="profile-figures",
                 on:pointerover=move |e: web_sys::PointerEvent| point(e.target()),
                 on:pointerleave=move |_| shown_tip.set(None),
                 on:focusin=move |e: web_sys::FocusEvent| focus(e.target()),
                 on:focusout=move |_| shown_tip.set(None),
             ) {
-                (figures)
+                // (The commits fade while another project's load; the time does not depend on it.)
+                div(class=move || if loading.get() && profile.with(Option::is_some) { "opacity-[0.55] transition-opacity duration-200" } else { "transition-opacity duration-200" }) {
+                    (figures)
+                }
+                (time)
+                (about)
                 (match shown_tip.get_clone() {
                     Some(Tip { value, label, x, y }) => {
                         let style = format!("left:{x}px;top:{y}px");
@@ -556,79 +722,186 @@ fn calendar_section(data: &PartyProfile, shown_tip: Signal<Option<Tip>>, frame: 
     }
 }
 
-/// The time they spent in Polybius: this week's hours by day, the hours of the day over 30 days, and for a person, a
-/// phone's share and a computer's. Said plainly when there is little or nothing yet.
-fn time_section(data: &PartyProfile, agent: bool) -> View {
-    let title = if agent { "Time at work" } else { "Time connected" };
-    let today = today();
-    let time = &data.time;
-    let since_day = time.since.map(|at| local_day(at, offset_at(at)));
-    let recorded = match since_day {
-        Some(day) => format!("Recorded since {}", date_words(day, today)),
-        None => "Not recorded yet".to_owned(),
-    };
-    let quarters = &time.quarters;
-    let week = seconds_by_day(quarters, today, offset_at);
-    let hours = seconds_by_hour(quarters, today, offset_at);
-    let month_total: u64 = hours.iter().sum();
-    // Since when it is recorded, only while that is recent.
-    let aside = match since_day {
-        Some(day) if today - day >= 30 => String::new(),
-        _ => recorded,
-    };
-    let heading = section_title(title, aside);
-    if month_total == 0 {
-        let empty = if agent { "No time at work recorded yet." } else { "No time connected recorded yet." };
-        return view! {
-            section(class="space-y-1") {
-                (heading)
-                p(class="text-sm text-faint") { (empty) }
+/// The time zone's offset where a day starts, in minutes behind UTC (near enough: a change of time falls at night).
+fn local_midnight(day: i64) -> Timestamp {
+    day * DAY_MS + offset_at(day * DAY_MS) * 60_000
+}
+
+/// The time they spent in Polybius, over a period of its own filter (all time, a year, a quarter, a month or a week,
+/// each with arrows to the one before and after): its total and daily average, its bars, the hours of the day, and for a
+/// person, a phone's share and a computer's. Projects do not filter it. When recording began is said when the period
+/// starts before. `since` follows when recording began, for the footer.
+fn time_section(id: Id, agent: bool, since: Signal<Option<Timestamp>>) -> View {
+    let period = create_signal(Period::Week);
+    let back = create_signal(0_i64);
+    let data = create_signal(None::<TimeConnected>);
+    let loading = create_signal(true);
+    let problem = create_signal(None::<String>);
+    let asked = create_signal(0_u32);
+    // Asked again whenever the period changes; only the answer to the latest question is kept. All time asks for all
+    // that is kept, and starts where their time does.
+    create_effect(move || {
+        let (chosen, back) = (period.get(), back.get());
+        let today = today();
+        let (start, end) = match chosen {
+            Period::All => (today - KEPT_DAYS + 1, today + 1),
+            _ => period_days(chosen, back, today, None),
+        };
+        let path = format!("/api/parties/{id}/time?from={}&to={}", local_midnight(start), local_midnight(end));
+        let question = asked.get_untracked().wrapping_add(1);
+        asked.set(question);
+        loading.set(true);
+        spawn_local(async move {
+            let answer = api::get::<TimeConnected>(&path).await;
+            if !data.is_alive() || asked.get_untracked() != question {
+                return;
             }
+            loading.set(false);
+            match answer {
+                Ok(answer) => {
+                    problem.set(None);
+                    since.set(answer.since);
+                    data.set(Some(answer));
+                }
+                Err(e) => problem.set(Some(e.message)),
+            }
+        });
+    });
+    let title = if agent { "Time at work" } else { "Time connected" };
+    let picker = crate::ui::segmented(
+        Period::ALL.iter().map(|p| Segment::new(*p, p.name())).collect(),
+        move || Some(period.get()),
+        move |chosen| {
+            back.set(0);
+            period.set(chosen);
+        },
+        "glass-chip",
+        "Period",
+    );
+    // Where the period stands, and how far the arrows go: never past now, nor before their first time.
+    let today = today();
+    let first_day = move || data.with(|d| d.as_ref().and_then(|d| d.first.or(d.since))).map(|at| local_day(at, offset_at(at)));
+    let days = move || period_days(period.get(), back.get(), today, first_day());
+    let may_go_back = move || period.get() != Period::All && first_day().is_some_and(|first| days().0 > first);
+    let may_go_on = move || period.get() != Period::All && back.get() > 0;
+    let arrow = move |earlier: bool| {
+        let (glyph, word) = if earlier { ("alt-arrow-left", "Previous") } else { ("alt-arrow-right", "Next") };
+        let label = move || format!("{word} {}", period.get().noun());
+        let allowed = move || if earlier { may_go_back() } else { may_go_on() };
+        view! {
+            button(
+                r#type="button",
+                class="btn btn-small btn-icon btn-glass shrink-0",
+                aria-label=label,
+                title=label,
+                disabled=move || !allowed(),
+                on:click=move |_| if allowed() { back.update(|b| *b += if earlier { 1 } else { -1 }) },
+            ) { (icon(glyph, "h-4 w-4")) }
+        }
+    };
+    let words = move || {
+        let (start, end) = days();
+        period_words(period.get(), start, end)
+    };
+    let figures = move || {
+        let Some(time) = data.get_clone() else {
+            return match problem.get_clone() {
+                Some(problem) => view! { p(class="text-sm text-record") { (problem) } },
+                None => view! { p(class="text-sm text-faint") { "Loading…" } },
+            };
+        };
+        untrack(|| time_figures(&time, period.get_untracked(), days(), today, agent))
+    };
+    view! {
+        section(class="space-y-1") {
+            h3(class="text-sm font-semibold") { (title) }
+            (picker)
+            div(class="flex items-center gap-1") {
+                (arrow(true))
+                p(class="min-w-0 flex-1 truncate text-center text-sm font-medium tabular-nums", aria-live="polite") { (words) }
+                (arrow(false))
+            }
+            div(class=move || if loading.get() && data.with(Option::is_some) { "space-y-2 pt-1/2 opacity-[0.55] transition-opacity duration-200" } else { "space-y-2 pt-1/2 transition-opacity duration-200" }) {
+                (figures)
+            }
+        }
+    }
+}
+
+/// What a period of time connected shows: when recording began if the period starts before, its total and daily
+/// average, its bars, the hours of the day, and for a person, the devices.
+fn time_figures(time: &TimeConnected, period: Period, (start, end): (i64, i64), today: i64, agent: bool) -> View {
+    let since_day = time.since.map(|at| local_day(at, offset_at(at)));
+    // (With nothing recorded yet, the empty period says so.)
+    let recorded = match since_day {
+        Some(day) if start < day && period != Period::All => {
+            Some(format!("Recording began on {}: nothing before it is counted.", date_words(day, today)))
+        }
+        _ => None,
+    };
+    let recorded = match recorded {
+        Some(words) => view! { p(class="hint mt-0") { (words) } },
+        None => view! {},
+    };
+    let bars = bars(period, start, end, today);
+    let seconds = seconds_by_bar(&time.buckets, &bars, offset_at);
+    let total: u64 = seconds.iter().sum();
+    if total == 0 {
+        let empty = match (agent, time.first) {
+            (true, None) => "No time at work recorded yet.",
+            (false, None) => "No time connected recorded yet.",
+            (true, Some(_)) => "No time at work in this period.",
+            (false, Some(_)) => "No time connected in this period.",
+        };
+        return view! {
+            (recorded)
+            p(class="text-sm text-faint") { (empty) }
         };
     }
-    let week_total: u64 = week.iter().sum();
-    let average = week_total / days_recorded(since_day, today);
-    let (week_words, average_words) = (duration_words(week_total), duration_words(average));
-    let week = week_chart(week, average, today);
-    let hours = hours_chart(hours);
+    let average = total / days_counted(start, end, today, since_day);
+    let (total_words, average_words) = (duration_words(total), duration_words(average));
+    // A line for the daily average only where each bar is a day.
+    let daily = matches!(period, Period::Week | Period::Month);
+    let chart = bars_chart(&bars, &seconds, daily.then_some(average), today);
+    let hours = hours_chart(seconds_by_hour(&time.buckets, offset_at));
     let devices = if agent {
         view! {}
     } else {
         devices(time.phone, time.computer)
     };
     view! {
-        section(class="space-y-2") {
-            (heading)
-            div(class="flex flex-wrap gap-x-4 gap-y-1") {
-                div {
-                    p(class="text-xs text-muted") { "Last 7 days" }
-                    p(class="text-xl font-semibold tracking-tight") { (week_words) }
-                }
-                div {
-                    p(class="text-xs text-muted") { "Daily average" }
-                    p(class="text-xl font-semibold tracking-tight") { (average_words) }
-                }
+        (recorded)
+        div(class="flex flex-wrap gap-x-4 gap-y-1") {
+            div {
+                p(class="text-xs text-muted") { "Total" }
+                p(class="text-xl font-semibold tracking-tight") { (total_words) }
             }
-            (week)
-            (hours)
-            (devices)
+            div {
+                p(class="text-xs text-muted") { "Daily average" }
+                p(class="text-xl font-semibold tracking-tight") { (average_words) }
+            }
         }
+        (chart)
+        (hours)
+        (devices)
     }
 }
 
-/// The hours of each of the last 7 days: a column per day on recessive gridlines, the axis's round lengths on the
-/// right, the daily average as a line, today's name in full ink.
-fn week_chart(week: [u64; 7], average: u64, today: i64) -> View {
-    let most = week.iter().copied().max().unwrap_or(0).max(average);
+/// A period's bars: a column per bar on recessive gridlines, the axis's round lengths on the right, the daily average as
+/// a line where each bar is a day, the bar holding today named in full ink. Many bars draw thinner, and only a few of
+/// them are named.
+fn bars_chart(bars: &[Bar], seconds: &[u64], average: Option<u64>, today: i64) -> View {
+    let most = seconds.iter().copied().max().unwrap_or(0).max(average.unwrap_or(0));
     let (top, step) = time_axis(most);
     #[allow(clippy::cast_precision_loss)]
     let height = |seconds: u64| seconds as f64 / top as f64 * 100.0;
+    let shown_average = average.unwrap_or(0);
     let grid: Vec<View> = (0..=top / step)
         .map(|i| {
             let at = i * step;
             let style = format!("bottom:{}%", height(at));
             // (A length too close to the average's line gives way to its label.)
-            let words = if at.abs_diff(average) * 10 < top && average > 0 { String::new() } else { axis_words(at) };
+            let words = if at.abs_diff(shown_average) * 10 < top && shown_average > 0 { String::new() } else { axis_words(at) };
             view! {
                 div(class="chart-grid", style=style) {
                     span(class="chart-tick") { (words) }
@@ -636,44 +909,61 @@ fn week_chart(week: [u64; 7], average: u64, today: i64) -> View {
             }
         })
         .collect();
-    let bars: Vec<View> = week
+    let many = bars.len() > 14;
+    let columns: Vec<View> = bars
         .iter()
-        .enumerate()
-        .map(|(i, seconds)| {
-            let day = today - 6 + i64::try_from(i).unwrap_or(0);
-            let text = tip(&duration_words(*seconds), &day_words(day, today));
-            let label = format!("{}: {}", day_words(day, today), duration_words(*seconds));
+        .zip(seconds)
+        .map(|(bar, seconds)| {
+            let text = tip(&duration_words(*seconds), &bar.label);
+            let label = format!("{}: {}", bar.label, duration_words(*seconds));
             let style = format!("height:{}%", height(*seconds));
+            let class = if many { "chart-bar thin" } else { "chart-bar" };
+            // (Many bars are pointed at, not each a stop of the keyboard.)
+            let stop = if many { None } else { Some("0") };
             view! {
-                div(class="chart-slot", data-tip=text, aria-label=label, role="img", tabindex="0") {
-                    span(class="chart-bar", style=style)
+                div(class="chart-slot", data-tip=text, aria-label=label, role="img", tabindex=stop) {
+                    span(class=class, style=style)
                 }
             }
         })
         .collect();
-    let names: Vec<View> = (0..7)
-        .map(|i| {
-            let day = today - 6 + i;
-            let class = if day == today { "font-medium text-text" } else { "" };
-            view! { span(class=class) { (WEEKDAYS[weekday(day)]) } }
+    let names: Vec<View> = bars
+        .iter()
+        .map(|bar| {
+            let class = if (bar.start..bar.end).contains(&today) {
+                "whitespace-nowrap font-medium text-text"
+            } else {
+                "whitespace-nowrap"
+            };
+            let name = bar.name.clone();
+            view! { span(class=class) { (name) } }
         })
         .collect();
-    let average_style = format!("bottom:{}%", height(average));
+    let names_style = format!("grid-template-columns:repeat({},minmax(0,1fr))", bars.len().max(1));
+    let average_line = match average.filter(|a| *a > 0) {
+        Some(average) => {
+            let style = format!("bottom:{}%", height(average));
+            view! {
+                div(class="chart-average", style=style, aria-hidden="true") {
+                    span(class="chart-tick") { "avg" }
+                }
+            }
+        }
+        None => view! {},
+    };
     view! {
         div {
             div(class="week-chart") {
                 (grid)
-                div(class="chart-average", style=average_style, aria-hidden="true") {
-                    span(class="chart-tick") { "avg" }
-                }
-                div(class="chart-bars") { (bars) }
+                (average_line)
+                div(class="chart-bars") { (columns) }
             }
-            div(class="chart-names") { (names) }
+            div(class="chart-names", style=names_style) { (names) }
         }
     }
 }
 
-/// The hours of the day they are usually here: 24 small columns, each its share of their time over 30 days.
+/// The hours of the day they are usually here: 24 small columns, each its share of their time in the period.
 fn hours_chart(hours: [u64; 24]) -> View {
     let total: u64 = hours.iter().sum();
     let most = hours.iter().copied().max().unwrap_or(0).max(1);
@@ -698,22 +988,22 @@ fn hours_chart(hours: [u64; 24]) -> View {
     let marks: Vec<View> = ["00", "06", "12", "18"].into_iter().map(|mark| view! { span { (mark) } }).collect();
     view! {
         div(class="space-y-1/2") {
-            p(class="text-xs text-muted") { "Hours of the day, last 30 days" }
+            p(class="text-xs text-muted") { "Hours of the day" }
             div(class="hours-chart") { (columns) }
             div(class="hours-axis", aria-hidden="true") { (marks) }
         }
     }
 }
 
-/// How much of their time was on a phone, and how much on a computer, over 30 days: a thin bar split in two, named and
+/// How much of their time in the period was on a phone, and how much on a computer: a thin bar split in two, named and
 /// counted beside it.
 fn devices(phone: u64, computer: u64) -> View {
     let Some((on_phone, on_computer)) = percentages(phone, computer) else { return view! {} };
-    let label = format!("Phone {on_phone} %, computer {on_computer} %, over the last 30 days");
+    let label = format!("Phone {on_phone} %, computer {on_computer} %");
     let (phone_style, computer_style) = (format!("flex-grow:{on_phone}"), format!("flex-grow:{on_computer}"));
     view! {
         div(class="space-y-1/2") {
-            p(class="text-xs text-muted") { "Devices, last 30 days" }
+            p(class="text-xs text-muted") { "Devices" }
             div(class="split-bar", role="img", aria-label=label) {
                 (if on_phone > 0 { view! { span(class="split-part phone", style=phone_style) } } else { view! {} })
                 (if on_computer > 0 { view! { span(class="split-part computer", style=computer_style) } } else { view! {} })
@@ -735,8 +1025,8 @@ fn devices(phone: u64, computer: u64) -> View {
 }
 
 /// What the profile measures, and what the one looking may see of it.
-fn footer(store: Store, data: &PartyProfile, agent: bool) -> View {
-    let since = data.time.since.map(|at| date_words(local_day(at, offset_at(at)), today()));
+fn footer(store: Store, data: &PartyProfile, since: Option<Timestamp>, agent: bool) -> View {
+    let since = since.map(|at| date_words(local_day(at, offset_at(at)), today()));
     let commits = if agent {
         "Commits count those it committed, on each project's main branch."
     } else {
@@ -757,6 +1047,7 @@ fn footer(store: Store, data: &PartyProfile, agent: bool) -> View {
     } else {
         "Only the projects and conversations you share with them count."
     };
+    let time = format!("{time} The project chosen filters only the commits.");
     view! { p(class="hint border-t border-border pt-1") { (commits) " " (time) " " (scope) } }
 }
 
@@ -844,24 +1135,98 @@ mod tests {
     }
 
     #[test]
-    fn time_by_day_and_by_hour() {
+    fn time_by_bar_and_by_hour() {
         let at = |day: i64, hour: i64| day * DAY_MS + hour * 3_600_000;
-        let quarters = [
+        let buckets = [
             (at(NOV_15, 9), 900),
             (at(NOV_15, 9) + 900_000, 600),
             (at(NOV_15 - 1, 23), 300),
             (at(NOV_15 - 6, 12), 60),
             (at(NOV_15 - 7, 12), 7_200),
-            (at(NOV_15 - 40, 12), 7_200),
         ];
-        // In UTC: today last, a week ago left out.
-        assert_eq!(seconds_by_day(&quarters, NOV_15, |_| 0), [60, 0, 0, 0, 0, 300, 1_500]);
-        // An hour ahead, yesterday's 23:00 is today's midnight.
-        assert_eq!(seconds_by_day(&quarters, NOV_15, |_| -60), [60, 0, 0, 0, 0, 0, 1_800]);
-        let hours = seconds_by_hour(&quarters, NOV_15, |_| 0);
+        // This week, Monday 9 to Sunday 15 November: in UTC, and an hour ahead (yesterday's 23:00 is today's midnight).
+        let (start, end) = period_days(Period::Week, 0, NOV_15, None);
+        let week = bars(Period::Week, start, end, NOV_15);
+        assert_eq!(seconds_by_bar(&buckets, &week, |_| 0), [60, 0, 0, 0, 0, 300, 1_500]);
+        assert_eq!(seconds_by_bar(&buckets, &week, |_| -60), [60, 0, 0, 0, 0, 0, 1_800]);
+        let hours = seconds_by_hour(&buckets, |_| 0);
         assert_eq!((hours[9], hours[12], hours[23]), (1_500, 7_260, 300));
-        // Forty days ago is outside the 30.
-        assert_eq!(hours.iter().sum::<u64>(), 1_500 + 7_260 + 300);
+    }
+
+    #[test]
+    fn periods_and_their_words() {
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(2026, 11, 15), NOV_15);
+        assert_eq!(days_from_civil(2024, 2, 29), days_from_civil(2024, 3, 1) - 1);
+        let words = |period, back| {
+            let (start, end) = period_days(period, back, NOV_15, None);
+            period_words(period, start, end)
+        };
+        // This week (Sunday the 15th ends it), the one before, and one across months and years.
+        assert_eq!(words(Period::Week, 0), "9–15 Nov 2026");
+        assert_eq!(words(Period::Week, 1), "2–8 Nov 2026");
+        assert_eq!(words(Period::Week, 2), "26 Oct – 1 Nov 2026");
+        assert_eq!(words(Period::Week, 45), "29 Dec 2025 – 4 Jan 2026");
+        assert_eq!(words(Period::Month, 0), "November 2026");
+        assert_eq!(words(Period::Month, 11), "December 2025");
+        assert_eq!(words(Period::Month, 12), "November 2025");
+        assert_eq!(words(Period::Quarter, 0), "Q4 2026");
+        assert_eq!(words(Period::Quarter, 4), "Q4 2025");
+        assert_eq!(words(Period::Year, 1), "2025");
+        assert_eq!(words(Period::All, 0), "All time");
+        // Their days.
+        assert_eq!(period_days(Period::Month, 0, NOV_15, None), (days_from_civil(2026, 11, 1), days_from_civil(2026, 12, 1)));
+        assert_eq!(period_days(Period::Quarter, 0, NOV_15, None), (days_from_civil(2026, 10, 1), days_from_civil(2027, 1, 1)));
+        assert_eq!(period_days(Period::Year, 0, NOV_15, None), (days_from_civil(2026, 1, 1), days_from_civil(2027, 1, 1)));
+        // All time from the first day with time, never further back than what is kept, through today.
+        assert_eq!(period_days(Period::All, 0, NOV_15, Some(NOV_15 - 10)), (NOV_15 - 10, NOV_15 + 1));
+        assert_eq!(period_days(Period::All, 0, NOV_15, Some(NOV_15 - 900)), (NOV_15 - KEPT_DAYS + 1, NOV_15 + 1));
+        assert_eq!(period_days(Period::All, 0, NOV_15, None), (NOV_15, NOV_15 + 1));
+    }
+
+    #[test]
+    fn each_period_has_its_bars() {
+        let bars_of = |period, back| {
+            let (start, end) = period_days(period, back, NOV_15, None);
+            bars(period, start, end, NOV_15)
+        };
+        let week = bars_of(Period::Week, 0);
+        assert_eq!(week.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), WEEKDAYS);
+        let month = bars_of(Period::Month, 0);
+        assert_eq!(month.len(), 30);
+        assert_eq!(
+            month.iter().filter(|b| !b.name.is_empty()).map(|b| b.name.as_str()).collect::<Vec<_>>(),
+            ["1", "8", "15", "22", "29"]
+        );
+        // A quarter by weeks from Monday, the first and last cut at its ends, each month named at its first week.
+        let quarter = bars_of(Period::Quarter, 0);
+        assert_eq!(quarter.len(), 14);
+        assert_eq!(quarter[0].start, days_from_civil(2026, 10, 1));
+        assert_eq!(quarter[0].end, days_from_civil(2026, 10, 5));
+        assert_eq!(quarter[0].label, "1–4 Oct");
+        assert_eq!(quarter.last().unwrap().end, days_from_civil(2027, 1, 1));
+        assert_eq!(
+            quarter.iter().filter(|b| !b.name.is_empty()).map(|b| b.name.as_str()).collect::<Vec<_>>(),
+            ["Oct", "Nov", "Dec"]
+        );
+        assert!(quarter.windows(2).all(|w| w[0].end == w[1].start));
+        let year = bars_of(Period::Year, 0);
+        assert_eq!(year.len(), 12);
+        assert_eq!((year[0].name.as_str(), year[0].label.as_str()), ("J", "January 2026"));
+        // All time: a month each, from the first day's month, the first cut at that day.
+        let (start, end) = period_days(Period::All, 0, NOV_15, Some(days_from_civil(2026, 9, 20)));
+        let all = bars(Period::All, start, end, NOV_15);
+        assert_eq!(
+            all.iter().map(|b| b.label.as_str()).collect::<Vec<_>>(),
+            ["September 2026", "October 2026", "November 2026"]
+        );
+        assert_eq!((all[0].start, all[2].end), (days_from_civil(2026, 9, 20), NOV_15 + 1));
+        // A daily average counts the days from recording on, through today.
+        let (start, end) = period_days(Period::Week, 0, NOV_15, None);
+        assert_eq!(days_counted(start, end, NOV_15, None), 7);
+        assert_eq!(days_counted(start, end, NOV_15, Some(NOV_15 - 2)), 3);
+        assert_eq!(days_counted(start, end, NOV_15 - 3, None), 4);
+        assert_eq!(days_counted(start, end, NOV_15, Some(NOV_15 + 9)), 1);
     }
 
     #[test]
@@ -882,10 +1247,5 @@ mod tests {
         assert_eq!(time_axis(100 * 60), (7_200, 1_800));
         assert_eq!(time_axis(5 * 3_600), (6 * 3_600, 3_600 * 2));
         assert_eq!(time_axis(23 * 3_600), (24 * 3_600, 6 * 3_600));
-        // A daily average divides by the days recorded this week.
-        assert_eq!(days_recorded(Some(NOV_15), NOV_15), 1);
-        assert_eq!(days_recorded(Some(NOV_15 - 2), NOV_15), 3);
-        assert_eq!(days_recorded(Some(NOV_15 - 100), NOV_15), 7);
-        assert_eq!(days_recorded(None, NOV_15), 7);
     }
 }
