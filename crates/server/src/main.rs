@@ -39,6 +39,7 @@ mod repos;
 mod resident;
 mod screentime;
 mod space;
+mod subagents;
 mod terminal;
 mod voice;
 mod work;
@@ -281,6 +282,7 @@ fn api() -> Router<AppState> {
         .route("/agent/stop", post(jobs::stop))
         .route("/agent/requests/{id}", post(approvals::decide))
         .route("/agents/{id}/looks", get(looks::view).put(looks::edit))
+        .route("/agents/{id}/subagents", get(subagents::view).put(subagents::edit))
         .route("/pulls/{id}/merge", post(pulls::merge))
         .route("/pulls/{id}/comments", get(comments::list))
         .route("/pulls/{id}/conflicts", get(conflicts::list))
@@ -532,6 +534,8 @@ fn main() -> Result<()> {
     match args.first().map(String::as_str) {
         Some("mcp-approve") => return approvals::relay(args.get(1)),
         Some("mcp-workspace") => return agent_tools::relay(args.get(1)),
+        // The hook Claude Code runs before each subagent, which asks the server whether it may start.
+        Some("subagent-gate") => return subagents::gate(args.get(1)),
         _ => {}
     }
     // The server says what it does; a command only what went wrong (it prints its own answer).

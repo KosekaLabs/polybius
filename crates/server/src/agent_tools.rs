@@ -46,7 +46,7 @@ pub use drafting::{Folders, unsent};
 const SERVER: &str = "polybius-workspace";
 
 /// Where the container finds the socket of its piece of work.
-const SOCKET_IN_CONTAINER: &str = "/run/polybius/workspace.sock";
+pub(crate) const SOCKET_IN_CONTAINER: &str = "/run/polybius/workspace.sock";
 
 /// The most a call may hold, in bytes (a message is at most 16,000 characters).
 const MAX_CALL: u64 = 128 * 1024;
@@ -164,6 +164,12 @@ impl Tools {
         Ok(Tools { socket, program, listening, state: state.clone(), agent, calls })
     }
 
+    /// The socket, as the server has it (for tests that call through it).
+    #[cfg(test)]
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+
     /// This program, which the container runs as the tools' server.
     pub fn program(&self) -> &Path {
         &self.program
@@ -266,6 +272,12 @@ async fn serve(state: &AppState, caller: &Caller, calls: &Calls, stream: tokio::
         Ok(n) if n as u64 <= MAX_CALL => serde_json::from_str::<Value>(&line).ok(),
         _ => None,
     };
+    // (The hook before each subagent asks here too: see `subagents`.)
+    if let Some(request) = request.as_ref().filter(|r| r["gate"] == "subagent") {
+        let answer = crate::subagents::decide(state, caller.agent.id, caller.place, request).await;
+        let _ = writer.write_all(format!("{answer}\n").as_bytes()).await;
+        return;
+    }
     let answer = match request {
         Some(request) => {
             let tool = request["tool"].as_str().unwrap_or_default();

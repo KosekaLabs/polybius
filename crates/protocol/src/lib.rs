@@ -352,6 +352,17 @@ pub struct ScheduledLook {
 pub const MIN_LOOK_MINUTES: i64 = 5;
 pub const MAX_LOOK_MINUTES: i64 = 7 * 24 * 60;
 
+/// How many subagents an agent may run at once, for all its work together (`GET` and `PUT /api/agents/{id}/subagents`,
+/// the admin only): from 0 to `MAX_SUBAGENTS`, `DEFAULT_SUBAGENTS` until the admin sets it. The agent is told it at each
+/// turn, and Polybius refuses a subagent beyond it; a limit lowered stops none already running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentLimit {
+    pub max: u32,
+}
+
+pub const MAX_SUBAGENTS: u32 = 10;
+pub const DEFAULT_SUBAGENTS: u32 = 4;
+
 /// The longest bio, in characters, and the most lines it may take.
 pub const MAX_BIO: usize = 300;
 pub const MAX_BIO_LINES: usize = 5;
