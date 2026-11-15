@@ -67,7 +67,8 @@ async fn channels_where(db: &Db, condition: &str, params: impl turso::IntoParams
                         (SELECT MAX(id) FROM messages WHERE channel_id = c.id AND thread_root IS NULL),
                         c.icon, c.has_folder, c.created_by, r.kind, r.name, r.remote,
                         COALESCE(NULLIF(c.display_name, ''), c.name) AS shown,
-                        (SELECT group_concat(user_id) FROM members WHERE channel_id = c.id AND may_manage = 1)
+                        (SELECT group_concat(user_id) FROM members WHERE channel_id = c.id AND may_manage = 1),
+                        c.picture
                  FROM channels c LEFT JOIN repositories r ON r.channel_id = c.id
                  WHERE {condition} ORDER BY lower(shown), c.id"
             ),
@@ -91,6 +92,7 @@ async fn channels_where(db: &Db, condition: &str, params: impl turso::IntoParams
             created_by: row.get(8)?,
             repository: crate::repos::repository_from(row.get(9)?, row.get(10)?, row.get(11)?),
             managers: ids(managers),
+            picture: row.get(14)?,
         });
     }
     Ok(channels)
@@ -383,11 +385,80 @@ pub async fn edit_channel(
                 conn.execute("UPDATE channels SET icon = ?1 WHERE id = ?2", (icon.as_deref(), id)).await?;
             }
         }
+        // An icon chosen takes the place of the picture.
+        if icon.as_ref().is_some_and(Option::is_some) {
+            drop_picture(&state, id).await?;
+        }
         let channel = channel_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?;
         state.live.send(audience(&channel), Event::ChannelUpdated(channel.clone()));
         Ok(Json(channel))
     })
     .await
+}
+
+/// Where a channel's picture lives, beside the profile pictures.
+fn picture_path(state: &AppState, id: Id) -> std::path::PathBuf {
+    state.avatars.join(format!("channel-{id}"))
+}
+
+/// Removes a channel's picture, if it has one (its icon, or its hash, shows again).
+async fn drop_picture(state: &AppState, id: Id) -> ApiResult<()> {
+    state.db.conn().await.execute("UPDATE channels SET picture = NULL WHERE id = ?1", [id]).await?;
+    let _ = tokio::fs::remove_file(picture_path(state, id)).await;
+    Ok(())
+}
+
+/// `PUT /api/channels/{id}/picture`: whoever manages the channel sets its picture (the body: a PNG, JPEG, GIF or WebP
+/// image, made square by the app), shown in place of its icon.
+pub async fn set_picture(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+    body: axum::body::Body,
+) -> ApiResult<Json<Channel>> {
+    channel_to_manage(&state.db, id, &me, "change its picture").await?;
+    let temporary = crate::profile::received_picture(&state, body, "A channel's picture").await?;
+    to_completion(async move {
+        let _gate = state.writes.lock().await;
+        temporary.persist(&picture_path(&state, id)).await.map_err(|e| {
+            tracing::error!("Could not keep the picture of channel {id}: {e}");
+            ApiError::Internal
+        })?;
+        state.db.conn().await.execute("UPDATE channels SET picture = ?1 WHERE id = ?2", (now(), id)).await?;
+        let channel = channel_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?;
+        state.live.send(audience(&channel), Event::ChannelUpdated(channel.clone()));
+        Ok(Json(channel))
+    })
+    .await
+}
+
+/// `DELETE /api/channels/{id}/picture`: whoever manages the channel removes its picture.
+pub async fn remove_picture(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+) -> ApiResult<Json<Channel>> {
+    to_completion(async move {
+        let _gate = state.writes.lock().await;
+        channel_to_manage(&state.db, id, &me, "change its picture").await?;
+        drop_picture(&state, id).await?;
+        let channel = channel_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?;
+        state.live.send(audience(&channel), Event::ChannelUpdated(channel.clone()));
+        Ok(Json(channel))
+    })
+    .await
+}
+
+/// `GET /api/channels/{id}/picture?v=`: a channel's picture, for its members. Its address carries its version, so it is
+/// cached for good.
+pub async fn picture(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+) -> ApiResult<axum::response::Response> {
+    let not_found = || ApiError::NotFound("This channel has no picture.".into());
+    accessible_channel(&state.db, id, &me).await?.picture.ok_or_else(not_found)?;
+    crate::profile::picture_response(&picture_path(&state, id), not_found).await
 }
 
 /// `POST /api/channels/{id}/members`: whoever manages the channel invites someone into it.
@@ -1070,7 +1141,8 @@ mod tests {
         assert!(matches!(edit(cy, "Cy room").await, Err(ApiError::Forbidden(_))));
         let removed = remove_member(State(state.clone()), me(bo), Path((id, cy.id))).await;
         assert!(removed.is_ok());
-        let invite = |who: &User, user: Id| invite_member(State(state.clone()), me(who), Path(id), Json(AddMember { user_id: user }));
+        let invite =
+            |who: &User, user: Id| invite_member(State(state.clone()), me(who), Path(id), Json(AddMember { user_id: user }));
         assert!(invite(bo, cy.id).await.is_ok());
         assert!(matches!(invite(cy, cy.id).await, Err(ApiError::Forbidden(_))));
         assert!(matches!(remove_member(State(state.clone()), me(cy), Path((id, bo.id))).await, Err(ApiError::Forbidden(_))));
@@ -1082,6 +1154,36 @@ mod tests {
         remove_member(State(state.clone()), me(bo), Path((id, bo.id))).await.unwrap();
         let _ = invite(ada, bo.id).await.unwrap();
         assert!(channel_by_id(&state.db, id).await.unwrap().unwrap().managers.is_empty());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn whoever_manages_a_channel_sets_its_picture() {
+        let (state, data, users) = crate::deploy::tests::people("channel-picture").await;
+        let (ada, bo, cy) = (&users[0], &users[1], &users[2]);
+        let channel = make_channel(&state, ada, "Design", "", Some("linear/pen"), vec![bo.id]).await.unwrap();
+        let id = channel.id;
+        let me = |who: &User| CurrentUser(who.clone());
+        let png = || axum::body::Body::from(vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13]);
+        // A member who does not manage it may not; the admin may.
+        let refused = set_picture(State(state.clone()), me(bo), Path(id), png()).await;
+        assert!(matches!(refused, Err(ApiError::Forbidden(_))));
+        let set = set_picture(State(state.clone()), me(ada), Path(id), png()).await.unwrap().0;
+        assert!(set.picture.is_some());
+        assert_eq!(set.icon.as_deref(), Some("linear/pen"), "the icon stays under the picture");
+        // Its members see it; someone outside it does not.
+        assert!(picture(State(state.clone()), me(bo), Path(id)).await.is_ok());
+        assert!(matches!(picture(State(state.clone()), me(cy), Path(id)).await, Err(ApiError::NotFound(_))));
+        // An icon chosen takes its place.
+        let form = Json(EditChannel { icon: Some("linear/star".into()), ..EditChannel::default() });
+        let changed = edit_channel(State(state.clone()), me(ada), Path(id), form).await.unwrap().0;
+        assert_eq!((changed.picture, changed.icon.as_deref()), (None, Some("linear/star")));
+        assert!(!picture_path(&state, id).exists());
+        // A member the admin lets manage it may set it, and remove it.
+        let _ = grant_manager(State(state.clone()), me(ada), Path((id, bo.id))).await.unwrap();
+        assert!(set_picture(State(state.clone()), me(bo), Path(id), png()).await.unwrap().0.picture.is_some());
+        assert_eq!(remove_picture(State(state.clone()), me(bo), Path(id)).await.unwrap().0.picture, None);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

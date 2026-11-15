@@ -1236,25 +1236,17 @@ pub enum Asked<'a> {
 }
 
 /// What the agent is told to do about the last message, `asker`'s (`again`: a restart cut its work on it short;
-/// `drafted`: its draft there, not sent, is kept).
-pub(crate) fn asking(asker: &User, me: &User, again: bool, drafted: bool) -> String {
+/// `unsent`: what it is told of its drafts not sent yet, see `agent_tools::unsent`, which comes last).
+pub(crate) fn asking(asker: &User, me: &User, again: bool, unsent: Option<&str>) -> String {
     let ask = format!("Do what the last message, {}'s, asks, then answer it.", asker.display_name);
-    let draft = if !drafted {
-        ""
-    } else if again {
-        " Your draft of the answer there, not sent yet, is kept as you left it (`drafts` shows it as yours): finish it \
-         and send it, or write it anew."
-    } else {
-        " Your draft there from before, never sent, is still there (`drafts` shows it as yours): write over it, or \
-         finish it if it still answers."
-    };
+    let unsent = unsent.map(|unsent| format!("\n\n{unsent}")).unwrap_or_default();
     if !again {
-        return format!("{ask}{draft}");
+        return format!("{ask}{unsent}");
     }
     format!(
         "Polybius restarted before you answered it, so you may have begun already: what you committed then is on the \
-         main branch, and what you had not committed is on a branch named {}/stopped-…, if anything was left.{draft} \
-         Carry on from where you were. {ask}",
+         main branch, and what you had not committed is on a branch named {}/stopped-…, if anything was left. Carry on \
+         from where you were. {ask}{unsent}",
         me.username
     )
 }
@@ -1504,11 +1496,14 @@ pub async fn work(
     let mut session = crate::jobs::session(&state.db, job.place()).await;
     // What it is to do: what the last message asks (again, after a restart), or, on its own schedule, the standing
     // instruction.
-    let drafted = crate::agent_tools::has_draft(state, me.id, job.place());
     let ask = match asked {
         Asked::Standing(standing) => standing.to_owned(),
-        Asked::Message => asking(&asker, me, false, drafted),
-        Asked::Again => asking(&asker, me, true, drafted),
+        Asked::Message | Asked::Again => {
+            let again = matches!(asked, Asked::Again);
+            let since = again.then_some(message.created_at);
+            let unsent = crate::agent_tools::unsent(state, me, &asker, job.place(), since).await;
+            asking(&asker, me, again, unsent.as_deref())
+        }
     };
     let run = loop {
         // (The message asked about is always read, even if a request before it read it already.)

@@ -295,6 +295,8 @@ pub struct ChannelName {
     #[serde(default)]
     pub icon: Option<String>,
     #[serde(default)]
+    pub picture: Option<i64>,
+    #[serde(default)]
     pub manages: bool,
 }
 
@@ -397,6 +399,10 @@ pub struct Channel {
     /// The members the admin lets manage it (the admin always may).
     #[serde(default)]
     pub managers: Vec<Id>,
+    /// The version of its picture (shown from `GET /api/channels/{id}/picture?v={version}`), if one was uploaded: it
+    /// shows in place of its icon.
+    #[serde(default)]
+    pub picture: Option<i64>,
 }
 
 impl Channel {
@@ -450,8 +456,8 @@ pub struct NewChannel {
     pub members: Vec<Id>,
 }
 
-/// What `PATCH /api/channels/{id}` takes: each field changed only if given (an empty icon removes it). The slug never
-/// changes.
+/// What `PATCH /api/channels/{id}` takes: each field changed only if given (an empty icon removes it; an icon chosen
+/// takes the place of the picture). The slug never changes.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EditChannel {
     #[serde(alias = "name")]
