@@ -60,6 +60,8 @@
 	/* One line of text with its padding; the round buttons sit centred in it. */
 	--pbx-line: calc(1.5em + 2 * var(--pbx-s));
 	--pbx-inset: calc((var(--pbx-line) - 32px) / 2);
+	/* The attach and record buttons side by side, until the box has measured them. */
+	--pbx-tools: calc(64px + var(--pbx-s) / 2);
 	/* The scroll bands keep clear of the corners. */
 	--pbx-band-x: min(var(--pbx-r), calc(var(--pbx-line) / 2));
 
@@ -126,7 +128,7 @@
 	max-height: var(--pbx-max);
 	margin: 0;
 	padding: var(--pbx-s) calc(var(--pbx-inset) + 32px + var(--pbx-s)) var(--pbx-s)
-		calc(var(--pbx-inset) + var(--pbx-left, 32px) + var(--pbx-s));
+		calc(var(--pbx-inset) + var(--pbx-left, var(--pbx-tools)) + var(--pbx-s));
 	overflow-x: hidden;
 	overflow-y: auto;
 	overscroll-behavior: contain;
@@ -173,7 +175,7 @@
 	position: absolute;
 	z-index: 1;
 	top: var(--pbx-s);
-	left: calc(var(--pbx-inset) + var(--pbx-left, 32px) + var(--pbx-s));
+	left: calc(var(--pbx-inset) + var(--pbx-left, var(--pbx-tools)) + var(--pbx-s));
 	right: calc(var(--pbx-inset) + 32px + var(--pbx-s));
 	overflow: hidden;
 	color: var(--pbx-faint);
@@ -447,7 +449,7 @@
 	backdrop-filter: var(--pbx-blur);
 	pointer-events: none;
 	transform-origin: bottom center;
-	animation: pbx-menu-in 0.18s var(--pbx-ease-out);
+	animation: pbx-pop-in 0.18s var(--pbx-ease-out);
 }
 
 .pbx-preview[hidden] {
@@ -645,8 +647,24 @@
 	height: 18px;
 }
 
-.pbx .pbx-more {
+/* Attach and record (or the recording's pill), side by side at the box's start. */
+.pbx-tools {
+	position: absolute;
+	z-index: 4;
 	left: var(--pbx-inset);
+	bottom: var(--pbx-inset);
+	display: flex;
+	align-items: center;
+	gap: calc(var(--pbx-s) / 2);
+}
+
+.pbx .pbx-tools .pbx-round {
+	position: relative;
+	bottom: auto;
+}
+
+.pbx .pbx-tools > [hidden] {
+	display: none;
 }
 
 .pbx .pbx-send {
@@ -659,23 +677,9 @@
 }
 
 .pbx .pbx-round:focus-visible,
-.pbx .pbx-rec:focus-visible,
-.pbx .pbx-item:focus-visible {
+.pbx .pbx-rec:focus-visible {
 	outline: none;
 	box-shadow: 0 0 0 1.5px rgb(var(--pbx-accent-rgb) / 0.55);
-}
-
-.pbx-more .pbx-icon {
-	transition: transform 0.28s var(--pbx-ease);
-}
-
-.pbx[data-menu] .pbx-more {
-	background-color: var(--pbx-hover);
-	color: var(--pbx-text);
-}
-
-.pbx[data-menu] .pbx-more .pbx-icon {
-	transform: rotate(45deg);
 }
 
 .pbx[data-ready] .pbx-send {
@@ -684,10 +688,6 @@
 }
 
 .pbx-rec {
-	position: absolute;
-	z-index: 4;
-	left: var(--pbx-inset);
-	bottom: var(--pbx-inset);
 	display: inline-flex;
 	align-items: center;
 	gap: calc(var(--pbx-s) / 2);
@@ -743,8 +743,7 @@
 	height: 14px;
 }
 
-/* The + menu, and the list of parties an @ opens: the same glass over the box. */
-.pbx-menu,
+/* The list of parties an @ opens: glass over the box. */
 .pbx-mentions {
 	position: absolute;
 	z-index: 5;
@@ -763,11 +762,7 @@
 	-webkit-backdrop-filter: var(--pbx-blur);
 	backdrop-filter: var(--pbx-blur);
 	transform-origin: bottom left;
-	animation: pbx-menu-in 0.18s var(--pbx-ease-out);
-}
-
-.pbx-menu {
-	min-width: 168px;
+	animation: pbx-pop-in 0.18s var(--pbx-ease-out);
 }
 
 /* At most eight rows, and never up into the conversation's header: on a phone, the keyboard leaves little room. */
@@ -894,40 +889,11 @@
 	font-size: 0.75rem;
 }
 
-@keyframes pbx-menu-in {
+@keyframes pbx-pop-in {
 	from {
 		opacity: 0;
 		transform: translateY(4px) scale(0.96);
 	}
-}
-
-.pbx .pbx-item {
-	display: flex;
-	align-items: center;
-	gap: var(--pbx-s);
-	width: 100%;
-	min-height: 36px;
-	margin: 0;
-	padding: calc(var(--pbx-s) / 3) var(--pbx-s);
-	border: 0;
-	border-radius: 9999px;
-	background-color: transparent;
-	color: var(--pbx-text);
-	font: inherit;
-	font-size: 0.875rem;
-	text-align: left;
-	cursor: pointer;
-	transition: background-color 0.28s var(--pbx-ease);
-}
-
-.pbx-item .pbx-icon {
-	width: 18px;
-	height: 18px;
-	color: var(--pbx-muted);
-}
-
-.pbx .pbx-item:active {
-	background-color: var(--pbx-hover);
 }
 
 /* Hover looks, on devices that hover. */
@@ -952,10 +918,6 @@
 		color: var(--pbx-bg);
 		transform: translateY(-1px);
 	}
-
-	.pbx .pbx-item:hover {
-		background-color: var(--pbx-hover);
-	}
 }
 
 .pbx[data-ready] .pbx-send:active,
@@ -964,15 +926,15 @@
 }
 
 /* ------------------------------------------------------------------------------------------------------------------
- * The bubble look (`look: "bubble"`): no glass, the text flush with the host's messages, the + (or the recording)
- * beside the send button at the end.
+ * The bubble look (`look: "bubble"`): no glass, the text flush with the host's messages, attach and record (or the
+ * recording) beside the send button at the end.
  * ---------------------------------------------------------------------------------------------------------------- */
 
 .pbx[data-look="bubble"] {
 	--pbx-line: calc(1.5em + 12px);
 	--pbx-scroll-edge: 6px;
 	--pbx-scroll-clear: 1px;
-	--pbx-end: calc(var(--pbx-inset) + var(--pbx-left, 32px) + 32px + var(--pbx-s));
+	--pbx-end: calc(var(--pbx-inset) + var(--pbx-left, var(--pbx-tools)) + 32px + var(--pbx-s));
 }
 
 .pbx[data-look="bubble"] .pbx-glass,
@@ -990,8 +952,7 @@
 	right: var(--pbx-end);
 }
 
-.pbx[data-look="bubble"] .pbx-more,
-.pbx[data-look="bubble"] .pbx-rec {
+.pbx[data-look="bubble"] .pbx-tools {
 	left: auto;
 	right: calc(var(--pbx-inset) + 32px + var(--pbx-s) / 2);
 }
@@ -1000,12 +961,6 @@
 .pbx[data-look="bubble"] .pbx-block {
 	margin-right: 0;
 	margin-left: 0;
-}
-
-.pbx[data-look="bubble"] .pbx-menu {
-	left: auto;
-	right: 0;
-	transform-origin: bottom right;
 }
 
 /* ------------------------------------------------------------------------------------------------------------------
