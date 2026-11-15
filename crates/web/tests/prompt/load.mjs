@@ -1,0 +1,64 @@
+// Loads the message box (public/prompt/prompt.js) in a sandbox with the fake DOM and hands back its inner functions, for
+// the tests beside this file. Run them with Node: for test in crates/web/tests/prompt/*.test.mjs; do node "$test"; done
+import fs from "node:fs"
+import vm from "node:vm"
+import {NodeConst, document, selection} from "./fakedom.mjs"
+
+const NAMES = [
+	"layoutOf",
+	"treePrint",
+	"domPrint",
+	"buildTree",
+	"scanEditor",
+	"offsetIn",
+	"pointIn",
+	"inOwnText",
+	"nextStop",
+	"previousStop",
+	"wordBefore",
+	"wordAfter",
+	"lineStartOf",
+	"lineEndOf",
+	"normalise",
+	"OBJECT",
+	"ANCHOR",
+	"APPLE",
+]
+
+export function load(file, platform = "Linux x86_64") {
+	let source = fs.readFileSync(file, "utf8")
+	source = source.replaceAll("import.meta.url", JSON.stringify("http://test/prompt/prompt.js"))
+	source += `\n;globalThis.__pbx = {${NAMES.map((name) => `${name}: typeof ${name} === "undefined" ? undefined : ${name}`).join(", ")}}\n`
+	const frames = []
+	const context = vm.createContext({
+		window: {addEventListener() {}, removeEventListener() {}},
+		document,
+		getSelection: () => selection,
+		getComputedStyle: () => ({
+			getPropertyValue: () => "",
+			fontSize: "16px",
+			lineHeight: "24px",
+			paddingLeft: "0px",
+			paddingTop: "0px",
+			marginLeft: "0px",
+		}),
+		ResizeObserver: class {
+			observe() {}
+			disconnect() {}
+		},
+		requestAnimationFrame: (callback) => frames.push(callback),
+		cancelAnimationFrame() {},
+		setTimeout,
+		clearTimeout,
+		Node: NodeConst,
+		navigator: {platform},
+		URL,
+		matchMedia: () => ({matches: false, addEventListener() {}, removeEventListener() {}}),
+		structuredClone,
+		console,
+	})
+	vm.runInContext(source, context, {filename: file})
+	context.__pbx.window = context.window
+	context.__pbx.frames = frames
+	return context.__pbx
+}
