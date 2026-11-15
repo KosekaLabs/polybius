@@ -342,22 +342,22 @@ mod tests {
     use super::*;
     use crate::presence::Party;
 
-    const AMON: Id = 1;
+    const CY: Id = 1;
     const ADA: Id = 2;
     const BO: Id = 3;
 
-    /// Amon types in place `channel_id`, with its other party if it is a direct conversation, and it is told.
-    fn amon_writes(live: &Live, channel_id: Id, with: Option<Party>, active: bool) {
-        let typing = PlaceActivity { channel_id, thread_root: None, user_id: AMON, activity: Activity::Typing };
-        let audience = Audience { members: Arc::from(vec![AMON]), with };
+    /// Cy types in place `channel_id`, with its other party if it is a direct conversation, and it is told.
+    fn cy_writes(live: &Live, channel_id: Id, with: Option<Party>, active: bool) {
+        let typing = PlaceActivity { channel_id, thread_root: None, user_id: CY, activity: Activity::Typing };
+        let audience = Audience { members: Arc::from(vec![CY]), with };
         let changes = live.track(|tracker| tracker.activity(typing, active, audience, 1_000));
         live.tell(&changes);
     }
 
-    /// To whom Amon writes, in each status a connection passed on.
+    /// To whom Cy writes, in each status a connection passed on.
     fn words(events: &[Event]) -> Vec<Option<WritingTo>> {
         let statuses = events.iter().filter_map(|event| match event {
-            Event::PartyStatus(status) if status.user_id == AMON => Some(status.writing_to),
+            Event::PartyStatus(status) if status.user_id == CY => Some(status.writing_to),
             _ => None,
         });
         statuses.collect()
@@ -379,8 +379,8 @@ mod tests {
         let mut heard = live.listen();
         let (mut ada, mut bo) = (Reader::new(ADA), Reader::new(BO));
 
-        // Amon writes to Ada: she reads he writes to her, Bo that he writes to others.
-        amon_writes(&live, 10, Some(Party { id: ADA, agent: false }), true);
+        // Cy writes to Ada: she reads he writes to her, Bo that he writes to others.
+        cy_writes(&live, 10, Some(Party { id: ADA, agent: false }), true);
         let began = sent(&mut heard);
         let (to_ada, to_bo) = (read(&mut ada, &began), read(&mut bo, &began));
         assert_eq!(words(&to_ada), [Some(WritingTo::You)]);
@@ -392,14 +392,14 @@ mod tests {
         }
 
         // He moves to a channel: Ada hears it changed; Bo, for whom nothing did, hears nothing.
-        amon_writes(&live, 11, None, true);
-        amon_writes(&live, 10, None, false);
+        cy_writes(&live, 11, None, true);
+        cy_writes(&live, 10, None, false);
         let moved = sent(&mut heard);
         assert_eq!(words(&read(&mut ada, &moved)), [Some(WritingTo::Others)]);
         assert!(read(&mut bo, &moved).is_empty());
 
         // He stops: both hear it.
-        amon_writes(&live, 11, None, false);
+        cy_writes(&live, 11, None, false);
         let stopped = sent(&mut heard);
         assert_eq!(words(&read(&mut ada, &stopped)), [None]);
         assert_eq!(words(&read(&mut bo, &stopped)), [None]);

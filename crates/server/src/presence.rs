@@ -535,7 +535,7 @@ pub async fn start(state: &AppState) {
 mod tests {
     use super::*;
 
-    const AMON: Id = 1;
+    const CY: Id = 1;
     const ADA: Id = 2;
     const AGENT: Id = 3;
     const BO: Id = 4;
@@ -546,16 +546,16 @@ mod tests {
     }
 
     fn members() -> Audience {
-        Audience::from(Arc::from(vec![AMON, ADA]))
+        Audience::from(Arc::from(vec![CY, ADA]))
     }
 
     #[test]
     fn online_idle_and_offline() {
         let mut tracker = Tracker::default();
-        assert_eq!(tracker.status(AMON, ADA, 0).presence, Presence::Offline);
+        assert_eq!(tracker.status(CY, ADA, 0).presence, Presence::Offline);
 
         // Connecting puts them online, and says so once.
-        let changes = tracker.connect(1, AMON, Device::Computer, 1_000);
+        let changes = tracker.connect(1, CY, Device::Computer, 1_000);
         assert_eq!(changes.statuses.len(), 1);
         assert_eq!(changes.statuses[0].shown.presence, Presence::Online);
         assert_eq!(changes.statuses[0].shown.last_active, None);
@@ -585,13 +585,13 @@ mod tests {
     fn which_devices_they_are_on() {
         let mut tracker = Tracker::default();
         // Offline: none.
-        assert_eq!(tracker.status(AMON, ADA, 0).devices, on(false, false));
+        assert_eq!(tracker.status(CY, ADA, 0).devices, on(false, false));
 
         // A phone only, then a computer too: each said as it changes.
-        assert_eq!(tracker.connect(1, AMON, Device::Phone, 1_000).statuses[0].shown.devices, on(true, false));
-        assert_eq!(tracker.connect(2, AMON, Device::Computer, 2_000).statuses[0].shown.devices, on(true, true));
+        assert_eq!(tracker.connect(1, CY, Device::Phone, 1_000).statuses[0].shown.devices, on(true, false));
+        assert_eq!(tracker.connect(2, CY, Device::Computer, 2_000).statuses[0].shown.devices, on(true, true));
         // A second phone changes nothing.
-        assert!(tracker.connect(3, AMON, Device::Phone, 3_000).statuses.is_empty());
+        assert!(tracker.connect(3, CY, Device::Phone, 3_000).statuses.is_empty());
 
         // The phones left untouched while the computer is used: once they are idle, only the computer counts.
         tracker.used(2, 60_000);
@@ -650,24 +650,24 @@ mod tests {
     #[test]
     fn a_person_was_last_online_when_they_last_used_it() {
         let mut tracker = Tracker::default();
-        tracker.remember([(AMON, 500)]);
-        assert_eq!(tracker.status(AMON, ADA, 600).last_online, Some(500));
-        tracker.connect(1, AMON, Device::Computer, 1_000);
-        tracker.connect(2, AMON, Device::Computer, 2_000);
+        tracker.remember([(CY, 500)]);
+        assert_eq!(tracker.status(CY, ADA, 600).last_online, Some(500));
+        tracker.connect(1, CY, Device::Computer, 1_000);
+        tracker.connect(2, CY, Device::Computer, 2_000);
         tracker.used(2, 3_000);
         // One device closing: still online, and nothing to store.
         let one = tracker.disconnect(2, 4_000);
         assert!(one.statuses.is_empty());
         assert!(one.left.is_empty());
-        assert_eq!(tracker.status(AMON, ADA, 4_000).presence, Presence::Online);
+        assert_eq!(tracker.status(CY, ADA, 4_000).presence, Presence::Online);
         // The last one: offline, last online when they last used Polybius on any device.
         let gone = tracker.disconnect(1, 9_000);
-        assert_eq!(gone.left, vec![(AMON, 3_000)]);
+        assert_eq!(gone.left, vec![(CY, 3_000)]);
         assert_eq!(gone.statuses[0].shown.presence, Presence::Offline);
         assert_eq!(gone.statuses[0].shown.last_online, Some(3_000));
         // Never earlier than what was known.
-        tracker.remember([(AMON, 2_000)]);
-        assert_eq!(tracker.status(AMON, ADA, 10_000).last_online, Some(3_000));
+        tracker.remember([(CY, 2_000)]);
+        assert_eq!(tracker.status(CY, ADA, 10_000).last_online, Some(3_000));
         // Closing a connection twice changes nothing.
         assert_eq!(tracker.disconnect(1, 11_000), Changes::default());
     }
@@ -675,17 +675,17 @@ mod tests {
     #[test]
     fn typing_lapses_unless_renewed() {
         let mut tracker = Tracker::default();
-        tracker.connect(1, AMON, Device::Computer, 0);
-        let began = tracker.activity(typing(AMON, 7), true, members(), 1_000);
+        tracker.connect(1, CY, Device::Computer, 0);
+        let began = tracker.activity(typing(CY, 7), true, members(), 1_000);
         assert_eq!(began.activities.len(), 1);
         assert!(began.activities[0].1);
-        assert_eq!(&*began.activities[0].2, &[AMON, ADA]);
+        assert_eq!(&*began.activities[0].2, &[CY, ADA]);
         assert_eq!(began.statuses[0].shown.activity, Some(Activity::Typing));
-        assert_eq!(tracker.activities_for(ADA), vec![typing(AMON, 7)]);
+        assert_eq!(tracker.activities_for(ADA), vec![typing(CY, 7)]);
         assert!(tracker.activities_for(AGENT).is_empty());
 
         // Renewed, it says nothing new and lasts on.
-        assert_eq!(tracker.activity(typing(AMON, 7), true, members(), 6_000), Changes::default());
+        assert_eq!(tracker.activity(typing(CY, 7), true, members(), 6_000), Changes::default());
         assert_eq!(tracker.sweep(1_000 + ACTIVITY_LASTS), Changes::default());
         // Not renewed, it lapses: its members hear it ended, and everyone that it did.
         let lapsed = tracker.sweep(6_000 + ACTIVITY_LASTS);
@@ -695,18 +695,18 @@ mod tests {
         assert!(tracker.activities_for(ADA).is_empty());
 
         // Ended by the client, it ends at once; ending it again says nothing.
-        tracker.activity(typing(AMON, 7), true, members(), 20_000);
-        let ended = tracker.activity(typing(AMON, 7), false, members(), 21_000);
+        tracker.activity(typing(CY, 7), true, members(), 20_000);
+        let ended = tracker.activity(typing(CY, 7), false, members(), 21_000);
         assert_eq!(ended.activities.len(), 1);
-        assert_eq!(tracker.activity(typing(AMON, 7), false, members(), 22_000), Changes::default());
+        assert_eq!(tracker.activity(typing(CY, 7), false, members(), 22_000), Changes::default());
     }
 
     #[test]
     fn what_shows_first_and_what_leaving_ends() {
         let mut tracker = Tracker::default();
-        tracker.connect(1, AMON, Device::Computer, 0);
-        tracker.activity(typing(AMON, 7), true, members(), 1_000);
-        let recording = PlaceActivity { activity: Activity::Recording, ..typing(AMON, 8) };
+        tracker.connect(1, CY, Device::Computer, 0);
+        tracker.activity(typing(CY, 7), true, members(), 1_000);
+        let recording = PlaceActivity { activity: Activity::Recording, ..typing(CY, 8) };
         let changes = tracker.activity(recording, true, members(), 1_000);
         assert_eq!(changes.statuses[0].shown.activity, Some(Activity::Recording));
         // Leaving ends all they were doing.
@@ -748,8 +748,8 @@ mod tests {
     fn an_agent_is_online_while_its_turn_runs_and_offline_after() {
         let mut tracker = Tracker::default();
         // At rest, never online yet: offline, with nothing to say of when.
-        assert_eq!(tracker.status(AGENT, AMON, 0).presence, Presence::Offline);
-        assert_eq!(tracker.status(AGENT, AMON, 0).last_online, None);
+        assert_eq!(tracker.status(AGENT, CY, 0).presence, Presence::Offline);
+        assert_eq!(tracker.status(AGENT, CY, 0).last_online, None);
 
         // A turn runs: online.
         let began = tracker.agents(at_work(true, 0), 1_000);
@@ -820,7 +820,7 @@ mod tests {
         let mut tracker = Tracker::default();
         // As stored, from before the restart.
         tracker.remember([(AGENT, 500)]);
-        assert_eq!(tracker.status(AGENT, AMON, 1_000).last_online, Some(500));
+        assert_eq!(tracker.status(AGENT, CY, 1_000).last_online, Some(500));
         // Writing through its draft as its turn ends: online while it shows.
         tracker.agents(at_work(true, 0), 1_000);
         tracker.activity(typing(AGENT, 7), true, members(), 1_500);
@@ -843,18 +843,18 @@ mod tests {
     #[test]
     fn what_to_keep_should_the_server_stop() {
         let mut tracker = Tracker::default();
-        tracker.connect(1, AMON, Device::Computer, 1_000);
+        tracker.connect(1, CY, Device::Computer, 1_000);
         tracker.used(1, 2_000);
         tracker.agents(at_work(true, 1), 3_000);
         // When each was last active: a person's last use; an agent's now, while its turn runs.
         let mut kept = tracker.to_keep(4_000);
         kept.sort_unstable();
-        assert_eq!(kept, vec![(AMON, 2_000), (AGENT, 4_000)]);
+        assert_eq!(kept, vec![(CY, 2_000), (AGENT, 4_000)]);
         // Its turn over, its subagent still at work: when its turn ended.
         tracker.agents(at_work(false, 1), 5_000);
         let mut kept = tracker.to_keep(9_000);
         kept.sort_unstable();
-        assert_eq!(kept, vec![(AMON, 2_000), (AGENT, 5_000)]);
+        assert_eq!(kept, vec![(CY, 2_000), (AGENT, 5_000)]);
     }
 
     fn person(id: Id) -> Party {
@@ -892,12 +892,12 @@ mod tests {
 
     #[test]
     fn the_other_party_of_a_direct_conversation() {
-        assert_eq!(other_member(&conversation("direct", &[AMON, ADA]), AMON), Some(ADA));
-        assert_eq!(other_member(&conversation("direct", &[AMON, ADA]), ADA), Some(AMON));
+        assert_eq!(other_member(&conversation("direct", &[CY, ADA]), CY), Some(ADA));
+        assert_eq!(other_member(&conversation("direct", &[CY, ADA]), ADA), Some(CY));
         // Notes to self, a channel of two, and someone not in it: none.
-        assert_eq!(other_member(&conversation("direct", &[AMON]), AMON), None);
-        assert_eq!(other_member(&conversation("channel", &[AMON, ADA]), AMON), None);
-        assert_eq!(other_member(&conversation("direct", &[AMON, ADA]), BO), None);
+        assert_eq!(other_member(&conversation("direct", &[CY]), CY), None);
+        assert_eq!(other_member(&conversation("channel", &[CY, ADA]), CY), None);
+        assert_eq!(other_member(&conversation("direct", &[CY, ADA]), BO), None);
     }
 
     /// Typing in place `channel_id`, with its other party if it is a direct conversation.
@@ -913,36 +913,36 @@ mod tests {
     #[test]
     fn each_viewer_learns_only_to_whom() {
         let mut tracker = Tracker::default();
-        tracker.connect(1, AMON, Device::Computer, 0);
-        assert_eq!(words(&tracker, AMON, ADA), None);
+        tracker.connect(1, CY, Device::Computer, 0);
+        assert_eq!(words(&tracker, CY, ADA), None);
 
-        // Amon writes to Ada: Ada is written to, everyone else sees him write to others.
-        let changes = writes(&mut tracker, AMON, 10, Some(person(ADA)), true);
+        // Cy writes to Ada: Ada is written to, everyone else sees him write to others.
+        let changes = writes(&mut tracker, CY, 10, Some(person(ADA)), true);
         assert_eq!(changes.statuses[0].seen_by(ADA).writing_to, Some(WritingTo::You));
         assert_eq!(changes.statuses[0].seen_by(BO).writing_to, Some(WritingTo::Others));
         // (What everyone is told the same way never says to whom.)
         assert_eq!(changes.statuses[0].shown.writing_to, None);
-        assert_eq!(words(&tracker, AMON, AGENT), Some(WritingTo::Others));
+        assert_eq!(words(&tracker, CY, AGENT), Some(WritingTo::Others));
 
         // And to the agent at once: Ada still first, the agent written to, the others see him write to an agent.
-        writes(&mut tracker, AMON, 11, Some(agent(AGENT)), true);
-        assert_eq!(words(&tracker, AMON, ADA), Some(WritingTo::You));
-        assert_eq!(words(&tracker, AMON, AGENT), Some(WritingTo::You));
-        assert_eq!(words(&tracker, AMON, BO), Some(WritingTo::Agent));
+        writes(&mut tracker, CY, 11, Some(agent(AGENT)), true);
+        assert_eq!(words(&tracker, CY, ADA), Some(WritingTo::You));
+        assert_eq!(words(&tracker, CY, AGENT), Some(WritingTo::You));
+        assert_eq!(words(&tracker, CY, BO), Some(WritingTo::Agent));
 
         // In a channel only: to others, for all.
-        writes(&mut tracker, AMON, 10, None, false);
-        writes(&mut tracker, AMON, 11, None, false);
-        let changes = writes(&mut tracker, AMON, 12, None, true);
+        writes(&mut tracker, CY, 10, None, false);
+        writes(&mut tracker, CY, 11, None, false);
+        let changes = writes(&mut tracker, CY, 12, None, true);
         for viewer in [ADA, AGENT, BO] {
             assert_eq!(changes.statuses[0].seen_by(viewer).writing_to, Some(WritingTo::Others));
         }
         // Recording somewhere shows before writing, which then says nothing of to whom.
-        writes(&mut tracker, AMON, 10, Some(person(ADA)), true);
-        let recording = PlaceActivity { activity: Activity::Recording, ..typing(AMON, 13) };
+        writes(&mut tracker, CY, 10, Some(person(ADA)), true);
+        let recording = PlaceActivity { activity: Activity::Recording, ..typing(CY, 13) };
         tracker.activity(recording, true, members(), 1_000);
-        assert_eq!(tracker.status(AMON, ADA, 1_000).activity, Some(Activity::Recording));
-        assert_eq!(words(&tracker, AMON, ADA), None);
+        assert_eq!(tracker.status(CY, ADA, 1_000).activity, Some(Activity::Recording));
+        assert_eq!(words(&tracker, CY, ADA), None);
     }
 
     #[test]
@@ -950,12 +950,12 @@ mod tests {
         let mut tracker = Tracker::default();
         // To another agent: grinding for people, written to for that agent.
         writes(&mut tracker, AGENT, 20, Some(agent(ROBOT)), true);
-        assert_eq!(words(&tracker, AGENT, AMON), Some(WritingTo::Agent));
+        assert_eq!(words(&tracker, AGENT, CY), Some(WritingTo::Agent));
         assert_eq!(words(&tracker, AGENT, ROBOT), Some(WritingTo::You));
-        // To Amon instead: written to for him, to others for Ada and the other agent.
+        // To Cy instead: written to for him, to others for Ada and the other agent.
         writes(&mut tracker, AGENT, 20, None, false);
-        writes(&mut tracker, AGENT, 21, Some(person(AMON)), true);
-        assert_eq!(words(&tracker, AGENT, AMON), Some(WritingTo::You));
+        writes(&mut tracker, AGENT, 21, Some(person(CY)), true);
+        assert_eq!(words(&tracker, AGENT, CY), Some(WritingTo::You));
         assert_eq!(words(&tracker, AGENT, ADA), Some(WritingTo::Others));
         assert_eq!(words(&tracker, AGENT, ROBOT), Some(WritingTo::Others));
     }
@@ -964,11 +964,11 @@ mod tests {
     fn moving_elsewhere_is_a_change_to_tell() {
         // Writing to Ada, then to Bo as well, then to Bo only: writing all along, but Ada and Bo each see it change.
         let mut tracker = Tracker::default();
-        writes(&mut tracker, AMON, 10, Some(person(ADA)), true);
-        let changes = writes(&mut tracker, AMON, 14, Some(person(BO)), true);
+        writes(&mut tracker, CY, 10, Some(person(ADA)), true);
+        let changes = writes(&mut tracker, CY, 14, Some(person(BO)), true);
         assert_eq!(changes.statuses.len(), 1);
         assert_eq!(changes.statuses[0].seen_by(BO).writing_to, Some(WritingTo::You));
-        let changes = writes(&mut tracker, AMON, 10, None, false);
+        let changes = writes(&mut tracker, CY, 10, None, false);
         assert_eq!(changes.statuses.len(), 1);
         assert_eq!(changes.statuses[0].shown.activity, Some(Activity::Typing));
         assert_eq!(changes.statuses[0].seen_by(ADA).writing_to, Some(WritingTo::Others));
@@ -978,10 +978,10 @@ mod tests {
     #[test]
     fn present_is_who_has_it_in_front_of_them() {
         let mut tracker = Tracker::default();
-        tracker.connect(1, AMON, Device::Computer, 0);
+        tracker.connect(1, CY, Device::Computer, 0);
         tracker.connect(2, ADA, Device::Computer, 0);
         tracker.visible(2, false, 1);
-        assert_eq!(tracker.present(), HashSet::from([AMON]));
+        assert_eq!(tracker.present(), HashSet::from([CY]));
     }
 
     #[tokio::test]
@@ -992,7 +992,7 @@ mod tests {
         {
             let conn = db.conn().await;
             conn.execute(
-                "INSERT INTO users (id, username, display_name, password_hash, created_at) VALUES (1, 'amon', 'Amon', '', 0)",
+                "INSERT INTO users (id, username, display_name, password_hash, created_at) VALUES (1, 'cy', 'Cy', '', 0)",
                 (),
             )
             .await

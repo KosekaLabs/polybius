@@ -1047,7 +1047,10 @@ fn conversation_body(
         ChannelKind::Direct => format!("Message {}", store.title(&channel)),
     };
     let hint = match channel.kind {
-        ChannelKind::Channel => "Say hello, or mention @claude to bring Claude in.".to_owned(),
+        ChannelKind::Channel => match store.agent() {
+            Some(agent) => format!("Say hello, or mention @{} to bring {} in.", agent.username, agent.display_name),
+            None => "Say hello.".to_owned(),
+        },
         ChannelKind::Direct => match store.other_member(&channel).and_then(|id| store.user(id)) {
             Some(u) if u.is_agent => format!("Ask {} anything: it answers every message here.", u.display_name),
             Some(u) => format!("This is the start of your conversation with {}.", u.display_name),

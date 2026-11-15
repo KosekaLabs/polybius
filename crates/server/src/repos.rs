@@ -94,7 +94,7 @@ pub struct Git {
 }
 
 /// Who a commit made in Polybius is by. Git wants an email address; Polybius asks for none, so it is the person's
-/// username at the server's host (`ada@mainframe.example`), which names them without being a mailbox. Someone who
+/// username at the server's host (`ada@host.example`), which names them without being a mailbox. Someone who
 /// linked their GitHub account has GitHub's own address for it instead (`{number}+{login}@users.noreply.github.com`),
 /// so GitHub shows their commits as theirs once a repository reaches it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -967,7 +967,7 @@ pub async fn import_local(state: &AppState, id: Id, folder: &FsPath, who: &User)
         return Err(ApiError::BadRequest(format!("It could not be imported: {}", said.trim())));
     }
     let identity = Identity::of(who, &state.public_origin);
-    // (Named by its folder or file, as people know the project: `kalium`, not the bundle's path.)
+    // (Named by its folder or file, as people know the project: `engine`, not the bundle's path.)
     let label = folder.file_stem().map_or_else(|| folder.display().to_string(), |n| n.to_string_lossy().into_owned());
     bring_in_fetched(state, id, &repo, &before, remote_head, &label, &identity).await?;
     crate::announce::said_in_channel(state, who, id, &channel.name, &repo, &before).await;
@@ -1825,15 +1825,15 @@ mod tests {
 
     #[test]
     fn a_linked_github_account_gives_the_commits_its_address() {
-        let plain = Identity::of(&someone(None), "https://mainframe.example:3500");
-        assert_eq!(plain, Identity { name: "Ada Lovelace".into(), address: "ada@mainframe.example".into() });
-        let linked = Identity::of(&someone(Some(("AdaL", 1_234_567))), "https://mainframe.example:3500");
+        let plain = Identity::of(&someone(None), "https://host.example:3500");
+        assert_eq!(plain, Identity { name: "Ada Lovelace".into(), address: "ada@host.example".into() });
+        let linked = Identity::of(&someone(Some(("AdaL", 1_234_567))), "https://host.example:3500");
         assert_eq!(linked.name, "Ada Lovelace");
         assert_eq!(linked.address, "1234567+AdaL@users.noreply.github.com");
         // A login without its number (or the other way round) is no link.
         let mut half = someone(Some(("AdaL", 1)));
         half.github_id = None;
-        assert_eq!(Identity::of(&half, "https://mainframe.example").address, "ada@mainframe.example");
+        assert_eq!(Identity::of(&half, "https://host.example").address, "ada@host.example");
     }
 
     /// Git, in a repository of a test's own, with nothing of the machine's own settings and the environment given.
@@ -1858,26 +1858,26 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("polybius-authors-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let agent = Identity { name: "Claude".into(), address: "claude@mainframe.example".into() };
-        let ada = Identity::of(&someone(Some(("AdaL", 1_234_567))), "https://mainframe.example");
+        let agent = Identity { name: "Claude".into(), address: "claude@host.example".into() };
+        let ada = Identity::of(&someone(Some(("AdaL", 1_234_567))), "https://host.example");
         let who = |commit: &str| git_in(&dir, &["log", "-1", "--format=%an <%ae> / %cn <%ce>", commit], &[]);
         git_in(&dir, &["init", "--quiet", "--initial-branch=dev"], &[]);
         // In a copy with no author set (the agent's own work), git takes the agent for both, and never asks who it is.
         git_in(&dir, &["commit", "--quiet", "--allow-empty", "-m", "own"], &agent.committing());
-        assert_eq!(who("HEAD"), "Claude <claude@mainframe.example> / Claude <claude@mainframe.example>");
+        assert_eq!(who("HEAD"), "Claude <claude@host.example> / Claude <claude@host.example>");
         // With the asker set as the copy's author, git takes them as the author, the agent still the committer.
         git_in(&dir, &["config", "author.name", &ada.name], &[]);
         git_in(&dir, &["config", "author.email", &ada.address], &[]);
         git_in(&dir, &["commit", "--quiet", "--allow-empty", "-m", "asked"], &agent.committing());
-        assert_eq!(who("HEAD"), "Ada Lovelace <1234567+AdaL@users.noreply.github.com> / Claude <claude@mainframe.example>");
+        assert_eq!(who("HEAD"), "Ada Lovelace <1234567+AdaL@users.noreply.github.com> / Claude <claude@host.example>");
         // What it commits on its own initiative, in its own name.
         let own = format!("--author={} <{}>", agent.name, agent.address);
         git_in(&dir, &["commit", "--quiet", "--allow-empty", "-m", "mine", &own], &agent.committing());
-        assert_eq!(who("HEAD"), "Claude <claude@mainframe.example> / Claude <claude@mainframe.example>");
+        assert_eq!(who("HEAD"), "Claude <claude@host.example> / Claude <claude@host.example>");
         // What Polybius commits for it names the asker and the agent whatever the copy says.
         git_in(&dir, &["config", "author.name", "Someone Else"], &[]);
         git_in(&dir, &["commit", "--quiet", "--allow-empty", "-m", "left"], &agent.making(&ada));
-        assert_eq!(who("HEAD"), "Ada Lovelace <1234567+AdaL@users.noreply.github.com> / Claude <claude@mainframe.example>");
+        assert_eq!(who("HEAD"), "Ada Lovelace <1234567+AdaL@users.noreply.github.com> / Claude <claude@host.example>");
         // And the notices read both.
         let listed = git_in(&dir, &["log", LOG_FORMAT, "-n", "2"], &[]);
         let commits = parse_commits(&listed);

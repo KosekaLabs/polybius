@@ -686,13 +686,13 @@ mod tests {
 
     #[test]
     fn bare_addresses_are_links() {
-        let html = render("see https://github.com/KosekaLabs/polybius/pull/12, and (https://koseka.net).", &[], None);
+        let html = render("see https://github.com/KosekaLabs/polybius/pull/12, and (https://example.com).", &[], None);
         assert!(html.contains(r#"<a href="https://github.com/KosekaLabs/polybius/pull/12">"#));
-        assert!(html.contains(r#"<a href="https://koseka.net">https://koseka.net</a>)."#));
+        assert!(html.contains(r#"<a href="https://example.com">https://example.com</a>)."#));
         // Not inside code, nor inside a link that already has its text.
         let code = render("`https://example.com`", &[], None);
         assert!(!code.contains("<a "));
-        let link = render("[the site](https://koseka.net)", &[], None);
+        let link = render("[the site](https://example.com)", &[], None);
         assert_eq!(link.matches("<a ").count(), 1);
         // Underscores and tildes do not cut an address short.
         let wiki =
@@ -703,8 +703,8 @@ mod tests {
 
     #[test]
     fn email_autolinks_keep_mailto() {
-        let html = render("write to <team@koseka.net>", &[], None);
-        assert!(html.contains(r#"href="mailto:team@koseka.net""#));
+        let html = render("write to <team@example.com>", &[], None);
+        assert!(html.contains(r#"href="mailto:team@example.com""#));
     }
 
     #[test]
@@ -720,7 +720,7 @@ mod tests {
         let html = render_repo(
             "<div align=\"center\"><img src=\"../img/logo.svg\" alt=\"Logo\"> <script>alert(1)</script></div>\n\n\
              <a href=\"https://x\"><img src=\"https://img.shields.io/x\" alt=\"badge\"></a>\n\n\
-             See [the guide](guide.md#start), [the code](../src/), [a site](https://koseka.net) and [here](#usage).\n",
+             See [the guide](guide.md#start), [the code](../src/), [a site](https://example.com) and [here](#usage).\n",
             &repo,
         );
         assert!(!html.contains("<script>") && !html.contains("<div") && !html.contains("alert"));
@@ -728,7 +728,7 @@ mod tests {
         assert!(!html.contains("shields.io"));
         assert!(html.contains(r##"href="#code:docs/guide.md""##));
         assert!(html.contains(r##"href="#code:src/""##));
-        assert!(html.contains(r#"href="https://koseka.net""#));
+        assert!(html.contains(r#"href="https://example.com""#));
         assert!(html.contains(r##"href="#">here"##));
     }
 

@@ -319,7 +319,7 @@ pub async fn start(state: &AppState) {
 mod tests {
     use super::*;
 
-    const AMON: Id = 1;
+    const CY: Id = 1;
     const ADA: Id = 2;
     const AGENT: Id = 3;
     /// A moment on a minute's start.
@@ -358,14 +358,14 @@ mod tests {
     #[test]
     fn a_visible_page_counts_whether_or_not_it_is_used() {
         let mut screens = Screens::default();
-        screens.open(1, AMON, Device::Computer);
+        screens.open(1, CY, Device::Computer);
         screens.credit(T, &[]);
         // Nothing before the first credit.
         assert!(screens.take().is_empty());
         screens.view(1, Some(10));
         screens.credit(T + 5_000, &[]);
         screens.credit(T + 10_000, &[]);
-        assert_eq!(totals(&screens.take()), BTreeMap::from([((AMON, 10, "computer"), 10_000)]));
+        assert_eq!(totals(&screens.take()), BTreeMap::from([((CY, 10, "computer"), 10_000)]));
         // Hidden, it counts no more; shown again, it does, in no conversation.
         screens.visible(1, false);
         screens.credit(T + 15_000, &[]);
@@ -373,7 +373,7 @@ mod tests {
         screens.visible(1, true);
         screens.view(1, None);
         screens.credit(T + 20_000, &[]);
-        assert_eq!(totals(&screens.take()), BTreeMap::from([((AMON, 0, "computer"), 5_000)]));
+        assert_eq!(totals(&screens.take()), BTreeMap::from([((CY, 0, "computer"), 5_000)]));
         // Closed, nothing.
         screens.close(1);
         screens.credit(T + 25_000, &[]);
@@ -383,9 +383,9 @@ mod tests {
     #[test]
     fn two_screens_at_once_never_count_twice() {
         let mut screens = Screens::default();
-        screens.open(1, AMON, Device::Computer);
-        screens.open(2, AMON, Device::Phone);
-        screens.open(3, AMON, Device::Computer);
+        screens.open(1, CY, Device::Computer);
+        screens.open(2, CY, Device::Phone);
+        screens.open(3, CY, Device::Computer);
         screens.view(1, Some(10));
         screens.view(2, Some(11));
         screens.view(3, Some(10));
@@ -393,9 +393,9 @@ mod tests {
         screens.credit(T, &[]);
         screens.credit(T + 6_000, &[]);
         let sums = totals(&screens.take());
-        // Amon's six seconds, half on each of the two things on his screens (two pages on the same count once).
-        assert_eq!(sums[&(AMON, 10, "computer")], 3_000);
-        assert_eq!(sums[&(AMON, 11, "phone")], 3_000);
+        // Cy's six seconds, half on each of the two things on his screens (two pages on the same count once).
+        assert_eq!(sums[&(CY, 10, "computer")], 3_000);
+        assert_eq!(sums[&(CY, 11, "phone")], 3_000);
         assert_eq!(sums[&(ADA, 0, "phone")], 6_000);
         assert_eq!(sums.len(), 3);
     }
@@ -413,10 +413,10 @@ mod tests {
     #[test]
     fn a_stall_credits_little() {
         let mut screens = Screens::default();
-        screens.open(1, AMON, Device::Computer);
+        screens.open(1, CY, Device::Computer);
         screens.credit(T, &[]);
         screens.credit(T + 10 * MINUTE, &[]);
-        assert_eq!(totals(&screens.take())[&(AMON, 0, "computer")], MAX_GAP);
+        assert_eq!(totals(&screens.take())[&(CY, 0, "computer")], MAX_GAP);
         // A clock going back credits nothing.
         screens.credit(T, &[]);
         assert!(screens.take().is_empty());
@@ -435,16 +435,16 @@ mod tests {
         let (db, dir) = workspace("fold").await;
         let now = T + 40 * DAY;
         let old = T + 3 * HOUR; // more than 30 days before now
-        let bucket = |start, channel| Bucket { user: AMON, start, channel, device: "computer" };
+        let bucket = |start, channel| Bucket { user: CY, start, channel, device: "computer" };
         store(&db, &[(bucket(old + MINUTE, 10), 20_000), (bucket(old + 2 * MINUTE, 10), 30_000)]).await;
         store(&db, &[(bucket(old + 2 * MINUTE, 10), 10_000), (bucket(old, 10), 5_000)]).await;
         store(&db, &[(bucket(old + 5 * MINUTE, 11), 1_000), (bucket(now - MINUTE, 10), 60_000)]).await;
         // Something older than 400 days.
         store(&db, &[(bucket(now - KEPT - HOUR, 10), 9_000)]).await;
-        assert_eq!(read(&db, AMON, old, i64::MAX).await.unwrap().len(), 5);
+        assert_eq!(read(&db, CY, old, i64::MAX).await.unwrap().len(), 5);
 
         fold(&db, now).await.unwrap();
-        let mut kept = read(&db, AMON, 0, i64::MAX).await.unwrap();
+        let mut kept = read(&db, CY, 0, i64::MAX).await.unwrap();
         kept.sort();
         // The old minutes of each conversation are now their hour (the hour's own first minute included), the recent
         // ones stay minutes, and the oldest are gone.
@@ -458,7 +458,7 @@ mod tests {
         );
         // Folding again changes nothing.
         fold(&db, now).await.unwrap();
-        let mut again = read(&db, AMON, 0, i64::MAX).await.unwrap();
+        let mut again = read(&db, CY, 0, i64::MAX).await.unwrap();
         again.sort();
         assert_eq!(again, kept);
         drop(db);

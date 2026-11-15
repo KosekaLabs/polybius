@@ -276,7 +276,7 @@ fn subagents_tag(store: Store, user_id: Id) -> View {
     }
 }
 
-/// What people are doing in a place, in words: `Amon is writing…`, `Amon and Kai are writing…`, `Ada is recording…`.
+/// What people are doing in a place, in words: `Bo is writing…`, `Bo and Cy are writing…`, `Ada is recording…`.
 /// Each person shows once, with what shows first (recording, then attaching, then writing).
 pub fn describe(people: &[(String, Activity)]) -> Option<String> {
     let mut each: Vec<(String, Activity)> = Vec::new();
@@ -664,16 +664,15 @@ mod tests {
     fn what_people_do_here() {
         let one = |name: &str, activity| (name.to_owned(), activity);
         assert_eq!(describe(&[]), None);
-        assert_eq!(describe(&[one("Amon", Activity::Typing)]).as_deref(), Some("Amon is writing…"));
+        assert_eq!(describe(&[one("Bo", Activity::Typing)]).as_deref(), Some("Bo is writing…"));
         assert_eq!(
-            describe(&[one("Amon", Activity::Typing), one("Kai", Activity::Typing)]).as_deref(),
-            Some("Amon and Kai are writing…")
+            describe(&[one("Bo", Activity::Typing), one("Cy", Activity::Typing)]).as_deref(),
+            Some("Bo and Cy are writing…")
         );
         // Each person once, with what shows first.
         assert_eq!(
-            describe(&[one("Amon", Activity::Typing), one("Amon", Activity::Recording), one("Kai", Activity::Attaching)])
-                .as_deref(),
-            Some("Amon is recording… · Kai is attaching a file…")
+            describe(&[one("Bo", Activity::Typing), one("Bo", Activity::Recording), one("Cy", Activity::Attaching)]).as_deref(),
+            Some("Bo is recording… · Cy is attaching a file…")
         );
         let many: Vec<(String, Activity)> = ["A", "B", "C", "D"].iter().map(|n| one(n, Activity::Typing)).collect();
         assert_eq!(describe(&many).as_deref(), Some("4 people are writing…"));

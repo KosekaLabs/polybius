@@ -37,7 +37,7 @@ lint:
     - linters: [ALL]
       paths:
         - crates/web/public/whiteboard/**
-    # The Solar icon set, copied unchanged from koseka-brand (icons/sync-icons.sh): not ours to lint or reformat.
+    # The Solar icon set, copied unchanged from its packaging: not ours to lint or reformat.
     - linters: [ALL]
       paths:
         - crates/web/public/icons/solar/**

@@ -37,7 +37,7 @@ fn system_is_dark() -> bool {
 /// The choice remembered on this device, or the defaults (the house style, following the system).
 pub fn remembered() -> (Theme, Mode) {
     let get = |key| storage().and_then(|s| s.get_item(key).ok().flatten());
-    // The default theme was called "koseka" before it was "mono"; a device that chose it keeps it.
+    // The default theme had another name before it was "mono"; a device that chose it keeps it.
     let theme = get(THEME_KEY)
         .map(|id| if id == "koseka" { "mono".to_owned() } else { id })
         .and_then(|id| Theme::ALL.into_iter().find(|t| t.id() == id))
