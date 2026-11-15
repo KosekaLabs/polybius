@@ -1,11 +1,13 @@
-//! The agent's inbox: the files attached to the messages it reads with a request (the conversation it is shown),
-//! copied into its folder for that request (`agent/inbox/<message id>/<name>`), so it can open them: Claude Code reads
-//! images, PDFs and text. It only ever holds what that conversation shows, so the agent gets no file of a message it
-//! does not read anyway, and it is emptied when each piece of work begins and when it ends, so nothing of one
-//! conversation is left for the next. A resident session has an inbox of its own instead, outside the agent's folder
-//! and given to it read only (`agent-inbox/<channel>-<thread, or 0>` in the data folder): each message adds its files
-//! there, and it is emptied when the session has nothing left to do, and when it closes. Voice messages are read by
-//! their transcripts instead.
+//! The agent's inbox: the files attached to the messages it reads, so it can open them (Claude Code reads images, PDFs
+//! and text). It only ever holds what the agent reads, so it gets no file of a message it does not read anyway. Each
+//! place where the agent is asked has an inbox of its own, outside the agent's folder and given to it read only
+//! (`agent-inbox/<channel>-<thread, or 0>` in the data folder): what it reads with its `read` tool brings the files
+//! there (`<message id>/<name>`), wherever it read them, and the inbox is emptied when a piece of work there begins and
+//! ends (a resident session's when it has nothing left to do, and when it closes), so nothing of one conversation is
+//! left for the next. What it is given to read with a request instead (a scheduled look's thread; the conversation,
+//! when it has no tools) brings its files into its shared inbox (`agent/inbox/<message id>/<name>`, in its folder),
+//! made anew for each piece of work, or into the place's own for a resident session. Voice messages are read by their
+//! transcripts instead.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -155,10 +157,16 @@ fn places_in(root: &FsPath, messages: &[Message]) -> HashMap<Id, Option<PathBuf>
 /// How the transcript shows an attachment: where the agent finds it, or that it is not given (or, without an inbox,
 /// only its name).
 pub fn said(inbox: Option<&Inbox>, attachment: &Attachment) -> String {
+    format!(" [attached: {}]", given(inbox, attachment))
+}
+
+/// An attachment as the agent is told of it: its name, and where it finds it (`plan.png, at …/plan.png`), or that it
+/// is not given (or, without an inbox, only its name).
+pub fn given(inbox: Option<&Inbox>, attachment: &Attachment) -> String {
     match inbox.and_then(|inbox| inbox.places.get(&attachment.id)) {
-        Some(Some(path)) => format!(" [attached: {}, at {}]", attachment.name, path.display()),
-        Some(None) => format!(" [attached: {}, too large to be given to you]", attachment.name),
-        None => format!(" [attached: {}]", attachment.name),
+        Some(Some(path)) => format!("{}, at {}", attachment.name, path.display()),
+        Some(None) => format!("{}, too large to be given to you", attachment.name),
+        None => attachment.name.clone(),
     }
 }
 

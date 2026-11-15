@@ -1,8 +1,8 @@
 //! The agent's pieces of work as they go. Each place where it is asked (a channel's thread, a direct conversation, or a
-//! thread in one) has its own Claude Code session, which every request there carries on (`--resume`), reading only what
-//! was said since it last read the conversation: so a long piece of work goes on over many messages, from any device,
-//! as it would in Claude Code itself. While it works, its members see what it is doing now ("Running cargo test") and
-//! for how long, as Claude Code's stream tells it, and everyone whether it thinks or uses a tool; only the admin may
+//! thread in one) has its own Claude Code session, which every request there carries on (`--resume`), told of what is
+//! new there since it last read it (a notice, see `notices`): so a long piece of work goes on over many messages, from
+//! any device, as it would in Claude Code itself. While it works, its members see what it is doing now ("Running cargo
+//! test") and for how long, as Claude Code's stream tells it, and everyone whether it thinks or uses a tool; only the admin may
 //! stop it: all of an agent's work at once, in every place (in the settings, Agents), or the work in one place. What a
 //! stop cuts short is answered as stopped, and never runs again after a restart.
 
@@ -38,9 +38,10 @@ pub type Place = (Id, Option<Id>);
 
 /// What the agent is told of its sessions, besides its instructions.
 pub const CONTINUING: &str = "Each place where you are asked (a channel's thread, a direct conversation) is one session \
-     of yours that goes on: each new request there brings only what was said since you last read the conversation, your \
-     own answers included as they were posted (when someone stopped your work, or it failed, the answer posted in your \
-     name says so). Carry on from where you left off.";
+     of yours that goes on: each new request there comes as a notice of what is new since you last read the place, which \
+     you read with `read`, your own answers included as they were posted (when someone stopped your work, or it failed, \
+     the answer posted in your name says so); without your workspace tools, it brings what was said since instead. Carry \
+     on from where you left off.";
 
 /// The longest step shown, in characters.
 const STEP_LENGTH: usize = 120;

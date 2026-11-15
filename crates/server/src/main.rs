@@ -27,6 +27,7 @@ mod instructions;
 mod jobs;
 mod live;
 mod looks;
+mod notices;
 mod order;
 mod parties;
 mod pending;

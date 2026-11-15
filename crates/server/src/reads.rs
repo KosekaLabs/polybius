@@ -1,7 +1,8 @@
 //! Read receipts: how far each party has read in each place (a conversation, or a thread in it), kept on the server so
 //! that every member sees who has read what. A person's page says what it shows them (`POST /api/channels/{id}/reads`),
-//! posting a message reads up to it, and an agent reads up to what it is given (a request, its `read` tool). A mark
-//! only moves forward; each move is told to the conversation's members (`Event::Read`), who load the marks with the
+//! posting a message reads up to it, and an agent reads up to what it reads with its `read` tool (or what it is given
+//! to read: a scheduled look's thread), never up to what it is only told of (a notice, see `notices`). A mark only
+//! moves forward; each move is told to the conversation's members (`Event::Read`), who load the marks with the
 //! conversation (`GET /api/channels/{id}/reads`).
 
 use axum::{
@@ -9,7 +10,7 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use polybius_protocol::{Channel, Event, Id, MarkRead, ReadMark};
+use polybius_protocol::{Channel, Event, Id, MarkRead, ReadMark, User};
 
 use crate::{
     AppState,
@@ -30,6 +31,55 @@ pub async fn mark(state: &AppState, user_id: Id, channel: &Channel, thread_root:
         Ok(Some(mark)) => state.live.send(audience(channel), Event::Read(mark)),
         Ok(None) => {}
         Err(e) => tracing::warn!("Could not keep how far party {user_id} read in channel {}: {e}", channel.id),
+    }
+}
+
+/// `user` wrote the message `message_id` in a place: a person has read the place up to it. An agent only if it had
+/// read everything before it there: its mark moves only as it reads (with its `read` tool), so a message that came
+/// while it was writing stays new to it (see `notices`).
+pub async fn wrote(state: &AppState, user: &User, channel: &Channel, thread_root: Option<Id>, message_id: Id) {
+    if user.is_agent {
+        let before = crate::chat::messages_before(&state.db, channel.id, thread_root, message_id, 1).await;
+        let read = last_read(&state.db, user.id, channel.id, thread_root).await;
+        let caught_up = match (before, read) {
+            (Ok(before), Ok(read)) => before.last().is_none_or(|m| read.is_some_and(|(at, _)| at >= m.id)),
+            _ => false,
+        };
+        if !caught_up {
+            return;
+        }
+    }
+    mark(state, user.id, channel, thread_root, message_id).await;
+}
+
+/// How far a party has read in a place, and when: the newest message it read there, if any.
+pub async fn last_read(db: &Db, user_id: Id, channel_id: Id, thread_root: Option<Id>) -> ApiResult<Option<(Id, i64)>> {
+    let conn = db.conn().await;
+    let mut rows = conn
+        .query(
+            "SELECT message_id, read_at FROM reads WHERE user_id = ?1 AND channel_id = ?2 AND thread_root = ?3",
+            (user_id, channel_id, thread_root.unwrap_or(0)),
+        )
+        .await?;
+    Ok(match rows.next().await? {
+        Some(row) => Some((row.get(0)?, row.get(1)?)),
+        None => None,
+    })
+}
+
+/// A party has read a place again at the time `at`, its mark where it was: what was edited there before is no longer
+/// new to it (see `notices`). Nothing fails for the caller.
+pub async fn reread(db: &Db, user_id: Id, channel_id: Id, thread_root: Option<Id>, at: i64) {
+    let done = db
+        .conn()
+        .await
+        .execute(
+            "UPDATE reads SET read_at = ?4 WHERE user_id = ?1 AND channel_id = ?2 AND thread_root = ?3 AND read_at < ?4",
+            (user_id, channel_id, thread_root.unwrap_or(0), at),
+        )
+        .await;
+    if let Err(e) = done {
+        tracing::warn!("Could not keep when party {user_id} read channel {channel_id} again: {e}");
     }
 }
 
@@ -142,7 +192,7 @@ pub async fn read(
 
 #[cfg(test)]
 mod tests {
-    use polybius_protocol::{NewMessage, User};
+    use polybius_protocol::NewMessage;
 
     use super::*;
 
