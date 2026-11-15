@@ -687,6 +687,9 @@ mod tests {
         call(&state, &bo, &calls, "post", &json!({ "to": "@cy", "text": "From Bo: lunch?" })).await.unwrap();
         assert!(!calls.wrote_in(here));
         assert_eq!(crate::agents::turn_body("Done.".into(), &[], false).as_deref(), Some("Done."));
+        // A turn that said nothing posts nothing: no word stands in for it.
+        assert_eq!(crate::agents::turn_body(String::new(), &[], false), None);
+        assert!(crate::agents::turn_body(" ".into(), &["My changes went to dev.".into()], false).is_some());
         // A turn that sent its answer here: only where its changes went is said, if anywhere.
         call(&state, &bo, &calls, "draft", &json!({ "to": "#team", "thread": 2, "text": "Lunch is at noon." })).await.unwrap();
         call(&state, &bo, &calls, "send", &json!({ "to": "#team", "thread": 1 })).await.unwrap();

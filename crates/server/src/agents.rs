@@ -741,7 +741,8 @@ async fn look_in(state: &AppState, name: &str, minutes: u64) -> Result<(), Strin
     // (Its members' progress line goes away even when the look was quiet and nothing is posted.)
     state.live.send(crate::chat::audience(&channel), thinking(false));
     let done = done?;
-    let quiet = done.answer.trim().trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case("quiet");
+    let words = done.answer.trim().trim_matches(|c: char| !c.is_alphanumeric());
+    let quiet = words.is_empty() || words.eq_ignore_ascii_case("quiet");
     // (A look a restart cut short does not run again: the next one comes on time. Only where its changes went is said,
     // as when the agent sent what it had to say itself.)
     let body = if done.sent_here {
@@ -789,9 +790,10 @@ pub(crate) fn changes_only(changes: &[String]) -> Option<String> {
 }
 
 /// What is posted when a turn ends: its answer, then where its changes went; or, when the agent sent its answer itself
-/// in the place through its draft (`sent_here`), only where its changes went, if anywhere.
+/// in the place through its draft (`sent_here`), or said nothing, only where its changes went, if anywhere. Nothing
+/// stands in for an answer that was not given.
 pub(crate) fn turn_body(answer: String, changes: &[String], sent_here: bool) -> Option<String> {
-    if sent_here { changes_only(changes) } else { Some(answer_body(answer, changes)) }
+    if sent_here || answer.trim().is_empty() { changes_only(changes) } else { Some(answer_body(answer, changes)) }
 }
 
 /// Posts the agent's answer in a place. An answer to a comment on a line of a pull request's changes stays on that

@@ -901,7 +901,7 @@ impl Task {
         let sent_here = self.rested() && !is_error;
         let answer = match (is_error, text.is_empty()) {
             (false, false) => text,
-            (false, true) => "Done.".to_owned(),
+            (false, true) => String::new(),
             (true, _) => {
                 let said = if text.is_empty() { "unknown".to_owned() } else { text };
                 let problem = format!("Claude Code answered with an error: {said}");
