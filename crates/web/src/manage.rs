@@ -287,6 +287,8 @@ mod tests {
             is_agent,
             avatar: None,
             may_deploy: is_admin,
+            github_login: None,
+            github_id: None,
         }
     }
 
