@@ -1,7 +1,8 @@
 //! A party's profile, as anyone in the workspace sees it (`GET /api/parties/{id}/profile?project=`): beyond what everyone
 //! knows of them (their picture, names, role, bio and GitHub account), the commits that count as theirs over the last 53
-//! weeks (`contributions.rs`) and the time they spent in Polybius over the last 31 days (`screentime.rs`), for all the
-//! projects the one asking may see, or for one of them. The server decides what the one asking may see.
+//! weeks (`contributions.rs`), for all the projects the one asking may see, or for one of them; and apart, the time they
+//! spent in Polybius over a period (`GET /api/parties/{id}/time?from=&to=`, `screentime.rs`), which projects do not
+//! filter. The server decides what the one asking may see.
 
 use std::collections::HashSet;
 
@@ -18,17 +19,16 @@ use crate::{
     contributions::{self, Whom},
     db::Db,
     error::{ApiError, ApiResult},
-    screentime::{self, DAY, MINUTE},
+    screentime::{self, DAY, HOUR, MINUTE},
 };
 
 /// How far back the calendar's commits go: its 53 weeks, and a day more for time zones.
 const COMMITS_DAYS: i64 = 53 * 7 + 1;
-/// How far back time connected is told: 30 days, and a day more for time zones.
-const TIME_DAYS: i64 = 31;
-/// How far back the kinds of device are counted.
-const DEVICE_DAYS: i64 = 30;
 /// A quarter of an hour: every time zone's offset is a whole number of them.
 const QUARTER: i64 = 15 * MINUTE;
+/// The longest period told by quarter of an hour; a longer one is told by the hour (as what is older than 30 days is
+/// kept).
+const QUARTERS_UP_TO: i64 = 35 * DAY;
 
 /// What a profile is asked for: one project, or none for all of them.
 #[derive(Deserialize)]
@@ -73,40 +73,78 @@ async fn ids(conn: &turso::Connection, sql: &str, params: impl turso::IntoParams
     Ok(ids)
 }
 
-/// Time connected as the one asking may see it, from a party's buckets (start, conversation, kind of device,
-/// milliseconds): only those of the conversations `seen` keeps, by quarter of an hour over the last 31 days, and by kind
-/// of device over the last 30.
+/// Time connected over the period `from`..`to` as the one asking may see it, from a party's buckets (start,
+/// conversation, kind of device, milliseconds): only those of the conversations `seen` keeps, by quarter of an hour (by
+/// the hour, for a period over 35 days), and by kind of device.
 pub fn time_connected(
     buckets: &[(Timestamp, Id, String, i64)],
     seen: impl Fn(Id) -> bool,
-    now: Timestamp,
+    (from, to): (Timestamp, Timestamp),
     since: Option<Timestamp>,
+    first: Option<Timestamp>,
 ) -> TimeConnected {
-    let mut quarters: std::collections::BTreeMap<Timestamp, i64> = std::collections::BTreeMap::new();
+    let step = if to - from > QUARTERS_UP_TO { HOUR } else { QUARTER };
+    let mut steps: std::collections::BTreeMap<Timestamp, i64> = std::collections::BTreeMap::new();
     let (mut phone, mut computer) = (0_i64, 0_i64);
     for (start, channel, device, ms) in buckets {
-        if *start < now - TIME_DAYS * DAY || !seen(*channel) {
+        if *start < from || *start >= to || !seen(*channel) {
             continue;
         }
-        *quarters.entry(start - start.rem_euclid(QUARTER)).or_default() += ms;
-        if *start >= now - DEVICE_DAYS * DAY {
-            match device.as_str() {
-                "phone" => phone += ms,
-                "computer" => computer += ms,
-                _ => {}
-            }
+        *steps.entry(start - start.rem_euclid(step)).or_default() += ms;
+        match device.as_str() {
+            "phone" => phone += ms,
+            "computer" => computer += ms,
+            _ => {}
         }
     }
     let seconds = |ms: i64| u64::try_from(ms / 1000).unwrap_or(0);
     TimeConnected {
         since,
-        quarters: quarters
+        first,
+        from,
+        to,
+        step,
+        buckets: steps
             .into_iter()
             .filter_map(|(at, ms)| u32::try_from(ms / 1000).ok().filter(|s| *s > 0).map(|s| (at, s)))
             .collect(),
         phone: seconds(phone),
         computer: seconds(computer),
     }
+}
+
+/// What time connected is asked for: a period, from its start to its end (excluded), in milliseconds.
+#[derive(Deserialize)]
+pub struct TimeQuery {
+    from: Timestamp,
+    to: Timestamp,
+}
+
+/// `GET /api/parties/{id}/time?from=&to=`: a party's time connected over a period, for anyone signed in, within the
+/// conversations they share with the party (`shared_places`). A period reaching further back than what is kept starts
+/// where it does.
+pub async fn time(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+    Query(query): Query<TimeQuery>,
+) -> ApiResult<Json<TimeConnected>> {
+    let party = user_by_id(&state.db, id).await?.ok_or_else(|| ApiError::NotFound("There is no such party.".into()))?;
+    let now = crate::db::now();
+    let from = query.from.max(now - screentime::KEPT - DAY);
+    if query.to <= from {
+        return Err(ApiError::BadRequest("A period ends after it starts, within the last 400 days.".into()));
+    }
+    let places = shared_places(&state.db, &me, party.id).await?;
+    let first = screentime::firsts(&state.db, party.id)
+        .await?
+        .into_iter()
+        .filter(|(channel, _)| places.contains(channel))
+        .map(|(_, at)| at)
+        .min();
+    let buckets = screentime::read(&state.db, party.id, from, query.to).await?;
+    let since = screentime::since(&state.db).await;
+    Ok(Json(time_connected(&buckets, |channel| places.contains(&channel), (from, query.to), since, first)))
 }
 
 /// `GET /api/parties/{id}/profile?project=`: a party's profile, for anyone signed in, within what they share with the
@@ -134,12 +172,6 @@ pub async fn profile(
     let now = crate::db::now();
     let commits =
         contributions::commits(&state, &Whom::of(&party, &state.public_origin), &hosted, now - COMMITS_DAYS * DAY).await;
-    let places = match query.project {
-        Some(project) => HashSet::from([project]),
-        None => shared_places(&state.db, &me, party.id).await?,
-    };
-    let buckets = screentime::read(&state.db, party.id, now - TIME_DAYS * DAY).await?;
-    let time = time_connected(&buckets, |channel| places.contains(&channel), now, screentime::since(&state.db).await);
     let projects = projects
         .into_iter()
         .map(|c| ChannelName {
@@ -150,7 +182,7 @@ pub async fn profile(
             manages: false,
         })
         .collect();
-    Ok(Json(PartyProfile { party: party.id, projects, project: query.project, commits, time }))
+    Ok(Json(PartyProfile { party: party.id, projects, project: query.project, commits }))
 }
 
 #[cfg(test)]
@@ -170,26 +202,25 @@ mod tests {
             bucket(now - DAY + QUARTER, 10, "computer", 15_000),
             // In a conversation the viewer does not share.
             bucket(now - DAY, 11, "phone", 60_000),
-            // An hour folded long ago: 30 to 31 days back, told but not in the devices' count.
-            bucket(now - 30 * DAY - 2 * 60 * MINUTE, 10, "computer", 600_000),
-            // Too old to tell.
+            // An hour folded long ago.
+            bucket(now - 30 * DAY - 2 * HOUR, 10, "computer", 600_000),
+            // Before the period.
             bucket(now - 32 * DAY, 10, "computer", 600_000),
             // An agent's, on no device.
             bucket(now - 2 * DAY, 10, "", 5_000),
         ];
-        let time = time_connected(&buckets, |c| c != 11, now, Some(T));
+        let week = (now - 7 * DAY, now);
+        let time = time_connected(&buckets, |c| c != 11, week, Some(T), Some(T + DAY));
         let quarter = |at: Timestamp| at - at.rem_euclid(QUARTER);
-        assert_eq!(time.since, Some(T));
-        assert_eq!(
-            time.quarters,
-            [
-                (quarter(now - 30 * DAY - 2 * 60 * MINUTE), 600),
-                (quarter(now - 2 * DAY), 5),
-                (quarter(now - DAY), 90),
-                (quarter(now - DAY + QUARTER), 15)
-            ]
-        );
+        assert_eq!((time.since, time.first, time.from, time.to, time.step), (Some(T), Some(T + DAY), week.0, now, QUARTER));
+        assert_eq!(time.buckets, [(quarter(now - 2 * DAY), 5), (quarter(now - DAY), 90), (quarter(now - DAY + QUARTER), 15)]);
         assert_eq!((time.phone, time.computer), (30, 75));
+        // A longer period, by the hour: the folded hour is in it, what came before is not.
+        let long = time_connected(&buckets, |c| c != 11, (now - 31 * DAY, now + 5 * DAY), None, None);
+        let hour = |at: Timestamp| at - at.rem_euclid(HOUR);
+        assert_eq!(long.step, HOUR);
+        assert_eq!(long.buckets, [(hour(now - 30 * DAY - 2 * HOUR), 600), (hour(now - 2 * DAY), 5), (hour(now - DAY), 105)]);
+        assert_eq!((long.phone, long.computer), (30, 675));
     }
 
     fn channel(id: Id, members: &[Id], repository: bool) -> Channel {
@@ -259,17 +290,27 @@ mod tests {
                 profile(State(state), CurrentUser(viewer), Path(party), Query(ProfileQuery { project })).await.map(|j| j.0)
             }
         };
-        let seconds = |p: &PartyProfile| p.time.quarters.iter().map(|(_, s)| u64::from(*s)).sum::<u64>();
         let ids = |p: &PartyProfile| p.projects.iter().map(|c| c.id).collect::<Vec<_>>();
+        let time_of = |viewer: &User, party: Id, from: Timestamp, to: Timestamp| {
+            let (state, viewer) = (state.clone(), viewer.clone());
+            async move { time(State(state), CurrentUser(viewer), Path(party), Query(TimeQuery { from, to })).await.map(|j| j.0) }
+        };
+        let seconds = |t: &TimeConnected| t.buckets.iter().map(|(_, s)| u64::from(*s)).sum::<u64>();
+        let day = (now - DAY, now + MINUTE);
 
         // Bo sees Cy's one shared project, and the time in what they share: 701, 704, their direct conversation, none.
         let seen = ask(bo, c, None).await.unwrap();
         assert_eq!(ids(&seen), [701]);
-        assert_eq!(seconds(&seen), 60 + 30 + 240 + 6);
-        assert_eq!((seen.time.phone, seen.time.computer), (276, 60));
-        // One project: only its time.
+        let time_seen = time_of(bo, c, day.0, day.1).await.unwrap();
+        assert_eq!(seconds(&time_seen), 60 + 30 + 240 + 6);
+        assert_eq!((time_seen.phone, time_seen.computer), (276, 60));
+        assert_eq!(time_seen.first, Some(minute));
+        // A period without it, or an empty one.
+        assert_eq!(seconds(&time_of(bo, c, now - 3 * DAY, now - 2 * DAY).await.unwrap()), 0);
+        assert!(matches!(time_of(bo, c, now, now).await, Err(ApiError::BadRequest(_))));
+        // One project: only its commits; time is not about projects.
         let one = ask(bo, c, Some(701)).await.unwrap();
-        assert_eq!((one.project, seconds(&one)), (Some(701), 60));
+        assert_eq!(one.project, Some(701));
         // A project not shared, or not a project, is refused.
         for refused in [703, 704, 705, 999] {
             assert!(matches!(ask(bo, c, Some(refused)).await, Err(ApiError::NotFound(_))), "{refused}");
@@ -277,7 +318,9 @@ mod tests {
         // The admin sees every project of Cy's and all their time, though in none of Cy's but one.
         let admin = ask(ada, c, None).await.unwrap();
         assert_eq!(ids(&admin), [701, 703]);
-        assert_eq!(seconds(&admin), 60 + 120 + 30 + 240 + 6);
+        assert_eq!(seconds(&time_of(ada, c, day.0, day.1).await.unwrap()), 60 + 120 + 30 + 240 + 6);
+        // Claude shares with Cy only 701.
+        assert_eq!(seconds(&time_of(claude, c, day.0, day.1).await.unwrap()), 60 + 6);
         assert!(ask(ada, c, Some(701)).await.is_ok());
         // Cy sees their own; Claude sees what it shares with Bo.
         assert_eq!(ids(&ask(cy, c, None).await.unwrap()), [701, 703]);

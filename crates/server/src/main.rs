@@ -225,6 +225,7 @@ fn api() -> Router<AppState> {
         .route("/parties", get(parties::list))
         .route("/parties/{id}", patch(parties::edit))
         .route("/parties/{id}/profile", get(profiles::profile))
+        .route("/parties/{id}/time", get(profiles::time))
         .route(
             "/parties/{id}/avatar",
             put(parties::set_avatar).delete(parties::remove_avatar).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
