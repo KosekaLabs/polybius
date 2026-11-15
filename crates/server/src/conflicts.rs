@@ -256,6 +256,19 @@ impl Drop for TemporaryFolder {
 /// Git reads them from files: `git merge-file --object-id`, which would read them from the repository, stops on a bug
 /// of git's own (as of 2.53).
 async fn merged_pieces(git: &Git, repo: &FsPath, base: &str, target: &str, source: &str) -> ApiResult<Option<Vec<MergePiece>>> {
+    merged_pieces_as(git, repo, "--zdiff3", base, target, source).await
+}
+
+/// `merged_pieces`, in the style `style` (`--zdiff3`, or `--diff3`, where each conflict keeps every line each side
+/// wrote, even those both sides share).
+async fn merged_pieces_as(
+    git: &Git,
+    repo: &FsPath,
+    style: &str,
+    base: &str,
+    target: &str,
+    source: &str,
+) -> ApiResult<Option<Vec<MergePiece>>> {
     let folder = TemporaryFolder(repo.join(format!("polybius-merge{}", crate::files::temporary_name(""))));
     let written = async {
         tokio::fs::create_dir(&folder.0).await?;
@@ -272,11 +285,11 @@ async fn merged_pieces(git: &Git, repo: &FsPath, base: &str, target: &str, sourc
     let (target_path, base_path, source_path) = (path("target"), path("base"), path("source"));
     let marker = marker_length(&[base, target, source]);
     let marker_size = format!("--marker-size={marker}");
-    // As git merges (histogram), with what both sides share kept out of the conflicts (zdiff3).
+    // As git merges (histogram), with what both sides share kept out of the conflicts (zdiff3), unless asked otherwise.
     let args = [
         "merge-file",
         "-p",
-        "--zdiff3",
+        style,
         "--diff-algorithm=histogram",
         &marker_size,
         "-L",
@@ -298,6 +311,106 @@ async fn merged_pieces(git: &Git, repo: &FsPath, base: &str, target: &str, sourc
     let Some(mut cut) = String::from_utf8(ran.stdout).ok().and_then(|text| pieces(&text, marker)) else { return Ok(None) };
     keep_final_line_ends(&mut cut, base, target, source);
     Ok(Some(cut))
+}
+
+/// Whether a file is an append-only log, where each side only adds entries at the end: `Log.md`, a name ending so
+/// (`DevLog.md`), or `LOG.md`, in any folder.
+pub(crate) fn is_log(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.ends_with("Log.md") || name == "LOG.md"
+}
+
+/// What came of merging two commits, the conflicts in append-only logs resolved (see `merge_keeping_logs`).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Merged {
+    /// The merged tree, and the logs whose conflicts were resolved by keeping both sides (none: it merged cleanly).
+    Tree { tree: String, logs: Vec<String> },
+    /// Other files conflict, or a log that cannot be merged so: every file that conflicts.
+    Conflicts(Vec<String>),
+}
+
+/// A log merged with both sides kept: what both versions agree on, and in each conflict the target's lines, then the
+/// source's, without markers.
+fn both_kept(pieces: &[MergePiece]) -> String {
+    let mut text = String::new();
+    for piece in pieces {
+        match piece {
+            MergePiece::Same { text: same } => text.push_str(same),
+            MergePiece::Conflict { target, source, .. } => {
+                text.push_str(target);
+                if !target.is_empty() && !target.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(source);
+            }
+        }
+    }
+    text
+}
+
+/// Merges `source` into `target` without a working tree. When only append-only logs conflict (see `is_log`), each is
+/// resolved by keeping both sides: in each conflict, the target's lines first, then the source's, so the entries both
+/// added at the end stay, the newest last. Any other conflict is left to a person.
+pub(crate) async fn merge_keeping_logs(git: &Git, repo: &FsPath, target: &str, source: &str) -> ApiResult<Merged> {
+    let ran = git.run(repo, &["merge-tree", "--write-tree", "-z", target, source], None, 4 << 20).await?;
+    let text = ran.text();
+    let conflicted = match ran.code {
+        Some(0 | 1) if ran.truncated => return Err(ApiError::BadRequest("Too many files conflict to merge here.".into())),
+        Some(0) => {
+            let tree = text.split('\0').next().unwrap_or_default().trim().to_owned();
+            if !is_object_id(&tree) {
+                tracing::error!("git merge-tree said what Polybius could not read");
+                return Err(ApiError::Internal);
+            }
+            return Ok(Merged::Tree { tree, logs: Vec::new() });
+        }
+        Some(1) => parse_merge_tree(&text).ok_or_else(|| {
+            tracing::error!("git merge-tree said what Polybius could not read");
+            ApiError::Internal
+        })?,
+        _ => {
+            tracing::error!("git merge-tree failed: {}", ran.stderr);
+            return Err(ApiError::BadRequest("These branches cannot be merged by Polybius.".into()));
+        }
+    };
+    let mut files: Vec<String> = conflicted.files.keys().chain(conflicted.notes.keys()).cloned().collect();
+    files.sort();
+    files.dedup();
+    let unresolvable = files.is_empty()
+        || files.len() > MAX_FILES
+        || files
+            .iter()
+            .any(|path| !is_log(path) || path.contains('\u{fffd}') || path.split('/').any(crate::edits::is_git_name));
+    if unresolvable {
+        return Ok(Merged::Conflicts(files));
+    }
+    let mut written = Vec::new();
+    for path in &files {
+        // Only a conflict in a text file's lines (not a file deleted on one side, renamed, or where a folder is).
+        let Some([base, Some(ours), Some(theirs)]) = conflicted.files.get(path) else { return Ok(Merged::Conflicts(files)) };
+        let in_lines =
+            conflicted.notes.get(path).is_none_or(|notes| notes.iter().all(|(kind, _)| kind == "CONFLICT (contents)"));
+        if !in_lines || !is_file(&ours.mode) || !is_file(&theirs.mode) || base.as_ref().is_some_and(|b| !is_file(&b.mode)) {
+            return Ok(Merged::Conflicts(files));
+        }
+        let parted = match base {
+            Some(base) => text_of(git, repo, &base.object).await?,
+            None => Some(String::new()),
+        };
+        let (Some(parted), Some(target_text), Some(source_text)) =
+            (parted, text_of(git, repo, &ours.object).await?, text_of(git, repo, &theirs.object).await?)
+        else {
+            return Ok(Merged::Conflicts(files));
+        };
+        // (diff3: each side keeps the blank line it began its entry with.)
+        let Some(cut) = merged_pieces_as(git, repo, "--diff3", &parted, &target_text, &source_text).await? else {
+            return Ok(Merged::Conflicts(files));
+        };
+        let object = git.write_blob(repo, both_kept(&cut).into_bytes()).await?;
+        written.push((merged_mode(base.as_ref(), ours, theirs), object, path));
+    }
+    let tree = crate::edits::tree_with(git, repo, Some(&conflicted.tree), &[], &written).await?;
+    Ok(Merged::Tree { tree, logs: files.clone() })
 }
 
 /// What git said of a file that the versions alone do not tell (a rename, a file where a folder is; everything, if
@@ -632,6 +745,27 @@ mod tests {
         );
         assert!(note_of(Some(&notes[..1]), false, names).is_none());
         assert!(note_of(Some(&notes[..1]), true, names).is_some());
+    }
+
+    #[test]
+    fn logs_are_known_by_their_names() {
+        for log in ["Log.md", "notes/Log.md", "a/b/DevLog.md", "LOG.md", "x/LOG.md"] {
+            assert!(is_log(log), "{log}");
+        }
+        for other in ["log.md", "Logs.md", "Log.md.bak", "src/main.rs", "Log.md/README.md", "CHANGELOG.md"] {
+            assert!(!is_log(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_log_keeps_both_sides_the_targets_first() {
+        let cut = vec![
+            MergePiece::Same { text: "# Log\n".into() },
+            MergePiece::Conflict { target: "\n## dev\n".into(), source: "\n## feat\n".into(), base: String::new() },
+            MergePiece::Same { text: "end\n".into() },
+            MergePiece::Conflict { target: "last".into(), source: "more\n".into(), base: String::new() },
+        ];
+        assert_eq!(both_kept(&cut), "# Log\n\n## dev\n\n## feat\nend\nlast\nmore\n");
     }
 
     #[test]
