@@ -3,8 +3,8 @@
 //! each opening one's direct conversation with them (as does the + beside them, from a search). Beside each name, their
 //! tag; under it, for a person who is here, small marks of the devices they are on (a phone, a computer, or both, the
 //! phone first), then what they are doing wherever it happens (never where): a person writing, recording or attaching a
-//! file, else online, away or last seen; an agent thinking or using tools, then always a robot with how many of its
-//! subagents run. Of someone writing, the server says only to whom, as one may know it: to oneself ("Writing…"), to an
+//! file, else online, away or last seen; an agent thinking or using tools, then always how many of its subagents run
+//! and a robot. Of someone writing, the server says only to whom, as one may know it: to oneself ("Writing…"), to an
 //! agent ("Grinding…"), or anything else ("Chatting…"). For the admin, an agent at work has Stop inside its entry. Each
 //! entry opens its party's profile (`profile.rs`) from a button shown on hover, at its end (left of Stop, when Stop
 //! shows), or from a long press on a touch screen. In a conversation, what people do there shows above one's editable
@@ -421,8 +421,8 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
                                     let class = if n == 0 { "side-count idle" } else { "side-count" };
                                     view! {
                                         span(class=class, title=title, aria-label=label) {
-                                            (icon("linear/bot", "h-3 w-3"))
                                             (n.to_string())
+                                            (icon("linear/bot", "h-3 w-3"))
                                         }
                                     }
                                 } else {
