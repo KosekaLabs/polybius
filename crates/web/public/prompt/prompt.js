@@ -2,7 +2,8 @@
 // element. Markdown is styled as it is typed while every character stays where it was written, so what is sent is what
 // is shown. Files sit inside the text as small pills, one character each, with a miniature and their type (PNG, PDF…);
 // a mouse resting on one, or a finger held on it, shows its preview with its name. Two round buttons attach a file and
-// record a voice message, and a third sends. An @ starting a word lists the parties who may be mentioned, narrowed as
+// record a voice message, and a third sends (while a voice message records, files can still be attached, and sending
+// sends them with it). An @ starting a word lists the parties who may be mentioned, narrowed as
 // the word grows.
 //
 //   const box = window.polybiusPrompt.mount(host, {placeholder, labels, look, initial, onSubmit, onChange, onAttach,
@@ -792,7 +793,8 @@ function mount(host, options) {
 	const bandBottom = element("div", "pbx-band pbx-band-bottom")
 	const caret = element("div", "pbx-caret")
 	// Attach and record, side by side (in the bubble look, record at the end, in the send button's place while there is
-	// nothing to send); while a voice message is recorded, its pill (pause, resume) takes their place.
+	// nothing to send); while a voice message is recorded, its pill (pause, resume) takes the record button's place,
+	// beside attach, and the send button shows (the recording is something to send).
 	const bubble = options.look === "bubble"
 	const tools = element("div", "pbx-tools")
 	const attachButton = roundButton("pbx-attach", labels.attach, "add")
@@ -1115,8 +1117,9 @@ function mount(host, options) {
 		scheduleCaret(false)
 	}
 
+	// Something to send: words or files, or a voice message being recorded (sent with them).
 	function canSend() {
-		return !disabled && current().text.trim() !== ""
+		return !disabled && (current().text.trim() !== "" || recordingState !== "idle")
 	}
 
 	function updateReady() {
@@ -2252,19 +2255,19 @@ function mount(host, options) {
 		if (recordingTime.textContent !== label) recordingTime.textContent = label
 		if (state !== recordingState) {
 			recordingState = state
+			// (Files can still be attached while a voice message records: they go with it.)
 			if (state === "idle") {
 				root.removeAttribute("data-rec")
 				recording.hidden = true
-				attachButton.hidden = false
 				recordButton.hidden = false
 			} else {
 				root.setAttribute("data-rec", state)
 				recording.hidden = false
-				attachButton.hidden = true
 				recordButton.hidden = true
 				// The glyph changes with the state only, so the dot's pulse never starts over on a tick.
 				recordingGlyph.replaceChildren(state === "recording" ? element("span", "pbx-rec-dot") : icon("pause"))
 			}
+			updateReady()
 			layout()
 		}
 		const action = state === "recording" ? labels.pause : labels.resume

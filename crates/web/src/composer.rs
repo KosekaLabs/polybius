@@ -1,7 +1,9 @@
 //! The composer: an editable bubble, the last of a conversation or a thread, on its background like every message, with
 //! its writer's picture and name. In it, the message box (`public/prompt/prompt.js`, a self-contained script, in its
 //! bubble look), with Markdown written live and files added inside the text as miniatures, and the voice recorder
-//! (paused and resumed as often as needed, then sent or thrown away). Sending archives the draft in the conversation.
+//! (paused and resumed as often as needed, then sent or thrown away). Files can be attached and words written while a
+//! voice message records or is paused: Send then sends them all as one message. Sending archives the draft in the
+//! conversation.
 //!
 //! The island keeps what is being written; this side keeps it in the store's drafts (the text, with one U+FFFC object
 //! character where each file sits, and the uploaded files in that order), which the server keeps too and shows live to
@@ -276,6 +278,8 @@ thread_local! {
     static PROMPTS: RefCell<HashMap<DraftKey, JsValue>> = RefCell::new(HashMap::new());
     /// The miniatures of the pictures still uploading, by key (shown again if their message box is opened anew).
     static PREVIEWS: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    /// What goes with each place's voice message being stopped to be sent: the words and files written beside it.
+    static WITH_VOICE: RefCell<HashMap<DraftKey, Content>> = RefCell::new(HashMap::new());
 }
 
 fn prompt_of(key: DraftKey) -> Option<JsValue> {
@@ -413,8 +417,40 @@ fn add_file(store: Store, key: DraftKey, attachment: Attachment) {
     }
 }
 
+/// What could not be sent comes back to its place: into its message box if that is empty, else before what has been
+/// written there since (in the draft, if no message box is open there).
+fn restore(store: Store, key: DraftKey, written: Content) {
+    if written.is_empty() {
+        return;
+    }
+    match prompt_of(key) {
+        Some(prompt) => {
+            let now = content(&prompt);
+            let merged = if now.is_empty() {
+                written
+            } else {
+                let mut files = written.files;
+                files.extend(now.files);
+                Content { text: format!("{}\n{}", written.text, now.text), files }
+            };
+            call(&prompt, "setContent", &[to_js(&merged)]);
+            keep_content(store, key, &merged);
+        }
+        None => {
+            let sent = written.draft();
+            store.update_draft(key, |d| {
+                d.text = if d.text.is_empty() { sent.text } else { format!("{}\n{}", sent.text, d.text) };
+                let later = std::mem::take(&mut d.files);
+                d.files = sent.files;
+                d.files.extend(later);
+            });
+        }
+    }
+}
+
 /// At the start, after a reload: the uploads the drafts kept on this device hold start again (their bytes kept, else
-/// they go), and the recordings left behind become voice messages in their places' drafts.
+/// they go), and the recordings left behind become voice messages in their places' drafts, with the words and files
+/// they were being sent with.
 pub fn resume(store: Store, uploads: Vec<(DraftKey, Upload)>) {
     spawn_local(async move {
         crate::keep::clean_uploads(uploads.iter().map(|(_, u)| u.key.clone()).collect()).await;
@@ -432,7 +468,12 @@ pub fn resume(store: Store, uploads: Vec<(DraftKey, Upload)>) {
         for left in crate::keep::left_recordings().await {
             // (A conversation the person left takes its recordings with it.)
             if store.channel(left.key.0).is_some() {
-                keep_clip(store, left.key, left.blob, left.ms);
+                if let Some(with) = &left.with {
+                    restore(store, left.key, content_of(with));
+                }
+                if let Some(blob) = left.blob {
+                    keep_clip(store, left.key, blob, left.ms);
+                }
             }
             crate::keep::forget_recording(left.key, left.id);
         }
@@ -483,16 +524,17 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
 
     // Sends what the prompt holds: it empties at once, so the next message can be written while this one is on its
     // way; if sending fails, what was written comes back (into the prompt if it is still empty, else into the draft).
+    // With a voice message recording (or paused), they go together: the recording stops, and the message leaves once
+    // it is uploaded.
     let send = move |written: Content| {
-        if written.is_empty() {
+        let with_voice = recorder.started();
+        if written.is_empty() && !with_voice {
             return;
         }
         if written.files.iter().any(|f| f.pending || f.id.is_none()) {
             store.notice.set(Some("A file is still uploading. Send again once it is in.".into()));
             return;
         }
-        let body = written.text.replace(OBJECT, "").trim().to_owned();
-        let attachments: Vec<Id> = written.files.iter().filter_map(|f| f.id).collect();
         if let Some(prompt) = handle.get_clone_untracked() {
             call(&prompt, "clear", &[]);
         }
@@ -502,41 +544,27 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         });
         // The live draft goes at once, before the message it becomes.
         crate::drafts::flush(key);
+        if with_voice {
+            // (Kept with the recording's pieces on this device until it is sent: a reload brings them back with it.)
+            recorder.send_with(key, &written.draft());
+            WITH_VOICE.with_borrow_mut(|w| w.insert(key, written));
+            recorder.stop(false);
+            return;
+        }
+        let body = written.text.replace(OBJECT, "").trim().to_owned();
+        let attachments: Vec<Id> = written.files.iter().filter_map(|f| f.id).collect();
         spawn_local(async move {
             if let Err(e) = post(store, channel_id, thread_root, body, attachments).await {
                 // What was sent comes back before whatever has been written since.
-                let alive = handle.is_alive().then(|| handle.get_clone_untracked()).flatten();
-                match alive {
-                    Some(prompt) => {
-                        let now = content(&prompt);
-                        let merged = if now.is_empty() {
-                            written
-                        } else {
-                            let mut files = written.files;
-                            files.extend(now.files);
-                            Content { text: format!("{}\n{}", written.text, now.text), files }
-                        };
-                        call(&prompt, "setContent", &[to_js(&merged)]);
-                        keep(&merged);
-                    }
-                    None => {
-                        let sent = written.draft();
-                        store.update_draft(key, |d| {
-                            d.text = if d.text.is_empty() { sent.text } else { format!("{}\n{}", sent.text, d.text) };
-                            let later = std::mem::take(&mut d.files);
-                            d.files = sent.files;
-                            d.files.extend(later);
-                        });
-                    }
-                }
+                restore(store, key, written);
                 store.fail(e);
             }
         });
     };
 
     // The record button starts a recording; while one runs, the recording's pill in its place pauses and resumes it.
-    // A recording sent goes as its own message; if it cannot (the server restarting), or if the composer goes away
-    // first, it waits in the draft, to be sent with it.
+    // A recording sent goes in a message of its own, or with what was written beside it (`send`); if it cannot (the
+    // server restarting), or if the composer goes away first, it waits in the draft, to be sent with it.
     let record = move || {
         if recorder.busy() {
             recorder.toggle_pause();
@@ -548,16 +576,26 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                 pieces.forget();
                 return;
             }
+            let written = WITH_VOICE.with_borrow_mut(|w| w.remove(&key)).unwrap_or_default();
             spawn_local(async move {
-                let waits = "The voice message could not be sent. It waits in the message box: send it again.";
+                let waits = if written.is_empty() {
+                    "The voice message could not be sent. It waits in the message box: send it again."
+                } else {
+                    "The message could not be sent. It waits in the message box: send it again."
+                };
+                let body = written.text.replace(OBJECT, "").trim().to_owned();
+                let files: Vec<Id> = written.files.iter().filter_map(|f| f.id).collect();
                 match api::upload(&blob, voice_name(&blob.type_()), Some(ms)).await {
-                    Ok(attachment) => {
-                        if let Err(e) = post(store, channel_id, thread_root, String::new(), vec![attachment.id]).await {
-                            add_file(store, key, attachment);
+                    Ok(voice) => {
+                        let attachments = std::iter::once(voice.id).chain(files).collect();
+                        if let Err(e) = post(store, channel_id, thread_root, body, attachments).await {
+                            restore(store, key, written);
+                            add_file(store, key, voice);
                             if e.status == 401 { store.fail(e) } else { store.notice.set(Some(waits.into())) }
                         }
                     }
                     Err(e) => {
+                        restore(store, key, written);
                         keep_clip(store, key, blob, ms);
                         if e.status == 401 { store.fail(e) } else { store.notice.set(Some(waits.into())) }
                     }
@@ -792,7 +830,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                                     button(
                                         r#type="button",
                                         class="btn btn-small btn-primary",
-                                        on:click=move |_| recorder.stop(false),
+                                        on:click=move |_| send(handle.get_clone_untracked().map(|p| content(&p)).unwrap_or_default()),
                                     ) { (icon("arrow-up", "h-4 w-4")) "Send" }
                                 }
                             }
