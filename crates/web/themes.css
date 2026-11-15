@@ -76,10 +76,11 @@
 
 	/* A sidebar entry's height (a channel, a party, one's own element at its bottom). */
 	--entry-height: 3rem;
-	/* The line one's own element in the sidebar and the message box's buttons are centred on, this far above the
-	   window's bottom and its safe area: the sidebar's gap from the window and its bottom bar's padding, a space each,
-	   then half an entry. Both are placed from it, so they stay in line as spacing changes. */
-	--foot-axis: calc(var(--space-2) + var(--entry-height) / 2);
+	/* The two lines the window's ends are laid out on, this far in from its top and its bottom (and their safe
+	   areas): the sidebar's gap from the window and its bar's padding, a space each, then half an entry. At the top,
+	   the workspace's picture, the conversation's header and the thread's are centred on it; at the bottom, one's own
+	   picture and the message box's buttons. All are placed from it, so they stay in line as spacing changes. */
+	--edge-axis: calc(var(--space-2) + var(--entry-height) / 2);
 	/* The message box's line: one line of its text and 6px above and below it. Its buttons are centred in it
 	   (prompt.css reads it). */
 	--prompt-line: calc(1.5em + 12px);

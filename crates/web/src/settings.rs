@@ -1228,8 +1228,8 @@ pub fn Settings() -> View {
     view! {
         section(class="relative h-full") {
             div(class="menu-blur upper", data-blur="to top", aria-hidden="true")
-            header(class="absolute inset-x-0 top-0 z-30 px-[var(--space)] pt-[calc(var(--space)+env(safe-area-inset-top))] pb-1/3", data-size-var="--header-height") {
-                div(class="mx-auto flex h-12 w-full max-w-2xl items-center gap-1") {
+            header(class="main-head absolute inset-x-0 top-0 z-30 px-[var(--space)] pb-1/3", data-size-var="--header-height") {
+                div(class="mx-auto flex h-[var(--entry-height)] w-full max-w-2xl items-center gap-1") {
                     (crate::app::menu_button(store))
                     h1(class="flex-1 pl-1/3 text-xl font-semibold tracking-tight") { "Settings" }
                     button(r#type="button", class="btn btn-glass", on:click=move |_| crate::ui::cross_fade(move || store.screen.set(crate::store::Screen::Chat))) {
