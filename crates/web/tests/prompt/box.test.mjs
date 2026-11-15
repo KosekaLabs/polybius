@@ -338,5 +338,51 @@ await test("an @ typed beside a chip lists the parties", () => {
 	assert.equal(b.content(), "@F@claude ")
 })
 
+await test("a chip has no ×; a tap shows its preview and a second hides it, neither moving the caret", () => {
+	const b = mount(linux, "ab@Fcd")
+	b.place(1)
+	const chip = b.editor.querySelector(".pbx-chip")
+	assert.equal(chip.querySelector(".pbx-chip-x"), null)
+	const preview = b.editor.parentNode.querySelector(".pbx-preview")
+	const tap = () => {
+		b.editor.dispatch("touchstart", {target: chip, touches: [{clientX: 5, clientY: 5}]})
+		return b.editor.dispatch("touchend", {target: chip, touches: []})
+	}
+	assert.ok(tap().defaultPrevented, "its lift does nothing else: no caret moved, no keyboard raised")
+	assert.equal(preview.hidden, false)
+	assert.ok(chip.hasAttribute("data-previewed"))
+	assert.equal(b.at(), 1)
+	tap()
+	assert.equal(preview.hidden, true)
+	assert.ok(!chip.hasAttribute("data-previewed"))
+	// A finger that moves is a scroll.
+	b.editor.dispatch("touchstart", {target: chip, touches: [{clientX: 5, clientY: 5}]})
+	b.editor.dispatch("touchmove", {target: chip, touches: [{clientX: 5, clientY: 40}]})
+	assert.equal(b.editor.dispatch("touchend", {target: chip, touches: []}).defaultPrevented, false)
+	assert.equal(preview.hidden, true)
+	assert.equal(b.content(), "ab@Fcd")
+})
+
+await test("without tools (a message edited): no files taken, Escape heard", () => {
+	const host = new FakeElement("div")
+	let escaped = 0
+	const taken = []
+	const box = linux.window.polybiusPrompt.mount(host, {
+		tools: false,
+		initial: {text: "hi", files: []},
+		onEscape: () => escaped++,
+		onFiles: (files) => taken.push(...files),
+	})
+	const editor = host.querySelector(".pbx-editor")
+	box.focus()
+	assert.equal(host.querySelector(".pbx").getAttribute("data-tools"), "none")
+	const keys = {shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, isComposing: false, keyCode: 0}
+	assert.ok(editor.dispatch("keydown", {key: "Escape", ...keys}).defaultPrevented)
+	assert.equal(escaped, 1)
+	editor.dispatch("paste", {clipboardData: {files: [{name: "a.png"}], types: ["Files"], getData: () => ""}})
+	assert.equal(taken.length, 0)
+	box.destroy()
+})
+
 console.log(`${checks} passed, ${failures} failed`)
 process.exit(failures ? 1 : 0)

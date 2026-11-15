@@ -1,20 +1,21 @@
 // The message box: a self-contained editor for writing a message, which the composer (composer.rs) mounts into an empty
 // element. Markdown is styled as it is typed while every character stays where it was written, so what is sent is what
-// is shown. Files sit inside the text as small pills, one character each, with a miniature and their type (PNG, PDF…);
-// a mouse resting on one, or a finger held on it, shows its preview with its name. Two round buttons attach a file and
-// record a voice message, and a third sends (while a voice message records, files can still be attached, and sending
-// sends them with it). An @ starting a word lists the parties who may be mentioned, narrowed as
-// the word grows.
+// is shown. Files sit inside the text as small pills, one character each, with a miniature and their type (PNG, PDF…),
+// taken out only as a character is (Backspace after one, Delete before it); a mouse resting on one, or a tap on it,
+// shows its preview with its name. Two round buttons attach a file and record a voice message, and a third sends
+// (while a voice message records, files can still be attached, and sending sends them with it). An @ starting a word
+// lists the parties who may be mentioned, narrowed as the word grows.
 //
-//   const box = window.polybiusPrompt.mount(host, {placeholder, labels, look, initial, onSubmit, onChange, onAttach,
-//                                                  onFiles, onRecord})
+//   const box = window.polybiusPrompt.mount(host, {placeholder, labels, look, tools, initial, onSubmit, onChange,
+//                                                  onAttach, onFiles, onRecord, onEscape})
 //   box.insertFile(file)  box.updateFile(key, patch)  box.removeFile(key)  box.getContent()  box.setContent(content)
 //   box.clear()  box.focus()  box.setRecording({state, label})  box.setDisabled(flag)  box.setParties(parties)
 //   box.destroy()
 //
 // `look` is "glass" (the default: a pill of glass, the attach and record buttons at its start) or "bubble" (no glass of
 // its own, the attach button at its start and the record button at its end, which the send button replaces while there
-// is something to send), for a box that is a bubble of a conversation.
+// is something to send), for a box that is a bubble of a conversation. `tools: false` leaves out the attach and record
+// buttons and takes no files (a message being edited: its send button saves); `onEscape`, if given, hears Escape.
 //
 // Content is {text, files}: the text holds one U+FFFC OBJECT REPLACEMENT CHARACTER where each file sits, and `files`
 // lists the files' descriptions ({key, name, mime, size, kind, url, pending, …}) in the order of those characters.
@@ -53,9 +54,10 @@ const DEFAULT_LABELS = {
 // Where a chip keeps the description of its file.
 const FILE = Symbol("file")
 
-// How long a mouse rests on a chip, and a finger is held on it, before its preview shows (milliseconds).
+// How long a mouse rests on a chip before its preview shows (milliseconds).
 const HOVER_DELAY = 300
-const LONG_PRESS = 450
+// How far a finger may move on a chip for its lift to still be a tap (pixels).
+const TAP_SLOP = 10
 
 // Plain-text editing, where the browser has it: no formatting can get in, whatever is pasted or dropped.
 const PLAIN_ONLY = (() => {
@@ -660,12 +662,9 @@ function makeChip(file) {
 	const chip = element("span", "pbx-chip")
 	chip.contentEditable = "false"
 	chip.setAttribute("role", "img")
-	const remove = element("span", "pbx-chip-x")
-	remove.setAttribute("aria-hidden", "true")
-	remove.append(icon("close"))
 	const char = element("span", "pbx-chip-char")
 	char.textContent = OBJECT
-	chip.append(element("span", "pbx-chip-face"), element("span", "pbx-chip-type"), remove, char)
+	chip.append(element("span", "pbx-chip-face"), element("span", "pbx-chip-type"), char)
 	drawChip(chip, file)
 	return chip
 }
@@ -1073,6 +1072,7 @@ function mount(host, options) {
 
 	const root = element("div", "pbx")
 	if (options.look === "bubble") root.setAttribute("data-look", "bubble")
+	if (options.tools === false) root.setAttribute("data-tools", "none")
 	// Unseen (yet able to take focus) until its stylesheet is in.
 	root.style.opacity = "0"
 	const glass = element("div", "pbx-glass")
@@ -1085,6 +1085,7 @@ function mount(host, options) {
 	// nothing to send); while a voice message is recorded, its pill (pause, resume) takes the record button's place,
 	// beside attach, and the send button shows (the recording is something to send).
 	const bubble = options.look === "bubble"
+	const takesFiles = options.tools !== false
 	const tools = element("div", "pbx-tools")
 	const attachButton = roundButton("pbx-attach", labels.attach, "add")
 	const recordButton = roundButton("pbx-record", labels.record, "microphone")
@@ -1151,8 +1152,7 @@ function mount(host, options) {
 	let previewed = null // the chip whose preview shows
 	let previewedFile = null // the file it was drawn for
 	let previewTimer = 0 // a mouse resting on a chip: the preview shows when it runs
-	let press = null // a finger held on a chip: {chip, x, y, timer}
-	let pressed = false // a press showed a preview: the click that may follow it does nothing
+	let touch = null // a finger on a chip: {chip, x, y, shown} (shown: its preview showed as the finger came down)
 	let pointerHeld = false // a mouse button or a finger is down on the text: the browser is placing the caret
 
 	let caretFrame = 0
@@ -1733,19 +1733,15 @@ function mount(host, options) {
 		edit(target.start, target.end, spaced ? handle : `${handle} `, [], "mention", collapsed(target.start + handle.length + 1))
 	}
 
-	// ---- Chips: reveal on touch, remove ----------------------------------------------------------------------------
-
-	function hideRevealed() {
-		for (const chip of editor.querySelectorAll(".pbx-chip[data-reveal]")) chip.removeAttribute("data-reveal")
-	}
-
-	// ---- Chips: the preview of a file, on hover (a mouse resting on it) or a long press ------------------------------
+	// ---- Chips: the preview of a file, on hover (a mouse resting on it) or a tap -----------------------------------
 
 	function showPreview(chip) {
 		clearTimeout(previewTimer)
 		if (destroyed || !editor.contains(chip) || !chip[FILE]) return
+		if (previewed && previewed !== chip) previewed.removeAttribute("data-previewed")
 		previewed = chip
 		previewedFile = chip[FILE]
+		chip.setAttribute("data-previewed", "")
 		drawPreview(preview, previewedFile, placePreview)
 		preview.hidden = false
 		placePreview()
@@ -1755,6 +1751,7 @@ function mount(host, options) {
 		clearTimeout(previewTimer)
 		previewTimer = 0
 		if (!previewed) return
+		previewed.removeAttribute("data-previewed")
 		previewed = null
 		previewedFile = null
 		preview.hidden = true
@@ -1778,11 +1775,6 @@ function mount(host, options) {
 		preview.style.left = `${Math.round(left)}px`
 	}
 
-	function endPress() {
-		if (!press) return
-		clearTimeout(press.timer)
-		press = null
-	}
 
 	// ---- The caret, on devices with a mouse ------------------------------------------------------------------------
 
@@ -2026,7 +2018,7 @@ function mount(host, options) {
 
 	function layout() {
 		if (destroyed) return
-		const left = tools.offsetWidth || 64
+		const left = takesFiles ? tools.offsetWidth || 64 : 0
 		const value = `${left}px`
 		if (root.style.getPropertyValue("--pbx-left") !== value) root.style.setProperty("--pbx-left", value)
 		const flat = editor.clientHeight === 0
@@ -2107,6 +2099,11 @@ function mount(host, options) {
 			event.preventDefault()
 			if (event.shiftKey || isTouch() || caretInCode()) insertNewline()
 			else submit()
+			return
+		}
+		if (key === "Escape" && typeof options.onEscape === "function") {
+			event.preventDefault()
+			notify("onEscape")
 			return
 		}
 		if (moveCaret(event, wasUpper)) return
@@ -2211,7 +2208,7 @@ function mount(host, options) {
 		// Files copied in a file manager come with their names as text but no HTML; a spreadsheet's cells come with text,
 		// HTML and a picture of themselves, and are pasted as text.
 		if (files.length && (!plain.trim() || !html)) {
-			notify("onFiles", files)
+			if (takesFiles) notify("onFiles", files)
 			return
 		}
 		if (clipboard && plain === clipboard.plain) {
@@ -2259,21 +2256,45 @@ function mount(host, options) {
 		clickY = lastPointer === "mouse" ? event.clientY : null
 		const chip = event.target.closest?.(".pbx-chip")
 		if (!chip || !editor.contains(chip)) return
-		// A finger held on a chip shows its preview.
-		if (lastPointer !== "mouse" && event.isPrimary) {
-			endPress()
-			const held = {chip, x: event.clientX, y: event.clientY, timer: 0}
-			held.timer = setTimeout(() => {
-				if (press !== held) return
-				press = null
-				pressed = true
-				showPreview(chip)
-			}, LONG_PRESS)
-			press = held
-		}
-		if (disabled) return
-		// The ×, and a tap on a chip, leave the caret (and a phone's keyboard) where they are.
-		if (lastPointer !== "mouse" || event.target.closest(".pbx-chip-x")) event.preventDefault()
+		// A tap on a chip leaves the caret (and a phone's keyboard) where they are.
+		if (lastPointer !== "mouse") event.preventDefault()
+	})
+
+	// A tap on a chip shows its preview, or hides it if it shows; its lift does nothing else, so the caret stays where it
+	// was and a phone's keyboard does not come up. A finger that moves is a scroll.
+	listen(
+		editor,
+		"touchstart",
+		(event) => {
+			const chip = event.touches.length === 1 ? event.target.closest?.(".pbx-chip") : null
+			if (!chip || !editor.contains(chip)) {
+				touch = null
+				return
+			}
+			const point = event.touches[0]
+			touch = {chip, x: point.clientX, y: point.clientY, shown: previewed === chip}
+		},
+		{passive: true}
+	)
+	listen(
+		editor,
+		"touchmove",
+		(event) => {
+			const point = event.touches[0]
+			if (touch && point && Math.hypot(point.clientX - touch.x, point.clientY - touch.y) > TAP_SLOP) touch = null
+		},
+		{passive: true}
+	)
+	listen(editor, "touchend", (event) => {
+		const tapped = touch
+		touch = null
+		if (!tapped || !editor.contains(tapped.chip) || event.touches.length) return
+		event.preventDefault()
+		if (tapped.shown) hidePreview()
+		else showPreview(tapped.chip)
+	})
+	listen(editor, "touchcancel", () => {
+		touch = null
 	})
 
 	listen(editor, "click", (event) => {
@@ -2286,22 +2307,11 @@ function mount(host, options) {
 		}
 		const chip = event.target.closest?.(".pbx-chip")
 		if (!chip || !editor.contains(chip)) return
-		// The tap that ends a long press only showed the preview.
-		if (pressed) {
-			pressed = false
+		// A tap whose lift the browser still turned into a click (a pen, say): the preview, as for a finger.
+		if (lastPointer !== "mouse") {
 			event.preventDefault()
-			return
-		}
-		if (disabled) return
-		if (lastPointer === "mouse") {
-			if (event.target.closest(".pbx-chip-x")) {
-				event.preventDefault()
-				removeChip(chip)
-			}
-		} else if (chip.hasAttribute("data-reveal")) removeChip(chip)
-		else {
-			hideRevealed()
-			chip.setAttribute("data-reveal", "")
+			if (previewed === chip) hidePreview()
+			else showPreview(chip)
 		}
 	})
 
@@ -2309,19 +2319,15 @@ function mount(host, options) {
 		document,
 		"pointerdown",
 		(event) => {
+			// A finger on the chip whose preview shows keeps it until its lift decides.
+			const chip = event.target.closest?.(".pbx-chip")
+			if (event.pointerType !== "mouse" && chip && chip === previewed) return
 			hidePreview()
-			pressed = false
-			if (!event.target.closest?.(".pbx-chip[data-reveal]")) hideRevealed()
 		},
 		true
 	)
 
-	// A press that moves (a scroll, a selection) or ends early is no long press.
-	listen(document, "pointermove", (event) => {
-		if (press && Math.hypot(event.clientX - press.x, event.clientY - press.y) > 10) endPress()
-	})
 	const letGo = () => {
-		endPress()
 		if (!pointerHeld) return
 		pointerHeld = false
 		setTimeout(() => {
@@ -2331,7 +2337,7 @@ function mount(host, options) {
 	listen(document, "pointerup", letGo)
 	listen(document, "pointercancel", letGo)
 
-	// A long press on a chip shows its preview, not the system's menu.
+	// A finger held on a chip does not bring up the system's menu.
 	listen(editor, "contextmenu", (event) => {
 		if (lastPointer !== "mouse" && event.target.closest?.(".pbx-chip")) event.preventDefault()
 	})
@@ -2396,14 +2402,14 @@ function mount(host, options) {
 	const onDragOver = (event) => {
 		if (!carriesFiles(event)) return
 		event.preventDefault()
-		event.dataTransfer.dropEffect = disabled ? "none" : "copy"
+		event.dataTransfer.dropEffect = disabled || !takesFiles ? "none" : "copy"
 	}
 	listen(root, "dragenter", onDragOver)
 	listen(root, "dragover", onDragOver)
 	listen(root, "drop", (event) => {
 		if (!carriesFiles(event)) return
 		event.preventDefault()
-		if (disabled) return
+		if (disabled || !takesFiles) return
 		// Where the files were dropped in the text, there their chips go.
 		let point = null
 		if (document.caretPositionFromPoint) {
@@ -2630,10 +2636,7 @@ function mount(host, options) {
 			recordButton.disabled = flag
 			send.disabled = flag
 			recording.disabled = flag
-			if (flag) {
-				hideMentions()
-				hideRevealed()
-			}
+			if (flag) hideMentions()
 		}
 		updateReady()
 	}
@@ -2652,7 +2655,6 @@ function mount(host, options) {
 		destroyed = true
 		hideMentions()
 		hidePreview()
-		endPress()
 		endLift()
 		cancelAnimationFrame(caretFrame)
 		clearTimeout(typingTimer)
