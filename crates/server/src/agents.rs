@@ -620,72 +620,8 @@ pub(crate) async fn carry_again(state: AppState, pending: crate::pending::Pendin
     carry(&state, &config, &agent, channel, message, true).await;
 }
 
-/// Scheduled work: the agent looks in on channels on its own every so often (`POLYBIUS_AGENT_SCHEDULE`: entries
-/// `CHANNEL:MINUTES`, separated by commas, at least 5 minutes), each in a thread of its own there that goes on from one
-/// time to the next (one continuing session), with the rights of the workspace's first admin, who set it up. It says
-/// something only when something needs a person; a quiet look posts nothing. When each look starts is kept in the
-/// settings, so the rhythm goes on across restarts.
-pub fn schedule(state: &AppState) {
-    let Ok(spec) = std::env::var("POLYBIUS_AGENT_SCHEDULE") else { return };
-    for entry in spec.split(',').map(str::trim).filter(|e| !e.is_empty()) {
-        let Some((name, minutes)) = entry.split_once(':') else {
-            tracing::warn!("The agent's schedule entry {entry} is not CHANNEL:MINUTES");
-            continue;
-        };
-        let Some(minutes) = minutes.trim().parse::<u64>().ok().filter(|m| *m >= 5) else {
-            tracing::warn!("The agent's schedule entry {entry} needs at least 5 minutes");
-            continue;
-        };
-        let (state, name) = (state.clone(), name.trim().trim_start_matches('#').to_owned());
-        tracing::info!("The agent looks in on #{name} every {minutes} minutes");
-        tokio::spawn(async move {
-            let period = std::time::Duration::from_secs(minutes * 60);
-            let mut last = match look_key(&state, &name).await {
-                Some(key) => crate::db::setting(&state.db, &key).await.ok().flatten().and_then(|at| at.parse().ok()),
-                None => None,
-            };
-            loop {
-                tokio::time::sleep(until_next_look(last, now(), period)).await;
-                // (Kept before the look, so a restart during it doesn't start it again at once.)
-                let started = now();
-                last = Some(started);
-                if let Some(key) = look_key(&state, &name).await
-                    && let Err(problem) = crate::db::set_setting(&state.db, &key, Some(&started.to_string())).await
-                {
-                    tracing::warn!("The agent could not note its look at #{name}: {problem}");
-                }
-                if let Err(problem) = look_in(&state, &name, minutes).await {
-                    tracing::warn!("The agent's scheduled look at #{name} failed: {problem}");
-                }
-            }
-        });
-    }
-}
-
-/// How long an overdue scheduled look waits after a start, so a server that keeps restarting doesn't look each time.
-const LOOK_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// How long to wait, at `now`, for the next scheduled look, when the last one started at `last` (both in milliseconds
-/// since the Unix epoch) and they come every `period`. With no look yet, one full period; when it is overdue, the grace;
-/// never more than one period, even when the clock has gone back.
-fn until_next_look(last: Option<i64>, now: i64, period: std::time::Duration) -> std::time::Duration {
-    let Some(last) = last else { return period };
-    let period_ms = i64::try_from(period.as_millis()).unwrap_or(i64::MAX);
-    match u64::try_from(last.saturating_add(period_ms).saturating_sub(now)) {
-        Ok(left) if left > 0 => std::time::Duration::from_millis(left).min(period),
-        _ => LOOK_GRACE,
-    }
-}
-
-/// The setting that keeps when the scheduled look at a channel last started, if the channel exists.
-async fn look_key(state: &AppState, name: &str) -> Option<String> {
-    let channels = crate::chat::all_channels(&state.db).await.ok()?;
-    let channel = channels.into_iter().find(|c| c.name == name)?;
-    Some(format!("agent_schedule_look_{}", channel.id))
-}
-
-/// One scheduled look at a channel (see `schedule`).
-async fn look_in(state: &AppState, name: &str, minutes: u64) -> Result<(), String> {
+/// One scheduled look at a channel (see `looks`). A channel archived or deleted meanwhile is not looked in on.
+pub(crate) async fn look_in(state: &AppState, channel_id: Id, minutes: i64) -> Result<(), String> {
     let config = configured_in(&state.db).await.ok_or("there is no agent")?;
     if let Some(problem) = crate::work::unable(state, &config).await {
         return Err(problem);
@@ -696,12 +632,13 @@ async fn look_in(state: &AppState, name: &str, minutes: u64) -> Result<(), Strin
         .map_err(said)?
         .ok_or("the agent has no account")?;
     let admin = crate::auth::admin(&state.db).await.map_err(said)?.ok_or("the workspace has no admin")?;
-    let channel = crate::chat::all_channels(&state.db)
-        .await
-        .map_err(said)?
-        .into_iter()
-        .find(|c| c.name == name)
-        .ok_or_else(|| format!("there is no channel #{name}"))?;
+    let channel = crate::chat::channel_by_id(&state.db, channel_id).await.map_err(said)?;
+    let Some(channel) = channel.filter(|c| c.kind == ChannelKind::Channel && c.archived_at.is_none()) else {
+        tracing::info!("The agent does not look in on channel {channel_id}: it is gone or archived");
+        return Ok(());
+    };
+    let name = channel.name.clone();
+    let every = crate::looks::every(minutes);
     let channel = crate::chat::add_member(state, channel, agent.id).await.map_err(said)?;
     // Its thread there, made the first time (and again if it was deleted).
     let key = format!("agent_schedule_thread_{}", channel.id);
@@ -709,10 +646,8 @@ async fn look_in(state: &AppState, name: &str, minutes: u64) -> Result<(), Strin
     let root = match kept {
         Some(id) if crate::chat::message_by_id(&state.db, id).await.map_err(said)?.is_some() => id,
         _ => {
-            let body = format!(
-                "Every {minutes} minutes I look in on #{name} here, on my own, and say something when something needs \
-                 a person."
-            );
+            let body =
+                format!("I look in on #{name} here {every}, on my own, and say something when something needs a person.");
             let form = NewMessage { body, thread_root: None, attachments: Vec::new(), anchor: None };
             let (root, _) = crate::chat::post_anchored(state, channel.id, &agent, form, None).await.map_err(said)?;
             crate::db::set_setting(&state.db, &key, Some(&root.id.to_string())).await.map_err(said)?;
@@ -724,8 +659,8 @@ async fn look_in(state: &AppState, name: &str, minutes: u64) -> Result<(), Strin
     let mut message = thread.last().cloned().ok_or("the thread is empty")?;
     message.author_id = admin.id;
     let standing = format!(
-        "No one has written: this is your scheduled look at #{name}, every {minutes} minutes, set up by the workspace's \
-         admin {admin}. Do what the workspace's {instructions} says to do on these looks for this channel: follow what \
+        "No one has written: this is your scheduled look at #{name}, {every}, set up by the workspace's admin \
+         {admin}. Do what the workspace's {instructions} says to do on these looks for this channel: follow what \
          is under way and act on what is due. If nothing needs a person, send nothing and answer only the word quiet; \
          otherwise say briefly, here, what they should know or decide (what is for someone in particular may go to \
          them directly, with your workspace tools).",
@@ -1249,26 +1184,5 @@ mod tests {
         assert!(!edited(&message(5, None), 5, 2_000));
         // A newer message is in the transcript itself.
         assert!(!edited(&message(6, Some(2_001)), 5, 2_000));
-    }
-
-    #[test]
-    fn scheduled_looks_keep_their_rhythm() {
-        use std::time::Duration;
-        let period = Duration::from_secs(30 * 60);
-        let minute = 60_000;
-        let now = 1_000 * minute;
-        // Never looked: one full period, as on a first start.
-        assert_eq!(until_next_look(None, now, period), period);
-        // Looked 10 minutes ago: the 20 minutes left.
-        assert_eq!(until_next_look(Some(now - 10 * minute), now, period), Duration::from_secs(20 * 60));
-        // Just looked: one full period.
-        assert_eq!(until_next_look(Some(now), now, period), period);
-        // Due right now, or overdue after a restart: the grace, however long ago.
-        assert_eq!(until_next_look(Some(now - 30 * minute), now, period), LOOK_GRACE);
-        assert_eq!(until_next_look(Some(now - 45 * minute), now, period), LOOK_GRACE);
-        assert_eq!(until_next_look(Some(0), now, period), LOOK_GRACE);
-        // The clock went back 10 minutes since the last look: still one period at most.
-        assert_eq!(until_next_look(Some(now + 10 * minute), now, period), period);
-        assert_eq!(until_next_look(Some(i64::MAX), now, period), period);
     }
 }
