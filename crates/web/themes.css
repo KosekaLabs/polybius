@@ -1,7 +1,7 @@
 /*
- * Polybius's themes: four palettes (Mono, Clay, Heather, Tide), each in a light and a dark mode, chosen by the root's
- * `data-theme` and `data-mode`. Every colour of the interface is one of the tokens below, so a component written once
- * looks right in all eight. The base colours are bare RGB triplets ("r g b"): Tailwind and the scripts wrap them as
+ * Polybius's themes: seven palettes (Mono, Clay, Honey, Sage, Tide, Heather, Rose), each in a light and a dark mode,
+ * chosen by the root's `data-theme` and `data-mode`. Every colour of the interface is one of the tokens below, so a
+ * component written once looks right in all fourteen. The base colours are bare RGB triplets ("r g b"): Tailwind and the scripts wrap them as
  * `rgb(var(--x) / alpha)`. The materials are whole colour, gradient or shadow values. The code colours (`--code-…`)
  * are highlighted code's, each readable on the palette's background and surface.
  *
@@ -540,6 +540,324 @@
 }
 
 /* ------------------------------------------------------------------------------------------------------------------
+ * Honey: warm gold. On light, the accent is a deep honey, dark enough to carry text.
+ * ---------------------------------------------------------------------------------------------------------------- */
+
+:root[data-theme="honey"] {
+	--bg: 245 240 228;
+	--surface: 255 253 247;
+	--text: 46 42 32;
+	--muted: 118 110 94;
+	--faint: 170 162 144;
+	--border: 231 222 202;
+	--accent: 128 98 36;
+	--accent-soft: 246 234 205;
+	--record: 208 85 78;
+
+	--prompt-text: #4a4130;
+	--hover: rgb(120 96 48 / 0.07);
+	--tint: rgb(245 240 228 / 0.36);
+	--selection: rgb(196 150 60 / 0.26);
+	--link: #3f6a94;
+	--mention: rgb(196 150 60 / 0.16);
+	--accent-strong: #634a17;
+	--record-soft: #fbe7e3;
+	--ready: #5f9b6c;
+	--pulse-a: #e6bd62;
+	--pulse-b: #c4923a;
+	--pulse-c: #e3a47c;
+
+	--glass: rgb(255 252 244 / 0.46);
+	--glass-sheen: linear-gradient(165deg, rgb(255 255 255 / 0.62), rgb(255 255 255 / 0.14) 38%, rgb(255 255 255 / 0) 62%);
+	--glass-rim: rgb(255 255 255 / 0.85);
+	--glass-shade: rgb(120 96 48 / 0.07);
+	--glass-edge: rgb(150 125 80 / 0.17);
+	--glass-shadow: 0 10px 30px -8px rgb(80 62 28 / 0.18), 0 1px 3px rgb(80 62 28 / 0.06);
+	--glass-lift: 0 4px 14px -6px rgb(80 62 28 / 0.16);
+	--pane-shadow: drop-shadow(0 10px 18px rgb(80 62 28 / 0.12));
+
+	--wash-a: rgb(230 189 98 / 0.3);
+	--wash-b: rgb(227 164 124 / 0.2);
+	--wash-c: rgb(196 146 58 / 0.16);
+	--wash-d: rgb(140 165 200 / 0.12);
+	--swatch-a: #e9c478;
+	--swatch-b: #806224;
+	--swatch-c: #f2dcae;
+
+	--code-keyword: #9a4a22;
+	--code-string: #4f6e2a;
+	--code-comment: #736a58;
+	--code-number: #855a10;
+	--code-function: #3a6891;
+	--code-type: #874a6c;
+	--code-property: #3e6b6b;
+	--code-meta: #685a94;
+}
+
+:root[data-theme="honey"][data-mode="dark"] {
+	--bg: 29 27 22;
+	--surface: 40 37 30;
+	--text: 241 235 220;
+	--muted: 178 168 148;
+	--faint: 117 109 94;
+	--border: 60 55 44;
+	--accent: 222 188 118;
+	--accent-soft: 56 47 30;
+	--record: 236 123 114;
+
+	--prompt-text: #e4dcc8;
+	--hover: rgb(255 244 220 / 0.07);
+	--tint: rgb(29 27 22 / 0.42);
+	--selection: rgb(222 188 118 / 0.28);
+	--link: #9fb9d3;
+	--mention: rgb(222 188 118 / 0.18);
+	--accent-strong: #f0d7a2;
+	--record-soft: #3d231f;
+	--ready: #6fae7c;
+	--pulse-a: #dbb46c;
+	--pulse-b: #ae8a4a;
+	--pulse-c: #c99c80;
+
+	--glass: rgb(47 43 35 / 0.52);
+	--glass-sheen: linear-gradient(165deg, rgb(255 244 220 / 0.1), rgb(255 244 220 / 0.03) 38%, rgb(255 244 220 / 0) 62%);
+	--glass-rim: rgb(255 244 220 / 0.15);
+	--glass-shade: rgb(0 0 0 / 0.25);
+	--glass-edge: rgb(255 244 220 / 0.08);
+	--glass-shadow: 0 10px 30px -8px rgb(0 0 0 / 0.5), 0 1px 3px rgb(0 0 0 / 0.3);
+	--glass-lift: 0 4px 14px -6px rgb(0 0 0 / 0.45);
+	--pane-shadow: drop-shadow(0 10px 18px rgb(0 0 0 / 0.35));
+
+	--wash-a: rgb(222 188 118 / 0.13);
+	--wash-b: rgb(201 156 128 / 0.09);
+	--wash-c: rgb(174 138 74 / 0.11);
+	--wash-d: rgb(130 155 185 / 0.06);
+	--swatch-a: #dbb46c;
+	--swatch-b: #382f1e;
+	--swatch-c: #c99c80;
+
+	--code-keyword: #e5a274;
+	--code-string: #b6c98a;
+	--code-comment: #9c907a;
+	--code-number: #e8c374;
+	--code-function: #9fbad4;
+	--code-type: #d9a8c4;
+	--code-property: #93c7c0;
+	--code-meta: #c2b0e2;
+}
+
+/* ------------------------------------------------------------------------------------------------------------------
+ * Sage: grey green.
+ * ---------------------------------------------------------------------------------------------------------------- */
+
+:root[data-theme="sage"] {
+	--bg: 237 241 233;
+	--surface: 252 253 248;
+	--text: 37 43 35;
+	--muted: 106 116 102;
+	--faint: 162 171 157;
+	--border: 220 227 214;
+	--accent: 80 110 66;
+	--accent-soft: 226 236 219;
+	--record: 208 85 78;
+
+	--prompt-text: #37452f;
+	--hover: rgb(72 100 60 / 0.07);
+	--tint: rgb(237 241 233 / 0.36);
+	--selection: rgb(80 110 66 / 0.22);
+	--link: #3d6a96;
+	--mention: rgb(80 110 66 / 0.14);
+	--accent-strong: #3a5230;
+	--record-soft: #fbe7e3;
+	--ready: #5f9b6c;
+	--pulse-a: #a6c28e;
+	--pulse-b: #6e9460;
+	--pulse-c: #d7b78a;
+
+	--glass: rgb(251 253 247 / 0.46);
+	--glass-sheen: linear-gradient(165deg, rgb(255 255 255 / 0.62), rgb(255 255 255 / 0.14) 38%, rgb(255 255 255 / 0) 62%);
+	--glass-rim: rgb(255 255 255 / 0.85);
+	--glass-shade: rgb(72 100 60 / 0.07);
+	--glass-edge: rgb(100 125 90 / 0.17);
+	--glass-shadow: 0 10px 30px -8px rgb(40 60 34 / 0.18), 0 1px 3px rgb(40 60 34 / 0.06);
+	--glass-lift: 0 4px 14px -6px rgb(40 60 34 / 0.16);
+	--pane-shadow: drop-shadow(0 10px 18px rgb(40 60 34 / 0.12));
+
+	--wash-a: rgb(166 194 142 / 0.3);
+	--wash-b: rgb(215 183 138 / 0.2);
+	--wash-c: rgb(110 148 96 / 0.16);
+	--wash-d: rgb(150 170 200 / 0.1);
+	--swatch-a: #b2cb9b;
+	--swatch-b: #506e42;
+	--swatch-c: #e2d4b0;
+
+	--code-keyword: #7c4870;
+	--code-string: #4a6d33;
+	--code-comment: #616d5c;
+	--code-number: #96502b;
+	--code-function: #2f6488;
+	--code-type: #6c518c;
+	--code-property: #2a6a6c;
+	--code-meta: #7a5c1f;
+}
+
+:root[data-theme="sage"][data-mode="dark"] {
+	--bg: 24 28 23;
+	--surface: 33 39 32;
+	--text: 231 238 228;
+	--muted: 156 168 151;
+	--faint: 98 109 94;
+	--border: 48 57 46;
+	--accent: 160 193 144;
+	--accent-soft: 36 48 33;
+	--record: 236 123 114;
+
+	--prompt-text: #d5e0d0;
+	--hover: rgb(232 246 226 / 0.07);
+	--tint: rgb(24 28 23 / 0.42);
+	--selection: rgb(160 193 144 / 0.28);
+	--link: #9fb9d3;
+	--mention: rgb(160 193 144 / 0.18);
+	--accent-strong: #cfe3c4;
+	--record-soft: #3d231f;
+	--ready: #6fae7c;
+	--pulse-a: #a2bf8e;
+	--pulse-b: #6c8d5e;
+	--pulse-c: #c8aa82;
+
+	--glass: rgb(38 45 37 / 0.52);
+	--glass-sheen: linear-gradient(165deg, rgb(232 246 226 / 0.1), rgb(232 246 226 / 0.03) 38%, rgb(232 246 226 / 0) 62%);
+	--glass-rim: rgb(232 246 226 / 0.15);
+	--glass-shade: rgb(0 0 0 / 0.25);
+	--glass-edge: rgb(232 246 226 / 0.08);
+	--glass-shadow: 0 10px 30px -8px rgb(0 0 0 / 0.5), 0 1px 3px rgb(0 0 0 / 0.3);
+	--glass-lift: 0 4px 14px -6px rgb(0 0 0 / 0.45);
+	--pane-shadow: drop-shadow(0 10px 18px rgb(0 0 0 / 0.35));
+
+	--wash-a: rgb(160 193 144 / 0.13);
+	--wash-b: rgb(200 170 130 / 0.08);
+	--wash-c: rgb(108 141 94 / 0.12);
+	--wash-d: rgb(140 160 190 / 0.06);
+	--swatch-a: #a2bf8e;
+	--swatch-b: #243021;
+	--swatch-c: #c8aa82;
+
+	--code-keyword: #d8aad0;
+	--code-string: #b4cd94;
+	--code-comment: #8c9888;
+	--code-number: #e3a582;
+	--code-function: #93bfde;
+	--code-type: #c8aae2;
+	--code-property: #8cd0cb;
+	--code-meta: #e3c487;
+}
+
+/* ------------------------------------------------------------------------------------------------------------------
+ * Rose: dusty rose. Pinker and softer than the red of recording and of Stop, which stays apart from it.
+ * ---------------------------------------------------------------------------------------------------------------- */
+
+:root[data-theme="rose"] {
+	--bg: 246 238 238;
+	--surface: 255 251 251;
+	--text: 49 39 41;
+	--muted: 125 108 111;
+	--faint: 176 160 163;
+	--border: 233 219 221;
+	--accent: 158 74 106;
+	--accent-soft: 246 226 233;
+	--record: 208 85 78;
+
+	--prompt-text: #4c3a3f;
+	--hover: rgb(120 72 88 / 0.07);
+	--tint: rgb(246 238 238 / 0.36);
+	--selection: rgb(158 74 106 / 0.22);
+	--link: #46709a;
+	--mention: rgb(158 74 106 / 0.14);
+	--accent-strong: #7a3352;
+	--record-soft: #fbe7e3;
+	--ready: #5f9b6c;
+	--pulse-a: #e6a3b8;
+	--pulse-b: #bf6a88;
+	--pulse-c: #eeb898;
+
+	--glass: rgb(255 250 250 / 0.46);
+	--glass-sheen: linear-gradient(165deg, rgb(255 255 255 / 0.62), rgb(255 255 255 / 0.14) 38%, rgb(255 255 255 / 0) 62%);
+	--glass-rim: rgb(255 255 255 / 0.85);
+	--glass-shade: rgb(120 72 88 / 0.07);
+	--glass-edge: rgb(145 100 115 / 0.17);
+	--glass-shadow: 0 10px 30px -8px rgb(78 42 54 / 0.18), 0 1px 3px rgb(78 42 54 / 0.06);
+	--glass-lift: 0 4px 14px -6px rgb(78 42 54 / 0.16);
+	--pane-shadow: drop-shadow(0 10px 18px rgb(78 42 54 / 0.12));
+
+	--wash-a: rgb(230 163 184 / 0.3);
+	--wash-b: rgb(238 184 152 / 0.2);
+	--wash-c: rgb(191 106 136 / 0.16);
+	--wash-d: rgb(160 170 210 / 0.1);
+	--swatch-a: #e6a9bc;
+	--swatch-b: #9e4a6a;
+	--swatch-c: #f2c9b8;
+
+	--code-keyword: #8e3d5e;
+	--code-string: #496e38;
+	--code-comment: #75636a;
+	--code-number: #94521f;
+	--code-function: #3f6994;
+	--code-type: #6a4f8f;
+	--code-property: #2b6a69;
+	--code-meta: #765c28;
+}
+
+:root[data-theme="rose"][data-mode="dark"] {
+	--bg: 30 25 26;
+	--surface: 42 34 36;
+	--text: 241 230 232;
+	--muted: 180 162 166;
+	--faint: 118 102 106;
+	--border: 62 50 53;
+	--accent: 216 152 177;
+	--accent-soft: 58 38 46;
+	--record: 236 123 114;
+
+	--prompt-text: #e4d4d8;
+	--hover: rgb(255 232 240 / 0.07);
+	--tint: rgb(30 25 26 / 0.42);
+	--selection: rgb(216 152 177 / 0.28);
+	--link: #9fb9d3;
+	--mention: rgb(216 152 177 / 0.18);
+	--accent-strong: #f0c6d5;
+	--record-soft: #3d231f;
+	--ready: #6fae7c;
+	--pulse-a: #d89cb1;
+	--pulse-b: #a4637c;
+	--pulse-c: #d2a284;
+
+	--glass: rgb(49 40 42 / 0.52);
+	--glass-sheen: linear-gradient(165deg, rgb(255 232 240 / 0.1), rgb(255 232 240 / 0.03) 38%, rgb(255 232 240 / 0) 62%);
+	--glass-rim: rgb(255 232 240 / 0.15);
+	--glass-shade: rgb(0 0 0 / 0.25);
+	--glass-edge: rgb(255 232 240 / 0.08);
+	--glass-shadow: 0 10px 30px -8px rgb(0 0 0 / 0.5), 0 1px 3px rgb(0 0 0 / 0.3);
+	--glass-lift: 0 4px 14px -6px rgb(0 0 0 / 0.45);
+	--pane-shadow: drop-shadow(0 10px 18px rgb(0 0 0 / 0.35));
+
+	--wash-a: rgb(216 152 177 / 0.13);
+	--wash-b: rgb(210 162 132 / 0.09);
+	--wash-c: rgb(164 99 124 / 0.12);
+	--wash-d: rgb(150 160 200 / 0.06);
+	--swatch-a: #d89cb1;
+	--swatch-b: #3a262e;
+	--swatch-c: #d2a284;
+
+	--code-keyword: #e3a3bd;
+	--code-string: #aacb9f;
+	--code-comment: #9c8a8f;
+	--code-number: #e8b38c;
+	--code-function: #9fbad4;
+	--code-type: #c3acdf;
+	--code-property: #8fcbc2;
+	--code-meta: #dcc08e;
+}
+
+/* ------------------------------------------------------------------------------------------------------------------
  * The theme balls in the settings: each shows its own palette, whatever theme is on, in the current mode.
  * ---------------------------------------------------------------------------------------------------------------- */
 
@@ -571,6 +889,27 @@
 	--swatch-bg: #eff0ec;
 }
 
+.swatch[data-palette="honey"] {
+	--swatch-a: #e9c478;
+	--swatch-b: #806224;
+	--swatch-c: #f2dcae;
+	--swatch-bg: #f5f0e4;
+}
+
+.swatch[data-palette="sage"] {
+	--swatch-a: #b2cb9b;
+	--swatch-b: #506e42;
+	--swatch-c: #e2d4b0;
+	--swatch-bg: #edf1e9;
+}
+
+.swatch[data-palette="rose"] {
+	--swatch-a: #e6a9bc;
+	--swatch-b: #9e4a6a;
+	--swatch-c: #f2c9b8;
+	--swatch-bg: #f6eeee;
+}
+
 :root[data-mode="dark"] .swatch[data-palette="mono"] {
 	--swatch-a: #0a0a0a;
 	--swatch-b: #f5f5f5;
@@ -597,4 +936,25 @@
 	--swatch-b: #202e39;
 	--swatch-c: #c9a382;
 	--swatch-bg: #171b1e;
+}
+
+:root[data-mode="dark"] .swatch[data-palette="honey"] {
+	--swatch-a: #dbb46c;
+	--swatch-b: #382f1e;
+	--swatch-c: #c99c80;
+	--swatch-bg: #1d1b16;
+}
+
+:root[data-mode="dark"] .swatch[data-palette="sage"] {
+	--swatch-a: #a2bf8e;
+	--swatch-b: #243021;
+	--swatch-c: #c8aa82;
+	--swatch-bg: #181c17;
+}
+
+:root[data-mode="dark"] .swatch[data-palette="rose"] {
+	--swatch-a: #d89cb1;
+	--swatch-b: #3a262e;
+	--swatch-c: #d2a284;
+	--swatch-bg: #1e191a;
 }
