@@ -34,6 +34,7 @@ mod resolve;
 mod review;
 mod settings;
 mod store;
+mod subagents;
 mod terminal;
 mod time;
 mod ui;
