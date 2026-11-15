@@ -883,8 +883,9 @@ async fn decide_proposal(state: &AppState, id: Id, me: &User, allow: bool) -> Ap
         && let (Some(channel), Some(agent)) =
             (crate::chat::channel_by_id(&state.db, channel_id).await?, crate::auth::user_by_id(&state.db, agent_id).await?)
     {
+        // (Polybius's word, as a notice of its own, not the agent's.)
         let body = format!("{} updated, approved by {}.", crate::work::INSTRUCTIONS, me.display_name);
-        crate::agents::post_answer(state, &channel, &agent, thread_root, None, body).await;
+        crate::ended::notice(state, &channel, &agent, thread_root, &body).await;
     }
     let card = crate::chat::message_by_id(&state.db, id).await?;
     card.and_then(|m| m.permission).map(Json).ok_or(ApiError::Internal)

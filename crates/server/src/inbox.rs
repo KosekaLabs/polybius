@@ -319,6 +319,7 @@ mod tests {
             pull: None,
             anchor: None,
             permission: None,
+            by_polybius: false,
         };
         let messages = vec![
             message(1, vec![attachment(10, "old.pdf", AttachmentKind::File, "application/octet-stream", MAX_TOTAL)]),
@@ -362,6 +363,7 @@ mod tests {
             pull: None,
             anchor: None,
             permission: None,
+            by_polybius: false,
         };
         let mut inbox = Inbox::of_place(&data, (4, Some(9)));
         inbox.replan(&data, &[message]);

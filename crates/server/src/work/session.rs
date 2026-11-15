@@ -25,13 +25,14 @@ use polybius_protocol::{Channel, Event, Id, LineAnchor, Message, User};
 use tokio::sync::{mpsc, watch};
 
 use super::{
-    Asked, CUT_SHORT, Copy, Done, Landing, Setup, TURN, ask_for, bring_in_as, bubblewrap, claude_program, contained, in_folder,
-    mcp, notified, place_in_words, prepare, prepare_in, prompt, ready_folders, real_folders, reset, session_work, set_up_with,
+    Asked, Copy, Done, Landing, Setup, TURN, ask_for, bring_in_as, bubblewrap, claude_program, contained, in_folder, mcp,
+    notified, place_in_words, prepare, prepare_in, prompt, ready_folders, real_folders, reset, session_work, set_up_with,
     shared_as_it_is, targets,
 };
 use crate::{
     AppState,
-    agents::{Agent, Backend, answer_body, post_answer, turn_body},
+    agents::{Agent, Backend},
+    ended::Ending,
     jobs::{Job, Place},
     resident::{self, Happening, Refused, Why},
 };
@@ -252,7 +253,8 @@ async fn send_in(
 ) -> Result<Option<Done>, String> {
     let asker =
         crate::auth::user_by_id(&state.db, message.author_id).await.map_err(|e| e.to_string())?.ok_or("the asker left")?;
-    let stopped = |who: String| Ok(Some(Done::new(format!("{who} stopped this before I began."), Vec::new())));
+    let stopped =
+        |who: String| Ok(Some(Done::ended(crate::ended::stopped_before_it_began(&who, &me.display_name), Vec::new())));
     loop {
         if super::paused() {
             job.waiting();
@@ -536,7 +538,7 @@ async fn start(
     // (Its limit is the admin's setting for the agent.)
     let limits = resident::Limits { limit: crate::session_limit::limit(state, me.id).await, ..resident::LIMITS };
     resident::spawn_with(at, asker.id, command, state.data.clone(), events, limits)
-        .map_err(|e| format!("I could not be started: {e}"))?;
+        .map_err(|e| format!("Claude Code could not be started: {e}"))?;
     handle.shared().slot = slot.take();
     handles().insert(at, handle.clone());
     let task = Task {
@@ -956,8 +958,8 @@ impl Task {
     }
 
     /// A turn's end: the changes come in, and its answer is posted where the first message it took asked (where it is,
-    /// for a turn it began by itself), unless the agent sent it there itself, through its draft: then only where its
-    /// changes went is said.
+    /// for a turn it began by itself), unless the agent sent it there itself, through its draft; then Polybius says what
+    /// went wrong, if anything, and where its changes went (see `ended`).
     async fn answered(&mut self, job: Option<&Job>, text: String, is_error: bool, stopped: bool) {
         let (pending, background, answered) = {
             let mut shared = self.handle.shared();
@@ -979,25 +981,16 @@ impl Task {
         drop(held);
         self.offer().await;
         crate::jobs::ended(&self.state.db, self.at, is_error && !stopped).await;
-        // (Its own answer, sent through its draft, is not posted again; an error still is.)
+        // (Its own answer, sent through its draft, is not posted again; a failure is said, by Polybius.)
         let sent_here = self.rested() && !is_error;
-        let answer = match (is_error, text.is_empty()) {
-            (false, false) => text,
-            (false, true) => String::new(),
-            (true, _) => {
-                let said = if text.is_empty() { "unknown".to_owned() } else { text };
-                let problem = format!("Claude Code answered with an error: {said}");
-                if changes.is_empty() {
-                    format!("I couldn't do it just now ({problem}).")
-                } else {
-                    format!("I stopped before I could answer ({problem}).")
-                }
-            }
+        let (answer, notice) = if is_error {
+            let said = if text.is_empty() { "unknown".to_owned() } else { text };
+            let problem = format!("Claude Code answered with an error: {said}");
+            (String::new(), Some(crate::ended::failed(&self.me.display_name, &problem, !changes.is_empty())))
+        } else {
+            (text, None)
         };
-        let body = turn_body(answer, &changes, sent_here);
-        if let Some(body) = body {
-            self.post(answered.anchor.clone(), body).await;
-        }
+        self.post(answered.anchor.clone(), Ending::of(answer, sent_here, notice, &changes)).await;
         self.forget(&answered, answered.last_call).await;
         if (pending > 0 || background)
             && let Some(job) = job
@@ -1006,9 +999,9 @@ impl Task {
         }
     }
 
-    /// The session's end, after it began: what it left comes in, and an answer says why it ended if it was at work.
-    /// Stopped for a restart, its commits come onto the main branch and what it left uncommitted onto a branch of its
-    /// own, and what it was asked runs again after the restart.
+    /// The session's end, after it began: what it left comes in, and Polybius says why it ended if it was at work (see
+    /// `ended`). Stopped for a restart, its commits come onto the main branch and what it left uncommitted onto a branch
+    /// of its own, and what it was asked runs again after the restart.
     async fn closed(&mut self, why: Option<Why>, stopped: Option<(String, String)>) {
         self.rested();
         let (working, answered) = {
@@ -1016,23 +1009,19 @@ impl Task {
             (!shared.idle(), shared.answer_all())
         };
         let restarting = self.restarting && stopped.is_none();
+        let name = self.me.display_name.as_str();
         let answer = match (&stopped, working) {
-            (Some((who, step)), _) => {
-                let last = if step.is_empty() { String::new() } else { format!(" Last step: {step}.") };
-                Some(format!("{who} stopped me before I finished.{last}"))
-            }
-            (None, true) if restarting => Some(CUT_SHORT.to_owned()),
-            (None, true) => {
-                let problem = match why {
-                    Some(Why::Limit) => {
-                        let limit = crate::session_limit::limit(&self.state, self.me.id).await;
-                        format!("my session reached its limit of {}", crate::session_limit::in_words(limit))
-                    }
-                    Some(Why::Silent) => "my session said nothing for half an hour".to_owned(),
-                    _ => "my session ended".to_owned(),
-                };
-                Some(format!("I stopped before I could answer ({problem})."))
-            }
+            (Some((who, step)), _) => Some(crate::ended::stopped(who, name, step)),
+            (None, true) if restarting => Some(crate::ended::cut_short(name)),
+            (None, true) => Some(match why {
+                Some(Why::Limit) => {
+                    let limit = crate::session_limit::limit(&self.state, self.me.id).await;
+                    let limit = limit.map_or_else(|| "set".to_owned(), crate::ended::as_adjective);
+                    crate::ended::limit_reached(name, &limit, &crate::ended::as_adjective(resident::LIMITS.overtime))
+                }
+                Some(Why::Silent) => crate::ended::stuck(name, &crate::session_limit::in_words(Some(resident::LIMITS.silent))),
+                _ => crate::ended::session_ended(name),
+            }),
             (None, false) => None,
         };
         let changes = if restarting && answer.is_some() {
@@ -1050,8 +1039,11 @@ impl Task {
             crate::jobs::ended(&self.state.db, self.at, true).await;
         }
         match answer {
-            Some(answer) => self.post(answered.anchor.clone(), answer_body(answer, &changes)).await,
-            None if !changes.is_empty() => self.post(None, answer_body("My session closed.".into(), &changes)).await,
+            Some(answer) => self.post(answered.anchor.clone(), Ending::notice(answer, &changes)).await,
+            None if !changes.is_empty() => {
+                let closed = crate::ended::session_closed(&self.me.display_name);
+                self.post(None, Ending::notice(closed, &changes)).await;
+            }
             None => {}
         }
         self.forget(&answered, restarting).await;
@@ -1144,8 +1136,8 @@ impl Task {
                     tracing::error!("The agent's work in channel {} could not come in: {problem}", copy.channel.id);
                     self.kept = true;
                     changes.push(format!(
-                        "My changes to #{} could not come in yet ({problem}); they are kept for next time.",
-                        copy.channel.name
+                        "{}'s changes to #{} could not come in yet ({problem}); they are kept for next time.",
+                        self.me.display_name, copy.channel.name
                     ));
                 }
             }
@@ -1158,9 +1150,9 @@ impl Task {
         crate::instructions::offer(&self.state, &self.channel, self.at.1, &self.asker, &self.me).await;
     }
 
-    /// Posts an answer in the place, as the agent.
-    async fn post(&self, anchor: Option<LineAnchor>, body: String) {
-        post_answer(&self.state, &self.channel, &self.me, self.at.1, anchor, body).await;
+    /// Posts how a turn or the session ended in the place: the agent's answer as the agent, then Polybius's notice.
+    async fn post(&self, anchor: Option<LineAnchor>, ending: Ending) {
+        crate::ended::post(&self.state, &self.channel, &self.me, self.at.1, anchor, ending).await;
     }
 
     /// Tells the place's members whether the agent is at work there.

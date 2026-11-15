@@ -34,6 +34,7 @@ use crate::{
     AppState,
     auth::{CurrentUser, user_where},
     db::now,
+    ended::Ending,
     error::{ApiError, ApiResult},
 };
 
@@ -574,23 +575,22 @@ async fn carry(state: &AppState, config: &Agent, agent: &User, channel: Channel,
         Some(_) => None,
     };
     let resumes = matches!(&worked, Some(Ok(done)) if done.resumes);
-    let body = match worked {
-        Some(Ok(done)) => turn_body(done.answer, &done.changes, done.sent_here),
+    // Its answer is its own; what went wrong, and where its changes went, Polybius says itself.
+    let ending = match worked {
+        Some(Ok(done)) => Ending::of_done(done),
         Some(Err(problem)) => {
             tracing::warn!("The agent could not work on message {}: {problem}", message.id);
-            Some(format!("I couldn't do it just now ({problem})."))
+            Ending::notice(crate::ended::failed(&agent.display_name, &problem, false), &[])
         }
-        None => Some(match answer(state, config, agent.id, &channel, &message, unable.as_deref()).await {
-            Ok(text) => fit(text),
+        None => match answer(state, config, agent.id, &channel, &message, unable.as_deref()).await {
+            Ok(text) => Ending::of(text, false, None, &[]),
             Err(problem) => {
                 tracing::warn!("The agent could not answer message {}: {problem}", message.id);
-                format!("I couldn't answer just now ({problem}).")
+                Ending::notice(crate::ended::not_answered(&agent.display_name, &problem), &[])
             }
-        }),
+        },
     };
-    if let Some(body) = body {
-        post_answer(state, &channel, agent, place.1, message.anchor.clone(), body).await;
-    }
+    crate::ended::post(state, &channel, agent, place.1, message.anchor.clone(), ending).await;
     if resumes {
         crate::pending::set_aside(&[message.id]);
     } else {
@@ -647,10 +647,12 @@ pub(crate) async fn look_in(state: &AppState, channel_id: Id, minutes: i64) -> R
     let root = match kept {
         Some(id) if crate::chat::message_by_id(&state.db, id).await.map_err(said)?.is_some() => id,
         _ => {
-            let body =
-                format!("I look in on #{name} here {every}, on my own, and say something when something needs a person.");
-            let form = NewMessage { body, thread_root: None, attachments: Vec::new(), anchor: None };
-            let (root, _) = crate::chat::post_anchored(state, channel.id, &agent, form, None).await.map_err(said)?;
+            // (Polybius's words, as a notice of its own: the agent's come in the thread.)
+            let body = format!(
+                "{} looks in on #{name} here {every}, on its own, and says something when something needs a person.",
+                agent.display_name
+            );
+            let root = crate::chat::post_notice(state, channel.id, &agent, None, &body).await.map_err(said)?;
             crate::db::set_setting(&state.db, &key, Some(&root.id.to_string())).await.map_err(said)?;
             root.id
         }
@@ -679,19 +681,17 @@ pub(crate) async fn look_in(state: &AppState, channel_id: Id, minutes: i64) -> R
     let done = done?;
     let words = done.answer.trim().trim_matches(|c: char| !c.is_alphanumeric());
     let quiet = words.is_empty() || words.eq_ignore_ascii_case("quiet");
-    // (A look a restart cut short does not run again: the next one comes on time. Only where its changes went is said,
-    // as when the agent sent what it had to say itself.)
-    let body = if done.sent_here {
-        changes_only(&done.changes)
-    } else if (quiet || done.resumes) && done.changes.is_empty() {
-        None
-    } else {
-        let answer = if done.resumes { "A restart of Polybius cut this look short.".to_owned() } else { done.answer };
-        Some(answer_body(answer, &done.changes))
+    // (A look a restart cut short does not run again: the next one comes on time, so it is said only when it left
+    // changes. A quiet look says nothing, and only where its changes went is said, as when the agent sent what it had
+    // to say itself.)
+    let answer = if quiet || done.resumes { String::new() } else { done.answer };
+    let notice = match (done.resumes, done.notice) {
+        (true, _) if done.changes.is_empty() => None,
+        (true, _) => Some(format!("A restart of Polybius cut {}'s look short.", agent.display_name)),
+        (false, notice) => notice,
     };
-    let Some(body) = body else { return Ok(()) };
-    let form = NewMessage { body, thread_root: Some(root), attachments: Vec::new(), anchor: None };
-    crate::chat::post_anchored(state, channel.id, &agent, form, None).await.map_err(said)?;
+    let ending = Ending::of(answer, done.sent_here, notice, &done.changes);
+    crate::ended::post(state, &channel, &agent, Some(root), None, ending).await;
     Ok(())
 }
 
@@ -715,23 +715,6 @@ async fn with_transcripts(state: &AppState, message: Message) -> Message {
     message
 }
 
-/// An answer as it is posted: the answer, then where its changes went.
-pub(crate) fn answer_body(answer: String, changes: &[String]) -> String {
-    if changes.is_empty() { fit(answer) } else { fit(format!("{answer}\n\n_{}_", changes.join(" "))) }
-}
-
-/// What is posted after the agent sent its answer itself: where its changes went, if anywhere.
-pub(crate) fn changes_only(changes: &[String]) -> Option<String> {
-    (!changes.is_empty()).then(|| fit(format!("_{}_", changes.join(" "))))
-}
-
-/// What is posted when a turn ends: its answer, then where its changes went; or, when the agent sent its answer itself
-/// in the place through its draft (`sent_here`), or said nothing, only where its changes went, if anywhere. Nothing
-/// stands in for an answer that was not given.
-pub(crate) fn turn_body(answer: String, changes: &[String], sent_here: bool) -> Option<String> {
-    if sent_here || answer.trim().is_empty() { changes_only(changes) } else { Some(answer_body(answer, changes)) }
-}
-
 /// Posts the agent's answer in a place. An answer to a comment on a line of a pull request's changes stays on that
 /// line.
 pub(crate) async fn post_answer(
@@ -751,7 +734,7 @@ pub(crate) async fn post_answer(
 
 /// An answer cut to what a message holds, saying so, rather than refused.
 pub(crate) fn fit(text: String) -> String {
-    const NOTE: &str = "\n\n(My answer was longer than a message holds, so it stops here.)";
+    const NOTE: &str = "\n\n(This was longer than a message holds: Polybius cut it here.)";
     if text.chars().count() <= crate::chat::MAX_BODY {
         return text;
     }
@@ -830,9 +813,13 @@ async fn render(state: &AppState, messages: &[Message], inbox: Option<&crate::in
     for m in messages {
         let seconds = m.created_at / 1000;
         let clock = format!("{:02}:{:02} UTC", (seconds / 3600) % 24, (seconds / 60) % 60);
-        // A commit notice is posted as from its commits' author: said so, not to be read as their words.
-        let notice = if m.push.is_some() { " [commit notice]" } else { "" };
-        out.push_str(&format!("{} ({clock}){notice}:", name(m.author_id)));
+        // A commit notice is posted as from its commits' author: said so, not to be read as their words. A notice of
+        // Polybius's own is Polybius's, not its agent's.
+        match (m.by_polybius, m.push.is_some()) {
+            (true, _) => out.push_str(&format!("Polybius ({clock}) [Polybius's notice]:")),
+            (false, true) => out.push_str(&format!("{} ({clock}) [commit notice]:", name(m.author_id))),
+            (false, false) => out.push_str(&format!("{} ({clock}):", name(m.author_id))),
+        }
         if let Some(anchor) = &m.anchor {
             out.push_str(&quoted(anchor));
         }
@@ -1037,8 +1024,9 @@ async fn anthropic(key: &str, model: &str, effort: Option<&str>, system: &str, p
         let detail = body["error"]["message"].as_str().unwrap_or("unknown error");
         return Err(format!("the Claude API answered {status}: {detail}"));
     }
+    // (Polybius never answers in its place: a refusal is said as Polybius's notice.)
     if body["stop_reason"] == "refusal" {
-        return Ok("I can't help with that one.".to_owned());
+        return Err("it declined this one".to_owned());
     }
     let text: Vec<&str> = body["content"]
         .as_array()
@@ -1105,6 +1093,7 @@ mod tests {
             pull: None,
             anchor: None,
             permission: None,
+            by_polybius: false,
         };
         // The placed one in the text, the others after it.
         assert_eq!(
@@ -1153,7 +1142,7 @@ mod tests {
         let long = "a".repeat(crate::chat::MAX_BODY + 500);
         let fitted = fit(long);
         assert_eq!(fitted.chars().count(), crate::chat::MAX_BODY);
-        assert!(fitted.ends_with("stops here.)"));
+        assert!(fitted.ends_with("Polybius cut it here.)"));
         assert_eq!(fit("short".into()), "short");
     }
 
@@ -1229,6 +1218,7 @@ mod tests {
             pull: None,
             anchor: None,
             permission: None,
+            by_polybius: false,
         };
         // Read up to message 5 at the time 2,000.
         assert!(edited(&message(5, Some(2_001)), 5, 2_000));

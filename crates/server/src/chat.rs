@@ -30,7 +30,12 @@ const ICON_STYLES: &[&str] = &["linear", "bold", "bold-duotone", "line-duotone",
 const MESSAGE_COLUMNS: &str = "m.id, m.channel_id, m.author_id, m.thread_root, m.body, m.created_at, m.edited_at,
      (SELECT COUNT(*) FROM messages r WHERE r.thread_root = m.id), m.push";
 
+/// What the `push` column of a notice of Polybius's own holds (see `post_notice`), instead of a push.
+const BY_POLYBIUS: &str = r#"{"by":"polybius"}"#;
+
 fn message_from(row: &turso::Row) -> turso::Result<Message> {
+    let record = row.get::<Option<String>>(8)?;
+    let by_polybius = record.as_deref() == Some(BY_POLYBIUS);
     Ok(Message {
         id: row.get(0)?,
         channel_id: row.get(1)?,
@@ -41,10 +46,11 @@ fn message_from(row: &turso::Row) -> turso::Result<Message> {
         edited_at: row.get(6)?,
         reply_count: row.get(7)?,
         attachments: Vec::new(),
-        push: row.get::<Option<String>>(8)?.and_then(|json| serde_json::from_str(&json).ok()),
+        push: record.filter(|_| !by_polybius).and_then(|json| serde_json::from_str(&json).ok()),
         pull: None,
         anchor: None,
         permission: None,
+        by_polybius,
     })
 }
 
@@ -963,6 +969,48 @@ pub async fn post_anchored(
     Ok((message, channel))
 }
 
+/// Says something of Polybius's own in a conversation, about the agent `about` (its work stopped, failed or was cut
+/// short, where its changes went): a notice, shown as Polybius's and read by the agents as Polybius's, never as the
+/// agent's words. It goes into the thread `thread_root` if given (outside threads if that thread is gone). Its
+/// members are notified as of any message, as from Polybius; nobody's read mark moves, and no agent answers it.
+pub async fn post_notice(
+    state: &AppState,
+    channel_id: Id,
+    about: &User,
+    thread_root: Option<Id>,
+    body: &str,
+) -> ApiResult<Message> {
+    let body: String = body.trim().chars().take(MAX_BODY).collect();
+    let (channel, message_id, thread_root) = {
+        // From here to the insert, nothing else changes: the thread checked below cannot be deleted meanwhile.
+        let _gate = state.writes.lock().await;
+        let channel = accessible_channel(&state.db, channel_id, about).await?;
+        let thread_root = match thread_root {
+            Some(root) => match message_by_id(&state.db, root).await?.filter(|m| m.channel_id == channel_id) {
+                Some(m) => Some(m.thread_root.unwrap_or(m.id)),
+                None => None,
+            },
+            None => None,
+        };
+        let conn = state.db.conn().await;
+        conn.execute(
+            "INSERT INTO messages (channel_id, author_id, thread_root, body, created_at, push) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            (channel.id, about.id, thread_root, body.as_str(), now(), BY_POLYBIUS),
+        )
+        .await?;
+        (channel, conn.last_insert_rowid(), thread_root)
+    };
+    let message = message_by_id(&state.db, message_id).await?.ok_or(ApiError::Internal)?;
+    let root = match thread_root {
+        Some(root_id) => message_by_id(&state.db, root_id).await?,
+        None => None,
+    };
+    state.live.send(audience(&channel), Event::MessagePosted { message: message.clone(), root });
+    let polybius = User { display_name: "Polybius".to_owned(), ..about.clone() };
+    crate::push::notify(state, &channel, &message, &polybius);
+    Ok(message)
+}
+
 /// Says a push in its channel, as whoever pushed: the conversation's members see it among the messages. Neither the
 /// agents nor notifications answer it (a commit's message mentioning someone is not said to them).
 pub async fn post_push(state: &AppState, channel_id: Id, me: &User, body: &str, push: &Push) -> ApiResult<Message> {
@@ -1055,6 +1103,9 @@ pub async fn edit_message(
         }
         if message.push.is_some() {
             return Err(ApiError::BadRequest("A push cannot be edited.".into()));
+        }
+        if message.by_polybius {
+            return Err(ApiError::BadRequest("A notice of Polybius's cannot be edited.".into()));
         }
         if message.pull.is_some() {
             return Err(ApiError::BadRequest("A pull request is edited in the repository, not here.".into()));
