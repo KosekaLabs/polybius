@@ -334,6 +334,18 @@
 			opacity: 0;
 		}
 
+		/* Following a finger (a swipe in or out, `app.rs`): shown whole, and where the finger puts it, at once. */
+		.sidebar-pane[data-dragging],
+		.sidebar-pane[data-dragging]::before,
+		.sidebar-pane[data-dragging] > * {
+			opacity: 1;
+			transition: none;
+		}
+
+		.sidebar-pane[data-dragging] {
+			pointer-events: none;
+		}
+
 		.main-area {
 			left: 0;
 			right: 0;
