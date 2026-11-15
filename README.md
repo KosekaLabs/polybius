@@ -97,7 +97,7 @@ With the server running, the commands go through it (a socket in the data folder
 | `POLYBIUS_AGENT` | Where the AI agent's answers come from: `claude-code` (Claude Code on the server, under the account it is signed in with), `anthropic` (the Claude API) or `openai` (any OpenAI-compatible API, such as a model you host). Unset, there is no agent. | unset |
 | `POLYBIUS_AGENT_MODEL` | The agent's model (required with `openai`). | the backend's |
 | `POLYBIUS_AGENT_URL` | With `openai`: the API's base address, ending in `/v1`; `POLYBIUS_AGENT_API_KEY` holds its key if it needs one. | unset |
-| `POLYBIUS_AGENT_USERNAME`, `POLYBIUS_AGENT_NAME` | The agent's handle in mentions and the name it shows. | `claude`, `Claude` |
+| `POLYBIUS_AGENT_USERNAME`, `POLYBIUS_AGENT_NAME` | The agent's handle in mentions and the name it shows (until the admin names it in the settings' Agents card). | `claude`, `Claude` |
 | `ANTHROPIC_API_KEY` | With `anthropic`: the Claude API key (set alone, it means `anthropic`). | unset |
 | `POLYBIUS_CLAUDE_BIN` | With `claude-code`: the Claude Code binary. | `claude` |
 | `POLYBIUS_AGENT_CLAUDE_CONFIG` | With `claude-code`: where the agent's own Claude Code sign-in, settings and memory are kept. | `agent/home/.claude` in the data folder |

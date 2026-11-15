@@ -119,10 +119,17 @@ fn configured_from(var: impl Fn(&str) -> Option<String>) -> Option<Agent> {
     Some(Agent { backend, username, name })
 }
 
-/// The agent as configured, with the model and the effort an admin chose in the settings (`agent_model`,
-/// `agent_effort`) in place of the environment's.
+/// The setting that keeps the agent's name as the admin chose it (in the settings' Agents card), in place of the
+/// environment's.
+pub const NAME_SETTING: &str = "agent_name";
+
+/// The agent as configured, with the name, the model and the effort an admin chose in the settings (`agent_name`,
+/// `agent_model`, `agent_effort`) in place of the environment's.
 pub async fn configured_in(db: &crate::db::Db) -> Option<Agent> {
     let mut agent = configured()?;
+    if let Some(name) = crate::db::setting(db, NAME_SETTING).await.ok().flatten().filter(|n| !n.is_empty()) {
+        agent.name = name;
+    }
     let model = crate::db::setting(db, "agent_model").await.ok().flatten().filter(|m| !m.is_empty());
     let effort = crate::db::setting(db, "agent_effort").await.ok().flatten().filter(|e| !e.is_empty());
     match &mut agent.backend {
@@ -156,9 +163,10 @@ pub fn reserved(username: &str) -> bool {
     username == USERNAME || configured().is_some_and(|a| a.username == username)
 }
 
-/// Makes sure the agent's account exists, if an agent is configured. Returns whether it is in the workspace.
+/// Makes sure the agent's account exists, if an agent is configured. Returns whether it is in the workspace. Its name
+/// is the one the admin chose, else the environment's.
 async fn join_space(state: &AppState) -> bool {
-    let Some(agent) = configured() else {
+    let Some(agent) = configured_in(&state.db).await else {
         if var("POLYBIUS_AGENT").is_some() {
             tracing::error!("POLYBIUS_AGENT is set but incomplete (see the README): no agent in the workspace");
         } else {

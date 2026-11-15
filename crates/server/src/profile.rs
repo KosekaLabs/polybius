@@ -55,7 +55,7 @@ pub async fn head_of(path: &std::path::Path) -> Option<Vec<u8>> {
 }
 
 /// A name shown beside messages: 1 to 64 characters, no control characters.
-fn clean_display_name(raw: &str) -> ApiResult<String> {
+pub fn clean_display_name(raw: &str) -> ApiResult<String> {
     let name = raw.trim();
     if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
         return Err(ApiError::BadRequest("A name is 1 to 64 characters.".into()));
@@ -64,7 +64,7 @@ fn clean_display_name(raw: &str) -> ApiResult<String> {
 }
 
 /// Tells everyone that `id`'s profile changed, and returns it.
-async fn updated(state: &AppState, id: Id) -> ApiResult<User> {
+pub async fn updated(state: &AppState, id: Id) -> ApiResult<User> {
     let user = user_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?;
     state.live.send_all(Event::UserUpdated(user.clone()));
     Ok(user)
@@ -240,8 +240,8 @@ fn avatar_path(state: &AppState, id: Id) -> std::path::PathBuf {
     state.avatars.join(id.to_string())
 }
 
-/// `PUT /api/me/avatar`: sets the profile picture (the body: a PNG, JPEG, GIF or WebP image).
-pub async fn set_avatar(State(state): State<AppState>, CurrentUser(me): CurrentUser, body: Body) -> ApiResult<Json<User>> {
+/// Sets `id`'s profile picture from a request's body (a PNG, JPEG, GIF or WebP image), and tells everyone.
+pub async fn put_avatar(state: AppState, id: Id, body: Body) -> ApiResult<Json<User>> {
     let (size, temporary) = store_body(body, &state.avatars.join(temporary_name("avatar")), MAX_AVATAR).await?;
     if size == 0 {
         return Err(ApiError::BadRequest("The picture is empty.".into()));
@@ -252,25 +252,35 @@ pub async fn set_avatar(State(state): State<AppState>, CurrentUser(me): CurrentU
     }
     to_completion(async move {
         let _gate = state.writes.lock().await;
-        temporary.persist(&avatar_path(&state, me.id)).await.map_err(|e| {
-            tracing::error!("Could not keep the profile picture of {}: {e}", me.id);
+        temporary.persist(&avatar_path(&state, id)).await.map_err(|e| {
+            tracing::error!("Could not keep the profile picture of {id}: {e}");
             ApiError::Internal
         })?;
-        state.db.conn().await.execute("UPDATE users SET avatar = ?1 WHERE id = ?2", (now(), me.id)).await?;
-        Ok(Json(updated(&state, me.id).await?))
+        state.db.conn().await.execute("UPDATE users SET avatar = ?1 WHERE id = ?2", (now(), id)).await?;
+        Ok(Json(updated(&state, id).await?))
     })
     .await
 }
 
-/// `DELETE /api/me/avatar`: removes the profile picture.
-pub async fn remove_avatar(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<User>> {
+/// Removes `id`'s profile picture, and tells everyone.
+pub async fn drop_avatar(state: AppState, id: Id) -> ApiResult<Json<User>> {
     to_completion(async move {
         let _gate = state.writes.lock().await;
-        state.db.conn().await.execute("UPDATE users SET avatar = NULL WHERE id = ?1", [me.id]).await?;
-        let _ = tokio::fs::remove_file(avatar_path(&state, me.id)).await;
-        Ok(Json(updated(&state, me.id).await?))
+        state.db.conn().await.execute("UPDATE users SET avatar = NULL WHERE id = ?1", [id]).await?;
+        let _ = tokio::fs::remove_file(avatar_path(&state, id)).await;
+        Ok(Json(updated(&state, id).await?))
     })
     .await
+}
+
+/// `PUT /api/me/avatar`: sets the profile picture (the body: a PNG, JPEG, GIF or WebP image).
+pub async fn set_avatar(State(state): State<AppState>, CurrentUser(me): CurrentUser, body: Body) -> ApiResult<Json<User>> {
+    put_avatar(state, me.id, body).await
+}
+
+/// `DELETE /api/me/avatar`: removes the profile picture.
+pub async fn remove_avatar(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<User>> {
+    drop_avatar(state, me.id).await
 }
 
 /// `GET /api/users/{id}/avatar?v=`: someone's profile picture, for anyone signed in. Its address carries its version,

@@ -35,20 +35,31 @@ fn commit_line(commit: &DeployCommit) -> View {
     }
 }
 
-/// Who else may deploy (the admin only): each party but the admin, with its switch, saved at once.
+/// Lets a party deploy, or no longer (the admin only), and keeps the page's copy of them current.
+fn grant(store: Store, id: Id, on: bool) {
+    spawn_local(async move {
+        match api::put::<User>(&format!("/api/deploy/grants/{id}"), &DeployGrant { may_deploy: on }).await {
+            Ok(user) => store.apply(polybius_protocol::Event::UserUpdated(user)),
+            Err(e) => store.fail(e),
+        }
+    });
+}
+
+/// A party's "May deploy" switch (the admin only), saved at once. The deployment's list and the Agents and Members
+/// cards show the same switch, so each follows the others.
+pub(crate) fn deploy_switch(store: Store, id: Id) -> View {
+    let on = create_selector(move || store.user(id).is_some_and(|u| u.may_deploy));
+    let label = create_selector(move || store.user(id).map(|u| format!("{} may deploy", u.display_name)).unwrap_or_default());
+    view! {
+        div(class="segmented glass-chip shrink-0", role="group", aria-label=move || label.get_clone()) {
+            button(r#type="button", class="segment", aria-pressed=move || on.get().to_string(), on:click=move |_| if !on.get_untracked() { grant(store, id, true) }) { "On" }
+            button(r#type="button", class="segment", aria-pressed=move || (!on.get()).to_string(), on:click=move |_| if on.get_untracked() { grant(store, id, false) }) { "Off" }
+        }
+    }
+}
+
+/// Who else may deploy (the admin only): each party but the admin, with its switch.
 fn deployers(store: Store) -> View {
-    let choose = move |id: Id, on: bool| {
-        spawn_local(async move {
-            match api::put::<User>(&format!("/api/deploy/grants/{id}"), &DeployGrant { may_deploy: on }).await {
-                Ok(user) => store.users.update(|all| {
-                    if let Some(known) = all.iter_mut().find(|u| u.id == user.id) {
-                        *known = user;
-                    }
-                }),
-                Err(e) => store.fail(e),
-            }
-        });
-    };
     let rows = move || {
         let parties: Vec<User> = store.users.with(|all| all.iter().filter(|u| !u.is_admin).cloned().collect());
         if parties.is_empty() {
@@ -57,9 +68,8 @@ fn deployers(store: Store) -> View {
         let rows = parties
             .into_iter()
             .map(|user| {
-                let (id, on) = (user.id, user.may_deploy);
                 let handle = format!(" @{}{}", user.username, if user.is_agent { " · agent" } else { "" });
-                let label = format!("{} may deploy", user.display_name);
+                let switch = deploy_switch(store, user.id);
                 view! {
                     li(class="flex flex-wrap items-center justify-between gap-x-1 gap-y-1/2 py-1/2") {
                         span(class="min-w-0 flex-1 truncate") {
@@ -68,10 +78,7 @@ fn deployers(store: Store) -> View {
                         }
                         div(class="flex shrink-0 items-center gap-1/2") {
                             span(class="text-muted") { "May deploy" }
-                            div(class="segmented glass-chip", role="group", aria-label=label) {
-                                button(r#type="button", class="segment", aria-pressed=on.to_string(), on:click=move |_| if !on { choose(id, true) }) { "On" }
-                                button(r#type="button", class="segment", aria-pressed=(!on).to_string(), on:click=move |_| if on { choose(id, false) }) { "Off" }
-                            }
+                            (switch)
                         }
                     }
                 }
