@@ -1,8 +1,15 @@
-//! The admin's two cards of the settings for the workspace's parties: the agents (their pictures, names and rights)
-//! and the members (who they are, the channels they are in, and their rights). The admin is in neither list: their
-//! profile is their own card. The server checks every change as the admin's.
+//! The admin's two cards of the settings for the workspace's parties: the agents (their pictures, names and rights,
+//! and their work under way, which the admin stops there) and the members (who they are, the channels they are in, and
+//! their rights). The admin is in neither list: their profile is their own card. The server checks every change as the
+//! admin's.
+//!
+//! Stop is here, and only here: each agent's stops all its work under way at once, in every conversation (its turns,
+//! waiting ones included, and the subagents they run), with no question first, and a line says what it stopped; with
+//! several agents, Stop all agents does the same for each. What a stop cuts short is answered as stopped, and never
+//! runs again after a restart.
 
-use polybius_protocol::{Channel, ChannelName, EditParty, Event, Id, PartyChannels, Role, User};
+use gloo_timers::callback::Interval;
+use polybius_protocol::{AgentWork, Channel, ChannelName, EditParty, Event, Id, PartyChannels, Role, StoppedWork, User};
 use sycamore::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -11,9 +18,13 @@ use crate::{
     api,
     deploy::deploy_switch,
     settings::{card, picked_file, square_picture},
-    store::Store,
+    store::{Screen, Store},
     ui::{avatar, icon},
 };
+
+/// How often the Agents card asks where the agents' work stands while the settings show, in milliseconds: work that
+/// waits its turn, or a background command alone, changes no status it would hear of sooner.
+const WORK_EVERY_MS: u32 = 3_000;
 
 /// The id of the Agent card (its model, its effort, its sign-in), which each agent's row leads to.
 pub const AGENT_SETTINGS: &str = "agent-settings";
@@ -32,6 +43,195 @@ pub(crate) fn in_channels(count: usize) -> String {
     }
 }
 
+/// A number of conversations, in words.
+fn conversations(count: u32) -> String {
+    if count == 1 { "1 conversation".to_owned() } else { format!("{count} conversations") }
+}
+
+/// Where the agents' work stands, as the server says (to the admin only), kept current while the settings show: as
+/// they open, as an agent's status changes (a turn of its, its subagents), and every few seconds besides.
+#[derive(Clone, Copy)]
+struct Work {
+    list: Signal<Vec<AgentWork>>,
+    /// The newest question asked: only its answer counts (an older one may come after it).
+    asked: Signal<u32>,
+}
+
+impl Work {
+    fn follow(store: Store) -> Self {
+        let work = Self { list: create_signal(Vec::new()), asked: create_signal(0) };
+        let agents_busy = create_selector(move || {
+            store.statuses.with(|all| {
+                let mut busy: Vec<(Id, u32)> =
+                    all.values().filter(|s| s.thinking || s.subagents > 0).map(|s| (s.user_id, s.subagents)).collect();
+                busy.sort_unstable();
+                busy
+            })
+        });
+        create_effect(move || {
+            agents_busy.track();
+            if store.screen.get() == Screen::Settings {
+                work.refresh();
+            }
+        });
+        let ticker = Interval::new(WORK_EVERY_MS, move || {
+            if work.list.is_alive() && store.screen.get_untracked() == Screen::Settings {
+                work.refresh();
+            }
+        });
+        on_cleanup(move || drop(ticker));
+        work
+    }
+
+    fn refresh(self) {
+        let asked = self.asked.get_untracked().wrapping_add(1);
+        self.asked.set(asked);
+        spawn_local(async move {
+            let Ok(list) = api::get::<Vec<AgentWork>>("/api/agents/work").await else { return };
+            if self.list.is_alive() && self.asked.get_untracked() == asked {
+                self.list.set(list);
+            }
+        });
+    }
+
+    /// An agent's work under way (tracked).
+    fn of(self, agent: Id) -> AgentWork {
+        self.list
+            .with(|all| all.iter().find(|w| w.user_id == agent).cloned())
+            .unwrap_or(AgentWork { user_id: agent, ..AgentWork::default() })
+    }
+}
+
+/// Stops all of an agent's work under way, in every conversation: in how many it stopped something.
+async fn stop_work(agent: Id) -> Result<u32, api::ApiError> {
+    api::post::<StoppedWork>(&format!("/api/agents/{agent}/stop"), &()).await.map(|stopped| stopped.places)
+}
+
+/// What an agent has under way, and its Stop: all its work at once, in every conversation, with no question first.
+/// Then a line says what it stopped, until its work begins again.
+fn work_row(store: Store, id: Id, work: Work) -> View {
+    let now = create_selector(move || work.of(id));
+    let sending = create_signal(false);
+    let result = create_signal(None::<String>);
+    create_effect(move || {
+        if now.with(|w| w.places > 0) && !sending.get_untracked() {
+            result.set(None);
+        }
+    });
+    let stop = move |_| {
+        if sending.get_untracked() || now.with_untracked(|w| w.places == 0) {
+            return;
+        }
+        sending.set(true);
+        spawn_local(async move {
+            let stopped = stop_work(id).await;
+            if !sending.is_alive() {
+                return;
+            }
+            sending.set(false);
+            let name = store.user(id).map(|u| u.display_name).unwrap_or_default();
+            match stopped {
+                Ok(0) => result.set(Some(format!("{name} had nothing under way any more."))),
+                Ok(places) => result.set(Some(format!("Stopped {name}'s work in {}.", conversations(places)))),
+                Err(e) => store.fail(e),
+            }
+            work.refresh();
+        });
+    };
+    let stopping = move || sending.get() || now.with(|w| w.places == 0 && w.stopping > 0);
+    let state = move || {
+        let w = now.get_clone();
+        if w.places > 0 {
+            format!("At work in {}", conversations(w.places))
+        } else if w.stopping > 0 {
+            "Stopping…".to_owned()
+        } else {
+            "Nothing under way".to_owned()
+        }
+    };
+    view! {
+        div(class="flex flex-wrap items-center justify-between gap-x-1 gap-y-1/2 py-1/2 text-sm") {
+            span(class="min-w-0 flex-1") {
+                span(class="block") { (state()) }
+                span(class="block text-xs text-faint", aria-live="polite") {
+                    (result.get_clone().unwrap_or_else(|| "Stop ends its turns and their subagents, in every conversation.".to_owned()))
+                }
+            }
+            button(
+                r#type="button",
+                class="btn btn-danger",
+                disabled=move || sending.get() || now.with(|w| w.places == 0),
+                on:click=stop,
+            ) {
+                (icon("stop-circle", "h-[18px] w-[18px]"))
+                (if stopping() { "Stopping…" } else { "Stop" })
+            }
+        }
+    }
+}
+
+/// With several agents, at the top of their card: Stop all agents, each one's work as its own Stop would.
+fn stop_all_row(store: Store, work: Work) -> View {
+    let at_work = create_selector(move || {
+        work.list.with(|all| all.iter().filter(|w| w.places > 0).map(|w| w.user_id).collect::<Vec<Id>>())
+    });
+    let ending = create_selector(move || work.list.with(|all| all.iter().any(|w| w.stopping > 0)));
+    let sending = create_signal(false);
+    let result = create_signal(None::<String>);
+    create_effect(move || {
+        if !at_work.with(Vec::is_empty) && !sending.get_untracked() {
+            result.set(None);
+        }
+    });
+    let stop = move |_| {
+        let agents = at_work.get_clone_untracked();
+        if agents.is_empty() || sending.get_untracked() {
+            return;
+        }
+        sending.set(true);
+        spawn_local(async move {
+            let mut places = 0;
+            let mut failed = None;
+            for agent in agents {
+                match stop_work(agent).await {
+                    Ok(stopped) => places += stopped,
+                    Err(e) => failed = Some(e),
+                }
+            }
+            if !sending.is_alive() {
+                return;
+            }
+            sending.set(false);
+            if let Some(e) = failed {
+                store.fail(e);
+            }
+            result.set(Some(if places == 0 {
+                "The agents had nothing under way any more.".to_owned()
+            } else {
+                format!("Stopped the agents' work in {}.", conversations(places))
+            }));
+            work.refresh();
+        });
+    };
+    let stopping = move || sending.get() || (at_work.with(Vec::is_empty) && ending.get());
+    view! {
+        div(class="flex flex-wrap items-center justify-between gap-x-1 gap-y-1/2 text-sm") {
+            span(class="min-w-0 flex-1 text-muted", aria-live="polite") {
+                (result.get_clone().unwrap_or_else(|| "Stops every agent's work, in every conversation.".to_owned()))
+            }
+            button(
+                r#type="button",
+                class="btn btn-danger",
+                disabled=move || sending.get() || at_work.with(Vec::is_empty),
+                on:click=stop,
+            ) {
+                (icon("stop-circle", "h-[18px] w-[18px]"))
+                (if stopping() { "Stopping…" } else { "Stop all agents" })
+            }
+        }
+    }
+}
+
 /// A right a party may have, with what it allows and its switch. Each right is a row of the same list.
 fn right(name: &'static str, what: &'static str, switch: View) -> View {
     view! {
@@ -45,24 +245,29 @@ fn right(name: &'static str, what: &'static str, switch: View) -> View {
     }
 }
 
-/// The agents (the admin only): each one's picture, name, username and rights.
+/// The agents (the admin only): each one's picture, name, username, work under way (with its Stop) and rights; with
+/// several agents, Stop all agents at the top.
 pub fn agents_card(store: Store) -> View {
     let agents = create_selector(move || store.users.with(|all| listed(all, Role::Agent)));
+    let work = Work::follow(store);
+    let several = create_selector(move || agents.with(|all| all.len() > 1));
     let content = view! {
         (if agents.with(Vec::is_empty) {
             view! { p(class="hint") { "No agent is in the workspace." } }
         } else {
             view! {}
         })
+        (if several.get() { stop_all_row(store, work) } else { view! {} })
         ul(class="divide-y divide-border") {
-            Keyed(list=agents, view=move |id| agent_row(store, id), key=|id| *id)
+            Keyed(list=agents, view=move |id| agent_row(store, id, work), key=|id| *id)
         }
     };
-    card("Agents", "Only the admin sees this, and changes an agent's picture and name.", content)
+    card("Agents", "Only the admin sees this, changes an agent's picture and name, and stops its work.", content)
 }
 
-/// One agent: its picture (added, changed or removed), its name, its bio, its username (read only) and its rights.
-fn agent_row(store: Store, id: Id) -> View {
+/// One agent: its picture (added, changed or removed), its name, its bio, its username (read only), its work under way
+/// with its Stop, and its rights.
+fn agent_row(store: Store, id: Id, work: Work) -> View {
     let name = create_signal(
         store.users.with_untracked(|all| all.iter().find(|u| u.id == id).map(|u| u.display_name.clone()).unwrap_or_default()),
     );
@@ -198,6 +403,10 @@ fn agent_row(store: Store, id: Id) -> View {
                 span(class="label") { "Username" }
                 p(class="text-sm") { (handle.get_clone()) }
                 p(class="hint") { "How people mention it. The server's configuration sets it." }
+            }
+            div {
+                span(class="label mb-0") { "Work" }
+                (work_row(store, id, work))
             }
             div {
                 span(class="label mb-0") { "Rights" }
