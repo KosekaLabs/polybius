@@ -662,6 +662,7 @@
 	   chosen (--at, of --n). Too wide for its place, the tray scrolls sideways rather than squeeze its words. */
 	.segmented {
 		display: inline-flex;
+		gap: var(--space-1-5);
 		max-width: 100%;
 		overflow-x: auto;
 		overscroll-behavior-x: contain;
@@ -744,6 +745,15 @@
 
 	.segment[aria-pressed="true"] {
 		color: rgb(var(--text));
+	}
+
+	/* A segment made by hand, outside the shared control (no pill slides under it): it carries its own. */
+	.segment[aria-pressed="true"]:not(.segment-track > .segment) {
+		background-color: rgb(var(--surface));
+		background-image: var(--glass-sheen);
+		box-shadow:
+			inset 0 0 0 1px var(--glass-edge),
+			var(--glass-lift);
 	}
 
 	/* A row of the sidebar. */
