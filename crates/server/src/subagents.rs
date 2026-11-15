@@ -182,6 +182,11 @@ pub fn at_work() -> usize {
     ledger().at_work(None)
 }
 
+/// How many subagents are at work in `place`: what the sidebar and presence count, as the gate does.
+pub fn at_work_in(place: Place) -> usize {
+    ledger().uses.values().filter(|(at, stage)| *at == place && *stage != Stage::Asked).count()
+}
+
 /// What the agent is told of its limit as a turn begins.
 pub async fn told(state: &AppState, agent: Id) -> String {
     let limit = limit(state, agent).await;
@@ -364,6 +369,34 @@ mod tests {
             &line(r#"{"type":"system","subtype":"task_notification","task_id":"t3","tool_use_id":"f","status":"completed"}"#),
         );
         assert_eq!(ledger.at_work(None), 1);
+    }
+
+    #[test]
+    fn the_sidebar_counts_subagents_only() {
+        let place: Place = (9_903, None);
+        let other: Place = (9_903, Some(1));
+        let started = |task: &str, id: &str, kind: &str| {
+            json!({ "type": "system", "subtype": "task_started", "task_id": task, "tool_use_id": id, "task_type": kind,
+                    "is_backgrounded": true })
+        };
+        // A subagent in the background and a command in the background: only the subagent counts.
+        saw(place, &uses(&["p1", "p2"]));
+        saw(place, &started("t1", "p1", "local_agent"));
+        saw(place, &started("t2", "p2", "local_bash"));
+        saw(place, &result("p1"));
+        saw(place, &result("p2"));
+        // A subagent asked for but not let in yet does not count; one let in elsewhere counts there.
+        saw(other, &uses(&["p3"]));
+        assert_eq!((at_work_in(place), at_work_in(other)), (1, 0));
+        assert_eq!(admit(other, Some("p3"), 10), Ok(()));
+        assert_eq!(at_work_in(other), 1);
+        saw(
+            place,
+            &line(r#"{"type":"system","subtype":"task_notification","task_id":"t1","tool_use_id":"p1","status":"completed"}"#),
+        );
+        assert_eq!(at_work_in(place), 0);
+        ended(other);
+        assert_eq!(at_work_in(other), 0);
     }
 
     #[test]
