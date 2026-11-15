@@ -215,6 +215,11 @@ pub fn at_work(place: Place) -> bool {
     find(place).is_some_and(|session| !session.state().idle())
 }
 
+/// Whether a place's live session has background tasks running (a subagent, a command), as the last line it read says.
+pub fn in_background(place: Place) -> bool {
+    find(place).is_some_and(|session| session.state().background)
+}
+
 /// Whom a place's live session works for.
 pub fn asker(place: Place) -> Option<Id> {
     find(place).map(|session| session.asker)
@@ -797,8 +802,8 @@ pub(crate) mod tests {
     /// each message it takes, one `result` at each turn's end. A message saying "background" leaves a task running,
     /// answers, and when the task ends begins a turn by itself; "hold" leaves one running until the next message comes;
     /// "slow" takes the next message into its turn (and the held task's news, if any); "subagent" leaves a subagent at
-    /// work, whose steps and commands come after the turn's end, then begins a turn by itself for its report; "exit"
-    /// ends it.
+    /// work, whose steps and commands come after the turn's end, then begins a turn by itself for its report; Polybius's
+    /// note that a restart waits is answered "Noted." (a task held runs on); "exit" ends it.
     const FAKE_CLAUDE: &str = r#"
 held=0
 init() { echo '{"type":"system","subtype":"init","session_id":"s"}'; }
@@ -815,6 +820,9 @@ while IFS= read -r line; do
   init
   echo_it
   case "$line" in
+    *"is waiting to restart Polybius"*)
+      answer 'Noted.'
+      ;;
     *background*)
       step 'sleep 1' null
       started b1 local_bash

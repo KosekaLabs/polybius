@@ -464,7 +464,7 @@ fn browser(store: Store, channel: Id, info: Signal<Load<RepositoryView>>) -> Vie
         refs.with(|(_, branches, _)| branches.iter().any(|(n, _)| *n == rev))
     });
     // The repository is the channel: shown by the channel's name, as people write it.
-    let name = store.channel(channel).map(|c| c.name).unwrap_or_else(|| {
+    let name = store.channel(channel).map(|c| c.shown_name().to_owned()).unwrap_or_else(|| {
         info.with_untracked(|i| match i {
             Load::Ready(v) => v.repository.name.clone(),
             _ => String::new(),

@@ -123,6 +123,51 @@ pub enum Presence {
     Offline,
 }
 
+/// The kind of device a live connection is open on: a phone (a tablet counts as one) or a computer. A client says which
+/// as it connects (`/api/live?device=phone`); one that says nothing is taken for a computer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Device {
+    Phone,
+    #[default]
+    Computer,
+}
+
+impl Device {
+    /// The device's name, as a client says it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Device::Phone => "phone",
+            Device::Computer => "computer",
+        }
+    }
+
+    /// The device a client says it is on (a computer, unless it says `phone`).
+    pub fn named(name: Option<&str>) -> Self {
+        if name == Some("phone") { Device::Phone } else { Device::Computer }
+    }
+}
+
+/// The kinds of device a person is on: while they are online, those they used in the last five minutes; while they are
+/// away, those Polybius is open on; none while they are offline, nor for an agent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Devices {
+    #[serde(default)]
+    pub phone: bool,
+    #[serde(default)]
+    pub computer: bool,
+}
+
+impl Devices {
+    /// Adds a device of this kind.
+    pub fn add(&mut self, device: Device) {
+        match device {
+            Device::Phone => self.phone = true,
+            Device::Computer => self.computer = true,
+        }
+    }
+}
+
 /// What a person is doing in a conversation: writing a message, recording a voice message, or sending a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -132,9 +177,9 @@ pub enum Activity {
     Recording,
 }
 
-/// A party as everyone sees them, wherever they are: whether they are here (and when they were last), what they are
-/// doing now (never where), and for an agent, whether a turn of its runs, whether a tool use of its own is under way in
-/// it, and how many of its subagents run.
+/// A party as everyone sees them, wherever they are: whether they are here (and when they were last, and on which kinds
+/// of device), what they are doing now (never where), and for an agent, whether a turn of its runs, whether a tool use
+/// of its own is under way in it, and how many of its subagents run.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartyStatus {
     pub user_id: Id,
@@ -150,6 +195,8 @@ pub struct PartyStatus {
     pub tools: bool,
     #[serde(default)]
     pub subagents: u32,
+    #[serde(default)]
+    pub devices: Devices,
 }
 
 /// What a person is doing in a conversation (or a thread in it), as the others there see it.
@@ -264,13 +311,17 @@ pub struct ChangePassword {
     pub new: String,
 }
 
-/// The space everyone here belongs to: its name and its first channel.
+/// The space everyone here belongs to: its name, its icon and its first channel.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Space {
     pub name: String,
     /// The space's first channel, which every newcomer joins (changed by admins only).
     #[serde(default)]
     pub home_channel: Option<Id>,
+    /// The version of the icon the admin set for the workspace (shown from `GET /api/space/icon?v={version}`), or none
+    /// for Polybius's own.
+    #[serde(default)]
+    pub icon: Option<i64>,
 }
 
 /// What `PATCH /api/space` takes: an admin renames the space, if a name is given.
@@ -316,8 +367,13 @@ pub enum ChannelKind {
 pub struct Channel {
     pub id: Id,
     pub kind: ChannelKind,
-    /// The channel's name, as its members wrote it; empty for a direct conversation.
+    /// The channel's slug: its fixed name (`#name` for the agent), made once from its first display name and never
+    /// changed; empty for a direct conversation.
     pub name: String,
+    /// The name people see, which those who manage the channel change freely (`channel_display_name` says what it may
+    /// hold); empty for a direct conversation.
+    #[serde(default)]
+    pub display_name: String,
     pub topic: String,
     /// Who is in it: the only ones who see it and may read it.
     pub members: Vec<Id>,
@@ -338,10 +394,42 @@ pub struct Channel {
     pub repository: Option<Repository>,
 }
 
-/// What `POST /api/channels` takes: its name, topic and icon, and the people invited into it from the start.
+impl Channel {
+    /// The name people see: its display name, else its slug.
+    pub fn shown_name(&self) -> &str {
+        if self.display_name.is_empty() { &self.name } else { &self.display_name }
+    }
+}
+
+/// The longest display name of a channel, in characters.
+pub const MAX_CHANNEL_NAME: usize = 64;
+
+/// A channel's display name as it is kept, or what is wrong with it, in words: trimmed at both ends, 1 to 64
+/// characters, only letters and digits (of any script), spaces, `-`, `_` and `.`, and a letter or a digit at each end.
+pub fn channel_display_name(raw: &str) -> Result<String, &'static str> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("A channel needs a name.");
+    }
+    if name.chars().count() > MAX_CHANNEL_NAME {
+        return Err("A channel's name is at most 64 characters.");
+    }
+    if !name.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.')) {
+        return Err("A channel's name holds only letters, digits, spaces, hyphens, underscores and dots.");
+    }
+    let edge = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    if !edge(name.chars().next()) || !edge(name.chars().next_back()) {
+        return Err("A channel's name starts and ends with a letter or a digit.");
+    }
+    Ok(name.to_owned())
+}
+
+/// What `POST /api/channels` takes: its display name (its slug is made from it), topic and icon, and the people
+/// invited into it from the start.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NewChannel {
-    pub name: String,
+    #[serde(alias = "name")]
+    pub display_name: String,
     pub topic: String,
     #[serde(default)]
     pub icon: Option<String>,
@@ -349,10 +437,12 @@ pub struct NewChannel {
     pub members: Vec<Id>,
 }
 
-/// What `PATCH /api/channels/{id}` takes: each field changed only if given (an empty icon removes it).
+/// What `PATCH /api/channels/{id}` takes: each field changed only if given (an empty icon removes it). The slug never
+/// changes.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EditChannel {
-    pub name: Option<String>,
+    #[serde(alias = "name")]
+    pub display_name: Option<String>,
     pub topic: Option<String>,
     pub icon: Option<String>,
 }

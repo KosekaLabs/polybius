@@ -762,7 +762,7 @@
 		margin-right: 0;
 	}
 
-	/* How many subagents run: a small agent's mark and their number. */
+	/* How many subagents run, always in an agent's entry, after what it does: a robot and their number, fainter at 0. */
 	.side-count {
 		display: inline-flex;
 		flex: none;
@@ -770,6 +770,25 @@
 		gap: 2px;
 		color: rgb(var(--muted));
 		font-variant-numeric: tabular-nums;
+	}
+
+	.side-count.idle {
+		color: rgb(var(--faint));
+	}
+
+	/* The devices a person is on (a phone, a computer), at the end of their name's line: quiet, and quieter while they
+	 * are away. The name gives way first. */
+	.side-devices {
+		display: inline-flex;
+		flex: none;
+		align-items: center;
+		gap: 2px;
+		margin-left: auto;
+		color: rgb(var(--faint));
+	}
+
+	.side-devices.away {
+		opacity: 0.6;
 	}
 
 	/* The settings' gear, a target apart from the element it sits in: a circle of its own and a turn on hover. */

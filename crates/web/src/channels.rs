@@ -3,7 +3,7 @@
 //! its repository), and the icon picker over the whole Solar set. A direct conversation opens from its party in the
 //! sidebar, or from the parties' + (`parties.rs`).
 
-use polybius_protocol::{AddMember, Channel, ChannelKind, EditChannel, Event, Id, NewChannel};
+use polybius_protocol::{AddMember, Channel, ChannelKind, EditChannel, Event, Id, NewChannel, channel_display_name};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -43,7 +43,14 @@ pub fn person_pill(
     }
 }
 
-/// The channel's name, topic and icon fields, shared by the creation and the details.
+/// What is wrong with a display name being written, as the server would say it (nothing while it is empty: the button
+/// waits for a name).
+fn name_problem(name: Signal<String>) -> ReadSignal<Option<&'static str>> {
+    create_selector(move || name.with(|n| if n.trim().is_empty() { None } else { channel_display_name(n).err() }))
+}
+
+/// The channel's name, topic and icon fields, shared by the creation and the details. The name is checked as it is
+/// written.
 fn identity_fields(
     name: Signal<String>,
     topic: Signal<String>,
@@ -51,6 +58,7 @@ fn identity_fields(
     picking: Signal<bool>,
     locked: bool,
 ) -> View {
+    let problem = name_problem(name);
     view! {
         div(class="flex items-start gap-1") {
             button(
@@ -64,7 +72,18 @@ fn identity_fields(
             div(class="min-w-0 flex-1 space-y-1") {
                 label(class="block") {
                     span(class="label") { "Name" }
-                    input(class="field", placeholder="Website redesign", maxlength="80", disabled=locked, bind:value=name)
+                    input(
+                        class="field",
+                        placeholder="Website redesign",
+                        maxlength="64",
+                        disabled=locked,
+                        aria-invalid=move || problem.get().is_some().to_string(),
+                        bind:value=name,
+                    )
+                    (match problem.get() {
+                        Some(problem) => view! { p(class="hint text-record", aria-live="polite") { (problem) } },
+                        None => view! {},
+                    })
                 }
                 label(class="block") {
                     span(class="label") { "Topic" }
@@ -121,12 +140,12 @@ fn new_channel(store: Store) -> View {
         .collect();
     let create = move |e: web_sys::SubmitEvent| {
         e.prevent_default();
-        if busy.get() || name.with(|n| n.trim().is_empty()) {
+        if busy.get() || name.with(|n| channel_display_name(n).is_err()) {
             return;
         }
         busy.set(true);
         let form = NewChannel {
-            name: name.get_clone(),
+            display_name: name.get_clone(),
             topic: topic.get_clone(),
             icon: chosen_icon.get_clone(),
             members: invited.get_clone(),
@@ -160,7 +179,7 @@ fn new_channel(store: Store) -> View {
             }
             div(class="flex justify-end gap-1 pt-1/3") {
                 button(r#type="button", class="btn", on:click=move |_| store.dialog.set(None)) { "Cancel" }
-                button(r#type="submit", class="btn btn-primary", disabled=move || busy.get() || name.with(|n| n.trim().is_empty())) {
+                button(r#type="submit", class="btn btn-primary", disabled=move || busy.get() || name.with(|n| channel_display_name(n).is_err())) {
                     (if busy.get() { "Creating…" } else { "Create the channel" })
                 }
             }
@@ -173,13 +192,13 @@ fn channel_details(store: Store, id: Id) -> View {
     let Some(channel) = store.channel(id).filter(|c| c.kind == ChannelKind::Channel) else {
         return view! { p(class="text-sm text-muted") { "This channel is gone." } };
     };
-    let name = create_signal(channel.name.clone());
+    let name = create_signal(channel.shown_name().to_owned());
     let topic = create_signal(channel.topic.clone());
     let chosen_icon = create_signal(channel.icon.clone());
     let picking = create_signal(false);
     let inviting = create_signal(false);
     let importing = create_signal(false);
-    let saved = create_selector(move || store.channel(id).map(|c| (c.name, c.topic, c.icon)));
+    let saved = create_selector(move || store.channel(id).map(|c| (c.shown_name().to_owned(), c.topic, c.icon)));
     let changed = move || {
         saved.with(|s| {
             s.as_ref().is_some_and(|(n, t, i)| name.with(|x| x != n) || topic.with(|x| x != t) || chosen_icon.with(|x| x != i))
@@ -196,7 +215,7 @@ fn channel_details(store: Store, id: Id) -> View {
     let save = move |e: web_sys::SubmitEvent| {
         e.prevent_default();
         let form = EditChannel {
-            name: Some(name.get_clone()),
+            display_name: Some(name.get_clone()),
             topic: Some(topic.get_clone()),
             icon: Some(chosen_icon.get_clone().unwrap_or_default()),
         };
@@ -252,7 +271,7 @@ fn channel_details(store: Store, id: Id) -> View {
                             button(r#type="button", class="btn", on:click=move |_| {
                                 if let Some((n, t, i)) = saved.get_clone() { name.set(n); topic.set(t); chosen_icon.set(i); }
                             }) { "Undo" }
-                            button(r#type="submit", class="btn btn-primary") { "Save" }
+                            button(r#type="submit", class="btn btn-primary", disabled=move || name.with(|n| channel_display_name(n).is_err())) { "Save" }
                         }
                     }
                 } else {
