@@ -1,13 +1,16 @@
 //! The parties: everyone in the workspace, person or agent, each with a role (`admin`, `agent` or `member`) shown in a
 //! small tag. The sidebar lists everyone but oneself (one's own element, at its bottom, opens one's notes to self), each
-//! opening one's direct conversation with them (as does the + beside them, from a search). Beside each name, their
-//! tag; under it, what they are doing wherever it happens (never where): a person writing, recording or attaching a
+//! opening one's direct conversation with them (as does the + beside them, from a search). Beside each name, their tag,
+//! and for a person who is here, small marks of the devices they are on (a phone, a computer, or both) at the line's
+//! end; under it, what they are doing wherever it happens (never where): a person writing, recording or attaching a
 //! file, else online, away or last seen; an agent thinking or using tools, then always a robot with how many of its
 //! subagents run. For the admin, an agent at work has Stop inside its entry. In a conversation, what people do there
 //! shows above one's editable bubble, unless their live draft shows it; an agent's work never does.
 
 use gloo_timers::callback::Interval;
-use polybius_protocol::{Activity, Channel, ChannelKind, Event, Id, NewDirect, PartyStatus, Presence, Role, StopAgent};
+use polybius_protocol::{
+    Activity, Channel, ChannelKind, Devices, Event, Id, NewDirect, PartyStatus, Presence, Role, StopAgent,
+};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -136,6 +139,46 @@ pub fn line_under_name(status: Option<&PartyStatus>, agent: bool, now: f64) -> O
         return Some(format!("{words}…"));
     }
     if agent { agent_state(status).map(str::to_owned) } else { Some(presence_words(status, now)) }
+}
+
+/// The kinds of device a person is on, in words for a tooltip and a screen reader (none when they are on none).
+pub fn devices_words(devices: Devices) -> Option<&'static str> {
+    match (devices.phone, devices.computer) {
+        (true, true) => Some("On a phone and a computer"),
+        (true, false) => Some("On a phone"),
+        (false, true) => Some("On a computer"),
+        (false, false) => None,
+    }
+}
+
+/// The devices a person is on, as small marks at the end of the first line of their entry: a phone, a computer, or
+/// both, dimmer while they are away. Nothing while they are offline, nor for an agent.
+fn device_marks(store: Store, user_id: Id) -> View {
+    let shown = create_selector(move || {
+        if store.user(user_id).is_none_or(|u| u.is_agent) {
+            return None;
+        }
+        store.statuses.with(|all| {
+            let status = all.get(&user_id)?;
+            let here = status.presence != Presence::Offline && devices_words(status.devices).is_some();
+            here.then_some((status.devices, status.presence == Presence::Away))
+        })
+    });
+    view! {
+        (match shown.get() {
+            Some((devices, away)) => {
+                let words = devices_words(devices).unwrap_or_default();
+                let class = if away { "side-devices away" } else { "side-devices" };
+                view! {
+                    span(class=class, role="img", title=words, aria-label=words) {
+                        (if devices.phone { icon("bold/smartphone", "h-3 w-3") } else { view! {} })
+                        (if devices.computer { icon("bold/laptop-minimalistic", "h-3 w-3") } else { view! {} })
+                    }
+                }
+            }
+            None => view! {},
+        })
+    }
 }
 
 /// How many subagents run, said in full for a tooltip and a screen reader.
@@ -269,9 +312,10 @@ fn stop_button(store: Store, targets: ReadSignal<Vec<(u64, Id, Option<Id>)>>) ->
     }
 }
 
-/// A party in the sidebar: their picture (with a dot when a person is here), their name with their role right beside it,
-/// and under them what they are doing (for an agent, then how many of its subagents run, always shown), a drop when
-/// their conversation with one has something new, and for the admin, Stop inside an agent's entry while it works.
+/// A party in the sidebar: their picture (with a dot when a person is here), their name with their role right beside it
+/// (and at the line's end, the devices a person who is here is on), and under them what they are doing (for an agent,
+/// then how many of its subagents run, always shown), a drop when their conversation with one has something new, and
+/// for the admin, Stop inside an agent's entry while it works.
 fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
     let direct = create_selector(move || direct_with(store, user_id));
     let name = create_selector(move || store.user(user_id).map(|u| u.display_name).unwrap_or_default());
@@ -297,6 +341,7 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
     };
     let picture = face(store, user_id, "h-9 w-9 text-xs");
     let tag = role_tag_of(store, user_id);
+    let devices = device_marks(store, user_id);
     let stop = if agent {
         stop_button(store, targets)
     } else {
@@ -315,6 +360,7 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
                     span(class="flex min-w-0 items-center gap-1/2") {
                         span(class="truncate") { (name.get_clone()) }
                         (tag)
+                        (devices)
                     }
                     (if !agent && line.with(Option::is_none) {
                         view! {}
@@ -502,6 +548,15 @@ mod tests {
         assert_eq!(line_under_name(Some(&thinking), true, 0.0).as_deref(), Some("Thinking…"));
         assert_eq!(line_under_name(Some(&PartyStatus::default()), true, 0.0), None);
         assert_eq!(line_under_name(None, true, 0.0), None);
+    }
+
+    #[test]
+    fn devices_in_words() {
+        let on = |phone, computer| Devices { phone, computer };
+        assert_eq!(devices_words(on(true, false)), Some("On a phone"));
+        assert_eq!(devices_words(on(false, true)), Some("On a computer"));
+        assert_eq!(devices_words(on(true, true)), Some("On a phone and a computer"));
+        assert_eq!(devices_words(on(false, false)), None);
     }
 
     #[test]
