@@ -15,6 +15,9 @@ use crate::{
     welcome::Welcome,
 };
 
+/// How long the settings stay in the page once closed, so that opening them again is instant.
+const SETTINGS_KEPT_MS: u32 = 60_000;
+
 /// A problem (or a confirmation) to show, until it is dismissed.
 fn notice(store: Store) -> View {
     match store.notice.get_clone() {
@@ -299,6 +302,30 @@ pub fn App() -> View {
         }
     });
     let docked = create_selector(move || terminal.get() && terminals.shown.get());
+    // The conversation stays in the page under the settings, as it was left. The settings are made when they first
+    // open and kept while they are away for a minute (back at once if they open again), then let go, to be made afresh.
+    let settings_made = create_signal(false);
+    let settings_left = create_signal(0u32);
+    create_effect(move || {
+        if screen.get() == Screen::Settings {
+            settings_made.set(true);
+            return;
+        }
+        if !settings_made.get_untracked() {
+            return;
+        }
+        let left = settings_left.get_untracked().wrapping_add(1);
+        settings_left.set(left);
+        gloo_timers::callback::Timeout::new(SETTINGS_KEPT_MS, move || {
+            if settings_made.is_alive()
+                && settings_left.get_untracked() == left
+                && store.screen.get_untracked() != Screen::Settings
+            {
+                settings_made.set(false);
+            }
+        })
+        .forget();
+    });
 
     view! {
         (match phase.get() {
@@ -331,10 +358,12 @@ pub fn App() -> View {
                         Sidebar()
                     }
                     main(class=move || if thread_open.get() { "main-area with-thread" } else { "main-area" }) {
-                        (match screen.get() {
-                            Screen::Settings => view! { Settings() },
-                            Screen::Chat => view! { Conversation() },
-                        })
+                        div(class=move || crate::ui::layer_class(screen.get() == Screen::Chat), "inert"=move || crate::ui::inert(screen.get() != Screen::Chat)) {
+                            Conversation()
+                        }
+                        div(class=move || crate::ui::layer_class(screen.get() == Screen::Settings), "inert"=move || crate::ui::inert(screen.get() != Screen::Settings)) {
+                            (move || if settings_made.get() { untrack(|| view! { Settings() }) } else { view! {} })
+                        }
                     }
                     // On a phone or a narrow window the thread covers the conversation, over a blur too.
                     (if thread_open.get() {

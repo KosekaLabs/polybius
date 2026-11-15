@@ -209,9 +209,14 @@ pub fn Sidebar() -> View {
     });
     let space_name = create_selector(move || store.space.with(|s| s.name.clone()));
     let profile = create_selector(move || store.me.with(|m| m.as_ref().map(|u| (u.display_name.clone(), u.username.clone()))));
+    // (Cross-faded, unless the sidebar slides away over it on a phone.)
     let open_settings = move |_| {
-        store.screen.set(Screen::Settings);
-        store.sidebar_open.set(false);
+        if store.sidebar_open.get_untracked() {
+            store.screen.set(Screen::Settings);
+            store.sidebar_open.set(false);
+        } else {
+            crate::ui::cross_fade(move || store.screen.set(Screen::Settings));
+        }
     };
     let notes = create_selector(move || crate::parties::direct_with(store, me));
     let notes_open =
@@ -800,7 +805,8 @@ fn pane_switch(store: Store, has_folder: bool, has_code: bool) -> View {
             Segment::new(pane, content).named(label).with_tip(label)
         })
         .collect::<Vec<_>>();
-    segmented(segments, move || Some(store.pane.get()), move |pane| store.pane.set(pane), "glass-chip shrink-0", "Views")
+    let show = move |pane| crate::ui::cross_fade(move || store.pane.set(pane));
+    segmented(segments, move || Some(store.pane.get()), show, "glass-chip shrink-0", "Views")
 }
 
 /// The conversation's header: not a floating pane, only its row over the top blur, through which the messages pass.
@@ -939,27 +945,46 @@ pub fn Conversation() -> View {
     });
 
     // Rebuilt only when another conversation opens, never when the space changes (someone joins, a channel is
-    // renamed), so the composer keeps what is being written.
-    let current = create_selector(move || (store.current.get(), store.pane.get()));
+    // renamed), so the composer keeps what is being written. Its views (the messages, the files) are each made the
+    // first time they show and then kept while the conversation stays open: switching hides one and shows the other at
+    // once, each as it was left (scrolled, half written, a note open).
+    let current = create_selector(move || store.current.get());
+    let pane = create_selector(move || store.pane.get());
     let body = move || {
-        let (current, pane) = current.get();
-        untrack(move || match pane {
-            Pane::Chat => conversation_body(store, current, list, editing, laid_out, receipts),
-            Pane::Folder if current.is_some() => view! {
-                div(class="absolute inset-x-0 bottom-0 top-[var(--header-height,64px)] flex") { crate::notes::Folder() }
-            },
-            Pane::Folder => view! {},
+        let current = current.get();
+        untrack(move || {
+            let chat_made = create_signal(false);
+            let folder_made = create_signal(false);
+            create_effect(move || match pane.get() {
+                Pane::Chat if !chat_made.get_untracked() => chat_made.set(true),
+                Pane::Folder if !folder_made.get_untracked() => folder_made.set(true),
+                _ => {}
+            });
+            let chat = move || {
+                if !chat_made.get() {
+                    return view! {};
+                }
+                untrack(|| conversation_body(store, current, list, editing, laid_out, receipts))
+            };
+            let folder = move || {
+                if !folder_made.get() || current.is_none() {
+                    return view! {};
+                }
+                untrack(|| {
+                    view! { div(class="absolute inset-x-0 bottom-0 top-[var(--header-height,64px)] flex") { crate::notes::Folder() } }
+                })
+            };
+            view! {
+                div(class=move || crate::ui::layer_class(pane.get() == Pane::Chat), "inert"=move || crate::ui::inert(pane.get() != Pane::Chat)) { (chat) }
+                div(class=move || crate::ui::layer_class(pane.get() == Pane::Folder), "inert"=move || crate::ui::inert(pane.get() != Pane::Folder)) { (folder) }
+            }
         })
     };
 
     view! {
         section(class="relative h-full min-w-0") {
             // Messages scroll under the header, through its blur; the folder's panes sit below it and need none.
-            (if current.get().1 == Pane::Chat {
-                view! { div(class="menu-blur upper", data-blur="to top", aria-hidden="true") }
-            } else {
-                view! {}
-            })
+            div(class=move || if pane.get() == Pane::Chat { "menu-blur upper" } else { "menu-blur upper invisible" }, data-blur="to top", aria-hidden="true")
             (conversation_header(store))
             (body())
         }

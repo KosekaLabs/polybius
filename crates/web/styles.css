@@ -370,6 +370,19 @@
 		}
 	}
 
+	/* Views kept in the page while another shows in their place (ui.rs, `layer_class`): laid over one another, the one
+	   not shown hidden (and inert), each kept as it was left. No opacity or transform here: either would make the layer
+	   the backdrop of the glass inside it, which would then blur nothing. */
+	.view-layer {
+		position: absolute;
+		inset: 0;
+	}
+
+	.view-layer.away {
+		visibility: hidden;
+		pointer-events: none;
+	}
+
 	/* The veil behind an overlay. */
 	.backdrop {
 		position: fixed;

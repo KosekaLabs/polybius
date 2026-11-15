@@ -260,6 +260,71 @@ fn segmented_with<T: Clone + PartialEq + 'static>(
     }
 }
 
+/// The classes of one of several views kept in the page while another may show in its place (a conversation's
+/// messages and its files, the conversation and the settings): laid over one another, the one not shown hidden.
+pub fn layer_class(shown: bool) -> &'static str {
+    if shown { "view-layer" } else { "view-layer away" }
+}
+
+/// The `inert` attribute of a view kept hidden: it takes no focus, no click and no key, and screen readers skip it.
+pub fn inert(hidden: bool) -> Option<&'static str> {
+    hidden.then_some("")
+}
+
+/// Runs `change` (a switch from one view to another) as a quick cross-fade where the browser has view transitions,
+/// else at once. The page is pictured before and after, so the glass and its blurs fade as they look.
+pub fn cross_fade(change: impl FnOnce() + 'static) {
+    use wasm_bindgen::JsValue;
+    let document = web_sys::window().and_then(|w| w.document());
+    let reduced = web_sys::window()
+        .and_then(|w| w.match_media("(prefers-reduced-motion: reduce)").ok().flatten())
+        .is_some_and(|q| q.matches());
+    let start = document
+        .as_ref()
+        .filter(|_| !reduced)
+        .and_then(|d| js_sys::Reflect::get(d, &JsValue::from_str("startViewTransition")).ok())
+        .and_then(|f| f.dyn_into::<js_sys::Function>().ok());
+    let (Some(document), Some(start)) = (document, start) else {
+        change();
+        return;
+    };
+    // (Marked on the root while it runs, for its shorter timing: styles.css.)
+    let root = document.document_element();
+    if let Some(root) = &root {
+        let _ = root.set_attribute("data-switching", "");
+    }
+    // (Held apart, so that it still runs should the browser refuse the transition.)
+    let pending = std::rc::Rc::new(std::cell::Cell::new(Some(change)));
+    let callback = {
+        let pending = pending.clone();
+        wasm_bindgen::closure::Closure::once_into_js(move || {
+            if let Some(change) = pending.take() {
+                change();
+            }
+        })
+    };
+    let Ok(transition) = start.call1(&document, &callback) else {
+        if let Some(root) = &root {
+            let _ = root.remove_attribute("data-switching");
+        }
+        if let Some(change) = pending.take() {
+            change();
+        }
+        return;
+    };
+    let finished = js_sys::Reflect::get(&transition, &JsValue::from_str("finished"))
+        .ok()
+        .and_then(|p| p.dyn_into::<js_sys::Promise>().ok());
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Some(finished) = finished {
+            let _ = wasm_bindgen_futures::JsFuture::from(finished).await;
+        }
+        if let Some(root) = &root {
+            let _ = root.remove_attribute("data-switching");
+        }
+    });
+}
+
 /// Reads the value of an input or text area from its event.
 pub fn input_value(e: &web_sys::Event) -> String {
     e.target()
