@@ -1,8 +1,9 @@
 //! What messages carry besides their text: images shown in the conversation, files to download, and voice messages
-//! (played at 1× to 3×, with a transcript hidden by default and correctable by its sender). Also the recorder that
-//! makes a voice message, which can be paused and resumed as often as needed before it is sent or thrown away. It
-//! records in pieces of a second, each kept on this device as it comes (`keep.rs`), so a recording cut by a reload
-//! comes back as a voice message in its place's draft; one whose message box goes away waits there too.
+//! (played at 1× to 3× in the app's one player, from where one last stopped, with a transcript hidden by default and
+//! correctable by its sender). Also the recorder that makes a voice message, which can be paused and resumed as often
+//! as needed before it is sent or thrown away. It records in pieces of a second, each kept on this device as it comes
+//! (`keep.rs`), so a recording cut by a reload comes back as a voice message in its place's draft; one whose message
+//! box goes away waits there too.
 
 use std::{
     cell::{Cell, RefCell},
@@ -10,13 +11,14 @@ use std::{
 };
 
 use gloo_timers::callback::Interval;
-use polybius_protocol::{Attachment, AttachmentKind, EditTranscript, Message, VOICE_SPEEDS};
+use polybius_protocol::{Attachment, AttachmentKind, EditTranscript, Id, Message, VOICE_SPEEDS};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::{
     api,
+    player::{Loaded, Player},
     store::{DraftKey, Store},
 };
 
@@ -53,6 +55,7 @@ pub fn attachments_view(store: Store, message: &Message, current: ReadSignal<Opt
         return view! {};
     }
     let sender_or_admin = store.me.with_untracked(|me| me.as_ref().is_some_and(|u| u.id == message.author_id || u.is_admin));
+    let place = (message.channel_id, message.author_id);
     let items = message
         .attachments
         .iter()
@@ -60,7 +63,7 @@ pub fn attachments_view(store: Store, message: &Message, current: ReadSignal<Opt
         .map(|attachment| match attachment.kind {
             AttachmentKind::Image => picture(&attachment),
             AttachmentKind::File => file_chip(&attachment),
-            AttachmentKind::Voice => voice_player(store, attachment, sender_or_admin, current),
+            AttachmentKind::Voice => voice_player(store, attachment, place, sender_or_admin, current),
         })
         .collect::<Vec<_>>();
     view! { div(class="mt-1/3 flex flex-col gap-1") { (items) } }
@@ -109,18 +112,31 @@ pub fn draft_files(files: Vec<Attachment>) -> View {
     view! { div(class="mt-1/3 flex flex-col gap-1") { (items) } }
 }
 
-fn audio_of(node: NodeRef) -> Option<web_sys::HtmlAudioElement> {
-    node.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlAudioElement>().ok())
-}
-
-/// A voice message: play and pause, a bar whose knob one drags to seek, the speed (1× to 3×), and the transcript.
-fn voice_player(store: Store, attachment: Attachment, can_edit: bool, current: ReadSignal<Option<Message>>) -> View {
-    let audio = create_node_ref();
-    let playing = create_signal(false);
-    let position = create_signal(0.0f64);
+/// A voice message: play and pause, a bar whose knob one drags to seek, the speed (1× to 3×), and the transcript. It
+/// plays in the app's one player (`player.rs`), so it goes on while the person looks elsewhere, and it starts where they
+/// last stopped (`channel` and `author` are its message's).
+fn voice_player(
+    store: Store,
+    attachment: Attachment,
+    (channel, author): (Id, Id),
+    can_edit: bool,
+    current: ReadSignal<Option<Message>>,
+) -> View {
+    let player = use_context::<Player>();
+    let id = attachment.id;
+    player.shown(id, channel);
     #[allow(clippy::cast_precision_loss)]
-    let duration = create_signal(attachment.duration_ms.map_or(0.0, |ms| ms as f64 / 1000.0));
-    let speed = create_signal(0usize);
+    let recorded = attachment.duration_ms.map_or(0.0, |ms| ms as f64 / 1000.0);
+    // While the player holds it, what it says; else where the person stopped.
+    let held = create_selector(move || player.holds(id));
+    let playing = create_selector(move || held.get() && player.playing.get());
+    let position = create_selector(move || if held.get() { player.position.get() } else { player.place(id) });
+    let duration = create_selector(move || {
+        let read = if held.get() { player.duration.get() } else { 0.0 };
+        if read > 0.0 { read } else { recorded }
+    });
+    let chosen_speed = create_signal(player.speed_for(id));
+    let speed = create_selector(move || if held.get() { player.speed.get() } else { chosen_speed.get() });
     let show_text = create_signal(false);
     let editing = create_signal(false);
     let attachment_id = attachment.id;
@@ -131,34 +147,27 @@ fn voice_player(store: Store, attachment: Attachment, can_edit: bool, current: R
         })
     });
     let draft = create_signal(String::new());
-    let id = attachment.id;
-    let url = file_url(&attachment);
 
     let toggle = move |_| {
-        let Some(element) = audio_of(audio) else { return };
-        if playing.get() {
-            let _ = element.pause();
+        if playing.get_untracked() {
+            player.pause();
         } else {
-            element.set_playback_rate(VOICE_SPEEDS[speed.get()]);
-            let _ = element.play();
+            player.play(Loaded { attachment: id, channel, author }, duration.get_untracked(), speed.get_untracked());
         }
     };
     let next_speed = move |_| {
-        let next = (speed.get() + 1) % VOICE_SPEEDS.len();
-        speed.set(next);
-        if let Some(element) = audio_of(audio) {
-            element.set_playback_rate(VOICE_SPEEDS[next]);
+        let next = (speed.get_untracked() + 1) % VOICE_SPEEDS.len();
+        chosen_speed.set(next);
+        if held.get_untracked() {
+            player.set_speed(next);
         }
     };
     // Seeking: the bar's knob follows a finger or the mouse, pressed anywhere on the bar and dragged, and the arrow keys.
     let dragging = create_signal(false);
     let seek_to = move |seconds: f64| {
         let total = duration.get_untracked();
-        let Some(element) = audio_of(audio) else { return };
         if total > 0.0 {
-            let at = seconds.clamp(0.0, total);
-            position.set(at);
-            element.set_current_time(at);
+            player.seek(id, seconds.clamp(0.0, total));
         }
     };
     let seek_at = move |e: &web_sys::PointerEvent| {
@@ -214,21 +223,6 @@ fn voice_player(store: Store, attachment: Attachment, can_edit: bool, current: R
 
     view! {
         div(class="w-full max-w-md") {
-            audio(
-                r#ref=audio,
-                src=url,
-                preload="metadata",
-                on:play=move |_| playing.set(true),
-                on:pause=move |_| playing.set(false),
-                on:ended=move |_| { playing.set(false); position.set(0.0); },
-                on:timeupdate=move |_| if !dragging.get_untracked() && let Some(element) = audio_of(audio) { position.set(element.current_time()) },
-                on:loadedmetadata=move |_| {
-                    if let Some(element) = audio_of(audio) {
-                        let d = element.duration();
-                        if d.is_finite() && d > 0.0 { duration.set(d); }
-                    }
-                },
-            )
             div(class="glass-chip flex items-center gap-1 rounded-full py-1/2 pr-1/2 pl-1/2") {
                 button(
                     r#type="button",

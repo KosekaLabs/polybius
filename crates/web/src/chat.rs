@@ -120,8 +120,9 @@ pub(crate) fn hold_to_open(store: Store, dialog: Dialog) -> impl Fn(web_sys::Poi
 }
 
 /// A channel in the sidebar: a pill with its picture or badge, its name, and under it what people are doing there now,
-/// else its topic; a ring around the picture when something new was posted. For whoever manages it, a gear on hover at
-/// the pill's end opens its settings (a long press does on a touch screen).
+/// else its topic; a ring around the picture when something new was posted, and a stop over it while a voice message
+/// from the channel plays. For whoever manages it, a gear on hover at the pill's end opens its settings (a long press
+/// does on a touch screen).
 fn sidebar_row(store: Store, id: Id) -> View {
     let shown = create_selector(move || store.channel(id).map(|c| (store.title(&c), c.picture, c.icon.clone())));
     let manages = create_selector(move || {
@@ -147,8 +148,11 @@ fn sidebar_row(store: Store, id: Id) -> View {
             (false, false) => "row-pill side-row",
         }
     };
+    // While a voice message from here plays, a stop over the picture (a button of its own, apart from the row).
+    let stop_voice = crate::player::stop_over_picture(store, move || Some(id));
     view! {
         div(class=move || if manages.get() { "side-entry manageable" } else { "side-entry" }) {
+        (stop_voice)
         button(
             r#type="button",
             class=class,
@@ -162,7 +166,8 @@ fn sidebar_row(store: Store, id: Id) -> View {
         ) {
             (match shown.get_clone() {
                 Some((title, picture, channel_icon)) => {
-                    let lead = ring_frame(channel_face(id, picture, channel_icon, "h-9 w-9", "h-[18px] w-[18px]"));
+                    let face = channel_face(id, picture, channel_icon, "h-9 w-9", "h-[18px] w-[18px]");
+                    let lead = ring_frame(view! { (face) (crate::player::stop_veil(move || Some(id))) });
                     view! {
                         (lead)
                         span(class="min-w-0 flex-1 leading-tight") {
@@ -289,6 +294,7 @@ pub fn Sidebar() -> View {
         // Oneself: the element opens one's notes to self, and its gear, a target of its own, the settings.
         div(class="pane-bar bottom px-1 pb-1", data-size-var="--bar-bottom") {
             div(class="side-entry") {
+                (crate::player::stop_over_picture(store, move || notes.get()))
                 button(
                     r#type="button",
                     class=move || if notes_open() { "row-pill side-row has-action active" } else { "row-pill side-row has-action" },
@@ -296,7 +302,10 @@ pub fn Sidebar() -> View {
                     aria-current=move || if notes_open() { "page" } else { "false" },
                     on:click=move |_| crate::parties::open_direct(store, me),
                 ) {
-                    (avatar(store, me, "h-9 w-9 text-xs"))
+                    span(class="relative inline-flex flex-none") {
+                        (avatar(store, me, "h-9 w-9 text-xs"))
+                        (crate::player::stop_veil(move || notes.get()))
+                    }
                     span(class="min-w-0 flex-1 leading-tight") {
                         (match profile.get_clone() {
                             Some((name, username)) => view! {
