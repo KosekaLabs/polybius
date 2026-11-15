@@ -986,9 +986,25 @@
 		transition: background-color 0.2s var(--ease);
 	}
 
-	.msg:hover,
 	.msg.msg-held {
 		background-color: var(--hover);
+	}
+
+	/* Hovered or focused, a message shows its actions on devices that hover. On a touch screen a tap does nothing:
+	   only holding a message shows them (or a keyboard's focus). */
+	@media (hover: hover) {
+		.msg:hover {
+			background-color: var(--hover);
+		}
+
+		.msg:hover > .glass.msg-actions,
+		.msg:focus-within > .glass.msg-actions {
+			opacity: 1;
+			pointer-events: auto;
+			transform: none;
+			-webkit-backdrop-filter: var(--blur);
+			backdrop-filter: var(--blur);
+		}
 	}
 
 	/* On a touch screen, holding a message shows its actions (`chat.rs`): the browser's own long-press menu and text
@@ -1041,9 +1057,8 @@
 			transform var(--spawn) var(--ease);
 	}
 
-	.msg:hover > .glass.msg-actions,
-	.msg:focus-within > .glass.msg-actions,
-	.msg.msg-held > .glass.msg-actions {
+	.msg.msg-held > .glass.msg-actions,
+	.msg:has(:focus-visible) > .glass.msg-actions {
 		opacity: 1;
 		pointer-events: auto;
 		transform: none;
