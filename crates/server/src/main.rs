@@ -117,10 +117,16 @@ fn origin_of(url: &str) -> String {
 async fn page_policy(request: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
     let api = request.uri().path().starts_with("/api/");
     let hashed = hashed_name(request.uri().path());
+    let font = request.uri().path().starts_with("/fonts/");
     let mut response = next.run(request).await;
     if !api {
         let ok = response.status() == StatusCode::OK;
         let headers = response.headers_mut();
+        // The fonts (Geist, open-licensed) are given to any page, so a channel's page, shown in a sandboxed frame of
+        // its own origin, writes in them too.
+        if font {
+            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, axum::http::HeaderValue::from_static("*"));
+        }
         headers.insert(
             header::CONTENT_SECURITY_POLICY,
             axum::http::HeaderValue::from_static(

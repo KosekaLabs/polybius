@@ -227,6 +227,7 @@ fn default_icon(kind: EntryKind) -> &'static str {
         EntryKind::Note => "document-text",
         EntryKind::Drawing => "pen-new-square",
         EntryKind::Pdf => "file-text",
+        EntryKind::Page => "window-frame",
         EntryKind::File => "file",
     }
 }
@@ -237,13 +238,28 @@ fn entry_kind_of(path: &str) -> EntryKind {
         Some("md") => EntryKind::Note,
         Some("excalidraw") => EntryKind::Drawing,
         Some("pdf") => EntryKind::Pdf,
+        Some("html" | "htm") => EntryKind::Page,
         _ => EntryKind::File,
     }
 }
 
+/// Whether a path is a page's (`.html`, `.htm`).
+fn is_page(path: &str) -> bool {
+    entry_kind_of(path) == EntryKind::Page
+}
+
+/// A file's name as the tree and its view show it: a note's, a page's and a board's without their ending.
+fn shown_name(name: &str) -> &str {
+    let lower = name.to_ascii_lowercase();
+    [".md", ".excalidraw", ".html", ".htm"]
+        .iter()
+        .find(|ending| lower.ends_with(*ending) && lower.len() > ending.len())
+        .map_or(name, |ending| &name[..name.len() - ending.len()])
+}
+
 /// Whether an entry is a document: what a channel's files show at first.
 fn is_document(kind: EntryKind) -> bool {
-    matches!(kind, EntryKind::Note | EntryKind::Drawing | EntryKind::Pdf)
+    matches!(kind, EntryKind::Note | EntryKind::Drawing | EntryKind::Pdf | EntryKind::Page)
 }
 
 /// Whether a file is instructions for agents (`AGENTS.md`, or Claude's own `CLAUDE.md`): hidden like the code, though
@@ -376,6 +392,7 @@ pub fn Folder() -> View {
         let Some(channel_id) = current.get() else { return };
         let (question, ext) = match kind {
             EntryKind::Drawing => ("Name of the new whiteboard", ".excalidraw"),
+            EntryKind::Page => ("Name of the new page", ".html"),
             _ => ("Name of the new note", ".md"),
         };
         let Some(name) = prompt(question, "") else { return };
@@ -383,6 +400,7 @@ pub fn Folder() -> View {
         let path = joined(&target_folder(), &format!("{name}{ext}"));
         let content = match kind {
             EntryKind::Drawing => String::new(),
+            EntryKind::Page => crate::page::starter(&name),
             _ => format!("# {name}\n\n"),
         };
         spawn_local(async move {
@@ -398,7 +416,7 @@ pub fn Folder() -> View {
             }
         });
     };
-    let new_folder = move |_| {
+    let new_folder = move || {
         let Some(channel_id) = current.get() else { return };
         let Some(name) = prompt("Name of the new folder", "") else { return };
         let path = joined(&target_folder(), &name);
@@ -557,8 +575,7 @@ pub fn Folder() -> View {
             }
         };
         let label = match kind {
-            EntryKind::Note => name.trim_end_matches(".md").to_owned(),
-            EntryKind::Drawing => name.trim_end_matches(".excalidraw").to_owned(),
+            EntryKind::Note | EntryKind::Drawing | EntryKind::Page => shown_name(&name).to_owned(),
             _ => name.clone(),
         };
         let label_class = if kind == EntryKind::File { "min-w-0 truncate text-muted" } else { "min-w-0 truncate" };
@@ -631,7 +648,8 @@ pub fn Folder() -> View {
                 div(class="pane-bar top flex flex-wrap gap-1/5 px-1 pt-1 pb-1/3", data-size-var="--bar-top") {
                     button(r#type="button", class=tool, on:click=move |_| new_file(EntryKind::Note)) { "New note" }
                     button(r#type="button", class=tool, on:click=move |_| new_file(EntryKind::Drawing)) { "New board" }
-                    button(r#type="button", class=tool, on:click=new_folder) { "New folder" }
+                    button(r#type="button", class=tool, on:click=move |_| new_file(EntryKind::Page)) { "New page" }
+                    button(r#type="button", class=tool, on:click=move |_| new_folder()) { "New folder" }
                     input(r#ref=picker, r#type="file", multiple=true, class="hidden", on:change=on_upload)
                     button(r#type="button", class=tool, on:click=move |_| {
                         if let Some(input) = picker.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) { input.click(); }
@@ -733,6 +751,8 @@ fn viewer(store: Store) -> View {
         untrack(move || {
             if path.to_lowercase().ends_with(".md") {
                 note_view(store, channel_id, path)
+            } else if is_page(&path) {
+                page_view(store, channel_id, path)
             } else if path.to_lowercase().ends_with(".excalidraw") {
                 whiteboard(store, channel_id, path)
             } else {
@@ -845,142 +865,186 @@ fn save_soon(store: Store, url: String, saving: Rc<Saving>, after: Rc<dyn Fn()>)
     });
 }
 
-/// A note: rendered, or edited in place and saved a second after the last keystroke. Closing it (another note, the
-/// chat, another conversation) sends what is not saved yet.
-fn note_view(store: Store, channel_id: Id, path: String) -> View {
-    let content = create_signal(String::new());
-    let loaded = create_signal(false);
-    let editing = create_signal(false);
-    let dirty = create_signal(false);
-    // Someone else changed the note since it was loaded: our changes wait for the person's choice.
-    let conflict = create_signal(false);
-    let saving: Rc<Saving> = Rc::default();
-    let timer: Rc<RefCell<Option<Timeout>>> = Rc::default();
-    let url = format!("/api/channels/{channel_id}/note?path={}", markdown::encode(&path));
+/// A note or a page open as text: loaded, read again when it changes elsewhere, and saved a second after the last
+/// keystroke. Closing it (another file, the chat, another conversation) sends what is not saved yet.
+#[derive(Clone)]
+struct TextFile {
+    content: Signal<String>,
+    loaded: Signal<bool>,
+    dirty: Signal<bool>,
+    /// Someone else changed the file since it was loaded: our changes wait for the person's choice.
+    conflict: Signal<bool>,
+    url: String,
+    saving: Rc<Saving>,
+    timer: Rc<RefCell<Option<Timeout>>>,
+    after: Rc<dyn Fn()>,
+    load: Rc<dyn Fn()>,
+}
 
-    // After a save: still dirty only if more was typed meanwhile, in conflict if it was refused (the view may be gone).
-    let after: Rc<dyn Fn()> = {
-        let saving = Rc::clone(&saving);
-        Rc::new(move || {
-            if dirty.is_alive() {
-                let still = saving.unsaved.borrow().is_some();
-                dirty.set(still);
-                store.note_dirty.set(still);
-                conflict.set(saving.blocked.get());
-            }
-        })
-    };
-    let load = {
-        let (url, saving) = (url.clone(), Rc::clone(&saving));
-        move || {
+impl TextFile {
+    fn open(store: Store, channel_id: Id, path: &str) -> Self {
+        let content = create_signal(String::new());
+        let loaded = create_signal(false);
+        let dirty = create_signal(false);
+        let conflict = create_signal(false);
+        let saving: Rc<Saving> = Rc::default();
+        let timer: Rc<RefCell<Option<Timeout>>> = Rc::default();
+        let url = format!("/api/channels/{channel_id}/note?path={}", markdown::encode(path));
+
+        // After a save: still dirty only if more was typed meanwhile, in conflict if it was refused (the view may be
+        // gone).
+        let after: Rc<dyn Fn()> = {
+            let saving = Rc::clone(&saving);
+            Rc::new(move || {
+                if dirty.is_alive() {
+                    let still = saving.unsaved.borrow().is_some();
+                    dirty.set(still);
+                    store.note_dirty.set(still);
+                    conflict.set(saving.blocked.get());
+                }
+            })
+        };
+        let load: Rc<dyn Fn()> = {
             let (url, saving) = (url.clone(), Rc::clone(&saving));
-            let saves_before = saving.started.get();
-            spawn_local(async move {
-                match api::get::<NoteContent>(&url).await {
-                    Ok(note) => {
-                        // Gone; or changes are on their way, or were sent while this was read; or this is our own save
-                        // coming back: keep what is shown.
-                        if !content.is_alive()
-                            || saving.unsaved.borrow().is_some()
-                            || saving.in_flight.get()
-                            || saving.started.get() != saves_before
-                            || (loaded.get_untracked() && saving.version().as_deref() == Some(note.version.as_str()))
-                        {
-                            return;
+            Rc::new(move || {
+                let (url, saving) = (url.clone(), Rc::clone(&saving));
+                let saves_before = saving.started.get();
+                spawn_local(async move {
+                    match api::get::<NoteContent>(&url).await {
+                        Ok(note) => {
+                            // Gone; or changes are on their way, or were sent while this was read; or this is our own
+                            // save coming back: keep what is shown.
+                            if !content.is_alive()
+                                || saving.unsaved.borrow().is_some()
+                                || saving.in_flight.get()
+                                || saving.started.get() != saves_before
+                                || (loaded.get_untracked() && saving.version().as_deref() == Some(note.version.as_str()))
+                            {
+                                return;
+                            }
+                            saving.set_version(note.version.clone());
+                            saving.blocked.set(false);
+                            content.set(note.content);
+                            if !loaded.get_untracked() {
+                                loaded.set(true);
+                            }
                         }
-                        saving.set_version(note.version.clone());
-                        saving.blocked.set(false);
-                        content.set(note.content);
-                        if !loaded.get_untracked() {
-                            loaded.set(true);
-                        }
+                        Err(e) => store.fail(e),
                     }
-                    Err(e) => store.fail(e),
+                });
+            })
+        };
+        load();
+        {
+            let (path, load) = (path.to_owned(), Rc::clone(&load));
+            let seen_version = Cell::new(store.code_version.get_untracked());
+            create_effect(move || {
+                // A commit from elsewhere (the Code pane, a merge, the agent) may have changed it too.
+                let version = store.code_version.get();
+                let committed = version != seen_version.replace(version);
+                let here =
+                    |c: &Option<(Id, String)>| c.as_ref().is_some_and(|(id, changed)| *id == channel_id && *changed == path);
+                let saved_here = store.folder_changed.with(here) || store.note_saved.with(here);
+                if committed || saved_here {
+                    load();
                 }
             });
         }
-    };
-    load();
-    {
-        let (path, load) = (path.clone(), load.clone());
-        let seen_version = Cell::new(store.code_version.get_untracked());
-        create_effect(move || {
-            // A commit from elsewhere (the Code pane, a merge, the agent) may have changed it too.
-            let version = store.code_version.get();
-            let committed = version != seen_version.replace(version);
-            let here = |c: &Option<(Id, String)>| c.as_ref().is_some_and(|(id, changed)| *id == channel_id && *changed == path);
-            let saved_here = store.folder_changed.with(here) || store.note_saved.with(here);
-            if committed || saved_here {
-                load();
+        register_open(OpenFile { url: url.clone(), saving: Rc::clone(&saving), after: Rc::clone(&after), board: None });
+        {
+            let (url, saving, timer) = (url.clone(), Rc::clone(&saving), Rc::clone(&timer));
+            on_cleanup(move || {
+                // Closing within a second of the last keystroke: what was typed still goes.
+                timer.borrow_mut().take();
+                store.note_dirty.set(false);
+                unregister_open(&saving);
+                save_soon(store, url, saving, Rc::new(|| {}));
+            });
+        }
+        Self { content, loaded, dirty, conflict, url, saving, timer, after, load }
+    }
+
+    /// What was typed: saved a second after the last keystroke.
+    fn typed(&self, store: Store, e: web_sys::Event) {
+        let Some(area) = e.target().and_then(|t| t.dyn_into::<web_sys::HtmlTextAreaElement>().ok()) else { return };
+        *self.saving.unsaved.borrow_mut() = Some(area.value());
+        self.dirty.set(true);
+        store.note_dirty.set(true);
+        let (url, saving, after) = (self.url.clone(), Rc::clone(&self.saving), Rc::clone(&self.after));
+        *self.timer.borrow_mut() = Some(Timeout::new(1_000, move || save_soon(store, url, saving, after)));
+    }
+
+    /// Saves what is not saved yet, now.
+    fn save_now(&self, store: Store) {
+        self.timer.borrow_mut().take();
+        save_soon(store, self.url.clone(), Rc::clone(&self.saving), Rc::clone(&self.after));
+    }
+
+    /// "Keep mine": our text replaces theirs. It goes on top of the version there now (read first), so later saves are
+    /// checked against it as usual.
+    fn keep_mine(&self, store: Store) {
+        let (url, saving, after, conflict) = (self.url.clone(), Rc::clone(&self.saving), Rc::clone(&self.after), self.conflict);
+        spawn_local(async move {
+            match api::get::<NoteContent>(&url).await {
+                Ok(current) => {
+                    saving.set_version(current.version.clone());
+                    saving.blocked.set(false);
+                    if conflict.is_alive() {
+                        conflict.set(false);
+                    }
+                    save_soon(store, url, saving, after);
+                }
+                Err(e) => store.fail(e),
             }
         });
     }
 
-    register_open(OpenFile { url: url.clone(), saving: Rc::clone(&saving), after: Rc::clone(&after), board: None });
-    let on_input = {
-        let (url, saving, timer, after) = (url.clone(), Rc::clone(&saving), Rc::clone(&timer), Rc::clone(&after));
-        move |e: web_sys::Event| {
-            let Some(area) = e.target().and_then(|t| t.dyn_into::<web_sys::HtmlTextAreaElement>().ok()) else { return };
-            *saving.unsaved.borrow_mut() = Some(area.value());
-            dirty.set(true);
-            store.note_dirty.set(true);
-            let (url, saving, after) = (url.clone(), Rc::clone(&saving), Rc::clone(&after));
-            *timer.borrow_mut() = Some(Timeout::new(1_000, move || save_soon(store, url, saving, after)));
-        }
-    };
-    // "Keep mine": our text replaces theirs. "Take theirs": our unsaved text is dropped and theirs loads.
-    let keep_mine = {
-        let (url, saving, after) = (url.clone(), Rc::clone(&saving), Rc::clone(&after));
-        move |_| {
-            // Ours goes on top of the version there now (read first), so later saves are checked against it as usual.
-            let (url, saving, after) = (url.clone(), Rc::clone(&saving), Rc::clone(&after));
-            spawn_local(async move {
-                match api::get::<NoteContent>(&url).await {
-                    Ok(current) => {
-                        saving.set_version(current.version.clone());
-                        saving.blocked.set(false);
-                        if conflict.is_alive() {
-                            conflict.set(false);
-                        }
-                        save_soon(store, url, saving, after);
-                    }
-                    Err(e) => store.fail(e),
-                }
-            });
-        }
-    };
-    let take_theirs = {
-        let (saving, load) = (Rc::clone(&saving), load.clone());
-        move |_| {
-            *saving.unsaved.borrow_mut() = None;
-            saving.blocked.set(false);
-            conflict.set(false);
-            dirty.set(false);
-            store.note_dirty.set(false);
-            load();
-        }
-    };
-    let done = {
-        let (url, saving, timer, after) = (url.clone(), Rc::clone(&saving), Rc::clone(&timer), Rc::clone(&after));
-        move |_| {
-            timer.borrow_mut().take();
-            save_soon(store, url.clone(), Rc::clone(&saving), Rc::clone(&after));
-            editing.set(false);
-        }
-    };
-    {
-        let (url, saving, timer) = (url.clone(), Rc::clone(&saving), Rc::clone(&timer));
-        on_cleanup(move || {
-            // Closing within a second of the last keystroke: what was typed still goes.
-            timer.borrow_mut().take();
-            store.note_dirty.set(false);
-            unregister_open(&saving);
-            save_soon(store, url, saving, Rc::new(|| {}));
-        });
+    /// "Take theirs": our unsaved text is dropped and theirs loads.
+    fn take_theirs(&self, store: Store) {
+        *self.saving.unsaved.borrow_mut() = None;
+        self.saving.blocked.set(false);
+        self.conflict.set(false);
+        self.dirty.set(false);
+        store.note_dirty.set(false);
+        (self.load)();
     }
 
+    /// How its saving goes, in a word.
+    fn status(&self) -> View {
+        let (conflict, dirty) = (self.conflict, self.dirty);
+        view! {
+            span(class="text-xs text-faint") { (if conflict.get() { "Not saved" } else if dirty.get() { "Saving…" } else { "" }) }
+        }
+    }
+
+    /// The warning of a conflict, with the person's two choices (`what`: "note", "page").
+    fn conflict_banner(&self, store: Store, what: &'static str) -> View {
+        let file = self.clone();
+        let conflict = self.conflict;
+        view! {
+            (if conflict.get() {
+                let (mine, theirs) = (file.clone(), file.clone());
+                view! {
+                    div(class="mx-1 mt-1 flex flex-wrap items-center gap-1 rounded bg-[var(--hover)] py-1 pr-1 pl-2 text-sm text-text") {
+                        span(class="flex-1") { (format!("Someone else changed this {what} since you opened it. Your changes are not saved yet.")) }
+                        button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| theirs.take_theirs(store)) { "Take theirs" }
+                        button(r#type="button", class="btn btn-small btn-primary", on:click=move |_| mine.keep_mine(store)) { "Keep mine" }
+                    }
+                }
+            } else {
+                view! {}
+            })
+        }
+    }
+}
+
+/// A note: rendered, or edited in place and saved a second after the last keystroke.
+fn note_view(store: Store, channel_id: Id, path: String) -> View {
+    let file = TextFile::open(store, channel_id, &path);
+    let (content, loaded) = (file.content, file.loaded);
+    let editing = create_signal(false);
     let usernames: Vec<String> = store.users.with_untracked(|u| u.iter().map(|u| u.username.clone()).collect());
-    let title = name_of(&path).trim_end_matches(".md").to_owned();
+    let title = shown_name(name_of(&path)).to_owned();
     let rendered = {
         let path = path.clone();
         move || {
@@ -988,6 +1052,8 @@ fn note_view(store: Store, channel_id: Id, path: String) -> View {
             content.with(|c| markdown::render(c, &usernames, Some(&context)))
         }
     };
+    let (typing, done) = (file.clone(), file.clone());
+    let (status, warning) = (file.status(), file.conflict_banner(store, "note"));
 
     // The note scrolls under its header (and the warning of a conflict, which is part of it), through its blur.
     view! {
@@ -995,37 +1061,26 @@ fn note_view(store: Store, channel_id: Id, path: String) -> View {
             div(class="flex items-center gap-1 px-2 pt-1") {
                 button(r#type="button", class="btn btn-small md:hidden", on:click=move |_| store.open_path.set(None)) { (crate::ui::icon("alt-arrow-left", "h-4 w-4")) "Files" }
                 h2(class="min-w-0 flex-1 truncate text-base font-semibold") { (title) }
-                span(class="text-xs text-faint") { (if conflict.get() { "Not saved" } else if dirty.get() { "Saving…" } else { "" }) }
+                (status)
                 (if editing.get() {
                     let done = done.clone();
-                    view! { button(r#type="button", class="btn btn-small btn-primary", on:click=done) { "Done" } }
+                    view! { button(r#type="button", class="btn btn-small btn-primary", on:click=move |_| { done.save_now(store); editing.set(false); }) { "Done" } }
                 } else {
                     view! { button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| editing.set(true)) { (crate::ui::icon("pen", "h-4 w-4")) "Edit" } }
                 })
             }
-            (if conflict.get() {
-                let (keep_mine, take_theirs) = (keep_mine.clone(), take_theirs.clone());
-                view! {
-                    div(class="mx-1 mt-1 flex flex-wrap items-center gap-1 rounded bg-[var(--hover)] py-1 pr-1 pl-2 text-sm text-text") {
-                        span(class="flex-1") { "Someone else changed this note since you opened it. Your changes are not saved yet." }
-                        button(r#type="button", class="btn btn-small btn-glass", on:click=take_theirs) { "Take theirs" }
-                        button(r#type="button", class="btn btn-small btn-primary", on:click=keep_mine) { "Keep mine" }
-                    }
-                }
-            } else {
-                view! {}
-            })
+            (warning)
         }
         div(class="pane-blur upper", data-blur="to top", aria-hidden="true")
         (if !loaded.get() {
             view! { p(class="under-bars from-top px-2 pb-2 text-sm text-faint") { "Loading…" } }
         } else if editing.get() {
-            let on_input = on_input.clone();
+            let typing = typing.clone();
             view! {
                 textarea(
                     class="under-bars from-top absolute inset-0 resize-none bg-transparent px-2 pb-2 font-mono text-sm leading-relaxed text-[var(--prompt-text)] focus:outline-none",
                     bind:value=content,
-                    on:input=on_input,
+                    on:input=move |e| typing.typed(store, e),
                 )
             }
         } else {
@@ -1036,6 +1091,79 @@ fn note_view(store: Store, channel_id: Id, path: String) -> View {
                 }
             }
         })
+    }
+}
+
+/// A page (an HTML file): shown in a frame of its own (`page.rs`: sandboxed, following the theme), or edited as code,
+/// saved like a note. The frame stays while the code shows, and is given the new code when the page shows again; while
+/// the page shows, a change made elsewhere shows at once.
+fn page_view(store: Store, channel_id: Id, path: String) -> View {
+    let file = TextFile::open(store, channel_id, &path);
+    let (content, loaded) = (file.content, file.loaded);
+    let code = create_signal(false);
+    // The code the frame was given.
+    let given = create_signal(None::<String>);
+    create_effect(move || {
+        if !loaded.get() || code.get() {
+            return;
+        }
+        let latest = content.get_clone();
+        if given.with_untracked(|g| g.as_deref() != Some(latest.as_str())) {
+            given.set(Some(latest));
+        }
+    });
+    let srcdoc = move || given.with(|g| g.as_deref().map(crate::page::srcdoc)).unwrap_or_default();
+    let frame = create_node_ref();
+    crate::page::follow_theme(frame);
+    let title = shown_name(name_of(&path)).to_owned();
+    let frame_title = title.clone();
+    let typing = file.clone();
+    let (status, warning) = (file.status(), file.conflict_banner(store, "page"));
+    let switch = crate::ui::segmented(
+        vec![crate::ui::Segment::new(false, "Page"), crate::ui::Segment::new(true, "Code")],
+        move || Some(code.get()),
+        move |c| code.set(c),
+        "glass-chip shrink-0",
+        "Show",
+    );
+
+    // The page fills the pane below its header; the code scrolls under the header, through its blur.
+    view! {
+        header(class="pane-bar top pb-1", data-size-var="--bar-top") {
+            div(class="flex items-center gap-1 px-2 pt-1") {
+                button(r#type="button", class="btn btn-small md:hidden", on:click=move |_| store.open_path.set(None)) { (crate::ui::icon("alt-arrow-left", "h-4 w-4")) "Files" }
+                h2(class="min-w-0 flex-1 truncate text-base font-semibold") { (title) }
+                (status)
+                (switch)
+            }
+            (warning)
+        }
+        div(class=move || if code.get() { "pane-blur upper" } else { "hidden" }, data-blur="to top", aria-hidden="true")
+        (if loaded.get() { view! {} } else { view! { p(class="under-bars from-top px-2 pb-2 text-sm text-faint") { "Loading…" } } })
+        iframe(
+            r#ref=frame,
+            class=move || if code.get() || !loaded.get() { "hidden" } else { "absolute left-0 w-full" },
+            // (A frame is no box that stretches between its top and bottom: its height is said.)
+            style="top: var(--bar-top, 0px); height: calc(100% - var(--bar-top, 0px))",
+            title=frame_title,
+            "sandbox"="allow-scripts",
+            referrerpolicy="no-referrer",
+            srcdoc=srcdoc,
+        )
+        textarea(
+            class=move || if code.get() && loaded.get() {
+                "under-bars from-top absolute inset-0 resize-none bg-transparent px-2 pb-2 font-mono text-sm leading-relaxed text-[var(--prompt-text)] focus:outline-none"
+            } else {
+                "hidden"
+            },
+            aria-label="The page's code",
+            "spellcheck"="false",
+            autocapitalize="off",
+            autocomplete="off",
+            "autocorrect"="off",
+            bind:value=content,
+            on:input=move |e| typing.typed(store, e),
+        )
     }
 }
 
