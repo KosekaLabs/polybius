@@ -1,10 +1,10 @@
 //! The parties: everyone in the workspace, person or agent, each with a role (`admin`, `agent` or `member`) shown in a
 //! small tag. The sidebar lists everyone but oneself (one's own element, at its bottom, opens one's notes to self), each
-//! opening one's direct conversation with them (as does the + beside them, from a search). Under each name, their tag
-//! and what they are doing wherever it happens (never where): a person typing, recording or attaching a file, else
-//! online, away or last seen; an agent thinking or using tools, with how many of its subagents run. For the admin, an
-//! agent at work has Stop inside its entry. In a conversation, what people do there shows above one's editable bubble,
-//! unless their live draft shows it; an agent's work never does.
+//! opening one's direct conversation with them (as does the + beside them, from a search). Beside each name, their
+//! tag; under it, what they are doing wherever it happens (never where): a person typing, recording or attaching a
+//! file, else online, away or last seen; an agent, always a robot with how many of its subagents run, then thinking or
+//! using tools. For the admin, an agent at work has Stop inside its entry. In a conversation, what people do there
+//! shows above one's editable bubble, unless their live draft shows it; an agent's work never does.
 
 use gloo_timers::callback::Interval;
 use polybius_protocol::{Activity, Channel, ChannelKind, Event, Id, NewDirect, PartyStatus, Presence, Role, StopAgent};
@@ -140,7 +140,11 @@ pub fn line_under_name(status: Option<&PartyStatus>, agent: bool, now: f64) -> O
 
 /// How many subagents run, said in full for a tooltip and a screen reader.
 fn subagents_words(count: u32) -> String {
-    if count == 1 { "1 subagent at work".to_owned() } else { format!("{count} subagents at work") }
+    match count {
+        0 => "No subagent at work".to_owned(),
+        1 => "1 subagent at work".to_owned(),
+        n => format!("{n} subagents at work"),
+    }
 }
 
 /// What people are doing in a place, in words: `Amon is typing…`, `Amon and Kai are typing…`, `Ada is recording…`.
@@ -266,8 +270,8 @@ fn stop_button(store: Store, targets: ReadSignal<Vec<(u64, Id, Option<Id>)>>) ->
 }
 
 /// A party in the sidebar: their picture (with a dot when a person is here), their name with their role right beside it,
-/// and under them what they are doing (for an agent, how many of its subagents run too), a drop when their conversation
-/// with one has something new, and for the admin, Stop inside an agent's entry while it works.
+/// and under them what they are doing (for an agent, first how many of its subagents run, always shown), a drop when
+/// their conversation with one has something new, and for the admin, Stop inside an agent's entry while it works.
 fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
     let direct = create_selector(move || direct_with(store, user_id));
     let name = create_selector(move || store.user(user_id).map(|u| u.display_name).unwrap_or_default());
@@ -312,27 +316,28 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
                         span(class="truncate") { (name.get_clone()) }
                         (tag)
                     }
-                    (if line.with(Option::is_none) && subagents.get() == 0 {
+                    (if !agent && line.with(Option::is_none) {
                         view! {}
                     } else {
                         view! {
                             span(class="side-line") {
+                                (if agent {
+                                    let n = subagents.get();
+                                    let title = subagents_words(n);
+                                    let label = title.clone();
+                                    let class = if n == 0 { "side-count idle" } else { "side-count" };
+                                    view! {
+                                        span(class=class, title=title, aria-label=label) {
+                                            (icon("bold/bot", "h-3 w-3"))
+                                            (n.to_string())
+                                        }
+                                    }
+                                } else {
+                                    view! {}
+                                })
                                 (match line.get_clone() {
                                     Some(text) => view! { span(class="truncate") { (text) } },
                                     None => view! {},
-                                })
-                                (match subagents.get() {
-                                    0 => view! {},
-                                    n => {
-                                        let title = subagents_words(n);
-                                        let label = title.clone();
-                                        view! {
-                                            span(class="side-count", title=title, aria-label=label) {
-                                                (icon("stars-minimalistic", "h-3 w-3"))
-                                                (n.to_string())
-                                            }
-                                        }
-                                    }
                                 })
                             }
                         }
@@ -510,6 +515,7 @@ mod tests {
         assert_eq!(agent_state(Some(&tasks)), None);
         assert_eq!(agent_state(Some(&PartyStatus::default())), None);
         assert_eq!(agent_state(None), None);
+        assert_eq!(subagents_words(0), "No subagent at work");
         assert_eq!(subagents_words(1), "1 subagent at work");
         assert_eq!(subagents_words(3), "3 subagents at work");
     }
