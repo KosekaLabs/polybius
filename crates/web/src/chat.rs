@@ -70,8 +70,9 @@ pub fn Sidebar() -> View {
         store.sidebar_open.set(false);
     };
 
+    // The list scrolls under the header and the footer, through their blur gradients.
     view! {
-        div(class="flex items-center gap-1 px-2 pt-2 pb-1") {
+        div(class="pane-bar top flex items-center gap-1 px-2 pt-2 pb-1", data-size-var="--bar-top") {
             span(class="grid h-9 w-9 flex-none place-items-center rounded-full glass-chip") {
                 img(src="/icons/icon.svg", alt="", class="h-5 w-5")
             }
@@ -110,8 +111,8 @@ pub fn Sidebar() -> View {
                 on:click=move |_| store.sidebar_open.set(false),
             ) { (icon("alt-arrow-left", "h-5 w-5")) }
         }
-        nav(class="min-h-0 flex-1 overflow-y-auto px-1 pb-1", data-scroll-edges="fade") {
-            div(class="flex items-center justify-between pt-1 pb-1/2") {
+        nav(class="under-bars from-top to-bottom absolute inset-0 overflow-y-auto overscroll-contain px-1", data-scroll-edges="fade") {
+            div(class="flex items-center justify-between pb-1/2") {
                 span(class="section-label") { "Channels" }
                 // Making a channel is an admin's.
                 (if store.is_admin() {
@@ -138,7 +139,9 @@ pub fn Sidebar() -> View {
             }
             (crate::parties::parties_section(store))
         }
-        div(class="p-1 pt-0") {
+        div(class="pane-blur upper", data-blur="to top", aria-hidden="true")
+        div(class="pane-blur lower", data-blur="to bottom", aria-hidden="true")
+        div(class="pane-bar bottom px-1 pb-1", data-size-var="--bar-bottom") {
             button(
                 r#type="button",
                 class=move || if store.screen.get() == Screen::Settings { "row-pill active h-12 pl-1/2" } else { "row-pill h-12 pl-1/2" },
@@ -765,8 +768,9 @@ pub fn ThreadPanel() -> View {
                 false,
             );
             view! {
-                aside(class="thread-pane glass pane") {
-                    div(class="relative z-30 flex items-center gap-1 px-2 pt-1 pb-1") {
+                aside(class="thread-pane glass pane layered") {
+                    // The replies scroll under the header, through its blur, and under the composer, through its own.
+                    div(class="pane-bar top flex items-center gap-1 px-2 pt-1 pb-1", data-size-var="--bar-top") {
                         div(class="min-w-0 flex-1 pl-1/3") {
                             h2(class="text-[15px] font-semibold tracking-tight") { "Thread" }
                             p(class="truncate text-xs text-muted") { (place) }
@@ -779,10 +783,11 @@ pub fn ThreadPanel() -> View {
                             on:click=move |_| store.thread.set(None),
                         ) { (icon("close-circle", "h-5 w-5")) }
                     }
-                    div(class="relative min-h-0 flex-1") {
+                    div(class="pane-blur upper", data-blur="to top", aria-hidden="true")
+                    div(class="absolute inset-0") {
                         div(
                             r#ref=list,
-                            class="absolute inset-0 overflow-y-auto overscroll-contain px-1/2 pt-1/3",
+                            class="under-bars from-top absolute inset-0 overflow-y-auto overscroll-contain px-1/2",
                             data-scroll-edges="fade",
                             style="padding-bottom: calc(var(--composer-height, 90px) + var(--space-3) - var(--space));",
                         ) {

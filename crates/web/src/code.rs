@@ -559,8 +559,9 @@ fn browser(store: Store, channel: Id, info: Signal<Load<RepositoryView>>) -> Vie
         })
     };
 
+    // What is shown scrolls under the toolbar, through its blur.
     view! {
-        div(class="code-toolbar flex items-center gap-1 p-1 sm:px-2") {
+        div(class="code-toolbar pane-bar top flex items-center gap-1 p-1 sm:px-2", data-size-var="--bar-top") {
             label(class="ref-picker glass-chip min-w-0 flex-1 sm:flex-none") {
                 (if is_tag.get() { icon("tag", "h-4 w-4 shrink-0") } else { icon("git-branch", "h-4 w-4 shrink-0") })
                 (picker())
@@ -578,7 +579,8 @@ fn browser(store: Store, channel: Id, info: Signal<Load<RepositoryView>>) -> Vie
                 }
             }
         }
-        div(r#ref=scroller, class="min-h-0 flex-1 overflow-y-auto overscroll-contain", data-scroll-edges="fade") {
+        div(class="pane-blur upper", data-blur="to top", aria-hidden="true")
+        div(r#ref=scroller, class="under-bars from-top absolute inset-0 overflow-y-auto overscroll-contain", data-scroll-edges="fade") {
             (pane())
         }
     }

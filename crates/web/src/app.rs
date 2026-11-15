@@ -137,7 +137,7 @@ pub fn App() -> View {
                     } else {
                         view! {}
                     })
-                    aside(class=move || if sidebar_open.get() { "sidebar-pane glass pane" } else { "sidebar-pane glass pane closed" }) {
+                    aside(class=move || if sidebar_open.get() { "sidebar-pane glass pane layered" } else { "sidebar-pane glass pane layered closed" }) {
                         Sidebar()
                     }
                     main(class=move || if thread_open.get() { "main-area with-thread" } else { "main-area" }) {

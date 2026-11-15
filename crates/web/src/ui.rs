@@ -101,19 +101,21 @@ pub fn dialog(close: impl Fn() + Copy + 'static, title: &'static str, wide: bool
             div(class="backdrop", on:click=move |_| close())
             div(
                 r#ref=pane,
-                class=format!("glass pane spawn relative flex max-h-[min(44rem,calc(var(--app-height,100dvh)-2*var(--space)))] w-full {width} flex-col overflow-hidden outline-none"),
+                class=format!("glass pane layered spawn relative flex max-h-[min(44rem,calc(var(--app-height,100dvh)-2*var(--space)))] w-full {width} flex-col overflow-hidden outline-none"),
                 role="dialog",
                 aria-modal="true",
                 aria-label=title,
                 tabindex="-1",
             ) {
-                div(class="flex items-center gap-1 px-2 pt-2 pb-1") {
+                // What the dialog holds scrolls under its title, through the title's blur.
+                div(class="pane-bar top flex items-center gap-1 px-2 pt-2 pb-1", data-size-var="--bar-top") {
                     h2(class="flex-1 text-lg font-semibold tracking-tight") { (title) }
                     button(r#type="button", class="btn btn-icon btn-small", aria-label="Close", on:click=move |_| close()) {
                         (icon("close-circle", "h-5 w-5"))
                     }
                 }
-                div(class="min-h-0 flex-1 overflow-y-auto px-2 pt-1 pb-2", data-scroll-edges="fade") { (content) }
+                div(class="pane-blur upper", data-blur="to top", aria-hidden="true")
+                div(class="under-bars from-top min-h-0 flex-1 overflow-y-auto px-2 pb-2", data-scroll-edges="fade") { (content) }
             }
         }
     }

@@ -128,6 +128,107 @@
 			var(--glass-lift);
 	}
 
+	/* A pane whose content passes under its own bars: its glass is a layer behind the content (::before) rather than
+	   the pane itself. A backdrop filter only sees what lies behind its nearest ancestor with a backdrop filter, a
+	   filter, a mask or an opacity below 1: on the pane, the blurs inside it would see only the pane's own translucent
+	   glass, and show as strips. Here they see what passes under them over what lies behind the pane, as the
+	   conversation's do. The pane is a stacking context (z-index 0, unless it has its own), so its glass stays in it. */
+	.layered {
+		z-index: 0;
+	}
+
+	.glass.layered {
+		background: none;
+		-webkit-backdrop-filter: none;
+		backdrop-filter: none;
+		box-shadow:
+			0 0 0 1px var(--glass-edge),
+			var(--glass-shadow);
+	}
+
+	.glass.layered::before {
+		content: "";
+		position: absolute;
+		inset: 0;
+		z-index: -1;
+		border-radius: inherit;
+		background-color: var(--glass);
+		background-image: var(--glass-sheen);
+		-webkit-backdrop-filter: var(--blur);
+		backdrop-filter: var(--blur);
+		box-shadow: var(--glass-light);
+		pointer-events: none;
+	}
+
+	/* A layered pane comes in by its glass and its parts, never as a whole: an opacity on the pane would make it the
+	   backdrop root again, and its glass would blur nothing until it ended. */
+	.spawn.layered,
+	.thread-pane.layered {
+		animation-name: spawn-layered;
+	}
+
+	.spawn.layered::before,
+	.spawn.layered > *,
+	.thread-pane.layered::before,
+	.thread-pane.layered > * {
+		animation: appear var(--spawn) var(--ease) backwards;
+	}
+
+	/* What scrolls in a pane passes under its bars (a header, a footer), which float over it, see-through, over blur
+	   gradients like the conversation's (blur.js paints them, and keeps each bar's height on the pane as --bar-top
+	   and --bar-bottom). The content rests just past the blur, and passes under it as it scrolls. */
+	.pane-bar {
+		position: absolute;
+		left: 0;
+		right: 0;
+		z-index: 30;
+	}
+
+	.pane-bar.top {
+		top: 0;
+	}
+
+	.pane-bar.bottom {
+		bottom: 0;
+	}
+
+	.pane-blur {
+		position: absolute;
+		left: 0;
+		right: 0;
+		z-index: 20;
+		pointer-events: none;
+	}
+
+	.pane-blur.upper {
+		top: 0;
+		height: calc(var(--bar-top, 0px) + var(--bar-ramp));
+		border-top-left-radius: inherit;
+		border-top-right-radius: inherit;
+	}
+
+	.pane-blur.lower {
+		bottom: 0;
+		height: calc(var(--bar-bottom, 0px) + var(--bar-ramp));
+		border-bottom-left-radius: inherit;
+		border-bottom-right-radius: inherit;
+	}
+
+	/* The scroller under the bars: rounded like its pane, and what the keyboard reaches is scrolled clear of them. */
+	.under-bars {
+		border-radius: inherit;
+		scroll-padding-top: calc(var(--bar-top, 0px) + var(--bar-ramp));
+		scroll-padding-bottom: calc(var(--bar-bottom, 0px) + var(--bar-ramp));
+	}
+
+	.under-bars.from-top {
+		padding-top: calc(var(--bar-top, 0px) + var(--bar-ramp));
+	}
+
+	.under-bars.to-bottom {
+		padding-bottom: calc(var(--bar-bottom, 0px) + var(--bar-ramp));
+	}
+
 	.pane {
 		border-radius: var(--radius);
 	}
@@ -143,7 +244,13 @@
 		width: 272px;
 		transition:
 			transform 0.42s var(--ease-out),
-			opacity 0.3s var(--ease);
+			box-shadow 0.3s var(--ease);
+	}
+
+	/* (Layered: its glass and its parts fade, not the pane.) */
+	.sidebar-pane::before,
+	.sidebar-pane > * {
+		transition: opacity 0.3s var(--ease);
 	}
 
 	.main-area {
@@ -195,8 +302,13 @@
 
 		.sidebar-pane.closed {
 			transform: translateX(calc(-100% - var(--space-2)));
-			opacity: 0;
+			box-shadow: none;
 			pointer-events: none;
+		}
+
+		.sidebar-pane.closed::before,
+		.sidebar-pane.closed > * {
+			opacity: 0;
 		}
 
 		.main-area {
@@ -259,6 +371,7 @@
 	.fog-layer {
 		position: absolute;
 		inset: 0;
+		border-radius: inherit;
 		pointer-events: none;
 	}
 
@@ -2338,6 +2451,20 @@
 	to {
 		opacity: 1;
 		transform: none;
+	}
+}
+
+/* A layered pane's own entrance: it rises, its edge and shadow come in, and its glass and parts fade in (appear). */
+@keyframes spawn-layered {
+	from {
+		transform: translateY(var(--spawn-shift, 6px)) scale(0.98);
+		box-shadow: none;
+	}
+}
+
+@keyframes appear {
+	from {
+		opacity: 0;
 	}
 }
 
