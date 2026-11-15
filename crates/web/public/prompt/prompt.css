@@ -926,15 +926,16 @@
 }
 
 /* ------------------------------------------------------------------------------------------------------------------
- * The bubble look (`look: "bubble"`): no glass, the text flush with the host's messages, attach and record (or the
- * recording) beside the send button at the end.
+ * The bubble look (`look: "bubble"`): no glass, attach (or the recording) at the start, and at the end record, which
+ * the send button replaces while there is something to send.
  * ---------------------------------------------------------------------------------------------------------------- */
 
 .pbx[data-look="bubble"] {
 	--pbx-line: calc(1.5em + 12px);
 	--pbx-scroll-edge: 6px;
 	--pbx-scroll-clear: 1px;
-	--pbx-end: calc(var(--pbx-inset) + var(--pbx-left, var(--pbx-tools)) + 32px + var(--pbx-s));
+	--pbx-start: calc(var(--pbx-inset) + var(--pbx-left, 32px) + var(--pbx-s));
+	--pbx-end: calc(var(--pbx-inset) + 32px + var(--pbx-s));
 }
 
 .pbx[data-look="bubble"] .pbx-glass,
@@ -943,18 +944,35 @@
 }
 
 .pbx[data-look="bubble"] .pbx-editor {
-	padding: 6px var(--pbx-end) 6px 0;
+	padding: 6px var(--pbx-end) 6px var(--pbx-start);
 }
 
 .pbx[data-look="bubble"] .pbx-placeholder {
 	top: 6px;
-	left: 0;
+	left: var(--pbx-start);
 	right: var(--pbx-end);
 }
 
-.pbx[data-look="bubble"] .pbx-tools {
-	left: auto;
-	right: calc(var(--pbx-inset) + 32px + var(--pbx-s) / 2);
+.pbx[data-look="bubble"] .pbx-record {
+	right: var(--pbx-inset);
+}
+
+.pbx[data-look="bubble"] .pbx-record,
+.pbx[data-look="bubble"] .pbx-send {
+	animation: pbx-swap 0.22s var(--pbx-ease-out);
+}
+
+.pbx[data-look="bubble"] .pbx-record[hidden],
+.pbx[data-look="bubble"][data-ready] .pbx-record,
+.pbx[data-look="bubble"]:not([data-ready]) .pbx-send {
+	display: none;
+}
+
+@keyframes pbx-swap {
+	from {
+		opacity: 0;
+		transform: scale(0.6);
+	}
 }
 
 /* (Within the text's own edges: the box clips what passes them.) */
