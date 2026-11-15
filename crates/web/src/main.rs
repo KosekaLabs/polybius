@@ -33,6 +33,7 @@ mod pulls;
 mod reads;
 mod resolve;
 mod review;
+mod session_limit;
 mod settings;
 mod store;
 mod subagents;
