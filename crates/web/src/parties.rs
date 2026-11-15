@@ -197,7 +197,11 @@ fn device_marks(store: Store, user_id: Id) -> View {
             Some((devices, away)) => {
                 let words = devices_words(devices).unwrap_or_default();
                 let class = if away { "side-devices away" } else { "side-devices" };
-                let marks: Vec<View> = device_marks_of(devices).into_iter().map(|mark| icon(mark, "h-3 w-3")).collect();
+                // (Each mark is lowered by the empty margin under its drawing, so its visible bottom sits on the baseline.)
+                let marks: Vec<View> = device_marks_of(devices)
+                    .into_iter()
+                    .map(|mark| icon(mark, if mark == PHONE_MARK { "h-3 w-3 mark-phone" } else { "h-3 w-3 mark-computer" }))
+                    .collect();
                 view! {
                     span(class=class, role="img", title=words, aria-label=words) { (marks) }
                 }

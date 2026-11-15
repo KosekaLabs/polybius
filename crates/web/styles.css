@@ -738,7 +738,7 @@
 
 	.side-line {
 		display: flex;
-		align-items: center;
+		align-items: baseline;
 		gap: var(--space-1-2);
 		min-width: 0;
 		margin-top: 2px;
@@ -839,6 +839,15 @@
 		transform: translateY(calc(100% * 1.25 / 24));
 	}
 
+	/* The same for the devices: the phone's drawing stops 1.25 of its 24 units above its box, the laptop's 2.25. */
+	.side-devices > .mark-phone {
+		transform: translateY(calc(100% * 1.25 / 24));
+	}
+
+	.side-devices > .mark-computer {
+		transform: translateY(calc(100% * 2.25 / 24));
+	}
+
 	.side-count.idle {
 		color: rgb(var(--faint));
 	}
@@ -848,7 +857,7 @@
 	.side-devices {
 		display: inline-flex;
 		flex: none;
-		align-items: center;
+		align-items: baseline;
 		gap: 2px;
 		color: rgb(var(--faint));
 	}
