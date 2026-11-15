@@ -250,8 +250,10 @@ fn bubble(store: Store, channel_id: Id, thread_root: Option<Id>, user_id: Id) ->
             div(class="flex-none") { (picture) }
             div(class="min-w-0 flex-1") {
                 p(class="flex items-baseline gap-1") {
-                    span(class="text-sm font-semibold text-text") { (name.get_clone()) }
-                    (tag)
+                    span(class="inline-flex min-w-0 items-center gap-1/2") {
+                        span(class="text-sm font-semibold text-text") { (name.get_clone()) }
+                        (tag)
+                    }
                     (if recording.get() {
                         view! { span(class="flex items-center gap-1/2 text-xs text-faint") { span(class="dot recording") "Recording…" } }
                     } else {
