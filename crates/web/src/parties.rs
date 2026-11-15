@@ -264,9 +264,9 @@ fn stop_button(store: Store, targets: ReadSignal<Vec<(u64, Id, Option<Id>)>>) ->
     }
 }
 
-/// A party in the sidebar: their picture (with a dot when a person is here), their name, and under it their role and
-/// what they are doing (for an agent, how many of its subagents run too), a drop when their conversation with one has
-/// something new, and for the admin, Stop inside an agent's entry while it works.
+/// A party in the sidebar: their picture (with a dot when a person is here), their name with their role right beside it,
+/// and under them what they are doing (for an agent, how many of its subagents run too), a drop when their conversation
+/// with one has something new, and for the admin, Stop inside an agent's entry while it works.
 fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
     let direct = create_selector(move || direct_with(store, user_id));
     let name = create_selector(move || store.user(user_id).map(|u| u.display_name).unwrap_or_default());
@@ -307,27 +307,35 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
             ) {
                 (picture)
                 span(class="min-w-0 flex-1 leading-tight") {
-                    span(class="block truncate") { (name.get_clone()) }
-                    span(class="side-line") {
+                    span(class="flex min-w-0 items-center gap-1/2") {
+                        span(class="truncate") { (name.get_clone()) }
                         (tag)
-                        (match line.get_clone() {
-                            Some(text) => view! { span(class="truncate") { (text) } },
-                            None => view! {},
-                        })
-                        (match subagents.get() {
-                            0 => view! {},
-                            n => {
-                                let title = subagents_words(n);
-                                let label = title.clone();
-                                view! {
-                                    span(class="side-count", title=title, aria-label=label) {
-                                        (icon("stars-minimalistic", "h-3 w-3"))
-                                        (n.to_string())
-                                    }
-                                }
-                            }
-                        })
                     }
+                    (if line.with(Option::is_none) && subagents.get() == 0 {
+                        view! {}
+                    } else {
+                        view! {
+                            span(class="side-line") {
+                                (match line.get_clone() {
+                                    Some(text) => view! { span(class="truncate") { (text) } },
+                                    None => view! {},
+                                })
+                                (match subagents.get() {
+                                    0 => view! {},
+                                    n => {
+                                        let title = subagents_words(n);
+                                        let label = title.clone();
+                                        view! {
+                                            span(class="side-count", title=title, aria-label=label) {
+                                                (icon("stars-minimalistic", "h-3 w-3"))
+                                                (n.to_string())
+                                            }
+                                        }
+                                    }
+                                })
+                            }
+                        }
+                    })
                 }
                 (if unread() { view! { span(class="dot") } } else { view! {} })
             }
