@@ -352,7 +352,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         });
     };
 
-    // Record (in the + menu) starts a recording; while one runs, the recording in its place pauses and resumes it.
+    // The record button starts a recording; while one runs, the recording's pill in its place pauses and resumes it.
     let record = move || {
         if recorder.busy() {
             recorder.toggle_pause();
@@ -424,7 +424,8 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             set(
                 "labels",
                 &to_js(&serde_json::json!({
-                    "more": "Add", "attach": "File", "record": "Record", "send": "Send", "pause": "Pause", "resume": "Resume",
+                    "attach": "Attach a file", "record": "Record a voice message", "recording": "Recording", "send": "Send",
+                    "pause": "Pause", "resume": "Resume",
                     "parties": "Parties to mention"
                 })),
             );
@@ -521,7 +522,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         crate::drafts::recording(key, busy);
     });
 
-    // The Record bump shows the recording's state.
+    // The recording's pill shows its state.
     create_effect(move || {
         let state = if !recorder.busy() {
             "idle"

@@ -1,9 +1,9 @@
 // The message box: a self-contained editor for writing a message, which the composer (composer.rs) mounts into an empty
 // element. Markdown is styled as it is typed while every character stays where it was written, so what is sent is what
 // is shown. Files sit inside the text as small pills, one character each, with a miniature and their type (PNG, PDF…);
-// a mouse resting on one, or a finger held on it, shows its preview with its name. A + menu offers a file or a
-// recording, and a round button sends. An @ starting a word lists the parties who may be mentioned, narrowed as the
-// word grows.
+// a mouse resting on one, or a finger held on it, shows its preview with its name. Two round buttons attach a file and
+// record a voice message, and a third sends. An @ starting a word lists the parties who may be mentioned, narrowed as
+// the word grows.
 //
 //   const box = window.polybiusPrompt.mount(host, {placeholder, labels, look, initial, onSubmit, onChange, onAttach,
 //                                                  onFiles, onRecord})
@@ -11,8 +11,9 @@
 //   box.clear()  box.focus()  box.setRecording({state, label})  box.setDisabled(flag)  box.setParties(parties)
 //   box.destroy()
 //
-// `look` is "glass" (the default: a pill of glass, the + at its start) or "bubble" (no glass of its own, the text flush
-// with the host's messages, the + beside the send button at its end), for a box that is a bubble of a conversation.
+// `look` is "glass" (the default: a pill of glass, the attach and record buttons at its start) or "bubble" (no glass of
+// its own, the text flush with the host's messages, those buttons beside the send button at its end), for a box that is
+// a bubble of a conversation.
 //
 // Content is {text, files}: the text holds one U+FFFC OBJECT REPLACEMENT CHARACTER where each file sits, and `files`
 // lists the files' descriptions ({key, name, mime, size, kind, url, pending, …}) in the order of those characters.
@@ -33,9 +34,9 @@ const ICONS = new URL("../icons/solar/linear/", import.meta.url).href
 window.polybiusPrompt = {mount}
 
 const DEFAULT_LABELS = {
-	more: "Add",
-	attach: "File",
-	record: "Record",
+	attach: "Attach a file",
+	record: "Record a voice message",
+	recording: "Recording",
 	send: "Send",
 	pause: "Pause",
 	resume: "Resume",
@@ -634,18 +635,6 @@ function roundButton(cls, label, iconName) {
 	return button
 }
 
-function menuItem(label, iconName) {
-	const item = element("button", "pbx-item")
-	item.type = "button"
-	item.setAttribute("role", "menuitem")
-	item.title = label
-	item.setAttribute("aria-label", label)
-	const text = element("span")
-	text.textContent = label
-	item.append(icon(iconName), text)
-	return item
-}
-
 function makeChip(file) {
 	const chip = element("span", "pbx-chip")
 	chip.contentEditable = "false"
@@ -802,28 +791,24 @@ function mount(host, options) {
 	const bandTop = element("div", "pbx-band pbx-band-top")
 	const bandBottom = element("div", "pbx-band pbx-band-bottom")
 	const caret = element("div", "pbx-caret")
-	const more = roundButton("pbx-more", labels.more, "add")
+	// Attach and record, side by side; while a voice message is recorded, its pill (pause, resume) takes their place.
+	const tools = element("div", "pbx-tools")
+	const attachButton = roundButton("pbx-attach", labels.attach, "paperclip")
+	const recordButton = roundButton("pbx-record", labels.record, "microphone")
 	const recording = element("button", "pbx-rec")
 	const recordingGlyph = element("span", "pbx-rec-glyph")
 	const recordingTime = element("span", "pbx-rec-time")
 	const send = roundButton("pbx-send", labels.send, "arrow-up")
-	const menu = element("div", "pbx-menu")
-	const attachItem = menuItem(labels.attach, "document")
-	const recordItem = menuItem(labels.record, "microphone")
 	const mentions = element("div", "pbx-mentions")
 	const preview = element("div", "pbx-preview")
 
 	placeholder.textContent = placeholderText
 	for (const decoration of [placeholder, bandTop, bandBottom, caret]) decoration.setAttribute("aria-hidden", "true")
-	more.setAttribute("aria-haspopup", "menu")
-	more.setAttribute("aria-expanded", "false")
 	recording.type = "button"
 	recording.hidden = true
 	recording.append(recordingGlyph, recordingTime)
+	tools.append(attachButton, recordButton, recording)
 	send.setAttribute("aria-disabled", "true")
-	menu.setAttribute("role", "menu")
-	menu.hidden = true
-	menu.append(attachItem, recordItem)
 	mentions.id = `pbx-parties-${++boxesMounted}`
 	mentions.setAttribute("role", "listbox")
 	mentions.setAttribute("aria-label", labels.parties)
@@ -842,7 +827,7 @@ function mount(host, options) {
 	editor.setAttribute("aria-autocomplete", "list")
 	editor.spellcheck = true
 
-	root.append(glass, editor, placeholder, bandTop, bandBottom, caret, more, recording, send, menu, mentions, preview)
+	root.append(glass, editor, placeholder, bandTop, bandBottom, caret, tools, send, mentions, preview)
 
 	// ---- State -----------------------------------------------------------------------------------------------------
 
@@ -855,7 +840,6 @@ function mount(host, options) {
 	let composing = false
 	let disabled = false
 	let recordingState = "idle"
-	let menuOpen = false
 	let lifting = false
 	let liftTimer = 0
 	let pendingKind = null
@@ -1347,47 +1331,6 @@ function mount(host, options) {
 		editor.classList.remove("pbx-lifting")
 	}
 
-	// ---- The menu --------------------------------------------------------------------------------------------------
-
-	function openMenu() {
-		if (disabled || menuOpen) return
-		hideMentions()
-		menuOpen = true
-		menu.hidden = false
-		root.setAttribute("data-menu", "")
-		more.setAttribute("aria-expanded", "true")
-		document.addEventListener("pointerdown", onOutsidePress, true)
-		document.addEventListener("keydown", onMenuKey, true)
-	}
-
-	function closeMenu() {
-		if (!menuOpen) return
-		menuOpen = false
-		menu.hidden = true
-		root.removeAttribute("data-menu")
-		more.setAttribute("aria-expanded", "false")
-		document.removeEventListener("pointerdown", onOutsidePress, true)
-		document.removeEventListener("keydown", onMenuKey, true)
-	}
-
-	function onOutsidePress(event) {
-		if (!menu.contains(event.target) && !more.contains(event.target)) closeMenu()
-	}
-
-	function onMenuKey(event) {
-		if (event.key === "Escape") {
-			closeMenu()
-			return
-		}
-		if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return
-		const items = [attachItem, recordItem]
-		const index = items.indexOf(document.activeElement)
-		if (index < 0 && document.activeElement !== more) return
-		event.preventDefault()
-		const next = event.key === "ArrowDown" ? (index + 1) % items.length : (index - 1 + items.length) % items.length
-		items[index < 0 ? (event.key === "ArrowDown" ? 0 : items.length - 1) : next].focus()
-	}
-
 	// ---- Mentions: the list of parties over the box ----------------------------------------------------------------
 
 	// The mention the caret is writing, if any: an @ starting a word (not in an address like a@b, nor in code), then
@@ -1413,7 +1356,6 @@ function mount(host, options) {
 	// mention already written leaves it closed); moving the caret out of the word, or a word nobody matches, closes it.
 	function updateMentions(typed) {
 		if (destroyed) return
-		if (menuOpen) return hideMentions()
 		const found = mentionAtCaret()
 		if (!found) {
 			dismissed = -1
@@ -1744,7 +1686,7 @@ function mount(host, options) {
 
 	function layout() {
 		if (destroyed) return
-		const left = recording.hidden ? more.offsetWidth || 32 : recording.offsetWidth
+		const left = tools.offsetWidth || 64
 		const value = `${left}px`
 		if (root.style.getPropertyValue("--pbx-left") !== value) root.style.setProperty("--pbx-left", value)
 		const flat = editor.clientHeight === 0
@@ -1759,7 +1701,7 @@ function mount(host, options) {
 	}
 
 	const sizes = new ResizeObserver(layout)
-	for (const watched of [root, editor, recording, more]) sizes.observe(watched)
+	for (const watched of [root, editor, tools]) sizes.observe(watched)
 
 	// ---- Events: the editor ----------------------------------------------------------------------------------------
 
@@ -1817,11 +1759,6 @@ function mount(host, options) {
 				hideMentions()
 				return
 			}
-		}
-		if (key === "Escape" && menuOpen) {
-			event.preventDefault()
-			closeMenu()
-			return
 		}
 		if (key === "Enter") {
 			if (disabled) return
@@ -2133,9 +2070,9 @@ function mount(host, options) {
 		notify("onFiles", Array.from(event.dataTransfer.files || []))
 	})
 
-	// ---- Events: the buttons and the menu, which never take the focus from the text --------------------------------
+	// ---- Events: the buttons, which never take the focus from the text ---------------------------------------------
 
-	for (const control of [more, recording, send, menu, mentions]) {
+	for (const control of [attachButton, recordButton, recording, send, mentions]) {
 		listen(control, "pointerdown", (event) => event.preventDefault())
 		listen(control, "mousedown", (event) => event.preventDefault())
 	}
@@ -2154,18 +2091,15 @@ function mount(host, options) {
 		chosen = index
 		markChosen(false)
 	})
-	listen(more, "click", () => (menuOpen ? closeMenu() : openMenu()))
 	listen(send, "click", () => submit())
-	listen(recording, "click", () => {
+	listen(attachButton, "click", () => {
+		if (!disabled) notify("onAttach")
+	})
+	listen(recordButton, "click", () => {
 		if (!disabled) notify("onRecord")
 	})
-	listen(attachItem, "click", () => {
-		closeMenu()
-		notify("onAttach")
-	})
-	listen(recordItem, "click", () => {
-		closeMenu()
-		notify("onRecord")
+	listen(recording, "click", () => {
+		if (!disabled) notify("onRecord")
 	})
 
 	// ---- The handle ------------------------------------------------------------------------------------------------
@@ -2318,12 +2252,13 @@ function mount(host, options) {
 			if (state === "idle") {
 				root.removeAttribute("data-rec")
 				recording.hidden = true
-				more.hidden = false
+				attachButton.hidden = false
+				recordButton.hidden = false
 			} else {
 				root.setAttribute("data-rec", state)
 				recording.hidden = false
-				more.hidden = true
-				closeMenu()
+				attachButton.hidden = true
+				recordButton.hidden = true
 				// The glyph changes with the state only, so the dot's pulse never starts over on a tick.
 				recordingGlyph.replaceChildren(state === "recording" ? element("span", "pbx-rec-dot") : icon("pause"))
 			}
@@ -2331,7 +2266,7 @@ function mount(host, options) {
 		}
 		const action = state === "recording" ? labels.pause : labels.resume
 		recording.title = action
-		recording.setAttribute("aria-label", label ? `${action} (${labels.record} ${label})` : action)
+		recording.setAttribute("aria-label", label ? `${action} (${labels.recording} ${label})` : action)
 	}
 
 	function setDisabled(flag) {
@@ -2343,11 +2278,11 @@ function mount(host, options) {
 			editor.contentEditable = flag ? "false" : EDITABLE
 			if (flag) editor.setAttribute("aria-disabled", "true")
 			else editor.removeAttribute("aria-disabled")
-			more.disabled = flag
+			attachButton.disabled = flag
+			recordButton.disabled = flag
 			send.disabled = flag
 			recording.disabled = flag
 			if (flag) {
-				closeMenu()
 				hideMentions()
 				hideRevealed()
 			}
@@ -2367,7 +2302,6 @@ function mount(host, options) {
 	function destroy() {
 		if (destroyed) return
 		destroyed = true
-		closeMenu()
 		hideMentions()
 		hidePreview()
 		endPress()
