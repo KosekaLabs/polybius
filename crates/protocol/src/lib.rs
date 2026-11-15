@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod marks;
+
 /// What `GET /api/health` answers: the server is up, and which build it runs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Health {
@@ -662,6 +664,7 @@ pub struct Message {
     pub channel_id: Id,
     pub author_id: Id,
     pub thread_root: Option<Id>,
+    /// Its text, Markdown, with a mark where each file placed in it sits (`marks`).
     pub body: String,
     pub created_at: Timestamp,
     pub edited_at: Option<Timestamp>,
@@ -759,6 +762,8 @@ pub struct VoicePosition {
 /// What `POST /api/channels/{id}/messages` takes. A `thread_root` posts the message as a reply in that thread.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NewMessage {
+    /// The text, with a mark where each of its files is placed, if any is (`marks`; one not among its attachments, or
+    /// of a voice message, is dropped).
     pub body: String,
     pub thread_root: Option<Id>,
     /// Attachments uploaded beforehand by the same person, sent with the message.

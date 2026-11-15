@@ -224,9 +224,13 @@ async fn subscriptions_of(state: &AppState, user_ids: &[Id]) -> ApiResult<Vec<Pu
     Ok(subscriptions)
 }
 
-/// A message's text as a notification shows it: on one line, its Markdown marks dropped, at most 180 characters.
+/// A message's text as a notification shows it: on one line, its Markdown marks dropped, each file placed in it by its
+/// name, at most 180 characters.
 fn preview(message: &Message) -> String {
-    let words: Vec<&str> = message.body.split_whitespace().collect();
+    let body = polybius_protocol::marks::replace(&message.body, |id| {
+        message.attachments.iter().find(|a| a.id == id).map(|a| a.name.clone())
+    });
+    let words: Vec<&str> = body.split_whitespace().collect();
     let text: String =
         words.join(" ").chars().filter(|c| !matches!(c, '*' | '_' | '`' | '#' | '>' | '~' | '\u{FFFC}')).collect();
     let text = text.trim();

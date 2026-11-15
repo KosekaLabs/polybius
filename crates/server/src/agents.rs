@@ -835,22 +835,35 @@ async fn render(state: &AppState, messages: &[Message], inbox: Option<&crate::in
         if let Some(anchor) = &m.anchor {
             out.push_str(&quoted(anchor));
         }
-        if !m.body.trim().is_empty() {
-            out.push(' ');
-            out.push_str(m.body.trim());
-        }
-        for a in &m.attachments {
-            match (&a.kind, &a.transcript) {
-                (polybius_protocol::AttachmentKind::Voice, Some(t)) if !t.is_empty() => {
-                    out.push_str(&format!(" [voice message: {t}]"));
-                }
-                (polybius_protocol::AttachmentKind::Voice, _) => out.push_str(" [voice message, no transcript]"),
-                _ => out.push_str(&crate::inbox::said(inbox, a)),
-            }
-        }
+        out.push_str(&said(m, inbox));
         out.push('\n');
     }
     Ok(out)
+}
+
+/// What a message says and carries, as the agent reads it: its text, each file it placed there where it sits (`[attached:
+/// …]`, where to find it), then its other files and its voice messages (by their transcripts).
+fn said(m: &Message, inbox: Option<&crate::inbox::Inbox>) -> String {
+    use polybius_protocol::AttachmentKind::Voice;
+    let placed = polybius_protocol::marks::placed(&m.body);
+    let file = |id: Id| m.attachments.iter().find(|a| a.id == id && a.kind != Voice);
+    let text = polybius_protocol::marks::replace(m.body.trim(), |id| {
+        file(id).map(|a| crate::inbox::said(inbox, a).trim_start().to_owned())
+    });
+    let mut out = String::new();
+    if !text.trim().is_empty() {
+        out.push(' ');
+        out.push_str(text.trim());
+    }
+    for a in &m.attachments {
+        match (&a.kind, &a.transcript) {
+            (Voice, Some(t)) if !t.is_empty() => out.push_str(&format!(" [voice message: {t}]")),
+            (Voice, _) => out.push_str(" [voice message, no transcript]"),
+            _ if placed.contains(&a.id) => {}
+            _ => out.push_str(&crate::inbox::said(inbox, a)),
+        }
+    }
+    out
 }
 
 /// What a comment on a line of a pull request's changes is about, as the agent reads it: the file, the line, and the
@@ -1060,6 +1073,44 @@ async fn openai(url: &str, key: Option<&str>, model: &str, system: &str, prompt:
 mod tests {
     use super::*;
     use polybius_protocol::ChannelKind;
+
+    #[test]
+    fn files_are_read_where_they_were_placed() {
+        use polybius_protocol::{Attachment, AttachmentKind, marks::mark};
+        let file = |id: Id, name: &str, kind: AttachmentKind| Attachment {
+            id,
+            name: name.into(),
+            mime: String::new(),
+            size: 1,
+            kind,
+            duration_ms: None,
+            transcript: (kind == AttachmentKind::Voice).then(|| "Hello".into()),
+        };
+        let message = Message {
+            id: 9,
+            channel_id: 1,
+            author_id: 1,
+            thread_root: None,
+            body: format!("Look at this {} and tell me.", mark(1)),
+            created_at: 0,
+            edited_at: None,
+            reply_count: 0,
+            attachments: vec![
+                file(1, "plan.png", AttachmentKind::Image),
+                file(2, "notes.pdf", AttachmentKind::File),
+                file(3, "voice.webm", AttachmentKind::Voice),
+            ],
+            push: None,
+            pull: None,
+            anchor: None,
+            permission: None,
+        };
+        // The placed one in the text, the others after it.
+        assert_eq!(
+            said(&message, None),
+            " Look at this [attached: plan.png] and tell me. [attached: notes.pdf] [voice message: Hello]"
+        );
+    }
 
     fn channel(kind: ChannelKind, members: Vec<Id>) -> Channel {
         Channel {

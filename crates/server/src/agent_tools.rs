@@ -622,7 +622,8 @@ fn time(at: i64, seconds: bool) -> String {
     format!("{} UTC", &time[..if seconds { 19 } else { 16 }])
 }
 
-/// A message as `read` shows it: who wrote it (with their role), when, what it says, and what it carries, by name.
+/// A message as `read` shows it: who wrote it (with their role), when, what it says (with `[attached: name]` where it
+/// placed a file), and what it carries, by name.
 fn message(m: &Message, users: &[User]) -> Value {
     let author = users.iter().find(|u| u.id == m.author_id);
     let attachments: Vec<String> = m
@@ -640,7 +641,9 @@ fn message(m: &Message, users: &[User]) -> Value {
         "username": author.map(|u| u.username.as_str()),
         "role": author.map(role),
         "time": time(m.created_at, false),
-        "text": m.body,
+        "text": polybius_protocol::marks::replace(&m.body, |id| {
+            m.attachments.iter().find(|a| a.id == id).map(|a| format!("[attached: {}]", a.name))
+        }),
     });
     if !attachments.is_empty() {
         shown["attachments"] = json!(attachments);
