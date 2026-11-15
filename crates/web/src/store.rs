@@ -240,6 +240,8 @@ pub struct Store {
     pub shared_drafts: Signal<Vec<SharedDraft>>,
     /// Whether the person's own drafts show live to the others.
     pub live_drafts: Signal<bool>,
+    /// The commit the server was built from, as it last said (`version.rs` compares it with the client's).
+    pub server_version: Signal<Option<String>>,
 }
 
 const PAGE: usize = 50;
@@ -313,6 +315,7 @@ impl Store {
             activities: create_signal(Vec::new()),
             shared_drafts: create_signal(Vec::new()),
             live_drafts: create_signal(true),
+            server_version: create_signal(None),
         }
     }
 
@@ -411,6 +414,7 @@ impl Store {
         self.channels.set(channels);
         self.space.set(workspace.space);
         self.terminal.set(workspace.terminal);
+        self.server_version.set(Some(workspace.version));
         self.statuses.set(workspace.statuses.into_iter().map(|s| (s.user_id, s)).collect());
         self.activities.set(workspace.activities);
         let (mine, others): (Vec<SharedDraft>, Vec<SharedDraft>) = workspace.drafts.into_iter().partition(|d| d.user_id == me);

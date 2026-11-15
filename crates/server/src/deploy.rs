@@ -88,6 +88,17 @@ pub fn version() -> String {
     }
 }
 
+/// The commit this binary was built from, as the web client compares it with its own: `dev` when a deploy did not
+/// build it (a local build, which never asks for a reload).
+pub fn running() -> &'static str {
+    COMMIT.unwrap_or("dev")
+}
+
+/// `GET /api/version`: the commit the server was built from, for a page to tell whether it is the same version.
+pub async fn current(CurrentUser(_): CurrentUser) -> Json<polybius_protocol::Version> {
+    Json(polybius_protocol::Version { commit: running().to_owned() })
+}
+
 /// The commit named in what `polybius version` printed, if it names one.
 fn commit_in(printed: &str) -> Option<String> {
     let rest = printed.split_once("(commit ")?.1;
@@ -1271,6 +1282,18 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
+    #[tokio::test]
+    async fn the_server_says_which_version_it_runs() {
+        let (state, data, users) = people("version").await;
+        // From its own endpoint, and with the workspace a page reads each time its live connection opens.
+        let Json(version) = current(as_now(&state, &users[1]).await).await;
+        assert_eq!(serde_json::to_value(&version).unwrap(), serde_json::json!({ "commit": "dev" }));
+        let Json(workspace) = crate::chat::workspace(State(state.clone()), as_now(&state, &users[1]).await).await.unwrap();
+        assert_eq!(workspace.version, running());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
     #[test]
     fn the_agent_says_for_whom() {
         let ada = User {
@@ -1293,6 +1316,8 @@ pub(crate) mod tests {
         assert_eq!(commit_in("polybius 0.0.0"), None);
         assert_eq!(commit_in("polybius 0.0.0 (commit nonsense)"), None);
         assert!(version().starts_with("polybius "));
+        // (A test is not built by a deploy.)
+        assert_eq!(running(), "dev");
         assert_eq!(short(id), "0123456");
     }
 

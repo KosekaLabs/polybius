@@ -28,6 +28,7 @@ mod store;
 mod terminal;
 mod time;
 mod ui;
+mod version;
 mod welcome;
 
 fn main() {
