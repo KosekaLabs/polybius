@@ -963,6 +963,45 @@
 		}
 	}
 
+	/* An entry dragged to another place (ui/reorder.js: the admin's channels). One that can be dragged selects no text
+	 * and shows no callout under a long press. The one lifted grows a little, a pill of glass over a soft shadow, above
+	 * the others, which slide out of its way; meanwhile the pointer grabs, and no entry reacts to it. */
+	[data-reorder-drag] [data-reorder-id] {
+		-webkit-touch-callout: none;
+		-webkit-user-select: none;
+		user-select: none;
+	}
+
+	[data-reordering] [data-reorder-id] {
+		pointer-events: none;
+	}
+
+	[data-reorder-id][data-lifted],
+	[data-reorder-id][data-dropping] {
+		z-index: 10;
+	}
+
+	[data-reorder-id][data-lifted] {
+		scale: 1.02;
+	}
+
+	[data-reorder-id][data-lifted] > .row-pill {
+		background-color: var(--glass);
+		background-image: var(--glass-sheen);
+		-webkit-backdrop-filter: var(--blur);
+		backdrop-filter: var(--blur);
+		box-shadow:
+			0 0 0 1px var(--glass-edge),
+			var(--glass-light),
+			var(--glass-shadow);
+		color: rgb(var(--text));
+	}
+
+	html.reordering,
+	html.reordering * {
+		cursor: grabbing !important;
+	}
+
 	/* In the settings' Members card, whether a member manages a channel: a crown, filled with the accent when they do. */
 	.manage-toggle {
 		display: inline-grid;

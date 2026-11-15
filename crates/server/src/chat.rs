@@ -151,8 +151,8 @@ pub async fn accessible_message(db: &Db, id: Id, user: &User) -> ApiResult<(Mess
     Ok((message, channel))
 }
 
-/// Puts `user_id` in `channel` if they are not in it yet, and tells its members (the newcomer among them). Returns the
-/// channel as it now is. No one joins an archived channel (the agent bringing its work in, say): it answers as gone.
+/// Puts `user_id` in `channel` if they are not in it yet, and tells its members (the newcomer among them, who hears the
+/// channels' order first, so it lands in its place). Returns the channel as it now is. No one joins an archived channel (the agent bringing its work in, say): it answers as gone.
 pub async fn add_member(state: &AppState, channel: Channel, user_id: Id) -> ApiResult<Channel> {
     if channel.members.contains(&user_id) && channel.archived_at.is_none() {
         return Ok(channel);
@@ -171,6 +171,12 @@ pub async fn add_member(state: &AppState, channel: Channel, user_id: Id) -> ApiR
         .await?
         .filter(|c| c.archived_at.is_none())
         .ok_or_else(|| ApiError::NotFound("This conversation does not exist.".into()))?;
+    // The newcomer hears where it goes among their channels first.
+    if channel.kind == ChannelKind::Channel
+        && let Err(e) = crate::order::tell(state, [user_id]).await
+    {
+        tracing::error!("The channels' order could not be told: {e:?}");
+    }
     state.live.send(audience(&channel), Event::ChannelUpdated(channel.clone()));
     Ok(channel)
 }
@@ -247,7 +253,8 @@ fn clean_icon(raw: &str) -> ApiResult<Option<String>> {
     Ok(Some(raw.to_owned()))
 }
 
-/// `GET /api/workspace`: who you are, who else is here, the conversations you are in, and the space.
+/// `GET /api/workspace`: who you are, who else is here, the conversations you are in (and your channels' order), and the
+/// space.
 pub async fn workspace(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Workspace>> {
     let users = all_users(&state.db).await?;
     let channels = channels_where(
@@ -256,6 +263,7 @@ pub async fn workspace(State(state): State<AppState>, CurrentUser(me): CurrentUs
         [me.id],
     )
     .await?;
+    let channel_order = crate::order::order_for(&state.db, me.id).await?;
     let space = crate::space::space(&state.db).await?;
     let terminal = crate::terminal::offered(&me);
     let now = crate::db::now();
@@ -272,6 +280,7 @@ pub async fn workspace(State(state): State<AppState>, CurrentUser(me): CurrentUs
         me,
         users,
         channels,
+        channel_order,
         space,
         terminal,
         statuses,
@@ -300,7 +309,7 @@ pub async fn create_channel(
 }
 
 /// Makes a channel called `display_name`, by `me` (an admin, or the command line as the first one), with `members` and
-/// `me` in it, its slug made from its name, and its repository with it.
+/// `me` in it, its slug made from its name, and its repository with it. It goes at the end of the channels' order.
 pub async fn make_channel(
     state: &AppState,
     me: &User,
@@ -368,6 +377,8 @@ pub async fn make_channel(
         tracing::error!("The channel {id} has no repository: {e:?}");
     }
     let channel = channel_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?;
+    // It goes at the end of the channels' order.
+    crate::order::put_last(state, id, &channel.members).await;
     state.live.send(audience(&channel), Event::ChannelUpdated(channel.clone()));
     Ok(channel)
 }

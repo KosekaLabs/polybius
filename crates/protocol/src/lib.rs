@@ -654,6 +654,15 @@ pub struct ArchivedChannel {
     pub former_members: Vec<FormerMember>,
 }
 
+/// The channels' order, which the admin sets for everyone: each person sees their own channels in it. `PUT
+/// /api/channels/order` takes some channels in their new order (they take the places they held, the others stay where
+/// they are) and answers the admin's channels in the workspace's order; `Event::ChannelOrder` and
+/// `Workspace::channel_order` give each person their own channels in it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelOrder {
+    pub order: Vec<Id>,
+}
+
 /// What `POST /api/channels/{id}/unarchive` takes: the former members invited back. The admin is always in it again;
 /// no one else is unless chosen here.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -826,6 +835,9 @@ pub struct Workspace {
     pub me: User,
     pub users: Vec<User>,
     pub channels: Vec<Channel>,
+    /// The person's channels in the order the admin set (`ChannelOrder`).
+    #[serde(default)]
+    pub channel_order: Vec<Id>,
     #[serde(default)]
     pub space: Space,
     /// Whether the person has a terminal on the server: the admin, when the server has them on (`POLYBIUS_TERMINAL=1`).
@@ -946,6 +958,8 @@ pub enum Event {
     UpdateAvailable {
         available: bool,
     },
+    /// The channels' order changed, or a channel joined it (sent to each person with their own channels in it).
+    ChannelOrder(ChannelOrder),
 }
 
 /// What an entry of a conversation's files is, which decides how it opens.

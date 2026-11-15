@@ -27,6 +27,7 @@ mod instructions;
 mod jobs;
 mod live;
 mod looks;
+mod order;
 mod parties;
 mod pending;
 mod presence;
@@ -243,6 +244,7 @@ fn api() -> Router<AppState> {
         )
         .route("/channels", post(chat::create_channel))
         .route("/channels/archived", get(archive::list))
+        .route("/channels/order", put(order::set))
         .route("/channels/{id}", patch(chat::edit_channel).delete(archive::delete_channel))
         .route("/channels/{id}/archive", post(archive::archive_channel))
         .route("/channels/{id}/unarchive", post(archive::unarchive_channel))

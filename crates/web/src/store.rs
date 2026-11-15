@@ -10,8 +10,8 @@ use std::{
 
 use gloo_timers::future::TimeoutFuture;
 use polybius_protocol::{
-    AgentJob, Attachment, Channel, ChannelKind, ConflictFile, Draft as SharedDraft, Entry, Event, Id, Message, PartyStatus,
-    PlaceActivity, ReadMark, Resolved, Side, Space, Thread, User, Workspace,
+    AgentJob, Attachment, Channel, ChannelKind, ChannelOrder, ConflictFile, Draft as SharedDraft, Entry, Event, Id, Message,
+    PartyStatus, PlaceActivity, ReadMark, Resolved, Side, Space, Thread, User, Workspace,
 };
 use serde::{Deserialize, Serialize};
 use sycamore::prelude::*;
@@ -23,6 +23,13 @@ const LAST_CHANNEL_KEY: &str = "polybius-channel";
 const SEEN_KEY: &str = "polybius-seen";
 /// Whether the sidebar is retracted on a computer, kept on this device.
 const RETRACTED_KEY: &str = "polybius-sidebar-retracted";
+
+thread_local! {
+    /// How many of the admin's changes to the channels' order are on their way to the server.
+    static REORDERS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The order the server told meanwhile, applied once the last of them is answered.
+    static HEARD_ORDER: std::cell::RefCell<Option<Vec<Id>>> = const { std::cell::RefCell::new(None) };
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -254,8 +261,11 @@ pub struct Store {
     pub screen: Signal<Screen>,
     pub me: Signal<Option<User>>,
     pub users: Signal<Vec<User>>,
+    /// The conversations one is in: the direct ones first, then the channels in the order the admin set.
     pub channels: Signal<Vec<Channel>>,
-    /// The space: its name and its first channel.
+    /// One's channels in the order the admin set (`ChannelOrder`); a channel it misses goes at the end.
+    pub channel_order: Signal<Vec<Id>>,
+    /// The space: its name and its icon.
     pub space: Signal<Space>,
     /// The dialog open over the app, if any.
     pub dialog: Signal<Option<Dialog>>,
@@ -388,6 +398,7 @@ impl Store {
             me: create_signal(None),
             users: create_signal(Vec::new()),
             channels: create_signal(Vec::new()),
+            channel_order: create_signal(Vec::new()),
             space: create_signal(Space::default()),
             dialog: create_signal(None),
             current: create_signal(None),
@@ -560,7 +571,8 @@ impl Store {
         self.me.set(Some(workspace.me));
         self.users.set(workspace.users);
         let mut channels = workspace.channels;
-        channels.sort_by(|a, b| a.shown_name().to_lowercase().cmp(&b.shown_name().to_lowercase()).then(a.id.cmp(&b.id)));
+        arrange(&mut channels, &workspace.channel_order);
+        self.channel_order.set(workspace.channel_order);
         self.channels.set(channels);
         self.space.set(workspace.space);
         self.terminal.set(workspace.terminal);
@@ -914,14 +926,13 @@ impl Store {
                         self.code_rev.set(None);
                     }
                 }
+                let order = self.channel_order.get_clone_untracked();
                 self.channels.update(|list| {
                     match list.iter_mut().find(|c| c.id == channel.id) {
                         Some(existing) => *existing = channel,
                         None => list.push(channel),
                     }
-                    list.sort_by(|a, b| {
-                        a.shown_name().to_lowercase().cmp(&b.shown_name().to_lowercase()).then(a.id.cmp(&b.id))
-                    });
+                    arrange(list, &order);
                 });
             }
             Event::ChannelLeft { channel_id } => {
@@ -996,8 +1007,62 @@ impl Store {
             }
             Event::ArchivedChanged => self.archived_version.update(|v| *v += 1),
             Event::UpdateAvailable { available } => self.update_available.set(available),
+            Event::ChannelOrder(ChannelOrder { order }) => {
+                // While the admin's own changes are on their way, the server's word waits for the last of them (an
+                // order from before them would show a moment, then go).
+                if REORDERS.get() > 0 {
+                    HEARD_ORDER.set(Some(order));
+                } else {
+                    self.set_channel_order(order);
+                }
+            }
         }
     }
+
+    /// Puts one's channels in `order`; the entries that move in the sidebar slide to their new places.
+    fn set_channel_order(&self, order: Vec<Id>) {
+        if self.channel_order.with_untracked(|known| *known == order) {
+            return;
+        }
+        crate::ui::before_reorder();
+        self.channels.update(|list| arrange(list, &order));
+        self.channel_order.set(order);
+    }
+
+    /// The admin puts the channels in a new order, for everyone: shown at once, then sent; what the server refuses
+    /// goes back as it was.
+    pub fn reorder_channels(&self, order: Vec<Id>) {
+        let before = self.channel_order.get_clone_untracked();
+        if before == order {
+            return;
+        }
+        self.set_channel_order(order.clone());
+        REORDERS.set(REORDERS.get() + 1);
+        let store = *self;
+        spawn_local(async move {
+            let sent = api::put::<ChannelOrder>("/api/channels/order", &ChannelOrder { order }).await;
+            REORDERS.set(REORDERS.get().saturating_sub(1));
+            let last = REORDERS.get() == 0;
+            let heard = if last { HEARD_ORDER.take() } else { None };
+            match sent {
+                Ok(ChannelOrder { order }) if last => store.set_channel_order(heard.unwrap_or(order)),
+                Ok(_) => {}
+                Err(e) => {
+                    if last {
+                        store.set_channel_order(heard.unwrap_or(before));
+                    }
+                    store.fail(e);
+                }
+            }
+        });
+    }
+}
+
+/// Puts the conversations in their order: the direct ones first (by when they were made), then the channels in
+/// `order`, a channel it misses at the end (by when it was made).
+fn arrange(list: &mut [Channel], order: &[Id]) {
+    let place: HashMap<Id, usize> = order.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+    list.sort_by_key(|c| (c.kind == ChannelKind::Channel, place.get(&c.id).copied().unwrap_or(usize::MAX), c.id));
 }
 
 #[cfg(test)]
@@ -1024,6 +1089,40 @@ mod tests {
 
     fn ids(files: &[Attachment]) -> Vec<Id> {
         files.iter().map(|a| a.id).collect()
+    }
+
+    fn conversation(id: Id, kind: ChannelKind) -> Channel {
+        Channel {
+            id,
+            kind,
+            name: format!("c{id}"),
+            display_name: String::new(),
+            topic: String::new(),
+            members: Vec::new(),
+            last_message_id: None,
+            icon: None,
+            has_folder: false,
+            created_by: 1,
+            repository: None,
+            managers: Vec::new(),
+            picture: None,
+            archived_at: None,
+        }
+    }
+
+    #[test]
+    fn channels_follow_the_admins_order_after_the_direct_conversations() {
+        let mut list = vec![
+            conversation(5, ChannelKind::Channel),
+            conversation(9, ChannelKind::Direct),
+            conversation(2, ChannelKind::Channel),
+            conversation(7, ChannelKind::Channel),
+            conversation(3, ChannelKind::Direct),
+            conversation(8, ChannelKind::Channel),
+        ];
+        // 8 is not in the order yet (just joined): it goes at the end.
+        arrange(&mut list, &[7, 2, 5]);
+        assert_eq!(list.iter().map(|c| c.id).collect::<Vec<_>>(), [3, 9, 7, 2, 5, 8]);
     }
 
     #[test]

@@ -90,6 +90,30 @@ pub(crate) fn held_press() -> bool {
     HELD_PRESS.get()
 }
 
+/// The event the lists one drags to reorder send once an entry is dropped in a new place (`public/ui/reorder.js`).
+const REORDER_EVENT: &str = "polybius-reorder";
+
+/// Takes in the new order of a list an entry was dragged in (the admin's channels, the only one): one listener for the
+/// page. The order shows at once and goes to the server, which tells everyone.
+pub fn listen_for_reorder(store: Store) {
+    let Some(window) = web_sys::window() else { return };
+    let on_reorder = Closure::<dyn FnMut(web_sys::CustomEvent)>::new(move |e: web_sys::CustomEvent| {
+        let detail = e.detail();
+        let list = js_sys::Reflect::get(&detail, &JsValue::from_str("list")).ok().and_then(|l| l.as_string());
+        let Some(ids) =
+            js_sys::Reflect::get(&detail, &JsValue::from_str("ids")).ok().and_then(|ids| ids.dyn_into::<js_sys::Array>().ok())
+        else {
+            return;
+        };
+        let ids: Vec<Id> = ids.iter().filter_map(|id| id.as_f64()).map(|id| id as Id).collect();
+        if list.as_deref() == Some("channels") && store.is_admin() {
+            store.reorder_channels(ids);
+        }
+    });
+    let _ = window.add_event_listener_with_callback(REORDER_EVENT, on_reorder.as_ref().unchecked_ref());
+    on_reorder.forget(); // lives as long as the page
+}
+
 /// Opens a dialog (a channel's settings, a party's profile) when a finger rests on a sidebar entry (on a touch screen,
 /// where no button shows on hover): the press starts the wait, moving or lifting the finger first ends it, and the
 /// click its release sends is dropped.
@@ -122,7 +146,8 @@ pub(crate) fn hold_to_open(store: Store, dialog: Dialog) -> impl Fn(web_sys::Poi
 /// A channel in the sidebar: a pill with its picture or badge, its name, and under it what people are doing there now,
 /// else its topic; a ring around the picture when something new was posted, and a stop over it while a voice message
 /// from the channel plays. For whoever manages it, a gear on hover at the pill's end opens its settings (a long press
-/// does on a touch screen).
+/// does on a touch screen). The admin moves it to another place by holding it and dragging (`public/ui/reorder.js`,
+/// which also opens its settings when a finger holds it and lifts without moving).
 fn sidebar_row(store: Store, id: Id) -> View {
     let shown = create_selector(move || store.channel(id).map(|c| (store.title(&c), c.picture, c.icon.clone())));
     let manages = create_selector(move || {
@@ -150,15 +175,18 @@ fn sidebar_row(store: Store, id: Id) -> View {
     };
     // While a voice message from here plays, a stop over the picture (a button of its own, apart from the row).
     let stop_voice = crate::player::stop_over_picture(store, move || Some(id));
+    // (The admin's long press is the dragging's: see `reorder.js`.)
+    let admin = move || store.me.with_untracked(|me| me.as_ref().is_some_and(|me| me.is_admin));
     view! {
-        div(class=move || if manages.get() { "side-entry manageable" } else { "side-entry" }) {
+        div(class=move || if manages.get() { "side-entry manageable" } else { "side-entry" }, data-reorder-id=id.to_string()) {
         (stop_voice)
         button(
             r#type="button",
             class=class,
             aria-current=move || if store.current.get() == Some(id) && store.screen.get() == Screen::Chat { "page" } else { "false" },
+            data-reorder-handle="",
             on:click=move |_| store.open(id),
-            on:pointerdown=move |e: web_sys::PointerEvent| if manages.get_untracked() { held(e) },
+            on:pointerdown=move |e: web_sys::PointerEvent| if manages.get_untracked() && !admin() { held(e) },
             on:pointermove=held,
             on:pointerup=held,
             on:pointercancel=held,
@@ -189,6 +217,7 @@ fn sidebar_row(store: Store, id: Id) -> View {
                     class="btn btn-icon side-action side-gear",
                     aria-label="The channel's settings",
                     title="The channel's settings",
+                    data-reorder-hold="",
                     on:click=move |_| store.dialog.set(Some(Dialog::Channel(id))),
                 ) { (icon("settings-minimalistic", "h-5 w-5")) }
             }
@@ -285,14 +314,31 @@ pub fn Sidebar() -> View {
                     view! {}
                 })
             }
-            div(class="space-y-1/5") {
+            // The admin drags a channel to another place, for everyone, and the entries slide to an order heard
+            // (`public/ui/reorder.js`). While one is dragged, a finger moves it: the list neither scrolls nor lets the
+            // sidebar's swipe see the touch.
+            div(
+                class="space-y-1/5",
+                data-reorder="channels",
+                data-reorder-drag=move || store.is_admin().then_some(""),
+                on:touchmove=move |e: web_sys::TouchEvent| {
+                    let dragging = e
+                        .current_target()
+                        .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                        .is_some_and(|list| list.has_attribute("data-reordering"));
+                    if dragging {
+                        e.prevent_default();
+                        e.stop_propagation();
+                    }
+                },
+            ) {
                 Keyed(list=channels, view=move |id| sidebar_row(store, id), key=|id| *id)
-                (if channels.with(Vec::is_empty) {
-                    view! { p(class="px-1 py-1 text-xs text-faint") { "No channel yet: the admin makes them, and invites you in." } }
-                } else {
-                    view! {}
-                })
             }
+            (if channels.with(Vec::is_empty) {
+                view! { p(class="px-1 py-1 text-xs text-faint") { "No channel yet: the admin makes them, and invites you in." } }
+            } else {
+                view! {}
+            })
             (crate::parties::parties_section(store))
         }
         div(class="pane-blur upper", data-blur="to top", aria-hidden="true")

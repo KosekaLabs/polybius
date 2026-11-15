@@ -368,6 +368,21 @@ pub fn cross_fade(change: impl FnOnce() + 'static) {
     });
 }
 
+/// Says that the lists one drags to reorder (`public/ui/reorder.js`) are about to change their order: their entries are
+/// pictured where they are, and slide from there to their new places once the page has moved them.
+pub fn before_reorder() {
+    use wasm_bindgen::JsValue;
+    let Some(window) = web_sys::window() else { return };
+    let snapshot = js_sys::Reflect::get(&window, &JsValue::from_str("polybiusReorder"))
+        .ok()
+        .filter(JsValue::is_object)
+        .and_then(|island| Some((js_sys::Reflect::get(&island, &JsValue::from_str("snapshot")).ok()?, island)))
+        .and_then(|(f, island)| Some((f.dyn_into::<js_sys::Function>().ok()?, island)));
+    if let Some((snapshot, island)) = snapshot {
+        let _ = snapshot.call0(&island);
+    }
+}
+
 /// Reads the value of an input or text area from its event.
 pub fn input_value(e: &web_sys::Event) -> String {
     e.target()
