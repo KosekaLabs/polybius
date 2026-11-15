@@ -347,6 +347,11 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE channels ADD COLUMN display_name TEXT NOT NULL DEFAULT '';
     UPDATE channels SET display_name = name WHERE kind = 'channel';
     ",
+    // 24: whether each member manages each channel they are in (its name, icon and topic, who is in it): the admin
+    // always does; a member when the admin lets them.
+    "
+    ALTER TABLE members ADD COLUMN may_manage INTEGER NOT NULL DEFAULT 0;
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:
