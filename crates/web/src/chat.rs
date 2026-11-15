@@ -1,8 +1,8 @@
-//! The conversations: the sidebar (the space, its channels and parties, one's own profile), the conversation open (its
-//! header over a blur gradient, its messages, the others' live drafts, and one's own as an editable bubble at the
-//! bottom) and the thread, in a pane of its own.
+//! The conversations: the sidebar (the space, its channels and parties, and oneself: one's notes to self and the
+//! settings), the conversation open (its header over a blur gradient, its messages, the others' live drafts, and one's
+//! own as an editable bubble at the bottom) and the thread, in a pane of its own.
 
-use polybius_protocol::{ChannelKind, EditMessage, Id, Message};
+use polybius_protocol::{Activity, ChannelKind, EditMessage, Id, Message};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -17,16 +17,27 @@ use crate::{
 /// Messages from the same person within this many milliseconds share one header.
 const GROUP_MS: i64 = 5 * 60 * 1000;
 
-/// A channel in the sidebar: a pill with its badge, its name, and a drop when something new was posted.
+/// A channel in the sidebar: a pill with its badge, its name, and under it what people are doing there now, else its
+/// topic; and a drop when something new was posted.
 fn sidebar_row(store: Store, id: Id) -> View {
     let shown = create_selector(move || store.channel(id).map(|c| (store.title(&c), c.icon.clone())));
+    let line = create_selector(move || {
+        let me = store.me_id();
+        let doing: Vec<(Id, Activity)> = store.activities.with(|all| {
+            all.iter().filter(|a| a.channel_id == id && a.user_id != me).map(|a| (a.user_id, a.activity)).collect()
+        });
+        let named: Vec<(String, Activity)> =
+            doing.into_iter().filter_map(|(user, activity)| store.user(user).map(|u| (u.display_name, activity))).collect();
+        crate::parties::describe(&named)
+            .or_else(|| store.channel(id).map(|c| c.topic.trim().to_owned()).filter(|t| !t.is_empty()))
+    });
     let class = move || {
         let active = store.current.get() == Some(id) && store.screen.get() == Screen::Chat;
         let unread = store.unread.with(|u| u.contains(&id));
         match (active, unread) {
-            (true, _) => "row-pill active",
-            (false, true) => "row-pill unread",
-            (false, false) => "row-pill",
+            (true, _) => "row-pill side-row active",
+            (false, true) => "row-pill side-row unread",
+            (false, false) => "row-pill side-row",
         }
     };
     view! {
@@ -38,10 +49,16 @@ fn sidebar_row(store: Store, id: Id) -> View {
         ) {
             (match shown.get_clone() {
                 Some((title, channel_icon)) => {
-                    let lead = channel_badge(channel_icon, "h-6 w-6", "h-3.5 w-3.5");
+                    let lead = channel_badge(channel_icon, "h-9 w-9", "h-[18px] w-[18px]");
                     view! {
                         (lead)
-                        span(class="min-w-0 flex-1 truncate") { (title) }
+                        span(class="min-w-0 flex-1 leading-tight") {
+                            span(class="block truncate") { (title) }
+                            (match line.get_clone() {
+                                Some(text) => view! { span(class="side-line") { span(class="truncate") { (text) } } },
+                                None => view! {},
+                            })
+                        }
                     }
                 }
                 None => view! {},
@@ -69,6 +86,9 @@ pub fn Sidebar() -> View {
         store.screen.set(Screen::Settings);
         store.sidebar_open.set(false);
     };
+    let notes = create_selector(move || crate::parties::direct_with(store, me));
+    let notes_open =
+        move || notes.get().is_some_and(|id| store.current.get() == Some(id) && store.screen.get() == Screen::Chat);
 
     // The list scrolls under the header and the footer, through their blur gradients.
     view! {
@@ -112,18 +132,18 @@ pub fn Sidebar() -> View {
             ) { (icon("alt-arrow-left", "h-5 w-5")) }
         }
         nav(class="under-bars from-top to-bottom absolute inset-0 overflow-y-auto overscroll-contain px-1", data-scroll-edges="fade") {
-            div(class="flex items-center justify-between pb-1/2") {
+            div(class="side-heading") {
                 span(class="section-label") { "Channels" }
                 // Making a channel is an admin's.
                 (if store.is_admin() {
                     view! {
                         button(
                             r#type="button",
-                            class="btn btn-icon btn-small",
+                            class="btn btn-icon side-add",
                             aria-label="New channel",
                             title="New channel",
                             on:click=move |_| store.dialog.set(Some(Dialog::NewChannel)),
-                        ) { (icon("add-circle", "h-[18px] w-[18px]")) }
+                        ) { (icon("add-circle", "h-5 w-5")) }
                     }
                 } else {
                     view! {}
@@ -141,26 +161,38 @@ pub fn Sidebar() -> View {
         }
         div(class="pane-blur upper", data-blur="to top", aria-hidden="true")
         div(class="pane-blur lower", data-blur="to bottom", aria-hidden="true")
+        // Oneself: the element opens one's notes to self, and its gear, a target of its own, the settings.
         div(class="pane-bar bottom px-1 pb-1", data-size-var="--bar-bottom") {
-            button(
-                r#type="button",
-                class=move || if store.screen.get() == Screen::Settings { "row-pill active h-12 pl-1/2" } else { "row-pill h-12 pl-1/2" },
-                on:click=open_settings,
-            ) {
-                (avatar(store, me, "h-9 w-9 text-xs"))
-                span(class="min-w-0 flex-1 leading-tight") {
-                    (match profile.get_clone() {
-                        Some((name, username)) => view! {
-                            span(class="flex min-w-0 items-center gap-1/2") {
-                                span(class="truncate text-sm font-medium text-text") { (name) }
-                                (crate::parties::role_tag_of(store, me))
-                            }
-                            span(class="block truncate text-xs text-faint") { "@" (username) }
-                        },
-                        None => view! {},
-                    })
+            div(class="side-entry") {
+                button(
+                    r#type="button",
+                    class=move || if notes_open() { "row-pill side-row has-action active" } else { "row-pill side-row has-action" },
+                    title="Your notes to self",
+                    aria-current=move || if notes_open() { "page" } else { "false" },
+                    on:click=move |_| crate::parties::open_direct(store, me),
+                ) {
+                    (avatar(store, me, "h-9 w-9 text-xs"))
+                    span(class="min-w-0 flex-1 leading-tight") {
+                        (match profile.get_clone() {
+                            Some((name, username)) => view! {
+                                span(class="flex min-w-0 items-center gap-1/2") {
+                                    span(class="truncate text-sm font-medium text-text") { (name) }
+                                    (crate::parties::role_tag_of(store, me))
+                                }
+                                span(class="block truncate text-xs text-faint") { "@" (username) }
+                            },
+                            None => view! {},
+                        })
+                    }
                 }
-                (icon("settings-minimalistic", "h-[18px] w-[18px]"))
+                button(
+                    r#type="button",
+                    class="btn btn-icon side-action settings-button",
+                    aria-label="Settings",
+                    title="Settings",
+                    aria-pressed=move || (store.screen.get() == Screen::Settings).to_string(),
+                    on:click=open_settings,
+                ) { (icon("settings-minimalistic", "h-5 w-5")) }
             }
         }
     }
@@ -536,8 +568,6 @@ fn conversation_header(store: Store) -> View {
                         };
                         let people = members.iter().copied().take(3).collect::<Vec<_>>();
                         let count = members.len();
-                        // Stop, while the agent works here (in the conversation or any of its threads).
-                        let stop = crate::parties::stop_control(store, move |j| j.channel_id == id, false);
                         view! {
                             (lead)
                             button(
@@ -552,7 +582,6 @@ fn conversation_header(store: Store) -> View {
                                 }
                                 (subtitle)
                             }
-                            (stop)
                             (pane_switch(store, has_folder, has_code))
                             (if kind == ChannelKind::Channel {
                                 view! {
@@ -761,12 +790,6 @@ pub fn ThreadPanel() -> View {
             let composer_view = composer(store, channel_id, Some(root_id), "Reply".to_string());
             let drafts_view = crate::drafts::live_bubbles(store, channel_id, Some(root_id));
             follow_drafts(store, channel_id, Some(root_id), list);
-            // Stop, while the agent works in this thread.
-            let stop = crate::parties::stop_control(
-                store,
-                move |j| j.channel_id == channel_id && j.thread_root == Some(root_id),
-                false,
-            );
             view! {
                 aside(class="thread-pane glass pane layered") {
                     // The replies scroll under the header, through its blur, and under the composer, through its own.
@@ -775,7 +798,6 @@ pub fn ThreadPanel() -> View {
                             h2(class="text-[15px] font-semibold tracking-tight") { "Thread" }
                             p(class="truncate text-xs text-muted") { (place) }
                         }
-                        (stop)
                         button(
                             r#type="button",
                             class="btn btn-icon btn-small",
