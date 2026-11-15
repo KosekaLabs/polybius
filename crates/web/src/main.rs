@@ -23,6 +23,7 @@ mod markdown;
 mod notes;
 mod notify;
 mod parties;
+mod profile;
 mod pulls;
 mod reads;
 mod resolve;

@@ -5,9 +5,10 @@
 //! phone first), then what they are doing wherever it happens (never where): a person writing, recording or attaching a
 //! file, else online, away or last seen; an agent thinking or using tools, then always a robot with how many of its
 //! subagents run. Of someone writing, the server says only to whom, as one may know it: to oneself ("Writing…"), to an
-//! agent ("Grinding…"), or anything else ("Chatting…"). For the admin, an agent at work has Stop inside its entry. In a
-//! conversation, what people do there shows above one's editable bubble, unless their live draft shows it; an agent's
-//! work never does.
+//! agent ("Grinding…"), or anything else ("Chatting…"). For the admin, an agent at work has Stop inside its entry. Each
+//! entry opens its party's profile (`profile.rs`) from a button shown on hover, at its end (left of Stop, when Stop
+//! shows), or from a long press on a touch screen. In a conversation, what people do there shows above one's editable
+//! bubble, unless their live draft shows it; an agent's work never does.
 
 use gloo_timers::callback::Interval;
 use polybius_protocol::{
@@ -344,8 +345,8 @@ fn stop_button(store: Store, targets: ReadSignal<Vec<(u64, Id, Option<Id>)>>) ->
 
 /// A party in the sidebar: their picture (with a dot when a person is here), their name with their role right beside it,
 /// and under them the devices a person who is here is on, then what they are doing (for an agent, then how many of its
-/// subagents run, always shown); a ring around the picture when their conversation with one has something new, and for
-/// the admin, Stop inside an agent's entry while it works.
+/// subagents run, always shown); a ring around the picture when their conversation with one has something new, for the
+/// admin, Stop inside an agent's entry while it works, and the button that opens their profile.
 fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
     let direct = create_selector(move || direct_with(store, user_id));
     let name = create_selector(move || store.user(user_id).map(|u| u.display_name).unwrap_or_default());
@@ -376,13 +377,26 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
     } else {
         view! {}
     };
+    let held = crate::chat::hold_to_open(store, Dialog::Profile(user_id));
+    let profile_class = move || {
+        if targets.with(Vec::is_empty) {
+            "btn btn-icon side-action side-gear"
+        } else {
+            "btn btn-icon side-action side-gear beside-stop"
+        }
+    };
     view! {
-        div(class="side-entry") {
+        div(class="side-entry with-profile") {
             button(
                 r#type="button",
                 class=class,
                 aria-current=move || if active() { "page" } else { "false" },
                 on:click=move |_| open_direct(store, user_id),
+                on:pointerdown=held,
+                on:pointermove=held,
+                on:pointerup=held,
+                on:pointercancel=held,
+                on:contextmenu=move |e: web_sys::MouseEvent| if crate::chat::held_press() { e.prevent_default() },
             ) {
                 (picture)
                 span(class="min-w-0 flex-1 leading-tight") {
@@ -420,6 +434,13 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
                 }
             }
             (stop)
+            button(
+                r#type="button",
+                class=profile_class,
+                aria-label=move || format!("{}'s profile", name.get_clone()),
+                title="Profile",
+                on:click=move |_| store.dialog.set(Some(Dialog::Profile(user_id))),
+            ) { (icon("user-circle", "h-5 w-5")) }
         }
     }
 }

@@ -61,7 +61,7 @@ pub fn agents_card(store: Store) -> View {
     card("Agents", "Only the admin sees this, and changes an agent's picture and name.", content)
 }
 
-/// One agent: its picture (added, changed or removed), its name, its username (read only) and its rights.
+/// One agent: its picture (added, changed or removed), its name, its bio, its username (read only) and its rights.
 fn agent_row(store: Store, id: Id) -> View {
     let name = create_signal(
         store.users.with_untracked(|all| all.iter().find(|u| u.id == id).map(|u| u.display_name.clone()).unwrap_or_default()),
@@ -70,6 +70,25 @@ fn agent_row(store: Store, id: Id) -> View {
     let handle = create_selector(move || store.user(id).map(|u| format!("@{}", u.username)).unwrap_or_default());
     let has_picture = create_selector(move || store.user(id).is_some_and(|u| u.avatar.is_some()));
     let changed = move || name.with(|n| saved.with(|s| n != s));
+    let bio = create_signal(store.user(id).map(|u| u.bio).unwrap_or_default());
+    let saved_bio = create_selector(move || store.user(id).map(|u| u.bio).unwrap_or_default());
+    let bio_changed = move || bio.with(|b| saved_bio.with(|s| b.trim() != s));
+    let bio_problem = create_selector(move || bio.with(|b| polybius_protocol::clean_bio(b).err()));
+    let save_bio = move |e: web_sys::SubmitEvent| {
+        e.prevent_default();
+        let form = EditParty { bio: Some(bio.get_clone()), ..EditParty::default() };
+        spawn_local(async move {
+            match api::patch::<User>(&format!("/api/parties/{id}"), &form).await {
+                Ok(user) => {
+                    if bio.is_alive() {
+                        bio.set(user.bio.clone());
+                    }
+                    store.apply(Event::UserUpdated(user));
+                }
+                Err(e) => store.fail(e),
+            }
+        });
+    };
     let picker = create_node_ref();
     let uploading = create_signal(false);
     let take = move |user: User| store.apply(Event::UserUpdated(user));
@@ -146,6 +165,25 @@ fn agent_row(store: Store, id: Id) -> View {
                 }
                 (if changed() {
                     view! { button(r#type="submit", class="btn btn-primary h-11") { "Save" } }
+                } else {
+                    view! {}
+                })
+            }
+            form(class="block", on:submit=save_bio) {
+                label(class="block") {
+                    span(class="label") { "Bio" }
+                    textarea(class="field", rows="3", maxlength="300", placeholder="A few words about it", aria-invalid=move || bio_problem.get().is_some().to_string(), bind:value=bio)
+                }
+                (match bio_problem.get() {
+                    Some(problem) => view! { p(class="hint text-record", aria-live="polite") { (problem) } },
+                    None => view! { p(class="hint") { "Shown on its profile, to everyone here." } },
+                })
+                (if bio_changed() {
+                    view! {
+                        div(class="flex justify-end pt-1/2") {
+                            button(r#type="submit", class="btn btn-primary", disabled=move || bio_problem.get().is_some()) { "Save the bio" }
+                        }
+                    }
                 } else {
                     view! {}
                 })

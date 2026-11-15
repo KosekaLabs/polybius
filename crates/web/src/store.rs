@@ -50,6 +50,8 @@ pub enum Dialog {
     Channel(Id),
     /// The icon of a file or a folder of a conversation (the one in `icon_target`).
     EntryIcon(Id),
+    /// A party's profile.
+    Profile(Id),
 }
 
 /// What a conversation shows: its messages, or its files (its notes, and its repository's code, history and branches).

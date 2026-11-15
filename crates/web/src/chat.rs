@@ -85,9 +85,15 @@ pub fn listen_for_held(store: Store) {
     on_click.forget(); // lives as long as the page
 }
 
-/// Opens a channel's settings when a finger rests on its entry (on a touch screen, where no gear shows on hover): the
-/// press starts the wait, moving or lifting the finger first ends it, and the click its release sends is dropped.
-fn hold_for_settings(store: Store, id: Id) -> impl Fn(web_sys::PointerEvent) + Copy {
+/// Whether the last press was held long enough to open something: the click its release may send is not a tap.
+pub(crate) fn held_press() -> bool {
+    HELD_PRESS.get()
+}
+
+/// Opens a dialog (a channel's settings, a party's profile) when a finger rests on a sidebar entry (on a touch screen,
+/// where no button shows on hover): the press starts the wait, moving or lifting the finger first ends it, and the
+/// click its release sends is dropped.
+pub(crate) fn hold_to_open(store: Store, dialog: Dialog) -> impl Fn(web_sys::PointerEvent) + Copy {
     thread_local! {
         static WAIT: RefCell<Option<(Timeout, i32, i32)>> = const { RefCell::new(None) };
     }
@@ -96,7 +102,7 @@ fn hold_for_settings(store: Store, id: Id) -> impl Fn(web_sys::PointerEvent) + C
             // (The timer stays where it is until the finger lifts: it is never dropped while it runs.)
             let timeout = Timeout::new(HOLD_MS, move || {
                 HELD_PRESS.set(true);
-                store.dialog.set(Some(Dialog::Channel(id)));
+                store.dialog.set(Some(dialog));
             });
             WAIT.with_borrow_mut(|w| *w = Some((timeout, e.client_x(), e.client_y())));
         }
@@ -121,7 +127,7 @@ fn sidebar_row(store: Store, id: Id) -> View {
     let manages = create_selector(move || {
         store.channel(id).is_some_and(|c| store.me.with(|me| me.as_ref().is_some_and(|me| c.manageable_by(me))))
     });
-    let held = hold_for_settings(store, id);
+    let held = hold_to_open(store, Dialog::Channel(id));
     let line = create_selector(move || {
         let me = store.me_id();
         let doing: Vec<(Id, Activity)> = store.activities.with(|all| {
@@ -823,6 +829,7 @@ fn conversation_header(store: Store) -> View {
                         };
                         // A direct conversation's other party: their role beside their name, and whether they are here.
                         let party = other.filter(|u| *u != store.me_id()).and_then(|u| store.user(u));
+                        let profile_of = party.as_ref().map(|u| u.id);
                         let tag = match &party {
                             Some(u) => crate::parties::role_tag(u.role()),
                             None => view! {},
@@ -849,11 +856,16 @@ fn conversation_header(store: Store) -> View {
                         let count = members.len();
                         view! {
                             (lead)
+                            // A channel's name opens its settings; a direct conversation's, its other party's profile.
                             button(
                                 r#type="button",
                                 class="min-w-0 flex-1 rounded-full px-1/3 text-left",
-                                disabled=kind == ChannelKind::Direct,
-                                on:click=move |_| store.dialog.set(Some(Dialog::Channel(id))),
+                                disabled=kind == ChannelKind::Direct && profile_of.is_none(),
+                                title=if profile_of.is_some() { "Their profile" } else { "" },
+                                on:click=move |_| match profile_of {
+                                    Some(user) => store.dialog.set(Some(Dialog::Profile(user))),
+                                    None => store.dialog.set(Some(Dialog::Channel(id))),
+                                },
                             ) {
                                 span(class="flex min-w-0 items-center gap-1/2") {
                                     h1(class="truncate text-[15px] font-semibold leading-tight tracking-tight") { (title) }
