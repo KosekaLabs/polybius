@@ -1,7 +1,7 @@
 //! The parties: everyone in the workspace, person or agent, each with a role (`admin`, `agent` or `member`) shown in a
 //! small tag. The sidebar lists everyone but oneself (one's own element, at its bottom, opens one's notes to self), each
 //! opening one's direct conversation with them (as does the + beside them, from a search). Under each name, their tag
-//! and what they are doing wherever it happens (never where): a person typing, recording or attaching a file, else
+//! and what they are doing wherever it happens (never where): a person writing, recording or attaching a file, else
 //! online, away or last seen; an agent thinking or using tools, with how many of its subagents run. For the admin, an
 //! agent at work has Stop inside its entry. In a conversation, what people do there shows above one's editable bubble,
 //! unless their live draft shows it; an agent's work never does.
@@ -105,7 +105,7 @@ pub fn presence_words(status: Option<&PartyStatus>, now: f64) -> String {
 /// What someone is doing, in words that follow their name.
 fn doing(activity: Activity) -> &'static str {
     match activity {
-        Activity::Typing => "typing",
+        Activity::Typing => "writing",
         Activity::Recording => "recording",
         Activity::Attaching => "attaching a file",
     }
@@ -125,8 +125,8 @@ pub fn agent_state(status: Option<&PartyStatus>) -> Option<&'static str> {
     }
 }
 
-/// The words under a party's name in the sidebar, beside their tag: what they are doing (a person typing, or an agent
-/// writing through a draft), else an agent's state or a person's presence. None for an agent at rest.
+/// The words under a party's name in the sidebar, beside their tag: what they are doing (a person or an agent
+/// writing a draft), else an agent's state or a person's presence. None for an agent at rest.
 pub fn line_under_name(status: Option<&PartyStatus>, agent: bool, now: f64) -> Option<String> {
     if let Some(activity) = status.and_then(|s| s.activity) {
         let mut words = doing(activity).to_owned();
@@ -143,8 +143,8 @@ fn subagents_words(count: u32) -> String {
     if count == 1 { "1 subagent at work".to_owned() } else { format!("{count} subagents at work") }
 }
 
-/// What people are doing in a place, in words: `Amon is typing…`, `Amon and Kai are typing…`, `Ada is recording…`.
-/// Each person shows once, with what shows first (recording, then attaching, then typing).
+/// What people are doing in a place, in words: `Amon is writing…`, `Amon and Kai are writing…`, `Ada is recording…`.
+/// Each person shows once, with what shows first (recording, then attaching, then writing).
 pub fn describe(people: &[(String, Activity)]) -> Option<String> {
     let mut each: Vec<(String, Activity)> = Vec::new();
     for (name, activity) in people {
@@ -483,11 +483,11 @@ mod tests {
     fn lines_under_names() {
         // What someone does comes first, for a person or an agent writing through a draft.
         let typing = PartyStatus { activity: Some(Activity::Typing), ..PartyStatus::default() };
-        assert_eq!(line_under_name(Some(&typing), false, 0.0).as_deref(), Some("Typing…"));
+        assert_eq!(line_under_name(Some(&typing), false, 0.0).as_deref(), Some("Writing…"));
         let attaching = PartyStatus { activity: Some(Activity::Attaching), ..PartyStatus::default() };
         assert_eq!(line_under_name(Some(&attaching), false, 0.0).as_deref(), Some("Attaching a file…"));
         let drafting = PartyStatus { activity: Some(Activity::Typing), thinking: true, ..PartyStatus::default() };
-        assert_eq!(line_under_name(Some(&drafting), true, 0.0).as_deref(), Some("Typing…"));
+        assert_eq!(line_under_name(Some(&drafting), true, 0.0).as_deref(), Some("Writing…"));
         // Else a person's presence.
         let away = PartyStatus { presence: Presence::Away, ..PartyStatus::default() };
         assert_eq!(line_under_name(Some(&away), false, 0.0).as_deref(), Some("Away"));
@@ -518,10 +518,10 @@ mod tests {
     fn what_people_do_here() {
         let one = |name: &str, activity| (name.to_owned(), activity);
         assert_eq!(describe(&[]), None);
-        assert_eq!(describe(&[one("Amon", Activity::Typing)]).as_deref(), Some("Amon is typing…"));
+        assert_eq!(describe(&[one("Amon", Activity::Typing)]).as_deref(), Some("Amon is writing…"));
         assert_eq!(
             describe(&[one("Amon", Activity::Typing), one("Kai", Activity::Typing)]).as_deref(),
-            Some("Amon and Kai are typing…")
+            Some("Amon and Kai are writing…")
         );
         // Each person once, with what shows first.
         assert_eq!(
@@ -530,6 +530,6 @@ mod tests {
             Some("Amon is recording… · Kai is attaching a file…")
         );
         let many: Vec<(String, Activity)> = ["A", "B", "C", "D"].iter().map(|n| one(n, Activity::Typing)).collect();
-        assert_eq!(describe(&many).as_deref(), Some("4 people are typing…"));
+        assert_eq!(describe(&many).as_deref(), Some("4 people are writing…"));
     }
 }
