@@ -836,14 +836,13 @@
 		color: rgb(var(--faint));
 	}
 
-	/* The devices a person is on (a phone, a computer), at the end of their name's line: quiet, and quieter while they
-	 * are away. The name gives way first. */
+	/* The devices a person is on (a phone, a computer), first on the line under their name: quiet, and quieter while
+	 * they are away. The words after them give way first. */
 	.side-devices {
 		display: inline-flex;
 		flex: none;
 		align-items: center;
 		gap: 2px;
-		margin-left: auto;
 		color: rgb(var(--faint));
 	}
 

@@ -1,12 +1,13 @@
 //! The parties: everyone in the workspace, person or agent, each with a role (`admin`, `agent` or `member`) shown in a
-//! small tag. The sidebar lists everyone but oneself (one's own element, at its bottom, opens one's notes to self), each
-//! opening one's direct conversation with them (as does the + beside them, from a search). Beside each name, their tag,
-//! and for a person who is here, small marks of the devices they are on (a phone, a computer, or both) at the line's
-//! end; under it, what they are doing wherever it happens (never where): a person writing, recording or attaching a
+//! small tag. The sidebar lists everyone but oneself (one's own element, at its bottom, opens one's notes to self),
+//! each opening one's direct conversation with them (as does the + beside them, from a search). Beside each name, their
+//! tag; under it, for a person who is here, small marks of the devices they are on (a phone, a computer, or both, the
+//! phone first), then what they are doing wherever it happens (never where): a person writing, recording or attaching a
 //! file, else online, away or last seen; an agent thinking or using tools, then always a robot with how many of its
 //! subagents run. Of someone writing, the server says only to whom, as one may know it: to oneself ("Writing…"), to an
-//! agent ("Grinding…"), or anything else ("Chatting…"). For the admin, an agent at work has Stop inside its entry. In a conversation, what people do there
-//! shows above one's editable bubble, unless their live draft shows it; an agent's work never does.
+//! agent ("Grinding…"), or anything else ("Chatting…"). For the admin, an agent at work has Stop inside its entry. In a
+//! conversation, what people do there shows above one's editable bubble, unless their live draft shows it; an agent's
+//! work never does.
 
 use gloo_timers::callback::Interval;
 use polybius_protocol::{
@@ -167,8 +168,19 @@ pub fn devices_words(devices: Devices) -> Option<&'static str> {
     }
 }
 
-/// The devices a person is on, as small marks at the end of the first line of their entry: a phone, a computer, or
-/// both, dimmer while they are away. Nothing while they are offline, nor for an agent.
+/// A phone's mark.
+const PHONE_MARK: &str = "linear/smartphone";
+/// A computer's mark.
+const COMPUTER_MARK: &str = "linear/laptop";
+
+/// The marks of the devices a person is on, in the order they show: a phone first, then a computer.
+fn device_marks_of(devices: Devices) -> Vec<&'static str> {
+    let on = [(devices.phone, PHONE_MARK), (devices.computer, COMPUTER_MARK)];
+    on.into_iter().filter(|(on, _)| *on).map(|(_, mark)| mark).collect()
+}
+
+/// The devices a person is on, as small marks opening the line under their name: a phone, a computer, or both side by
+/// side, the phone first; dimmer while they are away. Nothing while they are offline, nor for an agent.
 fn device_marks(store: Store, user_id: Id) -> View {
     let shown = create_selector(move || {
         if store.user(user_id).is_none_or(|u| u.is_agent) {
@@ -185,11 +197,9 @@ fn device_marks(store: Store, user_id: Id) -> View {
             Some((devices, away)) => {
                 let words = devices_words(devices).unwrap_or_default();
                 let class = if away { "side-devices away" } else { "side-devices" };
+                let marks: Vec<View> = device_marks_of(devices).into_iter().map(|mark| icon(mark, "h-3 w-3")).collect();
                 view! {
-                    span(class=class, role="img", title=words, aria-label=words) {
-                        (if devices.phone { icon("bold/smartphone", "h-3 w-3") } else { view! {} })
-                        (if devices.computer { icon("bold/laptop-minimalistic", "h-3 w-3") } else { view! {} })
-                    }
+                    span(class=class, role="img", title=words, aria-label=words) { (marks) }
                 }
             }
             None => view! {},
@@ -328,10 +338,10 @@ fn stop_button(store: Store, targets: ReadSignal<Vec<(u64, Id, Option<Id>)>>) ->
     }
 }
 
-/// A party in the sidebar: their picture (with a dot when a person is here), their name with their role right beside it
-/// (and at the line's end, the devices a person who is here is on), and under them what they are doing (for an agent,
-/// then how many of its subagents run, always shown), a drop when their conversation with one has something new, and
-/// for the admin, Stop inside an agent's entry while it works.
+/// A party in the sidebar: their picture (with a dot when a person is here), their name with their role right beside it,
+/// and under them the devices a person who is here is on, then what they are doing (for an agent, then how many of its
+/// subagents run, always shown); a drop when their conversation with one has something new, and for the admin, Stop
+/// inside an agent's entry while it works.
 fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
     let direct = create_selector(move || direct_with(store, user_id));
     let name = create_selector(move || store.user(user_id).map(|u| u.display_name).unwrap_or_default());
@@ -357,7 +367,6 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
     };
     let picture = face(store, user_id, "h-9 w-9 text-xs");
     let tag = role_tag_of(store, user_id);
-    let devices = device_marks(store, user_id);
     let stop = if agent {
         stop_button(store, targets)
     } else {
@@ -376,13 +385,13 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
                     span(class="flex min-w-0 items-center gap-1/2") {
                         span(class="truncate") { (name.get_clone()) }
                         (tag)
-                        (devices)
                     }
                     (if !agent && line.with(Option::is_none) {
                         view! {}
                     } else {
                         view! {
                             span(class="side-line") {
+                                (device_marks(store, user_id))
                                 (match line.get_clone() {
                                     Some(text) => view! { span(class="truncate") { (text) } },
                                     None => view! {},
@@ -394,7 +403,7 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
                                     let class = if n == 0 { "side-count idle" } else { "side-count" };
                                     view! {
                                         span(class=class, title=title, aria-label=label) {
-                                            (icon("bold/bot", "h-3 w-3"))
+                                            (icon("linear/bot", "h-3 w-3"))
                                             (n.to_string())
                                         }
                                     }
@@ -581,6 +590,15 @@ mod tests {
         // Recording and attaching stay as they are, whatever is said of writing.
         let recording = PartyStatus { activity: Some(Activity::Recording), ..writes(Some(WritingTo::Others)) };
         assert_eq!(line_under_name(Some(&recording), false, 0.0).as_deref(), Some("Recording…"));
+    }
+
+    #[test]
+    fn device_marks_phone_first() {
+        let on = |phone, computer| Devices { phone, computer };
+        assert_eq!(device_marks_of(on(true, true)), ["linear/smartphone", "linear/laptop"]);
+        assert_eq!(device_marks_of(on(true, false)), ["linear/smartphone"]);
+        assert_eq!(device_marks_of(on(false, true)), ["linear/laptop"]);
+        assert!(device_marks_of(on(false, false)).is_empty());
     }
 
     #[test]
