@@ -254,6 +254,8 @@ pub fn App() -> View {
     provide_context(store);
     let terminals = crate::terminal::Terminals::new(store);
     provide_context(terminals);
+    // The voice messages' one player, above every view.
+    provide_context(crate::player::Player::new(store));
     crate::terminal::listen_for_code_buttons(store, terminals);
     crate::chat::listen_for_held(store);
     crate::notes::listen_for_note_links(store);

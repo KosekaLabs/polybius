@@ -885,6 +885,83 @@
 		z-index: 1;
 	}
 
+	/* A voice message playing from a conversation: its entry's picture dims under a stop square in the accent, fading
+	 * in and out (the veil, inside the picture's frame, under a person's presence dot), and a press on the picture stops
+	 * it without opening the conversation (a button over the picture, apart from the entry's row, before it). */
+	.voice-veil {
+		position: absolute;
+		inset: 0;
+		display: grid;
+		place-items: center;
+		border-radius: 9999px;
+		background-color: rgb(var(--bg) / 0.62);
+		color: rgb(var(--accent));
+		opacity: 0;
+		pointer-events: none;
+		transition:
+			opacity 0.2s var(--ease-out),
+			background-color 0.2s var(--ease-out),
+			color 0.2s var(--ease-out);
+	}
+
+	.voice-veil.on {
+		opacity: 1;
+	}
+
+	.voice-veil > .icon {
+		transition: transform 0.2s var(--ease-out);
+	}
+
+	.voice-stop {
+		position: absolute;
+		z-index: 1;
+		top: 0;
+		bottom: 0;
+		left: var(--space-1-2);
+		width: 2.25rem;
+		height: 2.25rem;
+		margin: auto 0;
+		border-radius: 9999px;
+		cursor: pointer;
+		/* Gone once the veil has faded out. */
+		visibility: hidden;
+		transition: visibility 0s linear 0.2s;
+	}
+
+	.voice-stop.on {
+		visibility: visible;
+		transition-delay: 0s;
+	}
+
+	.voice-stop:focus-visible {
+		outline: none;
+		box-shadow: 0 0 0 2px rgb(var(--accent) / 0.55);
+	}
+
+	@media (hover: hover) {
+		.voice-stop:hover + .side-row .voice-veil {
+			background-color: rgb(var(--bg) / 0.78);
+			color: var(--accent-strong);
+		}
+
+		.voice-stop:hover + .side-row .voice-veil > .icon {
+			transform: scale(1.15);
+		}
+	}
+
+	.voice-stop:active + .side-row .voice-veil > .icon {
+		transform: scale(0.9);
+	}
+
+	/* On a phone, a finger's target: 44 pixels, centred on the picture. */
+	@media (max-width: 767px) {
+		.voice-stop {
+			left: calc(var(--space-1-2) - 0.25rem);
+			width: 2.75rem;
+			height: 2.75rem;
+		}
+	}
+
 	/* How many subagents run, always in an agent's entry, after what it does: their number and a robot, fainter at 0. */
 	.side-count {
 		display: inline-flex;
