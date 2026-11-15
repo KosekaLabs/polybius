@@ -228,6 +228,23 @@ fn sidebar_row(store: Store, id: Id) -> View {
     }
 }
 
+/// The channels' section with no channel in it, as everyone starts (no one joins a channel by themselves: the admin
+/// makes them, and adds people to them): a short line, and for the admin a button that makes the first one.
+fn no_channel(store: Store) -> View {
+    if store.is_admin() {
+        view! {
+            div(class="space-y-1 px-1 pt-1/2 pb-1") {
+                p(class="text-xs text-faint") { "No channel yet. A channel is a project: its people, its messages and its files." }
+                button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| store.dialog.set(Some(Dialog::NewChannel))) {
+                    (icon("add-circle", "h-4 w-4")) "New channel"
+                }
+            }
+        }
+    } else {
+        view! { p(class="px-1 pt-1/2 pb-1 text-xs text-faint") { "No channel yet. The admin adds you to the ones you work in." } }
+    }
+}
+
 #[component]
 pub fn Sidebar() -> View {
     let store = use_context::<Store>();
@@ -334,11 +351,7 @@ pub fn Sidebar() -> View {
             ) {
                 Keyed(list=channels, view=move |id| sidebar_row(store, id), key=|id| *id)
             }
-            (if channels.with(Vec::is_empty) {
-                view! { p(class="px-1 py-1 text-xs text-faint") { "No channel yet: the admin makes them, and invites you in." } }
-            } else {
-                view! {}
-            })
+            (if channels.with(Vec::is_empty) { no_channel(store) } else { view! {} })
             (crate::parties::parties_section(store))
         }
         div(class="pane-blur upper", data-blur="to top", aria-hidden="true")

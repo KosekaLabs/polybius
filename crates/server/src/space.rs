@@ -1,5 +1,5 @@
-//! The space everyone here belongs to: its name and its icon, which the admin sets, its first channel, the branch its
-//! new repositories start on (`default_branch`, see `repos::default_branch`), and whether the agent reads only the
+//! The space everyone here belongs to: its name and its icon, which the admin sets, the branch its new repositories
+//! start on (`default_branch`, see `repos::default_branch`), and whether the agent reads only the
 //! channels of the person asking (`agent_reads_own_channels`). Its icon is
 //! kept beside the profile pictures (`avatars/workspace` in the data folder), its version in the `space_icon` setting;
 //! without one, the app shows Polybius's own. Polybius ships its own fonts (Geist, and Geist Mono for code); a
@@ -7,7 +7,7 @@
 //! files in its data folder's `fonts/`, all unused.
 
 use axum::{Json, body::Body, extract::State, response::Response};
-use polybius_protocol::{EditSpace, Event, Id, Space};
+use polybius_protocol::{EditSpace, Event, Space};
 
 use crate::{
     AppState,
@@ -42,11 +42,10 @@ pub async fn space(db: &Db) -> ApiResult<Space> {
             .and_then(|n| clean_name(&n, 64, "A workspace's name").ok())
             .unwrap_or_else(|| DEFAULT_NAME.to_owned()),
     };
-    let home_channel = setting(db, crate::auth::HOME_CHANNEL).await?.and_then(|v| v.parse::<Id>().ok());
     let icon = setting(db, ICON_SETTING).await?.and_then(|v| v.parse::<i64>().ok());
     let default_branch = crate::repos::default_branch(db).await;
     let agent_reads_own_channels = agent_reads_own(db).await;
-    Ok(Space { name, home_channel, icon, default_branch, agent_reads_own_channels })
+    Ok(Space { name, icon, default_branch, agent_reads_own_channels })
 }
 
 /// The setting that says whether the agent reads only the channels of the person asking (`1`) or every channel (`0`).

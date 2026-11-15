@@ -58,7 +58,7 @@ cd crates/web && trunk build --release && cd ../..          # Builds the interfa
 cargo run --release -p polybius-server                      # Runs the server on http://127.0.0.1:3500, serving the interface.
 ```
 
-At its first start the server prints an invite link: whoever opens it creates the first account, the workspace's admin, who then invites the others from the settings (and names the workspace there). There is always strictly one admin: the database holds to it, and `polybius admin transfer USERNAME` hands the role to another member. The program is also the workspace's command line, for a server reached over SSH (`polybius help` lists it all):
+At its first start the server prints an invite link: whoever opens it creates the first account, the workspace's admin, who then invites the others from the settings (and names the workspace there). A new account joins no channel, the admin's included: the admin makes the channels and adds people to them, and everyone starts with their conversation with the agent. There is always strictly one admin: the database holds to it, and `polybius admin transfer USERNAME` hands the role to another member. The program is also the workspace's command line, for a server reached over SSH (`polybius help` lists it all):
 
 ```sh
 polybius                                  # Runs the server (as `polybius serve` does).
