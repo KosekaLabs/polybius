@@ -1670,6 +1670,113 @@
 		animation-delay: 0.4s;
 	}
 
+	/* A menu (menu.rs): a pill showing the choice and a chevron, opening a list of glass over everything. */
+	.menu-pill {
+		display: inline-flex;
+		align-items: center;
+		gap: var(--space-1-2);
+		max-width: 16rem;
+		height: 2.25rem;
+		padding: 0 var(--space) 0 var(--space);
+		border-radius: 9999px;
+		color: rgb(var(--text));
+		font-size: 0.8125rem;
+		font-weight: 500;
+		transition:
+			background-color var(--fast) var(--ease),
+			box-shadow var(--fast) var(--ease),
+			transform var(--fast) var(--ease);
+	}
+
+	.menu-pill:hover,
+	.menu-pill[aria-expanded="true"] {
+		background-color: color-mix(in srgb, rgb(var(--surface)) 78%, transparent);
+	}
+
+	.menu-pill:active {
+		transform: scale(0.98);
+	}
+
+	.menu-chevron {
+		display: inline-grid;
+		flex: none;
+		place-items: center;
+		color: rgb(var(--muted));
+		transition: transform var(--mid) var(--ease);
+	}
+
+	.menu-chevron.open {
+		transform: rotate(180deg);
+	}
+
+	/* What catches a click outside an open menu (and closes it). */
+	.menu-veil {
+		position: fixed;
+		inset: 0;
+		z-index: 89;
+	}
+
+	.menu-list {
+		position: fixed;
+		z-index: 90;
+		overflow-y: auto;
+		overscroll-behavior: contain;
+		padding: var(--space-1-2);
+		/* (Concentric with the pills inside it.) */
+		border-radius: calc(18px + var(--space-1-2));
+		outline: none;
+		transform-origin: top center;
+		animation: menu-in var(--mid) var(--ease-out) both;
+	}
+
+	.menu-list.up {
+		--menu-shift: 4px;
+		transform-origin: bottom center;
+	}
+
+	.menu-list.closing {
+		pointer-events: none;
+		animation: menu-out var(--fast) var(--ease-soft) both;
+	}
+
+	.menu-heading {
+		padding: var(--space-1-2) var(--space) var(--space-1-3);
+		color: rgb(var(--faint));
+		font-size: 0.6875rem;
+		font-weight: 600;
+		letter-spacing: 0.06em;
+		text-transform: uppercase;
+	}
+
+	.menu-option {
+		display: flex;
+		align-items: center;
+		gap: var(--space-1-2);
+		min-height: 2.25rem;
+		padding: 0 var(--space) 0 var(--space-1-2);
+		border-radius: 9999px;
+		color: rgb(var(--text));
+		font-size: 0.875rem;
+		white-space: nowrap;
+		cursor: default;
+		transition: background-color var(--fast) var(--ease);
+	}
+
+	.menu-option.active {
+		background-color: var(--hover);
+	}
+
+	.menu-option[aria-selected="true"] {
+		font-weight: 500;
+	}
+
+	.menu-check {
+		display: inline-grid;
+		flex: none;
+		place-items: center;
+		color: rgb(var(--accent));
+	}
+
 	/* A tooltip (tips.js): a small pill of glass saying what the control under the mouse, or at the keyboard's focus,
 	   does. It fades in a little after the pointer comes to rest, above the control or below it, inside the window. */
 	.tooltip {
@@ -1753,30 +1860,6 @@
 		color: rgb(var(--text));
 		font-size: 0.8125rem;
 		font-weight: 500;
-	}
-
-	.ref-picker select {
-		flex: 1 1 0%;
-		min-width: 0;
-		-webkit-appearance: none;
-		appearance: none;
-		background: transparent;
-		color: inherit;
-		font: inherit;
-		text-overflow: ellipsis;
-		cursor: pointer;
-	}
-
-	.ref-picker select:focus,
-	.ref-picker select:focus-visible {
-		outline: none;
-	}
-
-	.ref-picker:has(select:focus-visible) {
-		box-shadow:
-			0 0 0 1px var(--glass-edge),
-			var(--glass-light),
-			var(--glass-lift);
 	}
 
 	.code-command {
@@ -3147,6 +3230,21 @@
 	from {
 		transform: translateY(var(--spawn-shift, 6px)) scale(0.98);
 		box-shadow: none;
+	}
+}
+
+/* A menu's list unfolds from its pill, and folds back into it. */
+@keyframes menu-in {
+	from {
+		opacity: 0;
+		transform: translateY(var(--menu-shift, -4px)) scale(0.97);
+	}
+}
+
+@keyframes menu-out {
+	to {
+		opacity: 0;
+		transform: translateY(var(--menu-shift, -4px)) scale(0.97);
 	}
 }
 

@@ -19,6 +19,7 @@ use crate::{
     api,
     highlight::{self, Lang},
     markdown,
+    menu::{Choice, Look},
     store::{CodeView, Pane, Store},
     time,
     ui::icon,
@@ -184,13 +185,6 @@ pub(crate) fn hosts_code(store: Store) -> bool {
         .and_then(|id| store.channel(id))
         .and_then(|c| c.repository)
         .is_some_and(|r| r.kind == RepositoryKind::Hosted)
-}
-
-pub(crate) fn select_value(e: &web_sys::Event) -> String {
-    e.target()
-        .and_then(|t| js_sys::Reflect::get(&t, &JsValue::from_str("value")).ok())
-        .and_then(|v| v.as_string())
-        .unwrap_or_default()
 }
 
 /// Follows a link clicked in a repository's document: one to a file or a folder of the repository opens it here,
@@ -454,10 +448,6 @@ fn browser(store: Store, channel: Id, info: Signal<Load<RepositoryView>>) -> Vie
         let rev = rev.get_clone();
         refs.with(|(_, branches, tags)| branches.iter().chain(tags).find(|(n, _)| *n == rev).map(|(_, c)| c.clone()))
     });
-    let is_tag = create_selector(move || {
-        let rev = rev.get_clone();
-        refs.with(|(_, _, tags)| tags.iter().any(|(n, _)| *n == rev))
-    });
     // Files are changed from here only on a branch (a tag stays where it is).
     let is_branch = create_selector(move || {
         let rev = rev.get_clone();
@@ -472,42 +462,43 @@ fn browser(store: Store, channel: Id, info: Signal<Load<RepositoryView>>) -> Vie
     });
 
     let picker = move || {
-        let shown = rev.get_clone();
         // Read out first: no view is made while a signal is being read.
         let (branches, tags) = refs.with(|(_, branches, tags)| (branches.clone(), tags.clone()));
-        {
-            let option = |name: &String| {
-                let (value, label, selected) = (name.clone(), name.clone(), *name == shown);
-                view! { option(value=value, selected=selected) { (label) } }
-            };
-            let branch_options = branches.iter().map(|(n, _)| option(n)).collect::<Vec<_>>();
-            let tag_options = tags.iter().map(|(n, _)| option(n)).collect::<Vec<_>>();
-            let tag_group = if tag_options.is_empty() {
-                view! {}
-            } else {
-                view! { optgroup(label="Tags") { (tag_options) } }
-            };
-            view! {
-                select(
-                    aria-label="Branch or tag",
-                    on:change=move |e| {
-                        store.code_rev.set(Some(select_value(&e)));
-                        match store.code.get_clone_untracked() {
-                            CodeView::Commit { .. } => store.code.set(CodeView::History),
-                            // A file being changed stays a draft on its branch; the other branch opens at the same folder.
-                            CodeView::Edit { folder, path, .. } => {
-                                let folder = path.as_deref().map_or(folder, crate::edit::parent);
-                                store.code.set(CodeView::Files { path: folder });
-                            }
-                            _ => {}
-                        }
-                    },
-                ) {
-                    optgroup(label="Branches") { (branch_options) }
-                    (tag_group)
+        // Headings only when there are both.
+        let both = !branches.is_empty() && !tags.is_empty();
+        let mut choices: Vec<Choice<String>> = branches
+            .into_iter()
+            .map(|(name, _)| {
+                let choice = Choice::new(name.clone(), name).with_icon("git-branch");
+                if both { choice.under("Branches") } else { choice }
+            })
+            .collect();
+        choices.extend(tags.into_iter().map(|(name, _)| {
+            let choice = Choice::new(name.clone(), name).with_icon("tag");
+            if both { choice.under("Tags") } else { choice }
+        }));
+        crate::menu::menu(
+            choices,
+            move || Some(rev.get_clone()),
+            move |picked| {
+                store.code_rev.set(Some(picked));
+                match store.code.get_clone_untracked() {
+                    CodeView::Commit { .. } => store.code.set(CodeView::History),
+                    // A file being changed stays a draft on its branch; the other branch opens at the same folder.
+                    CodeView::Edit { folder, path, .. } => {
+                        let folder = path.as_deref().map_or(folder, crate::edit::parent);
+                        store.code.set(CodeView::Files { path: folder });
+                    }
+                    _ => {}
                 }
-            }
-        }
+            },
+            Look {
+                name: "Branch or tag",
+                icon: Some("git-branch"),
+                placeholder: "No branches yet",
+                class: "min-w-0 flex-1 sm:flex-none",
+            },
+        )
     };
     // A commit opened from a pull request belongs to the pull requests; any other, to the history.
     let from_pull = move || store.code_return.with(|r| matches!(r, Some(CodeView::Pull { .. })));
@@ -562,11 +553,7 @@ fn browser(store: Store, channel: Id, info: Signal<Load<RepositoryView>>) -> Vie
     // What is shown scrolls under the toolbar, through its blur.
     view! {
         div(class="code-toolbar pane-bar top flex items-center gap-1 p-1 sm:px-2", data-size-var="--bar-top") {
-            label(class="ref-picker glass-chip min-w-0 flex-1 sm:flex-none") {
-                (if is_tag.get() { icon("tag", "h-4 w-4 shrink-0") } else { icon("git-branch", "h-4 w-4 shrink-0") })
-                (picker())
-                (icon("alt-arrow-down", "h-3.5 w-3.5 shrink-0 opacity-60"))
-            }
+            (picker())
             div(class="segmented glass-chip shrink-0") {
                 button(r#type="button", class="segment", aria-label="Files", aria-pressed=move || (!in_history() && !in_pulls()).to_string(), on:click=move |_| store.code.set(CodeView::Files { path: String::new() })) {
                     (icon("folder", "h-4 w-4")) span(class="code-label") { "Files" }
