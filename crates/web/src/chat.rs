@@ -630,8 +630,8 @@ fn message_view(
                 } else {
                     view! { div(class="message-body break-words text-[15px] leading-relaxed text-text", dangerously_set_inner_html=html, on:click=crate::notes::follow_link) }
                 };
-                let edited_view = if edited { view! { span(class="text-xs text-faint") { "(edited)" } } } else { view! {} };
-                view! { div { (body_view) (edited_view) } }
+                let edited_view = if edited { view! { span(class="msg-edited text-xs text-faint") { "(edited)" } } } else { view! {} };
+                view! { div(class="msg-text") { (body_view) (edited_view) } }
             })
         },
     };
@@ -655,8 +655,9 @@ fn message_view(
         view! {}
     };
 
-    // (Its inset and the space between its blocks are the message's own: `.msg`, `.msg-blocks`.)
-    let base = if with_header { "msg group mt-1" } else { "msg group" };
+    // (Its inset and the space between its blocks are the message's own: `.msg`, `.msg-blocks`; a message following
+    // another in its group sits close to it, `.msg-follow`.)
+    let base = if with_header { "msg group mt-1" } else { "msg msg-follow group" };
     let class = move || match (held.get(), pressing.get()) {
         (true, _) => format!("{base} msg-held"),
         (false, true) => format!("{base} msg-pressing"),

@@ -1455,6 +1455,30 @@
 		margin-top: 0;
 	}
 
+	/* A group's messages sit close. Where two meet, each keeps only --msg-join from the other when what meets there
+	   is words: the first (or last) block of the message is its text, starting (or ending) with a paragraph, a list
+	   or a heading, or the mark that it was edited. Anything else there (a file, a picture, a voice message, a card,
+	   a quote, a code block, a table, the replies, who read it) keeps the whole inset, so nothing touches the edge of
+	   the message's hover; so does a paragraph or a list there that holds a file or a picture. The first message of
+	   a group keeps the inset above, the last below, as does every message on its sides. */
+	.msg-follow:has(.msg-blocks > .msg-text:first-child > .message-body:first-child > :first-child:is(p, ul, ol, h1, h2, h3, h4, h5, h6)),
+	.msg-follow:has(.msg-blocks > .msg-text:first-child > .msg-edited:first-child) {
+		padding-top: var(--msg-join);
+	}
+
+	.msg:has(+ .msg-follow):has(.msg-blocks > .msg-text:last-child > .message-body:last-child > :last-child:is(p, ul, ol, h1, h2, h3, h4, h5, h6)),
+	.msg:has(+ .msg-follow):has(.msg-blocks > .msg-text:last-child > .msg-edited) {
+		padding-bottom: var(--msg-join);
+	}
+
+	.msg-follow:has(.msg-blocks > .msg-text:first-child > .message-body:first-child > :first-child :is(.file-chip, img)) {
+		padding-top: var(--msg-inset);
+	}
+
+	.msg:has(+ .msg-follow):has(.msg-blocks > .msg-text:last-child > .message-body:last-child > :last-child :is(.file-chip, img)) {
+		padding-bottom: var(--msg-inset);
+	}
+
 	.msg.msg-held {
 		background-color: var(--hover);
 	}
