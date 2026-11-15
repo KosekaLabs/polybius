@@ -220,6 +220,30 @@ pub struct EditProfile {
     pub live_drafts: Option<bool>,
 }
 
+/// What `PATCH /api/parties/{id}` takes (the admin, for an agent): the name shown, changed only if given.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EditParty {
+    #[serde(default)]
+    pub display_name: Option<String>,
+}
+
+/// A channel as a list names it: its id, its name and its icon.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelName {
+    pub id: Id,
+    pub name: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+}
+
+/// The channels a party is in (not the direct conversations), as the admin sees them in the settings
+/// (`GET /api/parties`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartyChannels {
+    pub party: Id,
+    pub channels: Vec<ChannelName>,
+}
+
 /// What `POST /api/me/password` takes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChangePassword {
