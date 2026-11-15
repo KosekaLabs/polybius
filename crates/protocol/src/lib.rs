@@ -16,21 +16,27 @@ pub enum Theme {
     #[default]
     Mono,
     Clay,
-    Heather,
+    Honey,
+    Sage,
     Tide,
+    Heather,
+    Rose,
 }
 
 impl Theme {
-    /// Every theme, in the order the settings show them.
-    pub const ALL: [Theme; 4] = [Theme::Mono, Theme::Clay, Theme::Heather, Theme::Tide];
+    /// Every theme, in the order the settings show them: Mono, then the others around the colour wheel.
+    pub const ALL: [Theme; 7] = [Theme::Mono, Theme::Clay, Theme::Honey, Theme::Sage, Theme::Tide, Theme::Heather, Theme::Rose];
 
     /// The name used in the `data-theme` attribute and in the settings.
     pub fn id(self) -> &'static str {
         match self {
             Theme::Mono => "mono",
             Theme::Clay => "clay",
-            Theme::Heather => "heather",
+            Theme::Honey => "honey",
+            Theme::Sage => "sage",
             Theme::Tide => "tide",
+            Theme::Heather => "heather",
+            Theme::Rose => "rose",
         }
     }
 }

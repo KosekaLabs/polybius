@@ -130,3 +130,106 @@ pub fn register_service_worker() {
         let _ = window.navigator().service_worker().register("/sw.js");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    const THEMES_CSS: &str = include_str!("../themes.css");
+
+    /// The tokens each `:root` block of themes.css sets, by its selector (comments left out).
+    fn blocks() -> BTreeMap<String, BTreeMap<String, String>> {
+        let mut css = String::new();
+        let mut rest = THEMES_CSS;
+        while let Some(start) = rest.find("/*") {
+            css.push_str(&rest[..start]);
+            rest = rest[start..].find("*/").map_or("", |end| &rest[start + end + 2..]);
+        }
+        css.push_str(rest);
+        let mut blocks = BTreeMap::new();
+        for chunk in css.split('}') {
+            let Some((selector, body)) = chunk.split_once('{') else { continue };
+            let selector = selector.split_whitespace().collect::<Vec<_>>().join(" ");
+            let tokens = body
+                .split(';')
+                .filter_map(|d| d.split_once(':'))
+                .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+                .filter(|(k, _)| k.starts_with("--"))
+                .collect::<BTreeMap<_, _>>();
+            blocks.entry(selector).or_insert_with(BTreeMap::new).extend(tokens);
+        }
+        blocks
+    }
+
+    /// A palette's tokens in a mode: Mono's are the bare `:root`'s, in light.
+    fn palette(blocks: &BTreeMap<String, BTreeMap<String, String>>, theme: Theme, dark: bool) -> BTreeMap<String, String> {
+        let selector = match (theme, dark) {
+            (Theme::Mono, false) => ":root".to_owned(),
+            (t, false) => format!(":root[data-theme=\"{}\"]", t.id()),
+            (t, true) => format!(":root[data-theme=\"{}\"][data-mode=\"dark\"]", t.id()),
+        };
+        blocks.get(&selector).cloned().unwrap_or_default()
+    }
+
+    /// A bare "r g b" token as a colour.
+    fn rgb(value: &str) -> [f64; 3] {
+        let parts: Vec<f64> = value.split_whitespace().map(|p| p.parse().unwrap()).collect();
+        [parts[0], parts[1], parts[2]]
+    }
+
+    /// WCAG's contrast ratio between two colours.
+    fn contrast(a: [f64; 3], b: [f64; 3]) -> f64 {
+        let luminance = |c: [f64; 3]| {
+            let f = |x: f64| {
+                let x = x / 255.0;
+                if x <= 0.039_28 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2])
+        };
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn every_theme_sets_every_token_in_both_modes() {
+        let blocks = blocks();
+        // Mono's dark block sets every colour of a palette, and nothing else.
+        let wanted = palette(&blocks, Theme::Mono, true);
+        for token in ["--bg", "--accent", "--accent-soft", "--record", "--ready", "--wash-d", "--code-meta"] {
+            assert!(wanted.contains_key(token), "Mono's dark palette lacks {token}");
+        }
+        for theme in Theme::ALL {
+            for dark in [false, true] {
+                let tokens = palette(&blocks, theme, dark);
+                for token in wanted.keys() {
+                    assert!(tokens.contains_key(token), "{} (dark: {dark}) lacks {token}", theme.id());
+                }
+            }
+            // Its ball in the settings, in both modes.
+            let ball = format!(".swatch[data-palette=\"{}\"]", theme.id());
+            assert!(blocks.contains_key(&ball), "no ball for {}", theme.id());
+            assert!(blocks.contains_key(&format!(":root[data-mode=\"dark\"] {ball}")), "no dark ball for {}", theme.id());
+        }
+    }
+
+    #[test]
+    fn the_accent_stands_out_on_every_theme() {
+        // WCAG AA for a part of the interface (the unread ring, a chosen ball): 3:1 against the background and the
+        // surface, in every theme and mode.
+        let blocks = blocks();
+        for theme in Theme::ALL {
+            for dark in [false, true] {
+                let mut tokens = palette(&blocks, Theme::Mono, false);
+                if dark || theme != Theme::Mono {
+                    tokens.extend(palette(&blocks, theme, dark));
+                }
+                let accent = rgb(&tokens["--accent"]);
+                for ground in ["--bg", "--surface"] {
+                    let ratio = contrast(accent, rgb(&tokens[ground]));
+                    assert!(ratio >= 3.0, "{} (dark: {dark}): accent on {ground} is {ratio:.2}", theme.id());
+                }
+            }
+        }
+    }
+}

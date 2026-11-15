@@ -20,8 +20,11 @@ fn theme_name(theme: Theme) -> &'static str {
     match theme {
         Theme::Mono => "Mono",
         Theme::Clay => "Clay",
-        Theme::Heather => "Heather",
+        Theme::Honey => "Honey",
+        Theme::Sage => "Sage",
         Theme::Tide => "Tide",
+        Theme::Heather => "Heather",
+        Theme::Rose => "Rose",
     }
 }
 

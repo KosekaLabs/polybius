@@ -1114,6 +1114,21 @@
 		animation-delay: -10s;
 	}
 
+	.swatch:nth-child(5) > .ball > *,
+	:nth-child(5) > .swatch > .ball > * {
+		animation-delay: -2s;
+	}
+
+	.swatch:nth-child(6) > .ball > *,
+	:nth-child(6) > .swatch > .ball > * {
+		animation-delay: -5.5s;
+	}
+
+	.swatch:nth-child(7) > .ball > *,
+	:nth-child(7) > .swatch > .ball > * {
+		animation-delay: -8.5s;
+	}
+
 	/* ---------------------------------------------------------------------------------------------------------------
 	 * Messages, and Markdown as it reads once sent.
 	 * ------------------------------------------------------------------------------------------------------------- */
