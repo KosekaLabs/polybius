@@ -256,19 +256,23 @@
 		transition: opacity var(--slow) var(--ease);
 	}
 
+	/* The main area, between the sidebar and the thread. How far it stands from the window's edges (--reach-left and
+	   --reach-right) is kept apart, so the blurs of the views in it can reach past it to the window's edges (.menu-blur). */
 	.main-area {
+		--reach-left: calc(272px + var(--space-2) + env(safe-area-inset-left, 0px));
+		--reach-right: 0px;
 		position: absolute;
 		top: 0;
 		bottom: 0;
-		right: 0;
-		left: calc(272px + var(--space-2) + env(safe-area-inset-left, 0px));
+		right: var(--reach-right);
+		left: var(--reach-left);
 		transition:
 			right 0.42s var(--ease-out),
 			left 0.42s var(--ease-out);
 	}
 
 	.main-area.with-thread {
-		right: calc(384px + var(--space-2));
+		--reach-right: calc(384px + var(--space-2));
 	}
 
 	.thread-pane {
@@ -286,7 +290,7 @@
 
 	@media (max-width: 1099px) {
 		.main-area.with-thread {
-			right: 0;
+			--reach-right: 0px;
 		}
 
 		.thread-pane {
@@ -314,7 +318,7 @@
 		}
 
 		.app-root.sidebar-retracted .main-area {
-			left: 0;
+			--reach-left: 0px;
 		}
 
 		/* Panes side by side (Files, a note, the code): the main area already starts one gap from the sidebar, so
@@ -360,8 +364,8 @@
 		}
 
 		.main-area {
-			left: 0;
-			right: 0;
+			--reach-left: 0px;
+			--reach-right: 0px;
 		}
 
 		.thread-pane {
@@ -432,12 +436,18 @@
 		animation: disappear var(--despawn) var(--ease-soft) forwards;
 	}
 
-	/* The blurs a conversation's messages pass under: below the header, and behind the composer (blur.js paints them). */
+	/* The blurs a conversation's messages pass under: below the header, and behind the composer (blur.js paints them).
+	   They reach past the main area, under the sidebar and the thread, to the window's edges: their tint and
+	   saturation, ending at the main area's edge, drew a line in the gap beside the sidebar (over its shadow, down to
+	   the window's bottom). They follow the main area as it widens or narrows, in step with it. */
 	.menu-blur {
 		position: absolute;
-		left: 0;
-		right: 0;
+		left: calc(-1 * var(--reach-left, 0px));
+		right: calc(-1 * var(--reach-right, 0px));
 		pointer-events: none;
+		transition:
+			left 0.42s var(--ease-out),
+			right 0.42s var(--ease-out);
 	}
 
 	.menu-blur.upper {
