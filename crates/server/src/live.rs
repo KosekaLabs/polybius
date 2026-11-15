@@ -1,6 +1,7 @@
 //! Live events: every change is broadcast inside the server, and each signed-in client's WebSocket (`GET /api/live`)
 //! forwards the events meant for its person. A client that falls too far behind is disconnected; it reconnects and
 //! reloads what it shows. A connection whose session ended (signed out, expired) closes within a minute. A client says
+//! as it connects whether it is on a phone or a computer (`?device=phone`; a computer if it says nothing), and it says
 //! whether its page is in front of its person (`visible` or `hidden`), so notifications go only to those who would not
 //! see the message otherwise, and when its person uses it (`active`) or starts or stops doing something in a
 //! conversation (an `ActivitySignal`), for who is here and what they are doing (`presence.rs`). It also sends what its
@@ -17,13 +18,13 @@ use std::{
 
 use axum::{
     extract::{
-        State, WebSocketUpgrade,
+        Query, State, WebSocketUpgrade,
         ws::{Message as WsMessage, WebSocket},
     },
     response::Response,
 };
 use futures_util::{SinkExt, StreamExt};
-use polybius_protocol::{ActivitySignal, DraftSignal, Event, Id, PlaceActivity};
+use polybius_protocol::{ActivitySignal, Device, DraftSignal, Event, Id, PlaceActivity};
 use tokio::sync::broadcast;
 
 use crate::{
@@ -107,23 +108,39 @@ impl Live {
     }
 }
 
+/// What a client says as it opens its live connection: the kind of device it is on (`phone` or `computer`).
+#[derive(serde::Deserialize)]
+pub struct Opening {
+    #[serde(default)]
+    device: Option<String>,
+}
+
 /// `GET /api/live`: the WebSocket that carries the signed-in person's events.
 pub async fn connect(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
+    Query(opening): Query<Opening>,
     headers: axum::http::HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
     let events = state.live.tx.subscribe();
     let session = crate::auth::session_hash(&headers).unwrap_or_default();
-    ws.on_upgrade(move |socket| forward(socket, events, me.id, state, session))
+    let device = Device::named(opening.device.as_deref());
+    ws.on_upgrade(move |socket| forward(socket, events, me.id, device, state, session))
 }
 
-async fn forward(socket: WebSocket, mut events: broadcast::Receiver<Envelope>, me: Id, state: AppState, session: String) {
+async fn forward(
+    socket: WebSocket,
+    mut events: broadcast::Receiver<Envelope>,
+    me: Id,
+    device: Device,
+    state: AppState,
+    session: String,
+) {
     let (mut outgoing, mut incoming) = socket.split();
     // A page that just connected is in front of its person until it says otherwise.
     let connection = state.live.next_connection.fetch_add(1, Ordering::Relaxed);
-    let joined = state.live.track(|tracker| tracker.connect(connection, me, crate::db::now()));
+    let joined = state.live.track(|tracker| tracker.connect(connection, me, device, crate::db::now()));
     crate::presence::tell(&state, joined).await;
     let mut members: HashMap<Id, (Instant, Arc<[Id]>)> = HashMap::new();
     let mut check = tokio::time::interval(std::time::Duration::from_secs(60));

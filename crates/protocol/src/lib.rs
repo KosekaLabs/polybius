@@ -116,6 +116,51 @@ pub enum Presence {
     Offline,
 }
 
+/// The kind of device a live connection is open on: a phone (a tablet counts as one) or a computer. A client says which
+/// as it connects (`/api/live?device=phone`); one that says nothing is taken for a computer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Device {
+    Phone,
+    #[default]
+    Computer,
+}
+
+impl Device {
+    /// The device's name, as a client says it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Device::Phone => "phone",
+            Device::Computer => "computer",
+        }
+    }
+
+    /// The device a client says it is on (a computer, unless it says `phone`).
+    pub fn named(name: Option<&str>) -> Self {
+        if name == Some("phone") { Device::Phone } else { Device::Computer }
+    }
+}
+
+/// The kinds of device a person is on: while they are online, those they used in the last five minutes; while they are
+/// away, those Polybius is open on; none while they are offline, nor for an agent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Devices {
+    #[serde(default)]
+    pub phone: bool,
+    #[serde(default)]
+    pub computer: bool,
+}
+
+impl Devices {
+    /// Adds a device of this kind.
+    pub fn add(&mut self, device: Device) {
+        match device {
+            Device::Phone => self.phone = true,
+            Device::Computer => self.computer = true,
+        }
+    }
+}
+
 /// What a person is doing in a conversation: writing a message, recording a voice message, or sending a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -125,9 +170,9 @@ pub enum Activity {
     Recording,
 }
 
-/// A party as everyone sees them, wherever they are: whether they are here (and when they were last), what they are
-/// doing now (never where), and for an agent, whether a turn of its runs, whether a tool use of its own is under way in
-/// it, and how many of its subagents run.
+/// A party as everyone sees them, wherever they are: whether they are here (and when they were last, and on which kinds
+/// of device), what they are doing now (never where), and for an agent, whether a turn of its runs, whether a tool use
+/// of its own is under way in it, and how many of its subagents run.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartyStatus {
     pub user_id: Id,
@@ -143,6 +188,8 @@ pub struct PartyStatus {
     pub tools: bool,
     #[serde(default)]
     pub subagents: u32,
+    #[serde(default)]
+    pub devices: Devices,
 }
 
 /// What a person is doing in a conversation (or a thread in it), as the others there see it.
