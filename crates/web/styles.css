@@ -262,7 +262,9 @@
 		bottom: 0;
 		right: 0;
 		left: calc(272px + var(--space-2) + env(safe-area-inset-left, 0px));
-		transition: right 0.42s var(--ease-out);
+		transition:
+			right 0.42s var(--ease-out),
+			left 0.42s var(--ease-out);
 	}
 
 	.main-area.with-thread {
@@ -295,6 +297,24 @@
 	@media (min-width: 1100px) {
 		.thread-backdrop {
 			display: none;
+		}
+	}
+
+	/* On a computer, the sidebar retracted: it slides away as on a phone, and the main area takes its room. */
+	@media (min-width: 768px) {
+		.sidebar-pane.retracted {
+			transform: translateX(calc(-100% - var(--space-2) - env(safe-area-inset-left, 0px)));
+			box-shadow: none;
+			pointer-events: none;
+		}
+
+		.sidebar-pane.retracted::before,
+		.sidebar-pane.retracted > * {
+			opacity: 0;
+		}
+
+		.app-root.sidebar-retracted .main-area {
+			left: 0;
 		}
 	}
 
@@ -691,8 +711,9 @@
 		padding-bottom: var(--space-1-2);
 	}
 
-	/* A section's +, centred on the axis. */
-	.side-add {
+	/* What ends a line of the sidebar on the right (a section's +, the header's buttons), centred on the axis. */
+	.side-add,
+	.side-end {
 		margin-right: calc(var(--side-axis) - 1.125rem);
 	}
 
@@ -777,6 +798,7 @@
 	/* On a phone, every target of the sidebar is at least 44 pixels across. */
 	@media (max-width: 767px) {
 		.side-add,
+		.side-end,
 		.side-action {
 			width: 2.75rem;
 			height: 2.75rem;
@@ -786,7 +808,8 @@
 			right: calc(var(--side-axis) - 1.375rem);
 		}
 
-		.side-add {
+		.side-add,
+		.side-end {
 			margin-right: calc(var(--side-axis) - 1.375rem);
 		}
 
@@ -2495,6 +2518,12 @@
 
 	.app-root.terminal-docked .main-area {
 		bottom: calc(var(--terminal-height, 320px) + var(--space) + var(--safe-bottom));
+	}
+
+	@media (min-width: 768px) {
+		.app-root.sidebar-retracted .terminal-panel {
+			left: calc(var(--space) + env(safe-area-inset-left, 0px));
+		}
 	}
 
 	.app-root.terminal-docked .thread-pane {

@@ -73,6 +73,23 @@ pub fn tab_title(space: &str, place: Option<&str>, unread: usize) -> String {
     if unread > 0 { format!("({unread}) {base}") } else { base }
 }
 
+/// The button that brings the sidebar back, at the start of a main pane's header: always on a phone, on a computer
+/// while the sidebar is retracted. A drop on it when a conversation has something new.
+pub fn menu_button(store: Store) -> View {
+    view! {
+        button(
+            r#type="button",
+            class=move || if store.sidebar_retracted.get() { "btn btn-icon btn-glass relative" } else { "btn btn-icon btn-glass relative md:hidden" },
+            aria-label="Open the menu",
+            title="Open the menu",
+            on:click=move |_| store.show_sidebar(),
+        ) {
+            (icon("hamburger-menu", "h-5 w-5"))
+            (if store.unread.with(|u| !u.is_empty()) { view! { span(class="dot absolute top-1/3 right-1/3") } } else { view! {} })
+        }
+    }
+}
+
 #[component]
 pub fn App() -> View {
     appearance::follow_system();
@@ -93,6 +110,7 @@ pub fn App() -> View {
     let phase = create_selector(move || store.phase.get());
     let screen = create_selector(move || store.screen.get());
     let sidebar_open = create_selector(move || store.sidebar_open.get());
+    let retracted = create_selector(move || store.sidebar_retracted.get());
     let title = create_selector(move || {
         let space = store.space.with(|s| s.name.clone());
         let place = match store.screen.get() {
@@ -136,14 +154,22 @@ pub fn App() -> View {
             },
             Phase::SignedOut => view! { Welcome() },
             Phase::Ready => view! {
-                div(class=move || if docked.get() { "app-root terminal-docked" } else { "app-root" }) {
+                div(class=move || {
+                    let docked = if docked.get() { " terminal-docked" } else { "" };
+                    let retracted = if retracted.get() { " sidebar-retracted" } else { "" };
+                    format!("app-root{docked}{retracted}")
+                }) {
                     // On a phone the sidebar slides in over the conversation, over a blur; from md up it stays.
                     (if sidebar_open.get() {
                         view! { div(class="backdrop z-[39] md:hidden", on:click=move |_| store.sidebar_open.set(false)) }
                     } else {
                         view! {}
                     })
-                    aside(class=move || if sidebar_open.get() { "sidebar-pane glass pane layered" } else { "sidebar-pane glass pane layered closed" }) {
+                    aside(class=move || {
+                        let open = if sidebar_open.get() { "" } else { " closed" };
+                        let retracted = if retracted.get() { " retracted" } else { "" };
+                        format!("sidebar-pane glass pane layered{open}{retracted}")
+                    }) {
                         Sidebar()
                     }
                     main(class=move || if thread_open.get() { "main-area with-thread" } else { "main-area" }) {

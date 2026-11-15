@@ -20,6 +20,8 @@ use crate::api;
 
 const LAST_CHANNEL_KEY: &str = "polybius-channel";
 const SEEN_KEY: &str = "polybius-seen";
+/// Whether the sidebar is retracted on a computer, kept on this device.
+const RETRACTED_KEY: &str = "polybius-sidebar-retracted";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -188,6 +190,8 @@ pub struct Store {
     pub notice: Signal<Option<String>>,
     /// The sidebar, on a phone: shown over the conversation, or hidden.
     pub sidebar_open: Signal<bool>,
+    /// The sidebar, on a computer: retracted, or there (kept on this device).
+    pub sidebar_retracted: Signal<bool>,
     /// The conversation's messages, or its project folder.
     pub pane: Signal<Pane>,
     /// The project folder's entries.
@@ -265,6 +269,11 @@ fn remembered_seen() -> HashMap<Id, Id> {
         .unwrap_or_default()
 }
 
+/// Whether the window is a phone's (narrower than the sidebar and a conversation side by side).
+fn narrow() -> bool {
+    web_sys::window().and_then(|w| w.match_media("(max-width: 767px)").ok().flatten()).is_some_and(|q| q.matches())
+}
+
 /// Messages merged by id, oldest first: what was loaded, and what arrived live meanwhile.
 fn merge(mut into: Vec<Message>, more: impl IntoIterator<Item = Message>) -> Vec<Message> {
     for message in more {
@@ -297,6 +306,9 @@ impl Store {
             online: create_signal(false),
             notice: create_signal(None),
             sidebar_open: create_signal(false),
+            sidebar_retracted: create_signal(
+                storage().and_then(|s| s.get_item(RETRACTED_KEY).ok().flatten()).is_some_and(|v| v == "1"),
+            ),
             pane: create_signal(Pane::Chat),
             tree: create_signal(Vec::new()),
             open_path: create_signal(None),
@@ -366,6 +378,32 @@ impl Store {
     pub fn other_member(&self, channel: &Channel) -> Option<Id> {
         let me = self.me_id();
         channel.members.iter().copied().find(|id| *id != me)
+    }
+
+    /// Puts the sidebar away: on a phone it slides off the conversation, on a computer it retracts (until brought back,
+    /// on this device).
+    pub fn hide_sidebar(&self) {
+        if narrow() {
+            self.sidebar_open.set(false);
+        } else {
+            self.retract(true);
+        }
+    }
+
+    /// Brings the sidebar back: over the conversation on a phone, beside it on a computer.
+    pub fn show_sidebar(&self) {
+        if narrow() {
+            self.sidebar_open.set(true);
+        } else {
+            self.retract(false);
+        }
+    }
+
+    fn retract(&self, retracted: bool) {
+        self.sidebar_retracted.set(retracted);
+        if let Some(storage) = storage() {
+            let _ = if retracted { storage.set_item(RETRACTED_KEY, "1") } else { storage.remove_item(RETRACTED_KEY) };
+        }
     }
 
     /// Whether the person signed in is an admin.
