@@ -316,6 +316,19 @@
 		.app-root.sidebar-retracted .main-area {
 			left: 0;
 		}
+
+		/* Panes side by side (Files, a note, the code): the main area already starts one gap from the sidebar, so
+		 * their row adds none on that side, and every gap between large panes is the sidebar's own from the window.
+		 * (With the sidebar retracted, the row keeps its gap from the window's edge.) */
+		.app-root:not(.sidebar-retracted) .main-area .panes-row {
+			padding-left: 0;
+		}
+	}
+
+	/* A row of panes side by side keeps the sidebar's gap from the window's edges (its top and bottom are utilities). */
+	.panes-row {
+		padding-right: var(--space);
+		padding-left: var(--space);
 	}
 
 	@media (max-width: 767px) {
