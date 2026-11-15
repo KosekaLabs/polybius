@@ -8,7 +8,13 @@ use polybius_protocol::{ChannelKind, DeployCommit, DeployGrant, DeployState, Dep
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::{api, settings::card, store::Store, ui::icon};
+use crate::{
+    api,
+    menu::{Choice, Look, menu},
+    settings::card,
+    store::Store,
+    ui::icon,
+};
 
 /// How often a deploy under way is asked about, in milliseconds.
 const POLL: u32 = 2_000;
@@ -198,32 +204,18 @@ pub fn deploy_card(store: Store) -> View {
         {
             list.push((id, name));
         }
-        let options = list
-            .into_iter()
-            .map(|(id, name)| {
-                let selected = current == Some(id);
-                view! { option(value=id.to_string(), selected=selected) { "#" (name) } }
-            })
-            .collect::<Vec<_>>();
-        let placeholder = if current.is_none() {
-            view! { option(value="", selected=true, disabled=true) { "Choose a channel" } }
-        } else {
-            view! {}
+        let choices = list.into_iter().map(|(id, name)| Choice::new(id, format!("#{name}"))).collect();
+        let look = Look {
+            name: "The channel of Polybius's source",
+            icon: Some("hashtag"),
+            placeholder: "Choose a channel",
+            class: "",
         };
+        let channel =
+            menu(choices, move || current, move |id| choose(EditDeployment { channel: Some(id), branch: None }), look);
         view! {
             div(class="flex flex-wrap items-center gap-1/2") {
-                label(class="ref-picker glass-chip") {
-                    (icon("hashtag", "h-4 w-4 shrink-0"))
-                    select(aria-label="The channel of Polybius's source", on:change=move |e| {
-                        if let Ok(id) = crate::code::select_value(&e).parse::<Id>() {
-                            choose(EditDeployment { channel: Some(id), branch: None });
-                        }
-                    }) {
-                        (placeholder)
-                        (options)
-                    }
-                    (icon("alt-arrow-down", "h-3.5 w-3.5 shrink-0 opacity-60"))
-                }
+                (channel)
                 span(class="ref-picker glass-chip") {
                     (icon("git-branch", "h-4 w-4 shrink-0"))
                     span { (branch) }

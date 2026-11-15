@@ -19,6 +19,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     api,
+    menu::{Choice, Look, menu},
     parties::{face, role_tag},
     store::Store,
     ui::icon,
@@ -417,21 +418,10 @@ fn filter(project: Signal<Option<Id>>, profile: Signal<Option<PartyProfile>>) ->
         (match projects.get_clone() {
             None => view! {},
             Some(list) => {
-                let chosen = project.get_untracked();
-                let options: Vec<View> = list
-                    .into_iter()
-                    .map(|(id, name)| view! { option(value=id.to_string(), selected=chosen == Some(id)) { (name) } })
-                    .collect();
-                view! {
-                    label(class="ref-picker glass-chip max-w-full") {
-                        (icon("folder-with-files", "h-4 w-4 shrink-0"))
-                        select(aria-label="Project", on:change=move |e| project.set(crate::code::select_value(&e).parse().ok())) {
-                            option(value="", selected=chosen.is_none()) { "All projects" }
-                            (options)
-                        }
-                        (icon("alt-arrow-down", "h-3.5 w-3.5 shrink-0 opacity-60"))
-                    }
-                }
+                let mut choices = vec![Choice::new(None, "All projects")];
+                choices.extend(list.into_iter().map(|(id, name)| Choice::new(Some(id), name)));
+                let look = Look { name: "Project", icon: Some("folder-with-files"), placeholder: "All projects", class: "max-w-full" };
+                menu(choices, move || Some(project.get()), move |chosen| project.set(chosen), look)
             }
         })
     }

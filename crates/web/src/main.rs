@@ -20,6 +20,7 @@ mod keep;
 mod live;
 mod manage;
 mod markdown;
+mod menu;
 mod notes;
 mod notify;
 mod parties;

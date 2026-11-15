@@ -13,6 +13,7 @@ use crate::{
     api,
     code::{Load, commit_row, open_code, short, when},
     markdown,
+    menu::{Choice, Look, menu},
     review::{Review, on_some_file, reviewed_change},
     store::{CodeView, Pane, ReviewDraft, Store},
     ui::{avatar, icon},
@@ -240,20 +241,9 @@ pub fn new_pull(
         });
     };
     let picker = move |chosen: Signal<String>, label: &'static str| {
-        let options = branches
-            .iter()
-            .map(|name| {
-                let (value, text, selected) = (name.clone(), name.clone(), chosen.with_untracked(|c| c == name));
-                view! { option(value=value, selected=selected) { (text) } }
-            })
-            .collect::<Vec<_>>();
-        view! {
-            label(class="ref-picker glass-chip") {
-                (icon("git-branch", "h-4 w-4 shrink-0"))
-                select(aria-label=label, on:change=move |e| chosen.set(crate::code::select_value(&e))) { (options) }
-                (icon("alt-arrow-down", "h-3.5 w-3.5 shrink-0 opacity-60"))
-            }
-        }
+        let choices = branches.iter().map(|name| Choice::new(name.clone(), name.clone())).collect();
+        let look = Look { name: label, icon: Some("git-branch"), placeholder: "Choose a branch", class: "" };
+        menu(choices, move || Some(chosen.get_clone()), move |name| chosen.set(name), look)
     };
     let from_picker = picker(source, "The branch proposed");
     let into_picker = picker(target, "The branch it goes into");
