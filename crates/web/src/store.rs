@@ -1056,6 +1056,11 @@ impl Store {
             }
         });
     }
+
+    /// One's channels in the order the sidebar shows them.
+    pub fn channel_ids(&self) -> Vec<Id> {
+        self.channels.with(|cs| cs.iter().filter(|c| c.kind == ChannelKind::Channel).map(|c| c.id).collect())
+    }
 }
 
 /// Puts the conversations in their order: the direct ones first (by when they were made), then the channels in
