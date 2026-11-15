@@ -284,6 +284,7 @@ pub fn App() -> View {
     close_on_escape(store);
     swipe_for_sidebar(store);
     crate::version::watch(store);
+    crate::live::report_viewing(store);
     let thread_open = create_selector(move || {
         store.thread.with(Option::is_some) && store.screen.get() == Screen::Chat && store.pane.get() == Pane::Chat
     });

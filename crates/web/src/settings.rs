@@ -107,10 +107,19 @@ fn profile(store: Store) -> View {
     let id = me.as_ref().map_or(0, |u| u.id);
     let display_name = create_signal(me.as_ref().map(|u| u.display_name.clone()).unwrap_or_default());
     let username = create_signal(me.as_ref().map(|u| u.username.clone()).unwrap_or_default());
+    let bio = create_signal(me.as_ref().map(|u| u.bio.clone()).unwrap_or_default());
     let has_picture = create_selector(move || store.me.with(|m| m.as_ref().is_some_and(|u| u.avatar.is_some())));
-    let saved = create_selector(move || store.me.with(|m| m.as_ref().map(|u| (u.display_name.clone(), u.username.clone()))));
-    let changed =
-        move || saved.with(|s| s.as_ref().is_some_and(|(n, u)| display_name.with(|x| x != n) || username.with(|x| x != u)));
+    let saved = create_selector(move || {
+        store.me.with(|m| m.as_ref().map(|u| (u.display_name.clone(), u.username.clone(), u.bio.clone())))
+    });
+    let changed = move || {
+        saved.with(|s| {
+            s.as_ref().is_some_and(|(n, u, b)| {
+                display_name.with(|x| x != n) || username.with(|x| x != u) || bio.with(|x| x.trim() != b)
+            })
+        })
+    };
+    let bio_problem = create_selector(move || bio.with(|b| polybius_protocol::clean_bio(b).err()));
     let picker = create_node_ref();
     let uploading = create_signal(false);
     let take = move |user: User| {
@@ -143,6 +152,7 @@ fn profile(store: Store) -> View {
         let form = EditProfile {
             display_name: Some(display_name.get_clone()),
             username: Some(username.get_clone()),
+            bio: Some(bio.get_clone()),
             ..EditProfile::default()
         };
         spawn_local(async move {
@@ -151,6 +161,7 @@ fn profile(store: Store) -> View {
                     if display_name.is_alive() {
                         display_name.set(user.display_name.clone());
                         username.set(user.username.clone());
+                        bio.set(user.bio.clone());
                     }
                     take(user);
                     store.notice.set(Some("Your profile is saved.".into()));
@@ -192,8 +203,20 @@ fn profile(store: Store) -> View {
                 }
                 p(class="hint") { "How people mention you, and how you sign in. Lowercase letters, digits, dots, hyphens and underscores." }
             }
+            label(class="block") {
+                span(class="label") { "Bio" }
+                textarea(class="field", rows="3", maxlength="300", placeholder="A few words about you", aria-invalid=move || bio_problem.get().is_some().to_string(), bind:value=bio)
+                (match bio_problem.get() {
+                    Some(problem) => view! { p(class="hint text-record", aria-live="polite") { (problem) } },
+                    None => view! { p(class="hint") { "Shown on your profile, to everyone here. 300 characters and 5 lines at most." } },
+                })
+            }
             (if changed() {
-                view! { div(class="flex justify-end") { button(r#type="submit", class="btn btn-primary") { "Save the profile" } } }
+                view! {
+                    div(class="flex justify-end") {
+                        button(r#type="submit", class="btn btn-primary", disabled=move || bio_problem.get().is_some()) { "Save the profile" }
+                    }
+                }
             } else {
                 view! {}
             })

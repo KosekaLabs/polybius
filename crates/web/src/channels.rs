@@ -539,6 +539,7 @@ pub fn Dialogs() -> View {
                     dialog(close, if manages { "Channel settings" } else { "Channel" }, false, channel_settings(store, id))
                 }
                 Dialog::EntryIcon(id) => dialog(close, "Icon", false, crate::notes::entry_icon(store, id)),
+                Dialog::Profile(id) => dialog(close, "Profile", true, crate::profile::party_profile(store, id)),
             }),
         })
     }

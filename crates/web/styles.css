@@ -804,6 +804,38 @@
 		}
 	}
 
+	/* A party's profile button: the same, on every party's entry. Beside an agent's Stop, it sits just left of it. */
+	@media (hover: hover) {
+		.side-entry.with-profile:hover > .side-gear {
+			opacity: 1;
+			pointer-events: auto;
+		}
+
+		.side-entry.with-profile:hover > .side-row {
+			padding-right: calc(2.25rem + var(--space));
+		}
+
+		.side-entry.with-profile:hover > .side-row.has-action {
+			padding-right: calc(4.5rem + var(--space-1-3) + var(--space));
+		}
+	}
+
+	.side-gear.beside-stop {
+		right: calc(var(--side-axis) - 1.125rem + 2.25rem + var(--space-1-3));
+	}
+
+	@media (max-width: 767px) {
+		.side-gear.beside-stop {
+			right: calc(var(--side-axis) - 1.375rem + 2.75rem + var(--space-1-3));
+		}
+	}
+
+	@media (max-width: 767px) and (hover: hover) {
+		.side-entry.with-profile:hover > .side-row.has-action {
+			padding-right: calc(5.5rem + var(--space-1-3) + var(--space-1-2));
+		}
+	}
+
 	/* In the settings' Members card, whether a member manages a channel: a crown, filled with the accent when they do. */
 	.manage-toggle {
 		display: inline-grid;
@@ -2806,6 +2838,243 @@
 		gap: var(--space);
 		color: rgb(var(--faint));
 		font-size: 0.875rem;
+	}
+
+	/* A party's profile: its figures, refreshed in place (the last ones stay, faded, while another project's load). The
+	 * charts use the theme's tokens only. The calendar's steps run from the surface to the strong accent, one hue, light
+	 * to dark (dark to light in a dark mode): checked in every theme and mode, each step's lightness apart from the next
+	 * and its first one apart from the empty step. The bars are the accent; gridlines are hairlines of the border. */
+	.profile-figures {
+		--heat-0: rgb(var(--border));
+		--heat-1: color-mix(in srgb, var(--accent-strong) 46%, rgb(var(--surface)));
+		--heat-2: color-mix(in srgb, var(--accent-strong) 64%, rgb(var(--surface)));
+		--heat-3: color-mix(in srgb, var(--accent-strong) 82%, rgb(var(--surface)));
+		--heat-4: var(--accent-strong);
+		--axis-room: 3.25rem;
+		position: relative;
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-2);
+		transition: opacity 0.2s var(--ease);
+	}
+
+	.profile-figures.refreshing {
+		opacity: 0.55;
+	}
+
+	/* The calendar: a column per week, a square per day, 2 pixels of surface between them. It scrolls sideways where it
+	 * does not fit (a phone), its newest weeks in view. */
+	.heat-scroll {
+		overflow-x: auto;
+		padding: var(--space-1-3) 0;
+		scrollbar-width: thin;
+	}
+
+	.heat {
+		display: grid;
+		grid-template-columns: auto repeat(53, minmax(9px, 1fr));
+		gap: 2px;
+		border-radius: 4px;
+		outline: none;
+	}
+
+	.heat:focus-visible {
+		box-shadow: 0 0 0 2px var(--warm-border);
+	}
+
+	.heat-cell {
+		display: block;
+		aspect-ratio: 1;
+		border-radius: 2px;
+		background-color: var(--heat-0);
+	}
+
+	.heat-cell[data-level="1"] {
+		background-color: var(--heat-1);
+	}
+
+	.heat-cell[data-level="2"] {
+		background-color: var(--heat-2);
+	}
+
+	.heat-cell[data-level="3"] {
+		background-color: var(--heat-3);
+	}
+
+	.heat-cell[data-level="4"] {
+		background-color: var(--heat-4);
+	}
+
+	/* The square pointed at, or chosen with the arrows, gets a ring of the text's colour. */
+	.heat-cell[data-tip]:hover,
+	.heat-cell[data-selected] {
+		box-shadow: 0 0 0 1px rgb(var(--text) / 0.7);
+	}
+
+	.heat-key {
+		width: 0.625rem;
+		height: 0.625rem;
+	}
+
+	.heat-label {
+		align-self: center;
+		color: rgb(var(--faint));
+		font-size: 10px;
+		line-height: 1.2;
+		white-space: nowrap;
+	}
+
+	/* The hours of each day: columns on hairline gridlines, the axis's lengths on the right, the average as a line. */
+	.week-chart {
+		position: relative;
+		height: 8rem;
+		margin-right: var(--axis-room);
+	}
+
+	.chart-grid,
+	.chart-average {
+		position: absolute;
+		right: 0;
+		left: 0;
+		height: 0;
+		border-top: 1px solid rgb(var(--border));
+		pointer-events: none;
+	}
+
+	.chart-average {
+		z-index: 1;
+		border-top-color: rgb(var(--muted));
+	}
+
+	.chart-tick {
+		position: absolute;
+		left: calc(100% + var(--space-1-2));
+		color: rgb(var(--faint));
+		font-size: 10px;
+		font-variant-numeric: tabular-nums;
+		line-height: 1;
+		white-space: nowrap;
+		transform: translateY(-50%);
+	}
+
+	.chart-bars {
+		position: absolute;
+		inset: 0;
+		display: flex;
+		align-items: flex-end;
+		gap: 2px;
+	}
+
+	/* A column's slot: its whole height takes the pointer (a short column is easy to point at), and shows its tooltip. */
+	.chart-slot {
+		display: flex;
+		flex: 1 1 0%;
+		align-items: flex-end;
+		justify-content: center;
+		height: 100%;
+		border-radius: 4px;
+		outline: none;
+	}
+
+	.chart-slot:focus-visible {
+		box-shadow: 0 0 0 2px var(--warm-border);
+	}
+
+	.chart-bar {
+		display: block;
+		width: 100%;
+		max-width: 24px;
+		border-radius: 4px 4px 0 0;
+		background-color: rgb(var(--accent));
+		transition: opacity 0.2s var(--ease);
+	}
+
+	.chart-slot:hover > .chart-bar,
+	.chart-slot:focus-visible > .chart-bar {
+		opacity: 0.75;
+	}
+
+	.chart-bar.thin {
+		max-width: 12px;
+		border-radius: 2px 2px 0 0;
+	}
+
+	.chart-names {
+		display: grid;
+		grid-template-columns: repeat(7, minmax(0, 1fr));
+		margin-top: var(--space-1-2);
+		margin-right: var(--axis-room);
+		color: rgb(var(--faint));
+		font-size: 11px;
+		text-align: center;
+	}
+
+	/* The hours of the day: 24 small columns on a hairline. */
+	.hours-chart {
+		display: flex;
+		align-items: flex-end;
+		gap: 2px;
+		height: 3rem;
+		border-bottom: 1px solid rgb(var(--border));
+	}
+
+	.hours-axis {
+		display: grid;
+		grid-template-columns: repeat(4, minmax(0, 1fr));
+		color: rgb(var(--faint));
+		font-size: 10px;
+		font-variant-numeric: tabular-nums;
+	}
+
+	/* A phone's share and a computer's: a thin bar, rounded at both ends, 2 pixels of surface between its parts. */
+	.split-bar {
+		display: flex;
+		gap: 2px;
+		height: 8px;
+		overflow: hidden;
+		border-radius: 9999px;
+	}
+
+	.split-part {
+		display: block;
+		flex-basis: 0;
+		min-width: 2px;
+	}
+
+	.split-key {
+		display: inline-block;
+		width: 8px;
+		height: 8px;
+		border-radius: 9999px;
+	}
+
+	.split-part.phone,
+	.split-key.phone {
+		background-color: rgb(var(--accent));
+	}
+
+	.split-part.computer,
+	.split-key.computer {
+		background-color: var(--heat-1);
+	}
+
+	/* A chart's tooltip, over the mark it tells of: the value strong, then what it is of. */
+	.chart-tip {
+		position: absolute;
+		z-index: 5;
+		display: flex;
+		align-items: baseline;
+		gap: var(--space-1-2);
+		padding: var(--space-1-3) var(--space);
+		border-radius: 9999px;
+		background-color: rgb(var(--surface));
+		box-shadow:
+			0 0 0 1px var(--glass-edge),
+			var(--glass-lift);
+		font-size: 0.75rem;
+		white-space: nowrap;
+		pointer-events: none;
+		transform: translate(-50%, calc(-100% - 6px));
 	}
 }
 

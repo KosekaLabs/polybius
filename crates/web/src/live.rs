@@ -4,8 +4,9 @@
 //! it cannot open because the session ended, the person is taken back to the sign-in screen. The connection also tells
 //! the server whether the page is in front of its person, so notifications reach only those who would not see the
 //! message otherwise, when its person uses the page (at most every half a minute), for whether they are online or away,
-//! what they start or stop doing in a conversation (`activity.rs`), and what they write (`drafts.rs`). As it opens, it
-//! says whether the page is on a phone or a computer, for the devices others see a person on.
+//! what they start or stop doing in a conversation (`activity.rs`), what they write (`drafts.rs`), and which
+//! conversation the page shows, for the time connected a profile shows per project. As it opens, it says whether the
+//! page is on a phone or a computer, for the devices others see a person on.
 
 use std::cell::RefCell;
 
@@ -13,7 +14,8 @@ use futures_channel::mpsc::{UnboundedSender, unbounded};
 use futures_util::{SinkExt, StreamExt, stream};
 use gloo_net::websocket::{Message, State, WebSocketError, futures::WebSocket};
 use gloo_timers::future::TimeoutFuture;
-use polybius_protocol::{Device, Event};
+use polybius_protocol::{Device, Event, ViewingSignal};
+use sycamore::prelude::{create_effect, create_selector};
 use wasm_bindgen::{JsCast, closure::Closure};
 use wasm_bindgen_futures::spawn_local;
 
@@ -84,6 +86,21 @@ fn report_visibility() {
     on_change.forget(); // lives as long as the page
 }
 
+/// Which conversation the page shows, as the server wants it: the one open, unless the settings cover it.
+fn viewing(store: Store) -> String {
+    let shown = store.current.get_untracked().filter(|_| store.screen.get_untracked() == crate::store::Screen::Chat);
+    serde_json::to_string(&ViewingSignal { viewing: shown }).unwrap_or_default()
+}
+
+/// Tells the connection open which conversation the page shows, each time it changes (watching for the page's life).
+pub fn report_viewing(store: Store) {
+    let shown = create_selector(move || store.current.get().filter(|_| store.screen.get() == crate::store::Screen::Chat));
+    create_effect(move || {
+        shown.track();
+        let _ = say(viewing(store));
+    });
+}
+
 /// What the connection's loop waits for: an event from the server, something to tell it, or the end.
 enum Input {
     Received(Result<Message, WebSocketError>),
@@ -146,6 +163,7 @@ pub fn connect(store: Store) {
                 let (sender, said) = unbounded();
                 OUTGOING.with(|slot| *slot.borrow_mut() = Some(sender));
                 let _ = outgoing.send(Message::Text(visibility().into())).await;
+                let _ = outgoing.send(Message::Text(viewing(store))).await;
                 // The drafts go again as they are now: the server may have missed changes, or restarted.
                 crate::drafts::resend();
                 let received = incoming.map(Input::Received).chain(stream::once(std::future::ready(Input::Closed)));
