@@ -783,9 +783,11 @@ async fn restart_with(
     let quiet = crate::work::safe_point(wait, told).await;
     set_step("Restarting");
     crate::folders::flush_all_drafts(state).await;
-    crate::drafts::flush(state).await;
     let writes = state.writes.lock().await;
     let conn = state.db.conn().await;
+    // The messages being written are kept as they are now, the database held from here on: none changed before is
+    // left unwritten.
+    crate::drafts::flush_on(state, &conn).await;
     let _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)", ()).await;
     tracing::info!("Restarting into the version now in place");
     let error = exec();
@@ -1375,10 +1377,15 @@ pub(crate) mod tests {
         let wait = crate::work::tests::quick_wait(|at| at.0 == 9111, Duration::from_secs(20));
         let mut told = Vec::new();
         let mut at_restart = None;
+        let writing = polybius_protocol::DraftUpdate { channel_id: 5, body: "Half a thought".into(), ..Default::default() };
         let problem = restart_with(
             &state,
             &wait,
-            |stage| told.push(stage),
+            |stage| {
+                // Someone writes while it waits.
+                state.live.drafts(|d| d.update(1, 1, writing.clone(), Vec::new(), &[1, 2], now()));
+                told.push(stage);
+            },
             || {
                 at_restart = Some((answered.lock().unwrap().clone(), resident::is_live(place), crate::work::paused()));
                 std::io::Error::other("no restart in a test")
@@ -1392,6 +1399,13 @@ pub(crate) mod tests {
         assert!(!live && paused);
         assert_eq!(told.first(), Some(&crate::work::Waiting::Working(1)));
         assert_eq!(told.last(), Some(&crate::work::Waiting::Closing));
+        // What was written while it waited is kept, for the server it restarts into.
+        let kept: String = {
+            let conn = state.db.conn().await;
+            let mut rows = conn.query("SELECT body FROM drafts WHERE user_id = 1 AND channel_id = 5", ()).await.unwrap();
+            rows.next().await.unwrap().unwrap().get(0).unwrap()
+        };
+        assert_eq!(kept, "Half a thought");
         // The restart failed: the agent works again.
         assert!(!crate::work::paused());
         tokio::time::timeout(Duration::from_secs(5), watching).await.unwrap().unwrap();
