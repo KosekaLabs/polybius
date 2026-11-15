@@ -242,6 +242,9 @@ pub struct Store {
     pub live_drafts: Signal<bool>,
     /// The commit the server was built from, as it last said (`version.rs` compares it with the client's).
     pub server_version: Signal<Option<String>>,
+    /// The message whose actions a long press shows on a touch screen (one at a time): its id, and whether it is the
+    /// one in the thread pane (a thread's first message is in the conversation too).
+    pub held: Signal<Option<(Id, bool)>>,
 }
 
 const PAGE: usize = 50;
@@ -316,6 +319,7 @@ impl Store {
             shared_drafts: create_signal(Vec::new()),
             live_drafts: create_signal(true),
             server_version: create_signal(None),
+            held: create_signal(None),
         }
     }
 
