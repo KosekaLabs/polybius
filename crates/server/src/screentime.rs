@@ -1,0 +1,448 @@
+//! Time connected: how long each party has Polybius in front of them, like a phone's screen time. A person counts while
+//! a page of theirs is open and visible (in the foreground), whether or not they touch it: each live connection says
+//! whether its page is visible, which kind of device it is on, and which conversation it shows. An agent counts while a
+//! turn of its runs, in the conversation it runs for. The server credits the time every few seconds, split evenly
+//! between what is on screen at once, so two devices in front of someone never count twice. It keeps the time in
+//! minute buckets per party, per conversation shown (0: none) and per kind of device (none for an agent); after 30 days
+//! the minutes are folded into their hours, and after 400 days they go.
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    time::Duration,
+};
+
+use polybius_protocol::{Device, Id, Timestamp};
+
+use crate::{AppState, db::Db};
+
+/// How often time is credited.
+const TICK: Duration = Duration::from_secs(5);
+/// How many ticks pass between two writes to the database.
+const TICKS_PER_WRITE: u64 = 6;
+/// The most time credited at once: a server that stalled does not credit its pause.
+const MAX_GAP: i64 = 30_000;
+
+pub const MINUTE: i64 = 60_000;
+pub const HOUR: i64 = 60 * MINUTE;
+pub const DAY: i64 = 24 * HOUR;
+/// How long the minutes are kept as they are, before they are folded into their hours.
+pub const MINUTES_KEPT: i64 = 30 * DAY;
+/// How long anything is kept.
+pub const KEPT: i64 = 400 * DAY;
+/// The setting that says when the server began to record time connected.
+pub const SINCE: &str = "connected_since";
+
+/// An open page: whose, on which kind of device, whether it is in front of them, and which conversation it shows.
+struct Page {
+    user: Id,
+    device: Device,
+    visible: bool,
+    viewing: Option<Id>,
+}
+
+/// A bucket of time: whose, its start (a minute's, or an hour's once folded), the conversation shown (0: none) and the
+/// kind of device (empty for an agent).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Bucket {
+    pub user: Id,
+    pub start: Timestamp,
+    pub channel: Id,
+    pub device: &'static str,
+}
+
+/// The pages open now, and the time credited but not yet written (`Live` holds it).
+#[derive(Default)]
+pub struct Screens {
+    pages: HashMap<u64, Page>,
+    /// When time was last credited.
+    credited: Option<Timestamp>,
+    pending: HashMap<Bucket, i64>,
+}
+
+impl Screens {
+    /// A connection opened for `user` on a `device`: its page is in front of them until it says otherwise.
+    pub fn open(&mut self, connection: u64, user: Id, device: Device) {
+        self.pages.insert(connection, Page { user, device, visible: true, viewing: None });
+    }
+
+    /// A connection's page showed or hid.
+    pub fn visible(&mut self, connection: u64, visible: bool) {
+        if let Some(page) = self.pages.get_mut(&connection) {
+            page.visible = visible;
+        }
+    }
+
+    /// A connection's page now shows a conversation (one its person is in), or none.
+    pub fn view(&mut self, connection: u64, channel: Option<Id>) {
+        if let Some(page) = self.pages.get_mut(&connection) {
+            page.viewing = channel;
+        }
+    }
+
+    /// A connection closed.
+    pub fn close(&mut self, connection: u64) {
+        self.pages.remove(&connection);
+    }
+
+    /// Credits the time since it was last credited (`MAX_GAP` at most): to each person, split evenly between the
+    /// conversations and kinds of device their visible pages show (each pair once); to each agent of `agents` (an agent
+    /// and a conversation a turn of its runs in), split evenly between the conversations it works in.
+    pub fn credit(&mut self, now: Timestamp, agents: &[(Id, Id)]) {
+        let since = self.credited.replace(now).unwrap_or(now).max(now - MAX_GAP);
+        if now <= since {
+            return;
+        }
+        let mut shown: BTreeMap<Id, HashSet<(Id, &'static str)>> = BTreeMap::new();
+        for page in self.pages.values().filter(|p| p.visible) {
+            shown.entry(page.user).or_default().insert((page.viewing.unwrap_or(0), page.device.as_str()));
+        }
+        for (agent, channel) in agents {
+            shown.entry(*agent).or_default().insert((*channel, ""));
+        }
+        for (user, places) in shown {
+            let mut places: Vec<(Id, &'static str)> = places.into_iter().collect();
+            places.sort_unstable();
+            for (minute, ms) in spread(since, now) {
+                for (place, share) in places.iter().zip(shares(ms, places.len())) {
+                    if share > 0 {
+                        let bucket = Bucket { user, start: minute, channel: place.0, device: place.1 };
+                        *self.pending.entry(bucket).or_default() += share;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The time credited since last asked, to write.
+    pub fn take(&mut self) -> Vec<(Bucket, i64)> {
+        let mut taken: Vec<(Bucket, i64)> = self.pending.drain().collect();
+        taken.sort_unstable();
+        taken
+    }
+}
+
+/// The minutes from `start` to `end`, each with how many of its milliseconds fall between them.
+fn spread(start: Timestamp, end: Timestamp) -> Vec<(Timestamp, i64)> {
+    let mut minutes = Vec::new();
+    let mut at = start;
+    while at < end {
+        let minute = at - at.rem_euclid(MINUTE);
+        let until = (minute + MINUTE).min(end);
+        minutes.push((minute, until - at));
+        at = until;
+    }
+    minutes
+}
+
+/// `total` split into `parts` whole shares as even as can be, adding up to it.
+fn shares(total: i64, parts: usize) -> Vec<i64> {
+    let n = i64::try_from(parts).unwrap_or(i64::MAX).max(1);
+    (0..n).map(|i| total * (i + 1) / n - total * i / n).collect()
+}
+
+/// The agents at work, each with a conversation a turn of its runs in: a piece of work not waiting its turn, in a live
+/// session only while a turn runs there (or a message waits for one).
+fn agents_at_work() -> Vec<(Id, Id)> {
+    let turns: HashMap<crate::jobs::Place, bool> =
+        crate::resident::activity().into_iter().map(|(place, turn, _, _)| (place, turn)).collect();
+    let mut working: Vec<(Id, Id)> = crate::jobs::snapshot()
+        .into_iter()
+        .filter(|job| !job.waiting && turns.get(&(job.channel_id, job.thread_root)).copied().unwrap_or(true))
+        .map(|job| (job.user_id, job.channel_id))
+        .collect();
+    working.sort_unstable();
+    working.dedup();
+    working
+}
+
+/// Adds the time of each bucket to what is stored.
+pub async fn store(db: &Db, buckets: &[(Bucket, i64)]) {
+    if buckets.is_empty() {
+        return;
+    }
+    let conn = db.conn().await;
+    for (bucket, ms) in buckets {
+        let key = (bucket.user, bucket.start, bucket.channel, bucket.device);
+        let added = conn
+            .execute(
+                "UPDATE connected_time SET ms = ms + ?5 WHERE user_id = ?1 AND start = ?2 AND channel_id = ?3 AND device = ?4",
+                (key.0, key.1, key.2, key.3, *ms),
+            )
+            .await;
+        let stored = match added {
+            Ok(0) => conn
+                .execute(
+                    "INSERT INTO connected_time (user_id, start, channel_id, device, ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    (key.0, key.1, key.2, key.3, *ms),
+                )
+                .await
+                .map(|_| ()),
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = stored {
+            tracing::warn!("Could not store the time connected of user {}: {e}", bucket.user);
+        }
+    }
+}
+
+/// Folds the minutes older than 30 days into their hours, and forgets what is older than 400 days.
+pub async fn fold(db: &Db, now: Timestamp) -> crate::error::ApiResult<()> {
+    let cutoff = now - MINUTES_KEPT;
+    let mut hours: HashMap<(Id, Timestamp, Id, String), i64> = HashMap::new();
+    {
+        let conn = db.conn().await;
+        let mut rows = conn
+            .query(
+                "SELECT user_id, start, channel_id, device, ms FROM connected_time WHERE start < ?1 AND start % ?2 <> 0",
+                (cutoff, HOUR),
+            )
+            .await?;
+        while let Some(row) = rows.next().await? {
+            let start: Timestamp = row.get(1)?;
+            let key = (row.get(0)?, start - start.rem_euclid(HOUR), row.get(2)?, row.get(3)?);
+            *hours.entry(key).or_default() += row.get::<i64>(4)?;
+        }
+    }
+    let conn = db.conn().await;
+    conn.execute("BEGIN", ()).await?;
+    let folded = async {
+        for ((user, hour, channel, device), ms) in &hours {
+            let key = (*user, *hour, *channel, device.as_str(), *ms);
+            let changed = conn
+                .execute(
+                    "UPDATE connected_time SET ms = ms + ?5
+                     WHERE user_id = ?1 AND start = ?2 AND channel_id = ?3 AND device = ?4",
+                    key,
+                )
+                .await?;
+            if changed == 0 {
+                conn.execute(
+                    "INSERT INTO connected_time (user_id, start, channel_id, device, ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    key,
+                )
+                .await?;
+            }
+        }
+        conn.execute("DELETE FROM connected_time WHERE start < ?1 AND start % ?2 <> 0", (cutoff, HOUR)).await?;
+        conn.execute("DELETE FROM connected_time WHERE start < ?1", [now - KEPT]).await?;
+        Ok::<(), turso::Error>(())
+    }
+    .await;
+    match folded {
+        Ok(()) => {
+            conn.execute("COMMIT", ()).await?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute("ROLLBACK", ()).await;
+            Err(e.into())
+        }
+    }
+}
+
+/// A party's time connected since `from`: each bucket's start, conversation, kind of device and milliseconds.
+pub async fn read(db: &Db, user: Id, from: Timestamp) -> crate::error::ApiResult<Vec<(Timestamp, Id, String, i64)>> {
+    let conn = db.conn().await;
+    let mut rows = conn
+        .query(
+            "SELECT start, channel_id, device, ms FROM connected_time WHERE user_id = ?1 AND start >= ?2 ORDER BY start",
+            (user, from),
+        )
+        .await?;
+    let mut buckets = Vec::new();
+    while let Some(row) = rows.next().await? {
+        buckets.push((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?));
+    }
+    Ok(buckets)
+}
+
+/// When the server began to record time connected, if it has.
+pub async fn since(db: &Db) -> Option<Timestamp> {
+    crate::db::setting(db, SINCE).await.ok().flatten().and_then(|at| at.parse().ok())
+}
+
+/// Starts recording: notes when it began (the first time), then every few seconds credits the time of the pages open
+/// and the agents at work, writes it every half a minute, and folds what is old every day (and once at the start).
+pub async fn start(state: &AppState) {
+    if since(&state.db).await.is_none()
+        && let Err(e) = crate::db::set_setting(&state.db, SINCE, Some(&crate::db::now().to_string())).await
+    {
+        tracing::warn!("Could not note when time connected began to be recorded: {e}");
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut ticks: u64 = 0;
+        let mut folded_at: Option<Timestamp> = None;
+        loop {
+            tick.tick().await;
+            ticks += 1;
+            let now = crate::db::now();
+            let agents = agents_at_work();
+            state.live.screens(|screens| screens.credit(now, &agents));
+            if ticks.is_multiple_of(TICKS_PER_WRITE) {
+                let taken = state.live.screens(Screens::take);
+                store(&state.db, &taken).await;
+            }
+            if folded_at.is_none_or(|at| now - at >= DAY) {
+                folded_at = Some(now);
+                if let Err(e) = fold(&state.db, now).await {
+                    tracing::warn!("Could not fold the old time connected: {e:?}");
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AMON: Id = 1;
+    const ADA: Id = 2;
+    const AGENT: Id = 3;
+    /// A moment on a minute's start.
+    const T: Timestamp = 1_800_000_000_000 - 1_800_000_000_000 % HOUR;
+
+    fn totals(taken: &[(Bucket, i64)]) -> BTreeMap<(Id, Id, &'static str), i64> {
+        let mut sums = BTreeMap::new();
+        for (bucket, ms) in taken {
+            *sums.entry((bucket.user, bucket.channel, bucket.device)).or_default() += ms;
+        }
+        sums
+    }
+
+    #[test]
+    fn the_conversation_shown_is_told_apart_from_other_signals() {
+        use polybius_protocol::{DraftSignal, ViewingSignal};
+        let read = |text: &str| serde_json::from_str::<ViewingSignal>(text).ok();
+        assert_eq!(read(r#"{"viewing":12}"#), Some(ViewingSignal { viewing: Some(12) }));
+        assert_eq!(read(r#"{"viewing":null}"#), Some(ViewingSignal { viewing: None }));
+        // A draft, or what a person does, is never taken for it.
+        assert_eq!(read(r#"{"draft":{"channel_id":12,"body":"hi"}}"#), None);
+        assert_eq!(read(r#"{"channel_id":12,"activity":"typing","active":true}"#), None);
+        assert!(serde_json::from_str::<DraftSignal>(r#"{"viewing":12}"#).is_err());
+    }
+
+    #[test]
+    fn time_is_split_into_minutes() {
+        assert_eq!(spread(T + 50_000, T + 70_000), [(T, 10_000), (T + MINUTE, 10_000)]);
+        assert_eq!(spread(T, T + MINUTE), [(T, MINUTE)]);
+        assert!(spread(T, T).is_empty());
+        assert_eq!(shares(10, 3), [3, 3, 4]);
+        assert_eq!(shares(10, 3).iter().sum::<i64>(), 10);
+        assert_eq!(shares(7, 1), [7]);
+    }
+
+    #[test]
+    fn a_visible_page_counts_whether_or_not_it_is_used() {
+        let mut screens = Screens::default();
+        screens.open(1, AMON, Device::Computer);
+        screens.credit(T, &[]);
+        // Nothing before the first credit.
+        assert!(screens.take().is_empty());
+        screens.view(1, Some(10));
+        screens.credit(T + 5_000, &[]);
+        screens.credit(T + 10_000, &[]);
+        assert_eq!(totals(&screens.take()), BTreeMap::from([((AMON, 10, "computer"), 10_000)]));
+        // Hidden, it counts no more; shown again, it does, in no conversation.
+        screens.visible(1, false);
+        screens.credit(T + 15_000, &[]);
+        assert!(screens.take().is_empty());
+        screens.visible(1, true);
+        screens.view(1, None);
+        screens.credit(T + 20_000, &[]);
+        assert_eq!(totals(&screens.take()), BTreeMap::from([((AMON, 0, "computer"), 5_000)]));
+        // Closed, nothing.
+        screens.close(1);
+        screens.credit(T + 25_000, &[]);
+        assert!(screens.take().is_empty());
+    }
+
+    #[test]
+    fn two_screens_at_once_never_count_twice() {
+        let mut screens = Screens::default();
+        screens.open(1, AMON, Device::Computer);
+        screens.open(2, AMON, Device::Phone);
+        screens.open(3, AMON, Device::Computer);
+        screens.view(1, Some(10));
+        screens.view(2, Some(11));
+        screens.view(3, Some(10));
+        screens.open(4, ADA, Device::Phone);
+        screens.credit(T, &[]);
+        screens.credit(T + 6_000, &[]);
+        let sums = totals(&screens.take());
+        // Amon's six seconds, half on each of the two things on his screens (two pages on the same count once).
+        assert_eq!(sums[&(AMON, 10, "computer")], 3_000);
+        assert_eq!(sums[&(AMON, 11, "phone")], 3_000);
+        assert_eq!(sums[&(ADA, 0, "phone")], 6_000);
+        assert_eq!(sums.len(), 3);
+    }
+
+    #[test]
+    fn an_agent_counts_while_its_turns_run() {
+        let mut screens = Screens::default();
+        screens.credit(T, &[]);
+        screens.credit(T + 4_000, &[(AGENT, 10), (AGENT, 12)]);
+        screens.credit(T + 8_000, &[]);
+        let sums = totals(&screens.take());
+        assert_eq!(sums, BTreeMap::from([((AGENT, 10, ""), 2_000), ((AGENT, 12, ""), 2_000)]));
+    }
+
+    #[test]
+    fn a_stall_credits_little() {
+        let mut screens = Screens::default();
+        screens.open(1, AMON, Device::Computer);
+        screens.credit(T, &[]);
+        screens.credit(T + 10 * MINUTE, &[]);
+        assert_eq!(totals(&screens.take())[&(AMON, 0, "computer")], MAX_GAP);
+        // A clock going back credits nothing.
+        screens.credit(T, &[]);
+        assert!(screens.take().is_empty());
+    }
+
+    async fn workspace(name: &str) -> (Db, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("polybius-connected-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(dir.join("polybius.db").to_str().unwrap()).await.unwrap();
+        (db, dir)
+    }
+
+    #[tokio::test]
+    async fn buckets_add_up_and_fold_into_hours() {
+        let (db, dir) = workspace("fold").await;
+        let now = T + 40 * DAY;
+        let old = T + 3 * HOUR; // more than 30 days before now
+        let bucket = |start, channel| Bucket { user: AMON, start, channel, device: "computer" };
+        store(&db, &[(bucket(old + MINUTE, 10), 20_000), (bucket(old + 2 * MINUTE, 10), 30_000)]).await;
+        store(&db, &[(bucket(old + 2 * MINUTE, 10), 10_000), (bucket(old, 10), 5_000)]).await;
+        store(&db, &[(bucket(old + 5 * MINUTE, 11), 1_000), (bucket(now - MINUTE, 10), 60_000)]).await;
+        // Something older than 400 days.
+        store(&db, &[(bucket(now - KEPT - HOUR, 10), 9_000)]).await;
+        assert_eq!(read(&db, AMON, old).await.unwrap().len(), 5);
+
+        fold(&db, now).await.unwrap();
+        let mut kept = read(&db, AMON, 0).await.unwrap();
+        kept.sort();
+        // The old minutes of each conversation are now their hour (the hour's own first minute included), the recent
+        // ones stay minutes, and the oldest are gone.
+        assert_eq!(
+            kept,
+            [
+                (old, 10, "computer".to_owned(), 65_000),
+                (old, 11, "computer".to_owned(), 1_000),
+                (now - MINUTE, 10, "computer".to_owned(), 60_000)
+            ]
+        );
+        // Folding again changes nothing.
+        fold(&db, now).await.unwrap();
+        let mut again = read(&db, AMON, 0).await.unwrap();
+        again.sort();
+        assert_eq!(again, kept);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

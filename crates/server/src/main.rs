@@ -14,6 +14,7 @@ mod chat;
 mod cli;
 mod comments;
 mod conflicts;
+mod contributions;
 mod db;
 mod deploy;
 mod drafts;
@@ -29,11 +30,13 @@ mod parties;
 mod pending;
 mod presence;
 mod profile;
+mod profiles;
 mod pulls;
 mod push;
 mod reads;
 mod repos;
 mod resident;
+mod screentime;
 mod space;
 mod terminal;
 mod voice;
@@ -214,6 +217,7 @@ fn api() -> Router<AppState> {
         .route("/invites", post(auth::invite))
         .route("/parties", get(parties::list))
         .route("/parties/{id}", patch(parties::edit))
+        .route("/parties/{id}/profile", get(profiles::profile))
         .route(
             "/parties/{id}/avatar",
             put(parties::set_avatar).delete(parties::remove_avatar).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
@@ -418,6 +422,7 @@ pub async fn serve(data: PathBuf) -> Result<()> {
     backups::schedule(state.clone());
     agents::schedule(&state);
     presence::start(&state).await;
+    screentime::start(&state).await;
     drafts::start(&state).await;
     cli::listen(state.clone());
     address::ensure_front(&state.db).await;

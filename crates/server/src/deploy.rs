@@ -1427,6 +1427,7 @@ pub(crate) mod tests {
             may_deploy: true,
             github_login: None,
             github_id: None,
+            bio: String::new(),
         };
         assert_eq!(asked_by(Some(&ada)), ", asked by Ada");
         assert_eq!(asked_by(None), "");

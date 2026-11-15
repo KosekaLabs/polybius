@@ -1693,6 +1693,7 @@ mod tests {
             may_deploy: false,
             github_login: github.map(|(login, _)| login.to_owned()),
             github_id: github.map(|(_, id)| id),
+            bio: String::new(),
         }
     }
 

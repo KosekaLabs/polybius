@@ -154,10 +154,11 @@ async fn open_session(db: &Db, user_id: Id, secure: bool) -> ApiResult<Cookie<'s
 }
 
 /// The columns `user_from` reads, in order.
-pub const USER_COLUMNS: &str = "id, username, display_name, is_admin, is_agent, avatar, may_deploy, github_login, github_id";
+pub const USER_COLUMNS: &str =
+    "id, username, display_name, is_admin, is_agent, avatar, may_deploy, github_login, github_id, bio";
 
 /// How many columns `USER_COLUMNS` names.
-const USER_COLUMN_COUNT: usize = 9;
+const USER_COLUMN_COUNT: usize = 10;
 
 /// A user from a row that starts with `USER_COLUMNS`. The admin always may deploy.
 pub fn user_from(row: &turso::Row) -> turso::Result<User> {
@@ -173,6 +174,7 @@ pub fn user_from(row: &turso::Row) -> turso::Result<User> {
         may_deploy: is_admin || granted,
         github_login: row.get(7)?,
         github_id: row.get(8)?,
+        bio: row.get(9)?,
     })
 }
 
@@ -371,6 +373,7 @@ pub async fn sign_up(
                 may_deploy: first,
                 github_login: None,
                 github_id: None,
+                bio: String::new(),
             }
         };
 
