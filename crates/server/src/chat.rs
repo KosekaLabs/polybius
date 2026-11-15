@@ -63,13 +63,30 @@ fn ids(list: Option<String>) -> Vec<Id> {
     list.unwrap_or_default().split(',').filter_map(|id| id.trim().parse().ok()).collect()
 }
 
-/// Reads channels by a condition on `channels` (aliased `c`), with their members and managers.
+/// A channel's members in the order they joined it (those who joined together, as when it was made, by id), from the
+/// `joined_at:user_id` list `group_concat` made: its own order is not to be relied on.
+fn members_by_join(list: Option<String>) -> Vec<Id> {
+    let mut joined: Vec<(i64, Id)> = list
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|pair| {
+            let (at, id) = pair.trim().split_once(':')?;
+            Some((at.parse().ok()?, id.parse().ok()?))
+        })
+        .collect();
+    joined.sort_unstable();
+    joined.into_iter().map(|(_, id)| id).collect()
+}
+
+/// Reads channels by a condition on `channels` (aliased `c`), with their members (in the order they joined) and
+/// managers.
 async fn channels_where(db: &Db, condition: &str, params: impl turso::IntoParams) -> ApiResult<Vec<Channel>> {
     let conn = db.conn().await;
     let mut rows = conn
         .query(
             format!(
-                "SELECT c.id, c.kind, c.name, c.topic, (SELECT group_concat(user_id) FROM members WHERE channel_id = c.id),
+                "SELECT c.id, c.kind, c.name, c.topic,
+                        (SELECT group_concat(joined_at || ':' || user_id) FROM members WHERE channel_id = c.id),
                         (SELECT MAX(id) FROM messages WHERE channel_id = c.id AND thread_root IS NULL),
                         c.icon, c.has_folder, c.created_by, r.kind, r.name, r.remote,
                         COALESCE(NULLIF(c.display_name, ''), c.name) AS shown,
@@ -91,7 +108,7 @@ async fn channels_where(db: &Db, condition: &str, params: impl turso::IntoParams
             name: row.get(2)?,
             display_name: row.get(12)?,
             topic: row.get(3)?,
-            members: ids(members),
+            members: members_by_join(members),
             last_message_id: row.get(5)?,
             icon: row.get(6)?,
             has_folder: row.get(7)?,
@@ -1359,6 +1376,36 @@ mod tests {
         assert!(channel_by_id(&state.db, id).await.unwrap().unwrap().managers.is_empty());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn members_are_listed_in_the_order_they_joined() {
+        let (state, data, users) = crate::deploy::tests::people("members-order").await;
+        let (ada, bo, cy, claude) = (&users[0], &users[1], &users[2], &users[3]);
+        // Those who join together, as when it is made, by id.
+        let channel = make_channel(&state, ada, "Design", "", None, vec![cy.id, bo.id]).await.unwrap();
+        assert_eq!(channel.members, [ada.id, bo.id, cy.id]);
+        // Then as they joined: Cy before Claude, and Bo, back last.
+        let conn = state.db.conn().await;
+        conn.execute("INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, ?2, 0)", (channel.id, claude.id))
+            .await
+            .unwrap();
+        for (user, at) in [(ada.id, 100), (cy.id, 200), (claude.id, 300), (bo.id, 400)] {
+            conn.execute("UPDATE members SET joined_at = ?3 WHERE channel_id = ?1 AND user_id = ?2", (channel.id, user, at))
+                .await
+                .unwrap();
+        }
+        drop(conn);
+        let listed = channel_by_id(&state.db, channel.id).await.unwrap().unwrap();
+        assert_eq!(listed.members, [ada.id, cy.id, claude.id, bo.id]);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_broken_member_list_keeps_what_it_can() {
+        assert_eq!(members_by_join(None), Vec::<Id>::new());
+        assert_eq!(members_by_join(Some("5:3,2:9,x:4,5:1,7".into())), [9, 1, 3]);
     }
 
     #[tokio::test]
