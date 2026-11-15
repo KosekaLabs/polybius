@@ -109,16 +109,40 @@ fn origin_of(url: &str) -> String {
 /// the data and blob URLs the app makes), so neither a whiteboard nor a message can load anything from another host.
 async fn page_policy(request: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
     let api = request.uri().path().starts_with("/api/");
+    let hashed = hashed_name(request.uri().path());
     let mut response = next.run(request).await;
     if !api {
-        response.headers_mut().insert(
+        let ok = response.status() == StatusCode::OK;
+        let headers = response.headers_mut();
+        headers.insert(
             header::CONTENT_SECURITY_POLICY,
             axum::http::HeaderValue::from_static(
                 "frame-src 'none'; object-src 'none'; img-src 'self' data: blob:; media-src 'self' data: blob:",
             ),
         );
+        // A reload after a deploy must bring the new web client: its page, and every file without a hash in its name,
+        // are asked again each time (an unchanged one answers 304); those named by their hash never change.
+        if !headers.contains_key(header::CACHE_CONTROL) {
+            let policy = if hashed && ok { "public, max-age=31536000, immutable" } else { "no-cache" };
+            headers.insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static(policy));
+        }
     }
     response
+}
+
+/// Whether a file of the web client is named by the hash of its content, as Trunk names the scripts, the WebAssembly
+/// and the stylesheets it builds (`polybius-web-1a2b3c4d5e6f7a8b_bg.wasm`, `styles-1a2b3c4d5e6f7a8b.css`).
+fn hashed_name(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or_default();
+    let Some((stem, kind)) = name.rsplit_once('.') else { return false };
+    if !matches!(kind, "js" | "wasm" | "css") {
+        return false;
+    }
+    let stem = stem.strip_suffix("_bg").unwrap_or(stem);
+    let Some((before, hash)) = stem.rsplit_once('-') else { return false };
+    !before.is_empty()
+        && (8..=16).contains(&hash.len())
+        && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Refuses requests that change something, and live connections, made by another site's page. The session cookie is
@@ -173,6 +197,7 @@ async fn health() -> Json<Health> {
 fn api() -> Router<AppState> {
     Router::new()
         .route("/health", get(health))
+        .route("/version", get(deploy::current))
         .route("/session", get(auth::me).post(auth::sign_in).delete(auth::sign_out))
         .route("/users", post(auth::sign_up))
         .route("/users/{id}/avatar", get(profile::avatar))
@@ -480,4 +505,34 @@ fn main() -> Result<()> {
         .build()
         .context("Could not start the async runtime.")?
         .block_on(cli::run(args))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn hashed_names_are_told_apart() {
+        for path in [
+            "/polybius-web-1a2b3c4d5e6f7a8b_bg.wasm",
+            "/polybius-web-1a2b3c4d5e6f7a8b.js",
+            "/styles-0123456789abcdef.css",
+            "/themes-89abcdef.css",
+        ] {
+            assert!(super::hashed_name(path), "{path} is named by its hash");
+        }
+        for path in [
+            "/",
+            "/index.html",
+            "/sw.js",
+            "/ui/blur.js",
+            "/prompt/prompt.js",
+            "/prompt/prompt.css",
+            "/manifest.webmanifest",
+            "/vendor/xterm/addon-fit.js",
+            "/whiteboard/assets/index-BXhu7Gkt.js",
+            "/-1a2b3c4d5e6f7a8b.js",
+            "/icons/icon-192.png",
+        ] {
+            assert!(!super::hashed_name(path), "{path} is not named by its hash");
+        }
+    }
 }

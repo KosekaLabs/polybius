@@ -209,7 +209,8 @@ pub async fn workspace(State(state): State<AppState>, CurrentUser(me): CurrentUs
     let places: std::collections::HashSet<Id> = channels.iter().map(|c| c.id).collect();
     let drafts = state.live.drafts(|d| d.seen_by(me.id, &places));
     let live_drafts = crate::drafts::shares(&state.db, me.id).await;
-    Ok(Json(Workspace { me, users, channels, space, terminal, statuses, activities, drafts, live_drafts }))
+    let version = crate::deploy::running().to_owned();
+    Ok(Json(Workspace { me, users, channels, space, terminal, statuses, activities, drafts, live_drafts, version }))
 }
 
 /// `POST /api/channels`: an admin makes a channel.

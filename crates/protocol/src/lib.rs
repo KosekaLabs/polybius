@@ -465,6 +465,16 @@ pub struct Workspace {
     /// Whether the person's drafts show live to the others (else they see only that the person is typing).
     #[serde(default = "yes")]
     pub live_drafts: bool,
+    /// The commit the server was built from (`dev` when a deploy did not build it): read each time the live connection
+    /// opens, so a page learns when the server it talks to is a new version.
+    #[serde(default)]
+    pub version: String,
+}
+
+/// What `GET /api/version` answers: the commit the server was built from, `dev` when a deploy did not build it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Version {
+    pub commit: String,
 }
 
 fn yes() -> bool {

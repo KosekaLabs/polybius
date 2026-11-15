@@ -105,6 +105,7 @@ pub fn App() -> View {
         }
     });
     close_on_escape(store);
+    crate::version::watch(store);
     let thread_open = create_selector(move || {
         store.thread.with(Option::is_some) && store.screen.get() == Screen::Chat && store.pane.get() == Pane::Chat
     });
@@ -159,5 +160,6 @@ pub fn App() -> View {
             },
         })
         (notice(store))
+        (crate::version::pill(store))
     }
 }
