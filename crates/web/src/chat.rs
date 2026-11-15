@@ -547,8 +547,11 @@ fn message_view(
     let header = if with_header {
         view! {
             p(class="flex items-baseline gap-1") {
-                span(class="text-sm font-semibold text-text") { (name.get_clone()) }
-                (crate::parties::role_tag_of(store, author))
+                // (The name and its role sit together as in the sidebar; the time keeps to the name's baseline.)
+                span(class="inline-flex min-w-0 items-center gap-1/2") {
+                    span(class="text-sm font-semibold text-text") { (name.get_clone()) }
+                    (crate::parties::role_tag_of(store, author))
+                }
                 span(class="text-xs text-faint") { (time::clock(at)) }
             }
         }

@@ -529,8 +529,10 @@ fn comment_view(review: Review, id: Id, quoted: bool) -> View {
                 div(class="flex-none") { (picture) }
                 div(class="min-w-0 flex-1") {
                     p(class="flex flex-wrap items-baseline gap-x-1") {
-                        span(class="text-[13px] font-semibold text-text") { (name) }
-                        (tag)
+                        span(class="inline-flex min-w-0 items-center gap-1/2") {
+                            span(class="text-[13px] font-semibold text-text") { (name) }
+                            (tag)
+                        }
                         span(class="text-xs text-faint") { (at) (edited) }
                     }
                     (quote_view)
