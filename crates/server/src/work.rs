@@ -1656,6 +1656,27 @@ async fn set_up_with(
             listed.join("\n")
         ));
     }
+    // The archived channels the admin lets it read for this request: their repositories, read only, at their usual
+    // place, never a copy (theirs are hidden), and their messages through `read`.
+    let archived: Vec<Channel> = crate::archive::readable_archived(state, me.id, asker)
+        .await
+        .into_iter()
+        .filter(|c| state.git.path_of(c.id).is_dir())
+        .collect();
+    let mut mounts = mounts;
+    if !archived.is_empty() {
+        let listed: Vec<String> = archived
+            .iter()
+            .map(|c| format!("- #{} ({}): its repository {}", c.name, c.shown_name(), state.git.path_of(c.id).display()))
+            .collect();
+        system.push_str(&format!(
+            "\n\nArchived channels you may read, as the workspace's admin set it: no one is in them any more, and you \
+             read them only, never change them (no copy, no commit; clone one into your home to look at its files). \
+             Their messages: `read` with `#name`.\n{}",
+            listed.join("\n")
+        ));
+        mounts.extend(archived.iter().map(|c| Mount { path: state.git.path_of(c.id), writable: false }));
+    }
     // This place's own sessions, and no other place's: a conversation never reads another's.
     let sessions = place_sessions(&state.data, job.place())?;
     let system = format!("{system}\n\n{}", crate::jobs::CONTINUING);

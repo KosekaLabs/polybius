@@ -4,6 +4,12 @@
 //! admin brings it back from the settings, alone in it at first, inviting back whom they choose, at the end of the
 //! order. Deleting a channel removes it for good: its messages and their files, its drafts and read marks, its
 //! repository and the agent's copies of it. The backups made before still hold it.
+//!
+//! The admin may let an agent read archived channels (`agent_archived_{agent}`: none, the default; all; or only those
+//! listed): their repositories, read only in its container (never a copy, never a commit), and their messages, through
+//! its `read` tool. People never do. When the agent reads only the channels of the person asking
+//! (`space::agent_reads_own`), only the admin's requests get them, an archived channel having no one in it; else every
+//! request does.
 
 use std::time::Duration;
 
@@ -12,7 +18,10 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use polybius_protocol::{ArchivedChannel, Channel, ChannelKind, DeleteChannel, Event, FormerMember, Id, Unarchive, User};
+use polybius_protocol::{
+    ArchivedAccess, ArchivedChannel, ArchivedReading, Channel, ChannelKind, DeleteChannel, Event, FormerMember, Id, Unarchive,
+    User,
+};
 
 use crate::{
     AppState,
@@ -231,6 +240,7 @@ pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
         .await;
         finish(&conn, done).await?;
         drop(conn);
+        forget_in_access(&state.db, id).await;
         // Its repository, with the drafts and icons kept beside it in its folder; its picture; a folder from before
         // repositories, if one is left.
         let repository = state.git.path_of(id);
@@ -248,6 +258,121 @@ pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
     tell_gone(state, &channel, me.id);
     tracing::info!("{} deleted the channel {id} ({})", me.username, channel.name);
     Ok(channel)
+}
+
+/// The setting that holds which archived channels the agent `agent` may read.
+fn access_key(agent: Id) -> String {
+    format!("agent_archived_{agent}")
+}
+
+/// Which archived channels the agent `agent` may read, as the admin set it (none until then).
+pub async fn agent_access(db: &Db, agent: Id) -> ArchivedAccess {
+    let stored = crate::db::setting(db, &access_key(agent)).await.ok().flatten().unwrap_or_default();
+    match stored.as_str() {
+        "all" => ArchivedAccess { reads: ArchivedReading::All, channels: Vec::new() },
+        only if only.starts_with("only:") => ArchivedAccess {
+            reads: ArchivedReading::Only,
+            channels: only["only:".len()..].split(',').filter_map(|id| id.trim().parse().ok()).collect(),
+        },
+        _ => ArchivedAccess::default(),
+    }
+}
+
+/// The archived channels the agent `agent` reads when `asker` asks it something: those the admin lets it read, for
+/// the admin's requests, or for anyone's when the agent reads every channel, whoever asks.
+pub async fn readable_archived(state: &AppState, agent: Id, asker: &User) -> Vec<Channel> {
+    if !asker.is_admin && crate::space::agent_reads_own(&state.db).await {
+        return Vec::new();
+    }
+    let access = agent_access(&state.db, agent).await;
+    if access.reads == ArchivedReading::None {
+        return Vec::new();
+    }
+    let archived = crate::chat::archived_channels(&state.db).await.unwrap_or_default();
+    archived.into_iter().filter(|c| access.reads == ArchivedReading::All || access.channels.contains(&c.id)).collect()
+}
+
+/// Forgets a channel deleted from what each agent may read of the archived ones (its number may come again).
+async fn forget_in_access(db: &Db, id: Id) {
+    let keys: Vec<String> = {
+        let conn = db.conn().await;
+        let Ok(mut rows) = conn.query("SELECT key FROM settings WHERE key LIKE 'agent_archived_%'", ()).await else {
+            return;
+        };
+        let mut keys = Vec::new();
+        while let Ok(Some(row)) = rows.next().await {
+            if let Ok(key) = row.get::<String>(0) {
+                keys.push(key);
+            }
+        }
+        keys
+    };
+    for key in keys {
+        let Some(agent) = key.strip_prefix("agent_archived_").and_then(|a| a.parse::<Id>().ok()) else { continue };
+        let mut access = agent_access(db, agent).await;
+        if access.channels.contains(&id) {
+            access.channels.retain(|c| *c != id);
+            if let Err(e) = keep_access(db, agent, &access).await {
+                tracing::error!("Could not forget the deleted channel {id} in what agent {agent} reads: {e:?}");
+            }
+        }
+    }
+}
+
+/// Keeps which archived channels the agent `agent` may read.
+async fn keep_access(db: &Db, agent: Id, access: &ArchivedAccess) -> ApiResult<()> {
+    let value = match access.reads {
+        ArchivedReading::None => None,
+        ArchivedReading::All => Some("all".to_owned()),
+        ArchivedReading::Only => {
+            Some(format!("only:{}", access.channels.iter().map(Id::to_string).collect::<Vec<_>>().join(",")))
+        }
+    };
+    crate::db::set_setting(db, &access_key(agent), value.as_deref()).await
+}
+
+/// The agent `id`, for the admin: refused to anyone else, not found if it is not an agent.
+async fn agent_for(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
+    admin_only(me, "chooses which archived channels an agent reads")?;
+    crate::auth::user_by_id(&state.db, id)
+        .await?
+        .filter(|u| u.is_agent)
+        .ok_or_else(|| ApiError::NotFound("There is no such agent.".into()))
+}
+
+/// `GET /api/agents/{id}/archived`: which archived channels an agent may read (the admin only).
+pub async fn view_access(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+) -> ApiResult<Json<ArchivedAccess>> {
+    let agent = agent_for(&state, &me, id).await?;
+    Ok(Json(agent_access(&state.db, agent.id).await))
+}
+
+/// `PUT /api/agents/{id}/archived`: the admin chooses which archived channels an agent may read: none, all, or only
+/// those listed (each an archived channel). It applies from the agent's next piece of work.
+pub async fn edit_access(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+    Json(form): Json<ArchivedAccess>,
+) -> ApiResult<Json<ArchivedAccess>> {
+    let agent = agent_for(&state, &me, id).await?;
+    let mut access = ArchivedAccess { reads: form.reads, channels: Vec::new() };
+    if form.reads == ArchivedReading::Only {
+        let archived = crate::chat::archived_channels(&state.db).await?;
+        for channel in form.channels {
+            if !archived.iter().any(|c| c.id == channel) {
+                return Err(ApiError::BadRequest(format!("Channel {channel} is not an archived channel.")));
+            }
+            if !access.channels.contains(&channel) {
+                access.channels.push(channel);
+            }
+        }
+    }
+    keep_access(&state.db, agent.id, &access).await?;
+    Ok(Json(agent_access(&state.db, agent.id).await))
 }
 
 /// `GET /api/channels/archived`: the archived channels, the latest archived first, each with who was in it (the admin
@@ -616,6 +741,55 @@ mod tests {
             let ids: Vec<(Id, bool)> = copies.iter().map(|(c, writable)| (c.id, *writable)).collect();
             assert_eq!(ids, [(open.id, true)]);
         }
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn the_admin_chooses_which_archived_channels_an_agent_reads() {
+        let (state, data, users) = crate::deploy::tests::people("archive-reading").await;
+        let (ada, bo, claude) = (&users[0], &users[1], &users[3]);
+        let design = make_channel(&state, ada, "Design", "", None, vec![bo.id]).await.unwrap();
+        let engine = make_channel(&state, ada, "Engine", "", None, vec![bo.id]).await.unwrap();
+        let open = make_channel(&state, ada, "General", "", None, vec![bo.id]).await.unwrap();
+        archive(&state, ada, design.id).await.unwrap();
+        archive(&state, ada, engine.id).await.unwrap();
+        let read = |asker: &User| {
+            let (state, asker) = (state.clone(), asker.clone());
+            async move { readable_archived(&state, claude.id, &asker).await.iter().map(|c| c.id).collect::<Vec<_>>() }
+        };
+        let set = |me: &User, reads, channels: Vec<Id>| {
+            let (state, me) = (state.clone(), me.clone());
+            async move {
+                let form = Json(ArchivedAccess { reads, channels });
+                edit_access(State(state), CurrentUser(me), Path(claude.id), form).await.map(|Json(saved)| saved)
+            }
+        };
+        // None until the admin says so.
+        assert_eq!(agent_access(&state.db, claude.id).await, ArchivedAccess::default());
+        assert!(read(ada).await.is_empty());
+        // Only the admin chooses, and only among archived channels.
+        assert!(set(bo, ArchivedReading::All, Vec::new()).await.is_err());
+        assert!(set(ada, ArchivedReading::Only, vec![open.id]).await.is_err());
+        let saved = set(ada, ArchivedReading::Only, vec![design.id, design.id]).await.unwrap();
+        assert_eq!(saved, ArchivedAccess { reads: ArchivedReading::Only, channels: vec![design.id] });
+        // With the agent kept to the asker's channels (a new workspace's rule), only the admin's requests get them.
+        assert_eq!(read(ada).await, [design.id]);
+        assert!(read(bo).await.is_empty());
+        assert_eq!(set(ada, ArchivedReading::All, Vec::new()).await.unwrap().reads, ArchivedReading::All);
+        assert_eq!(read(ada).await, [design.id, engine.id]);
+        // Open reading: every request does.
+        crate::db::set_setting(&state.db, crate::space::AGENT_READS_OWN, Some("0")).await.unwrap();
+        assert_eq!(read(bo).await, [design.id, engine.id]);
+        // A channel brought back is no longer one of them; one deleted is forgotten in the lists.
+        assert_eq!(set(ada, ArchivedReading::Only, vec![design.id, engine.id]).await.unwrap().channels.len(), 2);
+        unarchive(&state, ada, engine.id, &[]).await.unwrap();
+        assert_eq!(read(bo).await, [design.id]);
+        delete(&state, ada, design.id).await.unwrap();
+        assert_eq!(agent_access(&state.db, claude.id).await.channels, [engine.id]);
+        assert!(read(bo).await.is_empty());
+        assert_eq!(set(ada, ArchivedReading::None, Vec::new()).await.unwrap(), ArchivedAccess::default());
+        assert_eq!(crate::db::setting(&state.db, "agent_archived_4").await.unwrap(), None);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

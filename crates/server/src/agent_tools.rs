@@ -359,11 +359,12 @@ async fn parties(state: &AppState, caller: &Caller) -> Result<Value, String> {
     Ok(json!({ "parties": listed }))
 }
 
-/// Every channel the agent may know of for the asker, with its members.
+/// Every channel the agent may know of for the asker, with its members, and the archived ones it may read for them.
 async fn channels(state: &AppState, caller: &Caller) -> Result<Value, String> {
     let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
     let channels = known_channels(state, caller).await?;
-    let listed: Vec<Value> = channels
+    let archived = crate::archive::readable_archived(state, caller.agent.id, &caller.asker).await;
+    let mut listed: Vec<Value> = channels
         .iter()
         .map(|c| {
             let members: Vec<Value> = users.iter().filter(|u| c.members.contains(&u.id)).map(party).collect();
@@ -377,6 +378,18 @@ async fn channels(state: &AppState, caller: &Caller) -> Result<Value, String> {
             })
         })
         .collect();
+    // (Archived: no one is in them; read only.)
+    listed.extend(archived.iter().map(|c| {
+        json!({
+            "id": c.id,
+            "name": format!("#{}", c.name),
+            "display_name": c.shown_name(),
+            "topic": c.topic,
+            "repository": has_repository(state, c),
+            "members": [],
+            "archived": true,
+        })
+    }));
     Ok(json!({ "channels": listed }))
 }
 
@@ -571,7 +584,24 @@ async fn update(state: &AppState, caller: &Caller) -> Result<Value, String> {
 /// or a channel it is in, only when the asker can see it too. With how it is named.
 async fn readable(state: &AppState, caller: &Caller, from: &str) -> Result<(Option<Channel>, String), String> {
     let (asker, agent) = (&caller.asker, &caller.agent);
-    match target(state, from).await? {
+    let found = match target(state, from).await {
+        Ok(found) => found,
+        // An archived channel the admin lets it read, for this request (no one is in it: only reading).
+        Err(problem) => {
+            let Some(name) = from.trim().strip_prefix('#').or_else(|| from.trim().strip_prefix('\u{FF03}')) else {
+                return Err(problem);
+            };
+            let archived = crate::archive::readable_archived(state, agent.id, asker).await;
+            return match find_channel(archived, name.trim()) {
+                Ok(channel) => {
+                    let said = format!("#{} (archived)", channel.name);
+                    Ok((Some(channel), said))
+                }
+                Err(_) => Err(problem),
+            };
+        }
+    };
+    match found {
         Target::Party(party) => {
             if party.id == agent.id {
                 return Err("That is you: read someone's conversation with you.".into());
@@ -690,13 +720,15 @@ fn listing() -> Value {
             "name": "channels",
             "description": "The workspace's channels (every one, or only those of the person you work for, as the admin \
                 set it): its id, its fixed name (`#name`, which never changes), the name people see, its topic, whether \
-                it has a repository, and its members with their roles.",
+                it has a repository, and its members with their roles; then the archived channels the admin lets you \
+                read, if any (`archived`, no members; read only).",
             "inputSchema": { "type": "object", "properties": {} },
         },
         {
             "name": "read",
             "description": "Reads a conversation you are in, oldest first: your direct conversation with a party, or a \
-                channel you are in, or a thread in either. Only what the person you work for can see too.",
+                channel you are in, or a thread in either. Only what the person you work for can see too; and the \
+                archived channels the admin lets you read.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -998,6 +1030,33 @@ mod tests {
         crate::updates::grant(&state, users[3].id, false).await.unwrap();
         assert!(update(&ada).await.starts_with("You may not update Polybius"));
         assert!(told(&users[0], None).contains("`update` updates Polybius"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn the_agent_reads_the_archived_channels_it_is_let_read() {
+        let (state, data, users) = workspace("archived").await;
+        let calls = Calls::default();
+        crate::archive::archive(&state, &users[0], 3).await.unwrap();
+        let (ada, bo) = (caller(&users, 0), caller(&users, 1));
+        let from_team = json!({ "from": "#team" });
+        // Not until the admin lets it.
+        assert!(call(&state, &ada, &calls, "read", &from_team).await.is_err());
+        crate::db::set_setting(&state.db, "agent_archived_4", Some("all")).await.unwrap();
+        let got = call(&state, &ada, &calls, "read", &from_team).await.unwrap();
+        assert_eq!(got["from"], "#team (archived)");
+        assert_eq!(got["messages"][0]["text"], "Lunch?", "{got}");
+        let listed = call(&state, &ada, &calls, "channels", &json!({})).await.unwrap();
+        let team = listed["channels"].as_array().unwrap().iter().find(|c| c["name"] == "#team").unwrap().clone();
+        assert_eq!((team["archived"].as_bool(), team["members"].as_array().map(Vec::len)), (Some(true), Some(0)));
+        // Read only: nothing is written there.
+        let post = json!({ "to": "#team", "text": "Hello" });
+        assert!(call(&state, &ada, &calls, "post", &post).await.is_err());
+        // Kept to the asker's channels (a new workspace's rule), only the admin's requests read it.
+        assert!(call(&state, &bo, &calls, "read", &from_team).await.is_err());
+        crate::db::set_setting(&state.db, crate::space::AGENT_READS_OWN, Some("0")).await.unwrap();
+        assert!(call(&state, &bo, &calls, "read", &from_team).await.is_ok());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

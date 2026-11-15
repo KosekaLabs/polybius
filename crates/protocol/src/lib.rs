@@ -663,6 +663,26 @@ pub struct ChannelOrder {
     pub order: Vec<Id>,
 }
 
+/// Which archived channels an agent may read, as the admin sets it: none (the default), all of them, or only those
+/// listed. It reads them only (their repositories, read only, and their messages), never changes them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ArchivedReading {
+    #[default]
+    None,
+    All,
+    Only,
+}
+
+/// What `GET` and `PUT /api/agents/{id}/archived` say and take: which archived channels the agent may read (`channels`:
+/// those listed, with `Only`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchivedAccess {
+    pub reads: ArchivedReading,
+    #[serde(default)]
+    pub channels: Vec<Id>,
+}
+
 /// What `POST /api/channels/{id}/unarchive` takes: the former members invited back. The admin is always in it again;
 /// no one else is unless chosen here.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
