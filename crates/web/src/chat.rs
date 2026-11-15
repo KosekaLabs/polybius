@@ -19,7 +19,7 @@ use crate::{
     composer::composer,
     store::{Dialog, Pane, Screen, Store},
     time,
-    ui::{avatar, channel_badge, icon},
+    ui::{avatar, channel_face, icon},
 };
 
 /// Messages from the same person within this many milliseconds share one header.
@@ -85,10 +85,43 @@ pub fn listen_for_held(store: Store) {
     on_click.forget(); // lives as long as the page
 }
 
-/// A channel in the sidebar: a pill with its badge, its name, and under it what people are doing there now, else its
-/// topic; and a drop when something new was posted.
+/// Opens a channel's settings when a finger rests on its entry (on a touch screen, where no gear shows on hover): the
+/// press starts the wait, moving or lifting the finger first ends it, and the click its release sends is dropped.
+fn hold_for_settings(store: Store, id: Id) -> impl Fn(web_sys::PointerEvent) + Copy {
+    thread_local! {
+        static WAIT: RefCell<Option<(Timeout, i32, i32)>> = const { RefCell::new(None) };
+    }
+    move |e: web_sys::PointerEvent| match e.type_().as_str() {
+        "pointerdown" if e.pointer_type() == "touch" => {
+            // (The timer stays where it is until the finger lifts: it is never dropped while it runs.)
+            let timeout = Timeout::new(HOLD_MS, move || {
+                HELD_PRESS.set(true);
+                store.dialog.set(Some(Dialog::Channel(id)));
+            });
+            WAIT.with_borrow_mut(|w| *w = Some((timeout, e.client_x(), e.client_y())));
+        }
+        "pointermove" => {
+            let far = WAIT.with_borrow(|w| {
+                w.as_ref()
+                    .is_some_and(|(_, x, y)| (e.client_x() - x).abs() > HOLD_SLOP_PX || (e.client_y() - y).abs() > HOLD_SLOP_PX)
+            });
+            if far {
+                WAIT.with_borrow_mut(|w| *w = None);
+            }
+        }
+        _ => WAIT.with_borrow_mut(|w| *w = None),
+    }
+}
+
+/// A channel in the sidebar: a pill with its picture or badge, its name, and under it what people are doing there now,
+/// else its topic; a drop when something new was posted. For whoever manages it, a gear on hover in the drop's place
+/// opens its settings (a long press does on a touch screen).
 fn sidebar_row(store: Store, id: Id) -> View {
-    let shown = create_selector(move || store.channel(id).map(|c| (store.title(&c), c.icon.clone())));
+    let shown = create_selector(move || store.channel(id).map(|c| (store.title(&c), c.picture, c.icon.clone())));
+    let manages = create_selector(move || {
+        store.channel(id).is_some_and(|c| store.me.with(|me| me.as_ref().is_some_and(|me| c.manageable_by(me))))
+    });
+    let held = hold_for_settings(store, id);
     let line = create_selector(move || {
         let me = store.me_id();
         let doing: Vec<(Id, Activity)> = store.activities.with(|all| {
@@ -109,15 +142,21 @@ fn sidebar_row(store: Store, id: Id) -> View {
         }
     };
     view! {
+        div(class=move || if manages.get() { "side-entry manageable" } else { "side-entry" }) {
         button(
             r#type="button",
             class=class,
             aria-current=move || if store.current.get() == Some(id) && store.screen.get() == Screen::Chat { "page" } else { "false" },
             on:click=move |_| store.open(id),
+            on:pointerdown=move |e: web_sys::PointerEvent| if manages.get_untracked() { held(e) },
+            on:pointermove=held,
+            on:pointerup=held,
+            on:pointercancel=held,
+            on:contextmenu=move |e: web_sys::MouseEvent| if manages.get_untracked() && HELD_PRESS.get() { e.prevent_default() },
         ) {
             (match shown.get_clone() {
-                Some((title, channel_icon)) => {
-                    let lead = channel_badge(channel_icon, "h-9 w-9", "h-[18px] w-[18px]");
+                Some((title, picture, channel_icon)) => {
+                    let lead = channel_face(id, picture, channel_icon, "h-9 w-9", "h-[18px] w-[18px]");
                     view! {
                         (lead)
                         span(class="min-w-0 flex-1 leading-tight") {
@@ -136,6 +175,20 @@ fn sidebar_row(store: Store, id: Id) -> View {
             } else {
                 view! {}
             })
+        }
+        (if manages.get() {
+            view! {
+                button(
+                    r#type="button",
+                    class="btn btn-icon side-action side-gear",
+                    aria-label="The channel's settings",
+                    title="The channel's settings",
+                    on:click=move |_| store.dialog.set(Some(Dialog::Channel(id))),
+                ) { (icon("settings-minimalistic", "h-5 w-5")) }
+            }
+        } else {
+            view! {}
+        })
         }
     }
 }
@@ -751,7 +804,16 @@ fn conversation_header(store: Store) -> View {
         store.current.get().and_then(|id| store.channel(id)).map(|c| {
             let other = (c.kind == ChannelKind::Direct).then(|| store.other_member(&c).unwrap_or_else(|| store.me_id()));
             let code = c.kind == ChannelKind::Channel && c.repository.is_some();
-            (c.id, c.kind, store.title(&c), c.topic.clone(), c.icon.clone(), (c.has_folder, code), c.members.clone(), other)
+            (
+                c.id,
+                c.kind,
+                store.title(&c),
+                c.topic.clone(),
+                (c.picture, c.icon.clone()),
+                (c.has_folder, code),
+                c.members.clone(),
+                other,
+            )
         })
     });
     view! {
@@ -762,7 +824,7 @@ fn conversation_header(store: Store) -> View {
                     Some((id, kind, title, topic, channel_icon, (has_folder, has_code), members, other)) => {
                         let lead = match other {
                             Some(user) => crate::parties::face(store, user, "h-9 w-9 text-xs"),
-                            None => channel_badge(channel_icon, "h-9 w-9", "h-[18px] w-[18px]"),
+                            None => channel_face(id, channel_icon.0, channel_icon.1, "h-9 w-9", "h-[18px] w-[18px]"),
                         };
                         // A direct conversation's other party: their role beside their name, and whether they are here.
                         let party = other.filter(|u| *u != store.me_id()).and_then(|u| store.user(u));

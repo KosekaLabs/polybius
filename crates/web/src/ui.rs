@@ -79,6 +79,23 @@ pub fn channel_badge(icon_name: Option<String>, size: &'static str, icon_size: &
     view! { span(class=class) { (glyph) } }
 }
 
+/// A channel's face: its picture, else its icon in a soft circle of the accent (a hash when it has neither).
+pub fn channel_face(
+    channel_id: Id,
+    picture: Option<i64>,
+    icon_name: Option<String>,
+    size: &'static str,
+    icon_size: &'static str,
+) -> View {
+    match picture {
+        Some(version) => {
+            let src = format!("/api/channels/{channel_id}/picture?v={version}");
+            view! { img(class=format!("flex-none rounded-full object-cover {size}"), src=src, alt="", loading="lazy", draggable="false") }
+        }
+        None => channel_badge(icon_name, size, icon_size),
+    }
+}
+
 /// A dialog floating over the app, over a blur: a pane of glass rising in. Clicking outside it, or Escape, calls
 /// `close` (which takes it away: it is called from events, never from an effect, since closing disposes the dialog).
 pub fn dialog(close: impl Fn() + Copy + 'static, title: &'static str, wide: bool, content: View) -> View {
