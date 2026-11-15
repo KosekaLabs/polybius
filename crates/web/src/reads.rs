@@ -1,8 +1,8 @@
 //! Read receipts: who has read one's messages. The page tells the server how far the person has read where it shows a
 //! conversation or a thread while it is in front of them (visible and focused), a second after it moves at most, and
 //! never the same twice. Under one's own messages, the other parties who have read them show as small pictures, each
-//! once, under the newest of one's messages they have read; hovering the row (or pressing it long) names them, with
-//! when.
+//! once, on the newest of one's messages they have read (stacked on its bottom-right corner); hovering them (or
+//! pressing them long) names them, with when.
 
 use std::{
     cell::{Cell, RefCell},
@@ -30,6 +30,8 @@ const WAIT_MS: u32 = 1_000;
 const LONG_PRESS_MS: u32 = 450;
 /// How long the names stay after a long press.
 const SHOWN_MS: u32 = 4_000;
+/// How many readers' pictures a message shows at most: a pill counts the others.
+const FACES: usize = 3;
 
 /// Who shows under each of one's own messages: each other party in the place, with the newest message they have read
 /// there, under the newest of one's messages they have read (at or after one's message, and before one's next one).
@@ -104,8 +106,9 @@ fn read_by(store: Store, readers: &[ReadMark]) -> String {
     format!("Read by {}", named.join(", "))
 }
 
-/// The row under one of one's messages: the pictures of who read it (none: nothing), naming them on a hover, a focus
-/// or a long press.
+/// Who read one of one's messages (none: nothing): their pictures stacked on its bottom-right corner, the first to read
+/// on the corner and each next one to the left of the one before and over it (styles.css, `.receipts`), three at
+/// most, then a pill counting the others. All of them are named, with when, on a hover, a focus or a long press.
 pub fn receipts_view(store: Store, readers: ReadSignal<Vec<ReadMark>>) -> View {
     let pressed = create_signal(false);
     let timer: Rc<RefCell<Option<gloo_timers::callback::Timeout>>> = Rc::default();
@@ -143,11 +146,17 @@ pub fn receipts_view(store: Store, readers: ReadSignal<Vec<ReadMark>>) -> View {
             let label = words.clone();
             let faces = list
                 .iter()
+                .take(FACES)
                 .map(|m| {
                     let user = m.user_id;
-                    view! { span(class="receipt-face") { (avatar(store, user, "h-4 w-4 text-[7px]")) } }
+                    let face = avatar(store, user, "h-[var(--read-face)] w-[var(--read-face)] text-[7px]");
+                    view! { span(class="receipt-face") { (face) } }
                 })
                 .collect::<Vec<_>>();
+            let more = match list.len().saturating_sub(FACES) {
+                0 => view! {},
+                others => view! { span(class="receipt-more") { (format!("+{others}")) } },
+            };
             let (start, end, cancel) = (start.clone(), end.clone(), cancel.clone());
             view! {
                 div(class="receipts") {
@@ -160,7 +169,7 @@ pub fn receipts_view(store: Store, readers: ReadSignal<Vec<ReadMark>>) -> View {
                         on:pointercancel=cancel,
                         on:contextmenu=|e: web_sys::MouseEvent| e.prevent_default(),
                     ) {
-                        (faces)
+                        span(class="receipt-stack") { (faces) (more) }
                         span(class="receipt-names glass-chip", aria-hidden="true") { (words) }
                     }
                 }
