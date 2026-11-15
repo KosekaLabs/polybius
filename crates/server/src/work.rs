@@ -47,9 +47,11 @@ mod unmerged;
 
 pub use session::resident_work;
 
-/// How long a piece of work may take before it is stopped, and that in words.
-const WORK_TIMEOUT: Duration = Duration::from_secs(3 * 60 * 60);
-const WORK_LIMIT: &str = "3 hours";
+/// The admin changed how long `agent`'s sessions may run: its sessions running have the new limit at once (a piece of
+/// work run once keeps the limit it started with).
+pub fn limit_changed(agent: Id, limit: Option<Duration>) {
+    session::limit_changed(agent, limit);
+}
 
 /// The workspace's instructions for agents, at its root.
 pub const INSTRUCTIONS: &str = "AGENTS.md";
@@ -1771,6 +1773,9 @@ pub async fn work(
     let author = author_for(&asker, me, matches!(asked, Asked::Standing(_)));
     let Setup { copies, identity, place, permissions, desk, tools, system, mounts, masks, sessions } =
         set_up(state, agent, me, channel, &asker, author, job).await?;
+    // It may take as long as the agent's sessions may run (the admin's setting), and is stopped then.
+    let limit = crate::session_limit::limit(state, me.id).await;
+    let limit_words = crate::session_limit::in_words(limit);
     // The place's session goes on if it has one (or starts anew if it cannot).
     let mut session = crate::jobs::session(&state.db, job.place()).await;
     // People's messages come as notices when it has its tools, and it reads them with its tools (see `notices`); on its
@@ -1861,7 +1866,7 @@ pub async fn work(
             });
         }
         let followed = tokio::select! {
-            run = crate::jobs::follow(child, job, &state.data, WORK_TIMEOUT) => Some(run),
+            run = crate::jobs::follow(child, job, &state.data, limit) => Some(run),
             // A restart's time is up: Claude Code is stopped (its container with it), and what it did comes in.
             () = cut_short() => None,
         };
@@ -1876,7 +1881,7 @@ pub async fn work(
             break None;
         };
         if resuming && run.never_began() {
-            let why = run.answer(WORK_LIMIT).err().unwrap_or_default();
+            let why = run.answer(&limit_words).err().unwrap_or_default();
             tracing::warn!("The agent's session {id} in channel {} could not go on ({why}): it starts anew", channel.id);
             session = None;
             continue;
@@ -1893,7 +1898,7 @@ pub async fn work(
         desk.close(state).await;
     }
     let Some(run) = run else { return Ok(cut(state, &copies, me, &asker, channel, job).await) };
-    let answer = run.answer(WORK_LIMIT);
+    let answer = run.answer(&limit_words);
     let stopped = run.stopped_by().map(|who| (who.to_owned(), job.last_step()));
     // Whether it sent its answer itself, through its draft; it types nowhere once done (its draft, if any, stays).
     let sent_here = tools.as_ref().is_some_and(|tools| tools.wrote_in(job.place()));

@@ -41,6 +41,7 @@ mod reads;
 mod repos;
 mod resident;
 mod screentime;
+mod session_limit;
 mod space;
 mod subagents;
 mod terminal;
@@ -291,6 +292,7 @@ fn api() -> Router<AppState> {
         .route("/agents/{id}/stop", post(jobs::stop_agent))
         .route("/agents/{id}/looks", get(looks::view).put(looks::edit))
         .route("/agents/{id}/subagents", get(subagents::view).put(subagents::edit))
+        .route("/agents/{id}/session-limit", get(session_limit::view).put(session_limit::edit))
         .route("/agents/{id}/archived", get(archive::view_access).put(archive::edit_access))
         .route("/pulls/{id}/merge", post(pulls::merge))
         .route("/pulls/{id}/comments", get(comments::list))
