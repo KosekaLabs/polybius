@@ -4,12 +4,13 @@
 //! and for a person who is here, small marks of the devices they are on (a phone, a computer, or both) at the line's
 //! end; under it, what they are doing wherever it happens (never where): a person writing, recording or attaching a
 //! file, else online, away or last seen; an agent thinking or using tools, then always a robot with how many of its
-//! subagents run. For the admin, an agent at work has Stop inside its entry. In a conversation, what people do there
+//! subagents run. Of someone writing, the server says only to whom, as one may know it: to oneself ("Writing…"), to an
+//! agent ("Grinding…"), or anything else ("Chatting…"). For the admin, an agent at work has Stop inside its entry. In a conversation, what people do there
 //! shows above one's editable bubble, unless their live draft shows it; an agent's work never does.
 
 use gloo_timers::callback::Interval;
 use polybius_protocol::{
-    Activity, Channel, ChannelKind, Devices, Event, Id, NewDirect, PartyStatus, Presence, Role, StopAgent,
+    Activity, Channel, ChannelKind, Devices, Event, Id, NewDirect, PartyStatus, Presence, Role, StopAgent, WritingTo,
 };
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -128,9 +129,24 @@ pub fn agent_state(status: Option<&PartyStatus>) -> Option<&'static str> {
     }
 }
 
+/// What someone writing is doing, in a word, by to whom they write: to the one looking, to an agent, or anything else
+/// (an older server does not say: writing).
+fn writing(to: Option<WritingTo>) -> &'static str {
+    match to {
+        Some(WritingTo::You) | None => "Writing…",
+        Some(WritingTo::Agent) => "Grinding…",
+        Some(WritingTo::Others) => "Chatting…",
+    }
+}
+
 /// The words under a party's name in the sidebar, beside their tag: what they are doing (a person or an agent
 /// writing a draft), else an agent's state or a person's presence. None for an agent at rest.
 pub fn line_under_name(status: Option<&PartyStatus>, agent: bool, now: f64) -> Option<String> {
+    if let Some(status) = status
+        && status.activity == Some(Activity::Typing)
+    {
+        return Some(writing(status.writing_to).to_owned());
+    }
     if let Some(activity) = status.and_then(|s| s.activity) {
         let mut words = doing(activity).to_owned();
         if let Some(first) = words.get_mut(..1) {
@@ -548,6 +564,23 @@ mod tests {
         assert_eq!(line_under_name(Some(&thinking), true, 0.0).as_deref(), Some("Thinking…"));
         assert_eq!(line_under_name(Some(&PartyStatus::default()), true, 0.0), None);
         assert_eq!(line_under_name(None, true, 0.0), None);
+    }
+
+    #[test]
+    fn writing_in_words_by_to_whom() {
+        let writes = |writing_to| PartyStatus { activity: Some(Activity::Typing), writing_to, ..PartyStatus::default() };
+        // To the one looking, to an agent, anything else.
+        assert_eq!(line_under_name(Some(&writes(Some(WritingTo::You))), false, 0.0).as_deref(), Some("Writing…"));
+        assert_eq!(line_under_name(Some(&writes(Some(WritingTo::Agent))), false, 0.0).as_deref(), Some("Grinding…"));
+        assert_eq!(line_under_name(Some(&writes(Some(WritingTo::Others))), false, 0.0).as_deref(), Some("Chatting…"));
+        // An agent writing through its draft, the same, before its state.
+        let drafting = PartyStatus { thinking: true, ..writes(Some(WritingTo::Agent)) };
+        assert_eq!(line_under_name(Some(&drafting), true, 0.0).as_deref(), Some("Grinding…"));
+        // An older server says nothing of to whom: writing.
+        assert_eq!(line_under_name(Some(&writes(None)), false, 0.0).as_deref(), Some("Writing…"));
+        // Recording and attaching stay as they are, whatever is said of writing.
+        let recording = PartyStatus { activity: Some(Activity::Recording), ..writes(Some(WritingTo::Others)) };
+        assert_eq!(line_under_name(Some(&recording), false, 0.0).as_deref(), Some("Recording…"));
     }
 
     #[test]

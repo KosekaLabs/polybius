@@ -19,7 +19,7 @@ use std::{
 
 use polybius_protocol::{Activity, Attachment, Draft, DraftUpdate, Event, Id, PlaceActivity, Timestamp};
 
-use crate::{AppState, db::Db};
+use crate::{AppState, db::Db, presence::Audience};
 
 /// Where a draft is written: its writer, the conversation, and the thread in it (or none).
 pub type Key = (Id, Id, Option<Id>);
@@ -320,18 +320,20 @@ pub fn tell(state: &AppState, told: Told) {
     }
 }
 
-/// Typing begins or goes on (`true`), or stops, for `user` in a place, as its members hear it.
-async fn typing(state: &AppState, user: Id, channel_id: Id, thread_root: Option<Id>, on: bool, members: Arc<[Id]>) {
+/// Typing begins or goes on (`true`), or stops, for `user` in a place, as its members hear it (`audience`, with the
+/// place's other party if it is a direct conversation).
+async fn typing(state: &AppState, user: Id, channel_id: Id, thread_root: Option<Id>, on: bool, audience: Audience) {
     let activity = PlaceActivity { channel_id, thread_root, user_id: user, activity: Activity::Typing };
     let now = crate::db::now();
-    let changes = state.live.track(|tracker| tracker.activity_for(activity, on, members, now, TYPING_LASTS));
+    let changes = state.live.track(|tracker| tracker.activity_for(activity, on, audience, now, TYPING_LASTS));
     crate::presence::tell(state, changes).await;
 }
 
-/// Takes in a draft from `me`'s client over `connection`, given the place's members (`members`, read lately). Its files
-/// are read again only when they change.
-pub async fn take(state: &AppState, connection: u64, me: Id, update: DraftUpdate, members: Arc<[Id]>) {
-    if !members.contains(&me) {
+/// Takes in a draft from `me`'s client over `connection`, given the place's members (read lately, with its other party
+/// if it is a direct conversation). Its files are read again only when they change.
+pub async fn take(state: &AppState, connection: u64, me: Id, update: DraftUpdate, audience: impl Into<Audience>) {
+    let audience: Audience = audience.into();
+    if !audience.members.contains(&me) {
         return;
     }
     let key = (me, update.channel_id, update.thread_root);
@@ -342,10 +344,10 @@ pub async fn take(state: &AppState, connection: u64, me: Id, update: DraftUpdate
         _ => crate::files::unsent_of(&state.db, me, &wanted).await.unwrap_or_default(),
     };
     let now = crate::db::now();
-    let outcome = state.live.drafts(|d| d.update(me, connection, update, attachments, &members, now));
+    let outcome = state.live.drafts(|d| d.update(me, connection, update, attachments, &audience.members, now));
     tell(state, outcome.told);
     if let Some(on) = outcome.typing {
-        typing(state, me, key.1, key.2, on, members).await;
+        typing(state, me, key.1, key.2, on, audience).await;
     }
 }
 
@@ -355,7 +357,7 @@ pub async fn posted(state: &AppState, user: Id, channel_id: Id, thread_roots: &[
     for thread_root in thread_roots.iter().copied().collect::<HashSet<_>>() {
         let told = state.live.drafts(|d| d.end((user, channel_id, thread_root), Some(message)));
         tell(state, told);
-        typing(state, user, channel_id, thread_root, false, Arc::from(Vec::new())).await;
+        typing(state, user, channel_id, thread_root, false, Audience::default()).await;
     }
 }
 

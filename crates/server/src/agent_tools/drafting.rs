@@ -21,7 +21,6 @@ use std::{
         unix::ffi::OsStrExt,
     },
     path::{Component, Path, PathBuf},
-    sync::Arc,
 };
 
 use polybius_protocol::{
@@ -35,6 +34,7 @@ use crate::{
     auth::role,
     drafts::{MAX_FILES, OBJECT, words},
     jobs::Place,
+    presence::{Audience, Party},
 };
 
 /// The agent writes through no live connection: its drafts are never recording.
@@ -149,8 +149,17 @@ fn open_beneath(root: &Path, relative: &Path) -> std::io::Result<std::fs::File> 
     Ok(at)
 }
 
-/// The agent types in a place (`on`) while it has a draft there, until its turn ends; or no longer.
-fn typing(state: &AppState, calls: &Calls, agent: Id, channel: &Channel, thread_root: Option<Id>, on: bool) {
+/// The agent types in a place (`on`) while it has a draft there, until its turn ends; or no longer. `with` is the
+/// place's other party, if it is a direct conversation.
+fn typing(
+    state: &AppState,
+    calls: &Calls,
+    agent: Id,
+    channel: &Channel,
+    with: Option<Party>,
+    thread_root: Option<Id>,
+    on: bool,
+) {
     let place = (channel.id, thread_root);
     if on {
         held(&calls.typing).insert(place);
@@ -158,19 +167,21 @@ fn typing(state: &AppState, calls: &Calls, agent: Id, channel: &Channel, thread_
         held(&calls.typing).remove(&place);
     }
     let activity = PlaceActivity { channel_id: channel.id, thread_root, user_id: agent, activity: Activity::Typing };
-    let members: Arc<[Id]> = channel.members.clone().into();
+    let audience = Audience { members: channel.members.clone().into(), with };
     let now = crate::db::now();
-    let changes = state.live.track(|tracker| tracker.activity_for(activity, on, members, now, TYPING_LASTS));
+    let changes = state.live.track(|tracker| tracker.activity_for(activity, on, audience, now, TYPING_LASTS));
     state.live.tell(&changes);
 }
 
 /// Changes the agent's draft in a place (its words and its files, as `edit` does) in one step, and tells the place's
-/// members. Answers it as it is then (none: emptied, it is gone).
+/// members (`with`: its other party, if it is a direct conversation). Answers it as it is then (none: emptied, it is
+/// gone).
 fn change(
     state: &AppState,
     calls: &Calls,
     agent: Id,
     channel: &Channel,
+    with: Option<Party>,
     thread_root: Option<Id>,
     edit: impl FnOnce(&mut String, &mut Vec<Attachment>) -> Result<(), String>,
 ) -> Result<Option<Draft>, String> {
@@ -187,7 +198,7 @@ fn change(
         Ok::<_, String>((outcome.told, drafts.draft(key)))
     })?;
     crate::drafts::tell(state, told);
-    typing(state, calls, agent, channel, thread_root, draft.is_some());
+    typing(state, calls, agent, channel, with, thread_root, draft.is_some());
     Ok(draft)
 }
 
@@ -206,8 +217,9 @@ pub(super) async fn draft(state: &AppState, caller: &Caller, calls: &Calls, argu
     may_write(caller, &place)?;
     let thread = id_in(arguments, "thread")?;
     let (channel, said, thread_root) = enter(state, agent, place, thread).await?;
+    let with = crate::presence::other_party(&state.db, &channel, agent.id).await;
     let mut dropped = Vec::new();
-    let draft = change(state, calls, agent.id, &channel, thread_root, |words, files| {
+    let draft = change(state, calls, agent.id, &channel, with, thread_root, |words, files| {
         if discard {
             words.clear();
             dropped = std::mem::take(files);
@@ -271,7 +283,8 @@ pub(super) async fn attach(state: &AppState, caller: &Caller, calls: &Calls, arg
         return Err(full());
     }
     let attachment = crate::files::store_from(state, agent.id, &name, file, crate::files::MAX_UPLOAD).await?;
-    let added = change(state, calls, agent.id, &channel, thread_root, |_, files| {
+    let with = crate::presence::other_party(&state.db, &channel, agent.id).await;
+    let added = change(state, calls, agent.id, &channel, with, thread_root, |_, files| {
         if files.len() >= MAX_FILES {
             return Err(full());
         }
@@ -461,7 +474,7 @@ pub async fn unsent(state: &AppState, agent: &User, asker: &User, at: Place, aga
 
 #[cfg(test)]
 mod tests {
-    use polybius_protocol::Event;
+    use polybius_protocol::{Event, WritingTo};
 
     use super::*;
     use crate::agent_tools::{
@@ -509,7 +522,7 @@ mod tests {
     }
 
     fn typing_now(state: &AppState) -> bool {
-        state.live.track(|t| t.status(AGENT, crate::db::now()).activity) == Some(Activity::Typing)
+        state.live.track(|t| t.status(AGENT, 1, crate::db::now()).activity) == Some(Activity::Typing)
     }
 
     #[test]
@@ -586,6 +599,10 @@ mod tests {
             && matches!(e, Event::Draft(d) if d.user_id == AGENT && d.body == "Hel")));
         assert_eq!(typed(&events), [(direct.id, None, true)]);
         assert!(typing_now(&state));
+        // Cy sees it write to her; Bo, though he asked, that it writes to others.
+        let to_whom = |viewer| state.live.track(|t| t.status(AGENT, viewer, crate::db::now()).writing_to);
+        assert_eq!(to_whom(3), Some(WritingTo::You));
+        assert_eq!(to_whom(2), Some(WritingTo::Others));
         // Added to, replaced; what stands for a file in a person's draft is dropped.
         call(&state, &bo, &calls, "draft", &json!({ "to": "@cy", "text": "lo", "append": true })).await.unwrap();
         let body = |thread| state.live.drafts(|d| d.draft((AGENT, direct.id, thread)).map(|d| d.body));
@@ -693,7 +710,7 @@ mod tests {
     async fn the_agent_sees_what_the_others_write() {
         let (state, data, users) = workspace("drafts").await;
         let (calls, bo, cy) = (Calls::default(), caller(&users, 1), caller(&users, 2));
-        let team: Arc<[Id]> = crate::chat::channel_by_id(&state.db, 3).await.unwrap().unwrap().members.into();
+        let team: std::sync::Arc<[Id]> = crate::chat::channel_by_id(&state.db, 3).await.unwrap().unwrap().members.into();
         let writes = |text: &str| DraftUpdate { channel_id: 3, body: text.to_owned(), ..DraftUpdate::default() };
         crate::drafts::take(&state, 1, 2, writes("Lunch at noon?"), team.clone()).await;
         // Cy keeps hers to herself.
