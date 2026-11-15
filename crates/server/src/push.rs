@@ -278,11 +278,11 @@ pub fn notify(state: &AppState, channel: &Channel, message: &Message, author: &U
             (ChannelKind::Channel, Some(_)) if message.anchor.is_some() => {
                 let path = message.anchor.as_ref().map_or("", |a| a.path.as_str());
                 let file = path.rsplit('/').next().unwrap_or(path);
-                format!("{} commented on {file} in {}", author.display_name, channel.name)
+                format!("{} commented on {file} in {}", author.display_name, channel.shown_name())
             }
             (ChannelKind::Direct, _) => author.display_name.clone(),
-            (ChannelKind::Channel, None) => format!("{} in {}", author.display_name, channel.name),
-            (ChannelKind::Channel, Some(_)) => format!("{} replied in {}", author.display_name, channel.name),
+            (ChannelKind::Channel, None) => format!("{} in {}", author.display_name, channel.shown_name()),
+            (ChannelKind::Channel, Some(_)) => format!("{} replied in {}", author.display_name, channel.shown_name()),
         };
         let tag = match message.thread_root {
             Some(root) => format!("t{root}"),

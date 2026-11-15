@@ -328,9 +328,9 @@ pub async fn sign_up(
                     // The admin exists: the invites the server printed at its starts are spent.
                     conn.execute("DELETE FROM invites WHERE created_by IS NULL AND used_by IS NULL", ()).await?;
                     conn.execute(
-                        "INSERT INTO channels (kind, name, topic, icon, created_by, created_at)
-                         VALUES ('channel', ?1, ?2, 'linear/chat-round-dots', ?3, ?4)",
-                        (FIRST_CHANNEL, "Where the whole team talks.", id, created),
+                        "INSERT INTO channels (kind, name, display_name, topic, icon, created_by, created_at)
+                         VALUES ('channel', ?1, ?2, ?3, 'linear/chat-round-dots', ?4, ?5)",
+                        (crate::chat::slug_of(FIRST_CHANNEL), FIRST_CHANNEL, "Where the whole team talks.", id, created),
                     )
                     .await?;
                     let channel = conn.last_insert_rowid();

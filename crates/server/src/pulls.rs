@@ -603,7 +603,7 @@ pub async fn merge(
             }
         };
         let push = Push {
-            repository: channel.name.clone(),
+            repository: channel.shown_name().to_owned(),
             refs: vec![RefUpdate {
                 name: pull.target.clone(),
                 tag: false,

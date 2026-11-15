@@ -316,8 +316,13 @@ pub enum ChannelKind {
 pub struct Channel {
     pub id: Id,
     pub kind: ChannelKind,
-    /// The channel's name, as its members wrote it; empty for a direct conversation.
+    /// The channel's slug: its fixed name (`#name` for the agent), made once from its first display name and never
+    /// changed; empty for a direct conversation.
     pub name: String,
+    /// The name people see, which those who manage the channel change freely (`channel_display_name` says what it may
+    /// hold); empty for a direct conversation.
+    #[serde(default)]
+    pub display_name: String,
     pub topic: String,
     /// Who is in it: the only ones who see it and may read it.
     pub members: Vec<Id>,
@@ -338,10 +343,42 @@ pub struct Channel {
     pub repository: Option<Repository>,
 }
 
-/// What `POST /api/channels` takes: its name, topic and icon, and the people invited into it from the start.
+impl Channel {
+    /// The name people see: its display name, else its slug.
+    pub fn shown_name(&self) -> &str {
+        if self.display_name.is_empty() { &self.name } else { &self.display_name }
+    }
+}
+
+/// The longest display name of a channel, in characters.
+pub const MAX_CHANNEL_NAME: usize = 64;
+
+/// A channel's display name as it is kept, or what is wrong with it, in words: trimmed at both ends, 1 to 64
+/// characters, only letters and digits (of any script), spaces, `-`, `_` and `.`, and a letter or a digit at each end.
+pub fn channel_display_name(raw: &str) -> Result<String, &'static str> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("A channel needs a name.");
+    }
+    if name.chars().count() > MAX_CHANNEL_NAME {
+        return Err("A channel's name is at most 64 characters.");
+    }
+    if !name.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.')) {
+        return Err("A channel's name holds only letters, digits, spaces, hyphens, underscores and dots.");
+    }
+    let edge = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    if !edge(name.chars().next()) || !edge(name.chars().next_back()) {
+        return Err("A channel's name starts and ends with a letter or a digit.");
+    }
+    Ok(name.to_owned())
+}
+
+/// What `POST /api/channels` takes: its display name (its slug is made from it), topic and icon, and the people
+/// invited into it from the start.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NewChannel {
-    pub name: String,
+    #[serde(alias = "name")]
+    pub display_name: String,
     pub topic: String,
     #[serde(default)]
     pub icon: Option<String>,
@@ -349,10 +386,12 @@ pub struct NewChannel {
     pub members: Vec<Id>,
 }
 
-/// What `PATCH /api/channels/{id}` takes: each field changed only if given (an empty icon removes it).
+/// What `PATCH /api/channels/{id}` takes: each field changed only if given (an empty icon removes it). The slug never
+/// changes.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EditChannel {
-    pub name: Option<String>,
+    #[serde(alias = "name")]
+    pub display_name: Option<String>,
     pub topic: Option<String>,
     pub icon: Option<String>,
 }

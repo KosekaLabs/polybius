@@ -911,7 +911,7 @@ fn conversation_body(
         };
     };
     let placeholder = match channel.kind {
-        ChannelKind::Channel => format!("Message {}", channel.name),
+        ChannelKind::Channel => format!("Message {}", channel.shown_name()),
         ChannelKind::Direct => format!("Message {}", store.title(&channel)),
     };
     let hint = match channel.kind {

@@ -1128,7 +1128,8 @@ mod tests {
         Channel {
             id: 1,
             kind,
-            name: "General".into(),
+            name: "general".into(),
+            display_name: "General".into(),
             topic: String::new(),
             members,
             last_message_id: None,

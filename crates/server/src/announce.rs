@@ -14,8 +14,9 @@ const MAX_REFS: usize = 50;
 /// the repository's `HEAD` at a branch that exists, and marks merged the pull requests the change merged.
 pub async fn said_in_channel(state: &AppState, user: &User, channel_id: Id, name: &str, path: &FsPath, before: &Refs) {
     let Ok(after) = state.git.refs(path).await else { return };
-    // A channel's repository is the channel: it goes by the channel's name (the stored one, if it cannot be read).
-    let channel_name = crate::chat::channel_by_id(&state.db, channel_id).await.ok().flatten().map(|c| c.name);
+    // A channel's repository is the channel: it goes by the name people see (the one given, if it cannot be read).
+    let channel_name =
+        crate::chat::channel_by_id(&state.db, channel_id).await.ok().flatten().map(|c| c.shown_name().to_owned());
     let name = channel_name.as_deref().filter(|n| !n.is_empty()).unwrap_or(name);
     let mut changed: Vec<&String> =
         before.keys().chain(after.keys()).filter(|r| before.get(*r).map(|v| &v.0) != after.get(*r).map(|v| &v.0)).collect();
