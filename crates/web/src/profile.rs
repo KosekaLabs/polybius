@@ -1,19 +1,19 @@
 //! A party's profile, in a glass dialog over the app (from the button on their sidebar entry, a long press on it, or
-//! their direct conversation's header): their picture, name, role, handle, bio and GitHub account; then, for all the
-//! projects one shares with them or for one of them, the commits that count as theirs over the last 53 weeks (a
-//! calendar, as GitHub draws one); and the time they spent in Polybius (as a phone's screen time), over a period of its
-//! own filter (all time, a year, a quarter, a month or a week, each with arrows to the one before and after): its total
-//! and daily average, its bars (by day, week or month), the hours of the day they are usually here, and for a person,
-//! how much of it was on a phone and how much on a computer. The server says only what one shares with them; times are
-//! in one's own time zone.
+//! their direct conversation's header): their picture, name, role, handle, bio and GitHub account, and a person's
+//! devices (each with its theme, `devices.rs`); then, for all the projects one shares with them or for one of them, the
+//! commits that count as theirs over the last 53 weeks (a calendar, as GitHub draws one); and the time they spent in
+//! Polybius (as a phone's screen time), over a period of its own filter (all time, a year, a quarter, a month or a
+//! week, each with arrows to the one before and after): its total and daily average, its bars (by day, week or month),
+//! the hours of the day they are usually here, and for a person, how much of it was on a phone, a laptop and a desktop.
+//! The server says only what one shares with them; times are in one's own time zone.
 //!
 //! The charts draw with the theme's tokens only: the calendar's steps go from the surface to the strong accent (one
-//! hue, light to dark, or dark to light in a dark mode), the bars are the accent, and a phone's share is the accent on a
-//! lighter step of the same ramp for a computer's.
+//! hue, light to dark, or dark to light in a dark mode), the bars are the accent, and the devices' shares are the accent
+//! for a phone, then softer steps of the same ramp for a laptop and a desktop.
 
 use std::collections::HashMap;
 
-use polybius_protocol::{Id, PartyProfile, TimeConnected, Timestamp};
+use polybius_protocol::{Device, Id, PartyProfile, TimeConnected, Timestamp};
 use sycamore::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -360,14 +360,21 @@ pub fn duration_words(seconds: u64) -> String {
     }
 }
 
-/// Whole percentages of two shares, adding up to 100 (none when both are nothing).
-pub fn percentages(a: u64, b: u64) -> Option<(u64, u64)> {
-    let total = a + b;
+/// Whole percentages of some shares, adding up to 100 (none when all are nothing): each rounded down, then the points
+/// left go to the largest remainders (the first of equal ones).
+pub fn percentages(shares: &[u64]) -> Option<Vec<u64>> {
+    let total: u64 = shares.iter().sum();
     if total == 0 {
         return None;
     }
-    let first = (a * 100 + total / 2) / total;
-    Some((first, 100 - first))
+    let mut whole: Vec<u64> = shares.iter().map(|s| s * 100 / total).collect();
+    let mut order: Vec<usize> = (0..shares.len()).collect();
+    order.sort_by_key(|i| std::cmp::Reverse(shares[*i] * 100 % total));
+    let left = 100 - whole.iter().sum::<u64>();
+    for i in order.into_iter().take(usize::try_from(left).unwrap_or(0)) {
+        whole[i] += 1;
+    }
+    Some(whole)
 }
 
 /// The top of a time axis that holds `most` seconds, and its step: a round length (a quarter of an hour, half an hour,
@@ -495,6 +502,7 @@ pub fn party_profile(store: Store, id: Id) -> View {
     view! {
         div(class="space-y-2") {
             (header(store, id))
+            (crate::devices::devices_section(store, id))
             (filter(project, profile))
             div(
                 r#ref=frame,
@@ -729,7 +737,7 @@ fn local_midnight(day: i64) -> Timestamp {
 
 /// The time they spent in Polybius, over a period of its own filter (all time, a year, a quarter, a month or a week,
 /// each with arrows to the one before and after): its total and daily average, its bars, the hours of the day, and for a
-/// person, a phone's share and a computer's. Projects do not filter it. When recording began is said when the period
+/// person, the shares of a phone, a laptop and a desktop. Projects do not filter it. When recording began is said when the period
 /// starts before. `since` follows when recording began, for the footer.
 fn time_section(id: Id, agent: bool, since: Signal<Option<Timestamp>>) -> View {
     let period = create_signal(Period::Week);
@@ -867,7 +875,7 @@ fn time_figures(time: &TimeConnected, period: Period, (start, end): (i64, i64), 
     let devices = if agent {
         view! {}
     } else {
-        devices(time.phone, time.computer)
+        devices_split(time)
     };
     view! {
         (recorded)
@@ -995,31 +1003,40 @@ fn hours_chart(hours: [u64; 24]) -> View {
     }
 }
 
-/// How much of their time in the period was on a phone, and how much on a computer: a thin bar split in two, named and
-/// counted beside it.
-fn devices(phone: u64, computer: u64) -> View {
-    let Some((on_phone, on_computer)) = percentages(phone, computer) else { return view! {} };
-    let label = format!("Phone {on_phone} %, computer {on_computer} %");
-    let (phone_style, computer_style) = (format!("flex-grow:{on_phone}"), format!("flex-grow:{on_computer}"));
+/// How much of their time in the period was on a phone, a laptop and a desktop: a thin bar split in as many parts, each
+/// named and counted under it (a kind they never used is left out).
+fn devices_split(time: &TimeConnected) -> View {
+    let seconds = [time.phone, time.laptop, time.desktop];
+    let Some(shares) = percentages(&seconds) else { return view! {} };
+    let kinds: Vec<(Device, u64)> =
+        Device::ALL.into_iter().zip(shares).zip(seconds).filter(|(_, s)| *s > 0).map(|(share, _)| share).collect();
+    let label = kinds.iter().map(|(kind, share)| format!("{} {share} %", kind.label())).collect::<Vec<_>>().join(", ");
+    let parts: Vec<View> = kinds
+        .iter()
+        .map(|(kind, share)| {
+            let (class, style) = (format!("split-part {}", kind.as_str()), format!("flex-grow:{}", (*share).max(1)));
+            view! { span(class=class, style=style) }
+        })
+        .collect();
+    let keys: Vec<View> = kinds
+        .iter()
+        .map(|(kind, share)| {
+            let (class, label) = (format!("split-key {}", kind.as_str()), kind.label());
+            let share = format!("{share} %");
+            view! {
+                span(class="inline-flex items-center gap-1/3") {
+                    span(class=class)
+                    span(class="text-muted") { (label) }
+                    span(class="font-medium tabular-nums") { (share) }
+                }
+            }
+        })
+        .collect();
     view! {
         div(class="space-y-1/2") {
             p(class="text-xs text-muted") { "Devices" }
-            div(class="split-bar", role="img", aria-label=label) {
-                (if on_phone > 0 { view! { span(class="split-part phone", style=phone_style) } } else { view! {} })
-                (if on_computer > 0 { view! { span(class="split-part computer", style=computer_style) } } else { view! {} })
-            }
-            div(class="flex justify-between gap-1 text-xs", aria-hidden="true") {
-                span(class="inline-flex items-center gap-1/3") {
-                    span(class="split-key phone")
-                    span(class="text-muted") { "Phone" }
-                    span(class="font-medium tabular-nums") { (format!("{on_phone} %")) }
-                }
-                span(class="inline-flex items-center gap-1/3") {
-                    span(class="split-key computer")
-                    span(class="text-muted") { "Computer" }
-                    span(class="font-medium tabular-nums") { (format!("{on_computer} %")) }
-                }
-            }
+            div(class="split-bar", role="img", aria-label=label) { (parts) }
+            div(class="flex flex-wrap justify-between gap-x-2 gap-y-1/3 text-xs", aria-hidden="true") { (keys) }
         }
     }
 }
@@ -1036,7 +1053,7 @@ fn footer(store: Store, data: &PartyProfile, since: Option<Timestamp>, agent: bo
         (true, Some(since)) => format!("Time at work is the time its turns ran, recorded since {since}."),
         (true, None) => "Time at work is the time its turns run.".to_owned(),
         (false, Some(since)) => format!(
-            "Time connected is the time a Polybius page of theirs was open and in front of them, used or not, on a phone or a computer, recorded since {since}."
+            "Time connected is the time a Polybius page of theirs was open and in front of them, used or not, on a phone, a laptop or a desktop, recorded since {since}."
         ),
         (false, None) => "Time connected is the time a Polybius page of theirs is open and in front of them.".to_owned(),
     };
@@ -1236,10 +1253,13 @@ mod tests {
         assert_eq!(duration_words(45 * 60), "45 min");
         assert_eq!(duration_words(3_600), "1 h");
         assert_eq!(duration_words(12 * 3_600 + 30 * 60 + 20), "12 h 30 min");
-        assert_eq!(percentages(1, 4), Some((20, 80)));
-        assert_eq!(percentages(1, 2), Some((33, 67)));
-        assert_eq!(percentages(0, 9), Some((0, 100)));
-        assert_eq!(percentages(0, 0), None);
+        assert_eq!(percentages(&[1, 4]), Some(vec![20, 80]));
+        assert_eq!(percentages(&[1, 2]), Some(vec![33, 67]));
+        assert_eq!(percentages(&[0, 9]), Some(vec![0, 100]));
+        assert_eq!(percentages(&[0, 0]), None);
+        assert_eq!(percentages(&[1, 1, 1]), Some(vec![34, 33, 33]));
+        assert_eq!(percentages(&[2, 1, 7]), Some(vec![20, 10, 70]));
+        assert_eq!(percentages(&[0, 0, 3]), Some(vec![0, 0, 100]));
         // Round lengths, two to four steps.
         assert_eq!(time_axis(0), (900, 900));
         assert_eq!(time_axis(20 * 60), (1_800, 900));

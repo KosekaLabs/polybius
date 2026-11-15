@@ -12,6 +12,7 @@ mod channels;
 mod chat;
 mod code;
 mod composer;
+mod devices;
 mod drafts;
 mod edit;
 mod highlight;

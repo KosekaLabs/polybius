@@ -1308,6 +1308,32 @@
 		background: rgb(var(--faint));
 	}
 
+	/* A device in a list: its kind's icon in a soft circle, and while it is open, a dot as a party's presence has one:
+	   green while it is used, grey while it is idle. */
+	.device-kind {
+		display: inline-flex;
+		flex: none;
+		align-items: center;
+		justify-content: center;
+		width: 2.25rem;
+		height: 2.25rem;
+		border-radius: 9999px;
+		background: rgb(var(--border) / 0.7);
+		color: rgb(var(--muted));
+	}
+
+	.device-dot {
+		flex: none;
+		width: 0.4375rem;
+		height: 0.4375rem;
+		border-radius: 9999px;
+		background: rgb(var(--faint));
+	}
+
+	.device-dot.online {
+		background: var(--ready);
+	}
+
 	/* A "new" marker, the connection's light, a recording's light. */
 	.dot {
 		flex-shrink: 0;
@@ -1412,6 +1438,18 @@
 
 	.swatch:hover .ball {
 		transform: scale(1.06);
+	}
+
+	/* A device's theme in a list: the same ball, small, in the device's own mode (themes.css, `data-shown`). */
+	.swatch-small {
+		flex: none;
+		width: 0.875rem;
+		height: 0.875rem;
+		padding: 0;
+	}
+
+	.swatch-small .ball > * {
+		filter: blur(1.5px);
 	}
 
 	.ball > * {
@@ -3978,9 +4016,14 @@
 		background-color: rgb(var(--accent));
 	}
 
-	.split-part.computer,
-	.split-key.computer {
+	.split-part.laptop,
+	.split-key.laptop {
 		background-color: var(--heat-1);
+	}
+
+	.split-part.desktop,
+	.split-key.desktop {
+		background-color: color-mix(in srgb, var(--accent-strong) 24%, rgb(var(--surface)));
 	}
 
 	/* A chart's tooltip, over the mark it tells of: the value strong, then what it is of. */

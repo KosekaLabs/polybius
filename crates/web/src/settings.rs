@@ -1,7 +1,7 @@
 //! The settings: one's profile (picture, name, username, GitHub account), Polybius's updates (for the admin and those
-//! the admin lets update), password, the appearance on this device (theme and mode), the space itself (for admins: its
-//! name, invites, its agents and members, its archived channels, its backups and its address), and signing out.
-//! Polybius never asks for an email address.
+//! the admin lets update), password, the appearance on this device (theme and mode), one's devices (`devices.rs`), the
+//! space itself (for admins: its name, invites, its agents and members, its archived channels, its backups and its
+//! address), and signing out. Polybius never asks for an email address.
 
 use polybius_protocol::{
     Address, AgentCode, AgentSetup, AgentSignIn, Backup, Backups, ChangePassword, EditAddress, EditAgent, EditBackups,
@@ -1209,6 +1209,7 @@ pub fn Settings() -> View {
     };
     let profile_card = profile(store);
     let appearance = appearance_card();
+    let devices = crate::devices::devices_card(store);
     let notifications = notifications_card(store);
     let password_card = password(store);
     let space = if is_admin {
@@ -1250,6 +1251,7 @@ pub fn Settings() -> View {
                     (profile_card)
                     (updates)
                     (appearance)
+                    (devices)
                     (notifications)
                     (password_card)
                     (space)

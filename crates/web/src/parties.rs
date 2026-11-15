@@ -73,14 +73,14 @@ pub fn clock() -> ReadSignal<f64> {
 }
 
 /// The whole minutes from a moment to now (none before it: a clock a little behind the server's).
-fn minutes_since(now: f64, then: i64) -> i64 {
+pub(crate) fn minutes_since(now: f64, then: i64) -> i64 {
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     let minutes = ((now - then as f64) / 60_000.0).floor() as i64;
     minutes.max(0)
 }
 
 /// A length of time, in a few words: `12 min`, `2 h`, `1 day`, `3 days` (whole ones, rounded down).
-fn short_span(minutes: i64) -> String {
+pub(crate) fn short_span(minutes: i64) -> String {
     match minutes {
         ..60 => format!("{minutes} min"),
         60..1440 => format!("{} h", minutes / 60),

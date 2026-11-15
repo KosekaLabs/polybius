@@ -1,0 +1,387 @@
+//! A person's devices (the server's `devices.rs`): each browser they use Polybius in, with its kind (a phone, a laptop
+//! or a desktop), its name, how it shows Polybius (its theme as a small ball, with the theme's name and mode) and
+//! whether it is open: `Online now`, `Idle`, else `Last active 3 h ago`. Their profile lists them for anyone; the
+//! settings list one's own, to rename, to say which kind each is (a browser cannot tell a laptop from a desktop, so a
+//! computer starts as a laptop), or to forget (one forgotten comes back if it connects again). The device the page runs
+//! on is marked "This device". Each list reads the devices again when the server says they changed, when the person's
+//! presence changes, and every minute while it shows.
+
+use gloo_timers::callback::Interval;
+use polybius_protocol::{Appearance, Device, EditDevice, Id, KnownDevice, Mode, Presence};
+use sycamore::prelude::*;
+use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::spawn_local;
+
+use crate::{
+    api,
+    menu::{Choice, Look, menu},
+    parties::{clock, device_icon, minutes_since, offset_at, short_span},
+    store::Store,
+    ui::icon,
+};
+
+/// A week, in minutes: from then on, when a device was last used is said by its date.
+const WEEK_MINUTES: i64 = 7 * 24 * 60;
+
+/// Whether a device is open, in words: `Online now`, `Idle`, else when it was last used (`Last active just now`, `Last
+/// active 3 h ago`, from a week on its date, `Last active on 3 Nov`). `offset` is the time zone's offset, in minutes
+/// behind UTC.
+pub fn state_words(presence: Presence, last_active: i64, now: f64, offset: i64) -> String {
+    match presence {
+        Presence::Online => "Online now".to_owned(),
+        Presence::Idle => "Idle".to_owned(),
+        Presence::Offline => match minutes_since(now, last_active) {
+            0 => "Last active just now".to_owned(),
+            minutes if minutes < WEEK_MINUTES => format!("Last active {} ago", short_span(minutes)),
+            _ => {
+                #[allow(clippy::cast_possible_truncation)]
+                let today = crate::profile::local_day(now as i64, offset);
+                let day = crate::profile::local_day(last_active, offset);
+                format!("Last active on {}", crate::profile::date_words(day, today))
+            }
+        },
+    }
+}
+
+/// How a device shows Polybius, in words: its theme's name and its mode, as chosen there (`Clay · Dark`), the system's
+/// with what it shows now (`Clay · System, dark`).
+pub fn appearance_words(appearance: Appearance) -> String {
+    let mode = match appearance.mode {
+        Mode::Light => "Light".to_owned(),
+        Mode::Dark => "Dark".to_owned(),
+        Mode::System => format!("System, {}", if appearance.dark { "dark" } else { "light" }),
+    };
+    format!("{} · {mode}", appearance.theme.name())
+}
+
+/// A person's devices as a list shows them: read from the server, then again when they change (the server says so),
+/// when the person's presence or the devices they are on change, and every minute while the list lives. `None` until
+/// the first answer.
+fn watch(store: Store, user_id: Id) -> (Signal<Option<Vec<KnownDevice>>>, Signal<Option<String>>) {
+    let devices = create_signal(None::<Vec<KnownDevice>>);
+    let problem = create_signal(None::<String>);
+    let asked = create_signal(0_u32);
+    let load = move || {
+        let question = asked.get_untracked().wrapping_add(1);
+        asked.set(question);
+        spawn_local(async move {
+            let answer = api::get::<Vec<KnownDevice>>(&format!("/api/parties/{user_id}/devices")).await;
+            if !devices.is_alive() || asked.get_untracked() != question {
+                return;
+            }
+            match answer {
+                Ok(list) => {
+                    problem.set(None);
+                    devices.set(Some(list));
+                }
+                Err(e) => problem.set(Some(e.message)),
+            }
+        });
+    };
+    let changed = create_selector(move || {
+        let (who, count) = store.devices_changed.get();
+        if who == user_id { count } else { 0 }
+    });
+    let here = create_selector(move || {
+        store.statuses.with(|all| all.get(&user_id).map(|s| (s.presence, s.on.clone())).unwrap_or_default())
+    });
+    create_effect(move || {
+        changed.track();
+        here.track();
+        load();
+    });
+    let ticker = Interval::new(60_000, move || {
+        if devices.is_alive() {
+            load();
+        }
+    });
+    on_cleanup(move || drop(ticker));
+    (devices, problem)
+}
+
+/// A device's theme, as a small ball in its own palette and in the mode it shows.
+fn theme_ball(appearance: Appearance) -> View {
+    let shown = if appearance.dark { "dark" } else { "light" };
+    view! {
+        span(class="swatch swatch-small", data-palette=appearance.theme.id(), data-shown=shown, aria-hidden="true") {
+            span(class="ball") { i() i() i() }
+        }
+    }
+}
+
+/// What a device's line under its name says: its theme (a ball, its name and mode) and whether it is open.
+fn device_line(device: &KnownDevice, now: ReadSignal<f64>) -> View {
+    let (presence, last_active) = (device.presence, device.last_active);
+    let state = move || {
+        let at = now.get();
+        state_words(presence, last_active, at, offset_at(at))
+    };
+    let (ball, words) = (theme_ball(device.appearance), appearance_words(device.appearance));
+    let dot = if presence == Presence::Offline {
+        view! {}
+    } else {
+        let class = if presence == Presence::Online { "device-dot online" } else { "device-dot" };
+        view! { span(class=class, aria-hidden="true") }
+    };
+    view! {
+        span(class="flex min-w-0 flex-wrap items-center gap-x-1 gap-y-1/5 text-xs text-muted") {
+            span(class="inline-flex min-w-0 items-center gap-1/3") {
+                (ball)
+                span(class="truncate") { (words) }
+            }
+            span(class="inline-flex items-center gap-1/3 whitespace-nowrap") { (dot) (state) }
+        }
+    }
+}
+
+/// "This device", beside the name of the device the page runs on.
+fn this_device(device: &KnownDevice) -> View {
+    let mine = device.key.is_some() && device.key == crate::live::device_key();
+    if mine {
+        view! { span(class="role-tag") { "This device" } }
+    } else {
+        view! {}
+    }
+}
+
+/// A person's devices, on their profile: each with its kind's icon, its name, its theme and whether it is open. Nothing
+/// for an agent, which has none.
+pub fn devices_section(store: Store, user_id: Id) -> View {
+    if store.user(user_id).is_some_and(|u| u.is_agent) {
+        return view! {};
+    }
+    let (devices, problem) = watch(store, user_id);
+    let now = clock();
+    let rows = move || match devices.get_clone() {
+        None => match problem.get_clone() {
+            Some(problem) => view! { p(class="text-sm text-record") { (problem) } },
+            None => view! { p(class="text-sm text-faint") { "Loading…" } },
+        },
+        Some(list) if list.is_empty() => view! { p(class="text-sm text-faint") { "No device yet." } },
+        Some(list) => {
+            let rows: Vec<View> = list
+                .into_iter()
+                .map(|device| {
+                    let line = device_line(&device, now);
+                    let mark = this_device(&device);
+                    view! {
+                        li(class="flex items-center gap-1 py-1/2") {
+                            span(class="device-kind", title=device.kind.label()) { (icon(device_icon(device.kind), "h-5 w-5")) }
+                            div(class="min-w-0 flex-1 space-y-1/5") {
+                                span(class="flex min-w-0 items-center gap-1/2 text-sm font-medium") {
+                                    span(class="truncate") { (device.name.clone()) }
+                                    (mark)
+                                }
+                                (line)
+                            }
+                        }
+                    }
+                })
+                .collect();
+            view! { ul(class="divide-y divide-border") { (rows) } }
+        }
+    };
+    view! {
+        section(class="space-y-1/2") {
+            h3(class="text-sm font-semibold") { "Devices" }
+            (rows)
+        }
+    }
+}
+
+/// Changes one of one's devices (its name, or its kind), and shows the answer at once.
+fn edit(store: Store, devices: Signal<Option<Vec<KnownDevice>>>, id: Id, form: EditDevice) {
+    spawn_local(async move {
+        match api::patch::<KnownDevice>(&format!("/api/me/devices/{id}"), &form).await {
+            Ok(changed) if devices.is_alive() => devices.update(|list| {
+                for device in list.iter_mut().flatten().filter(|d| d.id == changed.id) {
+                    *device = changed.clone();
+                }
+            }),
+            Ok(_) => {}
+            Err(e) => store.fail(e),
+        }
+    });
+}
+
+/// One of one's devices, in the settings: its kind's icon, its name (a pencil renames it), its theme and whether it is
+/// open; its kind to choose, and, for another than this one, a button to forget it.
+fn own_row(store: Store, devices: Signal<Option<Vec<KnownDevice>>>, device: &KnownDevice, now: ReadSignal<f64>) -> View {
+    let id = device.id;
+    let renaming = create_signal(false);
+    let name = create_signal(device.name.clone());
+    let mine = device.key.is_some() && device.key == crate::live::device_key();
+    // (What changes as the list is read again: its kind, its theme, whether it is open.)
+    let current = create_selector(move || devices.with(|list| list.iter().flatten().find(|d| d.id == id).cloned()));
+    let kind = create_selector(move || current.with(|d| d.as_ref().map_or(Device::Laptop, |d| d.kind)));
+    // (The name as kept, to go back to.)
+    let kept = create_signal(device.name.clone());
+    let save = move || {
+        if !renaming.get_untracked() {
+            return;
+        }
+        renaming.set(false);
+        let typed = name.get_clone_untracked();
+        match polybius_protocol::clean_device_name(&typed) {
+            Ok(clean) if clean != kept.get_clone_untracked() => {
+                name.set(clean.clone());
+                kept.set(clean.clone());
+                edit(store, devices, id, EditDevice { name: Some(clean), kind: None });
+            }
+            Ok(clean) => name.set(clean),
+            Err(problem) => {
+                name.set(kept.get_clone_untracked());
+                store.notice.set(Some(problem.to_owned()));
+            }
+        }
+    };
+    let title = move || {
+        if renaming.get() {
+            // (Focused as it shows, its words chosen, so typing replaces them.)
+            let field = create_node_ref();
+            on_mount(move || {
+                if let Some(field) = field.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlInputElement>().ok()) {
+                    let _ = field.focus();
+                    field.select();
+                }
+            });
+            view! {
+                input(
+                    r#ref=field,
+                    class="field h-8 min-w-0 flex-1 px-1",
+                    maxlength=polybius_protocol::MAX_DEVICE_NAME.to_string(),
+                    aria-label="Device name",
+                    bind:value=name,
+                    on:blur=move |_| save(),
+                    on:keydown=move |e: web_sys::KeyboardEvent| match e.key().as_str() {
+                        "Enter" => { e.prevent_default(); save(); }
+                        "Escape" => { e.prevent_default(); name.set(kept.get_clone_untracked()); renaming.set(false); }
+                        _ => {}
+                    },
+                )
+            }
+        } else {
+            let shown = name.get_clone();
+            let mark = if mine {
+                view! { span(class="role-tag") { "This device" } }
+            } else {
+                view! {}
+            };
+            view! {
+                span(class="truncate") { (shown) }
+                (mark)
+                button(
+                    r#type="button",
+                    class="btn btn-small btn-icon shrink-0",
+                    aria-label="Rename",
+                    title="Rename",
+                    on:click=move |_| renaming.set(true),
+                ) { (icon("pen", "h-4 w-4")) }
+            }
+        }
+    };
+    let choices: Vec<Choice<Device>> =
+        Device::ALL.into_iter().map(|k| Choice::new(k, k.label()).with_icon(device_icon(k))).collect();
+    let kinds = menu(
+        choices,
+        move || Some(kind.get()),
+        move |chosen| edit(store, devices, id, EditDevice { name: None, kind: Some(chosen) }),
+        Look { name: "Kind of device", icon: None, placeholder: "Kind", class: "" },
+    );
+    let forget = move |_| {
+        let question = format!("Forget {}? It comes back if it connects again.", name.get_clone_untracked());
+        if !web_sys::window().and_then(|w| w.confirm_with_message(&question).ok()).unwrap_or(false) {
+            return;
+        }
+        spawn_local(async move {
+            match api::delete::<()>(&format!("/api/me/devices/{id}")).await {
+                Ok(()) if devices.is_alive() => devices.update(|list| {
+                    if let Some(list) = list {
+                        list.retain(|d| d.id != id);
+                    }
+                }),
+                Ok(()) => {}
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    let forget = if mine {
+        view! {}
+    } else {
+        view! {
+            button(
+                r#type="button",
+                class="btn btn-small btn-icon shrink-0",
+                aria-label="Forget this device",
+                title="Forget",
+                on:click=forget,
+            ) { (icon("trash-bin-minimalistic", "h-4 w-4")) }
+        }
+    };
+    let line = move || current.with(|d| d.as_ref().map(|d| device_line(d, now)).unwrap_or_default());
+    view! {
+        li(class="flex flex-wrap items-center gap-x-1 gap-y-1/2 py-1") {
+            span(class="device-kind", title=move || kind.get().label()) { (move || icon(device_icon(kind.get()), "h-5 w-5")) }
+            div(class="min-w-0 flex-1 basis-48 space-y-1/5") {
+                span(class="flex min-w-0 items-center gap-1/2 text-sm font-medium") { (title) }
+                (line)
+            }
+            div(class="flex shrink-0 items-center gap-1/2") {
+                (kinds)
+                (forget)
+            }
+        }
+    }
+}
+
+/// One's devices, in the settings: each browser one uses Polybius in, to rename, to say which kind it is, or to forget.
+pub fn devices_card(store: Store) -> View {
+    let me = store.me_id();
+    let (devices, problem) = watch(store, me);
+    let now = clock();
+    // (Rebuilt only when which devices there are changes, so a name being typed stays.)
+    let ids = create_selector(move || devices.with(|list| list.as_ref().map(|l| l.iter().map(|d| d.id).collect::<Vec<_>>())));
+    let rows = move || match ids.get_clone() {
+        None => match problem.get_clone() {
+            Some(problem) => view! { p(class="text-sm text-record") { (problem) } },
+            None => view! { p(class="text-sm text-faint") { "Loading…" } },
+        },
+        Some(list) if list.is_empty() => view! { p(class="text-sm text-faint") { "No device yet." } },
+        Some(_) => {
+            let list = devices.get_clone_untracked().unwrap_or_default();
+            let rows: Vec<View> = list.iter().map(|device| own_row(store, devices, device, now)).collect();
+            view! { ul(class="divide-y divide-border") { (rows) } }
+        }
+    };
+    crate::settings::card(
+        "Devices",
+        "Each browser you use Polybius in, with the theme it shows. Your profile lists them for everyone.",
+        view! { (rows) },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use polybius_protocol::Theme;
+
+    use super::*;
+
+    #[test]
+    fn a_device_in_words() {
+        let now = 1_800_000_000_000.0;
+        #[allow(clippy::cast_possible_truncation)]
+        let before = |minutes: f64| (now - minutes * 60_000.0) as i64;
+        assert_eq!(state_words(Presence::Online, before(0.0), now, 0), "Online now");
+        assert_eq!(state_words(Presence::Idle, before(20.0), now, 0), "Idle");
+        assert_eq!(state_words(Presence::Offline, before(0.5), now, 0), "Last active just now");
+        assert_eq!(state_words(Presence::Offline, before(180.0), now, 0), "Last active 3 h ago");
+        assert_eq!(state_words(Presence::Offline, before(3.0 * 24.0 * 60.0), now, 0), "Last active 3 days ago");
+        assert!(state_words(Presence::Offline, before(10.0 * 24.0 * 60.0), now, 0).starts_with("Last active on "));
+
+        let shown = |theme, mode, dark| appearance_words(Appearance { theme, mode, dark });
+        assert_eq!(shown(Theme::Clay, Mode::Dark, true), "Clay · Dark");
+        assert_eq!(shown(Theme::Mono, Mode::Light, false), "Mono · Light");
+        assert_eq!(shown(Theme::Sage, Mode::System, true), "Sage · System, dark");
+        assert_eq!(shown(Theme::Rose, Mode::System, false), "Rose · System, light");
+    }
+}

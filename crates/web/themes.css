@@ -886,7 +886,8 @@
 }
 
 /* ------------------------------------------------------------------------------------------------------------------
- * The theme balls in the settings: each shows its own palette, whatever theme is on, in the current mode.
+ * The theme balls in the settings: each shows its own palette, whatever theme is on, in the current mode; a device's
+ * ball in a list (`data-shown`), in the mode that device shows.
  * ---------------------------------------------------------------------------------------------------------------- */
 
 .swatch[data-palette="mono"] {
@@ -938,49 +939,56 @@
 	--swatch-bg: #f6eeee;
 }
 
-:root[data-mode="dark"] .swatch[data-palette="mono"] {
+:root[data-mode="dark"] .swatch[data-palette="mono"]:not([data-shown="light"]),
+.swatch[data-palette="mono"][data-shown="dark"] {
 	--swatch-a: #0a0a0a;
 	--swatch-b: #f5f5f5;
 	--swatch-c: #5a5a5a;
 	--swatch-bg: #080808;
 }
 
-:root[data-mode="dark"] .swatch[data-palette="clay"] {
+:root[data-mode="dark"] .swatch[data-palette="clay"]:not([data-shown="light"]),
+.swatch[data-palette="clay"][data-shown="dark"] {
 	--swatch-a: #e0a07c;
 	--swatch-b: #3a2c24;
 	--swatch-c: #c7939c;
 	--swatch-bg: #1d1a18;
 }
 
-:root[data-mode="dark"] .swatch[data-palette="heather"] {
+:root[data-mode="dark"] .swatch[data-palette="heather"]:not([data-shown="light"]),
+.swatch[data-palette="heather"][data-shown="dark"] {
 	--swatch-a: #c79ec1;
 	--swatch-b: #362835;
 	--swatch-c: #c98f8b;
 	--swatch-bg: #1c191d;
 }
 
-:root[data-mode="dark"] .swatch[data-palette="tide"] {
+:root[data-mode="dark"] .swatch[data-palette="tide"]:not([data-shown="light"]),
+.swatch[data-palette="tide"][data-shown="dark"] {
 	--swatch-a: #8db4d0;
 	--swatch-b: #202e39;
 	--swatch-c: #c9a382;
 	--swatch-bg: #171b1e;
 }
 
-:root[data-mode="dark"] .swatch[data-palette="honey"] {
+:root[data-mode="dark"] .swatch[data-palette="honey"]:not([data-shown="light"]),
+.swatch[data-palette="honey"][data-shown="dark"] {
 	--swatch-a: #dbb46c;
 	--swatch-b: #382f1e;
 	--swatch-c: #c99c80;
 	--swatch-bg: #1d1b16;
 }
 
-:root[data-mode="dark"] .swatch[data-palette="sage"] {
+:root[data-mode="dark"] .swatch[data-palette="sage"]:not([data-shown="light"]),
+.swatch[data-palette="sage"][data-shown="dark"] {
 	--swatch-a: #a2bf8e;
 	--swatch-b: #243021;
 	--swatch-c: #c8aa82;
 	--swatch-bg: #181c17;
 }
 
-:root[data-mode="dark"] .swatch[data-palette="rose"] {
+:root[data-mode="dark"] .swatch[data-palette="rose"]:not([data-shown="light"]),
+.swatch[data-palette="rose"][data-shown="dark"] {
 	--swatch-a: #d89cb1;
 	--swatch-b: #3a262e;
 	--swatch-c: #d2a284;
