@@ -105,7 +105,7 @@ fn audio_of(node: NodeRef) -> Option<web_sys::HtmlAudioElement> {
     node.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlAudioElement>().ok())
 }
 
-/// A voice message: play and pause, a bar to seek, the speed (1× to 3×), and the transcript.
+/// A voice message: play and pause, a bar whose knob one drags to seek, the speed (1× to 3×), and the transcript.
 fn voice_player(store: Store, attachment: Attachment, can_edit: bool, current: ReadSignal<Option<Message>>) -> View {
     let audio = create_node_ref();
     let playing = create_signal(false);
@@ -142,17 +142,50 @@ fn voice_player(store: Store, attachment: Attachment, can_edit: bool, current: R
             element.set_playback_rate(VOICE_SPEEDS[next]);
         }
     };
-    let seek = move |e: web_sys::MouseEvent| {
-        let (Some(element), Some(bar)) =
-            (audio_of(audio), e.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()))
-        else {
-            return;
-        };
-        let width = f64::from(bar.client_width().max(1));
-        let total = duration.get();
+    // Seeking: the bar's knob follows a finger or the mouse, pressed anywhere on the bar and dragged, and the arrow keys.
+    let dragging = create_signal(false);
+    let seek_to = move |seconds: f64| {
+        let total = duration.get_untracked();
+        let Some(element) = audio_of(audio) else { return };
         if total > 0.0 {
-            element.set_current_time((f64::from(e.offset_x()) / width).clamp(0.0, 1.0) * total);
+            let at = seconds.clamp(0.0, total);
+            position.set(at);
+            element.set_current_time(at);
         }
+    };
+    let seek_at = move |e: &web_sys::PointerEvent| {
+        let Some(bar) = e.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) else { return };
+        let rect = bar.get_bounding_client_rect();
+        let fraction = ((f64::from(e.client_x()) - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+        seek_to(fraction * duration.get_untracked());
+    };
+    let grab = move |e: web_sys::PointerEvent| {
+        if e.button() != 0 {
+            return;
+        }
+        if let Some(bar) = e.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) {
+            let _ = bar.set_pointer_capture(e.pointer_id());
+        }
+        dragging.set(true);
+        seek_at(&e);
+    };
+    let drag = move |e: web_sys::PointerEvent| {
+        if dragging.get_untracked() {
+            seek_at(&e);
+        }
+    };
+    let release = move |_: web_sys::PointerEvent| dragging.set(false);
+    let step = move |e: web_sys::KeyboardEvent| {
+        let now = position.get_untracked();
+        let to = match e.key().as_str() {
+            "ArrowLeft" | "ArrowDown" => now - 5.0,
+            "ArrowRight" | "ArrowUp" => now + 5.0,
+            "Home" => 0.0,
+            "End" => duration.get_untracked(),
+            _ => return,
+        };
+        e.prevent_default();
+        seek_to(to);
     };
     let save = move |_| {
         let form = EditTranscript { transcript: draft.get_clone() };
@@ -163,11 +196,12 @@ fn voice_player(store: Store, attachment: Attachment, can_edit: bool, current: R
             }
         });
     };
-    let progress = move || {
+    let fraction = move || {
         let total = duration.get();
-        let fraction = if total > 0.0 { (position.get() / total).clamp(0.0, 1.0) } else { 0.0 };
-        format!("width: {:.1}%", fraction * 100.0)
+        if total > 0.0 { (position.get() / total).clamp(0.0, 1.0) } else { 0.0 }
     };
+    let progress = move || format!("width: {:.1}%", fraction() * 100.0);
+    let knob_at = move || format!("left: {:.1}%", fraction() * 100.0);
     let small = "btn btn-small";
 
     view! {
@@ -179,7 +213,7 @@ fn voice_player(store: Store, attachment: Attachment, can_edit: bool, current: R
                 on:play=move |_| playing.set(true),
                 on:pause=move |_| playing.set(false),
                 on:ended=move |_| { playing.set(false); position.set(0.0); },
-                on:timeupdate=move |_| if let Some(element) = audio_of(audio) { position.set(element.current_time()) },
+                on:timeupdate=move |_| if !dragging.get_untracked() && let Some(element) = audio_of(audio) { position.set(element.current_time()) },
                 on:loadedmetadata=move |_| {
                     if let Some(element) = audio_of(audio) {
                         let d = element.duration();
@@ -194,8 +228,31 @@ fn voice_player(store: Store, attachment: Attachment, can_edit: bool, current: R
                     aria-label=move || if playing.get() { "Pause" } else { "Play" },
                     on:click=toggle,
                 ) { (if playing.get() { crate::ui::icon("bold/pause", "h-4 w-4") } else { crate::ui::icon("bold/play", "h-4 w-4") }) }
-                div(class="relative h-1.5 flex-1 cursor-pointer rounded-full bg-[var(--hover)]", on:click=seek) {
-                    div(class="pointer-events-none absolute inset-y-0 left-0 rounded-full bg-gradient-to-r from-[var(--pulse-a)] to-[var(--pulse-b)]", style=progress)
+                div(
+                    class="flex h-8 min-w-0 flex-1 cursor-pointer touch-none select-none items-center",
+                    role="slider",
+                    tabindex="0",
+                    aria-label="Position in the voice message",
+                    aria-valuemin="0",
+                    aria-valuemax=move || format!("{:.0}", duration.get()),
+                    aria-valuenow=move || format!("{:.0}", position.get()),
+                    aria-valuetext=move || clock_text(position.get()),
+                    on:pointerdown=grab,
+                    on:pointermove=drag,
+                    on:pointerup=release,
+                    on:pointercancel=release,
+                    on:keydown=step,
+                ) {
+                    div(class="pointer-events-none relative h-1.5 w-full rounded-full bg-[var(--hover)]") {
+                        div(class="absolute inset-y-0 left-0 rounded-full bg-gradient-to-r from-[var(--pulse-a)] to-[var(--pulse-b)]", style=progress)
+                        div(
+                            class=move || format!(
+                                "absolute top-[50%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-text shadow transition-[width,height] duration-150 {}",
+                                if dragging.get() { "h-4 w-4" } else { "h-3 w-3" },
+                            ),
+                            style=knob_at,
+                        )
+                    }
                 }
                 span(class="shrink-0 text-xs tabular-nums text-muted") {
                     (format!("{} / {}", clock_text(position.get()), clock_text(duration.get())))
