@@ -471,12 +471,23 @@ pub struct Space {
     /// for Polybius's own.
     #[serde(default)]
     pub icon: Option<i64>,
+    /// The branch a new repository starts on (the admin sets it; `main` until then). Each repository's main branch is
+    /// where its own `HEAD` points: an imported project keeps its own.
+    #[serde(default = "main_branch")]
+    pub default_branch: String,
 }
 
-/// What `PATCH /api/space` takes: an admin renames the space, if a name is given.
+fn main_branch() -> String {
+    "main".to_owned()
+}
+
+/// What `PATCH /api/space` takes: an admin renames the space, or sets the branch new repositories start on, each if
+/// given.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EditSpace {
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
 }
 
 /// What `POST /api/session` takes to sign in.
@@ -1061,6 +1072,9 @@ pub struct RepositoryView {
     pub repository: Repository,
     /// The branch shown first (where `HEAD` points), once there is one.
     pub default_branch: Option<String>,
+    /// The branch `HEAD` names, the repository's main branch, even before it has a commit (where its first file goes).
+    #[serde(default)]
+    pub head: Option<String>,
     pub branches: Vec<GitRef>,
     pub tags: Vec<GitRef>,
 }

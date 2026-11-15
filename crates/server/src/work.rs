@@ -865,7 +865,7 @@ async fn shared_as_it_is(state: &AppState, channel: Channel) -> Result<Option<Co
     let head = crate::repos::self_head(&state.git, &repo).await.map_err(|e| e.to_string())?;
     let refs = state.git.refs(&repo).await.map_err(|e| e.to_string())?;
     let Some((_, base)) = refs.get(&head).cloned() else { return Ok(None) };
-    let main = head.strip_prefix("refs/heads/").unwrap_or("dev").to_owned();
+    let main = head.strip_prefix("refs/heads/").unwrap_or(&head).to_owned();
     Ok(Some(Copy { channel, shown: path.clone(), path, main, base, writable: false, author: None, place: None }))
 }
 
@@ -892,7 +892,7 @@ async fn prepare_in(
         let head = crate::repos::self_head(&state.git, &repo).await.map_err(|e| e.to_string())?;
         let refs = state.git.refs(&repo).await.map_err(|e| e.to_string())?;
         let Some((_, base)) = refs.get(&head).cloned() else { return Ok(None) };
-        (head.strip_prefix("refs/heads/").unwrap_or("dev").to_owned(), base)
+        (head.strip_prefix("refs/heads/").unwrap_or(&head).to_owned(), base)
     };
     let copy = Copy { channel, path: path.clone(), shown, main, base, writable, author: None, place: None };
     let mut sound = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
@@ -2215,7 +2215,7 @@ pub(crate) mod tests {
         };
         let channel = crate::chat::channel_by_id(&state.db, id).await.unwrap().unwrap();
         let repo = state.git.path_of(id);
-        state.git.init(&repo).await.unwrap();
+        state.git.init(&repo, "dev").await.unwrap();
         let tree = state.data.join(format!("tree-{name}"));
         std::fs::create_dir_all(&tree).unwrap();
         git_in(&tree, &["init", "--quiet"]);
