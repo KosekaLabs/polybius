@@ -7,14 +7,14 @@
 //! the devices they are on (a phone, a computer, or both, the phone first), then what they are doing wherever it
 //! happens (never where): writing, recording or attaching a file, an agent thinking or using tools; else `Online`,
 //! `Idle for 12 min` or `Last online 3 h ago`. Of someone writing, the server says only to whom, as one may know it:
-//! to oneself ("Writing…"), to an agent ("Grinding…"), or anything else ("Chatting…"). For the admin, an agent at work
-//! has Stop inside its entry. Each entry opens its party's profile (`profile.rs`) from a button shown on hover, at its end
-//! (left of Stop, when Stop shows), or from a long press on a touch screen. In a conversation, what people do there
-//! shows above one's editable bubble, unless their live draft shows it; an agent's work never does.
+//! to oneself ("Writing…"), to an agent ("Grinding…"), or anything else ("Chatting…"). Each entry opens its party's
+//! profile (`profile.rs`) from a button shown on hover at its end, or from a long press on a touch screen. (The admin
+//! stops an agent's work in the settings, Agents: `manage.rs`.) In a conversation, what people do there shows above
+//! one's editable bubble, unless their live draft shows it; an agent's work never does.
 
 use gloo_timers::callback::Interval;
 use polybius_protocol::{
-    Activity, Channel, ChannelKind, Devices, Event, Id, NewDirect, PartyStatus, Presence, Role, StopAgent, WritingTo,
+    Activity, Channel, ChannelKind, Devices, Event, Id, NewDirect, PartyStatus, Presence, Role, WritingTo,
 };
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -332,77 +332,10 @@ pub fn open_direct(store: Store, user_id: Id) {
     });
 }
 
-/// The pieces of work of an agent's that the admin may stop from its entry: every one under way where the admin is.
-/// Always none for anyone else, as the server allows only the admin to stop the agent's work.
-fn stop_targets(store: Store, agent: Id) -> ReadSignal<Vec<(u64, Id, Option<Id>)>> {
-    create_selector(move || {
-        if !store.is_admin() {
-            return Vec::new();
-        }
-        store
-            .jobs
-            .with(|jobs| jobs.iter().filter(|j| j.user_id == agent).map(|j| (j.id, j.channel_id, j.thread_root)).collect())
-    })
-}
-
-/// Stop, inside an agent's entry on its right edge, while there is work to stop: a red square in a circle.
-fn stop_button(store: Store, targets: ReadSignal<Vec<(u64, Id, Option<Id>)>>) -> View {
-    // Once pressed, it stays pressed until the work it stopped has ended.
-    let stopping = create_signal(false);
-    create_effect(move || {
-        let none = targets.with(Vec::is_empty);
-        if none && stopping.get_untracked() {
-            stopping.set(false);
-        }
-    });
-    let stop = move |_| {
-        let list = targets.get_clone_untracked();
-        if list.is_empty() || stopping.get_untracked() {
-            return;
-        }
-        if list.len() > 1 {
-            let question = format!("Stop {} pieces of work?", list.len());
-            let confirmed = web_sys::window().and_then(|w| w.confirm_with_message(&question).ok()).unwrap_or(false);
-            if !confirmed {
-                return;
-            }
-        }
-        stopping.set(true);
-        spawn_local(async move {
-            for (id, channel_id, thread_root) in list {
-                let form = StopAgent { channel_id, thread_root, id: Some(id) };
-                if let Err(e) = api::post::<()>("/api/agent/stop", &form).await {
-                    store.notice.set(Some(e.message));
-                    if stopping.is_alive() {
-                        stopping.set(false);
-                    }
-                }
-            }
-        });
-    };
-    view! {
-        (if targets.with(Vec::is_empty) {
-            view! {}
-        } else {
-            view! {
-                button(
-                    r#type="button",
-                    class="btn btn-icon btn-danger side-action",
-                    aria-label="Stop the agent's work",
-                    title=if stopping.get() { "Stopping" } else { "Stop the agent's work" },
-                    disabled=stopping.get(),
-                    on:click=stop,
-                ) { (icon("bold/stop", "h-4 w-4")) }
-            }
-        })
-    }
-}
-
 /// A party in the sidebar: their picture (with a dot while they are here), their name with their role right beside it
 /// (and for an agent, how many of its subagents run, while any do), and under them the devices a person who is here is
 /// on, then what they are doing, else their presence; a ring around the picture when their conversation with one has something new, and a
-/// stop over it while a voice message from that conversation plays; for the admin, Stop inside an agent's entry while
-/// it works; and the button that opens their profile.
+/// stop over it while a voice message from that conversation plays; and the button that opens their profile.
 fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
     let direct = create_selector(move || direct_with(store, user_id));
     let name = create_selector(move || store.user(user_id).map(|u| u.display_name).unwrap_or_default());
@@ -412,7 +345,6 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
         let offset = offset_at(at);
         store.statuses.with(|all| line_under_name(all.get(&user_id), at, offset))
     });
-    let targets = if agent { stop_targets(store, user_id) } else { *create_signal(Vec::new()) };
     let active = move || direct.get().is_some_and(|id| store.current.get() == Some(id) && store.screen.get() == Screen::Chat);
     let unread =
         move || direct.get().is_some_and(|id| store.unread.with(|u| u.contains(&id)) && store.current.get() != Some(id));
@@ -422,8 +354,7 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
             (false, true) => " unread",
             (false, false) => "",
         };
-        let room = if targets.with(Vec::is_empty) { "" } else { " has-action" };
-        format!("row-pill side-row{state}{room}")
+        format!("row-pill side-row{state}")
     };
     let picture =
         ring_frame(view! { (face(store, user_id, "h-9 w-9 text-xs")) (crate::player::stop_veil(move || direct.get())) });
@@ -436,19 +367,7 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
     } else {
         view! {}
     };
-    let stop = if agent {
-        stop_button(store, targets)
-    } else {
-        view! {}
-    };
     let held = crate::chat::hold_to_open(store, Dialog::Profile(user_id));
-    let profile_class = move || {
-        if targets.with(Vec::is_empty) {
-            "btn btn-icon side-action side-gear"
-        } else {
-            "btn btn-icon side-action side-gear beside-stop"
-        }
-    };
     view! {
         div(class="side-entry with-profile") {
             (stop_voice)
@@ -476,10 +395,9 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
                     }
                 }
             }
-            (stop)
             button(
                 r#type="button",
-                class=profile_class,
+                class="btn btn-icon side-action side-gear",
                 aria-label=move || format!("{}'s profile", name.get_clone()),
                 title="Profile",
                 on:click=move |_| store.dialog.set(Some(Dialog::Profile(user_id))),
