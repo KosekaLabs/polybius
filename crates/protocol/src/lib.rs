@@ -691,6 +691,17 @@ pub struct EditTranscript {
 /// The playback speeds a voice message offers.
 pub const VOICE_SPEEDS: [f64; 5] = [1.0, 1.5, 2.0, 2.5, 3.0];
 
+/// Where someone stopped in a voice message, kept for them alone: `PUT /api/attachments/{id}/position` takes it (0:
+/// from the start), and `GET /api/channels/{id}/voice-positions` lists theirs in a conversation (those not at the start).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoicePosition {
+    /// The voice message's attachment (none in what `PUT` takes: it is in the address).
+    #[serde(default)]
+    pub attachment_id: Id,
+    /// Milliseconds from its start.
+    pub position_ms: i64,
+}
+
 /// What `POST /api/channels/{id}/messages` takes. A `thread_root` posts the message as a reply in that thread.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NewMessage {

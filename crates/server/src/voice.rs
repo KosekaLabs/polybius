@@ -1,12 +1,30 @@
-//! Transcribing voice messages. The transcript runs on our own machine, so no recording leaves it. For now the server
-//! hands the recording to a command named by `POLYBIUS_TRANSCRIBE` (it receives the file's path as its last argument
-//! and prints the transcript), which lets any local speech-to-text tool plug in; the Blueprint's plan is Whisper run in
-//! Rust on the GPU, built into the server. Without the variable, voice messages arrive without a transcript, and their
-//! senders can write one.
+//! Voice messages: their transcripts, and where each person stopped in each.
+//!
+//! The transcript runs on our own machine, so no recording leaves it. For now the server hands the recording to a
+//! command named by `POLYBIUS_TRANSCRIBE` (it receives the file's path as its last argument and prints the transcript),
+//! which lets any local speech-to-text tool plug in; the Blueprint's plan is Whisper run in Rust on the GPU, built into
+//! the server. Without the variable, voice messages arrive without a transcript, and their senders can write one.
+//!
+//! Where someone stopped listening is kept for them alone, by voice message (`voice_positions`, migration 29), so a
+//! message starts there again for them after a reload or on another device; one played to its end starts over.
 
-use polybius_protocol::Id;
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::StatusCode,
+};
+use polybius_protocol::{AttachmentKind, Id, VoicePosition};
 
-use crate::{AppState, files::file_path};
+use crate::{
+    AppState,
+    auth::CurrentUser,
+    db::{Db, now},
+    error::{ApiError, ApiResult},
+    files::file_path,
+};
+
+/// The farthest a position goes (a day): a voice message is never longer.
+const LONGEST_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// Transcribes the voice message `id` in the background, if a transcription command is configured.
 pub fn transcribe_later(state: AppState, id: Id) {
@@ -40,4 +58,170 @@ pub fn transcribe_later(state: AppState, id: Id) {
             tracing::error!("Could not save the transcript of {id}: {e}");
         }
     });
+}
+
+/// Keeps where `user_id` stopped in the voice message `attachment_id` (0, or less: from the start, which forgets it).
+async fn keep_position(db: &Db, user_id: Id, attachment_id: Id, position_ms: i64) -> ApiResult<()> {
+    let conn = db.conn().await;
+    if position_ms <= 0 {
+        conn.execute("DELETE FROM voice_positions WHERE user_id = ?1 AND attachment_id = ?2", (user_id, attachment_id)).await?;
+    } else {
+        conn.execute(
+            "INSERT OR REPLACE INTO voice_positions (user_id, attachment_id, position_ms, updated_at) VALUES (?1, ?2, ?3, ?4)",
+            (user_id, attachment_id, position_ms.min(LONGEST_MS), now()),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// `PUT /api/attachments/{id}/position`: where the person stopped in a voice message they may hear (0: from the start).
+pub async fn set_position(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+    Json(form): Json<VoicePosition>,
+) -> ApiResult<StatusCode> {
+    let not_found = || ApiError::NotFound("This voice message does not exist.".into());
+    let (attachment, _, message) = crate::files::attachment_by_id(&state.db, id).await?.ok_or_else(not_found)?;
+    crate::chat::accessible_message(&state.db, message.ok_or_else(not_found)?, &me).await?;
+    if attachment.kind != AttachmentKind::Voice {
+        return Err(ApiError::BadRequest("Only a voice message keeps where you stopped.".into()));
+    }
+    keep_position(&state.db, me.id, id, form.position_ms).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Where `user_id` stopped in the voice messages of a conversation (its threads too), those not at their start.
+async fn positions_in(db: &Db, user_id: Id, channel_id: Id) -> ApiResult<Vec<VoicePosition>> {
+    let conn = db.conn().await;
+    let mut rows = conn
+        .query(
+            "SELECT p.attachment_id, p.position_ms FROM voice_positions p
+             JOIN attachments a ON a.id = p.attachment_id
+             JOIN messages m ON m.id = a.message_id
+             WHERE p.user_id = ?1 AND m.channel_id = ?2 ORDER BY p.attachment_id",
+            (user_id, channel_id),
+        )
+        .await?;
+    let mut positions = Vec::new();
+    while let Some(row) = rows.next().await? {
+        positions.push(VoicePosition { attachment_id: row.get(0)?, position_ms: row.get(1)? });
+    }
+    Ok(positions)
+}
+
+/// `GET /api/channels/{id}/voice-positions`: where the person stopped in the conversation's voice messages.
+pub async fn positions(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+) -> ApiResult<Json<Vec<VoicePosition>>> {
+    crate::chat::accessible_channel(&state.db, id, &me).await?;
+    Ok(Json(positions_in(&state.db, me.id, id).await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use polybius_protocol::User;
+
+    use super::*;
+
+    /// A workspace of its own: Ada (the admin), Bo and Cy; #general (Ada, Bo) with Ada's voice message (attachment 1),
+    /// Bo's file (2) and a voice message in a thread (4); #design (Cy alone) with Cy's voice message (3).
+    async fn workspace(name: &str) -> (AppState, std::path::PathBuf, Vec<User>) {
+        let data = std::env::temp_dir().join(format!("polybius-voice-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let state = crate::open_workspace(data.clone()).await.unwrap();
+        state
+            .db
+            .conn()
+            .await
+            .execute_batch(
+                "INSERT INTO users (username, display_name, password_hash, is_admin, is_agent, created_at)
+                 VALUES ('ada', 'Ada', '!', 1, 0, 0), ('bo', 'Bo', '!', 0, 0, 0), ('cy', 'Cy', '!', 0, 0, 0);
+                 INSERT INTO channels (kind, name, created_by, created_at)
+                 VALUES ('channel', 'general', 1, 0), ('channel', 'design', 3, 0);
+                 INSERT INTO members (channel_id, user_id, joined_at) VALUES (1, 1, 0), (1, 2, 0), (2, 3, 0);
+                 INSERT INTO messages (channel_id, author_id, thread_root, body, created_at)
+                 VALUES (1, 1, NULL, '', 0), (1, 2, NULL, 'Here.', 1000), (2, 3, NULL, '', 0), (1, 2, 1, '', 2000);
+                 INSERT INTO attachments (message_id, uploader_id, name, mime, size, kind, duration_ms, created_at)
+                 VALUES (1, 1, 'voice.webm', 'audio/webm', 9, 'voice', 120000, 0),
+                        (2, 2, 'notes.pdf', 'application/pdf', 9, 'file', NULL, 0),
+                        (3, 3, 'voice.webm', 'audio/webm', 9, 'voice', 5000, 0),
+                        (4, 2, 'voice.webm', 'audio/webm', 9, 'voice', 8000, 0);",
+            )
+            .await
+            .unwrap();
+        let users = crate::auth::all_users(&state.db).await.unwrap();
+        (state, data, users)
+    }
+
+    async fn set(state: &AppState, who: &User, attachment: Id, position_ms: i64) -> ApiResult<StatusCode> {
+        let form = VoicePosition { attachment_id: 0, position_ms };
+        set_position(State(state.clone()), CurrentUser(who.clone()), Path(attachment), Json(form)).await
+    }
+
+    async fn listed(state: &AppState, who: &User, channel: Id) -> ApiResult<Vec<(Id, i64)>> {
+        let Json(list) = positions(State(state.clone()), CurrentUser(who.clone()), Path(channel)).await?;
+        Ok(list.into_iter().map(|p| (p.attachment_id, p.position_ms)).collect())
+    }
+
+    #[tokio::test]
+    async fn each_person_has_their_own_place_in_each_voice_message() {
+        let (state, data, users) = workspace("own").await;
+        let (ada, bo) = (&users[0], &users[1]);
+
+        assert_eq!(set(&state, bo, 1, 62_000).await.unwrap(), StatusCode::NO_CONTENT);
+        set(&state, bo, 4, 3_000).await.unwrap();
+        assert_eq!(listed(&state, bo, 1).await.unwrap(), [(1, 62_000), (4, 3_000)]);
+        // Ada's are her own.
+        assert!(listed(&state, ada, 1).await.unwrap().is_empty());
+        set(&state, ada, 1, 1_000).await.unwrap();
+        assert_eq!(listed(&state, ada, 1).await.unwrap(), [(1, 1_000)]);
+
+        // A later place replaces the earlier; back to the start (or before it), it is forgotten.
+        set(&state, bo, 1, 90_000).await.unwrap();
+        assert_eq!(listed(&state, bo, 1).await.unwrap(), [(1, 90_000), (4, 3_000)]);
+        set(&state, bo, 1, 0).await.unwrap();
+        set(&state, bo, 4, -5).await.unwrap();
+        assert!(listed(&state, bo, 1).await.unwrap().is_empty());
+        assert_eq!(listed(&state, ada, 1).await.unwrap(), [(1, 1_000)]);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[tokio::test]
+    async fn only_voice_messages_one_may_hear_keep_a_place() {
+        let (state, data, users) = workspace("access").await;
+        let (bo, cy) = (&users[1], &users[2]);
+
+        // Not in #general: neither its voice messages nor its list.
+        assert!(matches!(set(&state, cy, 1, 1_000).await, Err(ApiError::NotFound(_))));
+        assert!(matches!(listed(&state, cy, 1).await, Err(ApiError::NotFound(_))));
+        // A file has no place, and an attachment that does not exist neither.
+        assert!(matches!(set(&state, bo, 2, 1_000).await, Err(ApiError::BadRequest(_))));
+        assert!(matches!(set(&state, bo, 99, 1_000).await, Err(ApiError::NotFound(_))));
+        // Each conversation lists its own.
+        set(&state, cy, 3, 2_000).await.unwrap();
+        assert_eq!(listed(&state, cy, 2).await.unwrap(), [(3, 2_000)]);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[tokio::test]
+    async fn a_deleted_message_takes_its_places_with_it() {
+        let (state, data, users) = workspace("deleted").await;
+        let (ada, bo) = (&users[0], &users[1]);
+        set(&state, ada, 1, 1_000).await.unwrap();
+        set(&state, bo, 1, 2_000).await.unwrap();
+        set(&state, bo, 4, 3_000).await.unwrap();
+
+        crate::files::delete_for(&state.db, &state.files, &[1]).await.unwrap();
+        assert!(listed(&state, ada, 1).await.unwrap().is_empty());
+        assert_eq!(listed(&state, bo, 1).await.unwrap(), [(4, 3_000)]);
+        let mut rows = state.db.conn().await.query("SELECT COUNT(*) FROM voice_positions", ()).await.unwrap();
+        let count: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();
+        assert_eq!(count, 1);
+        let _ = std::fs::remove_dir_all(data);
+    }
 }
