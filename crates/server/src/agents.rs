@@ -571,7 +571,7 @@ async fn carry(state: &AppState, config: &Agent, agent: &User, channel: Channel,
             tracing::warn!("The agent could not work on message {}: {problem}", message.id);
             Some(format!("I couldn't do it just now ({problem})."))
         }
-        None => Some(match answer(state, config, &channel, &message, unable.as_deref()).await {
+        None => Some(match answer(state, config, agent.id, &channel, &message, unable.as_deref()).await {
             Ok(text) => fit(text),
             Err(problem) => {
                 tracing::warn!("The agent could not answer message {}: {problem}", message.id);
@@ -814,15 +814,17 @@ pub(crate) fn fit(text: String) -> String {
 }
 
 /// The conversation as the agent reads it: the thread, or the channel's recent messages.
-async fn transcript(state: &AppState, channel: &Channel, message: &Message) -> Result<String, String> {
-    transcript_since(state, channel, message, None, None).await.map(|(text, _)| text)
+async fn transcript(state: &AppState, reader: Id, channel: &Channel, message: &Message) -> Result<String, String> {
+    transcript_since(state, reader, channel, message, None, None).await.map(|(text, _)| text)
 }
 
-/// The conversation as the agent reads it (the thread, or the channel's recent messages), only what came after the
-/// message `after` if given, up to the request, and the newest message in it. With an `inbox` (to work), the files
-/// attached to them are given to the agent there, and it is told where.
+/// The conversation as the agent `reader` reads it (the thread, or the channel's recent messages), only what came after
+/// the message `after` if given, up to the request, and the newest message in it. With an `inbox` (to work), the files
+/// attached to them are given to the agent there, and it is told where. The agent has read the place up to the request
+/// then (its read receipt).
 pub async fn transcript_since(
     state: &AppState,
+    reader: Id,
     channel: &Channel,
     message: &Message,
     after: Option<Id>,
@@ -837,7 +839,9 @@ pub async fn transcript_since(
         inbox.replan(&state.data, &messages);
         &*inbox
     });
-    Ok((render(state, &messages, inbox).await?, newest))
+    let rendered = render(state, &messages, inbox).await?;
+    crate::reads::mark(state, reader, channel, message.thread_root, newest).await;
+    Ok((rendered, newest))
 }
 
 /// The messages of the place a message is in, up to `seen`, edited after `seen_at`: what a session read there and
@@ -954,10 +958,11 @@ fn system_prompt(agent: &Agent, unable: Option<&str>) -> String {
     format!("{base} {limits}")
 }
 
-/// Asks the agent for its answer to `message`.
+/// Asks the agent (`me`, its account) for its answer to `message`.
 async fn answer(
     state: &AppState,
     agent: &Agent,
+    me: Id,
     channel: &Channel,
     message: &Message,
     unable: Option<&str>,
@@ -966,7 +971,7 @@ async fn answer(
         ChannelKind::Channel => format!("the channel #{}", channel.name),
         ChannelKind::Direct => "a direct conversation with you".to_owned(),
     };
-    let conversation = transcript(state, channel, message).await?;
+    let conversation = transcript(state, me, channel, message).await?;
     let prompt = format!(
         "This is {place}. The conversation so far, oldest first:\n\n{conversation}\nAnswer the last message addressed to you."
     );

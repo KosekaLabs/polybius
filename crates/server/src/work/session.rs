@@ -278,14 +278,14 @@ async fn send_once(
     let _sending = lock.lock().await;
     let mut slot = None;
     if let Some(handle) = theirs(at, asker.id) {
-        let mut delivered = deliver(state, channel, message, ask, at, &handle, &mut slot).await;
+        let mut delivered = deliver(state, me, channel, message, ask, at, &handle, &mut slot).await;
         if matches!(delivered, Err(Undelivered::Idle)) {
             match take_slot(job).await {
                 Ok(taken) => slot = Some(taken),
                 Err(who) => return Ok(Sent::Stopped(who)),
             }
             job.started();
-            delivered = deliver(state, channel, message, ask, at, &handle, &mut slot).await;
+            delivered = deliver(state, me, channel, message, ask, at, &handle, &mut slot).await;
         }
         match delivered {
             Ok(()) => return Ok(Sent::In),
@@ -324,10 +324,13 @@ async fn take_slot(job: &Job) -> Result<Slot, String> {
     }
 }
 
-/// Sends a message into a live session. Without a slot, only into a session that holds one; with it, the slot becomes
-/// the session's (and comes back if the message could not be sent). Nothing goes in while a restart waits.
+/// Sends a message into a live session (`me`: the agent). Without a slot, only into a session that holds one; with it,
+/// the slot becomes the session's (and comes back if the message could not be sent). Nothing goes in while a restart
+/// waits.
+#[allow(clippy::too_many_arguments)]
 async fn deliver(
     state: &AppState,
+    me: &User,
     channel: &Channel,
     message: &Message,
     ask: &str,
@@ -351,7 +354,7 @@ async fn deliver(
     };
     let sent = async {
         let session = crate::jobs::session(&state.db, at).await.ok_or("the place's session is not kept")?;
-        let (prompt, seen, seen_at) = read_in(state, channel, message, ask, at, Some(&session)).await?;
+        let (prompt, seen, seen_at) = read_in(state, me.id, channel, message, ask, at, Some(&session)).await?;
         resident::send(at, &prompt).await.map_err(|refused| match refused {
             Refused::Ending => "it is ending".to_owned(),
             refused => refused.to_string(),
@@ -378,9 +381,10 @@ async fn deliver(
 }
 
 /// What a message brings its session: what was said since it last read the place (the files attached given in its
-/// inbox), and what to do (`ask`). Answers it with the newest message read, and when it was read.
+/// inbox), and what to do (`ask`). Answers it with the newest message read, and when it was read. `reader`: the agent.
 async fn read_in(
     state: &AppState,
+    reader: Id,
     channel: &Channel,
     message: &Message,
     ask: &str,
@@ -392,7 +396,8 @@ async fn read_in(
     let mut inbox = crate::inbox::Inbox::of_place(&state.data, at);
     // The time it reads them: a message edited after it is read again next time.
     let seen_at = crate::db::now();
-    let (conversation, seen) = crate::agents::transcript_since(state, channel, message, since, Some(&mut inbox)).await?;
+    let (conversation, seen) =
+        crate::agents::transcript_since(state, reader, channel, message, since, Some(&mut inbox)).await?;
     // What it read before and was edited since comes first.
     let edited = match (session, since) {
         (Some(session), Some(since)) => crate::agents::edited_since(state, channel, message, since, session.seen_at).await?,
@@ -462,7 +467,7 @@ async fn start(
     real_folders(&state.data, &inbox)?;
     // The place's session goes on if it has one; a new one reads the whole conversation.
     let session = crate::jobs::session(&state.db, at).await;
-    let (prompt, seen, seen_at) = read_in(state, channel, message, ask, at, session.as_ref()).await?;
+    let (prompt, seen, seen_at) = read_in(state, me.id, channel, message, ask, at, session.as_ref()).await?;
     let (id, resuming) = match &session {
         Some(session) => (session.id.clone(), true),
         None => (crate::jobs::new_session_id(), false),

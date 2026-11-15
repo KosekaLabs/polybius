@@ -1435,7 +1435,8 @@ pub async fn work(
         let mut inbox = crate::inbox::Inbox::default();
         // The time it reads them: a message edited after it is read again next time.
         let seen_at = crate::db::now();
-        let (conversation, seen) = crate::agents::transcript_since(state, channel, message, since, Some(&mut inbox)).await?;
+        let (conversation, seen) =
+            crate::agents::transcript_since(state, me.id, channel, message, since, Some(&mut inbox)).await?;
         // What it read before and was edited since comes first.
         let edited = match (&session, since) {
             (Some(session), Some(since)) => {

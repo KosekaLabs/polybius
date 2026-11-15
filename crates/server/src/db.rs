@@ -322,6 +322,19 @@ const MIGRATIONS: &[&str] = &[
     "
     ALTER TABLE users ADD COLUMN may_deploy INTEGER NOT NULL DEFAULT 0;
     ",
+    // 21: how far each party has read in each place (the conversation, and the thread in it: 0 for none): the newest
+    // message read there, and when. Message ids only grow (migration 4), so a mark moves forward by its id.
+    "
+    CREATE TABLE reads (
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        channel_id INTEGER NOT NULL,
+        thread_root INTEGER NOT NULL DEFAULT 0,
+        message_id INTEGER NOT NULL,
+        read_at INTEGER NOT NULL,
+        PRIMARY KEY (user_id, channel_id, thread_root)
+    );
+    CREATE INDEX reads_by_channel ON reads(channel_id);
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:
