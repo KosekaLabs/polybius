@@ -54,15 +54,18 @@ Commands:
                                members, or the admin: the default) or admin (the admin only).
   agent sign-in                Signs the agent in to Claude on its own (once, in a terminal), so it can work in the
                                workspace's repositories, contained on the server.
-  deploy                       Builds Polybius from its channel's repository (its branch dev) on the server, then
-                               installs it and restarts into it (the server running). The channel hears it.
-  deploy status                Says what runs, what waits on the branch, and how the last deploy went.
-  deploy rollback              Puts the version before back, and restarts into it.
-  deploy channel NAME          Sets the channel whose repository is Polybius's source (by name or number).
-  deploy branch NAME|default   Sets the branch deployed (dev by default).
-  deploy allow USERNAME        Lets a member, or an agent, deploy Polybius and roll it back (the admin always may;
-                               the agent deploys only for someone who may too).
-  deploy deny USERNAME         Takes that back.
+  update                       Checks Polybius's source for an update, and says what runs, what is out, and how the
+                               last update went.
+  update apply                 Builds the update on the server, then installs it and restarts into it (the server
+                               running).
+  update source URL|default    Sets the git source Polybius updates from: an address (https, ssh) or a folder on
+                               the server (default: the project's own repository).
+  update follow NAME|default   Sets what is followed there: a version branch (v1), dev, or a tag (v1-alameda.0).
+  update announce CHANNEL|none Sets the channel updates are announced in (by name or number), or none.
+  update allow USERNAME        Lets a member, or an agent, update Polybius and roll it back (the admin always may;
+                               the agent updates only for someone who may too).
+  update deny USERNAME         Takes that back.
+  rollback                     Puts the version before back, and restarts into it.
   help                         Shows this.
 
 The workspace is DIR, else POLYBIUS_DATA, else ./data. With the server running, the commands go through it.
@@ -132,6 +135,17 @@ pub async fn run(args: Vec<String>) -> Result<()> {
                 && let Some(path) = words.get_mut(2)
             {
                 *path = std::path::absolute(&*path).context(format!("Could not find {path}."))?.to_string_lossy().into_owned();
+            }
+            // A source given as a folder here (not an address) is the command line's too.
+            if let [command, verb, source] = words.as_mut_slice()
+                && command == "update"
+                && verb == "source"
+                && source != "default"
+                && !source.contains(':')
+                && !source.starts_with('/')
+            {
+                *source =
+                    std::path::absolute(&*source).context(format!("Could not find {source}."))?.to_string_lossy().into_owned();
             }
             let answer = match ask_server(&data, &words).await? {
                 Some(answer) => answer,
@@ -496,51 +510,93 @@ async fn execute(state: &AppState, words: &[String], serving: bool) -> std::resu
                 format!("Polybius is at {url}.")
             })
         }
-        ("deploy", []) => {
+        ("update", []) => {
+            crate::updates::check(state).await;
+            crate::updates::described(state).await.map_err(said)
+        }
+        ("update", ["apply"]) => {
             if !serving {
-                return Err("The server is not running: a deploy installs into it and restarts it, so start it first.".into());
+                return Err("The server is not running: an update installs into it and restarts it, so start it first.".into());
             }
             let who = first_admin(state).await?;
-            let commit = crate::deploy::start(state, &who, None).await.map_err(said)?;
+            let commit = crate::updates::apply(state, &who, None).await.map_err(said)?;
+            let follows = crate::updates::follows(state).await.map_err(said)?.name();
             Ok(format!(
-                "Deploying {}: it builds on the server, then Polybius restarts into it. `polybius deploy status` follows it.",
-                &commit[..commit.len().min(7)]
+                "Updating to {}: it builds on the server, then Polybius restarts into it. `polybius update` follows it.",
+                crate::deploy::named(Some(&follows), &commit)
             ))
         }
-        ("deploy", ["status"]) => crate::deploy::described(state).await.map_err(said),
-        ("deploy", ["rollback"]) => {
-            if !serving {
-                return Err("The server is not running: start it, then roll back.".into());
-            }
-            let who = first_admin(state).await?;
-            Ok(match crate::deploy::roll_back(state, &who).await.map_err(said)? {
-                Some(commit) => format!("Rolling back to {}: Polybius restarts into it.", &commit[..commit.len().min(7)]),
-                None => "Rolling back to the version before: Polybius restarts into it.".into(),
+        ("update", ["source", source]) => {
+            let source = if *source == "default" { "" } else { source };
+            let form = polybius_protocol::EditUpdates { source: Some(source.to_owned()), ..Default::default() };
+            crate::updates::choose(state, None, &form).await.map_err(said)?;
+            Ok(format!("Polybius updates from {}.", crate::updates::source(state).await.map_err(said)?))
+        }
+        ("update", ["follow", name]) => {
+            let name = if *name == "default" { "" } else { name };
+            let form = polybius_protocol::EditUpdates { follows: Some(name.to_owned()), ..Default::default() };
+            crate::updates::choose(state, None, &form).await.map_err(said)?;
+            let follows = crate::updates::follows(state).await.map_err(said)?.name();
+            Ok(format!("Polybius follows {follows}{}.", if name.is_empty() { ", the default" } else { "" }))
+        }
+        ("update", ["announce", channel]) => {
+            let announce = if channel.eq_ignore_ascii_case("none") {
+                polybius_protocol::Announce::Nowhere
+            } else {
+                polybius_protocol::Announce::In(channel_for(state, None, channel.trim_start_matches('#')).await?.0)
+            };
+            let form = polybius_protocol::EditUpdates { announce: Some(announce), ..Default::default() };
+            crate::updates::choose(state, None, &form).await.map_err(said)?;
+            Ok(match crate::updates::announce_channel(state).await {
+                Some(channel) => format!("Updates are announced in {}.", channel.shown_name()),
+                None => "Updates are announced nowhere.".into(),
             })
         }
-        ("deploy", ["channel", channel]) => {
-            let (id, _) = channel_for(state, None, channel).await?;
-            crate::deploy::choose(state, Some(id), None).await.map_err(said)?;
-            Ok(format!("Polybius deploys from the repository of {channel} ({id})."))
-        }
-        ("deploy", ["branch", branch]) => {
-            let branch = if *branch == "default" { "" } else { branch };
-            crate::deploy::choose(state, None, Some(branch)).await.map_err(said)?;
-            Ok(format!("Polybius deploys the branch {}.", if branch.is_empty() { "dev" } else { branch }))
-        }
-        ("deploy", [verb @ ("allow" | "deny"), username]) => {
+        ("update", [verb @ ("allow" | "deny"), username]) => {
             let name = username.trim_start_matches('@').to_lowercase();
             let (party, _) = crate::auth::user_where(&state.db, "username = ?1", name.as_str())
                 .await
                 .map_err(said)?
                 .ok_or_else(|| format!("No one in the workspace is called @{name}."))?;
             let on = *verb == "allow";
-            let party = crate::deploy::grant(state, party.id, on).await.map_err(said)?;
+            let party = crate::updates::grant(state, party.id, on).await.map_err(said)?;
             Ok(if on {
-                format!("{} (@{}) may deploy Polybius now.", party.display_name, party.username)
+                format!("{} (@{}) may update Polybius now.", party.display_name, party.username)
             } else {
-                format!("{} (@{}) may no longer deploy Polybius.", party.display_name, party.username)
+                format!("{} (@{}) may no longer update Polybius.", party.display_name, party.username)
             })
+        }
+        ("rollback", []) => {
+            if !serving {
+                return Err("The server is not running: start it, then roll back.".into());
+            }
+            let who = first_admin(state).await?;
+            Ok(match crate::updates::roll_back(state, &who).await.map_err(said)? {
+                Some(commit) => format!("Rolling back to {}: Polybius restarts into it.", &commit[..commit.len().min(7)]),
+                None => "Rolling back to the version before: Polybius restarts into it.".into(),
+            })
+        }
+        // `deploy` was the name of `update` before: kept for a while, saying so.
+        ("deploy", rest) => {
+            let now: Vec<String> = match rest {
+                [] => vec!["update".into(), "apply".into()],
+                ["status"] => vec!["update".into()],
+                ["rollback"] => vec!["rollback".into()],
+                [verb @ ("allow" | "deny"), username] => vec!["update".into(), (*verb).into(), (*username).into()],
+                ["channel" | "branch", ..] => {
+                    return Err("Polybius no longer deploys from a channel: it follows a git source. Set it with \
+                                `polybius update source URL`, and what it follows there with `polybius update follow \
+                                NAME`."
+                        .into());
+                }
+                _ => return Err("`polybius deploy` is now `polybius update`: see `polybius help`.".into()),
+            };
+            let said_now = format!("(`polybius deploy` is now `polybius {}`.)", now.join(" "));
+            let answer = Box::pin(execute(state, &now, serving)).await;
+            match answer {
+                Ok(text) => Ok(format!("{said_now}\n{text}")),
+                Err(text) => Err(format!("{said_now}\n{text}")),
+            }
         }
         ("restore", _) => Err("Stop the server first (`systemctl --user stop polybius`, say), then restore.".into()),
         (command, _) => Err(format!(
@@ -668,21 +724,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn who_may_deploy_from_the_command_line() {
+    async fn updates_from_the_command_line() {
+        let _one = crate::deploy::tests::one_update_at_a_time().await;
         let (state, data, users) = crate::deploy::tests::people("cli").await;
         let run = |said: &[&str]| {
             let (state, words) = (state.clone(), said.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
             async move { execute(&state, &words, false).await }
         };
-        assert_eq!(run(&["deploy", "allow", "bo"]).await.unwrap(), "Bo (@bo) may deploy Polybius now.");
-        assert!(crate::auth::user_by_id(&state.db, users[1].id).await.unwrap().unwrap().may_deploy);
-        assert_eq!(run(&["deploy", "allow", "@Claude"]).await.unwrap(), "Claude (@claude) may deploy Polybius now.");
-        assert!(run(&["deploy", "status"]).await.unwrap().contains("The admin deploys, and so may @bo, @claude."));
-        assert_eq!(run(&["deploy", "deny", "bo"]).await.unwrap(), "Bo (@bo) may no longer deploy Polybius.");
-        assert!(!crate::auth::user_by_id(&state.db, users[1].id).await.unwrap().unwrap().may_deploy);
-        assert_eq!(run(&["deploy", "allow", "ada"]).await.unwrap_err(), "The admin always may deploy.");
-        assert_eq!(run(&["deploy", "allow", "nobody"]).await.unwrap_err(), "No one in the workspace is called @nobody.");
-        assert!(run(&["deploy", "allow"]).await.is_err());
+        let missing = data.join("nowhere.git");
+        let missing = missing.to_string_lossy();
+        assert_eq!(run(&["update", "source", &missing]).await.unwrap(), format!("Polybius updates from {missing}."));
+        assert_eq!(run(&["update", "follow", "dev"]).await.unwrap(), "Polybius follows dev.");
+        assert!(run(&["update", "follow", "../x"]).await.unwrap_err().starts_with("../x is neither"));
+        assert_eq!(run(&["update", "follow", "default"]).await.unwrap(), "Polybius follows v1, the default.");
+        // Who may update.
+        assert_eq!(run(&["update", "allow", "bo"]).await.unwrap(), "Bo (@bo) may update Polybius now.");
+        assert!(crate::auth::user_by_id(&state.db, users[1].id).await.unwrap().unwrap().may_update);
+        assert_eq!(run(&["update", "allow", "@Claude"]).await.unwrap(), "Claude (@claude) may update Polybius now.");
+        let status = run(&["update"]).await.unwrap();
+        assert!(status.contains("The admin updates, and so may @bo, @claude."), "{status}");
+        assert!(status.contains("The check failed: The source could not be reached:"), "{status}");
+        assert!(status.contains("Updates are announced nowhere"), "{status}");
+        assert_eq!(run(&["update", "deny", "bo"]).await.unwrap(), "Bo (@bo) may no longer update Polybius.");
+        assert!(!crate::auth::user_by_id(&state.db, users[1].id).await.unwrap().unwrap().may_update);
+        assert_eq!(run(&["update", "allow", "ada"]).await.unwrap_err(), "The admin always may update.");
+        assert_eq!(run(&["update", "allow", "nobody"]).await.unwrap_err(), "No one in the workspace is called @nobody.");
+        assert!(run(&["update", "allow"]).await.is_err());
+        // Installing and rolling back go through the server.
+        assert!(run(&["update", "apply"]).await.unwrap_err().starts_with("The server is not running"));
+        assert!(run(&["rollback"]).await.unwrap_err().starts_with("The server is not running"));
+        // Where updates are announced.
+        let (id, _) = channel_for(&state, Some(&users[0]), "news").await.unwrap();
+        assert_eq!(run(&["update", "announce", "#news"]).await.unwrap(), "Updates are announced in news.");
+        assert_eq!(crate::updates::announce_channel(&state).await.map(|c| c.id), Some(id));
+        assert_eq!(run(&["update", "announce", "none"]).await.unwrap(), "Updates are announced nowhere.");
+        // `deploy`, its name before, still works for a while, and says what it is now.
+        assert_eq!(
+            run(&["deploy", "allow", "bo"]).await.unwrap(),
+            "(`polybius deploy` is now `polybius update allow bo`.)\nBo (@bo) may update Polybius now."
+        );
+        assert!(run(&["deploy", "status"]).await.unwrap().starts_with("(`polybius deploy` is now `polybius update`.)\n"));
+        assert!(run(&["deploy"]).await.unwrap_err().contains("The server is not running"));
+        assert!(run(&["deploy", "channel", "polybius"]).await.unwrap_err().contains("polybius update source URL"));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

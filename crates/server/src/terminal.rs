@@ -10,7 +10,7 @@
 //! streams live to every viewer (`GET /api/terminal/sessions/{id}/ws`: binary frames carry the terminal's bytes both
 //! ways; text frames are JSON for the rest, `{"resize":{"cols":…,"rows":…}}` from a viewer, the last one winning, and
 //! `{"ended":true}` from the server). A shell that exits ends its terminal; closing one hangs up its shell, then kills
-//! it after a moment. They end with the server (a restart, a deploy).
+//! it after a moment. They end with the server (a restart, an update).
 //!
 //! Running a command (a code block's Run, `POST …/run`) types it into the terminal and presses Enter: pasted whole
 //! (bracketed paste) when the shell asked for that, so a block of several lines runs as one and a password prompt on

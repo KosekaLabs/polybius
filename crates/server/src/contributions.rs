@@ -219,7 +219,7 @@ mod tests {
             is_admin: false,
             is_agent: agent,
             avatar: None,
-            may_deploy: false,
+            may_update: false,
             github_login: github.map(|(login, _)| login.to_owned()),
             github_id: github.map(|(_, id)| id),
             bio: String::new(),

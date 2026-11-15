@@ -337,6 +337,9 @@ pub struct Store {
     pub live_drafts: Signal<bool>,
     /// The commit the server was built from, as it last said (`version.rs` compares it with the client's).
     pub server_version: Signal<Option<String>>,
+    /// Whether an update of Polybius, or a newer version of it, is out (told only to those who may update): a quiet
+    /// mark on the settings' gear.
+    pub update_available: Signal<bool>,
     /// The message whose actions a long press shows on a touch screen (one at a time): its id, and whether it is the
     /// one in the thread pane (a thread's first message is in the conversation too).
     pub held: Signal<Option<(Id, bool)>>,
@@ -427,6 +430,7 @@ impl Store {
             shared_drafts: create_signal(Vec::new()),
             live_drafts: create_signal(true),
             server_version: create_signal(None),
+            update_available: create_signal(false),
             held: create_signal(None),
             reads: create_signal(Vec::new()),
             in_front: create_signal(false),
@@ -561,6 +565,7 @@ impl Store {
         self.space.set(workspace.space);
         self.terminal.set(workspace.terminal);
         self.server_version.set(Some(workspace.version));
+        self.update_available.set(workspace.update_available);
         self.statuses.set(workspace.statuses.into_iter().map(|s| (s.user_id, s)).collect());
         self.activities.set(workspace.activities);
         let (mine, others): (Vec<SharedDraft>, Vec<SharedDraft>) = workspace.drafts.into_iter().partition(|d| d.user_id == me);
@@ -990,6 +995,7 @@ impl Store {
                 }
             }
             Event::ArchivedChanged => self.archived_version.update(|v| *v += 1),
+            Event::UpdateAvailable { available } => self.update_available.set(available),
         }
     }
 }

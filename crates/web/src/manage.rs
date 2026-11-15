@@ -16,10 +16,10 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     api,
-    deploy::deploy_switch,
     settings::{card, picked_file, square_picture},
     store::{Screen, Store},
     ui::{avatar, icon},
+    updates::update_switch,
 };
 
 /// How often the Agents card asks where the agents' work stands while the settings show, in milliseconds: work that
@@ -342,8 +342,8 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
             card.scroll_into_view();
         }
     };
-    let deploys =
-        right("May deploy", "Deploys and rolls back Polybius, only for someone who may deploy too.", deploy_switch(store, id));
+    let updates =
+        right("May update", "Updates and rolls back Polybius, only for someone who may update too.", update_switch(store, id));
     let subagents = right(
         "Subagents at once",
         "From 0 to 10, for all its work together. It is told at each turn, and Polybius refuses more; a lower number stops none already running.",
@@ -410,7 +410,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
             }
             div {
                 span(class="label mb-0") { "Rights" }
-                ul(class="divide-y divide-border text-sm") { (deploys) (subagents) }
+                ul(class="divide-y divide-border text-sm") { (updates) (subagents) }
             }
             div {
                 span(class="label") { "Scheduled looks" }
@@ -569,7 +569,7 @@ fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, 
             .collect::<Vec<_>>();
         view! { ul(class="flex flex-wrap gap-1/2") { (chips) } }
     };
-    let deploys = right("May deploy", "Deploys and rolls back Polybius.", deploy_switch(store, id));
+    let updates = right("May update", "Updates and rolls back Polybius.", update_switch(store, id));
     view! {
         li(class="space-y-1 py-2 first:pt-0 last:pb-0") {
             div(class="flex items-center gap-1") {
@@ -583,7 +583,7 @@ fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, 
                 span(class="label") { (count) }
                 (chips)
             }
-            ul(class="divide-y divide-border text-sm") { (deploys) }
+            ul(class="divide-y divide-border text-sm") { (updates) }
         }
     }
 }
@@ -600,7 +600,7 @@ mod tests {
             is_admin,
             is_agent,
             avatar: None,
-            may_deploy: is_admin,
+            may_update: is_admin,
             github_login: None,
             github_id: None,
             bio: String::new(),

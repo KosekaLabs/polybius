@@ -1,0 +1,1340 @@
+//! Polybius's updates. Polybius follows a git source as a project follows a dependency under Phased Versioning. The
+//! source is any git address (`https://`, `ssh://`, `git://`, `file://`, `user@host:path`) or a folder on the server:
+//! the project's public repository unless the admin chooses another (`POLYBIUS_UPDATE_SOURCE` gives its first value, at
+//! the first start). What it follows there is a version branch (`v1`, `v2`…: fixes and features, never a breaking
+//! change), `dev` (for those who develop Polybius: every new commit is an update), or a tag (`v1-alameda.0`: one
+//! version, kept). Unless someone chooses, it follows the version branch the running build came from, else `v1`.
+//!
+//! A check is cheap: `git ls-remote` of the source, every 6 hours, when the Updates section opens and when asked,
+//! comparing the commit of what is followed with the one the running build came from. Only when they differ does it
+//! fetch that commit into the build folder, to list the new commits. It also tells when a newer version is out: a newer
+//! version branch than the one followed ("Polybius v2 is out", never moved to by itself: a new version may need care),
+//! or newer tags than the one followed. Those who may update see a quiet mark while there is something.
+//!
+//! An update is the machinery of `deploy`, fed with the source and the commit followed; one notice says how it goes,
+//! changed in place, in the channel chosen ("Announce updates in", nowhere unless chosen) and always in the Updates
+//! section. When Polybius cannot replace its own files (installed by a package manager: its binary's folder is not its
+//! user's to change), or `POLYBIUS_UPDATES=notify` says so, it only says that an update is out, and how to get it.
+//!
+//! Who updates: the admin, and the parties the admin lets (`may_update`, members or agents); the agent only for someone
+//! who may update too. Only the admin changes the source, and decides who may.
+//!
+//! A workspace that deployed itself from one of its channels before (as Polybius once did) goes on as it did: at the
+//! first start without a source, that channel's repository (`deploy_channel`, else the channel named polybius, once it
+//! was deployed from) becomes the source, its branch (`deploy_branch`, else `dev`) what is followed, and updates are
+//! announced in it.
+
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use axum::{
+    Json,
+    extract::{Path as UrlPath, State},
+};
+use polybius_protocol::{
+    Announce, Channel, ChannelKind, EditUpdates, Event, Id, RunningVersion, UpdateCommit, UpdateGrant, UpdateState, Updates,
+    User,
+};
+use tokio::process::Command;
+
+use crate::{
+    AppState,
+    auth::CurrentUser,
+    db::{now, set_setting, setting},
+    deploy::{self, Target, named, short},
+    error::{ApiError, ApiResult, to_completion},
+};
+
+/// The source followed unless the admin chooses another: the project's public repository.
+pub const DEFAULT_SOURCE: &str = "https://github.com/KosekaLabs/polybius";
+/// The version branch followed when nothing says which.
+const FIRST_VERSION: u32 = 1;
+/// How often the source is checked.
+const EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+/// How long after the start the first check comes.
+const FIRST_CHECK: Duration = Duration::from_secs(60);
+/// A check this recent (in milliseconds) is not made again when the Updates section opens.
+const FRESH: i64 = 60_000;
+/// How long the source may take to say what it has.
+const LOOK_TIME: Duration = Duration::from_secs(60);
+/// How long fetching what is followed into the build folder may take, to list its commits.
+const FETCH_TIME: Duration = Duration::from_secs(10 * 60);
+/// How many new commits are listed (the newest), and how many tags are offered to follow.
+const LISTED: usize = 30;
+const TAGS_OFFERED: usize = 30;
+
+/// The settings: the source, what is followed there, and the channel updates are announced in.
+const SOURCE: &str = "update_source";
+const FOLLOWS: &str = "update_follows";
+const ANNOUNCE: &str = "update_announce";
+
+/// What is followed in the source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Follow {
+    /// A version branch, `vN`.
+    Version(u32),
+    /// A tag, `vN-phase.i`.
+    Tag { generation: u32, phase: String, revision: u32 },
+    /// Another branch: `dev`, or any other of the source's.
+    Branch(String),
+}
+
+/// A number as Phased Versioning writes it: digits, without a leading zero.
+fn number(text: &str) -> Option<u32> {
+    let plain = !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) && (text == "0" || !text.starts_with('0'));
+    plain.then(|| text.parse().ok()).flatten()
+}
+
+/// Whether a name can be a branch's, kept to plain characters: letters, digits, `-`, `_` and `.`, in parts joined by
+/// `/`, as git allows them.
+fn plain_branch(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 200
+        && !name.starts_with(['-', '.', '/'])
+        && !name.ends_with(['/', '.'])
+        && !name.ends_with(".lock")
+        && !name.contains("..")
+        && !name.contains("//")
+        && !name.contains("/.")
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b))
+}
+
+impl Follow {
+    /// What a name follows: `vN` a version branch, `vN-phase.i` a tag, any other branch's name that branch. None if it
+    /// can be neither.
+    pub fn parse(name: &str) -> Option<Self> {
+        let name = name.trim();
+        if let Some(rest) = name.strip_prefix('v') {
+            if let Some(generation) = number(rest).filter(|n| *n >= 1) {
+                return Some(Self::Version(generation));
+            }
+            if let Some((generation, version)) = rest.split_once('-')
+                && let Some((phase, revision)) = version.split_once('.')
+                && let (Some(generation), Some(revision)) = (number(generation), number(revision))
+                && generation >= 1
+                && !phase.is_empty()
+                && phase.bytes().all(|b| b.is_ascii_lowercase())
+            {
+                return Some(Self::Tag { generation, phase: phase.to_owned(), revision });
+            }
+        }
+        plain_branch(name).then(|| Self::Branch(name.to_owned()))
+    }
+
+    /// Its name: `v1`, `v1-alameda.0`, `dev`.
+    pub fn name(&self) -> String {
+        match self {
+            Self::Version(generation) => format!("v{generation}"),
+            Self::Tag { generation, phase, revision } => format!("v{generation}-{phase}.{revision}"),
+            Self::Branch(name) => name.clone(),
+        }
+    }
+
+    /// Its reference in the source: `refs/heads/v1`, `refs/tags/v1-alameda.0`.
+    pub fn reference(&self) -> String {
+        match self {
+            Self::Tag { .. } => format!("refs/tags/{}", self.name()),
+            _ => format!("refs/heads/{}", self.name()),
+        }
+    }
+
+    /// It in words: "branch v1", "tag v1-alameda.0".
+    fn described(&self) -> String {
+        match self {
+            Self::Tag { .. } => format!("tag {}", self.name()),
+            _ => format!("branch {}", self.name()),
+        }
+    }
+
+    /// How tags are ordered: by generation, then by phase (by its first letter, as phases follow the alphabet; the loop
+    /// back to `a` after `z` is not told apart), then by revision.
+    fn order(&self) -> (u32, u8, String, u32) {
+        match self {
+            Self::Tag { generation, phase, revision } => {
+                (*generation, phase.bytes().next().unwrap_or_default(), phase.clone(), *revision)
+            }
+            Self::Version(generation) => (*generation, 0, String::new(), 0),
+            Self::Branch(_) => (0, 0, String::new(), 0),
+        }
+    }
+}
+
+/// A source as given, checked: a git address (`https://`, `http://`, `ssh://`, `git://`, `file://`, or `user@host:path`
+/// as scp writes it) or a folder on the server (a full path). Else why not.
+pub fn checked_source(given: &str) -> Result<String, String> {
+    let source = given.trim();
+    let wrong =
+        || "A source is a git address (https://…, ssh://…, git@host:path) or a folder on the server (/path).".to_owned();
+    if source.is_empty()
+        || source.starts_with('-')
+        || source.contains("::")
+        || source.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(wrong());
+    }
+    let schemes = ["https://", "http://", "ssh://", "git://", "file://"];
+    if source.starts_with('/') || schemes.iter().any(|s| source.len() > s.len() && source.starts_with(s)) {
+        return Ok(source.to_owned());
+    }
+    if let Some((host, path)) = source.split_once(':')
+        && !host.is_empty()
+        && !host.contains('/')
+        && !path.is_empty()
+        && !path.starts_with("//")
+    {
+        return Ok(source.to_owned());
+    }
+    Err(wrong())
+}
+
+/// What git needs to reach a source, besides `Git::command`'s clean environment: only the usual transports (never one
+/// that runs a command), never a question (ssh's included), and the server's ssh agent, proxies and certificates.
+pub fn remote_env(command: &mut Command) {
+    command.env("GIT_ALLOW_PROTOCOL", "https:http:ssh:git:file");
+    for kept in [
+        "USER",
+        "SSH_AUTH_SOCK",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+        "all_proxy",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "GIT_SSL_CAINFO",
+    ] {
+        if let Some(value) = std::env::var_os(kept) {
+            command.env(kept, value);
+        }
+    }
+    let ssh = std::env::var("GIT_SSH_COMMAND").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "ssh".into());
+    command.env("GIT_SSH_COMMAND", format!("{ssh} -o BatchMode=yes"));
+}
+
+/// The first line of what git said when it failed, without its "fatal: ".
+fn git_said(stderr: &[u8]) -> String {
+    let said = String::from_utf8_lossy(stderr);
+    let line = said.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+    let line = line.strip_prefix("fatal: ").or_else(|| line.strip_prefix("error: ")).unwrap_or(line);
+    line.trim_end_matches('.').chars().take(300).collect()
+}
+
+/// The branches and tags `git ls-remote` listed, by full name, with the commit each leads to (a tag's, peeled).
+fn refs_in(listed: &str) -> BTreeMap<String, String> {
+    let mut refs = BTreeMap::new();
+    let mut peeled = Vec::new();
+    for line in listed.lines() {
+        let Some((id, name)) = line.split_once('\t') else { continue };
+        if !crate::repos::is_object_id(id) {
+            continue;
+        }
+        match name.strip_suffix("^{}") {
+            Some(tag) => peeled.push((tag.to_owned(), id.to_owned())),
+            None => {
+                refs.insert(name.to_owned(), id.to_owned());
+            }
+        }
+    }
+    refs.extend(peeled);
+    refs
+}
+
+/// The source's branches and tags, by full name, and the commit each leads to. Else why not.
+async fn look(state: &AppState, source: &str) -> Result<BTreeMap<String, String>, String> {
+    state.git.available().map_err(|e| e.to_string().trim_end_matches('.').to_owned())?;
+    let mut command = state.git.command();
+    command.args(["ls-remote", "--heads", "--tags", "--", source]);
+    remote_env(&mut command);
+    let output = match tokio::time::timeout(LOOK_TIME, command.output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(e)) => return Err(format!("git could not run ({e})")),
+        Err(_) => return Err(format!("it did not answer within {} seconds", LOOK_TIME.as_secs())),
+    };
+    if !output.status.success() {
+        let said = git_said(&output.stderr);
+        return Err(if said.is_empty() { "git could not reach it".into() } else { said });
+    }
+    Ok(refs_in(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// The source followed: as chosen, else set the first time (see `establish`).
+pub async fn source(state: &AppState) -> ApiResult<String> {
+    if let Some(source) = setting(&state.db, SOURCE).await?.filter(|s| !s.is_empty()) {
+        return Ok(source);
+    }
+    establish(state).await?;
+    Ok(setting(&state.db, SOURCE).await?.filter(|s| !s.is_empty()).unwrap_or_else(|| DEFAULT_SOURCE.to_owned()))
+}
+
+/// What is followed unless someone chooses: the version branch the running build came from, else `v1`.
+fn default_follow() -> Follow {
+    match deploy::FOLLOWED.and_then(Follow::parse) {
+        Some(Follow::Version(generation) | Follow::Tag { generation, .. }) => Follow::Version(generation),
+        _ => Follow::Version(FIRST_VERSION),
+    }
+}
+
+/// What is followed: as chosen, else the default.
+pub async fn follows(state: &AppState) -> ApiResult<Follow> {
+    Ok(setting(&state.db, FOLLOWS).await?.and_then(|f| Follow::parse(&f)).unwrap_or_else(default_follow))
+}
+
+/// The channel this workspace deployed itself from before, if it did: the one chosen then, else the channel named
+/// polybius, if Polybius was ever deployed here.
+async fn deployed_from(state: &AppState) -> ApiResult<Option<Channel>> {
+    if let Some(id) = setting(&state.db, "deploy_channel").await?.and_then(|id| id.parse::<Id>().ok())
+        && let Some(channel) = crate::chat::channel_by_id(&state.db, id).await?
+        && channel.kind == ChannelKind::Channel
+    {
+        return Ok(Some(channel));
+    }
+    if !deploy::ever_updated(&state.data) && deploy::COMMIT.is_none() {
+        return Ok(None);
+    }
+    let id: Option<Id> = {
+        let conn = state.db.conn().await;
+        let mut rows = conn
+            .query(
+                "SELECT id FROM channels WHERE kind = 'channel' AND name = 'polybius' COLLATE NOCASE ORDER BY id LIMIT 1",
+                (),
+            )
+            .await?;
+        match rows.next().await? {
+            Some(row) => Some(row.get(0)?),
+            None => None,
+        }
+    };
+    match id {
+        Some(id) => crate::chat::channel_by_id(&state.db, id).await,
+        None => Ok(None),
+    }
+}
+
+/// Sets the source the first time, kept from then on: the repository of the channel this workspace deployed itself from
+/// before (with what it deployed from it followed, and updates announced in it), else `POLYBIUS_UPDATE_SOURCE`, else
+/// the project's own repository.
+pub async fn establish(state: &AppState) -> ApiResult<()> {
+    if setting(&state.db, SOURCE).await?.is_some_and(|s| !s.is_empty()) {
+        return Ok(());
+    }
+    if let Some(channel) = deployed_from(state).await? {
+        let repo = state.git.path_of(channel.id);
+        let repo = std::path::absolute(&repo).unwrap_or(repo);
+        if repo.is_dir() {
+            let branch = setting(&state.db, "deploy_branch").await?.and_then(|b| Follow::parse(&b));
+            let follow = branch.unwrap_or_else(|| Follow::Branch("dev".into()));
+            set_setting(&state.db, SOURCE, Some(&repo.to_string_lossy())).await?;
+            set_setting(&state.db, FOLLOWS, Some(&follow.name())).await?;
+            set_setting(&state.db, ANNOUNCE, Some(&channel.id.to_string())).await?;
+            set_setting(&state.db, "deploy_channel", None).await?;
+            set_setting(&state.db, "deploy_branch", None).await?;
+            tracing::info!(
+                "Polybius follows {} of the repository of #{} ({}), as it deployed itself from it before",
+                follow.name(),
+                channel.name,
+                repo.display()
+            );
+            return Ok(());
+        }
+    }
+    let given = std::env::var("POLYBIUS_UPDATE_SOURCE").ok().filter(|s| !s.trim().is_empty());
+    let first = match given.as_deref().map(checked_source) {
+        Some(Ok(source)) => source,
+        Some(Err(why)) => {
+            tracing::warn!("POLYBIUS_UPDATE_SOURCE is not taken: {why}");
+            DEFAULT_SOURCE.to_owned()
+        }
+        None => DEFAULT_SOURCE.to_owned(),
+    };
+    set_setting(&state.db, SOURCE, Some(&first)).await
+}
+
+/// The channel updates are announced in, if one is chosen and it is still there (not archived).
+pub async fn announce_channel(state: &AppState) -> Option<Channel> {
+    let id = setting(&state.db, ANNOUNCE).await.ok()??.parse::<Id>().ok()?;
+    let channel = crate::chat::channel_by_id(&state.db, id).await.ok()??;
+    (channel.kind == ChannelKind::Channel && channel.archived_at.is_none()).then_some(channel)
+}
+
+/// Whether Polybius can replace its own files with `access`: it is the server's user's to change.
+fn writable(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return false };
+    // SAFETY: access only reads the path it is given, a valid C string.
+    unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
+}
+
+/// Why updates are managed outside Polybius here, with how to get them, if they are: `POLYBIUS_UPDATES=notify`, or the
+/// folder of its binary (or of its web client) is not its user's to change, as when a package manager installed it.
+pub fn managed() -> Option<String> {
+    if std::env::var("POLYBIUS_UPDATES").is_ok_and(|v| v.trim().eq_ignore_ascii_case("notify")) {
+        return Some(
+            "Updates are managed outside Polybius here (POLYBIUS_UPDATES=notify): update it the way it was installed.".into(),
+        );
+    }
+    let exe = deploy::exe()?;
+    let mut folders = vec![exe.parent()?.to_path_buf()];
+    let web = deploy::web();
+    if web.exists()
+        && let Some(parent) = web.parent()
+    {
+        folders.push(parent.to_path_buf());
+    }
+    folders.into_iter().find(|folder| !writable(folder)).map(|folder| {
+        format!(
+            "Polybius cannot replace its own files here ({} is not its user's to change): update it the way it was \
+             installed, with its package manager.",
+            folder.display()
+        )
+    })
+}
+
+/// What the last check found.
+#[derive(Clone, Default)]
+struct Checked {
+    /// When it was made.
+    at: i64,
+    /// What it checked: the source, and what was followed there; and the commit of the version running then.
+    source: String,
+    follows: String,
+    running: Option<String>,
+    /// Why it failed, if it did.
+    problem: Option<String>,
+    /// The commit of what is followed (described once fetched), the new commits (the newest first) and how many there
+    /// are in all, the newer versions, and what can be followed.
+    target: Option<UpdateCommit>,
+    commits: Vec<UpdateCommit>,
+    count: Option<i64>,
+    newer: Vec<String>,
+    choices: Vec<String>,
+    /// The running version's commit is not in the history of what is followed (it was rewritten, say), or what is
+    /// followed is older than the running version: then no commits are listed.
+    outside_history: bool,
+    going_back: bool,
+}
+
+impl Checked {
+    /// Whether what is followed has another commit than the one the running version was built from: an update.
+    fn update(&self) -> bool {
+        match (&self.target, &self.running) {
+            (Some(target), Some(running)) => !target.id.eq_ignore_ascii_case(running),
+            _ => false,
+        }
+    }
+
+    /// Whether there is something for those who may update: an update, or a newer version.
+    fn something(&self) -> bool {
+        self.update() || !self.newer.is_empty()
+    }
+}
+
+/// The last check, and whether one is under way (or about to start). Checks take turns.
+static LAST: Mutex<Option<Checked>> = Mutex::new(None);
+static UNDER_WAY: AtomicBool = AtomicBool::new(false);
+static CHECKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn last() -> Option<Checked> {
+    LAST.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// The last check, if it checked what is followed now.
+fn last_of(source: &str, follow: &Follow) -> Option<Checked> {
+    last().filter(|c| c.source == source && c.follows == follow.name())
+}
+
+/// Whether a check is under way.
+fn checking() -> bool {
+    UNDER_WAY.load(Ordering::Relaxed) || CHECKING.try_lock().is_err()
+}
+
+/// Whether `user` sees the mark that something is out: they may update, and there is.
+pub fn mark_for(user: &User) -> bool {
+    may_update(user) && last().is_some_and(|c| c.something())
+}
+
+/// Checks the source now (after a check under way, if any): what is followed and its commit, the newer versions, and,
+/// when there is an update, the new commits. Those who may update are told when there comes to be something for them,
+/// or no longer.
+pub async fn check(state: &AppState) {
+    let turn = CHECKING.lock().await;
+    let checked = checked(state, deploy::COMMIT).await;
+    let before = last().is_some_and(|c| c.something());
+    let now_something = checked.something();
+    if let Some(problem) = &checked.problem {
+        tracing::info!("Checked for updates: {problem}");
+    }
+    *LAST.lock().unwrap_or_else(PoisonError::into_inner) = Some(checked);
+    drop(turn);
+    if before != now_something {
+        match crate::auth::all_users(&state.db).await {
+            Ok(users) => {
+                let told: Vec<Id> = users.iter().filter(|u| may_update(u)).map(|u| u.id).collect();
+                state.live.send(Some(told), Event::UpdateAvailable { available: now_something });
+            }
+            Err(e) => tracing::warn!("Could not tell who may update about the check: {e}"),
+        }
+    }
+}
+
+/// Starts a check in the background, unless one is under way.
+pub fn check_soon(state: &AppState) {
+    if UNDER_WAY.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        check(&state).await;
+        UNDER_WAY.store(false, Ordering::Relaxed);
+    });
+}
+
+/// At the start: sets the source the first time, then checks it a minute later, and every 6 hours from then on.
+pub async fn start(state: &AppState) {
+    if let Err(e) = establish(state).await {
+        tracing::warn!("Could not set where Polybius updates from: {e}");
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(FIRST_CHECK).await;
+        loop {
+            check(&state).await;
+            tokio::time::sleep(EVERY).await;
+        }
+    });
+}
+
+/// Makes a check (see `check`), the version running built from `running` (if known).
+async fn checked(state: &AppState, running: Option<&str>) -> Checked {
+    let at = now();
+    let running = running.map(str::to_owned);
+    let (source, follow) = match (source(state).await, follows(state).await) {
+        (Ok(source), Ok(follow)) => (source, follow),
+        _ => return Checked { at, running, problem: Some("Its settings could not be read".into()), ..Checked::default() },
+    };
+    let mut checked = Checked { at, source: source.clone(), follows: follow.name(), running, ..Checked::default() };
+    let refs = match look(state, &source).await {
+        Ok(refs) => refs,
+        Err(why) => {
+            checked.problem = Some(format!("The source could not be reached: {why}"));
+            checked.choices = vec![follow.name()];
+            return checked;
+        }
+    };
+    let named_in = |prefix: &str| -> Vec<Follow> {
+        refs.keys().filter_map(|r| r.strip_prefix(prefix)).filter_map(Follow::parse).collect::<Vec<_>>()
+    };
+    let mut versions: Vec<u32> =
+        named_in("refs/heads/").into_iter().filter_map(|f| if let Follow::Version(n) = f { Some(n) } else { None }).collect();
+    versions.sort_unstable_by(|a, b| b.cmp(a));
+    let mut tags: Vec<Follow> = named_in("refs/tags/").into_iter().filter(|f| matches!(f, Follow::Tag { .. })).collect();
+    tags.sort_by_key(|t| std::cmp::Reverse(t.order()));
+    checked.newer = match &follow {
+        Follow::Version(followed) => versions.iter().filter(|v| *v > followed).map(|v| format!("v{v}")).collect(),
+        Follow::Tag { .. } => tags.iter().filter(|t| t.order() > follow.order()).take(LISTED).map(Follow::name).collect(),
+        Follow::Branch(_) => Vec::new(),
+    };
+    let mut choices = Vec::new();
+    if refs.contains_key("refs/heads/dev") {
+        choices.push("dev".to_owned());
+    }
+    choices.extend(versions.iter().map(|v| format!("v{v}")));
+    choices.extend(tags.iter().take(TAGS_OFFERED).map(Follow::name));
+    if !choices.contains(&follow.name()) {
+        choices.insert(0, follow.name());
+    }
+    checked.choices = choices;
+    let Some(target) = refs.get(&follow.reference()).cloned() else {
+        checked.problem = Some(format!("The source has no {}", follow.described()));
+        return checked;
+    };
+    checked.target = Some(UpdateCommit { id: target, summary: String::new(), author: String::new(), at: None });
+    list(state, &source, &follow, &mut checked).await;
+    checked
+}
+
+/// Fills in what the build folder can say of an update: what its commit is (fetched there first when there is an
+/// update, or when the running version's commit is not known, unless updates are managed outside Polybius), and the new
+/// commits since the running version.
+async fn list(state: &AppState, source: &str, follow: &Follow, checked: &mut Checked) {
+    let Some(target) = checked.target.as_ref().map(|t| t.id.clone()) else { return };
+    let Ok(build) = deploy::usable_build_folder(&state.data) else { return };
+    let repo = build.join(".git");
+    let _folder = deploy::FOLDER.lock().await;
+    let has = |id: String| {
+        let repo = repo.clone();
+        async move {
+            let object = format!("{id}^{{commit}}");
+            repo.is_dir() && state.git.run(&repo, &["cat-file", "-e", &object], None, 64).await.is_ok_and(|r| r.ok)
+        }
+    };
+    // (Where Polybius does not install its own updates, it fetches nothing: it only says what is out.)
+    let wanted = (checked.update() || checked.running.is_none()) && managed().is_none();
+    if wanted && !has(target.clone()).await {
+        if let Err(e) = deploy::prepare_build_folder(state, &build, None).await {
+            tracing::info!("The new commits cannot be listed: {e}");
+            return;
+        }
+        let spec = format!("+{}:{}", follow.reference(), deploy::fetched_as(&follow.name()));
+        let mut fetch = state.git.command();
+        fetch.arg("-C").arg(&build).args(["fetch", "--quiet", "--no-tags", "--force", source, &spec]);
+        remote_env(&mut fetch);
+        match tokio::time::timeout(FETCH_TIME, fetch.output()).await {
+            Ok(Ok(output)) if output.status.success() => {}
+            Ok(Ok(output)) => {
+                tracing::info!("The new commits cannot be listed: {}", git_said(&output.stderr));
+                return;
+            }
+            Ok(Err(e)) => {
+                tracing::info!("The new commits cannot be listed: git could not run ({e})");
+                return;
+            }
+            Err(_) => {
+                tracing::info!("The new commits cannot be listed: fetching them took too long");
+                return;
+            }
+        }
+    }
+    if !has(target.clone()).await {
+        return;
+    }
+    let format = "--format=%H%x1f%s%x1f%an%x1f%ct";
+    let read = |args: Vec<String>| {
+        let repo = repo.clone();
+        async move {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            state.git.run(&repo, &args, None, 256 * 1024).await.ok().filter(|r| r.ok).map(|r| r.text())
+        }
+    };
+    if let Some(text) = read(vec!["log".into(), "-1".into(), format.into(), "--end-of-options".into(), target.clone()]).await
+        && let Some(described) = commits_in(&text).pop()
+    {
+        checked.target = Some(described);
+    }
+    let Some(running) = checked.running.clone().filter(|r| !r.eq_ignore_ascii_case(&target)) else { return };
+    // A running commit the source never had, or no longer has (its history rewritten, or force-pushed): nothing to
+    // list, and an update installs what is followed. Listing `running..target` then would list all its history.
+    let in_history = |ancestor: String, descendant: String| {
+        let repo = repo.clone();
+        async move {
+            let ran = state.git.run(&repo, &["merge-base", "--is-ancestor", &ancestor, &descendant], None, 1024).await;
+            ran.is_ok_and(|r| r.ok)
+        }
+    };
+    if !has(running.clone()).await {
+        checked.outside_history = true;
+        return;
+    }
+    if !in_history(running.clone(), target.clone()).await {
+        if in_history(target.clone(), running.clone()).await {
+            checked.going_back = true;
+        } else {
+            checked.outside_history = true;
+        }
+        return;
+    }
+    let range = format!("{running}..{target}");
+    let listed = format!("-{LISTED}");
+    if let Some(text) = read(vec!["log".into(), listed, format.into(), "--end-of-options".into(), range.clone()]).await {
+        checked.commits = commits_in(&text);
+    }
+    if let Some(text) = read(vec!["rev-list".into(), "--count".into(), "--end-of-options".into(), range]).await {
+        checked.count = text.trim().parse().ok();
+    }
+}
+
+/// The commits `git log --format=%H%x1f%s%x1f%an%x1f%ct` printed.
+fn commits_in(text: &str) -> Vec<UpdateCommit> {
+    text.lines()
+        .filter_map(|line| {
+            let mut parts = line.split('\u{1f}');
+            let id = parts.next()?.trim();
+            crate::repos::is_object_id(id).then(|| UpdateCommit {
+                id: id.to_owned(),
+                summary: parts.next().unwrap_or_default().to_owned(),
+                author: parts.next().unwrap_or_default().to_owned(),
+                at: parts.next().and_then(|t| t.trim().parse::<i64>().ok()).map(|seconds| seconds * 1000),
+            })
+        })
+        .collect()
+}
+
+/// The updates, as those who may update see them.
+pub async fn overview(state: &AppState) -> ApiResult<Updates> {
+    let source = source(state).await?;
+    let follow = follows(state).await?;
+    let checked = last_of(&source, &follow);
+    let announce = announce_channel(state).await;
+    let managed = managed();
+    let can_roll_back = managed.is_none() && deploy::can_roll_back();
+    let checked_ref = checked.as_ref();
+    Ok(Updates {
+        follows: follow.name(),
+        running: RunningVersion {
+            commit: deploy::COMMIT.map(str::to_owned),
+            follows: deploy::FOLLOWED.map(str::to_owned),
+            built_at: deploy::built_at(),
+        },
+        target: checked_ref.and_then(|c| c.target.clone()),
+        available: checked_ref.is_some_and(Checked::update),
+        commits: checked_ref.map(|c| c.commits.clone()).unwrap_or_default(),
+        count: checked_ref.and_then(|c| c.count),
+        outside_history: checked_ref.is_some_and(|c| c.update() && c.outside_history),
+        going_back: checked_ref.is_some_and(|c| c.update() && c.going_back),
+        newer: checked_ref.map(|c| c.newer.clone()).unwrap_or_default(),
+        choices: checked_ref.map_or_else(|| vec![follow.name()], |c| c.choices.clone()),
+        checked_at: checked_ref.map(|c| c.at),
+        checking: checking(),
+        check_problem: checked_ref.and_then(|c| c.problem.clone()),
+        state: deploy::phase(),
+        notice: deploy::last_notice(&state.data),
+        announce: announce.as_ref().map(|c| c.id),
+        announce_name: announce.as_ref().map(|c| c.shown_name().to_owned()),
+        previous: if can_roll_back { deploy::previous(&state.data) } else { None },
+        can_roll_back,
+        problem: if managed.is_some() { None } else { deploy::cannot_start(state).await },
+        managed,
+        source,
+    })
+}
+
+/// Changes, each if given: the source (empty: the project's own; `who`, if given, must be the admin), what is followed
+/// (empty: the default), and where updates are announced (a channel `who`, if given, is in, or the admin).
+pub async fn choose(state: &AppState, who: Option<&User>, form: &EditUpdates) -> ApiResult<()> {
+    if let Some(source) = &form.source {
+        if who.is_some_and(|w| !w.is_admin) {
+            return Err(ApiError::Forbidden("Only the admin changes where Polybius updates from.".into()));
+        }
+        let source = if source.trim().is_empty() {
+            DEFAULT_SOURCE.to_owned()
+        } else {
+            checked_source(source).map_err(ApiError::BadRequest)?
+        };
+        set_setting(&state.db, SOURCE, Some(&source)).await?;
+    }
+    if let Some(follows) = &form.follows {
+        if follows.trim().is_empty() {
+            set_setting(&state.db, FOLLOWS, None).await?;
+        } else {
+            let follow = Follow::parse(follows).ok_or_else(|| {
+                ApiError::BadRequest(format!(
+                    "{} is neither a version branch (v1), dev, another branch, nor a tag (v1-alameda.0).",
+                    follows.trim()
+                ))
+            })?;
+            set_setting(&state.db, FOLLOWS, Some(&follow.name())).await?;
+        }
+    }
+    match form.announce {
+        None => {}
+        Some(Announce::Nowhere) => set_setting(&state.db, ANNOUNCE, None).await?,
+        Some(Announce::In(id)) => {
+            let channel = crate::chat::channel_by_id(&state.db, id).await?.filter(|c| {
+                c.kind == ChannelKind::Channel
+                    && c.archived_at.is_none()
+                    && who.is_none_or(|w| w.is_admin || c.members.contains(&w.id))
+            });
+            if channel.is_none() {
+                return Err(ApiError::NotFound("There is no such channel.".into()));
+            }
+            set_setting(&state.db, ANNOUNCE, Some(&id.to_string())).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Starts an update to what is followed, by `who` (for `asker`, when the agent updates): asks the source for its
+/// commit now, then builds it in the background. Answers the commit. Who may update is checked before.
+pub async fn apply(state: &AppState, who: &User, asker: Option<&User>) -> ApiResult<String> {
+    if let Some(why) = managed() {
+        return Err(ApiError::BadRequest(why));
+    }
+    let source = source(state).await?;
+    let follow = follows(state).await?;
+    let refs =
+        look(state, &source).await.map_err(|why| ApiError::BadRequest(format!("The source could not be reached: {why}.")))?;
+    let commit = refs
+        .get(&follow.reference())
+        .cloned()
+        .ok_or_else(|| ApiError::BadRequest(format!("The source has no {}.", follow.described())))?;
+    if deploy::COMMIT.is_some_and(|running| running.eq_ignore_ascii_case(&commit)) {
+        return Err(ApiError::BadRequest(format!(
+            "Polybius runs {} already: there is nothing to update.",
+            named(Some(&follow.name()), &commit)
+        )));
+    }
+    let target = Target { source, reference: follow.reference(), followed: follow.name(), commit };
+    deploy::start(state, who, asker, target).await
+}
+
+/// The updates in words, for the command line.
+pub async fn described(state: &AppState) -> ApiResult<String> {
+    let u = overview(state).await?;
+    let about = |c: &polybius_protocol::UpdateCommit| {
+        let mut said = short(&c.id);
+        if !c.summary.is_empty() {
+            said.push_str(&format!(" {}", c.summary));
+        }
+        match (c.author.is_empty(), c.at) {
+            (false, Some(at)) => said.push_str(&format!(" ({}, {})", c.author, crate::db::utc(at).get(..10).unwrap_or(""))),
+            (false, None) => said.push_str(&format!(" ({})", c.author)),
+            _ => {}
+        }
+        said
+    };
+    let mut lines = vec![format!("Polybius follows {} of {}.", u.follows, u.source)];
+    lines.push(match &u.running.commit {
+        Some(commit) => format!("It runs {}.", named(u.running.follows.as_deref(), commit)),
+        None => "It runs a version built by hand: which commit is not known.".to_owned(),
+    });
+    match (&u.target, &u.check_problem) {
+        (_, Some(problem)) => lines.push(format!("The check failed: {problem}.")),
+        (None, None) => lines.push("Not checked yet.".to_owned()),
+        (Some(target), None) if u.available => {
+            let count = match u.count {
+                Some(1) => ", 1 new commit".to_owned(),
+                Some(n) => format!(", {n} new commits"),
+                None => String::new(),
+            };
+            lines.push(format!("An update is out: {}{count}.", named(Some(&u.follows), &target.id)));
+            if u.outside_history {
+                lines.push(
+                    "This build's commit is not in the source's history (the history may have been rewritten): \
+                     updating installs the source's latest."
+                        .to_owned(),
+                );
+            }
+            if u.going_back {
+                lines.push(format!("This build is newer than {}: updating goes back to it.", u.follows));
+            }
+            lines.extend(u.commits.iter().map(|c| format!("  {}", about(c))));
+            if let Some(n) = u.count.and_then(|n| usize::try_from(n).ok()).filter(|n| *n > u.commits.len()) {
+                lines.push(format!("  and {} more", n - u.commits.len()));
+            }
+            if u.managed.is_none() {
+                lines.push("`polybius update apply` installs it.".to_owned());
+            }
+        }
+        (Some(target), None) if u.running.commit.is_none() => {
+            lines.push(format!("{} is {}: `polybius update apply` installs it.", u.follows, about(target)));
+        }
+        (Some(_), None) => lines.push("It is up to date.".to_owned()),
+    }
+    if !u.newer.is_empty() {
+        let newest = &u.newer[0];
+        lines.push(if matches!(Follow::parse(&u.follows), Some(Follow::Tag { .. })) {
+            format!("Newer versions are out: {}. `polybius update follow {newest}` moves to the newest.", u.newer.join(", "))
+        } else {
+            format!("Polybius {newest} is out: `polybius update follow {newest}` moves to it.")
+        });
+    }
+    if let Some(managed) = &u.managed {
+        lines.push(managed.clone());
+    }
+    match &u.state {
+        UpdateState::Idle => {
+            if let Some(problem) = &u.problem {
+                lines.push(format!("It cannot update: {problem}"));
+            }
+        }
+        UpdateState::Running { commit, step, started_at } => {
+            let minutes = (now() - started_at).max(0) / 60_000;
+            let what = commit.as_deref().map(short).unwrap_or_default();
+            lines.push(format!("Updating to {what}: {}, for {minutes} min so far.", step.to_lowercase()));
+        }
+        UpdateState::Failed { commit, problem, log, .. } => {
+            let what = commit.as_deref().map(short).unwrap_or_default();
+            lines.push(format!("The last attempt ({what}) failed: {problem}."));
+            if !log.is_empty() {
+                lines.push(log.clone());
+            }
+        }
+    }
+    if let Some(notice) = &u.notice {
+        lines.push(format!("Last said: {}", notice.text));
+    }
+    if u.can_roll_back {
+        lines.push(match &u.previous {
+            Some(commit) => format!("`polybius rollback` puts {} back.", short(commit)),
+            None => "`polybius rollback` puts the version before back.".to_owned(),
+        });
+    }
+    lines.push(match &u.announce_name {
+        Some(name) => format!("Updates are announced in {name}."),
+        None => "Updates are announced nowhere (`polybius update announce CHANNEL` chooses where).".to_owned(),
+    });
+    let users = crate::auth::all_users(&state.db).await?;
+    let granted: Vec<String> =
+        users.iter().filter(|u| u.may_update && !u.is_admin).map(|u| format!("@{}", u.username)).collect();
+    lines.push(if granted.is_empty() {
+        "Only the admin updates (`polybius update allow USERNAME` lets someone).".to_owned()
+    } else {
+        format!("The admin updates, and so may {}.", granted.join(", "))
+    });
+    lines.push(format!("The log: {}", deploy::log_of(&state.data).display()));
+    Ok(lines.join("\n"))
+}
+
+/// Whether a party may update Polybius (and roll it back): the admin always, anyone else once the admin lets them.
+pub fn may_update(user: &User) -> bool {
+    user.is_admin || user.may_update
+}
+
+fn updaters_only(me: &User) -> ApiResult<()> {
+    if may_update(me) {
+        Ok(())
+    } else {
+        Err(ApiError::Forbidden("Only the admin, and those the admin lets, update Polybius.".into()))
+    }
+}
+
+/// Lets a party (a member or an agent) update Polybius, or no longer: the admin's to decide, and the admin always may.
+/// Answers the party as it is now, and tells everyone.
+pub async fn grant(state: &AppState, user_id: Id, on: bool) -> ApiResult<User> {
+    let user = crate::auth::user_by_id(&state.db, user_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("There is no such party.".into()))?;
+    if user.is_admin {
+        return Err(ApiError::BadRequest("The admin always may update.".into()));
+    }
+    // (Kept where the right was first kept, when updates were called deploys.)
+    state.db.conn().await.execute("UPDATE users SET may_deploy = ?1 WHERE id = ?2", (on, user_id)).await?;
+    let user = crate::auth::user_by_id(&state.db, user_id).await?.ok_or(ApiError::Internal)?;
+    tracing::info!("@{} {} update Polybius", user.username, if on { "may now" } else { "may no longer" });
+    state.live.send_all(Event::UserUpdated(user.clone()));
+    if on && last().is_some_and(|c| c.something()) {
+        state.live.send(Some(vec![user.id]), Event::UpdateAvailable { available: true });
+    }
+    Ok(user)
+}
+
+/// `PUT /api/updates/grants/{id}`: lets a party update, or no longer (the admin only).
+pub async fn set_grant(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    UrlPath(id): UrlPath<Id>,
+    Json(form): Json<UpdateGrant>,
+) -> ApiResult<Json<User>> {
+    if !me.is_admin {
+        return Err(ApiError::Forbidden("Only the admin decides who may update Polybius.".into()));
+    }
+    to_completion(async move { Ok(Json(grant(&state, id, form.may_update).await?)) }).await
+}
+
+/// `GET /api/updates`: the updates (those who may update); a check starts when the last one is not recent, or checked
+/// something else.
+pub async fn view(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Updates>> {
+    updaters_only(&me)?;
+    let (source, follow) = (source(&state).await?, follows(&state).await?);
+    if last_of(&source, &follow).is_none_or(|c| now() - c.at > FRESH) {
+        check_soon(&state);
+    }
+    Ok(Json(overview(&state).await?))
+}
+
+/// `PUT /api/updates`: changes the source (the admin), what is followed, or where updates are announced (those who may
+/// update); the source is checked again.
+pub async fn edit(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Json(form): Json<EditUpdates>,
+) -> ApiResult<Json<Updates>> {
+    updaters_only(&me)?;
+    to_completion(async move {
+        choose(&state, Some(&me), &form).await?;
+        if form.source.is_some() || form.follows.is_some() {
+            check_soon(&state);
+        }
+        Ok(Json(overview(&state).await?))
+    })
+    .await
+}
+
+/// `POST /api/updates/check`: checks the source now (those who may update), in the background.
+pub async fn check_now(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Updates>> {
+    updaters_only(&me)?;
+    check_soon(&state);
+    Ok(Json(overview(&state).await?))
+}
+
+/// `POST /api/updates`: updates Polybius to what it follows (those who may update); it goes on in the background.
+pub async fn update_now(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Updates>> {
+    updaters_only(&me)?;
+    to_completion(async move {
+        apply(&state, &me, None).await?;
+        Ok(Json(overview(&state).await?))
+    })
+    .await
+}
+
+/// Rolls back to the version before, by `who`, unless updates are managed outside Polybius here.
+pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>> {
+    if let Some(why) = managed() {
+        return Err(ApiError::BadRequest(why));
+    }
+    deploy::roll_back(state, who).await
+}
+
+/// `POST /api/updates/rollback`: puts the version before back (those who may update); it goes on in the background.
+pub async fn rollback(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Updates>> {
+    updaters_only(&me)?;
+    to_completion(async move {
+        roll_back(&state, &me).await?;
+        Ok(Json(overview(&state).await?))
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deploy::tests::{as_now, one_update_at_a_time, people};
+
+    #[test]
+    fn what_can_be_followed() {
+        assert_eq!(Follow::parse("v1"), Some(Follow::Version(1)));
+        assert_eq!(Follow::parse(" v12 "), Some(Follow::Version(12)));
+        let tag = Follow::parse("v1-alameda.0");
+        assert_eq!(tag, Some(Follow::Tag { generation: 1, phase: "alameda".into(), revision: 0 }));
+        assert_eq!(
+            Follow::parse("v2-bravo.29").map(|f| (f.name(), f.reference())),
+            Some(("v2-bravo.29".into(), "refs/tags/v2-bravo.29".into()))
+        );
+        assert_eq!(Follow::parse("v1").map(|f| f.reference()), Some("refs/heads/v1".into()));
+        assert_eq!(Follow::parse("dev"), Some(Follow::Branch("dev".into())));
+        // Other names are other branches.
+        for other in ["v0", "v01", "v1-alameda.01", "v1-Alameda.0", "release/2026"] {
+            assert_eq!(Follow::parse(other), Some(Follow::Branch(other.into())), "{other}");
+        }
+        for wrong in ["", "-x", "../x", "a..b", "x.lock", "a b", "x/", "a//b", "a@{1}", ".x", "a/.b"] {
+            assert_eq!(Follow::parse(wrong), None, "{wrong}");
+        }
+        // Tags in order: generation, phase, revision.
+        let mut tags =
+            ["v1-alameda.3", "v2-atlas.0", "v1-bravo.0", "v1-alameda.0", "v1-cyrus.12"].map(|t| Follow::parse(t).unwrap());
+        tags.sort_by_key(Follow::order);
+        assert_eq!(tags.map(|t| t.name()), ["v1-alameda.0", "v1-alameda.3", "v1-bravo.0", "v1-cyrus.12", "v2-atlas.0"]);
+        // (A test is not built by an update: nothing says which version branch it came from.)
+        assert_eq!(default_follow(), Follow::Version(1));
+    }
+
+    #[test]
+    fn sources_are_git_addresses_or_folders() {
+        for good in [
+            "https://github.com/KosekaLabs/polybius",
+            "ssh://git@example.org/polybius.git",
+            "git@github.com:KosekaLabs/polybius.git",
+            "git://example.org/polybius",
+            "file:///srv/polybius.git",
+            "/srv/polybius.git",
+        ] {
+            assert_eq!(checked_source(&format!(" {good} ")), Ok(good.to_owned()), "{good}");
+        }
+        for wrong in
+            ["", "polybius", "./polybius", "ext::sh -c touch% /tmp/x", "-uhttps://x", "https://", "https://x y", "x://y"]
+        {
+            assert!(checked_source(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn listed_refs_peel_their_tags() {
+        let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        let listed = format!("{a}\trefs/heads/dev\n{b}\trefs/tags/v1-alameda.0\n{c}\trefs/tags/v1-alameda.0^{{}}\nnonsense\n");
+        let refs = refs_in(&listed);
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs["refs/heads/dev"], a);
+        assert_eq!(refs["refs/tags/v1-alameda.0"], c);
+        assert_eq!(
+            git_said(b"\nfatal: '/x' does not appear to be a git repository\nfatal: Could not read\n"),
+            "'/x' does not appear to be a git repository"
+        );
+    }
+
+    /// Runs git in `dir` for a test, as Ada, and answers what it printed.
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Ada")
+            .env("GIT_AUTHOR_EMAIL", "ada@example.org")
+            .env("GIT_COMMITTER_NAME", "Ada")
+            .env("GIT_COMMITTER_EMAIL", "ada@example.org")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    async fn set(state: &AppState, source: Option<&str>, follows: Option<&str>) {
+        let form = EditUpdates { source: source.map(str::to_owned), follows: follows.map(str::to_owned), announce: None };
+        choose(state, None, &form).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_check_finds_updates_and_newer_versions() {
+        let _one = one_update_at_a_time().await;
+        let (state, data, users) = people("updates-check").await;
+        // A source: dev, v1 cut from it with two more commits, tags on v1, then a breaking change on dev cut as v2.
+        let source = data.join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        git(&source, &["init", "--quiet", "--initial-branch=dev"]);
+        let commit = |message: &str| {
+            git(&source, &["commit", "--quiet", "--allow-empty", "-m", message]);
+            git(&source, &["rev-parse", "HEAD"])
+        };
+        let one = commit("feat: one");
+        commit("feat: two");
+        let three = commit("fix: three");
+        git(&source, &["branch", "v1"]);
+        git(&source, &["tag", "-a", "v1-alameda.0", "-m", "First stable version", &one]);
+        git(&source, &["tag", "v1-bravo.1", &three]);
+        let four = commit("feat!: four");
+        git(&source, &["branch", "v2"]);
+        set(&state, Some(&source.to_string_lossy()), None).await;
+        // Following v1 (the default), from its first commit: an update, its new commits listed, and v2 is out.
+        let found = checked(&state, Some(&one)).await;
+        assert_eq!(found.problem, None);
+        let target = found.target.clone().unwrap();
+        assert_eq!(
+            (target.id.as_str(), target.summary.as_str(), target.author.as_str()),
+            (three.as_str(), "fix: three", "Ada")
+        );
+        assert!(target.at.is_some());
+        assert!(found.update());
+        assert_eq!(found.commits.iter().map(|c| c.summary.as_str()).collect::<Vec<_>>(), ["fix: three", "feat: two"]);
+        assert_eq!(found.count, Some(2));
+        assert_eq!(found.newer, ["v2"]);
+        assert_eq!(found.choices, ["dev", "v2", "v1", "v1-bravo.1", "v1-alameda.0"]);
+        // Running v1's newest: no update, but still something (v2), never moved to by itself.
+        let found = checked(&state, Some(&three)).await;
+        assert!(!found.update() && found.something() && found.commits.is_empty());
+        assert_eq!(follows(&state).await.unwrap(), Follow::Version(1));
+        // Following a tag: its commit (peeled), and the newer tags.
+        set(&state, None, Some("v1-alameda.0")).await;
+        let found = checked(&state, Some(&one)).await;
+        assert_eq!(found.target.as_ref().map(|t| t.id.as_str()), Some(one.as_str()));
+        assert!(!found.update());
+        assert_eq!(found.newer, ["v1-bravo.1"]);
+        // Following dev: every new commit is an update.
+        set(&state, None, Some("dev")).await;
+        let found = checked(&state, Some(&three)).await;
+        assert_eq!(found.target.as_ref().map(|t| t.id.as_str()), Some(four.as_str()));
+        assert!(found.update() && found.newer.is_empty());
+        assert_eq!(found.count, Some(1));
+        // What the source does not have, and a source that cannot be reached: why, quietly.
+        set(&state, None, Some("v3")).await;
+        assert_eq!(checked(&state, Some(&three)).await.problem.as_deref(), Some("The source has no branch v3"));
+        set(&state, Some(&data.join("nowhere.git").to_string_lossy()), None).await;
+        let unreached = checked(&state, Some(&three)).await;
+        assert!(
+            unreached.problem.as_deref().is_some_and(|p| p.starts_with("The source could not be reached: ")),
+            "{:?}",
+            unreached.problem
+        );
+        assert!(unreached.target.is_none() && !unreached.something());
+        // The section shows the last check, and those who may update see the mark while there is something.
+        set(&state, Some(&source.to_string_lossy()), Some("")).await;
+        check(&state).await;
+        let shown = overview(&state).await.unwrap();
+        assert_eq!((shown.follows.as_str(), shown.target.map(|t| t.id)), ("v1", Some(three.clone())));
+        assert_eq!(shown.newer, ["v2"]);
+        assert!(shown.checked_at.is_some() && shown.check_problem.is_none() && !shown.checking);
+        assert_eq!(shown.running, RunningVersion { commit: None, follows: None, built_at: deploy::built_at() });
+        assert!(mark_for(&users[0]) && !mark_for(&users[1]));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(deploy::usable_build_folder(Path::new("/nonexistent")).unwrap_or_default());
+    }
+
+    #[tokio::test]
+    async fn a_build_outside_the_sources_history_still_updates() {
+        let _one = one_update_at_a_time().await;
+        let (state, data, _) = people("updates-rewritten").await;
+        let source = data.join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        git(&source, &["init", "--quiet", "--initial-branch=dev"]);
+        let commit = |message: &str| {
+            git(&source, &["commit", "--quiet", "--allow-empty", "-m", message]);
+            git(&source, &["rev-parse", "HEAD"])
+        };
+        let one = commit("feat: one");
+        let two = commit("feat: two");
+        git(&source, &["branch", "v1", &one]);
+        set(&state, Some(&source.to_string_lossy()), Some("dev")).await;
+        // Before: running the first commit, the second is listed (and both are now in the build folder).
+        let found = checked(&state, Some(&one)).await;
+        assert_eq!((found.count, found.outside_history, found.going_back), (Some(1), false, false));
+        // Following what is older than the running version: an update goes back to it, nothing listed.
+        set(&state, None, Some("v1")).await;
+        let found = checked(&state, Some(&two)).await;
+        assert!(found.update() && found.going_back && !found.outside_history && found.commits.is_empty());
+        // The source's history is rewritten (every commit is another): the running commit is in it no longer.
+        git(&source, &["checkout", "--quiet", "--orphan", "rewritten"]);
+        let again = commit("feat: one and two, again");
+        git(&source, &["branch", "--force", "dev", &again]);
+        set(&state, None, Some("dev")).await;
+        let found = checked(&state, Some(&two)).await;
+        assert_eq!(found.problem, None);
+        assert_eq!(found.target.as_ref().map(|t| t.summary.as_str()), Some("feat: one and two, again"));
+        assert!(found.update() && found.outside_history && !found.going_back);
+        assert!(found.commits.is_empty() && found.count.is_none(), "never its whole history as new commits");
+        // A running commit the source never had: the same, and checking again fetches nothing more (no loop).
+        let unknown = "0123456789abcdef0123456789abcdef01234567";
+        for _ in 0..2 {
+            let found = checked(&state, Some(unknown)).await;
+            assert!(found.update() && found.outside_history && found.commits.is_empty());
+        }
+        // The section says it, and the update stays offered.
+        *LAST.lock().unwrap() = Some(checked(&state, Some(&two)).await);
+        let shown = overview(&state).await.unwrap();
+        assert!(shown.available && shown.outside_history && shown.commits.is_empty());
+        assert_eq!(shown.target.map(|t| t.id), Some(again));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_workspace_that_deployed_from_a_channel_follows_it() {
+        // Deployed from the channel named polybius before (its log says so): it follows that channel's repository, on
+        // dev, and announces there.
+        let (state, data, users) = people("updates-earlier").await;
+        let polybius = crate::chat::make_channel(&state, &users[0], "polybius", "", None, Vec::new()).await.unwrap();
+        std::fs::create_dir_all(state.git.path_of(polybius.id)).unwrap();
+        std::fs::write(data.join("deploy.log"), "Deploying…\n").unwrap();
+        establish(&state).await.unwrap();
+        let repo = std::path::absolute(state.git.path_of(polybius.id)).unwrap();
+        assert_eq!(source(&state).await.unwrap(), repo.to_string_lossy());
+        assert_eq!(follows(&state).await.unwrap(), Follow::Branch("dev".into()));
+        assert_eq!(announce_channel(&state).await.map(|c| c.id), Some(polybius.id));
+        // Kept from then on.
+        set_setting(&state.db, "deploy_channel", Some("99")).await.unwrap();
+        establish(&state).await.unwrap();
+        assert_eq!(source(&state).await.unwrap(), repo.to_string_lossy());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+        // Another channel chosen then, with its branch: it follows those.
+        let (state, data, users) = people("updates-chosen").await;
+        crate::chat::make_channel(&state, &users[0], "polybius", "", None, Vec::new()).await.unwrap();
+        let tools = crate::chat::make_channel(&state, &users[0], "tools", "", None, Vec::new()).await.unwrap();
+        std::fs::create_dir_all(state.git.path_of(tools.id)).unwrap();
+        set_setting(&state.db, "deploy_channel", Some(&tools.id.to_string())).await.unwrap();
+        set_setting(&state.db, "deploy_branch", Some("main")).await.unwrap();
+        let repo = std::path::absolute(state.git.path_of(tools.id)).unwrap();
+        assert_eq!(source(&state).await.unwrap(), repo.to_string_lossy());
+        assert_eq!(follows(&state).await.unwrap(), Follow::Branch("main".into()));
+        assert_eq!(setting(&state.db, "deploy_channel").await.unwrap(), None);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+        // Never deployed (a channel named polybius is just a channel): the project's own repository, v1, announced
+        // nowhere.
+        let (state, data, users) = people("updates-new").await;
+        crate::chat::make_channel(&state, &users[0], "polybius", "", None, Vec::new()).await.unwrap();
+        assert_eq!(source(&state).await.unwrap(), DEFAULT_SOURCE);
+        assert_eq!(follows(&state).await.unwrap(), Follow::Version(1));
+        assert!(announce_channel(&state).await.is_none());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn only_the_admin_decides_who_may_update() {
+        let (state, data, users) = people("grants").await;
+        let (ada, bo, cy, claude) = (&users[0], &users[1], &users[2], &users[3]);
+        assert!(ada.may_update && !bo.may_update && !cy.may_update && !claude.may_update);
+        let form = |on| Json(UpdateGrant { may_update: on });
+        // Not a member, even one who may update.
+        let refused = set_grant(State(state.clone()), as_now(&state, bo).await, UrlPath(cy.id), form(true)).await;
+        assert!(matches!(refused, Err(ApiError::Forbidden(_))));
+        let mut heard = state.live.listen();
+        let Json(granted) =
+            set_grant(State(state.clone()), as_now(&state, ada).await, UrlPath(bo.id), form(true)).await.unwrap();
+        assert!(granted.may_update);
+        assert!(heard.drain().iter().any(|(to, e)| to.is_none() && *e == Event::UserUpdated(granted.clone())));
+        let refused = set_grant(State(state.clone()), as_now(&state, bo).await, UrlPath(cy.id), form(true)).await;
+        assert!(matches!(refused, Err(ApiError::Forbidden(_))));
+        assert!(!as_now(&state, cy).await.0.may_update);
+        // The agent too; the admin always may; no one else.
+        grant(&state, claude.id, true).await.unwrap();
+        assert!(as_now(&state, claude).await.0.may_update);
+        assert!(matches!(grant(&state, ada.id, false).await, Err(ApiError::BadRequest(_))));
+        assert!(matches!(grant(&state, 99, true).await, Err(ApiError::NotFound(_))));
+        // Taken back.
+        let Json(taken) =
+            set_grant(State(state.clone()), as_now(&state, ada).await, UrlPath(bo.id), form(false)).await.unwrap();
+        assert!(!taken.may_update);
+        assert!(!as_now(&state, bo).await.0.may_update);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn the_admin_and_those_let_update() {
+        let _one = one_update_at_a_time().await;
+        let (state, data, users) = people("updaters").await;
+        let (ada, bo, cy) = (&users[0], &users[1], &users[2]);
+        // A source that is not there: an update stops at it.
+        set(&state, Some(&data.join("nowhere.git").to_string_lossy()), None).await;
+        grant(&state, bo.id, true).await.unwrap();
+        let forbidden = |r: &ApiResult<Json<Updates>>| matches!(r, Err(ApiError::Forbidden(_)));
+        let edit_as = |who: &User, form: EditUpdates| {
+            let state = state.clone();
+            let who = who.clone();
+            async move { edit(State(state.clone()), as_now(&state, &who).await, Json(form)).await }
+        };
+        for who in [ada, bo] {
+            assert!(view(State(state.clone()), as_now(&state, who).await).await.is_ok());
+            assert!(check_now(State(state.clone()), as_now(&state, who).await).await.is_ok());
+            let updated = update_now(State(state.clone()), as_now(&state, who).await).await;
+            assert!(
+                matches!(&updated, Err(ApiError::BadRequest(said)) if said.starts_with("The source could not be reached")),
+                "{:?}",
+                updated.err()
+            );
+            let rolled = rollback(State(state.clone()), as_now(&state, who).await).await;
+            assert!(matches!(rolled, Err(ApiError::BadRequest(_))));
+            let follows = EditUpdates { follows: Some("dev".into()), ..EditUpdates::default() };
+            let Json(chosen) = edit_as(who, follows).await.unwrap();
+            assert_eq!(chosen.follows, "dev");
+        }
+        // Only the admin changes the source.
+        let elsewhere = data.join("elsewhere.git").to_string_lossy().into_owned();
+        let moved = EditUpdates { source: Some(elsewhere.clone()), ..EditUpdates::default() };
+        assert!(forbidden(&edit_as(bo, moved.clone()).await));
+        assert_eq!(edit_as(ada, moved).await.unwrap().0.source, elsewhere);
+        let wrong = EditUpdates { source: Some("ext::sh".into()), ..EditUpdates::default() };
+        assert!(matches!(edit_as(ada, wrong).await, Err(ApiError::BadRequest(_))));
+        // Updates are announced in a channel the one choosing is in (the admin: any), or nowhere.
+        let news = crate::chat::make_channel(&state, ada, "news", "", None, Vec::new()).await.unwrap();
+        let announce = |to| EditUpdates { announce: Some(to), ..EditUpdates::default() };
+        assert!(matches!(edit_as(bo, announce(Announce::In(news.id))).await, Err(ApiError::NotFound(_))));
+        let Json(chosen) = edit_as(ada, announce(Announce::In(news.id))).await.unwrap();
+        assert_eq!((chosen.announce, chosen.announce_name.as_deref()), (Some(news.id), Some("news")));
+        assert_eq!(edit_as(bo, announce(Announce::Nowhere)).await.unwrap().0.announce, None);
+        // Cy (not let): nothing.
+        assert!(forbidden(&view(State(state.clone()), as_now(&state, cy).await).await));
+        assert!(forbidden(&check_now(State(state.clone()), as_now(&state, cy).await).await));
+        assert!(forbidden(&update_now(State(state.clone()), as_now(&state, cy).await).await));
+        assert!(forbidden(&rollback(State(state.clone()), as_now(&state, cy).await).await));
+        assert!(forbidden(&edit_as(cy, EditUpdates { follows: Some("v1".into()), ..EditUpdates::default() }).await));
+        // Who may update is said in the updates' words.
+        assert!(described(&state).await.unwrap().contains("The admin updates, and so may @bo."));
+        grant(&state, bo.id, false).await.unwrap();
+        assert!(forbidden(&update_now(State(state.clone()), as_now(&state, bo).await).await));
+        assert!(described(&state).await.unwrap().contains("Only the admin updates"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+}

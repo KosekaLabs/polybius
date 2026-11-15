@@ -1,32 +1,29 @@
-//! Polybius deploying itself. The channel whose repository is Polybius's own source (`deploy_channel`, else the channel
-//! named polybius) is built at its branch (`deploy_branch`, `dev` unless an admin chooses another) when an admin asks,
-//! from the settings or the command line: checked out in a build folder kept between deploys (`POLYBIUS_BUILD`,
-//! `~/polybius-build` by default, so each build compiles only what changed; `CARGO_TARGET_DIR` is honoured), built with
-//! the server's own toolchain (cargo and Trunk, from `~/.cargo/bin` and `~/.local/node/bin` or the `PATH`) at the
-//! lowest priority, its new binary tried, the database backed up, and the binary and the web client (stamped with their
-//! commit, in its `version` file) copied beside the running ones. At the restart, they are put in place of the running
-//! ones by renames, together, each keeping the one before as `.old`, and the server restarts into the new binary: the
-//! same process (to systemd, or to the terminal that started it) runs the new program, with the same arguments and
-//! environment. So the web client served is always the running server's: a page asks for a reload only when one brings
-//! a new client. The channel hears it: "Deploying abc1234…", then "Deployed abc1234" from the new server once it serves
-//! (or why the deploy failed). A rollback puts the `.old` ones back and restarts the same way; and a binary just
-//! deployed that cannot start is rolled back by itself when it is started again (systemd does so).
+//! Polybius installing an update of itself (see `updates` for where updates come from and who asks for them). The
+//! commit followed in the update source is fetched and checked out in a build folder kept between updates
+//! (`POLYBIUS_BUILD`, `~/polybius-build` by default, so each build compiles only what changed; `CARGO_TARGET_DIR` is
+//! honoured), built with the server's own toolchain (cargo and Trunk, from `~/.cargo/bin` and `~/.local/node/bin` or
+//! the `PATH`) at the lowest priority, its new binary tried, the database backed up, and the binary and the web client
+//! (stamped with their commit, in its `version` file) copied beside the running ones. At the restart, they are put in
+//! place of the running ones by renames, together, each keeping the one before as `.old`, and the server restarts into
+//! the new binary: the same process (to systemd, or to the terminal that started it) runs the new program, with the
+//! same arguments and environment. So the web client served is always the running server's: a page asks for a reload
+//! only when one brings a new client. One notice says how it goes, changed in place where updates are announced (if
+//! anywhere) and kept for the Updates section: "Updating to v1 · abc1234…", then "Updated to v1 · abc1234" from the
+//! new server once it serves (or why the update failed). A rollback puts the `.old` ones back and restarts the same
+//! way; and a binary just installed that cannot start is rolled back by itself when it is started again (systemd does
+//! so).
 //!
-//! One deploy at a time. Its log is `deploy.log` in the workspace's folder; what a restart is for, and the commit of the
-//! version kept for a rollback, are in `deploy.json` beside it.
+//! One update at a time. Its log is `update.log` in the workspace's folder; what a restart is for, the commit of the
+//! version kept for a rollback, and the last notice, are in `update.json` beside it.
 //!
-//! A restart (a deploy's, or a rollback's) waits for the agent to reach a safe point first (see `work::safe_point`). The
-//! wait holds only the restart, never the conversations: what is asked of the agent meanwhile is answered as usual. The
-//! sessions at work are told once that a restart waits, to finish or commit what is under way and start nothing long,
-//! and the work under way finishes and comes in as usual, 10 minutes at most. Then nothing new starts (what is asked
-//! waits, kept, and runs again once the server is back), and the sessions still at work are told the restart comes in 2
-//! minutes, to commit what is done and say where they stand; past those, they are stopped, their commits come onto the
-//! main branch, what they left uncommitted onto a branch of its own, and what they were asked runs again after the
-//! restart. The conversation the deploy was asked in hears once that it waits, and the deploy's state says for what.
-//!
-//! Who deploys: the admin, and the parties the admin lets (`may_deploy`, members or agents). The agent deploys only for
-//! someone who may deploy too, and the channel hears for whom ("Deploying abc1234, asked by Ada…"). Only the admin
-//! decides who may.
+//! A restart (an update's, or a rollback's) waits for the agent to reach a safe point first (see `work::safe_point`).
+//! The wait holds only the restart, never the conversations: what is asked of the agent meanwhile is answered as
+//! usual. The sessions at work are told once that a restart waits, to finish or commit what is under way and start
+//! nothing long, and the work under way finishes and comes in as usual, 10 minutes at most. Then nothing new starts
+//! (what is asked waits, kept, and runs again once the server is back), and the sessions still at work are told the
+//! restart comes in 2 minutes, to commit what is done and say where they stand; past those, they are stopped, their
+//! commits come onto the main branch, what they left uncommitted onto a branch of its own, and what they were asked
+//! runs again after the restart. The notice says once that it waits, and the update's state says for what.
 
 use std::{
     ffi::OsString,
@@ -37,34 +34,25 @@ use std::{
     time::Duration,
 };
 
-use axum::{
-    Json,
-    extract::{Path as UrlPath, State},
-};
-use polybius_protocol::{
-    Channel, ChannelKind, DeployCommit, DeployGrant, DeployState, Deployment, EditDeployment, Event, Id, User,
-};
+use axum::Json;
+use polybius_protocol::{Id, UpdateNotice, UpdateState, User};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
 use crate::{
     AppState,
     auth::CurrentUser,
-    db::{now, set_setting, setting},
-    error::{ApiError, ApiResult, to_completion},
+    db::now,
+    error::{ApiError, ApiResult},
 };
 
-/// The branch deployed unless an admin chooses another.
-const DEFAULT_BRANCH: &str = "dev";
-/// The channel taken for Polybius's source when none is chosen.
-const DEFAULT_CHANNEL: &str = "polybius";
 /// How long each build (the server's, the web client's) may take.
 const BUILD_TIME: Duration = Duration::from_secs(3 * 60 * 60);
 /// How long getting the source may take.
 const SOURCE_TIME: Duration = Duration::from_secs(10 * 60);
-/// How many of its log's last lines a failed deploy shows.
+/// How many of its log's last lines a failed update shows.
 const TAIL: usize = 25;
-/// How many copies of the database deploys keep in the workspace's folder (when backups go nowhere).
+/// How many copies of the database updates keep in the workspace's folder (when backups go nowhere).
 const KEEP_COPIES: usize = 10;
 /// The file that marks a build folder as Polybius's own (in its `.git`): no other folder is ever cleaned for a build.
 const MARK: &str = "polybius-build";
@@ -75,23 +63,41 @@ const LAST_CALL: Duration = Duration::from_secs(2 * 60);
 /// How long the agent's sessions have to close, their changes coming in, once the wait is over.
 const CLOSING: Duration = Duration::from_secs(2 * 60);
 
-/// The commit this binary was built from, when a deploy built it.
+/// The commit this binary was built from, when an update built it.
 pub const COMMIT: Option<&str> = option_env!("POLYBIUS_COMMIT");
-/// The file in the web client's folder that names the commit a deploy built it from.
+/// What the update that built this binary followed (`v1`, `dev`, `v1-alameda.0`), when one built it.
+pub const FOLLOWED: Option<&str> = option_env!("POLYBIUS_REF");
+/// When the update that built this binary began, in milliseconds since 1970, when one built it.
+const BUILT_AT: Option<&str> = option_env!("POLYBIUS_BUILT_AT");
+/// The file in the web client's folder that names the commit an update built it from.
 const STAMP: &str = "version";
 
-/// One deploy (or rollback) at a time, and where the current or last one stands.
+/// One update (or rollback) at a time, and where the current or last one stands.
 static RUNNING: LazyLock<Arc<tokio::sync::Mutex<()>>> = LazyLock::new(Arc::default);
-static PHASE: LazyLock<Mutex<DeployState>> = LazyLock::new(|| Mutex::new(DeployState::Idle));
+static PHASE: LazyLock<Mutex<UpdateState>> = LazyLock::new(|| Mutex::new(UpdateState::Idle));
+/// Held while git works in the build folder (an update getting its source, a check listing new commits), so two never
+/// meet there.
+pub(crate) static FOLDER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// The server's binary, as it was started.
 static EXE: OnceLock<Option<PathBuf>> = OnceLock::new();
 
-/// What `polybius version` prints: the version, and the commit a deploy built it from.
+/// What `polybius version` prints: the version, and the commit an update built it from, with what it followed.
 pub fn version() -> String {
+    let followed = FOLLOWED.map(|f| format!(" from {f}")).unwrap_or_default();
     match COMMIT {
-        Some(commit) => format!("polybius {} (commit {commit})", env!("CARGO_PKG_VERSION")),
+        Some(commit) => format!("polybius {} (commit {commit}){followed}", env!("CARGO_PKG_VERSION")),
         None => format!("polybius {}", env!("CARGO_PKG_VERSION")),
     }
+}
+
+/// When this binary was built, if an update built it; else when it was put in place (its file's date), if known.
+pub fn built_at() -> Option<i64> {
+    if let Some(at) = BUILT_AT.and_then(|at| at.parse().ok()) {
+        return Some(at);
+    }
+    let modified = std::fs::metadata(exe()?).ok()?.modified().ok()?;
+    let since = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    i64::try_from(since.as_millis()).ok()
 }
 
 /// The commit of the web client the server serves, as a page compares it with its own (a reload brings that client).
@@ -100,8 +106,8 @@ pub fn running() -> String {
     served_in(&web())
 }
 
-/// The commit of the web client in the folder `web`: as its deploy stamped it; else, without a stamp, the one this
-/// binary was built from (a deploy put both in place together); else `dev` (a local build, which never asks for a
+/// The commit of the web client in the folder `web`: as its update stamped it; else, without a stamp, the one this
+/// binary was built from (an update put both in place together); else `dev` (a local build, which never asks for a
 /// reload).
 fn served_in(web: &Path) -> String {
     let stamped = std::fs::read_to_string(web.join(STAMP)).ok().map(|text| text.trim().to_owned());
@@ -125,11 +131,19 @@ fn commit_in(printed: &str) -> Option<String> {
 }
 
 /// A commit as people read it: its first seven characters.
-fn short(id: &str) -> String {
+pub(crate) fn short(id: &str) -> String {
     id.chars().take(7).collect()
 }
 
-/// What a deploy leaves for the server that comes after it (`deploy.json` in the workspace's folder).
+/// A version as people read it: what it followed and its commit ("v1 · abc1234"), or its commit alone.
+pub(crate) fn named(followed: Option<&str>, commit: &str) -> String {
+    match followed.filter(|f| !f.is_empty()) {
+        Some(followed) => format!("{followed} · {}", short(commit)),
+        None => short(commit),
+    }
+}
+
+/// What an update leaves for the server that comes after it (`update.json` in the workspace's folder).
 #[derive(Default, Serialize, Deserialize)]
 struct Record {
     /// The commit of the version kept beside the running one (`.old`) for a rollback, if known.
@@ -138,58 +152,99 @@ struct Record {
     /// The restart under way, until the new server says it serves.
     #[serde(default)]
     restart: Option<Restart>,
+    /// The last thing said about an update or a rollback, for the Updates section.
+    #[serde(default)]
+    last: Option<UpdateNotice>,
 }
 
 /// What a restart is for.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Why {
-    Deploy,
+    // (Named so in the records an earlier version wrote.)
+    #[serde(rename = "deploy")]
+    Update,
     Rollback,
-    /// A version just deployed did not start, and the one before was put back.
+    /// A version just installed did not start, and the one before was put back.
     Recovery,
 }
 
-/// A restart: what it is for, the commit it brings, the conversation told and by whom, and how many times the new
-/// binary started without saying it serves.
+/// A restart: what it is for, the commit it brings and what that followed, by whom, the notice to change once it is
+/// done, and how many times the new binary started without saying it serves.
 #[derive(Serialize, Deserialize)]
 struct Restart {
     why: Why,
     commit: Option<String>,
+    /// What the commit brought followed (`v1`), if known.
+    #[serde(default)]
+    followed: Option<String>,
     /// For a recovery, the commit of the version that did not start.
     #[serde(default)]
     failed: Option<String>,
+    /// The conversation an earlier version told, which hears the outcome in a message of its own (this version
+    /// changes its notice instead, and leaves this empty).
+    #[serde(default)]
     channel: Option<Id>,
     by: Id,
     #[serde(default)]
     starts: u32,
-    /// For whom the agent deployed, when it did.
+    /// For whom the agent updated, when it did.
     #[serde(default)]
     asked_by: Option<Id>,
+    /// The notice to change once the restart is done, if one was posted.
+    #[serde(default)]
+    notice: Option<Id>,
 }
 
+/// The record's file, and the one an earlier version kept it in (read when the new one is not there yet).
+const RECORD: &str = "update.json";
+const EARLIER_RECORD: &str = "deploy.json";
+
 fn read_record(data: &Path) -> Record {
-    std::fs::read(data.join("deploy.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    let read = |name: &str| std::fs::read(data.join(name)).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    read(RECORD).or_else(|| read(EARLIER_RECORD)).unwrap_or_default()
 }
 
 fn write_record(data: &Path, record: &Record) -> std::io::Result<()> {
-    let part = data.join(".deploy.json.part");
+    let part = data.join(".update.json.part");
     std::fs::write(&part, serde_json::to_vec_pretty(record).map_err(std::io::Error::other)?)?;
-    std::fs::rename(&part, data.join("deploy.json"))
+    std::fs::rename(&part, data.join(RECORD))?;
+    let _ = std::fs::remove_file(data.join(EARLIER_RECORD));
+    Ok(())
 }
 
-fn log_of(data: &Path) -> PathBuf {
-    data.join("deploy.log")
+/// An update's log.
+pub(crate) fn log_of(data: &Path) -> PathBuf {
+    data.join("update.log")
 }
 
-/// Adds a line to a deploy's log.
+/// Whether this workspace was ever updated (deployed, as it was called) by Polybius: it kept a log or a record of it.
+pub(crate) fn ever_updated(data: &Path) -> bool {
+    ["update.log", "deploy.log", RECORD, EARLIER_RECORD].iter().any(|name| data.join(name).is_file())
+}
+
+/// The last thing said about an update or a rollback, if anything was.
+pub(crate) fn last_notice(data: &Path) -> Option<UpdateNotice> {
+    read_record(data).last
+}
+
+/// Keeps what was last said about an update or a rollback, for the Updates section.
+fn remember(data: &Path, text: &str) {
+    let mut record = read_record(data);
+    record.last = Some(UpdateNotice { text: text.to_owned(), at: now() });
+    if let Err(e) = write_record(data, &record) {
+        tracing::warn!("Could not keep what was said about the update: {e}");
+    }
+}
+
+/// Adds a line to an update's log.
 fn note(log: &Path, line: &str) {
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
         let _ = writeln!(file, "{line}");
     }
 }
 
-/// The last lines of a deploy's log, without the terminal's colour codes.
+/// The last lines of an update's log, without the terminal's colour codes.
 fn tail(log: &Path) -> String {
     let text = std::fs::read(log).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
     let lines: Vec<String> = text.lines().map(plain).filter(|l| !l.trim().is_empty()).collect();
@@ -218,21 +273,21 @@ fn plain(line: &str) -> String {
     out
 }
 
-fn phase() -> DeployState {
+pub(crate) fn phase() -> UpdateState {
     PHASE.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
-fn set_phase(phase: DeployState) {
+fn set_phase(phase: UpdateState) {
     *PHASE.lock().unwrap_or_else(PoisonError::into_inner) = phase;
 }
 
 fn step(commit: &str, step: &str, started_at: i64) {
-    set_phase(DeployState::Running { commit: Some(commit.to_owned()), step: step.to_owned(), started_at });
+    set_phase(UpdateState::Running { commit: Some(commit.to_owned()), step: step.to_owned(), started_at });
 }
 
-/// Changes what the deploy (or rollback) under way says it does.
+/// Changes what the update (or rollback) under way says it does.
 fn set_step(now: &str) {
-    if let DeployState::Running { step, .. } = &mut *PHASE.lock().unwrap_or_else(PoisonError::into_inner) {
+    if let UpdateState::Running { step, .. } = &mut *PHASE.lock().unwrap_or_else(PoisonError::into_inner) {
         now.clone_into(step);
     }
 }
@@ -242,13 +297,13 @@ fn conversations(count: usize) -> String {
     if count == 1 { "1 conversation".to_owned() } else { format!("{count} conversations") }
 }
 
-/// How a restart waits for the agent (`what`: "deploy" or "rollback", as the sessions are told).
+/// How a restart waits for the agent (`what`: "An update" or "A rollback", as the sessions are told).
 fn agent_wait(what: &str) -> crate::work::Wait {
     let minutes = LAST_CALL.as_secs() / 60;
     crate::work::Wait {
         cap: AGENT_WAIT,
         note: format!(
-            "A {what} is waiting to restart Polybius: finish or commit what is under way, then end your turn; don't start \
+            "{what} is waiting to restart Polybius: finish or commit what is under way, then end your turn; don't start \
              long work until the restart."
         ),
         last_call: LAST_CALL,
@@ -259,7 +314,7 @@ fn agent_wait(what: &str) -> crate::work::Wait {
     }
 }
 
-/// Shows how a restart's wait for the agent goes, in the deploy's state and the log.
+/// Shows how a restart's wait for the agent goes, in the update's state and the log.
 fn waiting(stage: crate::work::Waiting) {
     use crate::work::Waiting;
     let now = match stage {
@@ -275,10 +330,10 @@ fn waiting(stage: crate::work::Waiting) {
     set_step(&now);
 }
 
-/// What hears how a restart's wait goes: the deploy's state and log, and, once, the conversation the restart was asked
-/// in (`channel`, as `by`), which hears that it waits: "Deploy ready: waiting for the agent to finish (2
-/// conversations)…" (`what`: "Deploy" or "Rollback").
-fn watcher(state: &AppState, channel: Option<Id>, by: Id, what: &'static str) -> impl FnMut(crate::work::Waiting) + use<> {
+/// What hears how a restart's wait goes: the update's state and log, and, once, its notice, which then says that it
+/// waits: "Updating to v1 · abc1234: waiting for the agent to finish in 2 conversations…" (`doing`: what the notice
+/// said, without its ellipsis).
+fn watcher(state: &AppState, notice: Option<Notice>, doing: String) -> impl FnMut(crate::work::Waiting) + use<> {
     let state = state.clone();
     let mut said = false;
     move |stage| {
@@ -287,16 +342,16 @@ fn watcher(state: &AppState, channel: Option<Id>, by: Id, what: &'static str) ->
             && !said
         {
             said = true;
-            let body = format!("{what} ready: waiting for the agent to finish ({})…", conversations(count));
+            let body = format!("{doing}: waiting for the agent to finish in {}…", conversations(count));
             let state = state.clone();
-            tokio::spawn(async move { say(&state, channel, by, &body).await });
+            tokio::spawn(async move { tell(&state, notice, &body).await });
         }
     }
 }
 
-/// The server's binary, as it was started: once a deploy renames it, the system names it by its new name, so it is
+/// The server's binary, as it was started: once an update renames it, the system names it by its new name, so it is
 /// remembered at the start.
-fn exe() -> Option<PathBuf> {
+pub(crate) fn exe() -> Option<PathBuf> {
     EXE.get_or_init(|| {
         let exe = std::env::current_exe().ok()?;
         // (Replaced by hand while it ran, the system calls it deleted.)
@@ -314,7 +369,7 @@ fn beside(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// The web client's folder (`POLYBIUS_WEB`), absolute.
-fn web() -> PathBuf {
+pub(crate) fn web() -> PathBuf {
     let web = crate::web_folder();
     std::path::absolute(&web).unwrap_or(web)
 }
@@ -323,7 +378,14 @@ fn home() -> Option<PathBuf> {
     std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from)
 }
 
+/// Where Polybius is built: a folder of their own for the tests, which never touch the server's.
+#[cfg(test)]
+fn build_folder() -> Option<PathBuf> {
+    Some(std::env::temp_dir().join(format!("polybius-build-test-{}", std::process::id())))
+}
+
 /// Where Polybius is built: `POLYBIUS_BUILD`, else `polybius-build` in the home folder.
+#[cfg(not(test))]
 fn build_folder() -> Option<PathBuf> {
     let given = std::env::var_os("POLYBIUS_BUILD").filter(|b| !b.is_empty()).map(PathBuf::from);
     let folder = given.or_else(|| home().map(|h| h.join("polybius-build")))?;
@@ -354,78 +416,80 @@ fn built_binary(build: &Path) -> PathBuf {
     target.join("release").join("polybius")
 }
 
-/// The channel whose repository is Polybius's source: the one chosen, else the channel named polybius.
-async fn source(state: &AppState) -> ApiResult<Option<Channel>> {
-    if let Some(id) = setting(&state.db, "deploy_channel").await?.and_then(|id| id.parse::<Id>().ok())
-        && let Some(channel) = crate::chat::channel_by_id(&state.db, id).await?
-        && channel.kind == ChannelKind::Channel
-    {
-        return Ok(Some(channel));
+/// The build folder, if Polybius may build there: outside the workspace's folder, and either made by Polybius (marked
+/// so) or empty (a build cleans its folder). Else why not.
+pub(crate) fn usable_build_folder(data: &Path) -> Result<PathBuf, String> {
+    let build = build_folder().ok_or("There is no folder to build in: set POLYBIUS_BUILD.")?;
+    if build.starts_with(data) || data.starts_with(&build) {
+        return Err("The build folder (POLYBIUS_BUILD) must be outside the workspace's folder.".into());
     }
-    let id: Option<Id> = {
-        let conn = state.db.conn().await;
-        let mut rows = conn
-            .query(
-                "SELECT id FROM channels WHERE kind = 'channel' AND name = ?1 COLLATE NOCASE ORDER BY id LIMIT 1",
-                [DEFAULT_CHANNEL],
-            )
-            .await?;
-        match rows.next().await? {
-            Some(row) => Some(row.get(0)?),
-            None => None,
+    let ours = build.join(".git").join(MARK).is_file();
+    let empty = std::fs::read_dir(&build).map_or(true, |mut entries| entries.next().is_none());
+    if !ours && !empty {
+        return Err(format!(
+            "{} has files in it that Polybius did not put there: give POLYBIUS_BUILD an empty or new folder.",
+            build.display()
+        ));
+    }
+    Ok(build)
+}
+
+/// Makes the build folder a git repository of Polybius's own, the first time (kept from then on).
+pub(crate) async fn prepare_build_folder(state: &AppState, build: &Path, log: Option<&Path>) -> Result<(), String> {
+    let mark = build.join(".git").join(MARK);
+    if mark.is_file() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(build).map_err(|e| format!("{} could not be made: {e}", build.display()))?;
+    let mut command = state.git.command();
+    command.arg("-C").arg(build).args(["init", "--quiet", "--initial-branch=build"]);
+    match log {
+        Some(log) => {
+            logged(&mut command, log)?;
+            finish(command, SOURCE_TIME, "git init").await?;
         }
-    };
-    match id {
-        Some(id) => crate::chat::channel_by_id(&state.db, id).await,
-        None => Ok(None),
+        None => {
+            let output = command.output().await.map_err(|e| format!("git could not start: {e}"))?;
+            if !output.status.success() {
+                return Err(format!("git init failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
+            }
+        }
     }
+    std::fs::write(&mark, "This folder is where Polybius builds its updates: it changes it as it needs.\n")
+        .map_err(|e| format!("{} could not be marked: {e}", build.display()))
 }
 
-/// The branch deployed.
-async fn branch(state: &AppState) -> ApiResult<String> {
-    Ok(setting(&state.db, "deploy_branch").await?.filter(|b| !b.is_empty()).unwrap_or_else(|| DEFAULT_BRANCH.to_owned()))
+/// Where the commits of what is followed are kept in the build folder, once fetched (`refs/remotes/source/v1`).
+pub(crate) fn fetched_as(followed: &str) -> String {
+    format!("refs/remotes/source/{followed}")
 }
 
-/// What a deploy works with, once everything it needs is there.
+/// What an update builds: its source (a git address or a folder), the reference followed there (`refs/heads/v1`,
+/// `refs/tags/v1-alameda.0`) and how people read it (`v1`), and the commit it leads to.
+#[derive(Clone, Debug)]
+pub struct Target {
+    pub source: String,
+    pub reference: String,
+    pub followed: String,
+    pub commit: String,
+}
+
+/// What an update works with, once everything it needs is there.
 struct Ready {
-    channel: Channel,
-    repo: PathBuf,
-    branch: String,
-    commit: String,
+    target: Target,
     build: PathBuf,
     path: OsString,
 }
 
-/// Checks what a deploy needs: the source's channel and its branch, the server's own binary, a build folder of
-/// Polybius's own outside the workspace, cargo and Trunk. What is missing is said as a `BadRequest`.
-async fn ready(state: &AppState) -> ApiResult<Ready> {
+/// Checks what an update needs: the server's own binary, a build folder of Polybius's own outside the workspace,
+/// cargo and Trunk. What is missing is said as a `BadRequest`.
+async fn ready(state: &AppState, target: Target) -> ApiResult<Ready> {
     let missing = |text: String| ApiError::BadRequest(text);
     state.git.available()?;
-    let channel =
-        source(state).await?.ok_or_else(|| missing("Choose the channel whose repository is Polybius's source.".into()))?;
-    let branch = branch(state).await?;
-    let repo = state.git.path_of(channel.id);
-    let commit = state
-        .git
-        .branch(&repo, &branch)
-        .await
-        .map_err(|_| missing(format!("The repository of #{} has no branch {branch}.", channel.name)))?;
     if exe().is_none() {
         return Err(missing("The server cannot tell where its own binary is.".into()));
     }
-    let build = build_folder().ok_or_else(|| missing("There is no folder to build in: set POLYBIUS_BUILD.".into()))?;
-    if build.starts_with(&state.data) || state.data.starts_with(&build) {
-        return Err(missing("The build folder (POLYBIUS_BUILD) must be outside the workspace's folder.".into()));
-    }
-    // A folder that has anything in it is used only if a deploy made it: a build cleans its folder.
-    let ours = build.join(".git").join(MARK).is_file();
-    let empty = std::fs::read_dir(&build).map_or(true, |mut entries| entries.next().is_none());
-    if !ours && !empty {
-        return Err(missing(format!(
-            "{} has files in it that Polybius did not put there: give POLYBIUS_BUILD an empty or new folder.",
-            build.display()
-        )));
-    }
+    let build = usable_build_folder(&state.data).map_err(missing)?;
     let path = build_path();
     for program in ["cargo", "trunk"] {
         if !std::env::split_paths(&path).any(|dir| dir.join(program).is_file()) {
@@ -434,73 +498,133 @@ async fn ready(state: &AppState) -> ApiResult<Ready> {
             )));
         }
     }
-    Ok(Ready { channel, repo, branch, commit, build, path })
+    Ok(Ready { target, build, path })
 }
 
-/// Says something in a conversation as `by`, among its messages (a record, as a push is: neither the agent nor
-/// notifications answer it).
-async fn say(state: &AppState, channel: Option<Id>, by: Id, body: &str) {
-    let Some(channel) = channel else { return };
+/// Why an update cannot start here, if it cannot (what `ready` would say, without a target).
+pub(crate) async fn cannot_start(state: &AppState) -> Option<String> {
+    let target = Target { source: String::new(), reference: String::new(), followed: String::new(), commit: String::new() };
+    match ready(state, target).await {
+        Ok(_) => None,
+        Err(ApiError::BadRequest(problem)) => Some(problem),
+        Err(e) => Some(e.to_string()),
+    }
+}
+
+/// An update's (or a rollback's) notice: the message, in the channel where updates are announced.
+#[derive(Clone, Copy)]
+struct Notice {
+    message: Id,
+}
+
+/// Posts the notice of an update or a rollback, as `by`, where updates are announced (if anywhere), and keeps it for
+/// the Updates section. A record among the messages, as a push is: neither the agent nor notifications answer it.
+async fn announce(state: &AppState, by: Id, body: &str) -> Option<Notice> {
+    remember(&state.data, body);
+    let channel = crate::updates::announce_channel(state).await?;
+    match crate::chat::insert_record(&state.db, channel.id, by, body, None).await {
+        Ok(id) => {
+            if let Err(e) = crate::chat::announce(state, &channel, id).await {
+                tracing::warn!("Could not tell #{} about the update: {e}", channel.name);
+            }
+            Some(Notice { message: id })
+        }
+        Err(e) => {
+            tracing::warn!("Could not say in #{} how the update goes: {e}", channel.name);
+            None
+        }
+    }
+}
+
+/// Changes the notice of an update or a rollback in place (if one was posted), and keeps what it says for the Updates
+/// section.
+async fn tell(state: &AppState, notice: Option<Notice>, body: &str) {
+    remember(&state.data, body);
+    let Some(Notice { message }) = notice else { return };
+    let body: String = body.chars().take(crate::chat::MAX_BODY).collect();
+    let changed = state.db.conn().await.execute("UPDATE messages SET body = ?1 WHERE id = ?2", (body.as_str(), message)).await;
+    match changed {
+        Ok(_) => {
+            if let Err(e) = crate::chat::retell(state, message).await {
+                tracing::warn!("Could not tell how the update goes: {e}");
+            }
+        }
+        Err(e) => tracing::warn!("Could not change the update's notice: {e}"),
+    }
+}
+
+/// Says something in a conversation as `by`, among its messages: how an update an earlier version started went.
+async fn say(state: &AppState, channel: Id, by: Id, body: &str) {
     let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, channel).await else { return };
     match crate::chat::insert_record(&state.db, channel.id, by, body, None).await {
         Ok(id) => {
             if let Err(e) = crate::chat::announce(state, &channel, id).await {
-                tracing::warn!("Could not tell #{} about the deploy: {e}", channel.name);
+                tracing::warn!("Could not tell #{} about the update: {e}", channel.name);
             }
         }
-        Err(e) => tracing::warn!("Could not say in #{} how the deploy went: {e}", channel.name),
+        Err(e) => tracing::warn!("Could not say in #{} how the update went: {e}", channel.name),
     }
 }
 
-/// ", asked by Ada", when the agent deploys for someone.
+/// ", asked by Ada", when the agent updates for someone.
 fn asked_by(asker: Option<&User>) -> String {
     asker.map(|asker| format!(", asked by {}", asker.display_name)).unwrap_or_default()
 }
 
-/// Starts a deploy of the source's branch, by `who` (for `asker`, when the agent deploys): answers the commit it
-/// deploys, and goes on in the background. Who may deploy is checked before.
-pub async fn start(state: &AppState, who: &User, asker: Option<&User>) -> ApiResult<String> {
+/// Starts an update to `target`, by `who` (for `asker`, when the agent updates): answers the commit it brings, and goes
+/// on in the background. Who may update is checked before.
+pub async fn start(state: &AppState, who: &User, asker: Option<&User>, target: Target) -> ApiResult<String> {
     let Ok(running) = RUNNING.clone().try_lock_owned() else {
-        return Err(ApiError::Conflict("A deploy is under way already.".into()));
+        return Err(ApiError::Conflict("An update is under way already.".into()));
     };
-    let ready = ready(state).await?;
+    let ready = ready(state, target).await?;
     let started_at = now();
-    let commit = ready.commit.clone();
+    let commit = ready.target.commit.clone();
+    let version = named(Some(&ready.target.followed), &commit);
     step(&commit, "Getting the source", started_at);
-    tracing::info!("{} deploys {commit} from #{}", who.username, ready.channel.name);
-    say(state, Some(ready.channel.id), who.id, &format!("Deploying {}{}…", short(&commit), asked_by(asker))).await;
-    let (state, who, asker) = (state.clone(), who.clone(), asker.map(|a| a.id));
+    tracing::info!("{} updates Polybius to {version}, from {}", who.username, ready.target.source);
+    let doing = format!("Updating to {version}{}", asked_by(asker));
+    let notice = announce(state, who.id, &format!("{doing}…")).await;
+    let (state, who, asker, answer) = (state.clone(), who.clone(), asker.map(|a| a.id), commit.clone());
     tokio::spawn(async move {
         let _running = running;
-        let (channel, commit) = (ready.channel.id, ready.commit.clone());
-        // (A deploy that works never comes back here: the server restarts into its new version.)
-        if let Err(problem) = run(&state, &who, asker, ready, started_at).await {
+        // (An update that works never comes back here: the server restarts into its new version.)
+        if let Err(problem) = run(&state, &who, asker, ready, started_at, notice, doing).await {
             let log = log_of(&state.data);
-            note(&log, &format!("The deploy failed: {problem}."));
-            tracing::warn!("The deploy of {commit} failed: {problem}");
-            set_phase(DeployState::Failed {
+            note(&log, &format!("The update failed: {problem}."));
+            tracing::warn!("The update to {version} failed: {problem}");
+            set_phase(UpdateState::Failed {
                 commit: Some(commit.clone()),
                 problem: problem.clone(),
                 log: tail(&log),
                 at: now(),
             });
-            say(&state, Some(channel), who.id, &format!("The deploy of {} failed: {problem}.", short(&commit))).await;
+            tell(&state, notice, &format!("The update to {version} failed: {problem}.")).await;
         }
     });
-    Ok(commit)
+    Ok(answer)
 }
 
 /// Builds, tries, backs up, installs and restarts. Answers only if something failed (what is installed is then as it
 /// was).
-async fn run(state: &AppState, who: &User, asker: Option<Id>, ready: Ready, started_at: i64) -> Result<(), String> {
+async fn run(
+    state: &AppState,
+    who: &User,
+    asker: Option<Id>,
+    ready: Ready,
+    started_at: i64,
+    notice: Option<Notice>,
+    doing: String,
+) -> Result<(), String> {
     let log = log_of(&state.data);
-    let commit = ready.commit.as_str();
+    let target = &ready.target;
+    let commit = target.commit.as_str();
     std::fs::write(
         &log,
         format!(
-            "Deploying {commit}, the branch {} of #{}, asked by {} in {}.\n",
-            ready.branch,
-            ready.channel.name,
+            "Updating to {commit}, {} of {}, asked by {} in {}.\n",
+            target.followed,
+            target.source,
             who.username,
             ready.build.display()
         ),
@@ -537,14 +661,17 @@ async fn run(state: &AppState, who: &User, asker: Option<Id>, ready: Ready, star
     let record = Record {
         previous: COMMIT.map(str::to_owned),
         restart: Some(Restart {
-            why: Why::Deploy,
+            why: Why::Update,
             commit: Some(commit.to_owned()),
+            followed: Some(target.followed.clone()),
             failed: None,
-            channel: Some(ready.channel.id),
+            channel: None,
             by: who.id,
             starts: 0,
             asked_by: asker,
+            notice: notice.map(|n| n.message),
         }),
+        last: read_record(&state.data).last,
     };
     note(&log, "Ready to install: it goes in place at the restart, once the agent is done.");
     step(commit, "Restarting", started_at);
@@ -560,29 +687,28 @@ async fn run(state: &AppState, who: &User, asker: Option<Id>, ready: Ready, star
         installed = Some(done);
         Ok(())
     };
-    let problem = restart(state, Some(ready.channel.id), who.id, "Deploy", swap).await;
+    let problem = restart(state, notice, doing, "An update", swap).await;
     // Still here: the new version could not be put in place or started, and the one that runs stays.
     let Some(installed) = installed else { return Err(problem) };
     installed.undo();
-    let _ = write_record(&state.data, &before);
+    let _ = write_record(&state.data, &Record { last: read_record(&state.data).last, ..before });
     Err(format!("the server could not restart into it ({problem})"))
 }
 
-/// Checks the source's commit out in the build folder (made the first time, then kept: the build there is incremental),
-/// leaving what git ignores (the build's own files) where it is.
+/// Fetches what is followed from the source into the build folder (made the first time, then kept: the build there is
+/// incremental) and checks its commit out, leaving what git ignores (the build's own files) where it is.
 async fn check_out(state: &AppState, ready: &Ready, log: &Path) -> Result<(), String> {
     let build = &ready.build;
-    let mark = build.join(".git").join(MARK);
-    if !mark.is_file() {
-        std::fs::create_dir_all(build).map_err(|e| format!("{} could not be made: {e}", build.display()))?;
-        git(state, build, &["init", "--quiet", "--initial-branch=build"], log).await?;
-        std::fs::write(&mark, "This folder is where Polybius builds itself to deploy: it changes it as it needs.\n")
-            .map_err(|e| format!("{} could not be marked: {e}", build.display()))?;
-    }
-    let repo = ready.repo.to_string_lossy();
-    let spec = format!("+refs/heads/{0}:refs/remotes/source/{0}", ready.branch);
-    git(state, build, &["fetch", "--quiet", "--no-tags", "--force", &repo, &spec], log).await?;
-    git(state, build, &["checkout", "--quiet", "--force", "--detach", &ready.commit], log).await?;
+    let target = &ready.target;
+    let _folder = FOLDER.lock().await;
+    prepare_build_folder(state, build, Some(log)).await?;
+    let spec = format!("+{}:{}", target.reference, fetched_as(&target.followed));
+    let mut fetch = state.git.command();
+    fetch.arg("-C").arg(build).args(["fetch", "--quiet", "--no-tags", "--force", &target.source, &spec]);
+    crate::updates::remote_env(&mut fetch);
+    logged(&mut fetch, log)?;
+    finish(fetch, SOURCE_TIME, "git fetch").await?;
+    git(state, build, &["checkout", "--quiet", "--force", "--detach", &target.commit], log).await?;
     git(state, build, &["clean", "-ffdq"], log).await
 }
 
@@ -631,8 +757,10 @@ async fn build(ready: &Ready, dir: &Path, args: &[&str], log: &Path) -> Result<(
         .env("CARGO_TERM_COLOR", "never")
         // (Trunk reads it as a flag: true or false.)
         .env("NO_COLOR", "true")
-        // (What `polybius version` says it was built from.)
-        .env("POLYBIUS_COMMIT", &ready.commit)
+        // (What `polybius version` says it was built from, and the Updates section.)
+        .env("POLYBIUS_COMMIT", &ready.target.commit)
+        .env("POLYBIUS_REF", &ready.target.followed)
+        .env("POLYBIUS_BUILT_AT", now().to_string())
         .stdin(Stdio::null())
         .kill_on_drop(true)
         .process_group(0);
@@ -689,12 +817,12 @@ async fn try_binary(binary: &Path) -> Result<String, String> {
 
 /// Backs the workspace up before the new version migrates its database: a whole backup where backups go, if they go
 /// somewhere; else (or if it fails) a copy of the database's files in `backups/` of the workspace's folder, as the
-/// deploy script did, the last few kept.
+/// deploy script of old did, the last few kept.
 async fn back_up(state: &AppState) -> Result<String, String> {
     if let Ok(Some(folder)) = crate::backups::folder(state).await {
         match crate::backups::make(state, &folder).await {
             Ok(backup) => return Ok(format!("Backed up the workspace into {}.", folder.join(&backup.name).display())),
-            Err(e) => tracing::warn!("The deploy's backup could not be made ({e}): the database is copied instead."),
+            Err(e) => tracing::warn!("The update's backup could not be made ({e}): the database is copied instead."),
         }
     }
     let copies = state.data.join("backups");
@@ -855,17 +983,17 @@ fn stage(binary: &Path, site: &Path, exe: &Path, web: &Path, commit: &str) -> st
 
 /// Restarts the server: once the agent is at a safe point (see the top), `swap` puts the new version in place, and,
 /// the drafts committed and nothing being written, the process is replaced by the program now in place, with the same
-/// arguments and environment. The conversation `channel` hears once, as `by`, that the restart (`what`: "Deploy" or
-/// "Rollback") waits for the agent. Answers only if it could not (what `swap` answered, if it failed).
+/// arguments and environment. The notice (saying `doing`) says once that the restart waits for the agent, who is told
+/// that `what` ("An update", "A rollback") waits. Answers only if it could not (what `swap` answered, if it failed).
 async fn restart(
     state: &AppState,
-    channel: Option<Id>,
-    by: Id,
-    what: &'static str,
+    notice: Option<Notice>,
+    doing: String,
+    what: &str,
     swap: impl FnOnce() -> Result<(), String>,
 ) -> String {
-    let wait = agent_wait(&what.to_lowercase());
-    restart_with(state, &wait, watcher(state, channel, by, what), swap, replace_process).await
+    let wait = agent_wait(what);
+    restart_with(state, &wait, watcher(state, notice, doing), swap, replace_process).await
 }
 
 /// `restart`, waiting for the agent as `wait` says (`told` hears how it goes), putting the new version in place with
@@ -914,11 +1042,21 @@ fn replace_process() -> std::io::Error {
     std::process::Command::new(exe).args(std::env::args_os().skip(1)).exec()
 }
 
+/// Whether there is a version kept beside the running one, to roll back to.
+pub(crate) fn can_roll_back() -> bool {
+    exe().is_some_and(|exe| beside(&exe, ".old").is_file())
+}
+
+/// The commit a rollback would put back, if known.
+pub(crate) fn previous(data: &Path) -> Option<String> {
+    read_record(data).previous.filter(|_| can_roll_back())
+}
+
 /// Rolls back to the version kept beside the running one, asked by `who`: tries it, and restarts into it (in the
 /// background), swapping it in with its web client at the restart. Answers the commit it puts back, if known.
 pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>> {
     let Ok(running) = RUNNING.clone().try_lock_owned() else {
-        return Err(ApiError::Conflict("A deploy is under way: roll back once it is done.".into()));
+        return Err(ApiError::Conflict("An update is under way: roll back once it is done.".into()));
     };
     let exe = exe().ok_or_else(|| ApiError::BadRequest("The server cannot tell where its own binary is.".into()))?;
     let old = beside(&exe, ".old");
@@ -928,15 +1066,14 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>
     let printed = try_binary(&old).await.map_err(|e| ApiError::BadRequest(format!("The earlier version cannot run: {e}.")))?;
     let before = read_record(&state.data);
     let back = commit_in(&printed).or_else(|| before.previous.clone());
-    let channel = source(state).await?.map(|c| c.id);
-    let said = match &back {
-        Some(commit) => format!("Rolling back to {}…", short(commit)),
-        None => "Rolling back to the version before…".to_owned(),
+    let doing = match &back {
+        Some(commit) => format!("Rolling back to {}", short(commit)),
+        None => "Rolling back to the version before".to_owned(),
     };
-    say(state, channel, who.id, &said).await;
+    let notice = announce(state, who.id, &format!("{doing}…")).await;
     tracing::info!("{} rolls back to {}", who.username, back.as_deref().unwrap_or("the version before"));
     let started_at = now();
-    set_phase(DeployState::Running { commit: back.clone(), step: "Rolling back".into(), started_at });
+    set_phase(UpdateState::Running { commit: back.clone(), step: "Rolling back".into(), started_at });
     let (state, who, commit) = (state.clone(), who.clone(), back.clone());
     tokio::spawn(async move {
         let _running = running;
@@ -946,12 +1083,15 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>
             restart: Some(Restart {
                 why: Why::Rollback,
                 commit: commit.clone(),
+                followed: None,
                 failed: None,
-                channel,
+                channel: None,
                 by: who.id,
                 starts: 0,
                 asked_by: None,
+                notice: notice.map(|n| n.message),
             }),
+            last: read_record(&state.data).last,
         };
         // (Whether the web client was exchanged too: a version installed by hand may have none kept.)
         let mut swapped: Option<bool> = None;
@@ -973,7 +1113,7 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>
             swapped = Some(with_web);
             Ok(())
         };
-        let problem = restart(&state, channel, who.id, "Rollback", swap).await;
+        let problem = restart(&state, notice, doing, "A rollback", swap).await;
         let problem = match swapped {
             Some(with_web) => {
                 // Still here: what ran stays.
@@ -982,32 +1122,32 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>
                     let _ = exchange(&web);
                     freshen(&web);
                 }
-                let _ = write_record(&state.data, &before);
+                let _ = write_record(&state.data, &Record { last: read_record(&state.data).last, ..before });
                 format!("the server could not restart into it ({problem})")
             }
             None => problem,
         };
         tracing::warn!("The rollback failed: {problem}");
-        set_phase(DeployState::Failed { commit, problem: problem.clone(), log: String::new(), at: now() });
-        say(&state, channel, who.id, &format!("The rollback failed: {problem}.")).await;
+        set_phase(UpdateState::Failed { commit, problem: problem.clone(), log: String::new(), at: now() });
+        tell(&state, notice, &format!("The rollback failed: {problem}.")).await;
     });
     Ok(back)
 }
 
 /// Called as the server starts, before it opens the workspace: remembers where its binary is, and counts the starts of
-/// a version a deploy just installed. When that version started once already without serving (it failed, and systemd
+/// a version an update just installed. When that version started once already without serving (it failed, and systemd
 /// started it again), the version before is put back and the server restarts into it.
 pub fn recover(data: &Path) {
     let Some(exe) = exe() else { return };
     let mut record = read_record(data);
     let Some(restart) = record.restart.as_mut() else { return };
     restart.starts += 1;
-    let failed = restart.why == Why::Deploy && restart.starts > 1 && beside(&exe, ".old").is_file();
+    let failed = restart.why == Why::Update && restart.starts > 1 && beside(&exe, ".old").is_file();
     if !failed {
         let _ = write_record(data, &record);
         return;
     }
-    tracing::error!("The version just deployed did not start: putting the one before back.");
+    tracing::error!("The version just installed did not start: putting the one before back.");
     if let Err(e) = exchange(&exe) {
         tracing::error!("The version before could not be put back: {e}");
         return;
@@ -1019,294 +1159,86 @@ pub fn recover(data: &Path) {
             Err(e) => tracing::error!("The web client before could not be put back: {e}"),
         }
     }
-    let (channel, by, failed) = (restart.channel, restart.by, restart.commit.clone());
     let recovered = Record {
-        previous: failed.clone(),
+        previous: restart.commit.clone(),
         restart: Some(Restart {
             why: Why::Recovery,
             commit: record.previous.clone(),
-            failed,
-            channel,
-            by,
+            followed: restart.followed.clone(),
+            failed: restart.commit.clone(),
+            channel: restart.channel,
+            by: restart.by,
             starts: 0,
             asked_by: None,
+            notice: restart.notice,
         }),
+        last: record.last.clone(),
     };
     let _ = write_record(data, &recovered);
     let error = replace_process();
     tracing::error!("Could not restart into the version before: {error}");
 }
 
-/// Called once the server serves: says in the source's channel what the restart brought, if a deploy or a rollback
-/// asked for it.
+/// What a restart brought, in words: "Updated to v1 · abc1234", "Rolled back to abc1234"…
+fn outcome(restart: &Restart) -> String {
+    let followed = restart.followed.as_deref();
+    match restart.why {
+        Why::Update => match &restart.commit {
+            Some(commit) => format!("Updated to {}", named(followed, commit)),
+            None => "Updated to the new version".to_owned(),
+        },
+        Why::Rollback => match &restart.commit {
+            Some(commit) => format!("Rolled back to {}", short(commit)),
+            None => "Rolled back to the version before".to_owned(),
+        },
+        Why::Recovery => format!(
+            "{} did not start, so the version before{} is back",
+            restart
+                .failed
+                .as_deref()
+                .map_or_else(|| "The version just installed".to_owned(), |c| format!("The update to {}", named(followed, c))),
+            restart.commit.as_deref().map(|c| format!(" ({})", short(c))).unwrap_or_default()
+        ),
+    }
+}
+
+/// Called once the server serves: says what the restart brought, if an update or a rollback asked for it, changing its
+/// notice in place (or, for an update an earlier version started, in a message of its own where it told it began).
 pub fn started(state: &AppState) {
     let mut record = read_record(&state.data);
     let Some(restart) = record.restart.take() else { return };
     if let Err(e) = write_record(&state.data, &record) {
         tracing::warn!("Could not note that the restart is done: {e}");
     }
-    let named = |commit: &Option<String>| commit.as_deref().map(short);
-    let body = match restart.why {
-        Why::Deploy => format!("Deployed {}", named(&restart.commit).unwrap_or_else(|| "the new version".into())),
-        Why::Rollback => match named(&restart.commit) {
-            Some(commit) => format!("Rolled back to {commit}"),
-            None => "Rolled back to the version before".to_owned(),
-        },
-        Why::Recovery => format!(
-            "{} did not start, so the version before{} is back",
-            named(&restart.failed).map_or_else(|| "The version just deployed".to_owned(), |c| format!("The deploy of {c}")),
-            named(&restart.commit).map(|c| format!(" ({c})")).unwrap_or_default()
-        ),
-    };
+    let body = outcome(&restart);
     tracing::info!("{body}");
     let state = state.clone();
     tokio::spawn(async move {
-        // (For whom the agent deployed, by their name now.)
+        // (For whom the agent updated, by their name now.)
         let asker = match restart.asked_by {
             Some(id) => crate::auth::user_by_id(&state.db, id).await.ok().flatten(),
             None => None,
         };
         let body = format!("{body}{}", asked_by(asker.as_ref()));
-        say(&state, restart.channel, restart.by, &body).await;
-    });
-}
-
-/// A commit of the source, with its message's first line (empty if the repository does not have it).
-async fn describe(state: &AppState, repo: &Path, id: &str) -> DeployCommit {
-    let ran = state.git.run(repo, &["log", "-1", "--format=%s", "--end-of-options", id], None, 4096).await;
-    let summary = ran.ok().filter(|r| r.ok).map(|r| r.text().trim().to_owned()).unwrap_or_default();
-    DeployCommit { id: id.to_owned(), summary }
-}
-
-/// How many commits `tip` has that `base` does not (none if the repository cannot tell).
-async fn ahead(state: &AppState, repo: &Path, base: &str, tip: &str) -> Option<i64> {
-    let range = format!("{base}..{tip}");
-    let ran = state.git.run(repo, &["rev-list", "--count", "--end-of-options", &range], None, 64).await.ok()?;
-    if !ran.ok {
-        return None;
-    }
-    ran.text().trim().parse().ok()
-}
-
-/// The deployment, as an admin sees it.
-pub async fn overview(state: &AppState) -> ApiResult<Deployment> {
-    let channel = source(state).await?;
-    let branch = branch(state).await?;
-    let repo = channel.as_ref().map(|c| state.git.path_of(c.id));
-    let deployed = match (COMMIT, &repo) {
-        (Some(id), Some(repo)) => Some(describe(state, repo, id).await),
-        (Some(id), None) => Some(DeployCommit { id: id.to_owned(), summary: String::new() }),
-        (None, _) => None,
-    };
-    let tip = match &repo {
-        Some(repo) => state.git.branch(repo, &branch).await.ok(),
-        None => None,
-    };
-    let (waiting, ahead) = match (&tip, &repo) {
-        (Some(tip), Some(repo)) if Some(tip.as_str()) != COMMIT => {
-            let count = match COMMIT {
-                Some(running) => ahead(state, repo, running, tip).await,
-                None => None,
-            };
-            (Some(describe(state, repo, tip).await), count)
-        }
-        _ => (None, None),
-    };
-    let problem = match ready(state).await {
-        Ok(_) => None,
-        Err(ApiError::BadRequest(problem)) => Some(problem),
-        Err(e) => return Err(e),
-    };
-    let can_roll_back = exe().is_some_and(|exe| beside(&exe, ".old").is_file());
-    let previous = read_record(&state.data).previous.filter(|_| can_roll_back);
-    Ok(Deployment {
-        channel: channel.as_ref().map(|c| c.id),
-        channel_name: channel.map(|c| c.name),
-        branch,
-        deployed,
-        waiting,
-        ahead,
-        state: phase(),
-        previous,
-        can_roll_back,
-        problem,
-    })
-}
-
-/// Chooses the source's channel and its branch, each if given (an empty branch: back to `dev`).
-pub async fn choose(state: &AppState, channel: Option<Id>, branch: Option<&str>) -> ApiResult<()> {
-    if let Some(id) = channel {
-        let found = crate::chat::channel_by_id(&state.db, id).await?.filter(|c| c.kind == ChannelKind::Channel);
-        if found.is_none() {
-            return Err(ApiError::NotFound("There is no such channel.".into()));
-        }
-        set_setting(&state.db, "deploy_channel", Some(&id.to_string())).await?;
-    }
-    if let Some(branch) = branch.map(str::trim) {
-        if branch.is_empty() {
-            set_setting(&state.db, "deploy_branch", None).await?;
-        } else if state.git.valid_branch(branch).await {
-            set_setting(&state.db, "deploy_branch", Some(branch)).await?;
-        } else {
-            return Err(ApiError::BadRequest(format!("{branch} is not a branch's name.")));
-        }
-    }
-    Ok(())
-}
-
-/// The deployment in words, for the command line.
-pub async fn described(state: &AppState) -> ApiResult<String> {
-    let d = overview(state).await?;
-    let about =
-        |c: &DeployCommit| if c.summary.is_empty() { short(&c.id) } else { format!("{} ({})", short(&c.id), c.summary) };
-    let mut lines = vec![match &d.channel_name {
-        Some(name) => format!("Polybius deploys from #{name}, its branch {}.", d.branch),
-        None => "No channel is Polybius's source: choose one with `polybius deploy channel NAME`.".to_owned(),
-    }];
-    lines.push(match &d.deployed {
-        Some(commit) => format!("Running {}.", about(commit)),
-        None => "The version running was not deployed from Polybius.".to_owned(),
-    });
-    match (&d.waiting, d.ahead) {
-        (Some(commit), Some(n)) => {
-            lines.push(format!(
-                "Waiting on {}: {}, {n} commit{} ahead.",
-                d.branch,
-                about(commit),
-                if n == 1 { "" } else { "s" }
-            ));
-        }
-        (Some(commit), None) => lines.push(format!("On {}: {}.", d.branch, about(commit))),
-        (None, _) if d.deployed.is_some() => lines.push(format!("Nothing new on {}.", d.branch)),
-        (None, _) => {}
-    }
-    match &d.state {
-        DeployState::Idle => {
-            if let Some(problem) = &d.problem {
-                lines.push(format!("It cannot deploy: {problem}"));
+        match (restart.notice, restart.channel) {
+            (Some(message), _) => tell(&state, Some(Notice { message }), &body).await,
+            (None, Some(channel)) => {
+                remember(&state.data, &body);
+                say(&state, channel, restart.by, &body).await;
             }
+            (None, None) => remember(&state.data, &body),
         }
-        DeployState::Running { commit, step, started_at } => {
-            let minutes = (now() - started_at).max(0) / 60_000;
-            let what = commit.as_deref().map(short).unwrap_or_default();
-            lines.push(format!("Deploying {what}: {}, for {minutes} min so far.", step.to_lowercase()));
-        }
-        DeployState::Failed { commit, problem, log, .. } => {
-            let what = commit.as_deref().map(short).unwrap_or_default();
-            lines.push(format!("The last attempt ({what}) failed: {problem}."));
-            if !log.is_empty() {
-                lines.push(log.clone());
-            }
-        }
-    }
-    if d.can_roll_back {
-        lines.push(match &d.previous {
-            Some(commit) => format!("A rollback puts {} back.", short(commit)),
-            None => "A rollback puts the version before back.".to_owned(),
-        });
-    }
-    let users = crate::auth::all_users(&state.db).await?;
-    let granted: Vec<String> =
-        users.iter().filter(|u| u.may_deploy && !u.is_admin).map(|u| format!("@{}", u.username)).collect();
-    lines.push(if granted.is_empty() {
-        "Only the admin deploys (`polybius deploy allow USERNAME` lets someone).".to_owned()
-    } else {
-        format!("The admin deploys, and so may {}.", granted.join(", "))
     });
-    lines.push(format!("The log: {}", log_of(&state.data).display()));
-    Ok(lines.join("\n"))
-}
-
-/// Whether a party may deploy Polybius (and roll it back): the admin always, anyone else once the admin lets them.
-pub fn may_deploy(user: &User) -> bool {
-    user.is_admin || user.may_deploy
-}
-
-fn deployers_only(me: &User) -> ApiResult<()> {
-    if may_deploy(me) {
-        Ok(())
-    } else {
-        Err(ApiError::Forbidden("Only the admin, and those the admin lets, deploy Polybius.".into()))
-    }
-}
-
-/// Lets a party (a member or an agent) deploy Polybius, or no longer: the admin's to decide, and the admin always may.
-/// Answers the party as it is now, and tells everyone.
-pub async fn grant(state: &AppState, user_id: Id, on: bool) -> ApiResult<User> {
-    let user = crate::auth::user_by_id(&state.db, user_id)
-        .await?
-        .ok_or_else(|| ApiError::NotFound("There is no such party.".into()))?;
-    if user.is_admin {
-        return Err(ApiError::BadRequest("The admin always may deploy.".into()));
-    }
-    state.db.conn().await.execute("UPDATE users SET may_deploy = ?1 WHERE id = ?2", (on, user_id)).await?;
-    let user = crate::auth::user_by_id(&state.db, user_id).await?.ok_or(ApiError::Internal)?;
-    tracing::info!("@{} {} deploy Polybius", user.username, if on { "may now" } else { "may no longer" });
-    state.live.send_all(Event::UserUpdated(user.clone()));
-    Ok(user)
-}
-
-/// `PUT /api/deploy/grants/{id}`: lets a party deploy, or no longer (the admin only).
-pub async fn set_grant(
-    State(state): State<AppState>,
-    CurrentUser(me): CurrentUser,
-    UrlPath(id): UrlPath<Id>,
-    Json(form): Json<DeployGrant>,
-) -> ApiResult<Json<User>> {
-    if !me.is_admin {
-        return Err(ApiError::Forbidden("Only the admin decides who may deploy Polybius.".into()));
-    }
-    to_completion(async move { Ok(Json(grant(&state, id, form.may_deploy).await?)) }).await
-}
-
-/// `GET /api/deploy`: the deployment (those who may deploy).
-pub async fn view(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Deployment>> {
-    deployers_only(&me)?;
-    Ok(Json(overview(&state).await?))
-}
-
-/// `PUT /api/deploy`: chooses the source's channel and branch (those who may deploy).
-pub async fn edit(
-    State(state): State<AppState>,
-    CurrentUser(me): CurrentUser,
-    Json(form): Json<EditDeployment>,
-) -> ApiResult<Json<Deployment>> {
-    deployers_only(&me)?;
-    to_completion(async move {
-        choose(&state, form.channel, form.branch.as_deref()).await?;
-        Ok(Json(overview(&state).await?))
-    })
-    .await
-}
-
-/// `POST /api/deploy`: deploys the source's branch (those who may deploy); it goes on in the background.
-pub async fn deploy_now(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Deployment>> {
-    deployers_only(&me)?;
-    to_completion(async move {
-        start(&state, &me, None).await?;
-        Ok(Json(overview(&state).await?))
-    })
-    .await
-}
-
-/// `POST /api/deploy/rollback`: puts the version before back (those who may deploy); it goes on in the background.
-pub async fn rollback(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Deployment>> {
-    deployers_only(&me)?;
-    to_completion(async move {
-        roll_back(&state, &me).await?;
-        Ok(Json(overview(&state).await?))
-    })
-    .await
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
 
-    /// The tests that start a deploy take turns: there is one deploy at a time.
-    pub(crate) async fn one_deploy_at_a_time() -> tokio::sync::MutexGuard<'static, ()> {
-        static DEPLOYS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-        DEPLOYS.lock().await
+    /// The tests that start an update take turns: there is one update at a time.
+    pub(crate) async fn one_update_at_a_time() -> tokio::sync::MutexGuard<'static, ()> {
+        static UPDATES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        UPDATES.lock().await
     }
 
     /// A workspace of its own: Ada (the admin), Bo and Cy (members) and Claude (the agent).
@@ -1331,76 +1263,8 @@ pub(crate) mod tests {
     }
 
     /// A party as the server reads them for a request.
-    async fn as_now(state: &AppState, user: &User) -> CurrentUser {
+    pub(crate) async fn as_now(state: &AppState, user: &User) -> CurrentUser {
         CurrentUser(crate::auth::user_by_id(&state.db, user.id).await.unwrap().unwrap())
-    }
-
-    #[tokio::test]
-    async fn only_the_admin_decides_who_may_deploy() {
-        let (state, data, users) = people("grants").await;
-        let (ada, bo, cy, claude) = (&users[0], &users[1], &users[2], &users[3]);
-        assert!(ada.may_deploy && !bo.may_deploy && !cy.may_deploy && !claude.may_deploy);
-        let form = |on| Json(DeployGrant { may_deploy: on });
-        // Not a member, even one who may deploy.
-        let refused = set_grant(State(state.clone()), as_now(&state, bo).await, UrlPath(cy.id), form(true)).await;
-        assert!(matches!(refused, Err(ApiError::Forbidden(_))));
-        let mut heard = state.live.listen();
-        let Json(granted) =
-            set_grant(State(state.clone()), as_now(&state, ada).await, UrlPath(bo.id), form(true)).await.unwrap();
-        assert!(granted.may_deploy);
-        assert!(heard.drain().iter().any(|(to, e)| to.is_none() && *e == Event::UserUpdated(granted.clone())));
-        let refused = set_grant(State(state.clone()), as_now(&state, bo).await, UrlPath(cy.id), form(true)).await;
-        assert!(matches!(refused, Err(ApiError::Forbidden(_))));
-        assert!(!as_now(&state, cy).await.0.may_deploy);
-        // The agent too; the admin always may; no one else.
-        grant(&state, claude.id, true).await.unwrap();
-        assert!(as_now(&state, claude).await.0.may_deploy);
-        assert!(matches!(grant(&state, ada.id, false).await, Err(ApiError::BadRequest(_))));
-        assert!(matches!(grant(&state, 99, true).await, Err(ApiError::NotFound(_))));
-        // Taken back.
-        let Json(taken) =
-            set_grant(State(state.clone()), as_now(&state, ada).await, UrlPath(bo.id), form(false)).await.unwrap();
-        assert!(!taken.may_deploy);
-        assert!(!as_now(&state, bo).await.0.may_deploy);
-        drop(state);
-        let _ = std::fs::remove_dir_all(&data);
-    }
-
-    #[tokio::test]
-    async fn the_admin_and_those_let_deploy() {
-        let _one = one_deploy_at_a_time().await;
-        let (state, data, users) = people("checks").await;
-        let (ada, bo, cy) = (&users[0], &users[1], &users[2]);
-        grant(&state, bo.id, true).await.unwrap();
-        let forbidden = |r: &ApiResult<Json<Deployment>>| matches!(r, Err(ApiError::Forbidden(_)));
-        // The admin, and Bo (let): each reaches the deploy, which stops at what is missing here (its source).
-        for who in [ada, bo] {
-            assert!(view(State(state.clone()), as_now(&state, who).await).await.is_ok());
-            let deployed = deploy_now(State(state.clone()), as_now(&state, who).await).await;
-            assert!(
-                matches!(&deployed, Err(ApiError::BadRequest(said)) if said.starts_with("Choose the channel")),
-                "{:?}",
-                deployed.err()
-            );
-            let rolled = rollback(State(state.clone()), as_now(&state, who).await).await;
-            assert!(matches!(rolled, Err(ApiError::BadRequest(_))));
-            let branch = EditDeployment { channel: None, branch: Some("main".into()) };
-            let Json(chosen) = edit(State(state.clone()), as_now(&state, who).await, Json(branch)).await.unwrap();
-            assert_eq!(chosen.branch, "main");
-        }
-        // Cy (not let): nothing.
-        assert!(forbidden(&view(State(state.clone()), as_now(&state, cy).await).await));
-        assert!(forbidden(&deploy_now(State(state.clone()), as_now(&state, cy).await).await));
-        assert!(forbidden(&rollback(State(state.clone()), as_now(&state, cy).await).await));
-        let branch = EditDeployment { channel: None, branch: Some("dev".into()) };
-        assert!(forbidden(&edit(State(state.clone()), as_now(&state, cy).await, Json(branch)).await));
-        // Who may deploy is said in the deployment's words.
-        assert!(described(&state).await.unwrap().contains("The admin deploys, and so may @bo."));
-        grant(&state, bo.id, false).await.unwrap();
-        assert!(forbidden(&deploy_now(State(state.clone()), as_now(&state, bo).await).await));
-        assert!(described(&state).await.unwrap().contains("Only the admin deploys"));
-        drop(state);
-        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[tokio::test]
@@ -1409,7 +1273,8 @@ pub(crate) mod tests {
         // From its own endpoint, and with the workspace a page reads each time its live connection opens.
         let Json(version) = current(as_now(&state, &users[1]).await).await;
         assert_eq!(serde_json::to_value(&version).unwrap(), serde_json::json!({ "commit": "dev" }));
-        let Json(workspace) = crate::chat::workspace(State(state.clone()), as_now(&state, &users[1]).await).await.unwrap();
+        let Json(workspace) =
+            crate::chat::workspace(axum::extract::State(state.clone()), as_now(&state, &users[1]).await).await.unwrap();
         assert_eq!(workspace.version, running());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
@@ -1424,7 +1289,7 @@ pub(crate) mod tests {
             is_admin: true,
             is_agent: false,
             avatar: None,
-            may_deploy: true,
+            may_update: true,
             github_login: None,
             github_id: None,
             bio: String::new(),
@@ -1437,12 +1302,16 @@ pub(crate) mod tests {
     fn versions_name_their_commit() {
         let id = "0123456789abcdef0123456789abcdef01234567";
         assert_eq!(commit_in(&format!("polybius 0.0.0 (commit {id})")), Some(id.to_owned()));
+        assert_eq!(commit_in(&format!("polybius 0.0.0 (commit {id}) from v1")), Some(id.to_owned()));
         assert_eq!(commit_in("polybius 0.0.0"), None);
         assert_eq!(commit_in("polybius 0.0.0 (commit nonsense)"), None);
         assert!(version().starts_with("polybius "));
         // (A test is not built by a deploy.)
         assert_eq!(running(), "dev");
         assert_eq!(short(id), "0123456");
+        assert_eq!(named(Some("v1"), id), "v1 · 0123456");
+        assert_eq!(named(None, id), "0123456");
+        assert_eq!(named(Some(""), id), "0123456");
     }
 
     #[test]
@@ -1601,42 +1470,141 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn the_conversation_hears_once_that_the_deploy_waits() {
+    async fn one_notice_says_how_an_update_goes_changed_in_place() {
         use crate::work::Waiting;
-        let (state, data, users) = people("waits").await;
+        let (state, data, users) = people("notice").await;
+        let ada = users[0].id;
         state
             .db
             .conn()
             .await
-            .execute("INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', 'polybius', 1, 0)", ())
+            .execute("INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', 'news', 1, 0)", ())
             .await
             .unwrap();
         let channel = crate::chat::all_channels(&state.db).await.unwrap()[0].id;
-        let mut told = watcher(&state, Some(channel), users[0].id, "Deploy");
-        for stage in [Waiting::Working(2), Waiting::Working(1), Waiting::Working(3), Waiting::LastCall(1), Waiting::Closing] {
-            told(stage);
-        }
         let said = || async {
             let conn = state.db.conn().await;
-            let mut rows = conn.query("SELECT body FROM messages WHERE channel_id = ?1", [channel]).await.unwrap();
+            let mut rows = conn.query("SELECT body FROM messages WHERE channel_id = ?1 ORDER BY id", [channel]).await.unwrap();
             let mut said = Vec::new();
             while let Some(row) = rows.next().await.unwrap() {
                 said.push(row.get::<String>(0).unwrap());
             }
             said
         };
-        let mut heard = Vec::new();
-        for _ in 0..50 {
-            heard = said().await;
-            if !heard.is_empty() {
+        let until = |wanted: Vec<&'static str>| {
+            let said = &said;
+            async move {
+                for _ in 0..100 {
+                    if said().await == wanted {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                assert_eq!(said().await, wanted);
+            }
+        };
+        // Announced nowhere (the default): nothing is posted, but the Updates section knows.
+        assert!(announce(&state, ada, "Rolling back to the version before…").await.is_none());
+        assert_eq!(last_notice(&data).unwrap().text, "Rolling back to the version before…");
+        assert!(said().await.is_empty());
+        // Announced in #news: one notice, which says once that the update waits for the agent.
+        crate::db::set_setting(&state.db, "update_announce", Some(&channel.to_string())).await.unwrap();
+        let id = "0123456789abcdef0123456789abcdef01234567";
+        let notice = announce(&state, ada, "Updating to v1 · 0123456…").await;
+        assert!(notice.is_some());
+        until(vec!["Updating to v1 · 0123456…"]).await;
+        let mut told = watcher(&state, notice, "Updating to v1 · 0123456".into());
+        for stage in [Waiting::Working(2), Waiting::Working(1), Waiting::Working(3), Waiting::LastCall(1), Waiting::Closing] {
+            told(stage);
+        }
+        until(vec!["Updating to v1 · 0123456: waiting for the agent to finish in 2 conversations…"]).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(said().await.len(), 1, "changed once, never posted again");
+        // The new server, once it serves, changes the same notice.
+        let restart = |notice: Option<Id>, channel: Option<Id>, followed: Option<&str>| Restart {
+            why: Why::Update,
+            commit: Some(id.to_owned()),
+            followed: followed.map(str::to_owned),
+            failed: None,
+            channel,
+            by: ada,
+            starts: 1,
+            asked_by: None,
+            notice,
+        };
+        let record = Record { restart: Some(restart(notice.map(|n| n.message), None, Some("v1"))), ..Record::default() };
+        write_record(&data, &record).unwrap();
+        started(&state);
+        until(vec!["Updated to v1 · 0123456"]).await;
+        assert_eq!(last_notice(&data).unwrap().text, "Updated to v1 · 0123456");
+        assert!(read_record(&data).restart.is_none());
+        // An update an earlier version started told its channel, without a notice to change: a message of its own.
+        let earlier = format!(
+            r#"{{"previous": null, "restart": {{"why": "deploy", "commit": "{id}", "channel": {channel}, "by": {ada}, "starts": 0}}}}"#
+        );
+        std::fs::write(data.join(EARLIER_RECORD), earlier).unwrap();
+        let _ = std::fs::remove_file(data.join(RECORD));
+        assert!(read_record(&data).restart.is_some_and(|r| r.why == Why::Update && r.channel == Some(channel)));
+        started(&state);
+        until(vec!["Updated to v1 · 0123456", "Updated to 0123456"]).await;
+        assert!(!data.join(EARLIER_RECORD).exists());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_kept_commit_outside_any_history_is_only_named() {
+        // The commit kept for a rollback, and the one a rollback brings back, may be in no repository any more (a
+        // history rewritten): they are only named, never looked up.
+        let (state, data, users) = people("kept-commit").await;
+        let gone = "89abcdef0123456789abcdef0123456789abcdef";
+        let restart = Restart {
+            why: Why::Rollback,
+            commit: Some(gone.to_owned()),
+            followed: None,
+            failed: None,
+            channel: None,
+            by: users[0].id,
+            starts: 1,
+            asked_by: None,
+            notice: None,
+        };
+        write_record(&data, &Record { previous: Some(gone.to_owned()), restart: Some(restart), last: None }).unwrap();
+        // (No version is kept beside a test's binary: nothing to roll back to, said without a look at any history.)
+        assert_eq!(previous(&data), None);
+        started(&state);
+        for _ in 0..100 {
+            if last_notice(&data).is_some() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(heard, ["Deploy ready: waiting for the agent to finish (2 conversations)…"]);
-        assert_eq!(said().await, heard, "said once, not again");
+        assert_eq!(last_notice(&data).map(|n| n.text).as_deref(), Some("Rolled back to 89abcde"));
+        assert_eq!(read_record(&data).previous.as_deref(), Some(gone));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn restarts_say_what_they_brought() {
+        let (one, two) = ("0123456789abcdef0123456789abcdef01234567", "89abcdef0123456789abcdef0123456789abcdef");
+        let restart = |why, commit: Option<&str>, failed: Option<&str>, followed: Option<&str>| Restart {
+            why,
+            commit: commit.map(str::to_owned),
+            followed: followed.map(str::to_owned),
+            failed: failed.map(str::to_owned),
+            channel: None,
+            by: 1,
+            starts: 0,
+            asked_by: None,
+            notice: None,
+        };
+        assert_eq!(outcome(&restart(Why::Update, Some(one), None, Some("dev"))), "Updated to dev · 0123456");
+        assert_eq!(outcome(&restart(Why::Rollback, Some(one), None, None)), "Rolled back to 0123456");
+        assert_eq!(outcome(&restart(Why::Rollback, None, None, None)), "Rolled back to the version before");
+        assert_eq!(
+            outcome(&restart(Why::Recovery, Some(one), Some(two), Some("v1"))),
+            "The update to v1 · 89abcde did not start, so the version before (0123456) is back"
+        );
     }
 }

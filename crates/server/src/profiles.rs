@@ -342,7 +342,7 @@ mod tests {
             is_admin,
             is_agent: false,
             avatar: None,
-            may_deploy: false,
+            may_update: false,
             github_login: None,
             github_id: None,
             bio: String::new(),

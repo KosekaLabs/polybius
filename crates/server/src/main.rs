@@ -41,6 +41,7 @@ mod screentime;
 mod space;
 mod subagents;
 mod terminal;
+mod updates;
 mod voice;
 mod work;
 
@@ -134,7 +135,7 @@ async fn page_policy(request: axum::extract::Request, next: axum::middleware::Ne
                 "frame-src 'none'; object-src 'none'; img-src 'self' data: blob:; media-src 'self' data: blob:",
             ),
         );
-        // A reload after a deploy must bring the new web client: its page, and every file without a hash in its name,
+        // A reload after an update must bring the new web client: its page, and every file without a hash in its name,
         // are asked again each time (an unchanged one answers 304); those named by their hash never change.
         if !headers.contains_key(header::CACHE_CONTROL) {
             let policy = if hashed && ok { "public, max-age=31536000, immutable" } else { "no-cache" };
@@ -271,9 +272,10 @@ fn api() -> Router<AppState> {
         .route("/pulls/{id}/reviews", post(pulls::review))
         .route("/backups", get(backups::view).put(backups::edit).post(backups::backup_now))
         .route("/address", get(address::view).put(address::edit))
-        .route("/deploy", get(deploy::view).put(deploy::edit).post(deploy::deploy_now))
-        .route("/deploy/rollback", post(deploy::rollback))
-        .route("/deploy/grants/{id}", put(deploy::set_grant))
+        .route("/updates", get(updates::view).put(updates::edit).post(updates::update_now))
+        .route("/updates/check", post(updates::check_now))
+        .route("/updates/rollback", post(updates::rollback))
+        .route("/updates/grants/{id}", put(updates::set_grant))
         .route("/agent", get(agents::view).put(agents::edit))
         .route("/agent/sign-in", post(agents::sign_in).delete(agents::cancel_sign_in))
         .route("/agent/sign-in/code", post(agents::sign_in_code))
@@ -423,7 +425,7 @@ pub async fn open_workspace(data: PathBuf) -> Result<AppState> {
 pub async fn serve(data: PathBuf) -> Result<()> {
     std::fs::create_dir_all(&data).context(format!("Could not create the data folder {}.", data.display()))?;
     let _lock = lock_workspace(&data)?;
-    // (A version just deployed that already failed to start is rolled back here, before it opens the workspace.)
+    // (A version just installed that already failed to start is rolled back here, before it opens the workspace.)
     deploy::recover(&data);
     let state = open_workspace(data.clone()).await?;
     // The invite printed at the last start is withdrawn, and a new one printed while there is no account (those made
@@ -443,6 +445,7 @@ pub async fn serve(data: PathBuf) -> Result<()> {
     presence::start(&state).await;
     screentime::start(&state).await;
     drafts::start(&state).await;
+    updates::start(&state).await;
     cli::listen(state.clone());
     address::ensure_front(&state.db).await;
 

@@ -75,9 +75,9 @@ pub struct User {
     /// The version of their profile picture (shown from `GET /api/users/{id}/avatar?v={version}`), or none.
     #[serde(default)]
     pub avatar: Option<i64>,
-    /// Whether they may deploy Polybius: the admin always, anyone else once the admin lets them.
-    #[serde(default)]
-    pub may_deploy: bool,
+    /// Whether they may update Polybius (and roll it back): the admin always, anyone else once the admin lets them.
+    #[serde(default, alias = "may_deploy")]
+    pub may_update: bool,
     /// The GitHub account they linked, by its login, if they did: their commits, and those made at their request,
     /// show as theirs there.
     #[serde(default)]
@@ -844,13 +844,16 @@ pub struct Workspace {
     /// Whether the person's drafts show live to the others (else they see only that the person is typing).
     #[serde(default = "yes")]
     pub live_drafts: bool,
-    /// The commit the server was built from (`dev` when a deploy did not build it): read each time the live connection
-    /// opens, so a page learns when the server it talks to is a new version.
+    /// The commit the server was built from (`dev` when an update did not build it): read each time the live
+    /// connection opens, so a page learns when the server it talks to is a new version.
     #[serde(default)]
     pub version: String,
+    /// Whether an update of Polybius, or a newer version of it, is out: told only to those who may update.
+    #[serde(default)]
+    pub update_available: bool,
 }
 
-/// What `GET /api/version` answers: the commit the server was built from, `dev` when a deploy did not build it.
+/// What `GET /api/version` answers: the commit the server was built from, `dev` when an update did not build it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Version {
     pub commit: String,
@@ -938,6 +941,11 @@ pub enum Event {
     Read(ReadMark),
     /// A channel was archived, brought back or deleted, so the list of archived channels changed (sent to the admin).
     ArchivedChanged,
+    /// Whether an update of Polybius, or a newer version of it, is out (sent to those who may update, when a check
+    /// finds it changed).
+    UpdateAvailable {
+        available: bool,
+    },
 }
 
 /// What an entry of a conversation's files is, which decides how it opens.
@@ -1582,55 +1590,112 @@ pub struct EditBackups {
     pub keep: Option<i64>,
 }
 
-/// A commit of Polybius's own source, as the deployment shows it: its id and its message's first line (empty when the
-/// source's repository does not have it).
+/// A commit of Polybius's source, as the Updates section shows it: its id, its message's first line, its author and
+/// when it was made (empty, or none, when they are not known yet).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeployCommit {
+pub struct UpdateCommit {
     pub id: String,
+    #[serde(default)]
     pub summary: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub at: Option<Timestamp>,
 }
 
-/// Where a deploy stands: nothing under way, a step of one (with the commit it deploys and when it started), or the
-/// last one failed (why, and the last lines of its log).
+/// Where an update (or a rollback) stands: nothing under way, a step of one (with the commit it brings and when it
+/// started), or the last one failed (why, and the last lines of its log).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
-pub enum DeployState {
+pub enum UpdateState {
     Idle,
     Running { commit: Option<String>, step: String, started_at: Timestamp },
     Failed { commit: Option<String>, problem: String, log: String, at: Timestamp },
 }
 
-/// What `GET /api/deploy` answers (admins only): the channel whose repository is Polybius's source and the branch
-/// deployed from it, the commit running (none if this build was not deployed from the app), the branch's newest commit
-/// when it is not the one running (and how many commits it is ahead), where a deploy stands, the commit a rollback
-/// would put back (if known) and whether there is one to put back, and why a deploy cannot start, if it cannot.
+/// The version running: the commit it was built from, what it followed (a version branch, `dev`, a tag), and when it
+/// was built (else when it was put in place); each none when it is not known (a build made by hand).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunningVersion {
+    pub commit: Option<String>,
+    pub follows: Option<String>,
+    pub built_at: Option<Timestamp>,
+}
+
+/// The last thing said about an update or a rollback ("Updated to v1 · abc1234"), and when.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Deployment {
-    pub channel: Option<Id>,
-    pub channel_name: Option<String>,
-    pub branch: String,
-    pub deployed: Option<DeployCommit>,
-    pub waiting: Option<DeployCommit>,
-    pub ahead: Option<i64>,
-    pub state: DeployState,
+pub struct UpdateNotice {
+    pub text: String,
+    pub at: Timestamp,
+}
+
+/// What `GET /api/updates` answers (the admin, and those the admin lets update): the git source Polybius follows and
+/// what it follows there (a version branch `vN`, `dev`, or a tag `vN-phase.i`), the version running, the newest
+/// commit of what it follows when the last check found it, whether that is an update, the new commits (newest first,
+/// the first few) and how many there are in all, the newer versions out (newer version branches when it follows one,
+/// newer tags when it follows a tag), what can be followed, the last check (when, whether one runs now, why it
+/// failed), where an update stands, the last notice, the channel updates are announced in, why updates are managed
+/// outside Polybius here (a package manager), the commit a rollback would put back and whether there is one, and why
+/// an update cannot start, if it cannot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Updates {
+    pub source: String,
+    pub follows: String,
+    pub running: RunningVersion,
+    pub target: Option<UpdateCommit>,
+    pub available: bool,
+    #[serde(default)]
+    pub commits: Vec<UpdateCommit>,
+    pub count: Option<i64>,
+    /// The commit the running version was built from is not in the history of what is followed (that history was
+    /// rewritten, say): no commits are listed, and an update installs what is followed.
+    #[serde(default)]
+    pub outside_history: bool,
+    /// What is followed is in the running version's history, older than it: an update goes back to it.
+    #[serde(default)]
+    pub going_back: bool,
+    #[serde(default)]
+    pub newer: Vec<String>,
+    #[serde(default)]
+    pub choices: Vec<String>,
+    pub checked_at: Option<Timestamp>,
+    #[serde(default)]
+    pub checking: bool,
+    pub check_problem: Option<String>,
+    pub state: UpdateState,
+    pub notice: Option<UpdateNotice>,
+    pub announce: Option<Id>,
+    pub announce_name: Option<String>,
+    pub managed: Option<String>,
     pub previous: Option<String>,
     pub can_roll_back: bool,
     pub problem: Option<String>,
 }
 
-/// What `PUT /api/deploy/grants/{user_id}` takes (the admin only): whether that party may deploy Polybius.
+/// What `PUT /api/updates/grants/{user_id}` takes (the admin only): whether that party may update Polybius.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct DeployGrant {
-    pub may_deploy: bool,
+pub struct UpdateGrant {
+    pub may_update: bool,
 }
 
-/// What `PUT /api/deploy` takes: the source's channel and its branch, each only if given.
+/// Where updates are announced: in a channel, or nowhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Announce {
+    Nowhere,
+    In(Id),
+}
+
+/// What `PUT /api/updates` takes, each only if given: the source (the admin only; empty: the default), what is followed
+/// (empty: the default), and where updates are announced.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct EditDeployment {
+pub struct EditUpdates {
     #[serde(default)]
-    pub channel: Option<Id>,
+    pub source: Option<String>,
     #[serde(default)]
-    pub branch: Option<String>,
+    pub follows: Option<String>,
+    #[serde(default)]
+    pub announce: Option<Announce>,
 }
 
 /// One of a setting's choices: what is stored, and what people read.

@@ -11,7 +11,6 @@ mod channels;
 mod chat;
 mod code;
 mod composer;
-mod deploy;
 mod drafts;
 mod edit;
 mod highlight;
@@ -38,6 +37,7 @@ mod subagents;
 mod terminal;
 mod time;
 mod ui;
+mod updates;
 mod version;
 mod welcome;
 

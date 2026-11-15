@@ -1,4 +1,4 @@
-//! What is asked of the agent, kept from the moment it is accepted until its answer is posted, so a restart (a deploy,
+//! What is asked of the agent, kept from the moment it is accepted until its answer is posted, so a restart (an update,
 //! say) loses none. At start-up, every request still kept is run again, oldest first, each in its place, where the
 //! place's session goes on (`--resume`). A request a restart cut short is kept too, though its place heard where the
 //! work stood: it runs again once the server is back.
