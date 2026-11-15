@@ -1035,6 +1035,72 @@
 		backdrop-filter: var(--blur);
 	}
 
+	/* Who has read one's message: their small pictures at its end, overlapping a little, named on a hover, a focus or
+	   a long press. */
+	.receipts {
+		display: flex;
+		justify-content: flex-end;
+		margin-top: var(--space-1-4);
+	}
+
+	.receipt-faces {
+		position: relative;
+		display: flex;
+		align-items: center;
+		border-radius: 9999px;
+		outline: none;
+		-webkit-touch-callout: none;
+		-webkit-user-select: none;
+		user-select: none;
+	}
+
+	.receipt-faces:focus-visible {
+		box-shadow: 0 0 0 2px rgb(var(--accent));
+	}
+
+	.receipt-face {
+		display: block;
+		border-radius: 9999px;
+		box-shadow: 0 0 0 1.5px rgb(var(--bg));
+	}
+
+	.receipt-face + .receipt-face {
+		margin-left: -4px;
+	}
+
+	.receipt-names {
+		position: absolute;
+		right: 0;
+		bottom: calc(100% + var(--space-1-3));
+		z-index: 3;
+		width: max-content;
+		max-width: min(20rem, 70vw);
+		padding: var(--space-1-3) var(--space);
+		border-radius: var(--radius);
+		color: rgb(var(--muted));
+		font-size: 0.75rem;
+		line-height: 1rem;
+		opacity: 0;
+		pointer-events: none;
+		transform: translateY(4px) scale(0.98);
+		transition:
+			opacity var(--spawn) var(--ease),
+			transform var(--spawn) var(--ease);
+	}
+
+	.receipt-faces:focus-visible > .receipt-names,
+	.receipt-faces.open > .receipt-names {
+		opacity: 1;
+		transform: none;
+	}
+
+	@media (hover: hover) {
+		.receipt-faces:hover > .receipt-names {
+			opacity: 1;
+			transform: none;
+		}
+	}
+
 	.day-pill {
 		width: fit-content;
 		margin: var(--space-2) auto var(--space-1-3);

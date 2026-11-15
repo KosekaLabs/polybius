@@ -21,6 +21,7 @@ mod notes;
 mod notify;
 mod parties;
 mod pulls;
+mod reads;
 mod resolve;
 mod review;
 mod settings;
