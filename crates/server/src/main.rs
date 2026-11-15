@@ -24,6 +24,7 @@ mod inbox;
 mod instructions;
 mod jobs;
 mod live;
+mod parties;
 mod pending;
 mod presence;
 mod profile;
@@ -210,6 +211,12 @@ fn api() -> Router<AppState> {
             put(profile::set_avatar).delete(profile::remove_avatar).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
         .route("/invites", post(auth::invite))
+        .route("/parties", get(parties::list))
+        .route("/parties/{id}", patch(parties::edit))
+        .route(
+            "/parties/{id}/avatar",
+            put(parties::set_avatar).delete(parties::remove_avatar).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
         .route("/push", get(push::key))
         .route("/push/subscriptions", post(push::subscribe).delete(push::unsubscribe))
         .route("/push/test", post(push::test))
