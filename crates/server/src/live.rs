@@ -5,7 +5,8 @@
 //! whether its page is in front of its person (`visible` or `hidden`), so notifications go only to those who would not
 //! see the message otherwise, and when its person uses it (`active`) or starts or stops doing something in a
 //! conversation (an `ActivitySignal`), for who is here and what they are doing (`presence.rs`). It also sends what its
-//! person writes as it changes (a `DraftSignal`), for the drafts others see live (`drafts.rs`).
+//! person writes as it changes (a `DraftSignal`), for the drafts others see live (`drafts.rs`). A party's status goes to
+//! each person in their own terms (to whom the party writes, as they may know it), and only when it changed for them.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -24,21 +25,60 @@ use axum::{
     response::Response,
 };
 use futures_util::{SinkExt, StreamExt};
-use polybius_protocol::{ActivitySignal, Device, DraftSignal, Event, Id, PlaceActivity};
+use polybius_protocol::{ActivitySignal, Device, DraftSignal, Event, Id, PartyStatus, PlaceActivity};
 use tokio::sync::broadcast;
 
 use crate::{
     AppState,
     auth::CurrentUser,
     drafts::Drafts,
-    presence::{Changes, Tracker},
+    presence::{Audience, Changes, Status, Tracker},
 };
 
-/// An event and who may receive it (`None`: everyone signed in).
+/// What goes out: an event, the same for all who receive it, or a party's status, which each sees in their own terms.
+#[derive(Clone)]
+enum Payload {
+    Event(Arc<Event>),
+    Status(Arc<Status>),
+}
+
+/// What goes out and who may receive it (`None`: everyone signed in).
 #[derive(Clone)]
 struct Envelope {
     audience: Option<Arc<[Id]>>,
-    event: Arc<Event>,
+    payload: Payload,
+}
+
+/// What one person's connection takes of what goes out: what is meant for them, and a party's status in their terms,
+/// only when it changed for them (so a change they may not see, such as where someone writes, tells them nothing).
+struct Reader {
+    me: Id,
+    /// The status each party was last told with, here.
+    told: HashMap<Id, PartyStatus>,
+}
+
+impl Reader {
+    fn new(me: Id) -> Self {
+        Self { me, told: HashMap::new() }
+    }
+
+    /// The event to pass on, if any.
+    fn read(&mut self, envelope: &Envelope) -> Option<Arc<Event>> {
+        if envelope.audience.as_ref().is_some_and(|ids| !ids.contains(&self.me)) {
+            return None;
+        }
+        match &envelope.payload {
+            Payload::Event(event) => Some(event.clone()),
+            Payload::Status(status) => {
+                let seen = status.seen_by(self.me);
+                if self.told.get(&seen.user_id) == Some(&seen) {
+                    return None;
+                }
+                self.told.insert(seen.user_id, seen.clone());
+                Some(Arc::new(Event::PartyStatus(seen)))
+            }
+        }
+    }
 }
 
 /// The server's broadcast of events, who is here and what they are doing, and what they are writing.
@@ -86,10 +126,11 @@ impl Live {
         Listener(self.tx.subscribe())
     }
 
-    /// Tells what changed: a party's status to everyone, what someone does in a conversation to its members.
+    /// Tells what changed: a party's status to everyone (each in their own terms), what someone does in a conversation
+    /// to its members.
     pub fn tell(&self, changes: &Changes) {
         for status in &changes.statuses {
-            self.send_all(Event::PartyStatus(status.clone()));
+            let _ = self.tx.send(Envelope { audience: None, payload: Payload::Status(Arc::new(status.clone())) });
         }
         for (activity, active, audience) in &changes.activities {
             self.send(Some(audience.to_vec()), Event::Activity { activity: *activity, active: *active });
@@ -99,7 +140,7 @@ impl Live {
     /// Sends `event` to the people in `audience` (`None`: everyone).
     pub fn send(&self, audience: Option<Vec<Id>>, event: Event) {
         // No client listening is not an error.
-        let _ = self.tx.send(Envelope { audience: audience.map(Into::into), event: Arc::new(event) });
+        let _ = self.tx.send(Envelope { audience: audience.map(Into::into), payload: Payload::Event(Arc::new(event)) });
     }
 
     /// Sends `event` to everyone signed in.
@@ -142,7 +183,8 @@ async fn forward(
     let connection = state.live.next_connection.fetch_add(1, Ordering::Relaxed);
     let joined = state.live.track(|tracker| tracker.connect(connection, me, device, crate::db::now()));
     crate::presence::tell(&state, joined).await;
-    let mut members: HashMap<Id, (Instant, Arc<[Id]>)> = HashMap::new();
+    let mut members: HashMap<Id, (Instant, Audience)> = HashMap::new();
+    let mut reader = Reader::new(me);
     let mut check = tokio::time::interval(std::time::Duration::from_secs(60));
     check.tick().await; // the first tick is immediate; the session was just checked
     loop {
@@ -154,10 +196,8 @@ async fn forward(
             },
             received = events.recv() => match received {
                 Ok(envelope) => {
-                    if envelope.audience.as_ref().is_some_and(|ids| !ids.contains(&me)) {
-                        continue;
-                    }
-                    let Ok(text) = serde_json::to_string(&*envelope.event) else { continue };
+                    let Some(event) = reader.read(&envelope) else { continue };
+                    let Ok(text) = serde_json::to_string(&*event) else { continue };
                     if outgoing.send(WsMessage::Text(text.into())).await.is_err() {
                         break;
                     }
@@ -178,7 +218,7 @@ async fn forward(
                             if let Ok(signal) = serde_json::from_str::<ActivitySignal>(other) {
                                 activity(&state, connection, me, signal, &mut members).await
                             } else if let Ok(DraftSignal { draft }) = serde_json::from_str::<DraftSignal>(other) {
-                                let audience = members_of(&state, draft.channel_id, &mut members).await;
+                                let audience = audience_of(&state, draft.channel_id, me, &mut members).await;
                                 crate::drafts::take(&state, connection, me, draft, audience).await;
                                 state.live.track(|tracker| tracker.used(connection, now))
                             } else {
@@ -206,7 +246,7 @@ async fn activity(
     connection: u64,
     me: Id,
     signal: ActivitySignal,
-    members: &mut HashMap<Id, (Instant, Arc<[Id]>)>,
+    members: &mut HashMap<Id, (Instant, Audience)>,
 ) -> Changes {
     let activity = PlaceActivity {
         channel_id: signal.channel_id,
@@ -217,10 +257,10 @@ async fn activity(
     let audience = match members.get(&signal.channel_id) {
         Some((read, audience)) if read.elapsed() < MEMBERS_KEPT => audience.clone(),
         // (Ending something needs no audience: it goes to those who heard it begin.)
-        _ if !signal.active => Arc::from(Vec::new()),
-        _ => members_of(state, signal.channel_id, members).await,
+        _ if !signal.active => Audience::default(),
+        _ => audience_of(state, signal.channel_id, me, members).await,
     };
-    if signal.active && !audience.contains(&me) {
+    if signal.active && !audience.members.contains(&me) {
         return Changes::default();
     }
     let now = crate::db::now();
@@ -231,15 +271,21 @@ async fn activity(
     })
 }
 
-/// A conversation's members, as read in the last half a minute (kept in `members`), else read again.
-async fn members_of(state: &AppState, channel_id: Id, members: &mut HashMap<Id, (Instant, Arc<[Id]>)>) -> Arc<[Id]> {
+/// A conversation's members, and if it is a direct one between `me` and another party, that party: as read in the last
+/// half a minute (kept in `members`), else read again.
+async fn audience_of(state: &AppState, channel_id: Id, me: Id, members: &mut HashMap<Id, (Instant, Audience)>) -> Audience {
     if let Some((read, audience)) = members.get(&channel_id)
         && read.elapsed() < MEMBERS_KEPT
     {
         return audience.clone();
     }
-    let channel = crate::chat::channel_by_id(&state.db, channel_id).await.ok().flatten();
-    let audience: Arc<[Id]> = channel.map(|c| c.members).unwrap_or_default().into();
+    let audience = match crate::chat::channel_by_id(&state.db, channel_id).await.ok().flatten() {
+        Some(channel) => {
+            let with = crate::presence::other_party(&state.db, &channel, me).await;
+            Audience { members: channel.members.into(), with }
+        }
+        None => Audience::default(),
+    };
     members.insert(channel_id, (Instant::now(), audience.clone()));
     audience
 }
@@ -250,12 +296,88 @@ pub struct Listener(broadcast::Receiver<Envelope>);
 
 #[cfg(test)]
 impl Listener {
-    /// The events heard since last asked: each with who may receive it (`None`: everyone).
+    /// The events heard since last asked: each with who may receive it (`None`: everyone). A party's status shows as
+    /// everyone is told it, without to whom they write.
     pub fn drain(&mut self) -> Vec<(Option<Vec<Id>>, Event)> {
         let mut heard = Vec::new();
         while let Ok(envelope) = self.0.try_recv() {
-            heard.push((envelope.audience.map(|a| a.to_vec()), (*envelope.event).clone()));
+            let event = match envelope.payload {
+                Payload::Event(event) => (*event).clone(),
+                Payload::Status(status) => Event::PartyStatus(status.shown.clone()),
+            };
+            heard.push((envelope.audience.map(|a| a.to_vec()), event));
         }
         heard
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use polybius_protocol::{Activity, WritingTo};
+
+    use super::*;
+    use crate::presence::Party;
+
+    const AMON: Id = 1;
+    const ADA: Id = 2;
+    const BO: Id = 3;
+
+    /// Amon types in place `channel_id`, with its other party if it is a direct conversation, and it is told.
+    fn amon_writes(live: &Live, channel_id: Id, with: Option<Party>, active: bool) {
+        let typing = PlaceActivity { channel_id, thread_root: None, user_id: AMON, activity: Activity::Typing };
+        let audience = Audience { members: Arc::from(vec![AMON]), with };
+        let changes = live.track(|tracker| tracker.activity(typing, active, audience, 1_000));
+        live.tell(&changes);
+    }
+
+    /// To whom Amon writes, in each status a connection passed on.
+    fn words(events: &[Event]) -> Vec<Option<WritingTo>> {
+        let statuses = events.iter().filter_map(|event| match event {
+            Event::PartyStatus(status) if status.user_id == AMON => Some(status.writing_to),
+            _ => None,
+        });
+        statuses.collect()
+    }
+
+    /// What went out since last asked.
+    fn sent(heard: &mut Listener) -> Vec<Envelope> {
+        std::iter::from_fn(|| heard.0.try_recv().ok()).collect()
+    }
+
+    /// What `reader`'s connection passes on to its person, of what went out.
+    fn read(reader: &mut Reader, sent: &[Envelope]) -> Vec<Event> {
+        sent.iter().filter_map(|envelope| reader.read(envelope)).map(|event| (*event).clone()).collect()
+    }
+
+    #[test]
+    fn each_viewer_is_told_in_their_own_words() {
+        let live = Live::new();
+        let mut heard = live.listen();
+        let (mut ada, mut bo) = (Reader::new(ADA), Reader::new(BO));
+
+        // Amon writes to Ada: she reads he writes to her, Bo that he writes to others.
+        amon_writes(&live, 10, Some(Party { id: ADA, agent: false }), true);
+        let began = sent(&mut heard);
+        let (to_ada, to_bo) = (read(&mut ada, &began), read(&mut bo, &began));
+        assert_eq!(words(&to_ada), [Some(WritingTo::You)]);
+        assert_eq!(words(&to_bo), [Some(WritingTo::Others)]);
+        // Neither hears where.
+        for event in to_ada.iter().chain(&to_bo) {
+            let text = serde_json::to_string(event).unwrap();
+            assert!(!text.contains("channel") && !text.contains(&format!(":{ADA},")), "{text}");
+        }
+
+        // He moves to a channel: Ada hears it changed; Bo, for whom nothing did, hears nothing.
+        amon_writes(&live, 11, None, true);
+        amon_writes(&live, 10, None, false);
+        let moved = sent(&mut heard);
+        assert_eq!(words(&read(&mut ada, &moved)), [Some(WritingTo::Others)]);
+        assert!(read(&mut bo, &moved).is_empty());
+
+        // He stops: both hear it.
+        amon_writes(&live, 11, None, false);
+        let stopped = sent(&mut heard);
+        assert_eq!(words(&read(&mut ada, &stopped)), [None]);
+        assert_eq!(words(&read(&mut bo, &stopped)), [None]);
     }
 }

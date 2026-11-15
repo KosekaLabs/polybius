@@ -131,7 +131,8 @@ impl Calls {
         for (channel_id, thread_root) in places {
             let activity = PlaceActivity { channel_id, thread_root, user_id: agent, activity: Activity::Typing };
             let now = now();
-            let changes = state.live.track(|tracker| tracker.activity(activity, false, Arc::from(Vec::new()), now));
+            let audience = crate::presence::Audience::default();
+            let changes = state.live.track(|tracker| tracker.activity(activity, false, audience, now));
             state.live.tell(&changes);
         }
     }

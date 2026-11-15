@@ -177,9 +177,21 @@ pub enum Activity {
     Recording,
 }
 
+/// To whom someone writes, as the one looking may know it: to them, in their direct conversation (`you`); to an agent,
+/// in a direct conversation with it (`agent`); or anywhere else (`others`): to another person, or in a channel. Where
+/// they write several at once, `you` comes first, then `agent`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WritingTo {
+    Others,
+    Agent,
+    You,
+}
+
 /// A party as everyone sees them, wherever they are: whether they are here (and when they were last, and on which kinds
 /// of device), what they are doing now (never where), and for an agent, whether a turn of its runs, whether a tool use
-/// of its own is under way in it, and how many of its subagents run.
+/// of its own is under way in it, and how many of its subagents run. The server tells each one looking to whom the
+/// party writes, in its own terms (`writing_to`), and nothing more of where.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartyStatus {
     pub user_id: Id,
@@ -189,6 +201,9 @@ pub struct PartyStatus {
     pub last_seen: Option<Timestamp>,
     #[serde(default)]
     pub activity: Option<Activity>,
+    /// While they write, to whom, for the one this status is sent to (none from an older server).
+    #[serde(default)]
+    pub writing_to: Option<WritingTo>,
     #[serde(default)]
     pub thinking: bool,
     #[serde(default)]

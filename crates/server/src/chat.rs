@@ -241,8 +241,10 @@ pub async fn workspace(State(state): State<AppState>, CurrentUser(me): CurrentUs
     let space = crate::space::space(&state.db).await?;
     let terminal = crate::terminal::offered(&me);
     let now = crate::db::now();
-    let (statuses, activities) =
-        state.live.track(|tracker| (users.iter().map(|u| tracker.status(u.id, now)).collect(), tracker.activities_for(me.id)));
+    // (Each party's status as `me` sees it: to whom they write, in their terms.)
+    let (statuses, activities) = state
+        .live
+        .track(|tracker| (users.iter().map(|u| tracker.status(u.id, me.id, now)).collect(), tracker.activities_for(me.id)));
     let places: std::collections::HashSet<Id> = channels.iter().map(|c| c.id).collect();
     let drafts = state.live.drafts(|d| d.seen_by(me.id, &places));
     let live_drafts = crate::drafts::shares(&state.db, me.id).await;
