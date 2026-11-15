@@ -19,7 +19,7 @@ use wasm_bindgen_futures::spawn_local;
 use crate::{
     api,
     store::{Dialog, Screen, Store},
-    ui::{avatar, icon, input_value},
+    ui::{avatar, icon, input_value, ring_frame},
 };
 
 /// A role, small and quiet beside a name.
@@ -344,8 +344,8 @@ fn stop_button(store: Store, targets: ReadSignal<Vec<(u64, Id, Option<Id>)>>) ->
 
 /// A party in the sidebar: their picture (with a dot when a person is here), their name with their role right beside it,
 /// and under them the devices a person who is here is on, then what they are doing (for an agent, then how many of its
-/// subagents run, always shown); a drop when their conversation with one has something new, and for the admin, Stop
-/// inside an agent's entry while it works.
+/// subagents run, always shown); a ring around the picture when their conversation with one has something new, and for
+/// the admin, Stop inside an agent's entry while it works.
 fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
     let direct = create_selector(move || direct_with(store, user_id));
     let name = create_selector(move || store.user(user_id).map(|u| u.display_name).unwrap_or_default());
@@ -369,7 +369,7 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
         let room = if targets.with(Vec::is_empty) { "" } else { " has-action" };
         format!("row-pill side-row{state}{room}")
     };
-    let picture = face(store, user_id, "h-9 w-9 text-xs");
+    let picture = ring_frame(face(store, user_id, "h-9 w-9 text-xs"));
     let tag = role_tag_of(store, user_id);
     let stop = if agent {
         stop_button(store, targets)
@@ -418,7 +418,6 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
                         }
                     })
                 }
-                (if unread() { view! { span(class="dot") } } else { view! {} })
             }
             (stop)
         }
