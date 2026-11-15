@@ -30,6 +30,81 @@ fn notice(store: Store) -> View {
     }
 }
 
+/// On a phone, a finger swiped from left to right across a conversation brings the sidebar in, and one swiped from right
+/// to left across the sidebar puts it away. Not where a swipe means something else: the message box, a field, a voice
+/// message's bar, a code block or a table (which scroll sideways), the terminal; nor in Files, nor under a thread.
+fn swipe_for_sidebar(store: Store) {
+    use std::{cell::Cell, rc::Rc};
+    use wasm_bindgen::{JsCast, JsValue, closure::Closure};
+    /// How far a finger travels sideways for a swipe, and how much more sideways than up or down.
+    const SWIPE_PX: f64 = 60.0;
+    const SWIPE_SLANT: f64 = 1.5;
+    /// The first finger's place in a touch event (`changedTouches`, read without web-sys's touch types).
+    fn spot(e: &web_sys::Event) -> Option<(f64, f64)> {
+        let touches = js_sys::Reflect::get(e, &JsValue::from_str("changedTouches")).ok()?;
+        let first = js_sys::Reflect::get(&touches, &JsValue::from_f64(0.0)).ok().filter(JsValue::is_object)?;
+        let x = js_sys::Reflect::get(&first, &JsValue::from_str("clientX")).ok()?.as_f64()?;
+        let y = js_sys::Reflect::get(&first, &JsValue::from_str("clientY")).ok()?.as_f64()?;
+        Some((x, y))
+    }
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
+    let start: Rc<Cell<Option<(f64, f64)>>> = Rc::default();
+    let on_start = {
+        let start = start.clone();
+        Closure::<dyn FnMut(web_sys::Event)>::new(move |e: web_sys::Event| {
+            let several = js_sys::Reflect::get(&e, &JsValue::from_str("touches"))
+                .ok()
+                .and_then(|t| js_sys::Reflect::get(&t, &JsValue::from_str("length")).ok())
+                .and_then(|n| n.as_f64())
+                .is_some_and(|n| n > 1.0);
+            let elsewhere = e
+                .target()
+                .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                .and_then(|el| {
+                    el.closest("input, textarea, select, [contenteditable], .pbx, [role='slider'], pre, table, .terminal-body")
+                        .ok()
+                        .flatten()
+                })
+                .is_some();
+            let open = store.sidebar_open.get_untracked();
+            let in_conversation = store.screen.get_untracked() == Screen::Chat
+                && store.pane.get_untracked() == Pane::Chat
+                && store.thread.with_untracked(Option::is_none)
+                && store.dialog.with_untracked(Option::is_none);
+            let usable = crate::store::narrow() && !several && !elsewhere && (open || in_conversation);
+            start.set(if usable { spot(&e) } else { None });
+        })
+    };
+    let on_end = Closure::<dyn FnMut(web_sys::Event)>::new(move |e: web_sys::Event| {
+        let (Some((x0, y0)), Some((x1, y1))) = (start.take(), spot(&e)) else { return };
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        if dx.abs() < SWIPE_PX || dx.abs() < SWIPE_SLANT * dy.abs() {
+            return;
+        }
+        let open = store.sidebar_open.get_untracked();
+        if dx > 0.0 && !open {
+            store.sidebar_open.set(true);
+        } else if dx < 0.0 && open {
+            store.sidebar_open.set(false);
+        }
+    });
+    let passive = web_sys::AddEventListenerOptions::new();
+    passive.set_passive(true);
+    let _ = document.add_event_listener_with_callback_and_add_event_listener_options(
+        "touchstart",
+        on_start.as_ref().unchecked_ref(),
+        &passive,
+    );
+    let _ = document.add_event_listener_with_callback_and_add_event_listener_options(
+        "touchend",
+        on_end.as_ref().unchecked_ref(),
+        &passive,
+    );
+    // Lives as long as the page.
+    on_start.forget();
+    on_end.forget();
+}
+
 /// Escape closes what lies on top: a dialog, the sidebar on a phone, else the thread. Not while writing (a message
 /// being edited takes Escape to cancel).
 fn close_on_escape(store: Store) {
@@ -128,6 +203,7 @@ pub fn App() -> View {
         }
     });
     close_on_escape(store);
+    swipe_for_sidebar(store);
     crate::version::watch(store);
     let thread_open = create_selector(move || {
         store.thread.with(Option::is_some) && store.screen.get() == Screen::Chat && store.pane.get() == Pane::Chat
