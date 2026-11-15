@@ -31,26 +31,52 @@ fn notice(store: Store) -> View {
 }
 
 /// On a phone, a finger swiped from left to right across a conversation brings the sidebar in, and one swiped from right
-/// to left across the sidebar puts it away. Not where a swipe means something else: the message box, a field, a voice
-/// message's bar, a code block or a table (which scroll sideways), the terminal; nor in Files, nor under a thread.
+/// to left across the sidebar puts it away; the sidebar follows the finger, and once it lifts, goes the rest of the way
+/// (a third of the way, or a quick flick) or back. Not where a swipe means something else: the message box, a field, a
+/// voice message's bar, a code block or a table (which scroll sideways), the terminal; nor in Files, nor under a thread.
 fn swipe_for_sidebar(store: Store) {
-    use std::{cell::Cell, rc::Rc};
+    use std::{cell::RefCell, rc::Rc};
     use wasm_bindgen::{JsCast, JsValue, closure::Closure};
-    /// How far a finger travels sideways for a swipe, and how much more sideways than up or down.
-    const SWIPE_PX: f64 = 60.0;
-    const SWIPE_SLANT: f64 = 1.5;
+    /// How far a finger moves before the gesture is read (sideways: the sidebar's; else a scroll), and how much more
+    /// sideways than up or down it must go.
+    const READ_PX: f64 = 10.0;
+    const SLANT: f64 = 1.5;
+    /// The share of the way, or the speed (px per ms) of a flick, past which the sidebar goes the rest of the way.
+    const DECIDE_SHARE: f64 = 0.35;
+    const FLICK_SPEED: f64 = 0.4;
+    /// A finger on its way: where and when it went down, whether the sidebar was open, how far it travels, whether the
+    /// gesture is the sidebar's (once read), and its last place and time (for the flick's speed).
+    struct Swipe {
+        x0: f64,
+        y0: f64,
+        open: bool,
+        travel: f64,
+        sideways: Option<bool>,
+        last: (f64, f64),
+        before: (f64, f64),
+    }
     /// The first finger's place in a touch event (`changedTouches`, read without web-sys's touch types).
     fn spot(e: &web_sys::Event) -> Option<(f64, f64)> {
         let touches = js_sys::Reflect::get(e, &JsValue::from_str("changedTouches")).ok()?;
-        let first = js_sys::Reflect::get(&touches, &JsValue::from_f64(0.0)).ok().filter(JsValue::is_object)?;
+        let first = js_sys::Reflect::get(&touches, &JsValue::from_str("0")).ok().filter(JsValue::is_object)?;
         let x = js_sys::Reflect::get(&first, &JsValue::from_str("clientX")).ok()?.as_f64()?;
         let y = js_sys::Reflect::get(&first, &JsValue::from_str("clientY")).ok()?.as_f64()?;
         Some((x, y))
     }
+    fn pane() -> Option<web_sys::HtmlElement> {
+        web_sys::window()?.document()?.query_selector(".sidebar-pane").ok()??.dyn_into().ok()
+    }
+    /// Lets go of the sidebar: its own place (open or closed) and its transition take over again.
+    fn release() {
+        if let Some(pane) = pane() {
+            let _ = pane.style().remove_property("transform");
+            let _ = pane.remove_attribute("data-dragging");
+        }
+    }
     let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
-    let start: Rc<Cell<Option<(f64, f64)>>> = Rc::default();
+    let swipe: Rc<RefCell<Option<Swipe>>> = Rc::default();
     let on_start = {
-        let start = start.clone();
+        let swipe = swipe.clone();
         Closure::<dyn FnMut(web_sys::Event)>::new(move |e: web_sys::Event| {
             let several = js_sys::Reflect::get(&e, &JsValue::from_str("touches"))
                 .ok()
@@ -72,37 +98,90 @@ fn swipe_for_sidebar(store: Store) {
                 && store.thread.with_untracked(Option::is_none)
                 && store.dialog.with_untracked(Option::is_none);
             let usable = crate::store::narrow() && !several && !elsewhere && (open || in_conversation);
-            start.set(if usable { spot(&e) } else { None });
+            // The way it travels: the pane's width and the gap it hides into past the window's edge.
+            let travel = pane().and_then(|p| {
+                let left = web_sys::window()?.get_computed_style(&p).ok()??.get_property_value("left").ok()?;
+                let left = left.trim_end_matches("px").parse::<f64>().ok()?;
+                Some(p.get_bounding_client_rect().width() + 2.0 * left)
+            });
+            *swipe.borrow_mut() = match (usable, spot(&e), travel) {
+                (true, Some((x0, y0)), Some(travel)) => {
+                    let now = js_sys::Date::now();
+                    Some(Swipe { x0, y0, open, travel, sideways: None, last: (x0, now), before: (x0, now) })
+                }
+                _ => None,
+            };
         })
     };
-    let on_end = Closure::<dyn FnMut(web_sys::Event)>::new(move |e: web_sys::Event| {
-        let (Some((x0, y0)), Some((x1, y1))) = (start.take(), spot(&e)) else { return };
-        let (dx, dy) = (x1 - x0, y1 - y0);
-        if dx.abs() < SWIPE_PX || dx.abs() < SWIPE_SLANT * dy.abs() {
-            return;
-        }
-        let open = store.sidebar_open.get_untracked();
-        if dx > 0.0 && !open {
-            store.sidebar_open.set(true);
-        } else if dx < 0.0 && open {
-            store.sidebar_open.set(false);
+    let on_move = {
+        let swipe = swipe.clone();
+        Closure::<dyn FnMut(web_sys::Event)>::new(move |e: web_sys::Event| {
+            let mut slot = swipe.borrow_mut();
+            let (Some(s), Some((x, y))) = (slot.as_mut(), spot(&e)) else { return };
+            let (dx, dy) = (x - s.x0, y - s.y0);
+            if s.sideways.is_none() {
+                if dx.abs() < READ_PX && dy.abs() < READ_PX {
+                    return;
+                }
+                // Sideways and the right way (in when closed, out when open); anything else is a scroll.
+                let theirs = dx.abs() > SLANT * dy.abs() && (dx > 0.0) != s.open;
+                if !theirs {
+                    *slot = None;
+                    return;
+                }
+                s.sideways = Some(true);
+                if let Some(pane) = pane() {
+                    let _ = pane.set_attribute("data-dragging", "");
+                }
+            }
+            s.before = s.last;
+            s.last = (x, js_sys::Date::now());
+            let shift = if s.open { dx.clamp(-s.travel, 0.0) } else { dx.clamp(0.0, s.travel) - s.travel };
+            if let Some(pane) = pane() {
+                let _ = pane.style().set_property("transform", &format!("translateX({shift:.1}px)"));
+            }
+        })
+    };
+    let on_end = {
+        let swipe = swipe.clone();
+        Closure::<dyn FnMut(web_sys::Event)>::new(move |e: web_sys::Event| {
+            let Some(s) = swipe.borrow_mut().take() else { return };
+            if s.sideways.is_none() {
+                return;
+            }
+            let x = spot(&e).map_or(s.last.0, |(x, _)| x);
+            let way = if s.open { s.x0 - x } else { x - s.x0 };
+            let elapsed = (js_sys::Date::now() - s.before.1).max(1.0);
+            let speed = if s.open { s.before.0 - x } else { x - s.before.0 } / elapsed;
+            let done = way / s.travel > DECIDE_SHARE || (speed > FLICK_SPEED && way > READ_PX * 2.0);
+            release();
+            if done {
+                store.sidebar_open.set(!s.open);
+            }
+        })
+    };
+    // A touch the browser takes over (a scroll it starts, a system gesture) puts the sidebar back where it was.
+    let on_cancel = Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
+        if swipe.borrow_mut().take().is_some() {
+            release();
         }
     });
     let passive = web_sys::AddEventListenerOptions::new();
     passive.set_passive(true);
-    let _ = document.add_event_listener_with_callback_and_add_event_listener_options(
-        "touchstart",
-        on_start.as_ref().unchecked_ref(),
-        &passive,
-    );
-    let _ = document.add_event_listener_with_callback_and_add_event_listener_options(
-        "touchend",
-        on_end.as_ref().unchecked_ref(),
-        &passive,
-    );
-    // Lives as long as the page.
+    for (name, listener) in
+        [("touchstart", &on_start), ("touchmove", &on_move), ("touchend", &on_end), ("touchcancel", &on_cancel)]
+    {
+        let _ = document.add_event_listener_with_callback_and_add_event_listener_options(
+            name,
+            listener.as_ref().unchecked_ref(),
+            &passive,
+        );
+    }
+    // They live as long as the page.
     on_start.forget();
+    on_move.forget();
     on_end.forget();
+    on_cancel.forget();
 }
 
 /// Escape closes what lies on top: a dialog, the sidebar on a phone, else the thread. Not while writing (a message
