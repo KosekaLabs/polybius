@@ -1408,10 +1408,44 @@
 	 * Messages, and Markdown as it reads once sent.
 	 * ------------------------------------------------------------------------------------------------------------- */
 
-	.msg {
+	/* A message, and a draft shown live: one inset (`--msg-inset`, its picture's distance from its corner) on every
+	   side, and between its blocks (its text, a quote, a voice message, its files, its replies, who read it). Its
+	   header keeps to its text, and paragraphs keep their own spacing among themselves (`.message-body`). */
+	.msg,
+	.draft-live {
 		position: relative;
+		display: flex;
+		gap: var(--msg-inset);
+		padding: var(--msg-inset);
 		border-radius: var(--radius);
+	}
+
+	.msg {
 		transition: background-color var(--fast) var(--ease);
+	}
+
+	.msg-main {
+		flex: 1 1 0%;
+		min-width: 0;
+	}
+
+	.msg-blocks {
+		display: flex;
+		flex-direction: column;
+		gap: var(--msg-inset);
+	}
+
+	.msg-blocks > :is(.quote, .push-card, .pull-card) {
+		margin: 0;
+	}
+
+	/* Right under the header, a card or a quote keeps a little away from it (text needs no room there). */
+	.msg-main > p + .msg-blocks > :is(.quote, .push-card, .pull-card):first-child {
+		margin-top: var(--space-1-3);
+	}
+
+	.msg-blocks > .receipts {
+		margin-top: 0;
 	}
 
 	.msg.msg-held {
@@ -1456,10 +1490,6 @@
 
 	/* Someone else's draft, live: a message still being written, slightly faded (its parts, so that the bubble's
 	   entrance still ends fully shown). */
-	.draft-live {
-		border-radius: var(--radius);
-	}
-
 	.draft-live > * {
 		opacity: 0.72;
 	}

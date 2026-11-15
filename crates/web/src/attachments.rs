@@ -66,7 +66,7 @@ pub fn attachments_view(store: Store, message: &Message, current: ReadSignal<Opt
             AttachmentKind::Voice => voice_player(store, attachment, place, sender_or_admin, current),
         })
         .collect::<Vec<_>>();
-    view! { div(class="mt-1/3 flex flex-col gap-1") { (items) } }
+    view! { (items) }
 }
 
 /// A picture sent with a message, opening in a tab of its own.
@@ -109,7 +109,7 @@ pub fn draft_files(files: Vec<Attachment>) -> View {
             AttachmentKind::File | AttachmentKind::Voice => file_chip(attachment),
         })
         .collect::<Vec<_>>();
-    view! { div(class="mt-1/3 flex flex-col gap-1") { (items) } }
+    view! { (items) }
 }
 
 /// A voice message: play and pause, a bar whose knob one drags to seek, the speed (1× to 3×), and the transcript. It

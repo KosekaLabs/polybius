@@ -370,9 +370,9 @@ fn bubble(store: Store, channel_id: Id, thread_root: Option<Id>, user_id: Id) ->
     let picture = avatar(store, user_id, "h-9 w-9 text-xs");
     let tag = role_tag_of(store, user_id);
     view! {
-        div(class="draft-live spawn mt-1 flex gap-1 px-1 pt-1 pb-1/3", aria-live="off") {
+        div(class="draft-live spawn mt-1", aria-live="off") {
             div(class="flex-none") { (picture) }
-            div(class="min-w-0 flex-1") {
+            div(class="msg-main") {
                 p(class="flex items-baseline gap-1") {
                     span(class="inline-flex min-w-0 items-center gap-1/2") {
                         span(class="text-sm font-semibold text-text") { (name.get_clone()) }
@@ -384,13 +384,15 @@ fn bubble(store: Store, channel_id: Id, thread_root: Option<Id>, user_id: Id) ->
                         view! { span(class="text-xs text-faint") { "Writing…" } }
                     })
                 }
-                (match html.get_clone() {
-                    text if text.is_empty() => view! {},
-                    text => view! {
-                        div(class="message-body break-words text-[15px] leading-relaxed text-text", dangerously_set_inner_html=text)
-                    },
-                })
-                (crate::attachments::draft_files(files.get_clone()))
+                div(class="msg-blocks") {
+                    (match html.get_clone() {
+                        text if text.is_empty() => view! {},
+                        text => view! {
+                            div(class="message-body break-words text-[15px] leading-relaxed text-text", dangerously_set_inner_html=text)
+                        },
+                    })
+                    (crate::attachments::draft_files(files.get_clone()))
+                }
             }
         }
     }
