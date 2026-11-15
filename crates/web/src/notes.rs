@@ -621,7 +621,7 @@ pub fn Folder() -> View {
     let tool = "btn btn-small";
 
     view! {
-        div(class="flex min-h-0 min-w-0 flex-1 gap-[var(--space)] p-[var(--space)] pt-1/3 pb-[calc(var(--space)+var(--safe-bottom))]") {
+        div(class="panes-row flex min-h-0 min-w-0 flex-1 gap-[var(--space)] pt-1/3 pb-[calc(var(--space)+var(--safe-bottom))]") {
             aside(class=move || if store.open_path.with(Option::is_some) || store.files_repo.get() {
                 "glass pane layered relative hidden w-64 shrink-0 flex-col overflow-hidden md:flex"
             } else {
