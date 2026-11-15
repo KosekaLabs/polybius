@@ -270,7 +270,7 @@ fn remembered_seen() -> HashMap<Id, Id> {
 }
 
 /// Whether the window is a phone's (narrower than the sidebar and a conversation side by side).
-fn narrow() -> bool {
+pub fn narrow() -> bool {
     web_sys::window().and_then(|w| w.match_media("(max-width: 767px)").ok().flatten()).is_some_and(|q| q.matches())
 }
 
