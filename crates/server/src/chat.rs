@@ -7,8 +7,8 @@ use axum::{
     http::StatusCode,
 };
 use polybius_protocol::{
-    AddMember, Channel, ChannelKind, EditChannel, EditMessage, Event, Id, LineAnchor, Message, NewChannel, NewDirect,
-    NewMessage, Push, Thread, User, Workspace,
+    AddMember, Attachment, AttachmentKind, Channel, ChannelKind, EditChannel, EditMessage, Event, Id, LineAnchor, Message,
+    NewChannel, NewDirect, NewMessage, Push, Thread, User, Workspace,
 };
 use serde::Deserialize;
 
@@ -767,6 +767,31 @@ fn clean_form(form: &NewMessage) -> ApiResult<(Vec<Id>, String)> {
     Ok((attachments, body))
 }
 
+/// A message's text with only the marks of its own files that may be placed in it (not a voice message), each once
+/// (`marks`): the files about to be sent with it, `attachments`, which are `uploader`'s own and unsent.
+async fn place_files(db: &Db, uploader: Id, attachments: &[Id], body: String) -> ApiResult<String> {
+    if !polybius_protocol::marks::has_marks(&body) {
+        return Ok(body);
+    }
+    let files = crate::files::unsent_of(db, uploader, attachments).await?;
+    kept_marks(&body, &files, attachments.is_empty())
+}
+
+/// A text with only the marks of `files` that may be placed (not a voice message), each once; empty, it is refused
+/// when the message would carry nothing else (`bare`).
+fn kept_marks(body: &str, files: &[Attachment], bare: bool) -> ApiResult<String> {
+    let placeable = |id: Id| files.iter().any(|a| a.id == id && a.kind != AttachmentKind::Voice);
+    let kept = polybius_protocol::marks::clean(body, placeable);
+    let kept = kept.trim_end();
+    if kept.trim().is_empty() {
+        if bare {
+            return Err(ApiError::BadRequest("A message cannot be empty.".into()));
+        }
+        return Ok(String::new());
+    }
+    Ok(kept.to_owned())
+}
+
 /// Posts a message, commenting on the line `anchor` of a pull request's changes if given (in its thread).
 pub async fn post_anchored(
     state: &AppState,
@@ -805,6 +830,7 @@ pub async fn post_anchored(
         None => None,
     };
     crate::files::check_unsent(&state.db, me.id, &attachments).await?;
+    let body = place_files(&state.db, me.id, &attachments, body).await?;
     let message_id = {
         let conn = state.db.conn().await;
         conn.execute(
@@ -925,8 +951,12 @@ pub async fn edit_message(
     Json(form): Json<EditMessage>,
 ) -> ApiResult<Json<Message>> {
     to_completion(async move {
-        let body = clean_body(&form.body)?;
         let (message, channel) = accessible_message(&state.db, id, &me).await?;
+        // Its files stay with it: their marks are kept where the edit leaves them (a file whose mark goes shows after
+        // the text), and with files, the text may go.
+        let bare = message.attachments.is_empty();
+        let body = if bare || !form.body.trim().is_empty() { clean_body(&form.body)? } else { String::new() };
+        let body = kept_marks(&body, &message.attachments, bare)?;
         if message.author_id != me.id {
             return Err(ApiError::Forbidden("Only its author can edit a message.".into()));
         }
@@ -1213,6 +1243,49 @@ mod tests {
         let _ = grant_manager(State(state.clone()), me(ada), Path((id, bo.id))).await.unwrap();
         assert!(set_picture(State(state.clone()), me(bo), Path(id), png()).await.unwrap().0.picture.is_some());
         assert_eq!(remove_picture(State(state.clone()), me(bo), Path(id)).await.unwrap().0.picture, None);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn files_placed_in_the_text_keep_their_marks() {
+        use polybius_protocol::marks::mark;
+        let (state, data, users) = crate::deploy::tests::people("placed-files").await;
+        let (ada, bo) = (&users[0], &users[1]);
+        let channel = make_channel(&state, ada, "Design", "", None, vec![bo.id]).await.unwrap();
+        // Ada's picture (1), file (2) and voice message (3), and a picture of Bo's (4).
+        state
+            .db
+            .conn()
+            .await
+            .execute_batch(
+                "INSERT INTO attachments (uploader_id, name, mime, size, kind, created_at)
+                 VALUES (1, 'plan.png', 'image/png', 3, 'image', 0), (1, 'notes.pdf', 'application/pdf', 3, 'file', 0),
+                        (1, 'voice.webm', 'audio/webm', 3, 'voice', 0), (2, 'bo.png', 'image/png', 3, 'image', 0);",
+            )
+            .await
+            .unwrap();
+        let post = |body: String, attachments: Vec<Id>| {
+            post_as(&state, channel.id, ada, NewMessage { body, thread_root: None, attachments, anchor: None })
+        };
+
+        // Each of its files placed once; a voice message's mark, a file it does not carry and a stray character go.
+        let body = format!("Look at {} and {}, {} {} {}\u{FFFC}", mark(1), mark(2), mark(1), mark(3), mark(4));
+        let (message, _) = post(body, vec![1, 2, 3]).await.unwrap();
+        assert_eq!(message.body, format!("Look at {} and {},", mark(1), mark(2)));
+        assert_eq!(message.attachments.len(), 3);
+
+        // Marks alone, of nothing it carries, leave nothing to send.
+        assert!(matches!(post(mark(4), Vec::new()).await, Err(ApiError::BadRequest(_))));
+
+        // An edit keeps the marks of its files where they are moved to, and drops others.
+        let edit = |body: String| {
+            edit_message(State(state.clone()), CurrentUser(ada.clone()), Path(message.id), Json(EditMessage { body }))
+        };
+        let edited = edit(format!("{} first, then {} {}", mark(2), mark(1), mark(4))).await.unwrap().0;
+        assert_eq!(edited.body, format!("{} first, then {}", mark(2), mark(1)));
+        // With files, its text may go.
+        assert_eq!(edit(String::new()).await.unwrap().0.body, "");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
