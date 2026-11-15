@@ -347,11 +347,90 @@ fn settings_file(data: &FsPath) -> PathBuf {
     data.join(".agent-settings.json")
 }
 
-/// Bubblewrap, if the server has it.
+/// Bubblewrap, if the server has it: `POLYBIUS_BWRAP`, else in `/usr/bin` or `/bin`, else on the `PATH`.
 fn bubblewrap() -> Option<PathBuf> {
     let configured = std::env::var("POLYBIUS_BWRAP").ok().filter(|b| !b.trim().is_empty());
     let candidates = configured.map(PathBuf::from).into_iter().chain(["/usr/bin/bwrap", "/bin/bwrap"].map(PathBuf::from));
-    candidates.into_iter().find(|p| p.is_file())
+    candidates.into_iter().find(|p| p.is_file()).or_else(|| which("bwrap"))
+}
+
+/// What one of the system's top folders is (`/bin`, `/lib`…): a link (to where it points, as written), a real folder,
+/// or nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Top {
+    Link(PathBuf),
+    Folder,
+    Missing,
+}
+
+/// The system's top folders that hold programs and libraries beside `/usr`: links into it on most systems (a merged
+/// `/usr`), real folders on others.
+const TOPS: [&str; 6] = ["/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32"];
+
+/// What the top folder `path` is on this system.
+fn top(path: &FsPath) -> Top {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => std::fs::read_link(path).map_or(Top::Missing, Top::Link),
+        Ok(meta) if meta.is_dir() => Top::Folder,
+        _ => Top::Missing,
+    }
+}
+
+/// How a container shows the system's top folders, as the system has them (`look`: what each is): each link made
+/// again as it is, each real folder bound read only.
+fn tops_args(look: impl Fn(&FsPath) -> Top) -> Vec<std::ffi::OsString> {
+    let mut args = Vec::new();
+    for path in TOPS {
+        match look(FsPath::new(path)) {
+            Top::Link(to) => args.extend(["--symlink".into(), to.into_os_string(), path.into()]),
+            Top::Folder => args.extend(["--ro-bind".into(), path.into(), path.into()]),
+            Top::Missing => {}
+        }
+    }
+    args
+}
+
+/// Where systemd-resolved keeps the name resolver's files (and its socket).
+const RESOLVED: &str = "/run/systemd/resolve";
+
+/// The name resolver's files a container needs for the network, beside `/etc` (bound whole): systemd-resolved's folder
+/// if it is there (`resolved`), and the file `/etc/resolv.conf` leads to (`target`, where it really is) when that is
+/// elsewhere, outside `/etc` and `/usr`; nothing else of `/run`, where the Docker socket and the like are.
+fn resolver_args(resolved: bool, target: Option<PathBuf>) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = Vec::new();
+    if resolved {
+        args.extend(["--ro-bind".into(), RESOLVED.into(), RESOLVED.into()]);
+    }
+    if let Some(target) = target
+        && !(resolved && target.starts_with(RESOLVED))
+        && !target.starts_with("/etc")
+        && !target.starts_with("/usr")
+    {
+        args.extend(["--ro-bind".into(), target.clone().into_os_string(), target.into_os_string()]);
+    }
+    args
+}
+
+/// The name resolver's files on this system, for a container (see `resolver_args`).
+fn resolver() -> Vec<std::ffi::OsString> {
+    let target = std::fs::canonicalize("/etc/resolv.conf").ok().filter(|t| t.is_file());
+    resolver_args(FsPath::new(RESOLVED).is_dir(), target)
+}
+
+/// A system program for the containers, where this system has it: in `/usr/bin` or `/bin` (`/bin` first for the
+/// shell), else in `/usr/local/bin`, else its bare name, which the container's `PATH` finds.
+fn system_program(name: &str) -> String {
+    system_program_in(name, |path| path.is_file())
+}
+
+/// `system_program`, with `exists` saying which programs the system has.
+fn system_program_in(name: &str, exists: impl Fn(&FsPath) -> bool) -> String {
+    let folders = if name == "sh" { ["/bin", "/usr/bin", "/usr/local/bin"] } else { ["/usr/bin", "/bin", "/usr/local/bin"] };
+    folders
+        .iter()
+        .map(|folder| format!("{folder}/{name}"))
+        .find(|path| exists(FsPath::new(path)))
+        .unwrap_or_else(|| name.to_owned())
 }
 
 /// Makes sure every folder from the workspace down to `path` is a real folder: a link (or a file) the agent left in
@@ -393,12 +472,12 @@ fn ready_folders(data: &FsPath) -> Result<(), String> {
 fn jail(bwrap: &FsPath, network: bool) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(bwrap);
     command.args(["--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc"]);
-    // (The name resolver's files, for the network; nothing else of /run, where the Docker socket and the like are.)
-    if network && FsPath::new("/run/systemd/resolve").is_dir() {
-        command.args(["--ro-bind", "/run/systemd/resolve", "/run/systemd/resolve"]);
+    // (The name resolver's files, for the network.)
+    if network {
+        command.args(resolver());
     }
-    command.args(["--symlink", "usr/bin", "/bin", "--symlink", "usr/sbin", "/sbin", "--symlink", "usr/lib", "/lib"]);
-    command.args(["--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
+    command.args(tops_args(top));
+    command.args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
     command.args(["--unshare-all", "--die-with-parent", "--new-session"]);
     if network {
         command.arg("--share-net");
@@ -439,7 +518,7 @@ pub fn claude_with_folder(bin: &str, data: &FsPath, args: &[&str]) -> Result<tok
     command.arg("--setenv").arg("HOME").arg(home.as_os_str()).arg("--setenv").arg("CLAUDE_CONFIG_DIR").arg(config.as_os_str());
     command.args(["--setenv", "DISABLE_AUTOUPDATER", "1", "--setenv", "LANG", "C.UTF-8"]);
     // (No browser on a server: signing in prints Claude's page instead.)
-    command.args(["--setenv", "BROWSER", "/bin/false"]);
+    command.arg("--setenv").arg("BROWSER").arg(system_program("false"));
     command.arg(claude.as_os_str()).args(args);
     Ok(command)
 }
@@ -812,7 +891,7 @@ printf 'proposal:'; head -c {limit} -- "$s" | base64 -w 0"#,
         limit = max + 1
     );
     let at = crate::db::now().to_string();
-    let out = in_folder(state, &agent, None, &["/bin/sh", "-c", &script, "sh", &at], &[]).await?;
+    let out = in_folder(state, &agent, None, &[&system_program("sh"), "-c", &script, "sh", &at], &[]).await?;
     match out.strip_prefix("proposal:") {
         Some(encoded) => base64::engine::general_purpose::STANDARD
             .decode(encoded.trim())
@@ -830,7 +909,8 @@ async fn copy_git(
     args: &[&str],
     env: &[(String, String)],
 ) -> Result<String, String> {
-    let mut program = vec!["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"];
+    let git = system_program("git");
+    let mut program = vec![git.as_str(), "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"];
     program.extend_from_slice(&["-c", "protocol.file.allow=always"]);
     program.extend_from_slice(args);
     in_folder(state, dir, repo, &program, env).await
@@ -925,7 +1005,7 @@ async fn prepare_in(
         real_folders(&state.data, work)?;
         // (Removed inside a container: a link in it is never followed.)
         let target = path.to_string_lossy().into_owned();
-        in_folder(state, work, None, &["/usr/bin/rm", "-rf", "--", &target], &[]).await?;
+        in_folder(state, work, None, &[&system_program("rm"), "-rf", "--", &target], &[]).await?;
         let repo_text = repo.to_string_lossy().into_owned();
         let clone = ["clone", "--quiet", "--no-hardlinks", "--single-branch", "--branch", &copy.main, &repo_text, &target];
         copy_git(state, work, Some(&repo), &clone, &[]).await?;
@@ -942,7 +1022,7 @@ async fn reset(state: &AppState, copy: &Copy, repo: &FsPath, to: &str) -> Result
     let path = &copy.path;
     let clean = "rm -rf .git/hooks .git/info/attributes .git/objects/info/alternates .git/index.lock && \
                  printf '[core]\\n\\trepositoryformatversion = 0\\n\\tfilemode = true\\n\\tbare = false\\n\\tlogallrefupdates = true\\n' > .git/config";
-    in_folder(state, path, None, &["/bin/sh", "-c", clean], &[]).await?;
+    in_folder(state, path, None, &[&system_program("sh"), "-c", clean], &[]).await?;
     let repo_text = repo.to_string_lossy().into_owned();
     let wanted = format!("refs/heads/{}", copy.main);
     copy_git(state, path, Some(repo), &["fetch", "--quiet", "--no-tags", &repo_text, &wanted], &[]).await?;
@@ -1001,13 +1081,15 @@ fn contained(
     let mut bind = |how: &str, path: &FsPath| {
         command.arg(how).arg(path.as_os_str()).arg(path.as_os_str());
     };
-    // The system, read only (merged /usr: /bin, /sbin and /lib point into it), and the name resolver's files, but
-    // nothing else of /run (the Docker socket and the like are there).
+    // The system, read only, and the name resolver's files, but nothing else of /run (the Docker socket and the like
+    // are there). Its top folders (/bin, /lib…) come later, as the system has them.
     bind("--ro-bind", FsPath::new("/usr"));
     bind("--ro-bind", FsPath::new("/etc"));
-    if FsPath::new("/run/systemd/resolve").is_dir() {
-        bind("--ro-bind", FsPath::new("/run/systemd/resolve"));
-    }
+    drop(bind);
+    command.args(resolver());
+    let mut bind = |how: &str, path: &FsPath| {
+        command.arg(how).arg(path.as_os_str()).arg(path.as_os_str());
+    };
     // Claude Code itself, and the Rust toolchain (rustup's toolchains, and its commands), read only.
     if let Some(versions) = claude.parent() {
         bind("--ro-bind", versions);
@@ -1059,8 +1141,8 @@ fn contained(
     for mask in masks {
         command.arg("--tmpfs").arg(mask.as_os_str()).arg("--remount-ro").arg(mask.as_os_str());
     }
-    command.args(["--symlink", "usr/bin", "/bin", "--symlink", "usr/sbin", "/sbin", "--symlink", "usr/lib", "/lib"]);
-    command.args(["--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
+    command.args(tops_args(top));
+    command.args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
     let cargo_bin = user_home.as_ref().map(|h| h.join(".cargo/bin")).filter(|b| b.is_dir());
     if let Some(cargo_bin) = &cargo_bin {
         command.arg("--ro-bind").arg(cargo_bin.as_os_str()).arg("/opt/cargo/bin");
@@ -1903,7 +1985,7 @@ async fn bring_in_as(
     let bundle = BUNDLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let outgoing = folder(&state.data).join(format!("outgoing-{bundle}.bundle"));
     let outgoing_text = outgoing.to_string_lossy().into_owned();
-    in_folder(state, &copy.path, None, &["/usr/bin/rm", "-f", "--", &outgoing_text], &[]).await?;
+    in_folder(state, &copy.path, None, &[&system_program("rm"), "-f", "--", &outgoing_text], &[]).await?;
     let not_base = format!("^{base}");
     let bundled =
         copy_git(state, &copy.path, None, &["bundle", "create", "--quiet", &outgoing_text, "HEAD", &not_base], &[]).await;
@@ -2484,6 +2566,94 @@ pub(crate) mod tests {
         assert_eq!(rows, 0);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn the_container_shows_the_system_as_it_has_it() {
+        let os = |args: &[&str]| args.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        // A merged /usr, as on the team's server: the links made again, as they always were.
+        let merged = |path: &FsPath| match path.to_str().unwrap() {
+            "/bin" => Top::Link("usr/bin".into()),
+            "/sbin" => Top::Link("usr/sbin".into()),
+            "/lib" => Top::Link("usr/lib".into()),
+            "/lib64" => Top::Link("usr/lib64".into()),
+            _ => Top::Missing,
+        };
+        let links = ["--symlink", "usr/bin", "/bin", "--symlink", "usr/sbin", "/sbin", "--symlink", "usr/lib", "/lib"];
+        assert_eq!(tops_args(merged), os(&[&links[..], &["--symlink", "usr/lib64", "/lib64"]].concat()));
+        // Real folders, with no merged /usr (and a 32-bit one): bound read only; what is not there, left out.
+        let split = |path: &FsPath| match path.to_str().unwrap() {
+            "/bin" | "/sbin" | "/lib" | "/lib32" => Top::Folder,
+            _ => Top::Missing,
+        };
+        let bound = ["--ro-bind", "/bin", "/bin", "--ro-bind", "/sbin", "/sbin", "--ro-bind", "/lib", "/lib"];
+        assert_eq!(tops_args(split), os(&[&bound[..], &["--ro-bind", "/lib32", "/lib32"]].concat()));
+        // An absolute link stays as it is.
+        let absolute = |path: &FsPath| if path == FsPath::new("/bin") { Top::Link("/usr/bin".into()) } else { Top::Missing };
+        assert_eq!(tops_args(absolute), os(&["--symlink", "/usr/bin", "/bin"]));
+
+        // The name resolver: systemd-resolved's stub, as here: its folder, as it always was.
+        let stub = Some(PathBuf::from("/run/systemd/resolve/stub-resolv.conf"));
+        assert_eq!(resolver_args(true, stub), os(&["--ro-bind", RESOLVED, RESOLVED]));
+        // NetworkManager's file (or any other's): that file alone.
+        let elsewhere = "/run/NetworkManager/resolv.conf";
+        assert_eq!(resolver_args(false, Some(elsewhere.into())), os(&["--ro-bind", elsewhere, elsewhere]));
+        assert_eq!(
+            resolver_args(true, Some(elsewhere.into())),
+            os(&["--ro-bind", RESOLVED, RESOLVED, "--ro-bind", elsewhere, elsewhere])
+        );
+        // A file of /etc's own (bound with it), or none.
+        assert!(resolver_args(false, Some("/etc/resolv.conf".into())).is_empty());
+        assert!(resolver_args(false, None).is_empty());
+
+        // The few programs run in a container, where the system has them.
+        let usr = |path: &FsPath| path.starts_with("/usr/bin");
+        assert_eq!(system_program_in("git", usr), "/usr/bin/git");
+        assert_eq!(system_program_in("sh", usr), "/usr/bin/sh");
+        assert_eq!(system_program_in("sh", |path| path.starts_with("/usr/bin") || path == FsPath::new("/bin/sh")), "/bin/sh");
+        assert_eq!(system_program_in("find", |path| path.starts_with("/bin")), "/bin/find");
+        assert_eq!(system_program_in("git", |path| path.starts_with("/usr/local")), "/usr/local/bin/git");
+        assert_eq!(system_program_in("git", |_| false), "git");
+    }
+
+    #[test]
+    fn on_a_merged_usr_the_container_is_as_it_was() {
+        // (Only where the system is laid out as the team's server is.)
+        let merged = [("/bin", "usr/bin"), ("/sbin", "usr/sbin"), ("/lib", "usr/lib"), ("/lib64", "usr/lib64")]
+            .iter()
+            .all(|(path, to)| top(FsPath::new(path)) == Top::Link(to.into()))
+            && ["/lib32", "/libx32"].iter().all(|path| top(FsPath::new(path)) == Top::Missing);
+        let resolv = std::fs::canonicalize("/etc/resolv.conf").ok().filter(|t| t.is_file());
+        let stub = resolv.as_ref().is_none_or(|t| t.starts_with("/etc") || t.starts_with(RESOLVED));
+        if !merged || !stub {
+            return;
+        }
+        let args = |command: &tokio::process::Command| -> Vec<String> {
+            command.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+        };
+        let mut before = vec!["--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc"];
+        if FsPath::new(RESOLVED).is_dir() {
+            before.extend(["--ro-bind", RESOLVED, RESOLVED]);
+        }
+        before.extend(["--symlink", "usr/bin", "/bin", "--symlink", "usr/sbin", "/sbin", "--symlink", "usr/lib", "/lib"]);
+        before.extend(["--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
+        before.extend(["--unshare-all", "--die-with-parent", "--new-session", "--share-net"]);
+        assert_eq!(args(&jail(FsPath::new("/usr/bin/bwrap"), true)), before);
+        // Claude Code's container: the system first, its top folders after the folders it is given, as before.
+        let data = PathBuf::from("/srv/workspace");
+        let identity = Identity { name: "Claude".into(), address: "claude@host.example".into() };
+        let claude = FsPath::new("/opt/claude/versions/1/claude");
+        let sessions = data.join("agent-sessions/1-0");
+        let command =
+            contained(FsPath::new("/usr/bin/bwrap"), claude, &data, &[], &identity, &[], &[], &sessions, None, None, None);
+        let got = args(&command);
+        let start = ["-n", "10", "/usr/bin/bwrap", "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc"];
+        assert_eq!(got[..start.len()], start);
+        let tops = ["--symlink", "usr/bin", "/bin", "--symlink", "usr/sbin", "/sbin", "--symlink", "usr/lib", "/lib"];
+        let tops =
+            [&tops[..], &["--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]].concat();
+        assert!(got.windows(tops.len()).any(|w| w == tops), "{got:?}");
+        assert_eq!(got.iter().filter(|a| *a == "--symlink").count(), 4);
     }
 
     #[tokio::test]
