@@ -18,6 +18,7 @@ mod highlight;
 mod icons;
 mod keep;
 mod live;
+mod looks;
 mod manage;
 mod markdown;
 mod menu;

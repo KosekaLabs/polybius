@@ -139,6 +139,7 @@ fn agent_row(store: Store, id: Id) -> View {
     };
     let deploys =
         right("May deploy", "Deploys and rolls back Polybius, only for someone who may deploy too.", deploy_switch(store, id));
+    let looks = crate::looks::section(store, id);
     view! {
         li(class="space-y-2 py-2 first:pt-0 last:pb-0") {
             div(class="flex items-center gap-2") {
@@ -196,6 +197,10 @@ fn agent_row(store: Store, id: Id) -> View {
             div {
                 span(class="label mb-0") { "Rights" }
                 ul(class="divide-y divide-border text-sm") { (deploys) }
+            }
+            div {
+                span(class="label") { "Scheduled looks" }
+                (looks)
             }
             button(r#type="button", class="btn btn-small btn-glass", on:click=open_settings) {
                 (icon("settings", "h-4 w-4")) "Model, effort and sign-in"
