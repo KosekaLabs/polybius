@@ -311,8 +311,48 @@ fn managers_section(store: Store, id: Id) -> View {
     }
 }
 
-/// A channel's settings: its display name, picture or icon and topic, who manages it, its folder, its people. Whoever
-/// manages it changes them; the others see them.
+/// Where the channel sits among the channels, for everyone (the admin only): a place up or down, from the keyboard as
+/// well, as dragging it in the sidebar does (`public/ui/reorder.js`).
+fn place_in_list(store: Store, id: Id) -> View {
+    let place = create_selector(move || {
+        let ids = store.channel_ids();
+        ids.iter().position(|c| *c == id).map(|i| (i, ids.len()))
+    });
+    let move_by = move |up: bool| {
+        let mut ids = store.channel_ids();
+        let Some(i) = ids.iter().position(|c| *c == id) else { return };
+        let j = if up { i.checked_sub(1) } else { Some(i + 1).filter(|j| *j < ids.len()) };
+        if let Some(j) = j {
+            ids.swap(i, j);
+            store.reorder_channels(ids);
+        }
+    };
+    let first = move || place.get().is_none_or(|(i, _)| i == 0);
+    let last = move || place.get().is_none_or(|(i, n)| i + 1 == n);
+    view! {
+        div(class="space-y-1") {
+            span(class="label mb-0") { "Place in the sidebar" }
+            div(class="flex items-center gap-1 rounded bg-[var(--hover)] p-1 pl-2") {
+                span(class="channel-badge h-9 w-9") { (icon("sort-vertical", "h-[18px] w-[18px]")) }
+                div(class="min-w-0 flex-1") {
+                    p(class="text-sm font-medium", aria-live="polite") {
+                        (move || place.get().map(|(i, n)| format!("{} of {n}", i + 1)).unwrap_or_default())
+                    }
+                    p(class="text-xs text-muted") { "Everyone sees their channels in this order. You can also drag it in the sidebar." }
+                }
+                button(r#type="button", class="btn btn-icon btn-small btn-glass", aria-label="Move up", title="Move up", disabled=first, on:click=move |_| move_by(true)) {
+                    (icon("alt-arrow-up", "h-4 w-4"))
+                }
+                button(r#type="button", class="btn btn-icon btn-small btn-glass", aria-label="Move down", title="Move down", disabled=last, on:click=move |_| move_by(false)) {
+                    (icon("alt-arrow-down", "h-4 w-4"))
+                }
+            }
+        }
+    }
+}
+
+/// A channel's settings: its display name, picture or icon and topic, who manages it, its folder, its people, and for
+/// the admin its place among the channels. Whoever manages it changes them; the others see them.
 fn channel_settings(store: Store, id: Id) -> View {
     let Some(channel) = store.channel(id).filter(|c| c.kind == ChannelKind::Channel) else {
         return view! { p(class="text-sm text-muted") { "This channel is gone." } };
@@ -523,6 +563,7 @@ fn channel_settings(store: Store, id: Id) -> View {
                     )
                 }
             }
+            (if is_admin { place_in_list(store, id) } else { view! {} })
             (if is_admin { crate::archive::channel_actions(store, id) } else { view! {} })
         }
     }
