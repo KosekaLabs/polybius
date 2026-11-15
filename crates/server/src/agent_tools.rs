@@ -38,7 +38,7 @@ use crate::{AppState, auth::role, db::now, jobs::Place};
 
 mod drafting;
 
-pub use drafting::Folders;
+pub use drafting::{Folders, unsent};
 
 /// The tools' MCP server, as Claude Code names it: its tools are `mcp__polybius-workspace__parties` and so on.
 /// (Claude Code keeps the name `workspace` for one of its own, and leaves out a server called that.)
@@ -254,11 +254,6 @@ pub async fn address(state: &AppState, channel: &Channel, thread_root: Option<Id
     })
 }
 
-/// Whether the agent has a draft, not sent yet, in a place.
-pub fn has_draft(state: &AppState, agent: Id, at: Place) -> bool {
-    state.live.drafts(|drafts| drafts.attachment_ids((agent, at.0, at.1)).is_some())
-}
-
 /// One call from the container: read (within the size cap), done, answered.
 async fn serve(state: &AppState, caller: &Caller, calls: &Calls, stream: tokio::net::UnixStream) {
     let (reader, mut writer) = stream.into_split();
@@ -368,7 +363,8 @@ enum Target {
 /// The party or channel a tool is given.
 async fn target(state: &AppState, given: &str) -> Result<Target, String> {
     let given = given.trim();
-    if let Some(username) = given.strip_prefix('@') {
+    // (Its prompt shows every `@` as a full-width one, which it may give back.)
+    if let Some(username) = given.strip_prefix('@').or_else(|| given.strip_prefix('\u{FF20}')) {
         let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
         return users
             .into_iter()
