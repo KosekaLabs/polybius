@@ -301,6 +301,8 @@ pub struct Store {
     pub code_drafts: Signal<HashMap<EditKey, EditDraft>>,
     /// Counts the changes to comments on lines of pull requests' changes, so the pull request shown reads them again.
     pub comments_version: Signal<u32>,
+    /// Counts the changes to the archived channels (the admin's), so their list in the settings is read again.
+    pub archived_version: Signal<u32>,
     /// A comment on a line to show in its pull request's changes, asked for from its thread.
     pub code_focus: Signal<Option<Id>>,
     /// The comments on lines being written, by pull request.
@@ -410,6 +412,7 @@ impl Store {
             code_version: create_signal(0),
             code_drafts: create_signal(HashMap::new()),
             comments_version: create_signal(0),
+            archived_version: create_signal(0),
             code_focus: create_signal(None),
             review_drafts: create_signal(HashMap::new()),
             resolve_drafts: create_signal(HashMap::new()),
@@ -979,6 +982,7 @@ impl Store {
                     self.reads.update(|known| crate::reads::take(known, mark));
                 }
             }
+            Event::ArchivedChanged => self.archived_version.update(|v| *v += 1),
         }
     }
 }
