@@ -1,10 +1,10 @@
-//! The settings: one's profile (picture, name, username), password, the appearance on this device (theme and
-//! mode), the space itself (for admins: its name, invites, its backups and its address), and signing out. Polybius
-//! never asks for an email address.
+//! The settings: one's profile (picture, name, username, GitHub account), password, the appearance on this device
+//! (theme and mode), the space itself (for admins: its name, invites, its backups and its address), and signing out.
+//! Polybius never asks for an email address.
 
 use polybius_protocol::{
     Address, AgentCode, AgentSetup, AgentSignIn, Backup, Backups, ChangePassword, EditAddress, EditAgent, EditBackups,
-    EditProfile, EditSpace, Invite, Mode, Space, Theme, User,
+    EditProfile, EditSpace, Invite, LinkGithub, Mode, Space, Theme, User,
 };
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
@@ -195,9 +195,119 @@ fn profile(store: Store) -> View {
                 view! {}
             })
         }
+        (github(store))
         (live_drafts_switch(store))
     };
     card("Profile", "", content)
+}
+
+/// One's GitHub account: linked by its username (the server looks it up on GitHub), shown as a link to the account so
+/// one can check it is theirs, and unlinked.
+fn github(store: Store) -> View {
+    let linked = create_selector(move || store.me.with(|m| m.as_ref().and_then(|u| u.github_login.clone())));
+    let asking = create_signal(false);
+    let login = create_signal(String::new());
+    let busy = create_signal(false);
+    let take = move |user: User| {
+        store.apply(polybius_protocol::Event::UserUpdated(user));
+    };
+    let link = move |e: web_sys::SubmitEvent| {
+        e.prevent_default();
+        let form = LinkGithub { login: login.with(|l| l.trim().to_owned()) };
+        if form.login.is_empty() || busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        spawn_local(async move {
+            let result = api::put::<User>("/api/me/github", &form).await;
+            if busy.is_alive() {
+                busy.set(false);
+            }
+            match result {
+                Ok(user) => {
+                    if asking.is_alive() {
+                        asking.set(false);
+                        login.set(String::new());
+                    }
+                    take(user);
+                }
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    let unlink = move |_| {
+        busy.set(true);
+        spawn_local(async move {
+            let result = api::delete::<User>("/api/me/github").await;
+            if busy.is_alive() {
+                busy.set(false);
+            }
+            match result {
+                Ok(user) => take(user),
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    let cancel = move || {
+        asking.set(false);
+        login.set(String::new());
+    };
+    view! {
+        div(class="space-y-1/2") {
+            div(class="flex flex-wrap items-center justify-between gap-1") {
+                span(class="label mb-0") { "GitHub" }
+                (match linked.get_clone() {
+                    Some(name) => {
+                        let href = format!("https://github.com/{name}");
+                        view! {
+                            div(class="flex flex-wrap items-center gap-1") {
+                                a(class="text-sm font-medium hover:underline", href=href, target="_blank", rel="noopener noreferrer") { "@" (name) }
+                                button(r#type="button", class="btn btn-danger", disabled=busy.get(), on:click=unlink) { "Unlink" }
+                            }
+                        }
+                    }
+                    None if asking.get() => view! {},
+                    None => view! {
+                        button(r#type="button", class="btn btn-glass", on:click=move |_| asking.set(true)) { "Link GitHub" }
+                    },
+                })
+            }
+            (if asking.get() && linked.with(Option::is_none) { github_field(login, busy, link, cancel) } else { view! {} })
+            p(class="hint") { "Your commits, and those made at your request, will show as yours on GitHub." }
+        }
+    }
+}
+
+/// The field one gives one's GitHub username in (focused when it shows; Enter links, Escape closes it).
+fn github_field(
+    login: Signal<String>,
+    busy: Signal<bool>,
+    link: impl Fn(web_sys::SubmitEvent) + 'static,
+    cancel: impl Fn() + Copy + 'static,
+) -> View {
+    let field = create_node_ref();
+    on_mount(move || {
+        if let Some(field) = field.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) {
+            let _ = field.focus();
+        }
+    });
+    let on_key = move |e: web_sys::KeyboardEvent| {
+        if e.key() == "Escape" {
+            cancel();
+        }
+    };
+    view! {
+        form(class="flex items-center gap-1", on:submit=link) {
+            div(class="field handle-field min-w-0 flex-1") {
+                span(aria-hidden="true") { "@" }
+                input(r#ref=field, aria-label="GitHub username", placeholder="username", maxlength="39", autocapitalize="off", autocomplete="off", bind:value=login, on:keydown=on_key)
+            }
+            button(r#type="submit", class="btn btn-primary h-11", disabled=move || busy.get() || login.with(|l| l.trim().is_empty())) {
+                (if busy.get() { "Linking…" } else { "Link" })
+            }
+            button(r#type="button", class="btn h-11", on:click=move |_| cancel()) { "Cancel" }
+        }
+    }
 }
 
 /// Whether one's drafts show live to the others in a conversation: on or off, saved at once.
