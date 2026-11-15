@@ -1,17 +1,20 @@
-//! Which version the web client runs, against the server's. A deploy builds both from one commit, and the client keeps
-//! it from its build; the server says its own with the workspace, read each time the live connection opens (so after a
-//! deploy's or a rollback's restart), and at `GET /api/version`, asked every few minutes and when the page comes back in
-//! front (for a page that stays connected through a change). While the two differ, a small pill at the top says
-//! "Polybius was updated", with Reload: it covers nothing of the conversation, cannot be dismissed, and goes once they
-//! match, after a reload in practice. A local build, or a server a deploy did not build, is `dev`, which never counts as
-//! a difference.
+//! Which version the web client runs, against the one the server serves. A deploy builds both from one commit and puts
+//! them in place together, at its restart; the client keeps the commit from its build, and the server says the commit
+//! of the web client it serves (as the deploy stamped it) with the workspace, read each time the live connection opens
+//! (so after a deploy's or a rollback's restart), and at `GET /api/version`, asked every few minutes and when the page
+//! comes back in front (for a page that stays connected through a change). So the two differ only when a reload brings
+//! the client the server serves. While they do, a small pill at the top says "Polybius was updated", with Reload: it
+//! covers nothing of the conversation, sits as far from the top of the window as the sidebar does, cannot be dismissed,
+//! and goes once they match, after a reload in practice. A local build, or a client a deploy did not build, is `dev`,
+//! which never counts as a difference.
 
 use std::cell::Cell;
 
+use futures_util::future::select;
 use polybius_protocol::Version;
 use sycamore::prelude::*;
-use wasm_bindgen::{JsCast, closure::Closure};
-use wasm_bindgen_futures::spawn_local;
+use wasm_bindgen::{JsCast, JsValue, closure::Closure};
+use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::{
     api,
@@ -27,6 +30,8 @@ pub const BUILT_FROM: &str = match option_env!("POLYBIUS_COMMIT") {
 
 /// How often the server's version is asked, besides when the live connection opens, in milliseconds.
 const CHECK_MS: u32 = 5 * 60 * 1000;
+/// How long a reload waits for the service worker to update, at most, in milliseconds.
+const UPDATE_MS: u32 = 3000;
 
 /// Whether a version names a commit: not `dev`, and not unknown.
 fn known(version: &str) -> bool {
@@ -34,7 +39,8 @@ fn known(version: &str) -> bool {
     !version.is_empty() && !version.eq_ignore_ascii_case("dev") && !version.eq_ignore_ascii_case("unknown")
 }
 
-/// Whether the client should be reloaded: both versions name a commit, and not the same one.
+/// Whether the client should be reloaded: both versions (this client's, and the one the server serves) name a commit,
+/// and not the same one.
 pub fn mismatch(client: &str, server: Option<&str>) -> bool {
     match server {
         Some(server) if known(client) && known(server) => !client.trim().eq_ignore_ascii_case(server.trim()),
@@ -69,7 +75,34 @@ pub fn watch(store: Store) {
     on_change.forget(); // lives as long as the page
 }
 
-/// "Polybius was updated", with Reload, at the top while the client and the server are not the same version.
+/// Reloads the page, past every cache: the service worker is asked to update first (a new one takes over at once, and
+/// it keeps no copies), then the page is asked again (the server has it checked each time). A browser without a
+/// service worker just reloads.
+fn reload() {
+    spawn_local(async {
+        let Some(window) = web_sys::window() else { return };
+        let there = |value: &JsValue| !value.is_undefined() && !value.is_null();
+        let get = |on: &JsValue, name: &str| js_sys::Reflect::get(on, &JsValue::from_str(name)).ok().filter(there);
+        // (Looked up, not called blindly: an insecure page has no service workers.)
+        let call = |on: &JsValue, name: &str| {
+            let method = get(on, name)?.dyn_into::<js_sys::Function>().ok()?;
+            method.call0(on).ok()?.dyn_into::<js_sys::Promise>().ok()
+        };
+        let updated = async {
+            let registration = match get(&window.navigator(), "serviceWorker").and_then(|c| call(&c, "getRegistration")) {
+                Some(asked) => JsFuture::from(asked).await.ok().filter(there),
+                None => None,
+            };
+            if let Some(update) = registration.and_then(|r| call(&r, "update")) {
+                let _ = JsFuture::from(update).await;
+            }
+        };
+        let _ = select(Box::pin(updated), Box::pin(gloo_timers::future::TimeoutFuture::new(UPDATE_MS))).await;
+        let _ = window.location().reload();
+    });
+}
+
+/// "Polybius was updated", with Reload, at the top while this client is not the one the server serves.
 pub fn pill(store: Store) -> View {
     let outdated = create_selector(move || {
         store.phase.get() == Phase::Ready && store.server_version.with(|server| mismatch(BUILT_FROM, server.as_deref()))
@@ -77,13 +110,10 @@ pub fn pill(store: Store) -> View {
     view! {
         (if outdated.get() {
             view! {
-                div(class="glass fixed inset-x-0 top-[calc(env(safe-area-inset-top)+var(--space-1-2))] z-[85] mx-auto flex w-max max-w-[calc(100vw_-_2*var(--space))] items-center gap-1/2 rounded-full py-1/4 pl-1 pr-1/4 text-sm text-text", role="status") {
+                // (As far from the top of the window as the sidebar, the phone's safe area added the same way.)
+                div(class="glass fixed inset-x-0 top-[calc(var(--space)+env(safe-area-inset-top,0px))] z-[85] mx-auto flex w-max max-w-[calc(100vw_-_2*var(--space))] items-center gap-1/2 rounded-full py-1/4 pl-1 pr-1/4 text-sm text-text", role="status") {
                     span(class="truncate") { "Polybius was updated" }
-                    button(r#type="button", class="btn btn-small btn-primary shrink-0", on:click=|_| {
-                        if let Some(window) = web_sys::window() {
-                            let _ = window.location().reload();
-                        }
-                    }) {
+                    button(r#type="button", class="btn btn-small btn-primary shrink-0", on:click=|_| reload()) {
                         (icon("restart", "h-4 w-4"))
                         "Reload"
                     }
@@ -107,6 +137,9 @@ mod tests {
         assert!(mismatch(ONE, Some(TWO)));
         assert!(!mismatch(ONE, Some(ONE)));
         assert!(!mismatch(ONE, Some(&ONE.to_uppercase())));
+        // The served client's commit as its stamp names it, a line of its own.
+        assert!(!mismatch(ONE, Some(&format!("{ONE}\n"))));
+        assert!(mismatch(ONE, Some(&format!("{TWO}\n"))));
         // `dev` or unknown on either side: no false alarm.
         assert!(!mismatch("dev", Some(TWO)));
         assert!(!mismatch(ONE, Some("dev")));
