@@ -295,8 +295,8 @@ async fn serve(state: &AppState, caller: &Caller, calls: &Calls, stream: tokio::
 /// Does what a tool is called for, for `caller`: what it answers, or why it cannot.
 pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, arguments: &Value) -> Result<Value, String> {
     match tool {
-        "parties" => parties(state).await,
-        "channels" => channels(state).await,
+        "parties" => parties(state, caller).await,
+        "channels" => channels(state, caller).await,
         "read" => read(state, caller, arguments).await,
         "post" => post(state, caller, calls, arguments).await,
         "draft" => drafting::draft(state, caller, calls, arguments).await,
@@ -323,11 +323,22 @@ fn has_repository(state: &AppState, channel: &Channel) -> bool {
     state.git.path_of(channel.id).is_dir()
 }
 
-/// Every party, with the channels each is in, and whether the agent may change each one's repository when they ask
-/// (Polybius's own rule: they are in it, or they are the admin, whose requests reach every channel).
-async fn parties(state: &AppState) -> Result<Value, String> {
-    let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
+/// The channels the agent may know of for the person who asked: every one, unless the admin keeps it to the asker's
+/// channels (the admin's requests see all).
+async fn known_channels(state: &AppState, caller: &Caller) -> Result<Vec<Channel>, String> {
     let channels = crate::chat::all_channels(&state.db).await.map_err(failed)?;
+    if caller.asker.is_admin || !crate::space::agent_reads_own(&state.db).await {
+        return Ok(channels);
+    }
+    Ok(channels.into_iter().filter(|c| c.members.contains(&caller.asker.id)).collect())
+}
+
+/// Every party, with the channels each is in (of those the agent may know of for the asker), and whether the agent may
+/// change each one's repository when they ask (Polybius's own rule: they are in it, or they are the admin, whose
+/// requests reach every channel).
+async fn parties(state: &AppState, caller: &Caller) -> Result<Value, String> {
+    let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
+    let channels = known_channels(state, caller).await?;
     let listed: Vec<Value> = users
         .iter()
         .map(|user| {
@@ -348,10 +359,10 @@ async fn parties(state: &AppState) -> Result<Value, String> {
     Ok(json!({ "parties": listed }))
 }
 
-/// Every channel, with its members.
-async fn channels(state: &AppState) -> Result<Value, String> {
+/// Every channel the agent may know of for the asker, with its members.
+async fn channels(state: &AppState, caller: &Caller) -> Result<Value, String> {
     let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
-    let channels = crate::chat::all_channels(&state.db).await.map_err(failed)?;
+    let channels = known_channels(state, caller).await?;
     let listed: Vec<Value> = channels
         .iter()
         .map(|c| {
@@ -670,14 +681,16 @@ fn listing() -> Value {
         {
             "name": "parties",
             "description": "Everyone in the workspace, people and agents: each is a party, with a role (admin: exactly one; \
-                agent; member), the channels they are in, and for each whether you may change its repository when they \
-                ask (they are in it; the admin may have any channel changed), and whether they may deploy Polybius.",
+                agent; member), the channels they are in (of those you may know of for the person you work for), and \
+                for each whether you may change its repository when they ask (they are in it; the admin may have any \
+                channel changed), and whether they may deploy Polybius.",
             "inputSchema": { "type": "object", "properties": {} },
         },
         {
             "name": "channels",
-            "description": "Every channel of the workspace: its id, its fixed name (`#name`, which never changes), the \
-                name people see, its topic, whether it has a repository, and its members with their roles.",
+            "description": "The workspace's channels (every one, or only those of the person you work for, as the admin \
+                set it): its id, its fixed name (`#name`, which never changes), the name people see, its topic, whether \
+                it has a repository, and its members with their roles.",
             "inputSchema": { "type": "object", "properties": {} },
         },
         {
@@ -907,7 +920,8 @@ mod tests {
         assert_eq!(found("3"), Ok(3));
         assert!(found("nowhere").unwrap_err().contains("There is no channel"));
         // The channels' list names each by its slug, and by the name people see.
-        let listed = super::channels(&state).await.unwrap();
+        let users = crate::auth::all_users(&state.db).await.unwrap();
+        let listed = super::channels(&state, &caller(&users, 0)).await.unwrap();
         let design = listed["channels"].as_array().unwrap().iter().find(|c| c["id"] == 2).unwrap().clone();
         assert_eq!((design["name"].as_str(), design["display_name"].as_str()), (Some("#design"), Some("Website redesign")));
         drop(state);
@@ -998,6 +1012,20 @@ mod tests {
         // No channel here has a repository yet, and the agent never changes one for an agent.
         assert_eq!(parties[1]["channels"][0]["may_change"], false);
         assert_eq!(parties[3]["channels"][0]["may_change"], false);
+        // A new workspace keeps the agent to the asker's channels: Bo's request sees only Bo's, the admin's all.
+        let named = |got: Value| -> Vec<String> {
+            got["channels"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_owned()).collect()
+        };
+        let got = call(&state, &caller(&users, 1), &calls, "channels", &json!({})).await.unwrap();
+        assert_eq!(named(got), ["#general", "#team"]);
+        let got = call(&state, &caller(&users, 0), &calls, "channels", &json!({})).await.unwrap();
+        assert_eq!(named(got), ["#design", "#general", "#team"]);
+        let got = call(&state, &caller(&users, 1), &calls, "parties", &json!({})).await.unwrap();
+        let cy: Vec<&str> =
+            got["parties"][2]["channels"].as_array().unwrap().iter().map(|c| c["channel"].as_str().unwrap()).collect();
+        assert_eq!(cy, ["#team"], "Cy's #design is not Bo's to know of");
+        // Open reading: every channel, whoever asks.
+        crate::db::set_setting(&state.db, crate::space::AGENT_READS_OWN, Some("0")).await.unwrap();
         let got = call(&state, &caller(&users, 1), &calls, "channels", &json!({})).await.unwrap();
         let channels = got["channels"].as_array().unwrap();
         assert_eq!(channels.len(), 3, "direct conversations are not channels");

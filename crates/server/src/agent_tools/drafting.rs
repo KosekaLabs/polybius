@@ -56,6 +56,8 @@ pub struct Folders {
     places: Vec<(PathBuf, PathBuf)>,
     /// What is never attached: its Claude Code settings and sign-in.
     hidden: Vec<PathBuf>,
+    /// What is hidden from it in this piece of work: the copies of channels it is not given.
+    closed: Vec<PathBuf>,
 }
 
 impl Folders {
@@ -63,7 +65,19 @@ impl Folders {
     /// and what is never attached, `hidden`.
     pub fn new(data: &Path, home: &Path, mut places: Vec<(PathBuf, PathBuf)>, hidden: Vec<PathBuf>) -> Folders {
         places.sort_by_key(|(shown, _)| std::cmp::Reverse(shown.components().count()));
-        Folders { data: data.to_owned(), home: home.to_owned(), places, hidden }
+        Folders { data: data.to_owned(), home: home.to_owned(), places, hidden, closed: Vec::new() }
+    }
+
+    /// The same, with the folders hidden from the agent in this piece of work (`closed`), never attached either.
+    pub fn closing(mut self, closed: Vec<PathBuf>) -> Folders {
+        self.closed = closed;
+        self
+    }
+
+    /// Where a file the agent names is, if it may attach it (for tests elsewhere).
+    #[cfg(test)]
+    pub fn attachable(&self, given: &str) -> Result<PathBuf, String> {
+        self.find(given)
     }
 
     /// Where a file the agent names is on the server, if it lies in its own folders: its path as the container shows
@@ -83,6 +97,9 @@ impl Folders {
         }
         if self.hidden.iter().any(|hidden| path.starts_with(hidden)) {
             return Err("Your Claude Code settings and sign-in are never attached.".into());
+        }
+        if self.closed.iter().any(|closed| path.starts_with(closed)) {
+            return Err(format!("{given} is not in your folders for this work."));
         }
         for (shown, real) in &self.places {
             if let Ok(rest) = path.strip_prefix(shown) {
