@@ -929,7 +929,7 @@ fn conversation_header(store: Store) -> View {
         })
     });
     view! {
-        header(class="main-head absolute inset-x-0 top-0 z-30 px-[var(--space)] pb-1/3", data-size-var="--header-height") {
+        header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height") {
             div(class="mx-auto flex h-[var(--entry-height)] w-full max-w-[60rem] items-center gap-1 pl-1/3") {
                 (crate::app::menu_button(store))
                 (match shown.get_clone() {
@@ -1145,7 +1145,7 @@ fn conversation_body(
     view! {
         div(
             r#ref=list,
-            class="absolute inset-0 overflow-y-auto overscroll-contain px-[var(--space)]",
+            class="absolute inset-0 overflow-y-auto overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
             style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--space-3) - var(--space));",
         ) {
             div(class="mx-auto w-full max-w-[60rem]") {

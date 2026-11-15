@@ -258,9 +258,15 @@
 
 	/* The main area, between the sidebar and the thread. How far it stands from the window's edges (--reach-left and
 	   --reach-right) is kept apart, so the blurs of the views in it can reach past it to the window's edges (.menu-blur). */
+	/* The main area starts one gap from the sidebar (and from an open thread beside it), so its header, messages and
+	 * message box add no padding of their own on that side (`--edge-left`, `--edge-right`): whatever sits at their
+	 * edge, a hovered message say, is one gap from the sidebar, as the sidebar is from the window. Where the main area
+	 * meets the window's edge instead, they keep that gap themselves. */
 	.main-area {
 		--reach-left: calc(272px + var(--space-2) + env(safe-area-inset-left, 0px));
 		--reach-right: 0px;
+		--edge-left: 0px;
+		--edge-right: var(--space);
 		position: absolute;
 		top: 0;
 		bottom: 0;
@@ -286,6 +292,12 @@
 		width: 384px;
 		overflow: hidden;
 		animation: spawn var(--spawn) var(--ease) backwards;
+	}
+
+	@media (min-width: 1100px) {
+		.main-area.with-thread {
+			--edge-right: 0px;
+		}
 	}
 
 	@media (max-width: 1099px) {
@@ -319,6 +331,7 @@
 
 		.app-root.sidebar-retracted .main-area {
 			--reach-left: 0px;
+			--edge-left: var(--space);
 		}
 
 		/* Panes side by side (Files, a note, the code): the main area already starts one gap from the sidebar, so
@@ -366,6 +379,7 @@
 		.main-area {
 			--reach-left: 0px;
 			--reach-right: 0px;
+			--edge-left: var(--space);
 		}
 
 		.thread-pane {

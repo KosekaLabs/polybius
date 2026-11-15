@@ -915,7 +915,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
 
     view! {
         div(
-            class="composer-zone absolute inset-x-0 bottom-0 z-10 px-[var(--space)]",
+            class="composer-zone absolute inset-x-0 bottom-0 z-10 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
             data-size-var="--composer-height",
         ) {
             div(class="mx-auto w-full max-w-[60rem]") {
