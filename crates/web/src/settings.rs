@@ -960,6 +960,8 @@ pub fn Settings() -> View {
     // Built once here, where nothing is tracked: a card read inside the view would be rebuilt whenever what it read
     // changed (the profile, the space), losing what is being typed in it.
     let is_admin = store.me.with_untracked(|m| m.as_ref().is_some_and(|u| u.is_admin));
+    // (Those the admin lets deploy see the deployment too, without the workspace's other settings.)
+    let may_deploy = store.me.with_untracked(|m| m.as_ref().is_some_and(|u| u.is_admin || u.may_deploy));
     let profile_card = profile(store);
     let appearance = appearance_card();
     let notifications = notifications_card(store);
@@ -972,6 +974,8 @@ pub fn Settings() -> View {
             (address_card(store))
             (crate::deploy::deploy_card(store))
         }
+    } else if may_deploy {
+        crate::deploy::deploy_card(store)
     } else {
         view! {}
     };

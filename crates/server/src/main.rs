@@ -210,6 +210,7 @@ fn api() -> Router<AppState> {
         .route("/address", get(address::view).put(address::edit))
         .route("/deploy", get(deploy::view).put(deploy::edit).post(deploy::deploy_now))
         .route("/deploy/rollback", post(deploy::rollback))
+        .route("/deploy/grants/{id}", put(deploy::set_grant))
         .route("/agent", get(agents::view).put(agents::edit))
         .route("/agent/sign-in", post(agents::sign_in).delete(agents::cancel_sign_in))
         .route("/agent/sign-in/code", post(agents::sign_in_code))

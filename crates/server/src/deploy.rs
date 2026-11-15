@@ -19,6 +19,10 @@
 //! the restart comes in 2 minutes, to commit what is done and say where they stand; past those, they are stopped, their
 //! commits come onto the main branch, what they left uncommitted onto a branch of its own, and what they were asked
 //! runs again after the restart. The deploy's state says what it waits for.
+//!
+//! Who deploys: the admin, and the parties the admin lets (`may_deploy`, members or agents). The agent deploys only for
+//! someone who may deploy too, and the channel hears for whom ("Deploying abc1234, asked by Ada…"). Only the admin
+//! decides who may.
 
 use std::{
     ffi::OsString,
@@ -29,8 +33,13 @@ use std::{
     time::Duration,
 };
 
-use axum::{Json, extract::State};
-use polybius_protocol::{Channel, ChannelKind, DeployCommit, DeployState, Deployment, EditDeployment, Id, User};
+use axum::{
+    Json,
+    extract::{Path as UrlPath, State},
+};
+use polybius_protocol::{
+    Channel, ChannelKind, DeployCommit, DeployGrant, DeployState, Deployment, EditDeployment, Event, Id, User,
+};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
@@ -125,6 +134,9 @@ struct Restart {
     by: Id,
     #[serde(default)]
     starts: u32,
+    /// For whom the agent deployed, when it did.
+    #[serde(default)]
+    asked_by: Option<Id>,
 }
 
 fn read_record(data: &Path) -> Record {
@@ -388,9 +400,14 @@ async fn say(state: &AppState, channel: Option<Id>, by: Id, body: &str) {
     }
 }
 
-/// Starts a deploy of the source's branch, asked by `who`: answers the commit it deploys, and goes on in the
-/// background.
-pub async fn start(state: &AppState, who: &User) -> ApiResult<String> {
+/// ", asked by Ada", when the agent deploys for someone.
+fn asked_by(asker: Option<&User>) -> String {
+    asker.map(|asker| format!(", asked by {}", asker.display_name)).unwrap_or_default()
+}
+
+/// Starts a deploy of the source's branch, by `who` (for `asker`, when the agent deploys): answers the commit it
+/// deploys, and goes on in the background. Who may deploy is checked before.
+pub async fn start(state: &AppState, who: &User, asker: Option<&User>) -> ApiResult<String> {
     let Ok(running) = RUNNING.clone().try_lock_owned() else {
         return Err(ApiError::Conflict("A deploy is under way already.".into()));
     };
@@ -399,13 +416,13 @@ pub async fn start(state: &AppState, who: &User) -> ApiResult<String> {
     let commit = ready.commit.clone();
     step(&commit, "Getting the source", started_at);
     tracing::info!("{} deploys {commit} from #{}", who.username, ready.channel.name);
-    say(state, Some(ready.channel.id), who.id, &format!("Deploying {}…", short(&commit))).await;
-    let (state, who) = (state.clone(), who.clone());
+    say(state, Some(ready.channel.id), who.id, &format!("Deploying {}{}…", short(&commit), asked_by(asker))).await;
+    let (state, who, asker) = (state.clone(), who.clone(), asker.map(|a| a.id));
     tokio::spawn(async move {
         let _running = running;
         let (channel, commit) = (ready.channel.id, ready.commit.clone());
         // (A deploy that works never comes back here: the server restarts into its new version.)
-        if let Err(problem) = run(&state, &who, ready, started_at).await {
+        if let Err(problem) = run(&state, &who, asker, ready, started_at).await {
             let log = log_of(&state.data);
             note(&log, &format!("The deploy failed: {problem}."));
             tracing::warn!("The deploy of {commit} failed: {problem}");
@@ -423,7 +440,7 @@ pub async fn start(state: &AppState, who: &User) -> ApiResult<String> {
 
 /// Builds, tries, backs up, installs and restarts. Answers only if something failed (what is installed is then as it
 /// was).
-async fn run(state: &AppState, who: &User, ready: Ready, started_at: i64) -> Result<(), String> {
+async fn run(state: &AppState, who: &User, asker: Option<Id>, ready: Ready, started_at: i64) -> Result<(), String> {
     let log = log_of(&state.data);
     let commit = ready.commit.as_str();
     std::fs::write(
@@ -472,6 +489,7 @@ async fn run(state: &AppState, who: &User, ready: Ready, started_at: i64) -> Res
             channel: Some(ready.channel.id),
             by: who.id,
             starts: 0,
+            asked_by: asker,
         }),
     };
     if let Err(e) = write_record(&state.data, &record) {
@@ -814,7 +832,15 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>
         });
         let restart_for = Record {
             previous: COMMIT.map(str::to_owned),
-            restart: Some(Restart { why: Why::Rollback, commit: commit.clone(), failed: None, channel, by: who.id, starts: 0 }),
+            restart: Some(Restart {
+                why: Why::Rollback,
+                commit: commit.clone(),
+                failed: None,
+                channel,
+                by: who.id,
+                starts: 0,
+                asked_by: None,
+            }),
         };
         let problem = match swapped.and_then(|()| write_record(&state.data, &restart_for)) {
             Ok(()) => {
@@ -864,7 +890,15 @@ pub fn recover(data: &Path) {
     let (channel, by, failed) = (restart.channel, restart.by, restart.commit.clone());
     let recovered = Record {
         previous: failed.clone(),
-        restart: Some(Restart { why: Why::Recovery, commit: record.previous.clone(), failed, channel, by, starts: 0 }),
+        restart: Some(Restart {
+            why: Why::Recovery,
+            commit: record.previous.clone(),
+            failed,
+            channel,
+            by,
+            starts: 0,
+            asked_by: None,
+        }),
     };
     let _ = write_record(data, &recovered);
     let error = replace_process();
@@ -894,7 +928,15 @@ pub fn started(state: &AppState) {
     };
     tracing::info!("{body}");
     let state = state.clone();
-    tokio::spawn(async move { say(&state, restart.channel, restart.by, &body).await });
+    tokio::spawn(async move {
+        // (For whom the agent deployed, by their name now.)
+        let asker = match restart.asked_by {
+            Some(id) => crate::auth::user_by_id(&state.db, id).await.ok().flatten(),
+            None => None,
+        };
+        let body = format!("{body}{}", asked_by(asker.as_ref()));
+        say(&state, restart.channel, restart.by, &body).await;
+    });
 }
 
 /// A commit of the source, with its message's first line (empty if the repository does not have it).
@@ -1031,27 +1073,73 @@ pub async fn described(state: &AppState) -> ApiResult<String> {
             None => "A rollback puts the version before back.".to_owned(),
         });
     }
+    let users = crate::auth::all_users(&state.db).await?;
+    let granted: Vec<String> =
+        users.iter().filter(|u| u.may_deploy && !u.is_admin).map(|u| format!("@{}", u.username)).collect();
+    lines.push(if granted.is_empty() {
+        "Only the admin deploys (`polybius deploy allow USERNAME` lets someone).".to_owned()
+    } else {
+        format!("The admin deploys, and so may {}.", granted.join(", "))
+    });
     lines.push(format!("The log: {}", log_of(&state.data).display()));
     Ok(lines.join("\n"))
 }
 
-fn admin_only(me: &User) -> ApiResult<()> {
-    if me.is_admin { Ok(()) } else { Err(ApiError::Forbidden("Only the admin deploys Polybius.".into())) }
+/// Whether a party may deploy Polybius (and roll it back): the admin always, anyone else once the admin lets them.
+pub fn may_deploy(user: &User) -> bool {
+    user.is_admin || user.may_deploy
 }
 
-/// `GET /api/deploy`: the deployment (admins only).
+fn deployers_only(me: &User) -> ApiResult<()> {
+    if may_deploy(me) {
+        Ok(())
+    } else {
+        Err(ApiError::Forbidden("Only the admin, and those the admin lets, deploy Polybius.".into()))
+    }
+}
+
+/// Lets a party (a member or an agent) deploy Polybius, or no longer: the admin's to decide, and the admin always may.
+/// Answers the party as it is now, and tells everyone.
+pub async fn grant(state: &AppState, user_id: Id, on: bool) -> ApiResult<User> {
+    let user = crate::auth::user_by_id(&state.db, user_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("There is no such party.".into()))?;
+    if user.is_admin {
+        return Err(ApiError::BadRequest("The admin always may deploy.".into()));
+    }
+    state.db.conn().await.execute("UPDATE users SET may_deploy = ?1 WHERE id = ?2", (on, user_id)).await?;
+    let user = crate::auth::user_by_id(&state.db, user_id).await?.ok_or(ApiError::Internal)?;
+    tracing::info!("@{} {} deploy Polybius", user.username, if on { "may now" } else { "may no longer" });
+    state.live.send_all(Event::UserUpdated(user.clone()));
+    Ok(user)
+}
+
+/// `PUT /api/deploy/grants/{id}`: lets a party deploy, or no longer (the admin only).
+pub async fn set_grant(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    UrlPath(id): UrlPath<Id>,
+    Json(form): Json<DeployGrant>,
+) -> ApiResult<Json<User>> {
+    if !me.is_admin {
+        return Err(ApiError::Forbidden("Only the admin decides who may deploy Polybius.".into()));
+    }
+    to_completion(async move { Ok(Json(grant(&state, id, form.may_deploy).await?)) }).await
+}
+
+/// `GET /api/deploy`: the deployment (those who may deploy).
 pub async fn view(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Deployment>> {
-    admin_only(&me)?;
+    deployers_only(&me)?;
     Ok(Json(overview(&state).await?))
 }
 
-/// `PUT /api/deploy`: chooses the source's channel and branch (admins only).
+/// `PUT /api/deploy`: chooses the source's channel and branch (those who may deploy).
 pub async fn edit(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
     Json(form): Json<EditDeployment>,
 ) -> ApiResult<Json<Deployment>> {
-    admin_only(&me)?;
+    deployers_only(&me)?;
     to_completion(async move {
         choose(&state, form.channel, form.branch.as_deref()).await?;
         Ok(Json(overview(&state).await?))
@@ -1059,19 +1147,19 @@ pub async fn edit(
     .await
 }
 
-/// `POST /api/deploy`: deploys the source's branch (admins only); it goes on in the background.
+/// `POST /api/deploy`: deploys the source's branch (those who may deploy); it goes on in the background.
 pub async fn deploy_now(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Deployment>> {
-    admin_only(&me)?;
+    deployers_only(&me)?;
     to_completion(async move {
-        start(&state, &me).await?;
+        start(&state, &me, None).await?;
         Ok(Json(overview(&state).await?))
     })
     .await
 }
 
-/// `POST /api/deploy/rollback`: puts the version before back (admins only); it goes on in the background.
+/// `POST /api/deploy/rollback`: puts the version before back (those who may deploy); it goes on in the background.
 pub async fn rollback(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Deployment>> {
-    admin_only(&me)?;
+    deployers_only(&me)?;
     to_completion(async move {
         roll_back(&state, &me).await?;
         Ok(Json(overview(&state).await?))
@@ -1080,8 +1168,123 @@ pub async fn rollback(State(state): State<AppState>, CurrentUser(me): CurrentUse
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// The tests that start a deploy take turns: there is one deploy at a time.
+    pub(crate) async fn one_deploy_at_a_time() -> tokio::sync::MutexGuard<'static, ()> {
+        static DEPLOYS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        DEPLOYS.lock().await
+    }
+
+    /// A workspace of its own: Ada (the admin), Bo and Cy (members) and Claude (the agent).
+    pub(crate) async fn people(name: &str) -> (AppState, PathBuf, Vec<User>) {
+        let data = std::env::temp_dir().join(format!("polybius-deployers-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let state = crate::open_workspace(data.clone()).await.unwrap();
+        state
+            .db
+            .conn()
+            .await
+            .execute_batch(
+                "INSERT INTO users (username, display_name, password_hash, is_admin, is_agent, created_at)
+                 VALUES ('ada', 'Ada', '!', 1, 0, 0), ('bo', 'Bo', '!', 0, 0, 0), ('cy', 'Cy', '!', 0, 0, 0),
+                        ('claude', 'Claude', '!', 0, 1, 0);",
+            )
+            .await
+            .unwrap();
+        let users = crate::auth::all_users(&state.db).await.unwrap();
+        (state, data, users)
+    }
+
+    /// A party as the server reads them for a request.
+    async fn as_now(state: &AppState, user: &User) -> CurrentUser {
+        CurrentUser(crate::auth::user_by_id(&state.db, user.id).await.unwrap().unwrap())
+    }
+
+    #[tokio::test]
+    async fn only_the_admin_decides_who_may_deploy() {
+        let (state, data, users) = people("grants").await;
+        let (ada, bo, cy, claude) = (&users[0], &users[1], &users[2], &users[3]);
+        assert!(ada.may_deploy && !bo.may_deploy && !cy.may_deploy && !claude.may_deploy);
+        let form = |on| Json(DeployGrant { may_deploy: on });
+        // Not a member, even one who may deploy.
+        let refused = set_grant(State(state.clone()), as_now(&state, bo).await, UrlPath(cy.id), form(true)).await;
+        assert!(matches!(refused, Err(ApiError::Forbidden(_))));
+        let mut heard = state.live.listen();
+        let Json(granted) =
+            set_grant(State(state.clone()), as_now(&state, ada).await, UrlPath(bo.id), form(true)).await.unwrap();
+        assert!(granted.may_deploy);
+        assert!(heard.drain().iter().any(|(to, e)| to.is_none() && *e == Event::UserUpdated(granted.clone())));
+        let refused = set_grant(State(state.clone()), as_now(&state, bo).await, UrlPath(cy.id), form(true)).await;
+        assert!(matches!(refused, Err(ApiError::Forbidden(_))));
+        assert!(!as_now(&state, cy).await.0.may_deploy);
+        // The agent too; the admin always may; no one else.
+        grant(&state, claude.id, true).await.unwrap();
+        assert!(as_now(&state, claude).await.0.may_deploy);
+        assert!(matches!(grant(&state, ada.id, false).await, Err(ApiError::BadRequest(_))));
+        assert!(matches!(grant(&state, 99, true).await, Err(ApiError::NotFound(_))));
+        // Taken back.
+        let Json(taken) =
+            set_grant(State(state.clone()), as_now(&state, ada).await, UrlPath(bo.id), form(false)).await.unwrap();
+        assert!(!taken.may_deploy);
+        assert!(!as_now(&state, bo).await.0.may_deploy);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn the_admin_and_those_let_deploy() {
+        let _one = one_deploy_at_a_time().await;
+        let (state, data, users) = people("checks").await;
+        let (ada, bo, cy) = (&users[0], &users[1], &users[2]);
+        grant(&state, bo.id, true).await.unwrap();
+        let forbidden = |r: &ApiResult<Json<Deployment>>| matches!(r, Err(ApiError::Forbidden(_)));
+        // The admin, and Bo (let): each reaches the deploy, which stops at what is missing here (its source).
+        for who in [ada, bo] {
+            assert!(view(State(state.clone()), as_now(&state, who).await).await.is_ok());
+            let deployed = deploy_now(State(state.clone()), as_now(&state, who).await).await;
+            assert!(
+                matches!(&deployed, Err(ApiError::BadRequest(said)) if said.starts_with("Choose the channel")),
+                "{:?}",
+                deployed.err()
+            );
+            let rolled = rollback(State(state.clone()), as_now(&state, who).await).await;
+            assert!(matches!(rolled, Err(ApiError::BadRequest(_))));
+            let branch = EditDeployment { channel: None, branch: Some("main".into()) };
+            let Json(chosen) = edit(State(state.clone()), as_now(&state, who).await, Json(branch)).await.unwrap();
+            assert_eq!(chosen.branch, "main");
+        }
+        // Cy (not let): nothing.
+        assert!(forbidden(&view(State(state.clone()), as_now(&state, cy).await).await));
+        assert!(forbidden(&deploy_now(State(state.clone()), as_now(&state, cy).await).await));
+        assert!(forbidden(&rollback(State(state.clone()), as_now(&state, cy).await).await));
+        let branch = EditDeployment { channel: None, branch: Some("dev".into()) };
+        assert!(forbidden(&edit(State(state.clone()), as_now(&state, cy).await, Json(branch)).await));
+        // Who may deploy is said in the deployment's words.
+        assert!(described(&state).await.unwrap().contains("The admin deploys, and so may @bo."));
+        grant(&state, bo.id, false).await.unwrap();
+        assert!(forbidden(&deploy_now(State(state.clone()), as_now(&state, bo).await).await));
+        assert!(described(&state).await.unwrap().contains("Only the admin deploys"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn the_agent_says_for_whom() {
+        let ada = User {
+            id: 1,
+            username: "ada".into(),
+            display_name: "Ada".into(),
+            is_admin: true,
+            is_agent: false,
+            avatar: None,
+            may_deploy: true,
+        };
+        assert_eq!(asked_by(Some(&ada)), ", asked by Ada");
+        assert_eq!(asked_by(None), "");
+    }
 
     #[test]
     fn versions_name_their_commit() {

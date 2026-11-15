@@ -154,17 +154,20 @@ async fn open_session(db: &Db, user_id: Id, secure: bool) -> ApiResult<Cookie<'s
 }
 
 /// The columns `user_from` reads, in order.
-pub const USER_COLUMNS: &str = "id, username, display_name, is_admin, is_agent, avatar";
+pub const USER_COLUMNS: &str = "id, username, display_name, is_admin, is_agent, avatar, may_deploy";
 
-/// A user from a row that starts with `USER_COLUMNS`.
+/// A user from a row that starts with `USER_COLUMNS`. The admin always may deploy.
 pub fn user_from(row: &turso::Row) -> turso::Result<User> {
+    let is_admin: bool = row.get(3)?;
+    let granted: bool = row.get(6)?;
     Ok(User {
         id: row.get(0)?,
         username: row.get(1)?,
         display_name: row.get(2)?,
-        is_admin: row.get(3)?,
+        is_admin,
         is_agent: row.get(4)?,
         avatar: row.get(5)?,
+        may_deploy: is_admin || granted,
     })
 }
 
@@ -177,7 +180,7 @@ pub async fn user_where(db: &Db, condition: &str, param: impl turso::params::Int
     let Some(row) = rows.next().await? else {
         return Ok(None);
     };
-    Ok(Some((user_from(&row)?, row.get(6)?)))
+    Ok(Some((user_from(&row)?, row.get(7)?)))
 }
 
 /// One user by id.
@@ -352,7 +355,7 @@ pub async fn sign_up(
                     return Err(e.into());
                 }
             };
-            User { id, username, display_name, is_admin: first, is_agent: false, avatar: None }
+            User { id, username, display_name, is_admin: first, is_agent: false, avatar: None, may_deploy: first }
         };
 
         let cookie = open_session(&state.db, user.id, state.secure_cookies).await?;
