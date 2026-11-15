@@ -92,7 +92,7 @@ fn when(at: Timestamp) -> String {
     }
 }
 
-/// The sentence naming who read: `Read by Qwent at 14:05, Claude at 14:07`.
+/// The sentence naming who read: `Read by Ada at 14:05, Claude at 14:07`.
 fn read_by(store: Store, readers: &[ReadMark]) -> String {
     let named: Vec<String> = readers
         .iter()
