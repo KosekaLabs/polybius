@@ -484,6 +484,7 @@ fn tool_calls(line: &str) -> Option<(usize, usize)> {
 
 /// Takes one line of a session's output: its state follows, and what it means goes to `events`.
 fn take(session: &Session, place: Place, line: &str, data: &Path, events: &mpsc::UnboundedSender<(Place, Happening)>) {
+    crate::subagents::saw_line(place, line);
     if let Some(count) = tasks_running(line) {
         session.tasks.store(count, Ordering::SeqCst);
     }
@@ -600,6 +601,8 @@ async fn run(
             live.remove(&place);
         }
     }
+    // (Its subagents ended with it.)
+    crate::subagents::ended(place);
     session.phase.send_replace(Phase::Closed);
     let _ = events.send((place, Happening::Closed { why }));
 }

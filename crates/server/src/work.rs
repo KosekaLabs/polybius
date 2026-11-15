@@ -51,10 +51,6 @@ const WORK_LIMIT: &str = "3 hours";
 /// The workspace's instructions for agents, at its root.
 pub const INSTRUCTIONS: &str = "AGENTS.md";
 
-/// The settings Claude Code works with, the server's (read only in the container, so nothing the agent does carries a
-/// hook or a helper over to the next piece of work).
-const SETTINGS: &str = "{}\n";
-
 /// One piece of work at a time on the shared copies: the server is small, and a build takes all it can.
 static TURN: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 
@@ -384,7 +380,10 @@ fn ready_folders(data: &FsPath) -> Result<(), String> {
     if config.starts_with(folder(data)) {
         real_folders(data, &config)?;
     }
-    std::fs::write(settings_file(data), SETTINGS).map_err(|e| format!("could not write the agent's settings: {e}"))
+    // The settings Claude Code works with are the server's, read only in the container, so nothing the agent does
+    // carries a hook or a helper over to the next piece of work: they hold only the hook that asks before each subagent.
+    std::fs::write(settings_file(data), crate::subagents::settings())
+        .map_err(|e| format!("could not write the agent's settings: {e}"))
 }
 
 /// A container's beginning: the system read only, a private `/tmp`, nothing shared with the server (not even the
@@ -1267,7 +1266,12 @@ pub(crate) async fn ask_for(
 ) -> String {
     let unsent = crate::agent_tools::unsent(state, me, asker, place, since).await;
     let unmerged = unmerged::told(state, asker, place).await;
-    [Some(asking(asker, me, again, None)), unmerged, unsent].into_iter().flatten().collect::<Vec<_>>().join("\n\n")
+    let subagents = crate::subagents::told(state, me.id).await;
+    [Some(asking(asker, me, again, None)), unmerged, unsent, Some(subagents)]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 /// What a restart that cut the agent's work short says in its place.
@@ -1599,7 +1603,7 @@ pub async fn work(
     // What it is to do: what the last message asks (again, after a restart), or, on its own schedule, the standing
     // instruction.
     let ask = match asked {
-        Asked::Standing(standing) => standing.to_owned(),
+        Asked::Standing(standing) => format!("{standing}\n\n{}", crate::subagents::told(state, me.id).await),
         Asked::Message | Asked::Again => {
             let again = matches!(asked, Asked::Again);
             ask_for(state, &asker, me, job.place(), again, again.then_some(message.created_at)).await

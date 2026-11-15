@@ -424,6 +424,7 @@ pub async fn follow(mut child: tokio::process::Child, job: &Job, data: &FsPath, 
             }
             // (Anything that is not an event, a warning say, is not part of the stream.)
             let Ok(event) = serde_json::from_slice::<Value>(&line) else { continue };
+            crate::subagents::saw(job.place(), &event);
             let (uses, results) = own_tool_calls(&event);
             if uses + results > 0 {
                 job.tools(uses, results);
@@ -451,6 +452,8 @@ pub async fn follow(mut child: tokio::process::Child, job: &Job, data: &FsPath, 
         who = job.stopped() => Ended::Stopped(who),
         () = tokio::time::sleep(timeout) => Ended::TimedOut,
     };
+    // (Its subagents end with it.)
+    crate::subagents::ended(job.place());
     if !matches!(ended, Ended::Exited) {
         let _ = child.start_kill();
     }
