@@ -1233,7 +1233,7 @@ pub fn Settings() -> View {
     view! {
         section(class="relative h-full") {
             div(class="menu-blur upper", data-blur="to top", aria-hidden="true")
-            header(class="main-head absolute inset-x-0 top-0 z-30 px-[var(--space)] pb-1/3", data-size-var="--header-height") {
+            header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height") {
                 div(class="mx-auto flex h-[var(--entry-height)] w-full max-w-2xl items-center gap-1") {
                     (crate::app::menu_button(store))
                     h1(class="flex-1 pl-1/3 text-xl font-semibold tracking-tight") { "Settings" }
@@ -1243,7 +1243,7 @@ pub fn Settings() -> View {
                 }
             }
             div(
-                class="absolute inset-0 overflow-y-auto overscroll-contain px-[var(--space)]",
+                class="absolute inset-0 overflow-y-auto overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
                 style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--space-3) + var(--safe-bottom));",
             ) {
                 div(class="mx-auto w-full max-w-2xl space-y-[var(--space)]") {
