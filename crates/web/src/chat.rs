@@ -160,8 +160,9 @@ pub fn Sidebar() -> View {
 
     // The list scrolls under the header and the footer, through their blur gradients.
     view! {
-        div(class="pane-bar top flex items-center gap-1 px-2 pt-2 pb-1", data-size-var="--bar-top") {
-            span(class="grid h-9 w-9 flex-none place-items-center rounded-full glass-chip") {
+        // The workspace's icon lines up with the pictures and badges of the rows below: the same inset, the same size.
+        div(class="pane-bar top flex items-center gap-1 pt-2 pr-2 pb-1 pl-1", data-size-var="--bar-top") {
+            span(class="ml-1/2 grid h-9 w-9 flex-none place-items-center rounded-full glass-chip") {
                 img(src="/icons/icon.svg", alt="", class="h-5 w-5")
             }
             div(class="min-w-0 flex-1") {
