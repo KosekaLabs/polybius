@@ -857,7 +857,8 @@ impl Task {
         // Its own copies go, once all they held came in (removed inside a container: a link in them is never followed).
         if !self.kept && self.own.is_dir() {
             let own = self.own.to_string_lossy().into_owned();
-            let find = ["/usr/bin/find", &own, "-mindepth", "1", "-delete"];
+            let program = super::system_program("find");
+            let find = [program.as_str(), &own, "-mindepth", "1", "-delete"];
             let removed = match in_folder(&self.state, &self.own, None, &find, &[]).await {
                 Ok(_) => std::fs::remove_dir(&self.own).map_err(|e| e.to_string()),
                 Err(problem) => Err(problem),
