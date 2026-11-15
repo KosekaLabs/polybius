@@ -5,8 +5,8 @@
 //! comes back in front (for a page that stays connected through a change). So the two differ only when a reload brings
 //! the client the server serves. While they do, a small pill at the top says "Polybius was updated", with Reload: it
 //! covers nothing of the conversation, sits as far from the top of the window as the sidebar does, cannot be dismissed,
-//! and goes once they match, after a reload in practice. A local build, or a client a deploy did not build, is `dev`,
-//! which never counts as a difference.
+//! and goes once they match, after a reload in practice (what is being written reaches the server first, and survives
+//! it). A local build, or a client a deploy did not build, is `dev`, which never counts as a difference.
 
 use std::cell::Cell;
 
@@ -113,7 +113,12 @@ pub fn pill(store: Store) -> View {
                 // (As far from the top of the window as the sidebar, the phone's safe area added the same way.)
                 div(class="glass fixed inset-x-0 top-[calc(var(--space)+env(safe-area-inset-top,0px))] z-[85] mx-auto flex w-max max-w-[calc(100vw_-_2*var(--space))] items-center gap-1/2 rounded-full py-1/4 pl-1 pr-1/4 text-sm text-text", role="status") {
                     span(class="truncate") { "Polybius was updated" }
-                    button(r#type="button", class="btn btn-small btn-primary shrink-0", on:click=|_| reload()) {
+                    button(r#type="button", class="btn btn-small btn-primary shrink-0", on:click=|_| {
+                        // What is being written reaches the server first (a change waiting its turn goes now, and has
+                        // a moment to leave before the page does).
+                        crate::drafts::flush_all(true);
+                        gloo_timers::callback::Timeout::new(200, reload).forget();
+                    }) {
                         (icon("restart", "h-4 w-4"))
                         "Reload"
                     }
