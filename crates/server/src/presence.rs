@@ -3,9 +3,11 @@
 //! of its runs or a subagent of its does. Connected, they are online while active in the last five minutes, then idle:
 //! a person is active while using some device of theirs, an agent while its own turn runs, and anyone while doing
 //! something in a conversation. While they are idle, everyone sees since when they were last active. Not connected,
-//! they are offline, and everyone sees when they were last online: a person's last use of Polybius before their last
-//! connection closed, an agent's last moment connected (its last turn or subagent ending), both kept in the database
-//! too. Each connection also says whether it is on a phone or a computer, so everyone sees which kinds of device a
+//! they are offline, and everyone sees when they were last online, by the same rule: when they were last active (a
+//! person's last use of Polybius before their last connection closed, an agent's last turn ending or the last thing it
+//! wrote or recorded lapsing, whichever came later), kept in the database too. So an agent idle for three hours through
+//! its subagents, whose last subagent then ends, was last online three hours ago, as a person idle as long who closes
+//! their page. Each connection also says whether it is on a phone or a computer, so everyone sees which kinds of device a
 //! person is on: while they are online, those used in the last five minutes; while they are idle, those open. What a
 //! person does in a conversation (typing, recording, attaching a file) is told to its members as it starts and stops;
 //! the client renews it every few seconds, and it lapses on its own otherwise (typing is read from their drafts,
@@ -130,7 +132,7 @@ pub struct Changes {
     /// What began (`true`) or ended in a conversation, and who hears of it.
     pub activities: Vec<(PlaceActivity, bool, Arc<[Id]>)>,
     /// The parties who just left (a person's last connection closed, an agent's last turn or subagent ended), and when
-    /// they were last online.
+    /// they were last online: when they were last active.
     pub left: Vec<(Id, Timestamp)>,
 }
 
@@ -165,7 +167,8 @@ pub struct Tracker {
     agents: HashMap<Id, AtWork>,
     /// The agents seen at work since the start (whose leaving is told here, not by a connection closing).
     agent_ids: HashSet<Id>,
-    /// When each agent's own turn last ran (or, when only its subagents were seen at work, when they were first seen).
+    /// When each agent was last active of its own: its turn running or ending, something it wrote or recorded lapsing
+    /// (or, when only its subagents were seen at work, when they were first seen).
     turned: HashMap<Id, Timestamp>,
     /// The status each party was last told with.
     told: HashMap<Id, Status>,
@@ -256,16 +259,35 @@ impl Tracker {
                 }
             }
         } else if let Some(doing) = self.doing.remove(&activity) {
+            self.agent_active(activity.user_id, now);
             activities.push((activity, false, doing.audience));
         }
         self.changes(now, activities, Vec::new())
     }
 
+    /// Something an agent did of its own ended now (its turn, or something it wrote or recorded): it was active until now.
+    fn agent_active(&mut self, user: Id, now: Timestamp) {
+        if self.agent_ids.contains(&user) {
+            let at = self.turned.entry(user).or_insert(now);
+            *at = (*at).max(now);
+        }
+    }
+
     /// What each agent at work is doing now: whether a turn of its runs, and how many background tasks (an agent left out
-    /// is at rest: not connected). Its turn running is when it is active; an agent first seen with only its subagents at
-    /// work had a turn just before (which started them).
+    /// is at rest: not connected). Its turn running, until it ends, is when it is active; an agent first seen with only
+    /// its subagents at work had a turn just before (which started them).
     pub fn agents(&mut self, at_work: HashMap<Id, AtWork>, now: Timestamp) -> Changes {
         let at_work: HashMap<Id, AtWork> = at_work.into_iter().filter(|(_, work)| work.thinking || work.tasks > 0).collect();
+        // A turn that ran and no longer does (its agent left at work through its subagents, or not at all) ended now.
+        let ended: Vec<Id> = self
+            .agents
+            .iter()
+            .filter(|(agent, before)| before.thinking && !at_work.get(agent).is_some_and(|work| work.thinking))
+            .map(|(agent, _)| *agent)
+            .collect();
+        for agent in ended {
+            self.agent_active(agent, now);
+        }
         for (agent, work) in &at_work {
             self.agent_ids.insert(*agent);
             if work.thinking || !self.agents.contains_key(agent) {
@@ -282,6 +304,7 @@ impl Tracker {
         let mut activities = Vec::new();
         for activity in lapsed {
             if let Some(doing) = self.doing.remove(&activity) {
+                self.agent_active(activity.user_id, now);
                 activities.push((activity, false, doing.audience));
             }
         }
@@ -354,11 +377,15 @@ impl Tracker {
         self.connections.values().filter(|c| c.visible).map(|c| c.user).collect()
     }
 
-    /// When each party connected now was last online, as it is to be kept should the server stop: a person's last use
-    /// of Polybius, an agent's now.
+    /// When each party connected now was last online, as it is to be kept should the server stop: when they were last
+    /// active (a person's last use of Polybius; an agent's now while its turn runs, else when it last did something).
     pub fn to_keep(&self, now: Timestamp) -> Vec<(Id, Timestamp)> {
         let people = self.used.iter().map(|(user, at)| (*user, *at));
-        people.chain(self.agents.keys().map(|agent| (*agent, now))).collect()
+        let agents = self.agents.iter().map(|(agent, work)| {
+            let at = if work.thinking { now } else { self.turned.get(agent).copied().unwrap_or(now) };
+            (*agent, at)
+        });
+        people.chain(agents).collect()
     }
 
     /// The statuses that changed since they were last told, with what else changed.
@@ -378,11 +405,13 @@ impl Tracker {
         let mut left = left;
         for user in users {
             let mut status = self.kept(user, now);
-            // An agent no longer connected was last online now (a person's leaving is told as their last page closes).
+            // An agent no longer connected was last online when it was last active (a person's leaving is told as their
+            // last page closes).
             let was_here = self.told.get(&user).is_some_and(|told| told.shown.presence != Presence::Offline);
             if status.shown.presence == Presence::Offline && was_here && self.agent_ids.contains(&user) {
-                self.remember([(user, now)]);
-                left.push((user, now));
+                let at = self.turned.get(&user).copied().unwrap_or(now);
+                self.remember([(user, at)]);
+                left.push((user, at));
                 status = self.kept(user, now);
             }
             if self.told.get(&user) != Some(&status) {
@@ -727,7 +756,7 @@ mod tests {
         // However long it runs, it stays online.
         assert!(tracker.agents(at_work(true, 0), 1_000 + 2 * IDLE_AFTER).statuses.is_empty());
 
-        // It ends with no subagent at work: offline at once, last online then, to be stored.
+        // It ends with no subagent at work: offline at once, last online as its turn ended (just now), to be stored.
         let ended = tracker.agents(HashMap::new(), 1_000 + 2 * IDLE_AFTER + 1_000);
         assert_eq!(ended.statuses[0].shown.presence, Presence::Offline);
         assert_eq!(ended.statuses[0].shown.last_online, Some(1_000 + 2 * IDLE_AFTER + 1_000));
@@ -741,32 +770,36 @@ mod tests {
     fn an_agent_with_subagents_at_work_is_online_then_idle() {
         let mut tracker = Tracker::default();
         tracker.agents(at_work(true, 0), 1_000);
-        // Its turn ends while two subagents run: still online, for five minutes after its turn.
+        // Its turn ends while two subagents run: still online, for five minutes after its turn ended.
         let ended = tracker.agents(at_work(false, 2), 2_000);
         assert_eq!(ended.statuses[0].shown.presence, Presence::Online);
         assert_eq!(ended.statuses[0].shown.subagents, 2);
         assert!(ended.left.is_empty());
-        assert!(tracker.sweep(1_000 + IDLE_AFTER - 1).statuses.is_empty());
-        // Then idle, since its turn last ran.
-        let idle = tracker.sweep(1_000 + IDLE_AFTER);
+        assert!(tracker.sweep(2_000 + IDLE_AFTER - 1).statuses.is_empty());
+        // Then idle, since its turn ended.
+        let idle = tracker.sweep(2_000 + IDLE_AFTER);
         assert_eq!(idle.statuses[0].shown.presence, Presence::Idle);
-        assert_eq!(idle.statuses[0].shown.last_active, Some(1_000));
+        assert_eq!(idle.statuses[0].shown.last_active, Some(2_000));
         assert!(idle.left.is_empty());
         // A subagent ending changes only the count; the agent's own turn running puts it online again.
-        let one = tracker.agents(at_work(false, 1), 1_000 + IDLE_AFTER + 1_000);
+        let one = tracker.agents(at_work(false, 1), 2_000 + IDLE_AFTER + 1_000);
         assert_eq!((one.statuses[0].shown.presence, one.statuses[0].shown.subagents), (Presence::Idle, 1));
-        let turn = tracker.agents(at_work(true, 1), 1_000 + IDLE_AFTER + 2_000);
+        let turn = tracker.agents(at_work(true, 1), 2_000 + IDLE_AFTER + 2_000);
         assert_eq!(turn.statuses[0].shown.presence, Presence::Online);
         assert_eq!(turn.statuses[0].shown.last_active, None);
-        // Its turn ends again, and later its last subagent: offline, last online as the last one ended.
-        tracker.agents(at_work(false, 1), 1_000 + IDLE_AFTER + 3_000);
-        let idle = tracker.sweep(1_000 + 2 * IDLE_AFTER + 2_000);
-        assert_eq!(idle.statuses[0].shown.last_active, Some(1_000 + IDLE_AFTER + 2_000));
-        let gone = tracker.agents(HashMap::new(), 1_000 + 3 * IDLE_AFTER);
+        // Its turn ends again: idle five minutes later, since then.
+        let turn_ended = 2_000 + IDLE_AFTER + 3_000;
+        tracker.agents(at_work(false, 1), turn_ended);
+        let idle = tracker.sweep(turn_ended + IDLE_AFTER);
+        assert_eq!(idle.statuses[0].shown.last_active, Some(turn_ended));
+        // Idle three hours, then its last subagent ends: offline, last online three hours ago (as its turn ended), as a
+        // person idle as long who closes their page.
+        let three_hours = 3 * 60 * 60 * 1000;
+        let gone = tracker.agents(HashMap::new(), turn_ended + three_hours);
         assert_eq!(gone.statuses[0].shown.presence, Presence::Offline);
-        assert_eq!(gone.statuses[0].shown.last_online, Some(1_000 + 3 * IDLE_AFTER));
+        assert_eq!(gone.statuses[0].shown.last_online, Some(turn_ended));
         assert_eq!(gone.statuses[0].shown.last_active, None);
-        assert_eq!(gone.left, vec![(AGENT, 1_000 + 3 * IDLE_AFTER)]);
+        assert_eq!(gone.left, vec![(AGENT, turn_ended)]);
     }
 
     #[test]
@@ -776,6 +809,8 @@ mod tests {
         let seen = tracker.agents(at_work(false, 1), 5_000);
         assert_eq!(seen.statuses[0].shown.presence, Presence::Online);
         assert_eq!(tracker.sweep(5_000 + IDLE_AFTER).statuses[0].shown.last_active, Some(5_000));
+        // Its subagent ending later leaves it last online then.
+        assert_eq!(tracker.agents(HashMap::new(), 9_000 + IDLE_AFTER).left, vec![(AGENT, 5_000)]);
     }
 
     #[test]
@@ -790,10 +825,17 @@ mod tests {
         let turn_over = tracker.agents(HashMap::new(), 2_000);
         assert_eq!(turn_over.statuses[0].shown.presence, Presence::Online);
         assert!(turn_over.left.is_empty());
-        // It lapses: offline, last online then.
+        // It lapses after the turn ended: offline, last online as it lapsed, the later of the two.
         let lapsed = tracker.sweep(1_500 + ACTIVITY_LASTS);
         assert_eq!(lapsed.statuses[0].shown.presence, Presence::Offline);
+        assert_eq!(lapsed.statuses[0].shown.last_online, Some(1_500 + ACTIVITY_LASTS));
         assert_eq!(lapsed.left, vec![(AGENT, 1_500 + ACTIVITY_LASTS)]);
+
+        // Writing that ends before its turn does: last online as the turn ended.
+        tracker.agents(at_work(true, 0), 20_000);
+        tracker.activity(typing(AGENT, 7), true, members(), 21_000);
+        tracker.activity(typing(AGENT, 7), false, members(), 22_000);
+        assert_eq!(tracker.agents(HashMap::new(), 25_000).left, vec![(AGENT, 25_000)]);
     }
 
     #[test]
@@ -801,11 +843,16 @@ mod tests {
         let mut tracker = Tracker::default();
         tracker.connect(1, AMON, Device::Computer, 1_000);
         tracker.used(1, 2_000);
-        tracker.agents(at_work(false, 1), 3_000);
-        // A person's last use; an agent connected, now.
+        tracker.agents(at_work(true, 1), 3_000);
+        // When each was last active: a person's last use; an agent's now, while its turn runs.
+        let mut kept = tracker.to_keep(4_000);
+        kept.sort_unstable();
+        assert_eq!(kept, vec![(AMON, 2_000), (AGENT, 4_000)]);
+        // Its turn over, its subagent still at work: when its turn ended.
+        tracker.agents(at_work(false, 1), 5_000);
         let mut kept = tracker.to_keep(9_000);
         kept.sort_unstable();
-        assert_eq!(kept, vec![(AMON, 2_000), (AGENT, 9_000)]);
+        assert_eq!(kept, vec![(AMON, 2_000), (AGENT, 5_000)]);
     }
 
     fn person(id: Id) -> Party {

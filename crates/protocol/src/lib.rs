@@ -209,8 +209,9 @@ pub enum WritingTo {
 pub struct PartyStatus {
     pub user_id: Id,
     pub presence: Presence,
-    /// The last time they were online, once they have been: a person's last use of Polybius before they left, an
-    /// agent's last moment connected (its last turn or subagent ending). (Called `last_seen` by older servers.)
+    /// The last time they were online, once they have been: when they were last active, by one rule for all (a
+    /// person's last use of Polybius before they left; an agent's last turn ending, or the last thing it wrote or
+    /// recorded lapsing, whichever came later). (Called `last_seen` by older servers.)
     #[serde(default, alias = "last_seen")]
     pub last_online: Option<Timestamp>,
     /// While they are idle, when they were last active: how long they have been idle counts from it.
