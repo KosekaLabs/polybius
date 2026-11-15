@@ -935,6 +935,19 @@ fn pane_switch(store: Store, has_folder: bool, has_code: bool) -> View {
     segmented(segments, move || Some(store.pane.get()), show, "glass-chip shrink-0", "Views")
 }
 
+/// How many of a channel's people its header shows pictures of; their number says how many it has.
+const HEADER_FACES: usize = 3;
+
+/// The people whose pictures a channel's header shows, from the left: the admin first (they make every channel), then
+/// the others in the order they joined it (the server's order for `members`), three at most.
+fn header_faces(members: &[Id], admin: Option<Id>) -> Vec<Id> {
+    let admin = admin.filter(|a| members.contains(a));
+    let mut faces: Vec<Id> = admin.into_iter().collect();
+    faces.extend(members.iter().copied().filter(|m| Some(*m) != admin));
+    faces.truncate(HEADER_FACES);
+    faces
+}
+
 /// The conversation's header: not a floating pane, only its row over the top blur, through which the messages pass.
 fn conversation_header(store: Store) -> View {
     let shown = create_selector(move || {
@@ -989,7 +1002,9 @@ fn conversation_header(store: Store) -> View {
                             _ if topic.is_empty() => view! {},
                             _ => view! { p(class="truncate text-xs text-muted") { (topic) } },
                         };
-                        let people = members.iter().copied().take(3).collect::<Vec<_>>();
+                        let admin = store.users.with(|all| all.iter().find(|u| u.is_admin).map(|u| u.id));
+                        let people = header_faces(&members, admin);
+                        // (Its number counts all of its people, those pictured included.)
                         let count = members.len();
                         view! {
                             (lead)
@@ -1019,7 +1034,8 @@ fn conversation_header(store: Store) -> View {
                                         aria-label="The channel's people and details",
                                         on:click=move |_| store.dialog.set(Some(Dialog::Channel(id))),
                                     ) {
-                                        span(class="flex -space-x-1") {
+                                        // Each next one over half of the one before.
+                                        span(class="flex -space-x-[0.875rem]") {
                                             (people.iter().map(|user| {
                                                 let user = *user;
                                                 view! { span(class="rounded-full ring-2 ring-[var(--glass-rim)]") { (avatar(store, user, "h-7 w-7 text-[10px]")) } }
@@ -1319,4 +1335,20 @@ pub fn ThreadPanel() -> View {
         })
     };
     view! { (panel()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_channels_header_shows_the_admin_then_who_joined_first() {
+        // Joined in this order: Bo, Claude, the admin (5), Cy, Di.
+        let members = [2, 4, 5, 3, 6];
+        assert_eq!(header_faces(&members, Some(5)), [5, 2, 4]);
+        assert_eq!(header_faces(&members[..2], Some(5)), [2, 4], "an admin not in it is not shown");
+        assert_eq!(header_faces(&members, None), [2, 4, 5]);
+        assert_eq!(header_faces(&[5], Some(5)), [5]);
+        assert!(header_faces(&[], Some(5)).is_empty());
+    }
 }
