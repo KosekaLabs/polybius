@@ -317,6 +317,32 @@ pub struct EditParty {
     pub bio: Option<String>,
 }
 
+/// An agent's scheduled looks (`GET` and `PUT /api/agents/{id}/looks`, the admin only): whether it looks in on
+/// channels on its own at all, and how often at each. A change applies at once; each look still comes one interval
+/// after the last one started (soon, when that is past).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentLooks {
+    pub on: bool,
+    pub looks: Vec<ScheduledLook>,
+    /// Whether this agent is the one that works in this workspace (only its looks run). Ignored when sent.
+    #[serde(default)]
+    pub works: bool,
+}
+
+/// A channel an agent looks in on, every `minutes` (`MIN_LOOK_MINUTES` at least, `MAX_LOOK_MINUTES` at most).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledLook {
+    pub channel_id: Id,
+    pub minutes: i64,
+    /// When its last look started. Ignored when sent.
+    #[serde(default)]
+    pub last: Option<Timestamp>,
+}
+
+/// The shortest and the longest time between two scheduled looks at a channel, in minutes (5 minutes, a week).
+pub const MIN_LOOK_MINUTES: i64 = 5;
+pub const MAX_LOOK_MINUTES: i64 = 7 * 24 * 60;
+
 /// The longest bio, in characters, and the most lines it may take.
 pub const MAX_BIO: usize = 300;
 pub const MAX_BIO_LINES: usize = 5;

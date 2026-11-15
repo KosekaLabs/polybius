@@ -26,6 +26,7 @@ mod inbox;
 mod instructions;
 mod jobs;
 mod live;
+mod looks;
 mod parties;
 mod pending;
 mod presence;
@@ -272,6 +273,7 @@ fn api() -> Router<AppState> {
         .route("/agent/jobs", get(jobs::list))
         .route("/agent/stop", post(jobs::stop))
         .route("/agent/requests/{id}", post(approvals::decide))
+        .route("/agents/{id}/looks", get(looks::view).put(looks::edit))
         .route("/pulls/{id}/merge", post(pulls::merge))
         .route("/pulls/{id}/comments", get(comments::list))
         .route("/pulls/{id}/conflicts", get(conflicts::list))
@@ -422,7 +424,7 @@ pub async fn serve(data: PathBuf) -> Result<()> {
     agents::ensure(&state).await;
     approvals::expire_left(&state).await;
     backups::schedule(state.clone());
-    agents::schedule(&state);
+    looks::start(&state);
     presence::start(&state).await;
     screentime::start(&state).await;
     drafts::start(&state).await;
