@@ -1,12 +1,14 @@
 //! The parties: everyone in the workspace, person or agent, each with a role (`admin`, `agent` or `member`) shown in a
 //! small tag. The sidebar lists everyone but oneself (one's own element, at its bottom, opens one's notes to self),
 //! each opening one's direct conversation with them (as does the + beside them, from a search). Beside each name, their
-//! tag, and for an agent while subagents of its run, a tag of their number and a robot; under it, for a person who is
-//! here, small marks of the devices they are on (a phone, a computer, or both, the phone first), then what they are
-//! doing wherever it happens (never where): a person writing, recording or attaching a file, else online, away or last
-//! seen; an agent thinking or using tools. Of someone writing, the server says only to whom, as one may know it: to
-//! oneself ("Writing…"), to an agent ("Grinding…"), or anything else ("Chatting…"). For the admin, an agent at work has
-//! Stop inside its entry. Each entry opens its party's profile (`profile.rs`) from a button shown on hover, at its end
+//! tag, and for an agent while subagents of its run, a tag of their number and a robot. Everyone's presence follows one
+//! rule, people and agents alike (the server's, `presence.rs`): a green dot on the picture while they are online, a
+//! grey one while they are idle, none while they are offline. Under the name, for a person who is here, small marks of
+//! the devices they are on (a phone, a computer, or both, the phone first), then what they are doing wherever it
+//! happens (never where): writing, recording or attaching a file, an agent thinking or using tools; else `Online`,
+//! `Idle for 12 min` or `Last online 3 h ago`. Of someone writing, the server says only to whom, as one may know it:
+//! to oneself ("Writing…"), to an agent ("Grinding…"), or anything else ("Chatting…"). For the admin, an agent at work
+//! has Stop inside its entry. Each entry opens its party's profile (`profile.rs`) from a button shown on hover, at its end
 //! (left of Stop, when Stop shows), or from a long press on a touch screen. In a conversation, what people do there
 //! shows above one's editable bubble, unless their live draft shows it; an agent's work never does.
 
@@ -39,28 +41,25 @@ pub fn role_tag_of(store: Store, user_id: Id) -> View {
     }
 }
 
-/// A party's picture, with a dot when a person is here: online, or away. None when they are offline, nor for an agent.
+/// A party's picture, with a dot while they are here, person or agent: green while they are online, grey while they are
+/// idle. None while they are offline.
 pub fn face(store: Store, user_id: Id, size: &'static str) -> View {
-    let presence = create_selector(move || {
-        if store.user(user_id).is_none_or(|u| u.is_agent) {
-            return Presence::Offline;
-        }
-        store.statuses.with(|all| all.get(&user_id).map(|s| s.presence).unwrap_or_default())
-    });
+    let presence =
+        create_selector(move || store.statuses.with(|all| all.get(&user_id).map(|s| s.presence).unwrap_or_default()));
     let picture = avatar(store, user_id, size);
     view! {
         span(class="relative inline-flex flex-none") {
             (picture)
             (match presence.get() {
                 Presence::Online => view! { span(class="presence online", aria-hidden="true") },
-                Presence::Away => view! { span(class="presence away", aria-hidden="true") },
+                Presence::Idle => view! { span(class="presence idle", aria-hidden="true") },
                 Presence::Offline => view! {},
             })
         }
     }
 }
 
-/// The time now, renewed every half a minute while the view that asks for it lives (for "last seen 5 minutes ago").
+/// The time now, renewed every half a minute while the view that asks for it lives (for "Idle for 12 min").
 pub fn clock() -> ReadSignal<f64> {
     let now = create_signal(js_sys::Date::now());
     let ticker = Interval::new(30_000, move || {
@@ -72,40 +71,66 @@ pub fn clock() -> ReadSignal<f64> {
     *now
 }
 
-/// How long ago a moment was, in words.
-pub fn ago(now: f64, then: i64) -> String {
-    #[allow(clippy::cast_precision_loss)]
-    let minutes = ((now - then as f64) / 60_000.0).max(0.0);
-    let plural = |n: f64, one: &str| {
-        #[allow(clippy::cast_possible_truncation)]
-        let n = n.floor() as i64;
-        if n == 1 { format!("1 {one} ago") } else { format!("{n} {one}s ago") }
-    };
-    if minutes < 1.0 {
-        "just now".to_owned()
-    } else if minutes < 60.0 {
-        plural(minutes, "minute")
-    } else if minutes < 24.0 * 60.0 {
-        plural(minutes / 60.0, "hour")
-    } else if minutes < 48.0 * 60.0 {
-        "yesterday".to_owned()
-    } else if minutes < 30.0 * 24.0 * 60.0 {
-        plural(minutes / (24.0 * 60.0), "day")
-    } else if minutes < 365.0 * 24.0 * 60.0 {
-        plural(minutes / (30.0 * 24.0 * 60.0), "month")
-    } else {
-        plural(minutes / (365.0 * 24.0 * 60.0), "year")
+/// The whole minutes from a moment to now (none before it: a clock a little behind the server's).
+fn minutes_since(now: f64, then: i64) -> i64 {
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    let minutes = ((now - then as f64) / 60_000.0).floor() as i64;
+    minutes.max(0)
+}
+
+/// A length of time, in a few words: `12 min`, `2 h`, `1 day`, `3 days` (whole ones, rounded down).
+fn short_span(minutes: i64) -> String {
+    match minutes {
+        ..60 => format!("{minutes} min"),
+        60..1440 => format!("{} h", minutes / 60),
+        1440..2880 => "1 day".to_owned(),
+        _ => format!("{} days", minutes / 1440),
     }
 }
 
-/// Whether a person is here, in words: `Online`, `Away`, `Last seen 5 minutes ago`, or `Offline`.
-pub fn presence_words(status: Option<&PartyStatus>, now: f64) -> String {
-    match status.map(|s| (s.presence, s.last_seen)) {
-        Some((Presence::Online, _)) => "Online".to_owned(),
-        Some((Presence::Away, _)) => "Away".to_owned(),
-        Some((Presence::Offline, Some(at))) => format!("Last seen {}", ago(now, at)),
+/// How long a party has been idle, from when they were last active: `Idle for 12 min`, `Idle for 2 h`. (The server says
+/// idle only after five minutes, so it never says less.)
+fn idle_words(now: f64, last_active: Option<i64>) -> String {
+    match last_active {
+        Some(at) => format!("Idle for {}", short_span(minutes_since(now, at).max(5))),
+        None => "Idle".to_owned(),
+    }
+}
+
+/// A week, in minutes: from then on, when a party was last online is said by its date.
+const WEEK_MINUTES: i64 = 7 * 24 * 60;
+
+/// When a party was last online: `Last online just now` (under a minute), `Last online 3 h ago`, `Last online 2 days ago`,
+/// then from a week on, its date: `Last online on 3 Nov` (with its year when it is not this year's). `offset` is the
+/// time zone's offset, in minutes behind UTC.
+fn last_online_words(now: f64, at: i64, offset: i64) -> String {
+    match minutes_since(now, at) {
+        0 => "Last online just now".to_owned(),
+        minutes if minutes < WEEK_MINUTES => format!("Last online {} ago", short_span(minutes)),
+        _ => {
+            #[allow(clippy::cast_possible_truncation)]
+            let today = crate::profile::local_day(now as i64, offset);
+            format!("Last online on {}", crate::profile::date_words(crate::profile::local_day(at, offset), today))
+        }
+    }
+}
+
+/// Whether a party is here, in words: `Online`, `Idle for 12 min`, `Last online 3 h ago`, or `Offline` (never online
+/// yet). `offset` is the time zone's offset, in minutes behind UTC, for a date.
+pub fn presence_words(status: Option<&PartyStatus>, now: f64, offset: i64) -> String {
+    match status.map(|s| (s.presence, s.last_active, s.last_online)) {
+        Some((Presence::Online, ..)) => "Online".to_owned(),
+        Some((Presence::Idle, last_active, _)) => idle_words(now, last_active),
+        Some((Presence::Offline, _, Some(at))) => last_online_words(now, at, offset),
         _ => "Offline".to_owned(),
     }
+}
+
+/// The time zone's offset at a moment, in minutes behind UTC (as browsers give it: -60 for an hour ahead).
+pub fn offset_at(at: f64) -> i64 {
+    #[allow(clippy::cast_possible_truncation)]
+    let offset = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(at)).get_timezone_offset().round() as i64;
+    offset
 }
 
 /// What someone is doing, in words that follow their name.
@@ -141,22 +166,25 @@ fn writing(to: Option<WritingTo>) -> &'static str {
     }
 }
 
-/// The words under a party's name in the sidebar, beside their tag: what they are doing (a person or an agent
-/// writing a draft), else an agent's state or a person's presence. None for an agent at rest.
-pub fn line_under_name(status: Option<&PartyStatus>, agent: bool, now: f64) -> Option<String> {
+/// The words under a party's name in the sidebar: what they are doing (a person or an agent writing a draft, recording
+/// or attaching a file), else what an agent's own turn is doing, else their presence, the same for a person or an agent.
+pub fn line_under_name(status: Option<&PartyStatus>, now: f64, offset: i64) -> String {
     if let Some(status) = status
         && status.activity == Some(Activity::Typing)
     {
-        return Some(writing(status.writing_to).to_owned());
+        return writing(status.writing_to).to_owned();
     }
     if let Some(activity) = status.and_then(|s| s.activity) {
         let mut words = doing(activity).to_owned();
         if let Some(first) = words.get_mut(..1) {
             first.make_ascii_uppercase();
         }
-        return Some(format!("{words}…"));
+        return format!("{words}…");
     }
-    if agent { agent_state(status).map(str::to_owned) } else { Some(presence_words(status, now)) }
+    match agent_state(status) {
+        Some(state) => state.to_owned(),
+        None => presence_words(status, now, offset),
+    }
 }
 
 /// The kinds of device a person is on, in words for a tooltip and a screen reader (none when they are on none).
@@ -181,7 +209,7 @@ fn device_marks_of(devices: Devices) -> Vec<&'static str> {
 }
 
 /// The devices a person is on, as small marks opening the line under their name: a phone, a computer, or both side by
-/// side, the phone first; dimmer while they are away. Nothing while they are offline, nor for an agent.
+/// side, the phone first; dimmer while they are idle. Nothing while they are offline, nor for an agent.
 fn device_marks(store: Store, user_id: Id) -> View {
     let shown = create_selector(move || {
         if store.user(user_id).is_none_or(|u| u.is_agent) {
@@ -190,14 +218,14 @@ fn device_marks(store: Store, user_id: Id) -> View {
         store.statuses.with(|all| {
             let status = all.get(&user_id)?;
             let here = status.presence != Presence::Offline && devices_words(status.devices).is_some();
-            here.then_some((status.devices, status.presence == Presence::Away))
+            here.then_some((status.devices, status.presence == Presence::Idle))
         })
     });
     view! {
         (match shown.get() {
-            Some((devices, away)) => {
+            Some((devices, idle)) => {
                 let words = devices_words(devices).unwrap_or_default();
-                let class = if away { "side-devices away" } else { "side-devices" };
+                let class = if idle { "side-devices idle" } else { "side-devices" };
                 // (Each mark is lowered by the empty margin under its drawing, so its visible bottom sits on the baseline.)
                 let marks: Vec<View> = device_marks_of(devices)
                     .into_iter()
@@ -370,9 +398,9 @@ fn stop_button(store: Store, targets: ReadSignal<Vec<(u64, Id, Option<Id>)>>) ->
     }
 }
 
-/// A party in the sidebar: their picture (with a dot when a person is here), their name with their role right beside it
+/// A party in the sidebar: their picture (with a dot while they are here), their name with their role right beside it
 /// (and for an agent, how many of its subagents run, while any do), and under them the devices a person who is here is
-/// on, then what they are doing; a ring around the picture when their conversation with one has something new, and a
+/// on, then what they are doing, else their presence; a ring around the picture when their conversation with one has something new, and a
 /// stop over it while a voice message from that conversation plays; for the admin, Stop inside an agent's entry while
 /// it works; and the button that opens their profile.
 fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
@@ -381,9 +409,9 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
     let agent = store.user(user_id).is_some_and(|u| u.is_agent);
     let line = create_selector(move || {
         let at = now.get();
-        store.statuses.with(|all| line_under_name(all.get(&user_id), agent, at))
+        let offset = offset_at(at);
+        store.statuses.with(|all| line_under_name(all.get(&user_id), at, offset))
     });
-    let has_line = create_selector(move || line.with(Option::is_some));
     let targets = if agent { stop_targets(store, user_id) } else { *create_signal(Vec::new()) };
     let active = move || direct.get().is_some_and(|id| store.current.get() == Some(id) && store.screen.get() == Screen::Chat);
     let unread =
@@ -442,16 +470,10 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
                         (tag)
                         (count)
                     }
-                    (if has_line.get() {
-                        view! {
-                            span(class="side-line") {
-                                (device_marks(store, user_id))
-                                span(class="truncate") { (line.get_clone().unwrap_or_default()) }
-                            }
-                        }
-                    } else {
-                        view! {}
-                    })
+                    span(class="side-line") {
+                        (device_marks(store, user_id))
+                        span(class="truncate") { (line.get_clone()) }
+                    }
                 }
             }
             (stop)
@@ -572,69 +594,118 @@ mod tests {
 
     const MINUTE: f64 = 60_000.0;
 
+    /// A moment some minutes before `now`.
+    #[allow(clippy::cast_possible_truncation)]
+    fn before(now: f64, minutes: f64) -> i64 {
+        (now - minutes * MINUTE) as i64
+    }
+
     #[test]
-    fn how_long_ago() {
+    fn spans_of_time_in_a_few_words() {
+        assert_eq!(short_span(0), "0 min");
+        assert_eq!(short_span(12), "12 min");
+        assert_eq!(short_span(59), "59 min");
+        assert_eq!(short_span(60), "1 h");
+        assert_eq!(short_span(150), "2 h");
+        assert_eq!(short_span(23 * 60 + 59), "23 h");
+        assert_eq!(short_span(24 * 60), "1 day");
+        assert_eq!(short_span(47 * 60), "1 day");
+        assert_eq!(short_span(3 * 24 * 60 + 5), "3 days");
+    }
+
+    #[test]
+    fn how_long_idle() {
         let now = 1_000.0 * 24.0 * 60.0 * MINUTE;
-        #[allow(clippy::cast_possible_truncation)]
-        let then = |minutes: f64| (now - minutes * MINUTE) as i64;
-        assert_eq!(ago(now, then(0.2)), "just now");
-        assert_eq!(ago(now, then(1.0)), "1 minute ago");
-        assert_eq!(ago(now, then(5.5)), "5 minutes ago");
-        assert_eq!(ago(now, then(60.0)), "1 hour ago");
-        assert_eq!(ago(now, then(23.0 * 60.0)), "23 hours ago");
-        assert_eq!(ago(now, then(30.0 * 60.0)), "yesterday");
-        assert_eq!(ago(now, then(3.0 * 24.0 * 60.0)), "3 days ago");
-        assert_eq!(ago(now, then(65.0 * 24.0 * 60.0)), "2 months ago");
-        assert_eq!(ago(now, then(800.0 * 24.0 * 60.0)), "2 years ago");
+        assert_eq!(idle_words(now, Some(before(now, 12.5))), "Idle for 12 min");
+        assert_eq!(idle_words(now, Some(before(now, 125.0))), "Idle for 2 h");
+        assert_eq!(idle_words(now, Some(before(now, 3.0 * 24.0 * 60.0))), "Idle for 3 days");
+        // Idle starts at five minutes, whatever a clock behind the server's makes of it.
+        assert_eq!(idle_words(now, Some(before(now, 4.0))), "Idle for 5 min");
+        assert_eq!(idle_words(now, Some(before(now, -1.0))), "Idle for 5 min");
+        // An older server does not say since when.
+        assert_eq!(idle_words(now, None), "Idle");
+    }
+
+    #[test]
+    fn when_last_online() {
+        // Monday 16 November 2026, at noon UTC.
+        let now = 1_794_830_400_000.0;
+        assert_eq!(last_online_words(now, before(now, 0.2), 0), "Last online just now");
+        assert_eq!(last_online_words(now, before(now, 1.0), 0), "Last online 1 min ago");
+        assert_eq!(last_online_words(now, before(now, 59.9), 0), "Last online 59 min ago");
+        assert_eq!(last_online_words(now, before(now, 3.0 * 60.0), 0), "Last online 3 h ago");
+        assert_eq!(last_online_words(now, before(now, 30.0 * 60.0), 0), "Last online 1 day ago");
+        assert_eq!(last_online_words(now, before(now, 6.9 * 24.0 * 60.0), 0), "Last online 6 days ago");
+        // From a week on, the date, where the person is.
+        assert_eq!(last_online_words(now, before(now, 7.0 * 24.0 * 60.0), 0), "Last online on 9 Nov");
+        assert_eq!(last_online_words(now, before(now, (7.0 * 24.0 + 12.5) * 60.0), 0), "Last online on 8 Nov");
+        assert_eq!(last_online_words(now, before(now, (7.0 * 24.0 + 12.5) * 60.0), -60), "Last online on 9 Nov");
+        assert_eq!(last_online_words(now, before(now, 400.0 * 24.0 * 60.0), 0), "Last online on 12 Oct 2025");
         // (A clock a little behind the server's is not in the future.)
-        assert_eq!(ago(now, then(-2.0)), "just now");
+        assert_eq!(last_online_words(now, before(now, -2.0), 0), "Last online just now");
     }
 
     #[test]
     fn presence_in_words() {
-        let status = |presence, last_seen| PartyStatus { user_id: 1, presence, last_seen, ..PartyStatus::default() };
-        assert_eq!(presence_words(Some(&status(Presence::Online, Some(0))), 0.0), "Online");
-        assert_eq!(presence_words(Some(&status(Presence::Away, None)), 0.0), "Away");
-        assert_eq!(presence_words(Some(&status(Presence::Offline, Some(0))), 7.0 * MINUTE), "Last seen 7 minutes ago");
-        assert_eq!(presence_words(Some(&status(Presence::Offline, None)), 0.0), "Offline");
-        assert_eq!(presence_words(None, 0.0), "Offline");
+        let now = 1_000.0 * 24.0 * 60.0 * MINUTE;
+        let status = |presence, last_active, last_online| PartyStatus {
+            user_id: 1,
+            presence,
+            last_active,
+            last_online,
+            ..PartyStatus::default()
+        };
+        assert_eq!(presence_words(Some(&status(Presence::Online, None, Some(0))), now, 0), "Online");
+        let idle = status(Presence::Idle, Some(before(now, 12.0)), Some(0));
+        assert_eq!(presence_words(Some(&idle), now, 0), "Idle for 12 min");
+        let offline = status(Presence::Offline, None, Some(before(now, 7.0)));
+        assert_eq!(presence_words(Some(&offline), now, 0), "Last online 7 min ago");
+        assert_eq!(presence_words(Some(&status(Presence::Offline, None, None)), now, 0), "Offline");
+        assert_eq!(presence_words(None, now, 0), "Offline");
     }
 
     #[test]
     fn lines_under_names() {
+        let now = 1_000.0 * 24.0 * 60.0 * MINUTE;
+        let line = |status: &PartyStatus| line_under_name(Some(status), now, 0);
         // What someone does comes first, for a person or an agent writing through a draft.
         let typing = PartyStatus { activity: Some(Activity::Typing), ..PartyStatus::default() };
-        assert_eq!(line_under_name(Some(&typing), false, 0.0).as_deref(), Some("Writing…"));
+        assert_eq!(line(&typing), "Writing…");
         let attaching = PartyStatus { activity: Some(Activity::Attaching), ..PartyStatus::default() };
-        assert_eq!(line_under_name(Some(&attaching), false, 0.0).as_deref(), Some("Attaching a file…"));
+        assert_eq!(line(&attaching), "Attaching a file…");
         let drafting = PartyStatus { activity: Some(Activity::Typing), thinking: true, ..PartyStatus::default() };
-        assert_eq!(line_under_name(Some(&drafting), true, 0.0).as_deref(), Some("Writing…"));
-        // Else a person's presence.
-        let away = PartyStatus { presence: Presence::Away, ..PartyStatus::default() };
-        assert_eq!(line_under_name(Some(&away), false, 0.0).as_deref(), Some("Away"));
-        assert_eq!(line_under_name(None, false, 0.0).as_deref(), Some("Offline"));
-        // Else an agent's state, and nothing while it rests.
-        let thinking = PartyStatus { thinking: true, ..PartyStatus::default() };
-        assert_eq!(line_under_name(Some(&thinking), true, 0.0).as_deref(), Some("Thinking…"));
-        assert_eq!(line_under_name(Some(&PartyStatus::default()), true, 0.0), None);
-        assert_eq!(line_under_name(None, true, 0.0), None);
+        assert_eq!(line(&drafting), "Writing…");
+        // Then what an agent's own turn does.
+        let thinking = PartyStatus { presence: Presence::Online, thinking: true, ..PartyStatus::default() };
+        assert_eq!(line(&thinking), "Thinking…");
+        // Else the presence, the same for a person or an agent: an agent whose subagents alone work is online, then
+        // idle; at rest, like someone offline.
+        let online = PartyStatus { presence: Presence::Online, subagents: 2, ..PartyStatus::default() };
+        assert_eq!(line(&online), "Online");
+        let idle = PartyStatus { presence: Presence::Idle, last_active: Some(before(now, 125.0)), ..online.clone() };
+        assert_eq!(line(&idle), "Idle for 2 h");
+        let at_rest = PartyStatus { last_online: Some(before(now, 3.0 * 60.0)), ..PartyStatus::default() };
+        assert_eq!(line(&at_rest), "Last online 3 h ago");
+        assert_eq!(line(&PartyStatus::default()), "Offline");
+        assert_eq!(line_under_name(None, now, 0), "Offline");
     }
 
     #[test]
     fn writing_in_words_by_to_whom() {
         let writes = |writing_to| PartyStatus { activity: Some(Activity::Typing), writing_to, ..PartyStatus::default() };
+        let line = |status: &PartyStatus| line_under_name(Some(status), 0.0, 0);
         // To the one looking, to an agent, anything else.
-        assert_eq!(line_under_name(Some(&writes(Some(WritingTo::You))), false, 0.0).as_deref(), Some("Writing…"));
-        assert_eq!(line_under_name(Some(&writes(Some(WritingTo::Agent))), false, 0.0).as_deref(), Some("Grinding…"));
-        assert_eq!(line_under_name(Some(&writes(Some(WritingTo::Others))), false, 0.0).as_deref(), Some("Chatting…"));
+        assert_eq!(line(&writes(Some(WritingTo::You))), "Writing…");
+        assert_eq!(line(&writes(Some(WritingTo::Agent))), "Grinding…");
+        assert_eq!(line(&writes(Some(WritingTo::Others))), "Chatting…");
         // An agent writing through its draft, the same, before its state.
         let drafting = PartyStatus { thinking: true, ..writes(Some(WritingTo::Agent)) };
-        assert_eq!(line_under_name(Some(&drafting), true, 0.0).as_deref(), Some("Grinding…"));
+        assert_eq!(line(&drafting), "Grinding…");
         // An older server says nothing of to whom: writing.
-        assert_eq!(line_under_name(Some(&writes(None)), false, 0.0).as_deref(), Some("Writing…"));
+        assert_eq!(line(&writes(None)), "Writing…");
         // Recording and attaching stay as they are, whatever is said of writing.
         let recording = PartyStatus { activity: Some(Activity::Recording), ..writes(Some(WritingTo::Others)) };
-        assert_eq!(line_under_name(Some(&recording), false, 0.0).as_deref(), Some("Recording…"));
+        assert_eq!(line(&recording), "Recording…");
     }
 
     #[test]

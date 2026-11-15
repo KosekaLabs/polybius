@@ -1,14 +1,18 @@
-//! Who is here, and what they are doing. Each open live connection says whether its person uses it, so a person is
-//! online while some device of theirs was used in the last five minutes, away while Polybius is open but untouched,
-//! and offline once no connection of theirs is left (when they were last here is kept, in the database too). Each
-//! connection also says whether it is on a phone or a computer, so everyone sees which kinds of device a person is on:
-//! while they are online, those used in the last five minutes; while they are away, those open. What a person does in
-//! a conversation (typing, recording, attaching a file) is told to its members as it starts and stops; the client
-//! renews it every few seconds, and it lapses on its own otherwise (typing is read from their drafts, `drafts.rs`, and
-//! lapses four seconds after the last change). An agent is thinking while a turn of its runs anywhere, and its
-//! background tasks are counted. Everyone sees each party's status, never where they are. Of someone writing, each one
-//! looking learns only to whom, in their own terms: to them, in their direct conversation; to an agent, in a direct
-//! conversation with it; or to others (`writing_to`).
+//! Who is here, and what they are doing, by one rule for people and agents alike. A party is connected while a Polybius
+//! page of theirs is open (each open live connection says whether its person uses it), or, for an agent, while a turn
+//! of its runs or a subagent of its does. Connected, they are online while active in the last five minutes, then idle:
+//! a person is active while using some device of theirs, an agent while its own turn runs, and anyone while doing
+//! something in a conversation. While they are idle, everyone sees since when they were last active. Not connected,
+//! they are offline, and everyone sees when they were last online: a person's last use of Polybius before their last
+//! connection closed, an agent's last moment connected (its last turn or subagent ending), both kept in the database
+//! too. Each connection also says whether it is on a phone or a computer, so everyone sees which kinds of device a
+//! person is on: while they are online, those used in the last five minutes; while they are idle, those open. What a
+//! person does in a conversation (typing, recording, attaching a file) is told to its members as it starts and stops;
+//! the client renews it every few seconds, and it lapses on its own otherwise (typing is read from their drafts,
+//! `drafts.rs`, and lapses four seconds after the last change). An agent is thinking while a turn of its runs anywhere,
+//! and its background tasks (its subagents) are counted. Everyone sees each party's status, never where they are. Of
+//! someone writing, each one looking learns only to whom, in their own terms: to them, in their direct conversation;
+//! to an agent, in a direct conversation with it; or to others (`writing_to`).
 
 use std::{
     collections::{HashMap, HashSet},
@@ -22,8 +26,8 @@ use polybius_protocol::{
 
 use crate::{AppState, db::Db};
 
-/// How long a person may leave Polybius untouched before they show as away.
-pub const AWAY_AFTER: i64 = 5 * 60 * 1000;
+/// How long a party may stay connected without being active before they show as idle.
+pub const IDLE_AFTER: i64 = 5 * 60 * 1000;
 /// How long something a person does lasts without being renewed (their client renews it every three seconds).
 pub const ACTIVITY_LASTS: i64 = 8 * 1000;
 
@@ -125,7 +129,8 @@ pub struct Changes {
     pub statuses: Vec<Status>,
     /// What began (`true`) or ended in a conversation, and who hears of it.
     pub activities: Vec<(PlaceActivity, bool, Arc<[Id]>)>,
-    /// The people who just left (no connection of theirs is open), and when they were last here.
+    /// The parties who just left (a person's last connection closed, an agent's last turn or subagent ended), and when
+    /// they were last online.
     pub left: Vec<(Id, Timestamp)>,
 }
 
@@ -151,22 +156,26 @@ pub struct AtWork {
 #[derive(Default)]
 pub struct Tracker {
     connections: HashMap<u64, Connection>,
-    /// When each person was last here, as known when they left (or from the database, at the start).
-    last_seen: HashMap<Id, Timestamp>,
+    /// When each party was last online, as known when they left (or from the database, at the start).
+    last_online: HashMap<Id, Timestamp>,
     /// When each person connected now last used Polybius.
     used: HashMap<Id, Timestamp>,
     doing: HashMap<PlaceActivity, Doing>,
-    /// The agents at work.
+    /// The agents at work: connected, through a turn of theirs or their subagents.
     agents: HashMap<Id, AtWork>,
+    /// The agents seen at work since the start (whose leaving is told here, not by a connection closing).
+    agent_ids: HashSet<Id>,
+    /// When each agent's own turn last ran (or, when only its subagents were seen at work, when they were first seen).
+    turned: HashMap<Id, Timestamp>,
     /// The status each party was last told with.
     told: HashMap<Id, Status>,
 }
 
 impl Tracker {
-    /// Takes in when people were last here, as stored.
+    /// Takes in when parties were last online, as stored.
     pub fn remember(&mut self, seen: impl IntoIterator<Item = (Id, Timestamp)>) {
         for (user, at) in seen {
-            let known = self.last_seen.entry(user).or_insert(at);
+            let known = self.last_online.entry(user).or_insert(at);
             *known = (*known).max(at);
         }
     }
@@ -253,13 +262,21 @@ impl Tracker {
     }
 
     /// What each agent at work is doing now: whether a turn of its runs, and how many background tasks (an agent left out
-    /// is idle).
+    /// is at rest: not connected). Its turn running is when it is active; an agent first seen with only its subagents at
+    /// work had a turn just before (which started them).
     pub fn agents(&mut self, at_work: HashMap<Id, AtWork>, now: Timestamp) -> Changes {
-        self.agents = at_work.into_iter().filter(|(_, work)| work.thinking || work.tasks > 0).collect();
+        let at_work: HashMap<Id, AtWork> = at_work.into_iter().filter(|(_, work)| work.thinking || work.tasks > 0).collect();
+        for (agent, work) in &at_work {
+            self.agent_ids.insert(*agent);
+            if work.thinking || !self.agents.contains_key(agent) {
+                self.turned.insert(*agent, now);
+            }
+        }
+        self.agents = at_work;
         self.changes(now, Vec::new(), Vec::new())
     }
 
-    /// What time alone changes: what was not renewed ends, and who left Polybius untouched for a while is away.
+    /// What time alone changes: what was not renewed ends, and who was not active for a while is idle.
     pub fn sweep(&mut self, now: Timestamp) -> Changes {
         let lapsed: Vec<PlaceActivity> = self.doing.iter().filter(|(_, d)| d.until <= now).map(|(a, _)| *a).collect();
         let mut activities = Vec::new();
@@ -278,21 +295,28 @@ impl Tracker {
 
     /// A party's status now, as kept.
     fn kept(&self, user: Id, now: Timestamp) -> Status {
+        // (Recording shows before attaching, attaching before typing.)
+        let activity = self.doing.keys().filter(|a| a.user_id == user).map(|a| a.activity).max();
+        let work = self.agents.get(&user).copied().unwrap_or_default();
+        // Connected: a page open, a turn or a subagent running, or something under way in a conversation. Active: then,
+        // or within five minutes of when they last used a page or a turn of theirs last ran.
         let used_at = self.connections.values().filter(|c| c.user == user).map(|c| c.used_at).max();
-        let presence = match used_at {
-            None => Presence::Offline,
-            Some(at) if now - at < AWAY_AFTER => Presence::Online,
-            Some(_) => Presence::Away,
+        let last_active = used_at.max(self.turned.get(&user).copied());
+        let connected = used_at.is_some() || work.thinking || work.tasks > 0 || activity.is_some();
+        let busy = work.thinking || activity.is_some();
+        let presence = match last_active {
+            _ if !connected => Presence::Offline,
+            _ if busy => Presence::Online,
+            Some(at) if now - at < IDLE_AFTER => Presence::Online,
+            _ => Presence::Idle,
         };
-        // Online, the devices used lately; away, those open (offline, there are none).
+        // Online, the devices used lately; idle, those open (offline, there are none).
         let mut devices = Devices::default();
         for open in self.connections.values().filter(|c| c.user == user) {
-            if presence == Presence::Away || now - open.used_at < AWAY_AFTER {
+            if presence == Presence::Idle || now - open.used_at < IDLE_AFTER {
                 devices.add(open.device);
             }
         }
-        // (Recording shows before attaching, attaching before typing.)
-        let activity = self.doing.keys().filter(|a| a.user_id == user).map(|a| a.activity).max();
         // While writing shows, with whom they write in direct conversations.
         let mut with: Vec<Party> = Vec::new();
         if activity == Some(Activity::Typing) {
@@ -301,11 +325,12 @@ impl Tracker {
             with.sort_unstable();
             with.dedup();
         }
-        let work = self.agents.get(&user).copied().unwrap_or_default();
         let shown = PartyStatus {
             user_id: user,
             presence,
-            last_seen: self.last_seen.get(&user).copied(),
+            last_online: self.last_online.get(&user).copied(),
+            // (Only while idle, so that being active, which changes it all the time, tells no one anything.)
+            last_active: if presence == Presence::Idle { last_active } else { None },
             activity,
             writing_to: None,
             thinking: work.thinking,
@@ -329,9 +354,11 @@ impl Tracker {
         self.connections.values().filter(|c| c.visible).map(|c| c.user).collect()
     }
 
-    /// When each person connected now last used Polybius.
-    pub fn in_use(&self) -> Vec<(Id, Timestamp)> {
-        self.used.iter().map(|(user, at)| (*user, *at)).collect()
+    /// When each party connected now was last online, as it is to be kept should the server stop: a person's last use
+    /// of Polybius, an agent's now.
+    pub fn to_keep(&self, now: Timestamp) -> Vec<(Id, Timestamp)> {
+        let people = self.used.iter().map(|(user, at)| (*user, *at));
+        people.chain(self.agents.keys().map(|agent| (*agent, now))).collect()
     }
 
     /// The statuses that changed since they were last told, with what else changed.
@@ -348,8 +375,16 @@ impl Tracker {
         let mut users: Vec<Id> = users.into_iter().collect();
         users.sort_unstable();
         let mut statuses = Vec::new();
+        let mut left = left;
         for user in users {
-            let status = self.kept(user, now);
+            let mut status = self.kept(user, now);
+            // An agent no longer connected was last online now (a person's leaving is told as their last page closes).
+            let was_here = self.told.get(&user).is_some_and(|told| told.shown.presence != Presence::Offline);
+            if status.shown.presence == Presence::Offline && was_here && self.agent_ids.contains(&user) {
+                self.remember([(user, now)]);
+                left.push((user, now));
+                status = self.kept(user, now);
+            }
             if self.told.get(&user) != Some(&status) {
                 self.told.insert(user, status.clone());
                 statuses.push(status);
@@ -390,7 +425,7 @@ fn agents_at_work() -> HashMap<Id, AtWork> {
     agents
 }
 
-/// When people were last here, as stored.
+/// When parties were last online, as stored (in `users.last_seen`, its name from before).
 async fn stored(db: &Db) -> Vec<(Id, Timestamp)> {
     let conn = db.conn().await;
     let Ok(mut rows) = conn.query("SELECT id, last_seen FROM users WHERE last_seen IS NOT NULL", ()).await else {
@@ -405,7 +440,7 @@ async fn stored(db: &Db) -> Vec<(Id, Timestamp)> {
     seen
 }
 
-/// Stores when people were last here (never earlier than what is stored).
+/// Stores when parties were last online (never earlier than what is stored).
 pub async fn store(db: &Db, seen: &[(Id, Timestamp)]) {
     if seen.is_empty() {
         return;
@@ -416,20 +451,21 @@ pub async fn store(db: &Db, seen: &[(Id, Timestamp)]) {
             .execute("UPDATE users SET last_seen = ?1 WHERE id = ?2 AND (last_seen IS NULL OR last_seen < ?1)", (*at, *user))
             .await;
         if let Err(e) = stored {
-            tracing::warn!("Could not store when user {user} was last here: {e}");
+            tracing::warn!("Could not store when user {user} was last online: {e}");
         }
     }
 }
 
-/// Tells what changed, and stores when those who left were last here.
+/// Tells what changed, and stores when those who left were last online.
 pub async fn tell(state: &AppState, changes: Changes) {
     state.live.tell(&changes);
     store(&state.db, &changes.left).await;
 }
 
-/// Starts following who is here: when people were last here is read from the database first, then every second what
-/// lapsed ends, who is idle shows as away and the agents' work is followed, and every minute when the people connected
-/// were last here is stored (so a server that stops without closing its connections keeps it).
+/// Starts following who is here: when parties were last online is read from the database first, then every second what
+/// lapsed ends, who is no longer active shows as idle and the agents' work is followed, and every minute when the
+/// parties connected were last online is stored (so a server that stops without closing its connections, or cutting
+/// its agents' work short, keeps it).
 pub async fn start(state: &AppState) {
     let seen = stored(&state.db).await;
     state.live.track(|tracker| tracker.remember(seen));
@@ -453,7 +489,7 @@ pub async fn start(state: &AppState) {
             if ticks.is_multiple_of(60) {
                 let fresh: Vec<(Id, Timestamp)> = state
                     .live
-                    .track(|tracker| tracker.in_use())
+                    .track(|tracker| tracker.to_keep(now))
                     .into_iter()
                     .filter(|(user, at)| written.get(user) != Some(at))
                     .collect();
@@ -483,7 +519,7 @@ mod tests {
     }
 
     #[test]
-    fn online_away_and_offline() {
+    fn online_idle_and_offline() {
         let mut tracker = Tracker::default();
         assert_eq!(tracker.status(AMON, ADA, 0).presence, Presence::Offline);
 
@@ -491,17 +527,22 @@ mod tests {
         let changes = tracker.connect(1, AMON, Device::Computer, 1_000);
         assert_eq!(changes.statuses.len(), 1);
         assert_eq!(changes.statuses[0].shown.presence, Presence::Online);
+        assert_eq!(changes.statuses[0].shown.last_active, None);
         assert!(tracker.sweep(2_000).statuses.is_empty());
 
-        // Untouched for five minutes, they are away; using it again, online.
-        assert!(tracker.sweep(1_000 + AWAY_AFTER - 1).statuses.is_empty());
-        let away = tracker.sweep(1_000 + AWAY_AFTER);
-        assert_eq!(away.statuses[0].shown.presence, Presence::Away);
-        let back = tracker.used(1, 1_000 + AWAY_AFTER + 10);
+        // Untouched for five minutes, they are idle since they last used it; using it again, online.
+        assert!(tracker.sweep(1_000 + IDLE_AFTER - 1).statuses.is_empty());
+        let idle = tracker.sweep(1_000 + IDLE_AFTER);
+        assert_eq!(idle.statuses[0].shown.presence, Presence::Idle);
+        assert_eq!(idle.statuses[0].shown.last_active, Some(1_000));
+        // (Idle a while longer tells nothing new.)
+        assert!(tracker.sweep(1_000 + IDLE_AFTER + 60_000).statuses.is_empty());
+        let back = tracker.used(1, 1_000 + IDLE_AFTER + 61_000);
         assert_eq!(back.statuses[0].shown.presence, Presence::Online);
+        assert_eq!(back.statuses[0].shown.last_active, None);
         // A page shown again counts as using it; hiding it does not.
         assert!(tracker.visible(1, false, 400_000).statuses.is_empty());
-        assert_eq!(tracker.sweep(1_000 + 2 * AWAY_AFTER + 10).statuses[0].shown.presence, Presence::Away);
+        assert_eq!(tracker.sweep(1_000 + 2 * IDLE_AFTER + 61_000).statuses[0].shown.presence, Presence::Idle);
         assert_eq!(tracker.visible(1, true, 700_000).statuses[0].shown.presence, Presence::Online);
     }
 
@@ -523,18 +564,18 @@ mod tests {
 
         // The phones left untouched while the computer is used: once they are idle, only the computer counts.
         tracker.used(2, 60_000);
-        assert!(tracker.sweep(3_000 + AWAY_AFTER - 1).statuses.is_empty());
-        let idle = tracker.sweep(3_000 + AWAY_AFTER);
+        assert!(tracker.sweep(3_000 + IDLE_AFTER - 1).statuses.is_empty());
+        let idle = tracker.sweep(3_000 + IDLE_AFTER);
         assert_eq!(idle.statuses.len(), 1);
         assert_eq!(idle.statuses[0].shown.presence, Presence::Online);
         assert_eq!(idle.statuses[0].shown.devices, on(false, true));
         // A phone used again counts again.
-        assert_eq!(tracker.used(1, 3_000 + AWAY_AFTER + 1).statuses[0].shown.devices, on(true, true));
+        assert_eq!(tracker.used(1, 3_000 + IDLE_AFTER + 1).statuses[0].shown.devices, on(true, true));
 
-        // Away (all of them untouched for a while): every device open counts.
-        let away = tracker.sweep(3_000 + 2 * AWAY_AFTER + 1);
-        assert_eq!(away.statuses[0].shown.presence, Presence::Away);
-        assert_eq!(away.statuses[0].shown.devices, on(true, true));
+        // Idle (all of them untouched for a while): every device open counts.
+        let idle = tracker.sweep(3_000 + 2 * IDLE_AFTER + 1);
+        assert_eq!(idle.statuses[0].shown.presence, Presence::Idle);
+        assert_eq!(idle.statuses[0].shown.devices, on(true, true));
 
         // Both in use again: the computer closing leaves the phone, the idle phone closing changes nothing, and the last
         // one closing leaves none.
@@ -568,13 +609,18 @@ mod tests {
         // A status from an older server, without devices, reads as on none.
         let old: PartyStatus = serde_json::from_str(r#"{"user_id":1,"presence":"online"}"#).unwrap();
         assert_eq!(old.devices, on(false, false));
+        // Its words for idle and for when they were last online still read.
+        let old: PartyStatus = serde_json::from_str(r#"{"user_id":1,"presence":"away","last_seen":5}"#).unwrap();
+        assert_eq!((old.presence, old.last_online), (Presence::Idle, Some(5)));
+        let new = serde_json::to_value(PartyStatus { presence: Presence::Idle, ..PartyStatus::default() }).unwrap();
+        assert_eq!(new["presence"], "idle");
     }
 
     #[test]
-    fn the_last_connection_leaving_is_when_they_were_last_seen() {
+    fn a_person_was_last_online_when_they_last_used_it() {
         let mut tracker = Tracker::default();
         tracker.remember([(AMON, 500)]);
-        assert_eq!(tracker.status(AMON, ADA, 600).last_seen, Some(500));
+        assert_eq!(tracker.status(AMON, ADA, 600).last_online, Some(500));
         tracker.connect(1, AMON, Device::Computer, 1_000);
         tracker.connect(2, AMON, Device::Computer, 2_000);
         tracker.used(2, 3_000);
@@ -583,14 +629,14 @@ mod tests {
         assert!(one.statuses.is_empty());
         assert!(one.left.is_empty());
         assert_eq!(tracker.status(AMON, ADA, 4_000).presence, Presence::Online);
-        // The last one: offline, last seen when they last used Polybius on any device.
+        // The last one: offline, last online when they last used Polybius on any device.
         let gone = tracker.disconnect(1, 9_000);
         assert_eq!(gone.left, vec![(AMON, 3_000)]);
         assert_eq!(gone.statuses[0].shown.presence, Presence::Offline);
-        assert_eq!(gone.statuses[0].shown.last_seen, Some(3_000));
+        assert_eq!(gone.statuses[0].shown.last_online, Some(3_000));
         // Never earlier than what was known.
         tracker.remember([(AMON, 2_000)]);
-        assert_eq!(tracker.status(AMON, ADA, 10_000).last_seen, Some(3_000));
+        assert_eq!(tracker.status(AMON, ADA, 10_000).last_online, Some(3_000));
         // Closing a connection twice changes nothing.
         assert_eq!(tracker.disconnect(1, 11_000), Changes::default());
     }
@@ -661,6 +707,105 @@ mod tests {
         let idle = tracker.agents(HashMap::new(), 5);
         assert_eq!((idle.statuses[0].shown.thinking, idle.statuses[0].shown.subagents), (false, 0));
         assert_eq!(tracker.agents(HashMap::new(), 6), Changes::default());
+    }
+
+    fn at_work(thinking: bool, tasks: u32) -> HashMap<Id, AtWork> {
+        HashMap::from([(AGENT, AtWork { thinking, tools: false, tasks })])
+    }
+
+    #[test]
+    fn an_agent_is_online_while_its_turn_runs_and_offline_after() {
+        let mut tracker = Tracker::default();
+        // At rest, never online yet: offline, with nothing to say of when.
+        assert_eq!(tracker.status(AGENT, AMON, 0).presence, Presence::Offline);
+        assert_eq!(tracker.status(AGENT, AMON, 0).last_online, None);
+
+        // A turn runs: online.
+        let began = tracker.agents(at_work(true, 0), 1_000);
+        assert_eq!(began.statuses[0].shown.presence, Presence::Online);
+        assert!(began.left.is_empty());
+        // However long it runs, it stays online.
+        assert!(tracker.agents(at_work(true, 0), 1_000 + 2 * IDLE_AFTER).statuses.is_empty());
+
+        // It ends with no subagent at work: offline at once, last online then, to be stored.
+        let ended = tracker.agents(HashMap::new(), 1_000 + 2 * IDLE_AFTER + 1_000);
+        assert_eq!(ended.statuses[0].shown.presence, Presence::Offline);
+        assert_eq!(ended.statuses[0].shown.last_online, Some(1_000 + 2 * IDLE_AFTER + 1_000));
+        assert_eq!(ended.left, vec![(AGENT, 1_000 + 2 * IDLE_AFTER + 1_000)]);
+        // At rest, nothing more.
+        assert_eq!(tracker.agents(HashMap::new(), 1_000 + 3 * IDLE_AFTER), Changes::default());
+        assert_eq!(tracker.sweep(1_000 + 3 * IDLE_AFTER), Changes::default());
+    }
+
+    #[test]
+    fn an_agent_with_subagents_at_work_is_online_then_idle() {
+        let mut tracker = Tracker::default();
+        tracker.agents(at_work(true, 0), 1_000);
+        // Its turn ends while two subagents run: still online, for five minutes after its turn.
+        let ended = tracker.agents(at_work(false, 2), 2_000);
+        assert_eq!(ended.statuses[0].shown.presence, Presence::Online);
+        assert_eq!(ended.statuses[0].shown.subagents, 2);
+        assert!(ended.left.is_empty());
+        assert!(tracker.sweep(1_000 + IDLE_AFTER - 1).statuses.is_empty());
+        // Then idle, since its turn last ran.
+        let idle = tracker.sweep(1_000 + IDLE_AFTER);
+        assert_eq!(idle.statuses[0].shown.presence, Presence::Idle);
+        assert_eq!(idle.statuses[0].shown.last_active, Some(1_000));
+        assert!(idle.left.is_empty());
+        // A subagent ending changes only the count; the agent's own turn running puts it online again.
+        let one = tracker.agents(at_work(false, 1), 1_000 + IDLE_AFTER + 1_000);
+        assert_eq!((one.statuses[0].shown.presence, one.statuses[0].shown.subagents), (Presence::Idle, 1));
+        let turn = tracker.agents(at_work(true, 1), 1_000 + IDLE_AFTER + 2_000);
+        assert_eq!(turn.statuses[0].shown.presence, Presence::Online);
+        assert_eq!(turn.statuses[0].shown.last_active, None);
+        // Its turn ends again, and later its last subagent: offline, last online as the last one ended.
+        tracker.agents(at_work(false, 1), 1_000 + IDLE_AFTER + 3_000);
+        let idle = tracker.sweep(1_000 + 2 * IDLE_AFTER + 2_000);
+        assert_eq!(idle.statuses[0].shown.last_active, Some(1_000 + IDLE_AFTER + 2_000));
+        let gone = tracker.agents(HashMap::new(), 1_000 + 3 * IDLE_AFTER);
+        assert_eq!(gone.statuses[0].shown.presence, Presence::Offline);
+        assert_eq!(gone.statuses[0].shown.last_online, Some(1_000 + 3 * IDLE_AFTER));
+        assert_eq!(gone.statuses[0].shown.last_active, None);
+        assert_eq!(gone.left, vec![(AGENT, 1_000 + 3 * IDLE_AFTER)]);
+    }
+
+    #[test]
+    fn an_agent_first_seen_with_only_subagents_had_a_turn_then() {
+        // (A turn shorter than the second between two looks is missed; the subagents it started are not.)
+        let mut tracker = Tracker::default();
+        let seen = tracker.agents(at_work(false, 1), 5_000);
+        assert_eq!(seen.statuses[0].shown.presence, Presence::Online);
+        assert_eq!(tracker.sweep(5_000 + IDLE_AFTER).statuses[0].shown.last_active, Some(5_000));
+    }
+
+    #[test]
+    fn an_agent_writing_is_online_and_its_last_online_outlasts_a_restart() {
+        let mut tracker = Tracker::default();
+        // As stored, from before the restart.
+        tracker.remember([(AGENT, 500)]);
+        assert_eq!(tracker.status(AGENT, AMON, 1_000).last_online, Some(500));
+        // Writing through its draft as its turn ends: online while it shows.
+        tracker.agents(at_work(true, 0), 1_000);
+        tracker.activity(typing(AGENT, 7), true, members(), 1_500);
+        let turn_over = tracker.agents(HashMap::new(), 2_000);
+        assert_eq!(turn_over.statuses[0].shown.presence, Presence::Online);
+        assert!(turn_over.left.is_empty());
+        // It lapses: offline, last online then.
+        let lapsed = tracker.sweep(1_500 + ACTIVITY_LASTS);
+        assert_eq!(lapsed.statuses[0].shown.presence, Presence::Offline);
+        assert_eq!(lapsed.left, vec![(AGENT, 1_500 + ACTIVITY_LASTS)]);
+    }
+
+    #[test]
+    fn what_to_keep_should_the_server_stop() {
+        let mut tracker = Tracker::default();
+        tracker.connect(1, AMON, Device::Computer, 1_000);
+        tracker.used(1, 2_000);
+        tracker.agents(at_work(false, 1), 3_000);
+        // A person's last use; an agent connected, now.
+        let mut kept = tracker.to_keep(9_000);
+        kept.sort_unstable();
+        assert_eq!(kept, vec![(AMON, 2_000), (AGENT, 9_000)]);
     }
 
     fn person(id: Id) -> Party {
@@ -791,7 +936,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn last_seen_is_stored() {
+    async fn last_online_is_stored() {
         let folder = std::env::temp_dir().join(format!("polybius-presence-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let db = Db::open(&folder.join("polybius.db").to_string_lossy()).await.unwrap();

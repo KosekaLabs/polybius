@@ -97,7 +97,7 @@ pub fn channel_face(
 }
 
 /// A sidebar entry's picture, in a frame that draws a ring around it while the entry has something new (its row is
-/// `.unread`: styles.css). A person's presence dot stays above the ring.
+/// `.unread`: styles.css). A party's presence dot stays above the ring.
 pub fn ring_frame(picture: View) -> View {
     view! { span(class="ring-frame") { (picture) } }
 }

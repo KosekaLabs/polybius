@@ -121,13 +121,17 @@ impl Role {
     }
 }
 
-/// Whether a person has Polybius open: on some device and in use (`online`), open but idle for a while (`away`), or
-/// not open anywhere (`offline`).
+/// Whether a party is here, by one rule for people and agents alike. A party is connected while a Polybius page of theirs
+/// is open (a person), or while a turn of its runs or a subagent of its does (an agent). Connected, they are `online`
+/// while active in the last five minutes (a person using the page; an agent while its own turn runs, and for five
+/// minutes after it), else `idle`; not connected, `offline`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Presence {
     Online,
-    Away,
+    /// (Called `away` by older servers.)
+    #[serde(alias = "away")]
+    Idle,
     #[default]
     Offline,
 }
@@ -158,7 +162,7 @@ impl Device {
 }
 
 /// The kinds of device a person is on: while they are online, those they used in the last five minutes; while they are
-/// away, those Polybius is open on; none while they are offline, nor for an agent.
+/// idle, those Polybius is open on; none while they are offline, nor for an agent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Devices {
     #[serde(default)]
@@ -197,17 +201,21 @@ pub enum WritingTo {
     You,
 }
 
-/// A party as everyone sees them, wherever they are: whether they are here (and when they were last, and on which kinds
-/// of device), what they are doing now (never where), and for an agent, whether a turn of its runs, whether a tool use
-/// of its own is under way in it, and how many of its subagents run. The server tells each one looking to whom the
-/// party writes, in its own terms (`writing_to`), and nothing more of where.
+/// A party as everyone sees them, wherever they are: whether they are here (and when they were last online, since when
+/// they are idle, and on which kinds of device), what they are doing now (never where), and for an agent, whether a turn
+/// of its runs, whether a tool use of its own is under way in it, and how many of its subagents run. The server tells
+/// each one looking to whom the party writes, in its own terms (`writing_to`), and nothing more of where.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartyStatus {
     pub user_id: Id,
     pub presence: Presence,
-    /// The last time they were here, once they have been.
+    /// The last time they were online, once they have been: a person's last use of Polybius before they left, an
+    /// agent's last moment connected (its last turn or subagent ending). (Called `last_seen` by older servers.)
+    #[serde(default, alias = "last_seen")]
+    pub last_online: Option<Timestamp>,
+    /// While they are idle, when they were last active: how long they have been idle counts from it.
     #[serde(default)]
-    pub last_seen: Option<Timestamp>,
+    pub last_active: Option<Timestamp>,
     #[serde(default)]
     pub activity: Option<Activity>,
     /// While they write, to whom, for the one this status is sent to (none from an older server).
