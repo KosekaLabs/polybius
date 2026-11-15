@@ -160,6 +160,7 @@ const SYNONYMS: &[(&str, &[&str])] = &[
     ("sketch", &["pen", "ruler", "palette"]),
     ("whiteboard", &["pen", "ruler", "presentation"]),
     ("board", &["pen", "kanban", "presentation"]),
+    ("canvas", &["pen", "palette", "presentation"]),
     ("scratchpad", &["pen", "notes"]),
     ("base", &["home", "book", "info"]),
     ("overview", &["home", "info", "widget"]),

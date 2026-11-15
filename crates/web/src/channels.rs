@@ -422,7 +422,7 @@ fn channel_settings(store: Store, id: Id) -> View {
                 span(class="channel-badge h-9 w-9") { (icon("folder-with-files", "h-[18px] w-[18px]")) }
                 div(class="min-w-0 flex-1") {
                     p(class="text-sm font-medium") { "Files" }
-                    p(class="text-xs text-muted") { "Notes, whiteboards, PDFs and code, kept in this channel's repository." }
+                    p(class="text-xs text-muted") { "Notes, canvases, pages, PDFs and code, kept in this channel's repository." }
                 }
                 button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| { store.pane.set(Pane::Folder); store.dialog.set(None); }) { "Open" }
             }

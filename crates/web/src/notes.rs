@@ -391,7 +391,7 @@ pub fn Folder() -> View {
     let new_file = move |kind: EntryKind| {
         let Some(channel_id) = current.get() else { return };
         let (question, ext) = match kind {
-            EntryKind::Drawing => ("Name of the new whiteboard", ".excalidraw"),
+            EntryKind::Drawing => ("Name of the new canvas", ".excalidraw"),
             EntryKind::Page => ("Name of the new page", ".html"),
             _ => ("Name of the new note", ".md"),
         };
@@ -666,7 +666,7 @@ pub fn Folder() -> View {
                 // The files scroll under the tools, through their blur.
                 div(class="pane-bar top flex items-center gap-1/5 px-1 pt-1 pb-1/3", data-size-var="--bar-top") {
                     (tool("New note", "document-add", Box::new(move || new_file(EntryKind::Note))))
-                    (tool("New board", "palette-2", Box::new(move || new_file(EntryKind::Drawing))))
+                    (tool("New canvas", "palette-2", Box::new(move || new_file(EntryKind::Drawing))))
                     (tool("New page", "window-frame", Box::new(move || new_file(EntryKind::Page))))
                     (tool("Upload files", "upload-minimalistic", Box::new(upload)))
                     (tool("New folder", "add-folder", Box::new(new_folder)))
@@ -766,7 +766,7 @@ fn viewer(store: Store) -> View {
             return untrack(|| crate::code::repository(store));
         }
         let (Some(channel_id), Some(path)) = open.get_clone() else {
-            return view! { div(class="m-auto p-3 text-center text-sm text-muted") { "Pick a note or a whiteboard, or make one." } };
+            return view! { div(class="m-auto p-3 text-center text-sm text-muted") { "Pick a note, a canvas or a page, or make one." } };
         };
         untrack(move || {
             if path.to_lowercase().ends_with(".md") {
@@ -1271,7 +1271,7 @@ fn whiteboard(store: Store, channel_id: Id, path: String) -> View {
                     return;
                 }
                 let Ok(library) = library else {
-                    status.set("The whiteboard could not load. Reload the page to try again.");
+                    status.set("The canvas could not load. Reload the page to try again.");
                     return;
                 };
                 let note = match api::get::<NoteContent>(&url).await {
@@ -1292,7 +1292,7 @@ fn whiteboard(store: Store, channel_id: Id, path: String) -> View {
                         let saving = Rc::clone(&saving);
                         Rc::new(move || {
                             if saving.blocked.get() && status.is_alive() {
-                                status.set("Not saved: someone else changed this board. Reopen it to see their version.");
+                                status.set("Not saved: someone else changed this canvas. Reopen it to see their version.");
                             }
                         })
                     };
@@ -1318,7 +1318,7 @@ fn whiteboard(store: Store, channel_id: Id, path: String) -> View {
                         });
                         *mounted.borrow_mut() = Some((library, element, on_change));
                     }
-                    Err(_) => status.set("This whiteboard's file is damaged, so it was not opened (nothing was changed)."),
+                    Err(_) => status.set("This canvas's file is damaged, so it was not opened (nothing was changed)."),
                 }
             });
         });
