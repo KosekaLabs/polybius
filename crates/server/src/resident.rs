@@ -1,7 +1,15 @@
 //! Resident agent sessions: one Claude Code process per place (a direct conversation, a thread), kept alive between
 //! messages. Messages go in on its input as JSON lines, its events come out on its output. A session works for one
-//! person (with their rights), and closes when idle, when stuck, at its hard limit, when retired (once idle), or when
+//! person (with their rights), and closes when idle, when stuck, at its limit, when retired (once idle), or when
 //! stopped.
+//!
+//! Its limit is the admin's setting for the agent (see `session_limit`), none at all if the admin chose so. It is never
+//! cut off abruptly: twenty minutes before its limit, a session at work is told once (`Happening::Nearing`, which the
+//! caller says to it) to round things up, and it takes no more messages from then on (they go to a new session once it
+//! has closed); at its limit, if it is still at work, it is told to finish (`Happening::Reached`), and has ten minutes
+//! more before it is closed. One with nothing to do then closes at once. A session is taken as stuck only when a turn
+//! has said nothing for half an hour while nothing of it is seen at work: no tool use of its own under way, no subagent
+//! (as `subagents` counts them), no background task.
 //!
 //! What Claude Code does, as it was seen: every turn starts with an `init` and ends with a `result`, one turn at a time.
 //! A message sent between turns begins one; a message sent while a turn runs is taken into it, and gets no turn of its
@@ -36,12 +44,16 @@ use crate::jobs::{Place, step};
 pub struct Limits {
     /// How long it may sit with nothing to do before it closes.
     pub idle: Duration,
-    /// How long a turn may say nothing before the session is taken as stuck, and closes.
+    /// How long a turn may say nothing, while nothing of it is seen at work, before the session is taken as stuck, and
+    /// closes.
     pub silent: Duration,
-    /// How long it may live at most, from its spawn.
-    pub limit: Duration,
-    /// How long before its limit it takes no more messages (they go to a new session), so a turn can end in time.
+    /// How long it may live, from its spawn: none for no limit (the admin's setting, see `session_limit`).
+    pub limit: Option<Duration>,
+    /// How long before its limit it is told to round things up (if it is at work), and takes no more messages (they go
+    /// to a new session).
     pub last_call: Duration,
+    /// How long it has once its limit has come, told to finish, before it is closed (at once if it has nothing to do).
+    pub overtime: Duration,
     /// How long a closing session has to answer and exit on its own before it is killed.
     pub grace: Duration,
     /// How long a message may take to be written to it.
@@ -50,12 +62,13 @@ pub struct Limits {
     pub tick: Duration,
 }
 
-/// The limits every session has.
+/// The limits every session has (its `limit` is the admin's setting for the agent, these 3 hours until set).
 pub const LIMITS: Limits = Limits {
     idle: Duration::from_secs(15 * 60),
     silent: Duration::from_secs(30 * 60),
-    limit: Duration::from_secs(3 * 60 * 60),
+    limit: Some(Duration::from_secs(3 * 60 * 60)),
     last_call: Duration::from_secs(20 * 60),
+    overtime: Duration::from_secs(10 * 60),
     grace: Duration::from_secs(30),
     write: Duration::from_secs(30),
     tick: Duration::from_secs(30),
@@ -74,6 +87,11 @@ pub enum Happening {
     Result { text: String, is_error: bool },
     /// Its background tasks changed: whether any are still running.
     Background { running: bool },
+    /// Its limit is near and it is at work: it is to be told to round things up, its limit coming at `ends_at` (a time,
+    /// in milliseconds). Once at most.
+    Nearing { ends_at: i64 },
+    /// Its limit has come and it is still at work: it is to be told to finish now, before it is closed (`overtime`).
+    Reached,
     /// The session closed: why, if it was closed (none: it exited on its own).
     Closed { why: Option<Why> },
     /// Anything else.
@@ -95,11 +113,24 @@ pub struct State {
     pub last: Instant,
     /// When it was spawned.
     pub spawned: Instant,
+    /// It was found near its limit, at work (`Happening::Nearing`).
+    pub warned: bool,
+    /// It was found at work at its limit (`Happening::Reached`): it has its overtime to finish.
+    pub finishing: bool,
 }
 
 impl State {
     fn new(now: Instant) -> Self {
-        State { pending: 0, running: false, background: false, began: false, last: now, spawned: now }
+        State {
+            pending: 0,
+            running: false,
+            background: false,
+            began: false,
+            last: now,
+            spawned: now,
+            warned: false,
+            finishing: false,
+        }
     }
 
     /// Whether it has nothing to do: no message waiting, no turn running, no background task.
@@ -113,9 +144,9 @@ impl State {
 pub enum Why {
     /// It had nothing to do for a while.
     Idle,
-    /// A turn said nothing for too long.
+    /// A turn said nothing for too long, while nothing of it was seen at work.
     Silent,
-    /// It reached its hard limit.
+    /// It reached its limit: with nothing to do, or at the end of its overtime.
     Limit,
     /// It was asked to end once idle, and is.
     Retired,
@@ -153,8 +184,10 @@ enum Phase {
 }
 
 struct Session {
+    place: Place,
     asker: Id,
-    limits: Limits,
+    /// Its limits (its `limit` changes with the admin's setting, see `set_limit`).
+    limits: Mutex<Limits>,
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     state: Mutex<State>,
     /// It is asked to end once idle.
@@ -174,11 +207,38 @@ impl Session {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn limits(&self) -> Limits {
+        *self.limits.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether something of it is seen at work beside its turn's words: a tool use of its own under way, or a subagent.
+    fn working(&self) -> bool {
+        self.tools.load(Ordering::SeqCst) > 0 || crate::subagents::at_work_in(self.place) > 0
+    }
+
     /// Whether it should close now, and why.
     fn closing(&self, state: &State, now: Instant) -> Option<Why> {
-        match closing(state, now, &self.limits) {
+        match closing(state, now, &self.limits(), self.working()) {
             None if self.retiring.load(Ordering::SeqCst) && state.idle() => Some(Why::Retired),
             why => why,
+        }
+    }
+
+    /// What its limit asks now, if anything: marked as done, to be said once.
+    fn limit_due(&self, now: Instant) -> Option<Happening> {
+        let limits = self.limits();
+        let mut state = self.state();
+        match due(&state, now, &limits)? {
+            Due::Nearing(left) => {
+                state.warned = true;
+                let left = i64::try_from(left.as_millis()).unwrap_or(i64::MAX);
+                Some(Happening::Nearing { ends_at: crate::db::now().saturating_add(left) })
+            }
+            Due::Reached => {
+                state.warned = true;
+                state.finishing = true;
+                Some(Happening::Reached)
+            }
         }
     }
 }
@@ -238,19 +298,26 @@ pub fn activity() -> Vec<(Place, bool, bool, usize)> {
         .collect()
 }
 
-/// Spawns a session for a place, working for `asker`, from a command the caller built (sandboxed, with the
-/// stream-json flags). Its happenings go to `events`. A place has one session at most.
-pub fn spawn(
-    place: Place,
-    asker: Id,
-    command: Command,
-    data: PathBuf,
-    events: mpsc::UnboundedSender<(Place, Happening)>,
-) -> std::io::Result<()> {
-    spawn_with(place, asker, command, data, events, LIMITS)
+/// Changes the limit of a place's live session (the admin changed the setting): it applies at once. One found at work
+/// near its new limit is told so as usual (again, if it was told before); one already past it has its twenty minutes
+/// to round things up from now, rather than being cut off. Returns whether a session was live there.
+pub fn set_limit(place: Place, limit: Option<Duration>) -> bool {
+    let Some(session) = find(place) else { return false };
+    {
+        let mut limits = session.limits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = session.state();
+        let age = Instant::now().saturating_duration_since(state.spawned);
+        limits.limit = limit.map(|limit| limit.max(age.saturating_add(limits.last_call)));
+        state.warned = false;
+        state.finishing = false;
+    }
+    session.check.notify_one();
+    true
 }
 
-/// `spawn`, with limits of its own.
+/// Spawns a session for a place, working for `asker`, from a command the caller built (sandboxed, with the
+/// stream-json flags), with its limits (`LIMITS`, with the agent's own `limit`). Its happenings go to `events`. A place
+/// has one session at most.
 pub fn spawn_with(
     place: Place,
     asker: Id,
@@ -269,8 +336,9 @@ pub fn spawn_with(
         return Err(std::io::Error::other("the session's input or output is missing"));
     };
     let session = Arc::new(Session {
+        place,
         asker,
-        limits,
+        limits: Mutex::new(limits),
         stdin: tokio::sync::Mutex::new(Some(stdin)),
         state: Mutex::new(State::new(Instant::now())),
         retiring: AtomicBool::new(false),
@@ -306,8 +374,21 @@ pub fn spawn_with(
 /// Sends a message to a place's session, as one user message line. A session about to close (idle too long, stuck,
 /// retiring, or near its limit) takes none: the message goes to a new session.
 pub async fn send(place: Place, text: &str) -> Result<(), Refused> {
+    write(place, text, false).await
+}
+
+/// Tells a place's session something of Polybius's own (that a restart waits, that its limit nears), as one user
+/// message line. Unlike a message, it goes in even near the session's limit, or while it retires: only a session
+/// closing takes none.
+pub async fn tell(place: Place, text: &str) -> Result<(), Refused> {
+    write(place, text, true).await
+}
+
+/// Writes one user message line to a place's session: a message (refused near its limit, or while it retires), or
+/// Polybius's own word (`ours`).
+async fn write(place: Place, text: &str, ours: bool) -> Result<(), Refused> {
     let Some(session) = find(place) else { return Err(Refused::Gone) };
-    let limits = session.limits;
+    let limits = session.limits();
     let mut line = user_line(text);
     line.push('\n');
     // (A write that hangs, its session no longer reading, is cut off in time, so neither waits for long.)
@@ -318,10 +399,14 @@ pub async fn send(place: Place, text: &str) -> Result<(), Refused> {
     // Looked at under the input's lock, which a closing session takes first: a message is either taken, and
     // answered, or refused.
     {
-        let mut state = session.state();
         let now = Instant::now();
-        let last_call = now.saturating_duration_since(state.spawned) >= limits.limit.saturating_sub(limits.last_call);
-        if last_call || session.closing(&state, now).is_some() || session.retiring.load(Ordering::SeqCst) {
+        let now_state = *session.state();
+        let closing = session.closing(&now_state, now).is_some();
+        let mut state = session.state();
+        let last_call = limits
+            .limit
+            .is_some_and(|limit| now.saturating_duration_since(state.spawned) >= limit.saturating_sub(limits.last_call));
+        if closing || (!ours && (last_call || session.retiring.load(Ordering::SeqCst))) {
             return Err(Refused::Ending);
         }
         // (Counted before it is written, so a quick answer finds it counted.)
@@ -397,14 +482,19 @@ pub fn apply(state: &mut State, happening: &Happening, now: Instant) {
         Happening::Taken => state.pending = state.pending.saturating_sub(1),
         Happening::Result { .. } => state.running = false,
         Happening::Background { running } => state.background = *running,
-        Happening::Step(_) | Happening::Closed { .. } | Happening::Other => {}
+        Happening::Step(_) | Happening::Nearing { .. } | Happening::Reached | Happening::Closed { .. } | Happening::Other => {}
     }
 }
 
-/// Whether a session should close now, and why.
-pub fn closing(state: &State, now: Instant, limits: &Limits) -> Option<Why> {
-    if now.saturating_duration_since(state.spawned) >= limits.limit {
-        return Some(Why::Limit);
+/// Whether a session should close now, and why. `working`: something of it is seen at work beside its turn's words (a
+/// tool use of its own under way, a subagent), so it is not stuck however long it says nothing.
+pub fn closing(state: &State, now: Instant, limits: &Limits, working: bool) -> Option<Why> {
+    if let Some(limit) = limits.limit {
+        let age = now.saturating_duration_since(state.spawned);
+        // At its limit it closes if it has nothing to do, else once its overtime is over.
+        if age >= limit.saturating_add(limits.overtime) || (age >= limit && state.idle()) {
+            return Some(Why::Limit);
+        }
     }
     if state.background {
         return None;
@@ -413,9 +503,36 @@ pub fn closing(state: &State, now: Instant, limits: &Limits) -> Option<Why> {
     if state.idle() && quiet >= limits.idle {
         return Some(Why::Idle);
     }
-    // (A turn says something often; one silent this long has ended without a result, or is stuck.)
-    if (state.running || state.pending > 0) && quiet >= limits.silent {
+    // (A turn says something often; one silent this long, with nothing of it at work, has ended without a result, or
+    // is stuck.)
+    if (state.running || state.pending > 0) && !working && quiet >= limits.silent {
         return Some(Why::Silent);
+    }
+    None
+}
+
+/// What a session's limit asks of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Due {
+    /// Its limit is near (this long from now): it is to round things up.
+    Nearing(Duration),
+    /// Its limit has come: it is to finish now.
+    Reached,
+}
+
+/// What a session's limit asks of it now, if anything: only of a session at work, and each once (a session with
+/// nothing to do at its limit closes instead, see `closing`).
+pub fn due(state: &State, now: Instant, limits: &Limits) -> Option<Due> {
+    let limit = limits.limit?;
+    if state.idle() || state.finishing {
+        return None;
+    }
+    let age = now.saturating_duration_since(state.spawned);
+    if age >= limit {
+        return Some(Due::Reached);
+    }
+    if !state.warned && age >= limit.saturating_sub(limits.last_call) {
+        return Some(Due::Nearing(limit - age));
     }
     None
 }
@@ -470,8 +587,10 @@ fn tool_calls(line: &str) -> Option<(usize, usize)> {
     Some(crate::jobs::own_tool_calls(&event)).filter(|(began, ended)| began + ended > 0)
 }
 
-/// Takes one line of a session's output: its state follows, and what it means goes to `events`.
+/// Takes one line of a session's output: its state follows, and what it means goes to `events`. Any line it writes
+/// shows it alive.
 fn take(session: &Session, place: Place, line: &str, data: &Path, events: &mpsc::UnboundedSender<(Place, Happening)>) {
+    session.state().last = Instant::now();
     crate::subagents::saw_line(place, line);
     if let Some((began, ended)) = tool_calls(line) {
         let _ = session.tools.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| Some(n.saturating_sub(ended) + began));
@@ -500,6 +619,19 @@ fn take(session: &Session, place: Place, line: &str, data: &Path, events: &mpsc:
     }
 }
 
+/// Whether a session should close now, and why; if not, what its limit asks of it goes to `events`.
+fn look(session: &Session, place: Place, events: &mpsc::UnboundedSender<(Place, Happening)>) -> Option<Why> {
+    let now = Instant::now();
+    let state = *session.state();
+    let why = session.closing(&state, now);
+    if why.is_none()
+        && let Some(happening) = session.limit_due(now)
+    {
+        let _ = events.send((place, happening));
+    }
+    why
+}
+
 /// Reads a session's events until it exits or closes, keeps its state, and closes it when due.
 async fn run(
     place: Place,
@@ -509,7 +641,7 @@ async fn run(
     data: PathBuf,
     events: mpsc::UnboundedSender<(Place, Happening)>,
 ) {
-    let limits = session.limits;
+    let limits = session.limits();
     let mut lines: Lines<BufReader<ChildStdout>> = BufReader::new(stdout).lines();
     let mut tick = tokio::time::interval(limits.tick);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -524,14 +656,8 @@ async fn run(
                 take(&session, place, &line, &data, &events);
                 None
             }
-            () = session.check.notified() => {
-                let state = *session.state();
-                session.closing(&state, Instant::now())
-            }
-            _ = tick.tick() => {
-                let state = *session.state();
-                session.closing(&state, Instant::now())
-            }
+            () = session.check.notified() => look(&session, place, &events),
+            _ = tick.tick() => look(&session, place, &events),
         };
         let Some(why) = due else { continue };
         // Stopped, it is killed now, which also ends a write under way. Otherwise its input is taken only between
@@ -763,21 +889,76 @@ pub(crate) mod tests {
     fn when_sessions_close() {
         let start = Instant::now();
         let limits = LIMITS;
+        let limit = limits.limit.unwrap();
         let quiet = State::new(start);
-        assert_eq!(closing(&quiet, start + Duration::from_secs(60), &limits), None);
-        assert_eq!(closing(&quiet, start + limits.idle, &limits), Some(Why::Idle));
+        assert_eq!(closing(&quiet, start + Duration::from_secs(60), &limits, false), None);
+        assert_eq!(closing(&quiet, start + limits.idle, &limits, false), Some(Why::Idle));
         let busy = State { running: true, ..quiet };
-        assert_eq!(closing(&busy, start + limits.idle, &limits), None);
-        assert_eq!(closing(&busy, start + limits.silent, &limits), Some(Why::Silent));
+        assert_eq!(closing(&busy, start + limits.idle, &limits, false), None);
+        assert_eq!(closing(&busy, start + limits.silent, &limits, false), Some(Why::Silent));
         // A message never taken is stuck too.
         let unread = State { pending: 1, ..quiet };
-        assert_eq!(closing(&unread, start + limits.idle, &limits), None);
-        assert_eq!(closing(&unread, start + limits.silent, &limits), Some(Why::Silent));
+        assert_eq!(closing(&unread, start + limits.idle, &limits, false), None);
+        assert_eq!(closing(&unread, start + limits.silent, &limits, false), Some(Why::Silent));
+        // A session at work, at its limit, has its overtime; one with nothing to do closes then.
         let waiting = State { background: true, ..quiet };
-        assert_eq!(closing(&waiting, start + limits.silent, &limits), None);
-        assert_eq!(closing(&waiting, start + limits.limit, &limits), Some(Why::Limit));
-        let recent = State { last: start + limits.limit - Duration::from_secs(1), ..quiet };
-        assert_eq!(closing(&recent, start + limits.limit, &limits), Some(Why::Limit));
+        assert_eq!(closing(&waiting, start + limits.silent, &limits, false), None);
+        assert_eq!(closing(&waiting, start + limit, &limits, false), None);
+        assert_eq!(closing(&waiting, start + limit + limits.overtime, &limits, false), Some(Why::Limit));
+        let recent = State { last: start + limit - Duration::from_secs(1), ..quiet };
+        assert_eq!(closing(&recent, start + limit, &limits, false), Some(Why::Limit));
+        // With no limit, none of that: it closes when idle, or stuck, as ever.
+        let unlimited = Limits { limit: None, ..limits };
+        let day = Duration::from_secs(24 * 60 * 60);
+        assert_eq!(closing(&waiting, start + 30 * day, &unlimited, false), None);
+        let recent = State { last: start + 30 * day, ..quiet };
+        assert_eq!(closing(&recent, start + 30 * day, &unlimited, false), None);
+        assert_eq!(closing(&recent, start + 30 * day + limits.idle, &unlimited, false), Some(Why::Idle));
+    }
+
+    #[test]
+    fn a_session_seen_at_work_is_never_taken_as_stuck() {
+        let start = Instant::now();
+        let limits = Limits { limit: None, ..LIMITS };
+        let hours = Duration::from_secs(5 * 60 * 60);
+        // A turn silent for hours, its tool use or its subagent still under way: at work, not stuck.
+        let busy = State { running: true, ..State::new(start) };
+        assert_eq!(closing(&busy, start + hours, &limits, true), None);
+        let unread = State { pending: 1, ..busy };
+        assert_eq!(closing(&unread, start + hours, &limits, true), None);
+        // Nothing of it seen at work, it is stuck.
+        assert_eq!(closing(&busy, start + limits.silent, &limits, false), Some(Why::Silent));
+        // Its limit still holds.
+        let limited = LIMITS;
+        let limit = limited.limit.unwrap();
+        assert_eq!(closing(&busy, start + limit + limited.overtime, &limited, true), Some(Why::Limit));
+    }
+
+    #[test]
+    fn a_session_is_told_before_its_limit_and_at_it_once_each() {
+        let start = Instant::now();
+        let limits = LIMITS;
+        let limit = limits.limit.unwrap();
+        let busy = State { running: true, ..State::new(start) };
+        assert_eq!(due(&busy, start + Duration::from_secs(60), &limits), None);
+        // Twenty minutes before its limit, at work: told to round things up, once.
+        let near = start + limit - limits.last_call;
+        assert_eq!(due(&busy, near, &limits), Some(Due::Nearing(limits.last_call)));
+        let warned = State { warned: true, ..busy };
+        assert_eq!(due(&warned, near + Duration::from_secs(60), &limits), None);
+        // At its limit, still at work: told to finish, once; its overtime runs, then it closes.
+        assert_eq!(due(&warned, start + limit, &limits), Some(Due::Reached));
+        let finishing = State { finishing: true, ..warned };
+        assert_eq!(due(&finishing, start + limit + Duration::from_secs(60), &limits), None);
+        assert_eq!(closing(&finishing, start + limit + Duration::from_secs(60), &limits, true), None);
+        assert_eq!(closing(&finishing, start + limit + limits.overtime, &limits, true), Some(Why::Limit));
+        // At work only in the background, it is told too; found at work only past its limit, it is told to finish.
+        let background = State { background: true, ..State::new(start) };
+        assert_eq!(due(&background, near, &limits), Some(Due::Nearing(limits.last_call)));
+        assert_eq!(due(&background, start + limit, &limits), Some(Due::Reached));
+        // With nothing to do, it is told nothing (it closes at its limit); with no limit, never.
+        assert_eq!(due(&State::new(start), near, &limits), None);
+        assert_eq!(due(&busy, start + limit * 10, &Limits { limit: None, ..limits }), None);
     }
 
     /// A stand-in for Claude Code, which writes what it was seen to write: an `init` at each turn's start, its echo of
@@ -874,8 +1055,9 @@ done
     pub(crate) const QUICK: Limits = Limits {
         idle: Duration::from_millis(600),
         silent: Duration::from_secs(20),
-        limit: Duration::from_secs(60),
+        limit: Some(Duration::from_secs(60)),
         last_call: Duration::from_secs(1),
+        overtime: Duration::from_secs(1),
         grace: Duration::from_secs(5),
         write: Duration::from_secs(2),
         tick: Duration::from_millis(50),
@@ -913,14 +1095,14 @@ done
         // Answered, but its task still runs: it is not idle, and does not close.
         let waiting = state(place).unwrap();
         assert_eq!((waiting.pending, waiting.running, waiting.background), (0, false, true));
-        assert_eq!(closing(&waiting, waiting.last + QUICK.idle, &QUICK), None);
+        assert_eq!(closing(&waiting, waiting.last + QUICK.idle, &QUICK, false), None);
         // The task ends while no turn runs: it begins one by itself.
         assert_eq!(next(&mut events).await, Happening::Background { running: false });
         assert_eq!(next(&mut events).await, Happening::Turn);
         assert_eq!(next(&mut events).await, Happening::Result { text: "It finished.".into(), is_error: false });
         let done = state(place).unwrap();
         assert!(done.idle());
-        assert_eq!(closing(&done, done.last + QUICK.idle, &QUICK), Some(Why::Idle));
+        assert_eq!(closing(&done, done.last + QUICK.idle, &QUICK, false), Some(Why::Idle));
 
         // Idle long enough, it closes, and is gone.
         assert_eq!(next(&mut events).await, Happening::Closed { why: Some(Why::Idle) });
@@ -971,10 +1153,12 @@ done
     async fn a_session_near_its_limit_takes_no_message() {
         let place = (9003, None);
         let (sender, _events) = mpsc::unbounded_channel();
-        let limits = Limits { last_call: QUICK.limit, ..QUICK };
+        let limits = Limits { last_call: Duration::from_secs(60), ..QUICK };
         spawn_with(place, 7, fake_claude("last-call"), data(), sender, limits).unwrap();
         assert_eq!(send(place, "hello").await, Err(Refused::Ending));
         assert_eq!(send((9003, Some(404)), "hello").await, Err(Refused::Gone));
+        // Polybius's own word still goes in.
+        assert_eq!(tell(place, "Polybius restarts soon.").await, Ok(()));
         close(place).await;
         std::fs::remove_dir_all(folder("last-call")).unwrap();
     }
@@ -1026,7 +1210,8 @@ done
         let place = (9006, None);
         let (sender, mut events) = mpsc::unbounded_channel();
         // It reaches its limit while its background task runs: its input is closed, and its answer still read.
-        let limits = Limits { limit: Duration::from_millis(500), last_call: Duration::ZERO, ..QUICK };
+        let limits =
+            Limits { limit: Some(Duration::from_millis(500)), last_call: Duration::ZERO, overtime: Duration::ZERO, ..QUICK };
         spawn_with(place, 7, fake_claude("limit"), data(), sender, limits).unwrap();
         send(place, "go on in the background").await.unwrap();
         let mut seen = Vec::new();
@@ -1042,6 +1227,110 @@ done
         assert!(seen.contains(&Happening::Result { text: "It finished.".into(), is_error: false }));
         std::fs::remove_dir_all(folder("limit")).unwrap();
     }
+    /// Reads a session's events until its limit asks something of it (or it closes): what, and when.
+    async fn limit_news(events: &mut mpsc::UnboundedReceiver<(Place, Happening)>) -> (Happening, Instant) {
+        loop {
+            let happening = next(events).await;
+            if matches!(happening, Happening::Nearing { .. } | Happening::Reached | Happening::Closed { .. }) {
+                return (happening, Instant::now());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_at_work_is_told_before_its_limit_and_at_it_then_has_its_overtime() {
+        let place = (9010, None);
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let limits = Limits {
+            idle: Duration::from_secs(5),
+            limit: Some(Duration::from_millis(1500)),
+            last_call: Duration::from_millis(1000),
+            overtime: Duration::from_millis(1500),
+            ..QUICK
+        };
+        let spawned = Instant::now();
+        spawn_with(place, 7, fake_claude("overtime"), data(), sender, limits).unwrap();
+        // It leaves a task running: at work, and told nothing yet.
+        send(place, "hold it").await.unwrap();
+        // Near its limit: told to round things up, with when it comes; it takes no more messages.
+        let (nearing, at) = limit_news(&mut events).await;
+        let Happening::Nearing { ends_at } = nearing else { panic!("{nearing:?}") };
+        assert!(at >= spawned + Duration::from_millis(450), "told too early");
+        let left = ends_at - crate::db::now();
+        assert!((0..=1100).contains(&left), "its limit comes in {left} ms");
+        assert_eq!(send(place, "hello").await, Err(Refused::Ending));
+        // At its limit, still at work (nobody told it anything): told to finish, once.
+        let (reached, reached_at) = limit_news(&mut events).await;
+        assert_eq!(reached, Happening::Reached);
+        assert!(reached_at >= spawned + Duration::from_millis(1450), "told too early");
+        assert!(state(place).unwrap().finishing);
+        // Still at work at the end of its overtime: closed then, not before.
+        let (closed, closed_at) = limit_news(&mut events).await;
+        assert_eq!(closed, Happening::Closed { why: Some(Why::Limit) });
+        assert!(closed_at >= reached_at + Duration::from_millis(1300), "closed before its overtime was over");
+        assert!(!is_live(place));
+        std::fs::remove_dir_all(folder("overtime")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_session_told_to_finish_closes_once_it_has() {
+        let place = (9011, None);
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let limits = Limits {
+            idle: Duration::from_secs(5),
+            limit: Some(Duration::from_millis(600)),
+            last_call: Duration::from_millis(300),
+            overtime: Duration::from_secs(20),
+            ..QUICK
+        };
+        spawn_with(place, 7, fake_claude("finish"), data(), sender, limits).unwrap();
+        send(place, "hold it").await.unwrap();
+        assert!(matches!(limit_news(&mut events).await.0, Happening::Nearing { .. }));
+        let (reached, at) = limit_news(&mut events).await;
+        assert_eq!(reached, Happening::Reached);
+        // Told (as Polybius tells it), it finishes what it held and answers: with nothing left to do, it closes at
+        // once, long before its overtime is over.
+        tell(place, "Your session has reached its limit: finish now and say where you stopped.").await.unwrap();
+        let mut said = Vec::new();
+        let why = loop {
+            match next(&mut events).await {
+                Happening::Result { text, .. } => said.push(text),
+                Happening::Closed { why } => break why,
+                _ => {}
+            }
+        };
+        assert_eq!(why, Some(Why::Limit));
+        assert!(at.elapsed() < Duration::from_secs(5), "it waited for its overtime");
+        assert!(said.contains(&"It finished.".to_owned()), "{said:?}");
+        std::fs::remove_dir_all(folder("finish")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_limit_changed_applies_to_the_session_running() {
+        let place = (9012, None);
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let limits = Limits { idle: Duration::from_secs(5), last_call: Duration::from_millis(800), ..QUICK };
+        spawn_with(place, 7, fake_claude("changed"), data(), sender, limits).unwrap();
+        send(place, "hold it").await.unwrap();
+        assert_eq!(until_answered(&mut events, 1).await, ["Started it."]);
+        // Lowered below its age, it is not cut off: it has its time to round things up, from now.
+        assert!(set_limit(place, Some(Duration::from_millis(10))));
+        let (nearing, _) = limit_news(&mut events).await;
+        let Happening::Nearing { ends_at } = nearing else { panic!("{nearing:?}") };
+        let left = ends_at - crate::db::now();
+        assert!((500..=900).contains(&left), "its limit comes in {left} ms");
+        // Lifted, it runs on: told nothing more, never closed for it, and taking messages again.
+        assert!(set_limit(place, None));
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(is_live(place));
+        assert!(!state(place).unwrap().finishing);
+        send(place, "hello").await.unwrap();
+        assert_eq!(until_answered(&mut events, 2).await, ["Done.", "It finished."]);
+        close(place).await;
+        assert!(!set_limit(place, None));
+        std::fs::remove_dir_all(folder("changed")).unwrap();
+    }
+
     /// Reads a session's events until it has answered `answers` times; the answers' texts.
     async fn until_answered(events: &mut mpsc::UnboundedReceiver<(Place, Happening)>, answers: usize) -> Vec<String> {
         let mut said = Vec::new();

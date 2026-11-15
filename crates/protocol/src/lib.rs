@@ -366,6 +366,21 @@ pub struct SubagentLimit {
 pub const MAX_SUBAGENTS: u32 = 10;
 pub const DEFAULT_SUBAGENTS: u32 = 4;
 
+/// How long each of an agent's sessions may run (`GET` and `PUT /api/agents/{id}/session-limit`, the admin only): a
+/// number of hours, from 1 to `MAX_SESSION_HOURS`, or none for no limit; `DEFAULT_SESSION_HOURS` until the admin sets
+/// it. Its piece of work run once (not in a session) has the same limit. Near its limit, a session at work is told to
+/// round things up, and at it to finish, with a few minutes more before it is closed. A change applies at once, to the
+/// sessions running too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionLimit {
+    pub hours: Option<u32>,
+}
+
+/// The session limits the settings offer, in hours (and no limit).
+pub const SESSION_HOURS: [u32; 6] = [1, 2, 3, 6, 12, 24];
+pub const DEFAULT_SESSION_HOURS: u32 = 3;
+pub const MAX_SESSION_HOURS: u32 = 24;
+
 /// The longest bio, in characters, and the most lines it may take.
 pub const MAX_BIO: usize = 300;
 pub const MAX_BIO_LINES: usize = 5;

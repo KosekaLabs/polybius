@@ -44,6 +44,8 @@ type Slot = tokio::sync::SemaphorePermit<'static>;
 
 /// What the server keeps of a live session, beside its process.
 struct Handle {
+    /// The agent it is a session of (whose limit it has).
+    agent: Id,
     /// What its task is told: the jobs of the messages sent in, for it to carry.
     notes: mpsc::UnboundedSender<Note>,
     /// It has its workspace tools: people's messages go in as notices, which it reads with them (see `notices`).
@@ -530,8 +532,11 @@ async fn start(
     let (finished, done) = watch::channel(false);
     let asks = VecDeque::from([Ask::Request { message: message.id, anchor: message.anchor.clone() }]);
     let shared = Shared { slot: None, pending: 1, running: false, background: false, asks, taken: 0 };
-    let handle = Arc::new(Handle { notes, notices, shared: Mutex::new(shared), done });
-    resident::spawn(at, asker.id, command, state.data.clone(), events).map_err(|e| format!("I could not be started: {e}"))?;
+    let handle = Arc::new(Handle { agent: me.id, notes, notices, shared: Mutex::new(shared), done });
+    // (Its limit is the admin's setting for the agent.)
+    let limits = resident::Limits { limit: crate::session_limit::limit(state, me.id).await, ..resident::LIMITS };
+    resident::spawn_with(at, asker.id, command, state.data.clone(), events, limits)
+        .map_err(|e| format!("I could not be started: {e}"))?;
     handle.shared().slot = slot.take();
     handles().insert(at, handle.clone());
     let task = Task {
@@ -629,9 +634,31 @@ pub(super) async fn last_call(at: Place, notice: &str) -> bool {
     tell(at, notice, Ask::LastCall).await
 }
 
+/// The admin changed how long `agent`'s sessions may run: each of its live sessions has the new limit at once.
+pub(super) fn limit_changed(agent: Id, limit: Option<Duration>) {
+    let places: Vec<Place> = handles().iter().filter(|(_, h)| h.agent == agent).map(|(at, _)| *at).collect();
+    for at in places {
+        resident::set_limit(at, limit);
+    }
+}
+
+/// What a session at work is told twenty minutes before its limit (`ends_at`, a time in milliseconds).
+fn nearing_note(ends_at: i64) -> String {
+    let seconds = ends_at / 1000;
+    format!(
+        "Your session reaches its limit at {:02}:{:02} UTC. Round things up: commit and land what is done, tell the person \
+         who asked where you stand and what is left, and start nothing long.",
+        (seconds / 3600) % 24,
+        (seconds / 60) % 60
+    )
+}
+
+/// What a session still at work at its limit is told.
+const REACHED_NOTE: &str = "Your session has reached its limit: finish now and say where you stopped.";
+
 /// Tells a place's session something of Polybius's own (`ask`, saying `text`): its turn under way takes the message,
-/// or it begins one for it. Only a session running something is told (one only bringing its changes in would begin a
-/// turn for nothing). Answers whether it was sent.
+/// or it begins one for it, even near its limit. Only a session running something is told (one only bringing its
+/// changes in would begin a turn for nothing). Answers whether it was sent.
 async fn tell(at: Place, text: &str, ask: Ask) -> bool {
     if !resident::at_work(at) {
         return false;
@@ -642,9 +669,9 @@ async fn tell(at: Place, text: &str, ask: Ask) -> bool {
         shared.pending += 1;
         shared.asks.push_back(ask.clone());
     }
-    let sent = resident::send(at, text).await;
+    let sent = resident::tell(at, text).await;
     if let (Err(problem), Some(handle)) = (&sent, &handle) {
-        tracing::warn!("The agent's session in channel {} could not be told of the restart: {problem}", at.0);
+        tracing::warn!("The agent's session in channel {} could not be told something of Polybius's: {problem}", at.0);
         let mut shared = handle.shared();
         shared.pending = shared.pending.saturating_sub(1);
         let kind = std::mem::discriminant(&ask);
@@ -846,6 +873,13 @@ impl Task {
                     }
                     break;
                 }
+                // Near its limit, or at it, a session at work is told so (Polybius's own word, as a restart's).
+                Wake::Happened(Some(Happening::Nearing { ends_at })) => {
+                    tell(self.at, &nearing_note(ends_at), Ask::Note).await;
+                }
+                Wake::Happened(Some(Happening::Reached)) => {
+                    tell(self.at, REACHED_NOTE, Ask::Note).await;
+                }
                 Wake::Happened(Some(Happening::Other)) => {}
                 // (Gone without saying it closed: its copies are kept, for the next session there to keep what they hold.)
                 Wake::Happened(None) => {
@@ -990,9 +1024,12 @@ impl Task {
             (None, true) if restarting => Some(CUT_SHORT.to_owned()),
             (None, true) => {
                 let problem = match why {
-                    Some(Why::Limit) => "my session reached its limit of 3 hours",
-                    Some(Why::Silent) => "my session said nothing for half an hour",
-                    _ => "my session ended",
+                    Some(Why::Limit) => {
+                        let limit = crate::session_limit::limit(&self.state, self.me.id).await;
+                        format!("my session reached its limit of {}", crate::session_limit::in_words(limit))
+                    }
+                    Some(Why::Silent) => "my session said nothing for half an hour".to_owned(),
+                    _ => "my session ended".to_owned(),
                 };
                 Some(format!("I stopped before I could answer ({problem})."))
             }
@@ -1172,6 +1209,18 @@ mod tests {
         shared.taken = 1;
         assert_eq!(shared.answer_all(), Answered { anchor: None, requests: vec![4, 5], last_call: false });
         assert_eq!(shared.taken, 0);
+    }
+
+    #[test]
+    fn a_session_is_told_when_its_limit_comes() {
+        // 2026-11-15 21:40:00 UTC.
+        let ends_at = 1_794_778_800_000;
+        assert_eq!(
+            nearing_note(ends_at),
+            "Your session reaches its limit at 21:40 UTC. Round things up: commit and land what is done, tell the person \
+             who asked where you stand and what is left, and start nothing long."
+        );
+        assert_eq!(REACHED_NOTE, "Your session has reached its limit: finish now and say where you stopped.");
     }
 
     #[tokio::test]

@@ -461,8 +461,8 @@ impl Run {
 
 /// Follows a Claude Code run started with `--output-format stream-json --verbose`: reads its events as they come,
 /// tells `job`'s members each step it takes, and keeps its result. It is killed if someone stops `job`, or after
-/// `timeout`. `data` is the workspace's root, left out of the paths shown.
-pub async fn follow(mut child: tokio::process::Child, job: &Job, data: &FsPath, timeout: Duration) -> Run {
+/// `timeout` (if any). `data` is the workspace's root, left out of the paths shown.
+pub async fn follow(mut child: tokio::process::Child, job: &Job, data: &FsPath, timeout: Option<Duration>) -> Run {
     // What it says on its error output is read alongside (so it never waits on a full pipe), its end kept.
     let stderr = child.stderr.take().map(|mut stream| {
         tokio::spawn(async move {
@@ -521,7 +521,12 @@ pub async fn follow(mut child: tokio::process::Child, job: &Job, data: &FsPath, 
     let ended = tokio::select! {
         () = reading => Ended::Exited,
         who = job.stopped() => Ended::Stopped(who),
-        () = tokio::time::sleep(timeout) => Ended::TimedOut,
+        () = async {
+            match timeout {
+                Some(timeout) => tokio::time::sleep(timeout).await,
+                None => std::future::pending().await,
+            }
+        } => Ended::TimedOut,
     };
     // (Its subagents end with it.)
     crate::subagents::ended(job.place());
