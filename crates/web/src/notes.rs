@@ -564,11 +564,12 @@ pub fn Folder() -> View {
     view! {
         div(class="flex min-h-0 min-w-0 flex-1 gap-[var(--space)] p-[var(--space)] pt-1/3 pb-[calc(var(--space)+var(--safe-bottom))]") {
             aside(class=move || if store.open_path.with(Option::is_some) || store.files_repo.get() {
-                "glass pane relative hidden w-64 shrink-0 flex-col overflow-hidden md:flex"
+                "glass pane layered relative hidden w-64 shrink-0 flex-col overflow-hidden md:flex"
             } else {
-                "glass pane relative flex w-full shrink-0 flex-col overflow-hidden md:w-64"
+                "glass pane layered relative flex w-full shrink-0 flex-col overflow-hidden md:w-64"
             }) {
-                div(class="flex flex-wrap gap-1/5 px-1 pt-1 pb-1/3") {
+                // The files scroll under the tools above them and the buttons below, through their blurs.
+                div(class="pane-bar top flex flex-wrap gap-1/5 px-1 pt-1 pb-1/3", data-size-var="--bar-top") {
                     button(r#type="button", class=tool, on:click=move |_| new_file(EntryKind::Note)) { "New note" }
                     button(r#type="button", class=tool, on:click=move |_| new_file(EntryKind::Drawing)) { "New board" }
                     button(r#type="button", class=tool, on:click=new_folder) { "New folder" }
@@ -577,41 +578,45 @@ pub fn Folder() -> View {
                         if let Some(input) = picker.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) { input.click(); }
                     }) { "Upload" }
                 }
-                div(class="min-h-0 flex-1 space-y-1/5 overflow-y-auto px-1 pt-1/3 pb-1", data-scroll-edges="fade") {
+                div(class="under-bars from-top to-bottom absolute inset-0 space-y-1/5 overflow-y-auto overscroll-contain px-1", data-scroll-edges="fade") {
                     Keyed(list=visible, view=row, key=|e| (e.path.clone(), e.kind, e.icon.clone()))
                 }
-                div(class="px-1 pt-1/3") {
-                    button(r#type="button", class=move || if store.files_repo.get() { "btn btn-small w-full justify-start bg-[var(--hover)]" } else { "btn btn-small w-full justify-start" }, on:click=move |_| {
-                        store.code.set(CodeView::History);
-                        crate::code::show_in_files(store);
-                    }) {
-                        (crate::ui::icon("history", "h-4 w-4")) "History and branches"
-                    }
-                }
-                div(class=move || if others.get() == 0 { "hidden" } else { "px-1 pt-1/3 pb-1" }) {
-                    button(r#type="button", class="btn btn-small w-full justify-start", on:click=move |_| {
-                        // The other files show with their folders closed (a project's code can be thousands of files):
-                        // only the folders holding documents stay open.
-                        if !show_all.get_untracked() {
-                            // (Read first, written after: a signal is never written inside another's reading.)
-                            let closed: Vec<String> = store.tree.with_untracked(|entries| {
-                                let documents = shown_entries(entries, false);
-                                entries
-                                    .iter()
-                                    .filter(|e| e.kind == EntryKind::Folder && !documents.contains(e.path.as_str()))
-                                    .map(|e| e.path.clone())
-                                    .collect()
-                            });
-                            collapsed.update(|c| c.extend(closed));
+                div(class="pane-blur upper", data-blur="to top", aria-hidden="true")
+                div(class="pane-blur lower", data-blur="to bottom", aria-hidden="true")
+                div(class="pane-bar bottom pb-1", data-size-var="--bar-bottom") {
+                    div(class="px-1 pt-1/3") {
+                        button(r#type="button", class=move || if store.files_repo.get() { "btn btn-small w-full justify-start bg-[var(--hover)]" } else { "btn btn-small w-full justify-start" }, on:click=move |_| {
+                            store.code.set(CodeView::History);
+                            crate::code::show_in_files(store);
+                        }) {
+                            (crate::ui::icon("history", "h-4 w-4")) "History and branches"
                         }
-                        show_all.set(!show_all.get_untracked());
-                    }) {
-                        (move || crate::ui::icon(if show_all.get() { "eye-closed" } else { "eye" }, "h-4 w-4"))
-                        (move || match (show_all.get(), others.get()) {
-                            (true, _) => "Show only the documents".to_owned(),
-                            (false, 1) => "Show 1 other file".to_owned(),
-                            (false, n) => format!("Show {n} other files"),
-                        })
+                    }
+                    div(class=move || if others.get() == 0 { "hidden" } else { "px-1 pt-1/3" }) {
+                        button(r#type="button", class="btn btn-small w-full justify-start", on:click=move |_| {
+                            // The other files show with their folders closed (a project's code can be thousands of files):
+                            // only the folders holding documents stay open.
+                            if !show_all.get_untracked() {
+                                // (Read first, written after: a signal is never written inside another's reading.)
+                                let closed: Vec<String> = store.tree.with_untracked(|entries| {
+                                    let documents = shown_entries(entries, false);
+                                    entries
+                                        .iter()
+                                        .filter(|e| e.kind == EntryKind::Folder && !documents.contains(e.path.as_str()))
+                                        .map(|e| e.path.clone())
+                                        .collect()
+                                });
+                                collapsed.update(|c| c.extend(closed));
+                            }
+                            show_all.set(!show_all.get_untracked());
+                        }) {
+                            (move || crate::ui::icon(if show_all.get() { "eye-closed" } else { "eye" }, "h-4 w-4"))
+                            (move || match (show_all.get(), others.get()) {
+                                (true, _) => "Show only the documents".to_owned(),
+                                (false, 1) => "Show 1 other file".to_owned(),
+                                (false, n) => format!("Show {n} other files"),
+                            })
+                        }
                     }
                 }
             }
@@ -695,9 +700,9 @@ fn viewer(store: Store) -> View {
     // On a phone, the file shows only once one is open (the tree takes the whole width until then).
     let class = move || {
         if store.open_path.with(Option::is_some) || store.files_repo.get() {
-            "glass pane relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+            "glass pane layered relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
         } else {
-            "glass pane relative hidden min-h-0 min-w-0 flex-1 flex-col overflow-hidden md:flex"
+            "glass pane layered relative hidden min-h-0 min-w-0 flex-1 flex-col overflow-hidden md:flex"
         }
     };
     view! { section(class=class) { (pane()) } }
@@ -941,37 +946,41 @@ fn note_view(store: Store, channel_id: Id, path: String) -> View {
         }
     };
 
+    // The note scrolls under its header (and the warning of a conflict, which is part of it), through its blur.
     view! {
-        header(class="flex items-center gap-1 px-2 pt-1 pb-1") {
-            button(r#type="button", class="btn btn-small md:hidden", on:click=move |_| store.open_path.set(None)) { (crate::ui::icon("alt-arrow-left", "h-4 w-4")) "Files" }
-            h2(class="min-w-0 flex-1 truncate text-base font-semibold") { (title) }
-            span(class="text-xs text-faint") { (if conflict.get() { "Not saved" } else if dirty.get() { "Saving…" } else { "" }) }
-            (if editing.get() {
-                let done = done.clone();
-                view! { button(r#type="button", class="btn btn-small btn-primary", on:click=done) { "Done" } }
+        header(class="pane-bar top pb-1", data-size-var="--bar-top") {
+            div(class="flex items-center gap-1 px-2 pt-1") {
+                button(r#type="button", class="btn btn-small md:hidden", on:click=move |_| store.open_path.set(None)) { (crate::ui::icon("alt-arrow-left", "h-4 w-4")) "Files" }
+                h2(class="min-w-0 flex-1 truncate text-base font-semibold") { (title) }
+                span(class="text-xs text-faint") { (if conflict.get() { "Not saved" } else if dirty.get() { "Saving…" } else { "" }) }
+                (if editing.get() {
+                    let done = done.clone();
+                    view! { button(r#type="button", class="btn btn-small btn-primary", on:click=done) { "Done" } }
+                } else {
+                    view! { button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| editing.set(true)) { (crate::ui::icon("pen", "h-4 w-4")) "Edit" } }
+                })
+            }
+            (if conflict.get() {
+                let (keep_mine, take_theirs) = (keep_mine.clone(), take_theirs.clone());
+                view! {
+                    div(class="mx-1 mt-1 flex flex-wrap items-center gap-1 rounded bg-[var(--hover)] py-1 pr-1 pl-2 text-sm text-text") {
+                        span(class="flex-1") { "Someone else changed this note since you opened it. Your changes are not saved yet." }
+                        button(r#type="button", class="btn btn-small btn-glass", on:click=take_theirs) { "Take theirs" }
+                        button(r#type="button", class="btn btn-small btn-primary", on:click=keep_mine) { "Keep mine" }
+                    }
+                }
             } else {
-                view! { button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| editing.set(true)) { (crate::ui::icon("pen", "h-4 w-4")) "Edit" } }
+                view! {}
             })
         }
-        (if conflict.get() {
-            let (keep_mine, take_theirs) = (keep_mine.clone(), take_theirs.clone());
-            view! {
-                div(class="mx-1 mb-1/3 flex flex-wrap items-center gap-1 rounded bg-[var(--hover)] py-1 pr-1 pl-2 text-sm text-text") {
-                    span(class="flex-1") { "Someone else changed this note since you opened it. Your changes are not saved yet." }
-                    button(r#type="button", class="btn btn-small btn-glass", on:click=take_theirs) { "Take theirs" }
-                    button(r#type="button", class="btn btn-small btn-primary", on:click=keep_mine) { "Keep mine" }
-                }
-            }
-        } else {
-            view! {}
-        })
+        div(class="pane-blur upper", data-blur="to top", aria-hidden="true")
         (if !loaded.get() {
-            view! { p(class="p-2 text-sm text-faint") { "Loading…" } }
+            view! { p(class="under-bars from-top px-2 pb-2 text-sm text-faint") { "Loading…" } }
         } else if editing.get() {
             let on_input = on_input.clone();
             view! {
                 textarea(
-                    class="min-h-0 flex-1 resize-none bg-transparent px-2 py-2 font-mono text-sm leading-relaxed text-[var(--prompt-text)] focus:outline-none",
+                    class="under-bars from-top absolute inset-0 resize-none bg-transparent px-2 pb-2 font-mono text-sm leading-relaxed text-[var(--prompt-text)] focus:outline-none",
                     bind:value=content,
                     on:input=on_input,
                 )
@@ -979,8 +988,8 @@ fn note_view(store: Store, channel_id: Id, path: String) -> View {
         } else {
             let html = rendered();
             view! {
-                div(class="min-h-0 flex-1 overflow-y-auto") {
-                    div(class="note-body mx-auto max-w-3xl px-2 py-2 text-[15px] leading-relaxed text-text", dangerously_set_inner_html=html, on:click=follow_link)
+                div(class="under-bars from-top absolute inset-0 overflow-y-auto overscroll-contain") {
+                    div(class="note-body mx-auto max-w-3xl px-2 pb-2 text-[15px] leading-relaxed text-text", dangerously_set_inner_html=html, on:click=follow_link)
                 }
             }
         })

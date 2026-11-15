@@ -52,8 +52,9 @@
 	/* One rounding for every rounded rectangle; a pane's corner is concentric with a 36px pill one space inside it. */
 	--radius: calc(18px + var(--space));
 
-	/* How far a header's blur reaches below it. */
+	/* How far a header's blur reaches below it, and a pane's bar's past it (into what scrolls under the bar). */
 	--header-ramp: var(--space-4);
+	--bar-ramp: var(--space-2);
 
 	/* Blur: the backdrop of glass, and the gradients that grow from nothing to it (blur.js reads these). */
 	--blur-radius: 8px;
