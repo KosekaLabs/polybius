@@ -475,19 +475,25 @@ pub struct Space {
     /// where its own `HEAD` points: an imported project keeps its own.
     #[serde(default = "main_branch")]
     pub default_branch: String,
+    /// Whether the agent reads only the channels of the person asking (the admin's requests read all): only their
+    /// repositories are given to it, listed and read. Off, it reads every channel, whoever asks.
+    #[serde(default)]
+    pub agent_reads_own_channels: bool,
 }
 
 fn main_branch() -> String {
     "main".to_owned()
 }
 
-/// What `PATCH /api/space` takes: an admin renames the space, or sets the branch new repositories start on, each if
-/// given.
+/// What `PATCH /api/space` takes: an admin renames the space, sets the branch new repositories start on, or what the
+/// agent reads, each if given.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EditSpace {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_reads_own_channels: Option<bool>,
 }
 
 /// What `POST /api/session` takes to sign in.

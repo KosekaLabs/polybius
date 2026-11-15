@@ -5,8 +5,9 @@
 //! changes files, runs commands, builds and tests. What it commits then comes into the channels' repositories (onto
 //! their main branch, merged if that moved meanwhile, else onto a branch of their own), told in each channel like any
 //! push, and its answer is posted where it was asked. Only the copies of channels the person who asked is in can be
-//! changed (an admin's request reaches every channel); the others are read only. (Reading is free, as Koseka's own rule
-//! has it: anyone may ask about anything in the workspace.)
+//! changed (an admin's request reaches every channel); the others are read only. Which it reads is the admin's choice
+//! (`space::agent_reads_own`): only the channels of the person asking (the admin's requests read all), whose copies
+//! and repositories alone it is given (the others' copies in its folder hidden), or every channel, whoever asks.
 //!
 //! It runs contained, by bubblewrap: besides the above it sees the system's programs, the Rust toolchain and Node read only,
 //! and its own folder (`agent/`: its Claude Code sign-in, its memory, its caches, the copies), and nothing else of the
@@ -1341,16 +1342,43 @@ async fn set_up(
 }
 
 /// The channels the agent has a copy of when it works for `asker`, each with whether it may change it: every channel
-/// (an archived one is left out, as a deleted one is), changed only where the asker is in it, or for the admin.
+/// (an archived one is left out, as a deleted one is), or only the asker's when the admin keeps it to them (all of
+/// them for the admin), changed only where the asker is in it, or for the admin.
 pub(crate) async fn copied_channels(state: &AppState, asker: &User) -> Result<Vec<(Channel, bool)>, String> {
     let channels = crate::chat::all_channels(&state.db).await.map_err(|e| e.to_string())?;
+    let own_only = crate::space::agent_reads_own(&state.db).await;
     Ok(channels
         .into_iter()
-        .map(|channel| {
-            let writable = asker.is_admin || channel.members.contains(&asker.id);
-            (channel, writable)
+        .filter_map(|channel| {
+            let theirs = asker.is_admin || channel.members.contains(&asker.id);
+            (theirs || !own_only).then_some((channel, theirs))
         })
         .collect())
+}
+
+/// The copies in the agent's folder (`agent/work/`) of the channels it is not given for this piece of work (`copied`:
+/// those it is), hidden in its container: those the admin keeps it from for this asker, and the archived ones'
+/// (no longer copies), with those set aside beside each (`<copy>-kept-<time>`).
+async fn hidden_copies(state: &AppState, copied: &[Copy]) -> Vec<PathBuf> {
+    let mut others = crate::chat::all_channels(&state.db).await.unwrap_or_default();
+    others.extend(crate::chat::archived_channels(&state.db).await.unwrap_or_default());
+    let names: Vec<String> = others.iter().filter(|c| !copied.iter().any(|k| k.channel.id == c.id)).map(copy_name).collect();
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let work = folder(&state.data).join("work");
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let mut hidden = Vec::new();
+    for entry in std::fs::read_dir(&work).into_iter().flatten().flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        let copy = file.rsplit_once("-kept-").filter(|(_, time)| digits(time)).map_or(file.as_str(), |(copy, _)| copy);
+        // (A real folder only: anything else there is the agent's own, and leads nowhere it could not go.)
+        if names.iter().any(|n| n == copy) && std::fs::symlink_metadata(entry.path()).is_ok_and(|m| m.is_dir()) {
+            hidden.push(entry.path());
+        }
+    }
+    hidden.sort();
+    hidden
 }
 
 /// Stops the agent's work in a channel being archived or deleted, politely, as `who`: what was asked there and not
@@ -1425,8 +1453,13 @@ fn forget_copies_in(data: &FsPath, id: Id, name: &str) {
 
 /// The agent's own folders, where it may attach files from (see `agent_tools`): its copies (a resident session's own,
 /// with their build caches, where the shared ones are shown), its inbox (`resident`: a resident session's own) and its
-/// home, its Claude Code settings and sign-in aside.
-fn own_folders(data: &FsPath, copies: &[Copy], resident: Option<crate::jobs::Place>) -> crate::agent_tools::Folders {
+/// home, its Claude Code settings and sign-in aside, and the copies hidden from it (`hidden`).
+fn own_folders(
+    data: &FsPath,
+    copies: &[Copy],
+    hidden: &[PathBuf],
+    resident: Option<crate::jobs::Place>,
+) -> crate::agent_tools::Folders {
     let mut places = Vec::new();
     for copy in copies.iter().filter(|c| c.path != c.shown) {
         if resident.is_some() && copy.writable {
@@ -1442,7 +1475,7 @@ fn own_folders(data: &FsPath, copies: &[Copy], resident: Option<crate::jobs::Pla
     for own in [folder(data).join("work"), home(data), inbox] {
         places.push((own.clone(), own));
     }
-    crate::agent_tools::Folders::new(data, &home(data), places, vec![config_dir(data)])
+    crate::agent_tools::Folders::new(data, &home(data), places, vec![config_dir(data)]).closing(hidden.to_vec())
 }
 
 /// `set_up`, with the copies made ready already (`resident`: for a resident session).
@@ -1487,8 +1520,10 @@ async fn set_up_with(
         Some(_) => Some(crate::approvals::approvals_in(&state.db).await),
         None => None,
     };
+    // The copies in its folder of the channels it is not given here: hidden in its container, and never attached.
+    let hidden = hidden_copies(state, &copies).await;
     // Its workspace tools, in every mode, for whom it works (see `agent_tools`), and where it answers through them.
-    let folders = own_folders(&state.data, &copies, resident.then_some(job.place()));
+    let folders = own_folders(&state.data, &copies, &hidden, resident.then_some(job.place()));
     let caller = crate::agent_tools::Caller { asker: asker.clone(), agent: me.clone(), folders, place: Some(job.place()) };
     let tools = crate::agent_tools::Tools::open(state, caller)
         .inspect_err(|problem| tracing::warn!("The agent has no workspace tools for this work: {problem}"))
@@ -1514,11 +1549,19 @@ async fn set_up_with(
         asking,
         told,
     );
+    if !asker.is_admin && crate::space::agent_reads_own(&state.db).await {
+        system.push_str(&format!(
+            "\n\nAs the workspace's admin set it, you are given only the channels {} is in: the others are not yours to \
+             read for this request, so never try to reach them.",
+            asker.display_name
+        ));
+    }
     let mounts = mounts(&state.data, asker, &copies);
     // Polybius's own backups (its database and keys) stay hidden even inside a mounted folder.
     let backups = crate::backups::folder(state).await.ok().flatten().and_then(|b| std::fs::canonicalize(b).ok());
     let mounts: Vec<Mount> = mounts.into_iter().filter(|m| backups.as_ref().is_none_or(|b| !m.path.starts_with(b))).collect();
-    let masks: Vec<PathBuf> = backups.into_iter().filter(|b| mounts.iter().any(|m| b.starts_with(&m.path))).collect();
+    let mut masks: Vec<PathBuf> = backups.into_iter().filter(|b| mounts.iter().any(|m| b.starts_with(&m.path))).collect();
+    masks.extend(hidden);
     if !mounts.is_empty() {
         let listed: Vec<String> = mounts
             .iter()
@@ -2439,6 +2482,62 @@ pub(crate) mod tests {
             .get::<i64>(0)
             .unwrap();
         assert_eq!(rows, 0);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn the_agent_is_given_only_the_askers_channels_when_the_admin_says_so() {
+        let (state, data) = landing_workspace("reading").await;
+        // A new workspace keeps the agent to the asker's channels; one from before the setting reads them all.
+        assert!(crate::space::agent_reads_own(&state.db).await);
+        crate::db::set_setting(&state.db, crate::space::AGENT_READS_OWN, None).await.unwrap();
+        crate::space::settle_agent_reading(&state.db).await;
+        assert!(!crate::space::agent_reads_own(&state.db).await);
+        crate::db::set_setting(&state.db, crate::space::AGENT_READS_OWN, Some("1")).await.unwrap();
+        let (ours, ..) = channel_with(&state, "ours", &[("a.md", "a\n")]).await;
+        let (theirs, ..) = channel_with(&state, "theirs", &[("b.md", "b\n")]).await;
+        state
+            .db
+            .conn()
+            .await
+            .execute("INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, 2, 0)", [ours.id])
+            .await
+            .unwrap();
+        let ours = crate::chat::channel_by_id(&state.db, ours.id).await.unwrap().unwrap();
+        let (admin, member) = (
+            crate::auth::user_by_id(&state.db, 1).await.unwrap().unwrap(),
+            crate::auth::user_by_id(&state.db, 2).await.unwrap().unwrap(),
+        );
+        let given = |list: Vec<(Channel, bool)>| list.iter().map(|(c, w)| (c.id, *w)).collect::<Vec<_>>();
+        assert_eq!(given(copied_channels(&state, &member).await.unwrap()), [(ours.id, true)]);
+        assert_eq!(given(copied_channels(&state, &admin).await.unwrap()), [(ours.id, true), (theirs.id, true)]);
+        // The copies of the others in the agent's folder are hidden (those set aside too); a link is left alone.
+        let work = super::folder(&data).join("work");
+        let (mine, other) = (copy_name(&ours), copy_name(&theirs));
+        for name in [mine.clone(), other.clone(), format!("{other}-kept-17"), format!("{mine}-kept-18")] {
+            std::fs::create_dir_all(work.join(name)).unwrap();
+        }
+        std::os::unix::fs::symlink(work.join(&mine), work.join(format!("{other}-kept-19"))).unwrap();
+        let copy = Copy {
+            channel: ours.clone(),
+            path: work.join(&mine),
+            shown: work.join(&mine),
+            main: "dev".into(),
+            base: String::new(),
+            writable: true,
+            author: None,
+            place: None,
+        };
+        let hidden = hidden_copies(&state, std::slice::from_ref(&copy)).await;
+        assert_eq!(hidden, [work.join(&other), work.join(format!("{other}-kept-17"))]);
+        let folders = own_folders(&data, std::slice::from_ref(&copy), &hidden, None);
+        let shown = |path: &FsPath| path.strip_prefix(&data).unwrap().to_string_lossy().into_owned();
+        std::fs::write(work.join(&other).join("b.md"), "b").unwrap();
+        assert!(folders.attachable(&shown(&work.join(&other).join("b.md"))).is_err());
+        // Open reading: every channel, changed only where the asker is in it, and nothing hidden.
+        crate::db::set_setting(&state.db, crate::space::AGENT_READS_OWN, Some("0")).await.unwrap();
+        assert_eq!(given(copied_channels(&state, &member).await.unwrap()), [(ours.id, true), (theirs.id, false)]);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

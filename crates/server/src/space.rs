@@ -1,5 +1,6 @@
-//! The space everyone here belongs to: its name and its icon, which the admin sets, its first channel, and the branch
-//! its new repositories start on (`default_branch`, see `repos::default_branch`). Its icon is
+//! The space everyone here belongs to: its name and its icon, which the admin sets, its first channel, the branch its
+//! new repositories start on (`default_branch`, see `repos::default_branch`), and whether the agent reads only the
+//! channels of the person asking (`agent_reads_own_channels`). Its icon is
 //! kept beside the profile pictures (`avatars/workspace` in the data folder), its version in the `space_icon` setting;
 //! without one, the app shows Polybius's own. Polybius ships its own fonts (Geist, and Geist Mono for code); a
 //! workspace no longer uploads any. A workspace that did keeps its `fonts` table, its `space_font` setting and the
@@ -44,7 +45,35 @@ pub async fn space(db: &Db) -> ApiResult<Space> {
     let home_channel = setting(db, crate::auth::HOME_CHANNEL).await?.and_then(|v| v.parse::<Id>().ok());
     let icon = setting(db, ICON_SETTING).await?.and_then(|v| v.parse::<i64>().ok());
     let default_branch = crate::repos::default_branch(db).await;
-    Ok(Space { name, home_channel, icon, default_branch })
+    let agent_reads_own_channels = agent_reads_own(db).await;
+    Ok(Space { name, home_channel, icon, default_branch, agent_reads_own_channels })
+}
+
+/// The setting that says whether the agent reads only the channels of the person asking (`1`) or every channel (`0`).
+pub const AGENT_READS_OWN: &str = "agent_reads_own_channels";
+
+/// Whether the agent reads only the channels of the person asking (the admin's requests read all): on unless the admin
+/// turned it off.
+pub async fn agent_reads_own(db: &Db) -> bool {
+    !matches!(setting(db, AGENT_READS_OWN).await, Ok(Some(value)) if value == "0")
+}
+
+/// Gives the workspace its rule for what the agent reads at its first start with none: on for a new workspace (no one
+/// has an account yet); off for one from before the setting, where the agent read every channel, so it goes on so.
+pub async fn settle_agent_reading(db: &Db) {
+    if !matches!(setting(db, AGENT_READS_OWN).await, Ok(None)) {
+        return;
+    }
+    let existing = match crate::auth::all_users(db).await {
+        Ok(users) => !users.is_empty(),
+        Err(e) => {
+            tracing::error!("Could not tell whether the workspace is new: {e:?}");
+            return;
+        }
+    };
+    if let Err(e) = set_setting(db, AGENT_READS_OWN, Some(if existing { "0" } else { "1" })).await {
+        tracing::error!("Could not keep what the agent reads: {e:?}");
+    }
 }
 
 /// Tells everyone the space changed, and returns it.
@@ -54,7 +83,7 @@ async fn updated(state: &AppState) -> ApiResult<Space> {
     Ok(space)
 }
 
-/// `PATCH /api/space`: the admin renames the space, or sets the branch new repositories start on.
+/// `PATCH /api/space`: the admin renames the space, sets the branch new repositories start on, or what the agent reads.
 pub async fn edit(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -77,6 +106,9 @@ pub async fn edit(
         }
         if let Some(branch) = branch {
             set_setting(&state.db, crate::repos::DEFAULT_BRANCH, Some(branch)).await?;
+        }
+        if let Some(own) = form.agent_reads_own_channels {
+            set_setting(&state.db, AGENT_READS_OWN, Some(if own { "1" } else { "0" })).await?;
         }
         Ok(Json(updated(&state).await?))
     })

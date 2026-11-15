@@ -644,6 +644,23 @@ fn space_card(store: Store) -> View {
             }
         });
     };
+    // Whether the agent reads only the channels of the person asking: shown at once, saved, put back if refused.
+    let reads_own = move |on: bool| {
+        if store.space.with_untracked(|s| s.agent_reads_own_channels) == on {
+            return;
+        }
+        store.space.update(|s| s.agent_reads_own_channels = on);
+        let form = EditSpace { agent_reads_own_channels: Some(on), ..EditSpace::default() };
+        spawn_local(async move {
+            match api::patch::<Space>("/api/space", &form).await {
+                Ok(space) => store.apply(polybius_protocol::Event::SpaceUpdated(space)),
+                Err(e) => {
+                    store.space.update(|s| s.agent_reads_own_channels = !on);
+                    store.fail(e);
+                }
+            }
+        });
+    };
     let create_invite = move |_| {
         spawn_local(async move {
             match api::post::<Invite>("/api/invites", &()).await {
@@ -682,6 +699,15 @@ fn space_card(store: Store) -> View {
                 })
             }
             p(class="hint") { "The branch a new channel's repository starts on. Each repository keeps its own main branch: an imported project keeps the one it had." }
+        }
+        div(class="space-y-1/2") {
+            div(class="flex flex-wrap items-center justify-between gap-1") {
+                span(class="label mb-0") { "The agent reads only the channels of the person asking" }
+                (crate::ui::switch(move || store.space.with(|s| s.agent_reads_own_channels), reads_own, "The agent reads only the channels of the person asking"))
+            }
+            p(class="hint") {
+                "On, the agent is given only the channels its asker is in: their repositories, messages and members. Your own requests and its scheduled looks reach every channel. Off, it reads every channel, whoever asks."
+            }
         }
         div {
             span(class="label") { "Invite someone" }
