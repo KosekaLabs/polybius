@@ -449,6 +449,9 @@ pub async fn serve(data: PathBuf) -> Result<()> {
             _ = until_stopped.wait_for(|s| *s) => break,
         }
     }
+    // The messages being written are kept at once, should the connections be slow to close and the system stop the
+    // server outright; and again once they are closed.
+    drafts::flush(&state).await;
     for task in serving {
         if let Ok(Err(e)) = task.await {
             tracing::error!("The server stopped with an error: {e}");
