@@ -2,8 +2,15 @@
 //! settings), the conversation open (its header over a blur gradient, its messages, the others' live drafts, and one's
 //! own as an editable bubble at the bottom) and the thread, in a pane of its own.
 
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
+use gloo_timers::callback::Timeout;
 use polybius_protocol::{Activity, ChannelKind, EditMessage, Id, Message};
 use sycamore::prelude::*;
+use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::spawn_local;
 
 use crate::{
@@ -16,6 +23,66 @@ use crate::{
 
 /// Messages from the same person within this many milliseconds share one header.
 const GROUP_MS: i64 = 5 * 60 * 1000;
+
+/// How long a finger rests on a message before its actions show, and how far it may move meanwhile (farther, it is a
+/// scroll).
+const HOLD_MS: u32 = 450;
+const HOLD_SLOP_PX: i32 = 10;
+
+thread_local! {
+    /// Whether the last press held a message: the click its release may send is not a tap.
+    static HELD_PRESS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Shows a message's actions after a long press, with a light buzz where the device has one.
+fn hold(store: Store, key: (Id, bool)) {
+    HELD_PRESS.set(true);
+    store.held.set(Some(key));
+    let Some(window) = web_sys::window() else { return };
+    // Another message tapped before keeps its actions while it has the focus: one message shows them at a time.
+    let focused = window.document().and_then(|d| d.active_element()).filter(|el| el.closest(".msg").ok().flatten().is_some());
+    if let Some(Ok(focused)) = focused.map(|el| el.dyn_into::<web_sys::HtmlElement>()) {
+        let _ = focused.blur();
+    }
+    let navigator = window.navigator();
+    // Not every browser can vibrate (Safari cannot): asked only where it can.
+    let vibrate = js_sys::Reflect::get(&navigator, &JsValue::from_str("vibrate"))
+        .ok()
+        .and_then(|f| f.dyn_into::<js_sys::Function>().ok());
+    if let Some(vibrate) = vibrate {
+        let _ = vibrate.call1(&navigator, &JsValue::from_f64(10.0));
+    }
+}
+
+/// Closes the actions a long press showed when the next press lands outside their message, and drops the click a long
+/// press's release may send: one listener each for the page, before anything else the press reaches.
+pub fn listen_for_held(store: Store) {
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
+    let on_press = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(move |e: web_sys::PointerEvent| {
+        HELD_PRESS.set(false);
+        if store.held.get_untracked().is_none() {
+            return;
+        }
+        let inside = e
+            .target()
+            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+            .and_then(|el| el.closest(".msg-held").ok().flatten())
+            .is_some();
+        if !inside {
+            store.held.set(None);
+        }
+    });
+    let _ = document.add_event_listener_with_callback_and_bool("pointerdown", on_press.as_ref().unchecked_ref(), true);
+    on_press.forget(); // lives as long as the page
+    let on_click = Closure::<dyn FnMut(web_sys::MouseEvent)>::new(move |e: web_sys::MouseEvent| {
+        if HELD_PRESS.replace(false) {
+            e.stop_propagation();
+            e.prevent_default();
+        }
+    });
+    let _ = document.add_event_listener_with_callback_and_bool("click", on_click.as_ref().unchecked_ref(), true);
+    on_click.forget(); // lives as long as the page
+}
 
 /// A channel in the sidebar: a pill with its badge, its name, and under it what people are doing there now, else its
 /// topic; and a drop when something new was posted.
@@ -234,6 +301,15 @@ fn message_view(store: Store, initial: Message, with_header: bool, in_thread: bo
     // What a message says is copied as it was written (its Markdown); a card's text is not what it shows.
     let copyable = push.is_none() && initial.pull.is_none() && initial.permission.is_none();
     let copied = create_signal(false);
+    // Held on a touch screen, a message shows its actions until the next press elsewhere or a button used.
+    let key = (id, in_thread);
+    let held = create_selector(move || store.held.get() == Some(key));
+    let pressing = create_signal(false);
+    let release = move || {
+        if store.held.get_untracked() == Some(key) {
+            store.held.set(None);
+        }
+    };
     let is_admin = store.me.with_untracked(|me| me.as_ref().is_some_and(|u| u.is_admin));
     // A push is the channel's record of its code: only an admin removes it.
     // A pull request's card holds its discussion: it is closed, never deleted.
@@ -289,8 +365,75 @@ fn message_view(store: Store, initial: Message, with_header: bool, in_thread: bo
                 if copied.is_alive() {
                     copied.set(false);
                 }
+                // Held open, the actions close once the check has been seen.
+                release();
             });
         });
+    };
+    // A finger resting on the message: where it went down, and the wait before the actions show. Moving it (a scroll,
+    // which also cancels the pointer) or lifting it early drops the press.
+    let press: Rc<RefCell<Option<(Timeout, i32, i32)>>> = Rc::default();
+    let on_press = {
+        let press = press.clone();
+        move |e: web_sys::PointerEvent| {
+            let on_tool = e
+                .target()
+                .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                .and_then(|el| el.closest(".msg-actions, textarea").ok().flatten())
+                .is_some();
+            if e.pointer_type() != "touch" || !e.is_primary() || on_tool || editing.get_untracked() == Some(id) {
+                return;
+            }
+            *press.borrow_mut() = Some((Timeout::new(HOLD_MS, move || hold(store, key)), e.client_x(), e.client_y()));
+            pressing.set(true);
+        }
+    };
+    let drop_press = {
+        let press = press.clone();
+        move || {
+            press.borrow_mut().take();
+            if pressing.get_untracked() {
+                pressing.set(false);
+            }
+        }
+    };
+    let on_move = {
+        let press = press.clone();
+        let drop_press = drop_press.clone();
+        move |e: web_sys::PointerEvent| {
+            let moved = press
+                .borrow()
+                .as_ref()
+                .is_some_and(|(_, x, y)| (e.client_x() - x).pow(2) + (e.client_y() - y).pow(2) > HOLD_SLOP_PX * HOLD_SLOP_PX);
+            if moved {
+                drop_press();
+            }
+        }
+    };
+    let on_lift = {
+        let drop_press = drop_press.clone();
+        move |_: web_sys::PointerEvent| drop_press()
+    };
+    let on_cancel = move |_: web_sys::PointerEvent| drop_press();
+    // The touch screen's own long-press menu (Android's) gives way to the message's actions.
+    let on_menu = move |e: web_sys::MouseEvent| {
+        if press.borrow().is_some() || held.get_untracked() {
+            e.prevent_default();
+            if !held.get_untracked() {
+                hold(store, key);
+            }
+        }
+    };
+    // A button used closes the actions a long press showed (Copy once its check has been seen).
+    let on_tool_used = move |e: web_sys::MouseEvent| {
+        let copying = e
+            .target()
+            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+            .and_then(|el| el.closest("[data-copy]").ok().flatten())
+            .is_some();
+        if !copying {
+            release();
+        }
     };
     let on_edit_key = move |e: web_sys::KeyboardEvent| {
         if e.key() == "Enter" && !e.shift_key() && !e.is_composing() {
@@ -378,8 +521,23 @@ fn message_view(store: Store, initial: Message, with_header: bool, in_thread: bo
         view! {}
     };
 
+    let base = if with_header { "msg group mt-1 flex gap-1 px-1 pt-1 pb-1/3" } else { "msg group flex gap-1 px-1 py-1/5" };
+    let class = move || match (held.get(), pressing.get()) {
+        (true, _) => format!("{base} msg-held"),
+        (false, true) => format!("{base} msg-pressing"),
+        (false, false) => base.to_owned(),
+    };
+
     view! {
-        div(class=if with_header { "msg group mt-1 flex gap-1 px-1 pt-1 pb-1/3" } else { "msg group flex gap-1 px-1 py-1/5" }, tabindex="-1") {
+        div(
+            class=class,
+            tabindex="-1",
+            on:pointerdown=on_press,
+            on:pointermove=on_move,
+            on:pointerup=on_lift,
+            on:pointercancel=on_cancel,
+            on:contextmenu=on_menu,
+        ) {
             div(class="flex-none") { (lead) }
             div(class="min-w-0 flex-1") {
                 (header)
@@ -402,7 +560,7 @@ fn message_view(store: Store, initial: Message, with_header: bool, in_thread: bo
                     view! {}
                 })
             }
-            div(class="msg-actions glass") {
+            div(class="msg-actions glass", on:click=on_tool_used) {
                 (if in_thread { view! {} } else {
                     view! {
                         button(r#type="button", class="btn btn-icon btn-small", aria-label="Reply in a thread", title="Reply in a thread", on:click=move |_| store.open_thread(id)) {
@@ -413,7 +571,7 @@ fn message_view(store: Store, initial: Message, with_header: bool, in_thread: bo
                 (if copyable && text.with(|t| t.as_ref().is_some_and(|t| !t.0.trim().is_empty())) {
                     let said = move || if copied.get() { "Copied" } else { "Copy" };
                     view! {
-                        button(r#type="button", class="btn btn-icon btn-small", aria-label=said, title=said, on:click=copy) {
+                        button(r#type="button", class="btn btn-icon btn-small", aria-label=said, title=said, data-copy="", on:click=copy) {
                             (if copied.get() { icon("check-circle", "h-4 w-4") } else { icon("copy", "h-4 w-4") })
                         }
                     }

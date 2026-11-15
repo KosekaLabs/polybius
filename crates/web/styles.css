@@ -986,8 +986,23 @@
 		transition: background-color 0.2s var(--ease);
 	}
 
-	.msg:hover {
+	.msg:hover,
+	.msg.msg-held {
 		background-color: var(--hover);
+	}
+
+	/* On a touch screen, holding a message shows its actions (`chat.rs`): the browser's own long-press menu and text
+	   selection give way on the message pressed. */
+	@media (hover: none) {
+		.msg {
+			-webkit-touch-callout: none;
+		}
+	}
+
+	.msg.msg-pressing,
+	.msg.msg-held {
+		-webkit-user-select: none;
+		user-select: none;
 	}
 
 	/* One's own draft: the conversation's last bubble, on its background like every message, written in place. */
@@ -1027,7 +1042,8 @@
 	}
 
 	.msg:hover > .glass.msg-actions,
-	.msg:focus-within > .glass.msg-actions {
+	.msg:focus-within > .glass.msg-actions,
+	.msg.msg-held > .glass.msg-actions {
 		opacity: 1;
 		pointer-events: auto;
 		transform: none;
