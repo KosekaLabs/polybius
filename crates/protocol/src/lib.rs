@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod marks;
+pub mod monitor;
 
 /// What `GET /api/health` answers: the server is up, and which build it runs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -860,6 +861,9 @@ pub struct Workspace {
     /// Whether the person has a terminal on the server: the admin, when the server has them on (`POLYBIUS_TERMINAL=1`).
     #[serde(default)]
     pub terminal: bool,
+    /// The parties the admin lets watch the server's resources (the admin always may, and is not listed).
+    #[serde(default)]
+    pub monitors: Vec<Id>,
     /// Every party's status, as it is now.
     #[serde(default)]
     pub statuses: Vec<PartyStatus>,
@@ -977,6 +981,8 @@ pub enum Event {
     },
     /// The channels' order changed, or a channel joined it (sent to each person with their own channels in it).
     ChannelOrder(ChannelOrder),
+    /// The admin let someone watch the server's resources, or no longer: those who may now (the admin always may).
+    MonitorGrants(Vec<Id>),
 }
 
 /// What an entry of a conversation's files is, which decides how it opens.

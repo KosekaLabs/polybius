@@ -266,6 +266,7 @@ pub async fn workspace(State(state): State<AppState>, CurrentUser(me): CurrentUs
     let channel_order = crate::order::order_for(&state.db, me.id).await?;
     let space = crate::space::space(&state.db).await?;
     let terminal = crate::terminal::offered(&me);
+    let monitors = crate::monitor::granted(&state.db).await?;
     let now = crate::db::now();
     // (Each party's status as `me` sees it: to whom they write, in their terms.)
     let (statuses, activities) = state
@@ -283,6 +284,7 @@ pub async fn workspace(State(state): State<AppState>, CurrentUser(me): CurrentUs
         channel_order,
         space,
         terminal,
+        monitors,
         statuses,
         activities,
         drafts,

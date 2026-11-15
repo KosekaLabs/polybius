@@ -298,7 +298,7 @@ fn tools(data: &FsPath) -> PathBuf {
 const TOOLS_IN_CONTAINER: &str = "/opt/polybius/bin";
 
 /// The build slot's lock, outside the agent's folder (read only in the containers: a lock needs no more).
-fn build_lock(data: &FsPath) -> PathBuf {
+pub(crate) fn build_lock(data: &FsPath) -> PathBuf {
     data.join("agent-locks").join("build.lock")
 }
 

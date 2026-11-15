@@ -42,6 +42,9 @@ Commands:
                                set aside in the workspace's folder first.
   port [N]                     Shows the address and its port, or moves Polybius to port N.
   export CHANNEL FILE          Writes a channel's repository, its branches and tags, to a git bundle.
+  monitor allow USERNAME       Lets a member, or an agent, watch the server's resources in the web app (the admin
+                               always may).
+  monitor deny USERNAME        Takes that back.
   agent                        Says how the agent is set up, and whether it can work in repositories.
   agent model ID|default       Sets the agent's model (claude-opus-5-5, claude-fable-5-2, claude-sonnet-5-5…).
   agent effort LEVEL|default   Sets how hard it thinks: low, medium, high, xhigh (extra) or max.
@@ -386,6 +389,20 @@ async fn execute(state: &AppState, words: &[String], serving: bool) -> std::resu
                 return Err(format!("The bundle could not be written: {}", written.stderr.trim()));
             }
             Ok(format!("Wrote {path}: the repository of {channel}, its branches and tags."))
+        }
+        ("monitor", [verb @ ("allow" | "deny"), username]) => {
+            let name = username.trim_start_matches('@').to_lowercase();
+            let (party, _) = crate::auth::user_where(&state.db, "username = ?1", name.as_str())
+                .await
+                .map_err(said)?
+                .ok_or_else(|| format!("No one in the workspace is called @{name}."))?;
+            let on = *verb == "allow";
+            let (party, _) = crate::monitor::grant(state, party.id, on).await.map_err(said)?;
+            Ok(if on {
+                format!("{} (@{}) may watch the server now.", party.display_name, party.username)
+            } else {
+                format!("{} (@{}) may no longer watch the server.", party.display_name, party.username)
+            })
         }
         ("agent", []) => {
             let Some(setup) = crate::agents::setup(state).await.map_err(said)? else {
@@ -766,6 +783,24 @@ mod tests {
         assert!(run(&["deploy", "status"]).await.unwrap().starts_with("(`polybius deploy` is now `polybius update`.)\n"));
         assert!(run(&["deploy"]).await.unwrap_err().contains("The server is not running"));
         assert!(run(&["deploy", "channel", "polybius"]).await.unwrap_err().contains("polybius update source URL"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn who_may_watch_the_server_from_the_command_line() {
+        let (state, data, users) = crate::deploy::tests::people("cli-monitor").await;
+        let run = |said: &[&str]| {
+            let (state, words) = (state.clone(), said.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+            async move { execute(&state, &words, false).await }
+        };
+        assert_eq!(run(&["monitor", "allow", "@Bo"]).await.unwrap(), "Bo (@bo) may watch the server now.");
+        assert!(crate::monitor::may_monitor(&state.db, &users[1]).await);
+        assert_eq!(run(&["monitor", "deny", "bo"]).await.unwrap(), "Bo (@bo) may no longer watch the server.");
+        assert!(!crate::monitor::may_monitor(&state.db, &users[1]).await);
+        assert_eq!(run(&["monitor", "allow", "ada"]).await.unwrap_err(), "The admin always may watch the server.");
+        assert_eq!(run(&["monitor", "allow", "nobody"]).await.unwrap_err(), "No one in the workspace is called @nobody.");
+        assert!(run(&["monitor"]).await.is_err());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
