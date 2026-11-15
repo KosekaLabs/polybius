@@ -1,7 +1,8 @@
 //! Channels as projects: creating one (its display name, its icon, the people invited from the start), and its
 //! settings, a dialog over the whole app: its display name, picture or icon and topic, who manages it, its people
 //! (inviting, removing, leaving), its files and its repository. Whoever manages it changes them (the admin, and the
-//! members the admin lets); the others see them. A channel keeps its slug, its fixed name, whatever its display name
+//! members the admin lets); the others see them. The admin never leaves a channel, nor is removed from one: the admin
+//! archives or deletes it instead (`archive.rs`). A channel keeps its slug, its fixed name, whatever its display name
 //! becomes. A direct conversation opens from its party in the sidebar, or from the parties' + (`parties.rs`).
 
 use polybius_protocol::{AddMember, Channel, ChannelKind, EditChannel, Event, Id, NewChannel, channel_display_name};
@@ -66,14 +67,19 @@ fn identity_fields(
     let problem = name_problem(name);
     view! {
         div(class="flex items-start gap-1") {
-            button(
-                r#type="button",
-                class="mt-2 rounded-full transition-transform hover:scale-105 disabled:hover:scale-100",
-                disabled=locked,
-                aria-label="Choose the icon",
-                title="Choose the icon",
-                on:click=move |_| picking.set(!picking.get()),
-            ) { (face()) }
+            // The picture sits beside the name's field, centred on it: an unseen copy of the field's label above it
+            // takes the label's height (the picture is as tall as the field).
+            div(class="flex flex-none flex-col") {
+                span(class="label invisible w-0 overflow-hidden whitespace-nowrap px-0", aria-hidden="true") { "Name" }
+                button(
+                    r#type="button",
+                    class="rounded-full transition-transform hover:scale-105 disabled:hover:scale-100",
+                    disabled=locked,
+                    aria-label="Choose the icon",
+                    title="Choose the icon",
+                    on:click=move |_| picking.set(!picking.get()),
+                ) { (face()) }
+            }
             div(class="min-w-0 flex-1 space-y-1") {
                 label(class="block") {
                     span(class="label") { "Name" }
@@ -479,6 +485,8 @@ fn channel_settings(store: Store, id: Id) -> View {
                             };
                             let picture = face(store, user, "h-8 w-8 text-[11px]");
                             let tag = role_tag_of(store, user);
+                            // (The admin never leaves, nor is removed.)
+                            let stays = store.user(user).is_some_and(|u| u.is_admin);
                             view! {
                                 div(class="menu-item") {
                                     (picture)
@@ -489,7 +497,9 @@ fn channel_settings(store: Store, id: Id) -> View {
                                         }
                                         span(class="block truncate text-xs text-faint") { "@" (username) (note) }
                                     }
-                                    (if user == me {
+                                    (if stays {
+                                        view! {}
+                                    } else if user == me {
                                         view! { button(r#type="button", class="btn btn-small btn-danger", on:click=move |_| remove(user)) { "Leave" } }
                                     } else if may_remove {
                                         view! {
@@ -507,6 +517,7 @@ fn channel_settings(store: Store, id: Id) -> View {
                     )
                 }
             }
+            (if is_admin { crate::archive::channel_actions(store, id) } else { view! {} })
         }
     }
 }

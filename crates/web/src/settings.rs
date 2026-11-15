@@ -1,6 +1,6 @@
 //! The settings: one's profile (picture, name, username, GitHub account), password, the appearance on this device
-//! (theme and mode), the space itself (for admins: its name, invites, its agents and members, its backups and its
-//! address), and signing out. Polybius never asks for an email address.
+//! (theme and mode), the space itself (for admins: its name, invites, its agents and members, its archived channels,
+//! its backups and its address), and signing out. Polybius never asks for an email address.
 
 use polybius_protocol::{
     Address, AgentCode, AgentSetup, AgentSignIn, Backup, Backups, ChangePassword, EditAddress, EditAgent, EditBackups,
@@ -1137,10 +1137,12 @@ pub fn Settings() -> View {
     let space = if is_admin {
         let agents = crate::manage::agents_card(store);
         let members = crate::manage::members_card(store);
+        let archived = crate::archive::archived_card(store);
         view! {
             (space_card(store))
             (agents)
             (members)
+            (archived)
             div(id=crate::manage::AGENT_SETTINGS, class="scroll-mt-[calc(var(--header-height,64px)+var(--space))]") { (agent_card(store)) }
             (backups_card(store))
             (address_card(store))

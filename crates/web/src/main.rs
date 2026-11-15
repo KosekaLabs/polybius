@@ -5,6 +5,7 @@ mod api;
 mod app;
 mod appearance;
 mod approvals;
+mod archive;
 mod attachments;
 mod channels;
 mod chat;
