@@ -6,12 +6,18 @@
 //! The island keeps what is being written; this side keeps it in the store's drafts (the text, with one U+FFFC object
 //! character where each file sits, and the uploaded files in that order), which the server keeps too and shows live to
 //! the others there (`drafts.rs`), so switching away and back, or reloading, loses nothing. It uploads the files it is
-//! given, and posts the message. It also tells the island who may be mentioned there, for the list an `@` opens, tells
+//! given (a file still uploading sits in the draft too, its bytes kept on this device until it is in, so a reload or a
+//! restart of the server only delays it), and posts the message. It also tells the island who may be mentioned there,
+//! for the list an `@` opens, tells
 //! the conversation's members when its person records or attaches a file (`activity.rs`), and shows above the bubble
 //! what the others there are doing when their drafts do not show.
 
-use std::cell::Cell;
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+};
 
+use gloo_timers::future::TimeoutFuture;
 use polybius_protocol::{Attachment, AttachmentKind, ChannelKind, Id, Message, NewMessage, User};
 use serde::{Deserialize, Serialize};
 use sycamore::prelude::*;
@@ -21,7 +27,7 @@ use wasm_bindgen_futures::spawn_local;
 use crate::{
     api,
     attachments::Recorder,
-    store::{DraftKey, Store},
+    store::{Draft, DraftFile, DraftKey, Store, Upload},
     ui::icon,
 };
 
@@ -47,6 +53,9 @@ struct FileRef {
     url: Option<String>,
     #[serde(default)]
     pending: bool,
+    /// A voice message's length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    voice_ms: Option<i64>,
 }
 
 impl FileRef {
@@ -61,19 +70,72 @@ impl FileRef {
             kind: if image { "image" } else { "file" }.into(),
             url: image.then(|| crate::attachments::file_url(attachment)),
             pending: false,
+            voice_ms: if attachment.kind == AttachmentKind::Voice { attachment.duration_ms } else { None },
+        }
+    }
+
+    /// A file still uploading (with its miniature, if it is a picture this page has).
+    fn of_upload(upload: &Upload) -> Self {
+        let image = IMAGE_TYPES.contains(&upload.mime.as_str());
+        Self {
+            key: upload.key.clone(),
+            id: None,
+            name: upload.name.clone(),
+            mime: upload.mime.clone(),
+            size: upload.size,
+            kind: if image { "image" } else { "file" }.into(),
+            url: PREVIEWS.with(|p| p.borrow().get(&upload.key).cloned()),
+            pending: true,
+            voice_ms: upload.voice_ms,
+        }
+    }
+
+    fn of_file(file: &DraftFile) -> Self {
+        match file {
+            DraftFile::Uploaded(attachment) => Self::of(attachment),
+            DraftFile::Uploading(upload) => Self::of_upload(upload),
         }
     }
 
     fn attachment(&self) -> Option<Attachment> {
+        let kind = if self.voice_ms.is_some() {
+            AttachmentKind::Voice
+        } else if self.kind == "image" {
+            AttachmentKind::Image
+        } else {
+            AttachmentKind::File
+        };
         Some(Attachment {
             id: self.id?,
             name: self.name.clone(),
             mime: self.mime.clone(),
             size: self.size,
-            kind: if self.kind == "image" { AttachmentKind::Image } else { AttachmentKind::File },
-            duration_ms: None,
+            kind,
+            duration_ms: self.voice_ms,
             transcript: None,
         })
+    }
+
+    /// The file as a draft keeps it: uploaded, or still uploading.
+    fn draft_file(&self) -> DraftFile {
+        match self.attachment() {
+            Some(attachment) => DraftFile::Uploaded(attachment),
+            None => DraftFile::Uploading(Upload {
+                key: self.key.clone(),
+                name: self.name.clone(),
+                mime: self.mime.clone(),
+                size: self.size,
+                voice_ms: self.voice_ms,
+            }),
+        }
+    }
+
+    /// Whether this is how the prompt shows a draft's file.
+    fn shows(&self, file: &DraftFile) -> bool {
+        match file {
+            DraftFile::Uploaded(attachment) => self.id == Some(attachment.id),
+            DraftFile::Uploading(upload) => self.id.is_none() && self.key == upload.key,
+        }
     }
 }
 
@@ -85,23 +147,22 @@ struct Content {
 }
 
 impl Content {
-    /// The draft to keep: the text with the files that are uploaded (a file still uploading is left out, its place in
-    /// the text too) and those files, in order.
-    fn draft(&self) -> (String, Vec<Attachment>) {
+    /// The draft to keep: the text and its files, in order (those uploaded, and those still uploading).
+    fn draft(&self) -> Draft {
         let mut files = self.files.iter();
         let mut text = String::with_capacity(self.text.len());
         let mut kept = Vec::new();
         for c in self.text.chars() {
             if c == OBJECT {
-                if let Some(attachment) = files.next().and_then(FileRef::attachment) {
+                if let Some(file) = files.next() {
                     text.push(OBJECT);
-                    kept.push(attachment);
+                    kept.push(file.draft_file());
                 }
             } else {
                 text.push(c);
             }
         }
-        (text, kept)
+        Draft { text, files: kept }
     }
 
     fn is_empty(&self) -> bool {
@@ -111,13 +172,13 @@ impl Content {
 
 /// The prompt a draft shows: its text (with a place for each file, added at the end for a draft written before files
 /// sat in the text) and its files.
-fn content_of(text: &str, pending: &[Attachment]) -> Content {
-    let mut text = text.to_owned();
+fn content_of(draft: &Draft) -> Content {
+    let mut text = draft.text.clone();
     let places = text.chars().filter(|c| *c == OBJECT).count();
-    for _ in places..pending.len() {
+    for _ in places..draft.files.len() {
         text.push(OBJECT);
     }
-    Content { text, files: pending.iter().map(FileRef::of).collect() }
+    Content { text, files: draft.files.iter().map(FileRef::of_file).collect() }
 }
 
 /// A party the island offers when an `@` starts a word: the handle a mention writes, the name, the role, and the face
@@ -195,14 +256,187 @@ fn content(handle: &JsValue) -> Content {
     call(handle, "getContent", &[]).and_then(|v| from_js(&v)).unwrap_or_default()
 }
 
-/// A key no other file in the prompts has.
+/// A key no other file in the prompts has, nor any kept from before a reload.
 fn new_key() -> String {
-    thread_local!(static NEXT: Cell<u64> = const { Cell::new(1) });
+    thread_local! {
+        static NEXT: Cell<u64> = const { Cell::new(1) };
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        static PAGE: u64 = js_sys::Date::now() as u64;
+    }
+    let page = PAGE.with(|p| *p);
     NEXT.with(|next| {
         let key = next.get();
         next.set(key + 1);
-        format!("u{key}")
+        format!("u{page}-{key}")
     })
+}
+
+thread_local! {
+    /// The message box open for each place, if one is: a file whose upload ends takes its place there.
+    static PROMPTS: RefCell<HashMap<DraftKey, JsValue>> = RefCell::new(HashMap::new());
+    /// The miniatures of the pictures still uploading, by key (shown again if their message box is opened anew).
+    static PREVIEWS: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+}
+
+fn prompt_of(key: DraftKey) -> Option<JsValue> {
+    PROMPTS.with(|p| p.borrow().get(&key).cloned())
+}
+
+/// Keeps what a place's prompt holds as its draft.
+fn keep_content(store: Store, key: DraftKey, content: &Content) {
+    let draft = content.draft();
+    store.update_draft(key, |d| *d = draft);
+}
+
+/// What a voice message is called, by the type it was recorded in.
+fn voice_name(mime: &str) -> &'static str {
+    if mime.contains("mp4") { "voice.m4a" } else { "voice.webm" }
+}
+
+/// Whether an upload is still wanted: it is still in its place's draft.
+fn wanted(store: Store, key: DraftKey, upload: &str) -> bool {
+    store.drafts.with_untracked(|d| d.get(&key).is_some_and(|d| d.uploads().any(|u| u.key == upload)))
+}
+
+/// Uploads a file, trying again while the server cannot be reached (a restart: the live connection is down too; else
+/// three tries); `None` once it is no longer wanted.
+async fn upload_retrying(
+    store: Store,
+    key: DraftKey,
+    upload: &Upload,
+    blob: &web_sys::Blob,
+) -> Option<api::ApiResult<Attachment>> {
+    let mut delay = 1_000;
+    let mut tries = 0;
+    loop {
+        let result = api::upload(blob, &upload.name, upload.voice_ms).await;
+        tries += 1;
+        match result {
+            Err(e) if matches!(e.status, 0 | 502 | 503 | 504) && (tries < 3 || !store.online.get_untracked()) => {
+                TimeoutFuture::new(delay).await;
+                delay = (delay * 2).min(15_000);
+                if !wanted(store, key, &upload.key) {
+                    return None;
+                }
+            }
+            result => return Some(result),
+        }
+    }
+}
+
+/// An upload ended: the file takes its place (or, given up on, goes with it), in the message box open if one is.
+fn settle(store: Store, key: DraftKey, upload: &str, into: Option<Attachment>) {
+    match prompt_of(key) {
+        Some(prompt) => {
+            match &into {
+                Some(attachment) => call(&prompt, "updateFile", &[JsValue::from_str(upload), to_js(&FileRef::of(attachment))]),
+                None => call(&prompt, "removeFile", &[JsValue::from_str(upload)]),
+            };
+            keep_content(store, key, &content(&prompt));
+        }
+        None => store.update_draft(key, |d| d.settle(upload, into)),
+    }
+}
+
+/// Uploads a file into a place's draft. A new one (`fresh`) shows at once in its message box (or joins the draft, if
+/// none is open), and its bytes wait on this device until it is in, so a reload starts it again; one taken up again
+/// after a reload is in the draft already. Once it is in, it takes its place, in the message box open then if one is,
+/// else in the draft.
+pub fn upload_into(store: Store, key: DraftKey, upload: Upload, blob: web_sys::Blob, fresh: bool) {
+    if IMAGE_TYPES.contains(&upload.mime.as_str())
+        && let Ok(url) = web_sys::Url::create_object_url_with_blob(&blob)
+    {
+        PREVIEWS.with(|p| p.borrow_mut().insert(upload.key.clone(), url));
+    }
+    let file = FileRef::of_upload(&upload);
+    match prompt_of(key) {
+        Some(prompt) if fresh => {
+            call(&prompt, "insertFile", &[to_js(&file)]);
+            keep_content(store, key, &content(&prompt));
+        }
+        // (Taken up again: its miniature shows.)
+        Some(prompt) => {
+            call(&prompt, "updateFile", &[JsValue::from_str(&upload.key), to_js(&file)]);
+        }
+        None if fresh => store.update_draft(key, |d| {
+            d.text.push(OBJECT);
+            d.files.push(DraftFile::Uploading(upload.clone()));
+        }),
+        None => {}
+    }
+    if fresh {
+        crate::keep::keep_upload(&upload.key, &blob);
+    }
+    crate::activity::begin_attaching(key);
+    spawn_local(async move {
+        let result = upload_retrying(store, key, &upload, &blob).await;
+        crate::activity::end_attaching(key);
+        crate::keep::forget_upload(&upload.key);
+        if let Some(url) = PREVIEWS.with(|p| p.borrow_mut().remove(&upload.key)) {
+            // The miniature switches to the uploaded picture first, so the preview is not needed past this point.
+            gloo_timers::callback::Timeout::new(2_000, move || {
+                let _ = web_sys::Url::revoke_object_url(&url);
+            })
+            .forget();
+        }
+        match result {
+            Some(Ok(attachment)) => settle(store, key, &upload.key, Some(attachment)),
+            Some(Err(e)) => {
+                settle(store, key, &upload.key, None);
+                store.fail(e);
+            }
+            None => {}
+        }
+    });
+}
+
+/// Keeps a voice recording in a place's draft, as a file uploading into it (sent with the message, as a voice message).
+pub fn keep_clip(store: Store, key: DraftKey, blob: web_sys::Blob, ms: i64) {
+    let mime = blob.type_();
+    #[allow(clippy::cast_possible_truncation)]
+    let size = blob.size() as i64;
+    let upload = Upload { key: new_key(), name: voice_name(&mime).to_owned(), mime, size, voice_ms: Some(ms) };
+    upload_into(store, key, upload, blob, true);
+}
+
+/// Adds an uploaded file to a place's draft, in the message box open if one is.
+fn add_file(store: Store, key: DraftKey, attachment: Attachment) {
+    match prompt_of(key) {
+        Some(prompt) => {
+            call(&prompt, "insertFile", &[to_js(&FileRef::of(&attachment))]);
+            keep_content(store, key, &content(&prompt));
+        }
+        None => store.update_draft(key, |d| {
+            d.text.push(OBJECT);
+            d.files.push(DraftFile::Uploaded(attachment));
+        }),
+    }
+}
+
+/// At the start, after a reload: the uploads the drafts kept on this device hold start again (their bytes kept, else
+/// they go), and the recordings left behind become voice messages in their places' drafts.
+pub fn resume(store: Store, uploads: Vec<(DraftKey, Upload)>) {
+    spawn_local(async move {
+        crate::keep::clean_uploads(uploads.iter().map(|(_, u)| u.key.clone()).collect()).await;
+        for (key, upload) in uploads {
+            match crate::keep::upload_bytes(&upload.key).await {
+                Some(blob) => upload_into(store, key, upload, blob, false),
+                None => {
+                    settle(store, key, &upload.key, None);
+                    store
+                        .notice
+                        .set(Some(format!("{} was still uploading and could not be kept. Attach it again.", upload.name)));
+                }
+            }
+        }
+        for left in crate::keep::left_recordings().await {
+            // (A conversation the person left takes its recordings with it.)
+            if store.channel(left.key.0).is_some() {
+                keep_clip(store, left.key, left.blob, left.ms);
+            }
+            crate::keep::forget_recording(left.key, left.id);
+        }
+    });
 }
 
 /// Posts a message (text, attachments, or both) and shows it at once.
@@ -237,65 +471,14 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
     let recorder = Recorder::new();
 
     // Keeps the draft as the prompt changes (the server hears of it, and reads typing from it).
-    let keep = move |content: &Content| {
-        let (text, pending) = content.draft();
-        store.update_draft(key, |d| {
-            d.text = text;
-            d.pending = pending;
-        });
-    };
+    let keep = move |content: &Content| keep_content(store, key, content);
 
-    // Uploads a file into the prompt: its miniature shows at once, and becomes the uploaded file when it is in. If the
-    // composer is gone by then, the file still lands in the draft.
+    // Uploads a file into the prompt: its miniature shows at once, and becomes the uploaded file when it is in (in the
+    // draft, if the composer is gone by then).
     let upload = move |file: web_sys::File| {
-        let Some(prompt) = handle.get_clone_untracked() else { return };
-        let mime = file.type_();
-        let image = IMAGE_TYPES.contains(&mime.as_str());
-        let preview = if image { web_sys::Url::create_object_url_with_blob(&file).ok() } else { None };
-        let temporary = new_key();
-        let placeholder = FileRef {
-            key: temporary.clone(),
-            id: None,
-            name: file.name(),
-            mime: mime.clone(),
-            #[allow(clippy::cast_possible_truncation)]
-            size: file.size() as i64,
-            kind: if image { "image" } else { "file" }.into(),
-            url: preview.clone(),
-            pending: true,
-        };
-        call(&prompt, "insertFile", &[to_js(&placeholder)]);
-        crate::activity::begin_attaching(key);
-        spawn_local(async move {
-            let result = api::upload(&file, &file.name(), None).await;
-            crate::activity::end_attaching(key);
-            if let Some(url) = &preview {
-                // The miniature switches to the uploaded picture first, so the preview is not needed past this point.
-                let url = url.clone();
-                gloo_timers::callback::Timeout::new(2_000, move || {
-                    let _ = web_sys::Url::revoke_object_url(&url);
-                })
-                .forget();
-            }
-            let alive = handle.is_alive().then(|| handle.get_clone_untracked()).flatten();
-            match (result, alive) {
-                (Ok(attachment), Some(prompt)) => {
-                    let done = FileRef::of(&attachment);
-                    call(&prompt, "updateFile", &[JsValue::from_str(&temporary), to_js(&done)]);
-                    keep(&content(&prompt));
-                }
-                (Ok(attachment), None) => store.update_draft(key, |d| {
-                    d.text.push(OBJECT);
-                    d.pending.push(attachment);
-                }),
-                (Err(e), alive) => {
-                    if let Some(prompt) = alive {
-                        call(&prompt, "removeFile", &[JsValue::from_str(&temporary)]);
-                    }
-                    store.fail(e);
-                }
-            }
-        });
+        #[allow(clippy::cast_possible_truncation)]
+        let upload = Upload { key: new_key(), name: file.name(), mime: file.type_(), size: file.size() as i64, voice_ms: None };
+        upload_into(store, key, upload, file.into(), true);
     };
 
     // Sends what the prompt holds: it empties at once, so the next message can be written while this one is on its
@@ -315,7 +498,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         }
         store.update_draft(key, |d| {
             d.text.clear();
-            d.pending.clear();
+            d.files.clear();
         });
         // The live draft goes at once, before the message it becomes.
         crate::drafts::flush(key);
@@ -337,12 +520,12 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                         keep(&merged);
                     }
                     None => {
-                        let (text, pending) = written.draft();
+                        let sent = written.draft();
                         store.update_draft(key, |d| {
-                            d.text = if d.text.is_empty() { text } else { format!("{text}\n{}", d.text) };
-                            let later = std::mem::take(&mut d.pending);
-                            d.pending = pending;
-                            d.pending.extend(later);
+                            d.text = if d.text.is_empty() { sent.text } else { format!("{}\n{}", sent.text, d.text) };
+                            let later = std::mem::take(&mut d.files);
+                            d.files = sent.files;
+                            d.files.extend(later);
                         });
                     }
                 }
@@ -352,21 +535,34 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
     };
 
     // The record button starts a recording; while one runs, the recording's pill in its place pauses and resumes it.
+    // A recording sent goes as its own message; if it cannot (the server restarting), or if the composer goes away
+    // first, it waits in the draft, to be sent with it.
     let record = move || {
         if recorder.busy() {
             recorder.toggle_pause();
             return;
         }
-        recorder.start(store, move |blob, ms| {
+        recorder.start(store, key, move |blob, ms, send, pieces| {
+            if !send {
+                keep_clip(store, key, blob, ms);
+                pieces.forget();
+                return;
+            }
             spawn_local(async move {
-                let name = if blob.type_().contains("mp4") { "voice.m4a" } else { "voice.webm" };
-                let result = match api::upload(&blob, name, Some(ms)).await {
-                    Ok(attachment) => post(store, channel_id, thread_root, String::new(), vec![attachment.id]).await,
-                    Err(e) => Err(e),
-                };
-                if let Err(e) = result {
-                    store.fail(e);
+                let waits = "The voice message could not be sent. It waits in the message box: send it again.";
+                match api::upload(&blob, voice_name(&blob.type_()), Some(ms)).await {
+                    Ok(attachment) => {
+                        if let Err(e) = post(store, channel_id, thread_root, String::new(), vec![attachment.id]).await {
+                            add_file(store, key, attachment);
+                            if e.status == 401 { store.fail(e) } else { store.notice.set(Some(waits.into())) }
+                        }
+                    }
+                    Err(e) => {
+                        keep_clip(store, key, blob, ms);
+                        if e.status == 401 { store.fail(e) } else { store.notice.set(Some(waits.into())) }
+                    }
                 }
+                pieces.forget();
             });
         });
     };
@@ -428,7 +624,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                     "parties": "Parties to mention"
                 })),
             );
-            set("initial", &to_js(&content_of(&draft.text, &draft.pending)));
+            set("initial", &to_js(&content_of(&draft)));
             // The callbacks belong to the island from now on (it drops them with the prompt); each checks that this
             // composer is still alive.
             let on_submit = Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
@@ -467,7 +663,10 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             set("onFiles", &on_files.into_js_value());
             set("onRecord", &on_record.into_js_value());
             match mount.call2(&api_object, &element, &options) {
-                Ok(prompt) if handle.is_alive() => handle.set(Some(prompt)),
+                Ok(prompt) if handle.is_alive() => {
+                    PROMPTS.with(|p| p.borrow_mut().insert(key, prompt.clone()));
+                    handle.set(Some(prompt));
+                }
                 Ok(prompt) => {
                     call(&prompt, "destroy", &[]);
                 }
@@ -477,6 +676,12 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
     });
     on_cleanup(move || {
         if let Some(prompt) = handle.get_clone_untracked() {
+            PROMPTS.with(|p| {
+                let mut prompts = p.borrow_mut();
+                if prompts.get(&key).is_some_and(|open| js_sys::Object::is(open, &prompt)) {
+                    prompts.remove(&key);
+                }
+            });
             call(&prompt, "destroy", &[]);
         }
         // (A file still uploading goes on, and says when it is in.)
@@ -485,9 +690,11 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
     });
 
     // What reaches the draft from elsewhere shows here: a message whose sending failed after this composer was closed
-    // and opened again (into an empty prompt), or a file whose upload finished meanwhile (added to what is written).
+    // and opened again (into an empty prompt), or a file added meanwhile (to what is written).
     let stored = create_selector(move || {
-        store.drafts.with(|d| d.get(&key).map(|d| (d.text.clone(), d.pending.iter().map(|a| a.id).collect::<Vec<_>>())))
+        store.drafts.with(|d| {
+            d.get(&key).map(|d| (d.text.clone(), d.files.iter().map(FileRef::of_file).map(|f| f.key).collect::<Vec<_>>()))
+        })
     });
     create_effect(move || {
         let Some((text, _)) = stored.get_clone() else { return };
@@ -495,13 +702,13 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         let shown = content(&prompt);
         let draft = store.draft(key);
         if shown.is_empty() {
-            if !text.is_empty() || !draft.pending.is_empty() {
-                call(&prompt, "setContent", &[to_js(&content_of(&draft.text, &draft.pending))]);
+            if !text.is_empty() || !draft.files.is_empty() {
+                call(&prompt, "setContent", &[to_js(&content_of(&draft))]);
             }
             return;
         }
-        for attachment in draft.pending.iter().filter(|a| !shown.files.iter().any(|f| f.id == Some(a.id))) {
-            call(&prompt, "insertFile", &[to_js(&FileRef::of(attachment))]);
+        for file in draft.files.iter().filter(|f| !shown.files.iter().any(|s| s.shows(f))) {
+            call(&prompt, "insertFile", &[to_js(&FileRef::of_file(file))]);
         }
     });
 
