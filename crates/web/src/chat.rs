@@ -450,7 +450,10 @@ fn message_view(
     let mine = author == store.me.with_untracked(|me| me.as_ref().map_or(0, |u| u.id));
     // A push is said by a card, and is not edited.
     let push = initial.push.as_ref().map(|push| crate::code::push_card(store, push, author));
-    let editable = mine && push.is_none() && initial.pull.is_none();
+    // A notice of Polybius's own (about the agent, its author: its work stopped, failed or was cut short, where its
+    // changes went) is shown as Polybius's, never as the agent's: Polybius's mark and name, its words quieter.
+    let by_polybius = initial.by_polybius;
+    let editable = mine && push.is_none() && initial.pull.is_none() && !by_polybius;
     // What a message says is copied as it was written (its Markdown); a card's text is not what it shows.
     let copyable = push.is_none() && initial.pull.is_none() && initial.permission.is_none();
     let copied = create_signal(false);
@@ -468,7 +471,7 @@ fn message_view(
     // A pull request's card holds its discussion: it is closed, never deleted.
     let may_delete = if initial.pull.is_some() {
         false
-    } else if initial.push.is_some() {
+    } else if initial.push.is_some() || by_polybius {
         is_admin
     } else {
         mine || is_admin
@@ -697,19 +700,37 @@ fn message_view(
                 let body_view = if html.is_empty() {
                     view! {}
                 } else {
-                    view! { div(class="message-body break-words text-[15px] leading-relaxed text-text", dangerously_set_inner_html=html, on:click=crate::notes::follow_link) }
+                    let look = if by_polybius {
+                        "message-body break-words text-sm leading-relaxed text-muted"
+                    } else {
+                        "message-body break-words text-[15px] leading-relaxed text-text"
+                    };
+                    view! { div(class=look, dangerously_set_inner_html=html, on:click=crate::notes::follow_link) }
                 };
                 let edited_view = if edited { view! { span(class="msg-edited text-xs text-faint") { "(edited)" } } } else { view! {} };
                 view! { div(class="msg-text") { (body_view) (edited_view) } }
             })
         },
     };
-    let lead = if with_header {
+    let lead = if with_header && by_polybius {
+        view! {
+            span(class="grid h-9 w-9 flex-none place-items-center rounded-full glass-chip", title="Polybius") {
+                img(src="/icons/icon.svg", alt="", class="h-4 w-4")
+            }
+        }
+    } else if with_header {
         avatar(store, author, "h-9 w-9 text-xs")
     } else {
         view! { span(class="block w-9 pt-1/3 text-center text-[10px] tabular-nums text-faint opacity-0 transition-opacity group-hover:opacity-100") { (time::clock(at)) } }
     };
-    let header = if with_header {
+    let header = if with_header && by_polybius {
+        view! {
+            p(class="flex items-baseline gap-1") {
+                span(class="text-sm font-semibold text-muted") { "Polybius" }
+                span(class="text-xs text-faint") { (time::clock(at)) }
+            }
+        }
+    } else if with_header {
         view! {
             p(class="flex items-baseline gap-1") {
                 // (The name and its role sit together as in the sidebar; the time keeps to the name's baseline.)
@@ -822,12 +843,14 @@ fn rows(messages: &[Message]) -> Vec<Row> {
     let mut previous: Option<&Message> = None;
     for message in messages {
         let new_day = previous.is_none_or(|p| !time::same_day(p.created_at, message.created_at));
-        // A commit notice heads a group of its own, apart from what its author says (it is posted as theirs).
+        // A commit notice heads a group of its own, apart from what its author says (it is posted as theirs), as does a
+        // notice of Polybius's own, apart from what its agent says.
         let with_header = new_day
             || previous.is_none_or(|p| {
                 p.author_id != message.author_id
                     || message.created_at - p.created_at > GROUP_MS
                     || p.push.is_some() != message.push.is_some()
+                    || p.by_polybius != message.by_polybius
             });
         rows.push(Row { message: message.clone(), with_header, day: new_day.then(|| time::day(message.created_at)) });
         previous = Some(message);
