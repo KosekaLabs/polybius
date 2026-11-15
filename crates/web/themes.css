@@ -54,6 +54,10 @@
 	/* A message's one inset: how far its picture sits from its corner, concentric with it. Everything in a message
 	   keeps it from the message's edges and from each other (its text, a code block, a voice message, its files). */
 	--msg-inset: var(--space);
+	/* Inside a group of messages from one person, where two meet, each keeps only this from the other on a side where
+	   it shows words (a line carries its own room above and below): their lines sit close. Anything else keeps the
+	   inset there (styles.css, `.msg-follow`). */
+	--msg-join: var(--space-1-5);
 
 	/* How far a header's blur reaches below it, and a pane's bar's past it (into what scrolls under the bar). */
 	--header-ramp: var(--space-4);
