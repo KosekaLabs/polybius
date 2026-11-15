@@ -9,7 +9,7 @@ use crate::{
     api,
     store::Store,
     time,
-    ui::{channel_face, icon},
+    ui::{Segment, channel_face, icon, segmented},
 };
 
 /// The intervals offered, in minutes, with their words. Any other number of minutes is typed.
@@ -76,12 +76,7 @@ pub fn section(store: Store, agent: Id) -> View {
             save(changed);
         }
     };
-    let switch = view! {
-        div(class="segmented glass-chip shrink-0", role="group", aria-label="Looks in on its own") {
-            button(r#type="button", class="segment", aria-pressed=move || on.get().to_string(), on:click=move |_| set_on(true)) { "On" }
-            button(r#type="button", class="segment", aria-pressed=move || (!on.get()).to_string(), on:click=move |_| set_on(false)) { "Off" }
-        }
-    };
+    let switch = crate::ui::switch(move || on.get(), set_on, "Looks in on its own");
     let looks = create_selector(move || plan.with(|p| p.as_ref().map(|p| p.looks.clone()).unwrap_or_default()));
     let rows = move || {
         let list = looks.get_clone();
@@ -199,15 +194,20 @@ fn look_row(
             save(changed);
         }
     };
-    let choices = CHOICES
-        .iter()
-        .map(|&(minutes, words)| {
-            view! {
-                button(r#type="button", class="segment glass-chip", aria-pressed=move || (minutes == current && !typing.get()).to_string(), on:click=move |_| { typing.set(false); set(minutes) }) { (words) }
-            }
-        })
-        .collect::<Vec<_>>();
+    // One control: the intervals offered, then Other (the typed one, named when it is the interval).
     let other_words = if offered { "Other".to_owned() } else { interval(current) };
+    let mut segments: Vec<Segment<Option<i64>>> =
+        CHOICES.iter().map(|&(minutes, words)| Segment::new(Some(minutes), words)).collect();
+    segments.push(Segment::new(None, other_words));
+    let chosen = move || Some(if typing.get() { None } else { Some(current) });
+    let pick = move |choice: Option<i64>| match choice {
+        Some(minutes) => {
+            typing.set(false);
+            set(minutes);
+        }
+        None => typing.set(true),
+    };
+    let every = segmented(segments, chosen, pick, "glass-chip", format!("How often it looks in on {name}"));
     let problem = create_selector(move || {
         typed.with(|t| match t.trim().parse::<i64>() {
             Ok(m) if (MIN_LOOK_MINUTES..=MAX_LOOK_MINUTES).contains(&m) => None,
@@ -236,10 +236,7 @@ fn look_row(
                     (icon("close-circle", "h-4 w-4"))
                 }
             }
-            div(class="flex flex-wrap gap-1/3", role="group", aria-label="Every") {
-                (choices)
-                button(r#type="button", class="segment glass-chip", aria-pressed=move || typing.get().to_string(), on:click=move |_| typing.set(true)) { (other_words.clone()) }
-            }
+            (every)
             (if typing.get() {
                 view! {
                     form(class="flex items-end gap-1", on:submit=set_typed) {
