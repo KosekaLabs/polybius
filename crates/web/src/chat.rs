@@ -365,7 +365,7 @@ fn message_view(
     let name = create_selector(move || store.user(author).map_or_else(|| "Someone".to_owned(), |u| u.display_name));
     let mine = author == store.me.with_untracked(|me| me.as_ref().map_or(0, |u| u.id));
     // A push is said by a card, and is not edited.
-    let push = initial.push.as_ref().map(|push| crate::code::push_card(store, push));
+    let push = initial.push.as_ref().map(|push| crate::code::push_card(store, push, author));
     let editable = mine && push.is_none() && initial.pull.is_none();
     // What a message says is copied as it was written (its Markdown); a card's text is not what it shows.
     let copyable = push.is_none() && initial.pull.is_none() && initial.permission.is_none();
@@ -707,8 +707,13 @@ fn rows(messages: &[Message]) -> Vec<Row> {
     let mut previous: Option<&Message> = None;
     for message in messages {
         let new_day = previous.is_none_or(|p| !time::same_day(p.created_at, message.created_at));
+        // A commit notice heads a group of its own, apart from what its author says (it is posted as theirs).
         let with_header = new_day
-            || previous.is_none_or(|p| p.author_id != message.author_id || message.created_at - p.created_at > GROUP_MS);
+            || previous.is_none_or(|p| {
+                p.author_id != message.author_id
+                    || message.created_at - p.created_at > GROUP_MS
+                    || p.push.is_some() != message.push.is_some()
+            });
         rows.push(Row { message: message.clone(), with_header, day: new_day.then(|| time::day(message.created_at)) });
         previous = Some(message);
     }

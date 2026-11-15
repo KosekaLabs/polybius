@@ -275,7 +275,7 @@ pub fn new_pull(
                 if commits == 1 { "commit" } else { "commits" },
                 if files == 1 { "file" } else { "files" }
             );
-            let rows = compared.commits.into_iter().take(8).map(commit_line).collect::<Vec<_>>();
+            let rows = compared.commits.into_iter().take(8).map(|c| commit_line(store, c)).collect::<Vec<_>>();
             view! {
                 div(class="space-y-1") {
                     p(class="flex flex-wrap items-center gap-1 text-sm text-muted") { span { (counts) } (mergeable_line(&compared.mergeable, None)) }
@@ -797,9 +797,10 @@ fn what_it_brings(store: Store, channel: Id, thread: Id, open: bool, compare: Op
 }
 
 /// A commit in the preview of a pull request being opened: shown, not followed (leaving would lose the form).
-fn commit_line(commit: polybius_protocol::CommitSummary) -> View {
+fn commit_line(store: Store, commit: polybius_protocol::CommitSummary) -> View {
     let sha = short(&commit.id);
-    let meta = format!("{} · {}", commit.author, when(commit.time));
+    let by = crate::code::made_by(store, &commit.author, commit.author_id, commit.committer.as_deref(), commit.committer_id);
+    let meta = format!("{by} · {}", when(commit.time));
     let summary = commit.summary;
     view! {
         div(class="commit-row cursor-default hover:bg-transparent") {
