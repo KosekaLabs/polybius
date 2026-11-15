@@ -183,7 +183,15 @@ pub async fn commit(
             StatusCode::CREATED,
             Json(Committed {
                 branch: target,
-                commit: CommitSummary { id: commit, summary, author: identity.name, time: now(), committer: None },
+                commit: CommitSummary {
+                    id: commit,
+                    summary,
+                    author: identity.name,
+                    time: now(),
+                    committer: None,
+                    author_id: Some(me.id),
+                    committer_id: None,
+                },
             }),
         ))
     })

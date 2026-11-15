@@ -193,7 +193,8 @@ pub async fn create(
         }
         let target = state.git.branch(&repo, &form.target).await?;
         let source = state.git.branch(&repo, &form.source).await?;
-        let compared = state.git.compare(&repo, &target, &source).await?;
+        let authors = crate::contributions::Authors::load(&state).await;
+        let compared = state.git.compare(&repo, &target, &source, &authors).await?;
         if compared.mergeable == Mergeable::Nothing {
             return Err(ApiError::BadRequest(format!("{} has nothing that {} lacks.", form.source, form.target)));
         }
@@ -267,7 +268,10 @@ pub async fn view(
                 let (target, source) =
                     (state.git.branch(&repo, &pull.target).await, state.git.branch(&repo, &pull.source).await);
                 match (target, source) {
-                    (Ok(target), Ok(source)) => state.git.compare(&repo, &target, &source).await.ok(),
+                    (Ok(target), Ok(source)) => {
+                        let authors = crate::contributions::Authors::load(&state).await;
+                        state.git.compare(&repo, &target, &source, &authors).await.ok()
+                    }
                     _ => None,
                 }
             }
@@ -300,7 +304,8 @@ async fn compare_recorded(
     base: &str,
     head: &str,
 ) -> ApiResult<polybius_protocol::Compare> {
-    let mut compared = state.git.compare(repo, base, head).await?;
+    let authors = crate::contributions::Authors::load(state).await;
+    let mut compared = state.git.compare(repo, base, head, &authors).await?;
     compared.mergeable = Mergeable::Nothing;
     Ok(compared)
 }
@@ -554,7 +559,7 @@ pub async fn merge(
                 if !commits.is_empty() {
                     message.push('\n');
                     for commit in commits.iter().rev() {
-                        message.push_str(&format!("* {}\n", commit.summary));
+                        message.push_str(&format!("* {}\n", commit.commit.summary));
                     }
                 }
                 (message, vec![target.as_str()])
@@ -602,6 +607,7 @@ pub async fn merge(
                 (squashed.0, 1)
             }
         };
+        let listed = crate::contributions::Authors::load(&state).await.name(listed);
         let push = Push {
             repository: channel.shown_name().to_owned(),
             refs: vec![RefUpdate {
@@ -616,9 +622,8 @@ pub async fn merge(
             more: 0,
             merged: Some(PullRef { id: pull.id, number: pull.number, title: pull.title.clone() }),
         };
-        let text = crate::announce::describe(&push);
-        let message_id = insert_record(&state.db, channel.id, me.id, &text, Some(&push)).await?;
-        announce(&state, &channel, message_id).await?;
+        // Each author's commits in a notice of their own, as for any change.
+        crate::announce::post(&state, channel.id, &me, push).await;
         retell(&state, pull.message_id).await?;
         tell_author(&state, &pull, &channel, &me, "merged your pull request");
         // A pull request this merge brought along (one whose branch the merged one was built on) is merged too.

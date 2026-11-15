@@ -894,7 +894,9 @@ async fn render(state: &AppState, messages: &[Message], inbox: Option<&crate::in
     for m in messages {
         let seconds = m.created_at / 1000;
         let clock = format!("{:02}:{:02} UTC", (seconds / 3600) % 24, (seconds / 60) % 60);
-        out.push_str(&format!("{} ({clock}):", name(m.author_id)));
+        // A commit notice is posted as from its commits' author: said so, not to be read as their words.
+        let notice = if m.push.is_some() { " [commit notice]" } else { "" };
+        out.push_str(&format!("{} ({clock}){notice}:", name(m.author_id)));
         if let Some(anchor) = &m.anchor {
             out.push_str(&quoted(anchor));
         }

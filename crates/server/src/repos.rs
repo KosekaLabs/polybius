@@ -43,7 +43,7 @@ use crate::{
 
 /// The log format every list of commits is read in: id, author, time (seconds), first line; fields and records apart
 /// by characters a commit's first line never holds.
-const LOG_FORMAT: &str = "--format=%H%x1f%an%x1f%at%x1f%cn%x1f%s%x1e";
+const LOG_FORMAT: &str = "--format=%H%x1f%an%x1f%at%x1f%cn%x1f%ae%x1f%ce%x1f%s%x1e";
 /// How long a browsing command may run.
 const COMMAND_TIME: Duration = Duration::from_secs(30);
 /// The largest file shown or downloaded from the browser.
@@ -481,7 +481,13 @@ impl Git {
 
     /// What the commit `source` would bring to `target`: its commits, its changes from where they part, and whether it
     /// merges cleanly.
-    pub async fn compare(&self, repo: &FsPath, target: &str, source: &str) -> ApiResult<Compare> {
+    pub async fn compare(
+        &self,
+        repo: &FsPath,
+        target: &str,
+        source: &str,
+        authors: &crate::contributions::Authors,
+    ) -> ApiResult<Compare> {
         let base = self
             .merge_base(repo, target, source)
             .await?
@@ -489,7 +495,7 @@ impl Git {
         let exclude = format!("^{target}");
         let count = (MAX_COMPARED + 1).to_string();
         let listed = self.run(repo, &["log", LOG_FORMAT, "-n", &count, source, &exclude, "--"], None, 1 << 20).await?;
-        let mut commits = parse_commits(&listed.text());
+        let mut commits = authors.name(parse_commits(&listed.text()));
         let more_commits = commits.len() > MAX_COMPARED;
         commits.truncate(MAX_COMPARED);
         let (files, truncated) = self.changes(repo, Some(&base), source).await?;
@@ -505,7 +511,7 @@ impl Git {
     }
 
     /// The commits `tip` brings that none of `known` leads to, newest first (at most twenty), and how many in all.
-    pub async fn new_commits(&self, repo: &FsPath, tip: &str, known: &[String]) -> (Vec<CommitSummary>, i64) {
+    pub async fn new_commits(&self, repo: &FsPath, tip: &str, known: &[String]) -> (Vec<Listed>, i64) {
         let mut revs = format!("{tip}\n");
         for old in known {
             revs.push_str(&format!("^{old}\n"));
@@ -643,8 +649,18 @@ pub fn clean_path(raw: &str) -> ApiResult<String> {
     Ok(path.to_owned())
 }
 
-/// Commits printed with `LOG_FORMAT`.
-fn parse_commits(text: &str) -> Vec<CommitSummary> {
+/// A commit as git lists it, before the parties who wrote and committed it are known (`contributions::Authors`
+/// tells them from the addresses, which are never shown).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub commit: CommitSummary,
+    pub author_address: String,
+    pub committer_address: String,
+}
+
+/// Commits printed with `LOG_FORMAT`. A commit's committer is named only when not its author (another name or
+/// address).
+fn parse_commits(text: &str) -> Vec<Listed> {
     text.split('\x1e')
         .filter_map(|record| {
             let mut fields = record.trim_start_matches('\n').split('\x1f');
@@ -655,9 +671,13 @@ fn parse_commits(text: &str) -> Vec<CommitSummary> {
             let author = fields.next()?.to_owned();
             let time = fields.next()?.trim().parse::<i64>().ok()? * 1000;
             let committer = fields.next()?.to_owned();
-            let committer = (!committer.is_empty() && committer != author).then_some(committer);
+            let author_address = fields.next()?.trim().to_owned();
+            let committer_address = fields.next()?.trim().to_owned();
+            let another = committer != author || !committer_address.eq_ignore_ascii_case(&author_address);
+            let committer = (!committer.is_empty() && another).then_some(committer);
             let summary = fields.next().unwrap_or_default().trim_end().chars().take(300).collect();
-            Some(CommitSummary { id, summary, author, time, committer })
+            let commit = CommitSummary { id, summary, author, time, committer, author_id: None, committer_id: None };
+            Some(Listed { commit, author_address, committer_address })
         })
         .collect()
 }
@@ -1357,6 +1377,10 @@ pub async fn tree(
     }
     let last = state.git.run(&repo, &args, None, 64 * 1024).await?;
     let last = parse_commits(&last.text()).into_iter().next();
+    let last = match last {
+        Some(listed) => Some(crate::contributions::Authors::load(&state).await.name_one(listed)),
+        None => None,
+    };
     Ok(Json(Tree { commit, path, last, entries }))
 }
 
@@ -1434,9 +1458,10 @@ pub async fn commits(
         args.extend(["--", path.as_str()]);
     }
     let ran = state.git.run(&repo, &args, None, 1 << 20).await?;
-    let mut commits = parse_commits(&ran.text());
-    let more = commits.len() > PAGE;
-    commits.truncate(PAGE);
+    let mut listed = parse_commits(&ran.text());
+    let more = listed.len() > PAGE;
+    listed.truncate(PAGE);
+    let commits = crate::contributions::Authors::load(&state).await.name(listed);
     Ok(Json(CommitPage { commits, more }))
 }
 
@@ -1451,22 +1476,42 @@ pub async fn commit(
     let commit = state.git.resolve(&repo, &rev).await?;
     let meta = state
         .git
-        .run(&repo, &["show", "-s", "--format=%H%x00%P%x00%an%x00%at%x00%cn%x00%B", &commit], None, 1 << 20)
+        .run(&repo, &["show", "-s", "--format=%H%x00%P%x00%an%x00%at%x00%cn%x00%ae%x00%ce%x00%B", &commit], None, 1 << 20)
         .await?
         .text();
-    let fields: Vec<&str> = meta.splitn(6, '\0').collect();
-    let [_, parents, author, time, committer, message] = fields[..] else { return Err(ApiError::Internal) };
+    let fields: Vec<&str> = meta.splitn(8, '\0').collect();
+    let [_, parents, author, time, committer, author_address, committer_address, message] = fields[..] else {
+        return Err(ApiError::Internal);
+    };
     let parents: Vec<String> = parents.split_whitespace().map(str::to_owned).collect();
     let message = message.trim_end();
     let (summary, body) = message.split_once('\n').unwrap_or((message, ""));
     let (files, truncated) = state.git.changes(&repo, parents.first().map(String::as_str), &commit).await?;
+    // Who wrote and committed it, told as for a list of commits.
+    let another = committer != author || !committer_address.eq_ignore_ascii_case(author_address);
+    let listed = Listed {
+        commit: CommitSummary {
+            id: commit.clone(),
+            summary: String::new(),
+            author: author.to_owned(),
+            time: time.trim().parse::<i64>().unwrap_or(0) * 1000,
+            committer: (!committer.is_empty() && another).then(|| committer.to_owned()),
+            author_id: None,
+            committer_id: None,
+        },
+        author_address: author_address.to_owned(),
+        committer_address: committer_address.to_owned(),
+    };
+    let named = crate::contributions::Authors::load(&state).await.name_one(listed);
     Ok(Json(CommitDetail {
         id: commit,
         summary: summary.to_owned(),
         body: body.trim().to_owned(),
-        author: author.to_owned(),
-        time: time.trim().parse::<i64>().unwrap_or(0) * 1000,
-        committer: (committer != author).then(|| committer.to_owned()),
+        author: named.author,
+        time: named.time,
+        committer: named.committer,
+        author_id: named.author_id,
+        committer_id: named.committer_id,
         parents,
         files,
         truncated,
@@ -1489,7 +1534,8 @@ pub async fn compare(
     let (_, _, repo) = hosted(&state, id, &me).await?;
     let target = state.git.branch(&repo, &branches.target).await?;
     let source = state.git.branch(&repo, &branches.source).await?;
-    Ok(Json(state.git.compare(&repo, &target, &source).await?))
+    let authors = crate::contributions::Authors::load(&state).await;
+    Ok(Json(state.git.compare(&repo, &target, &source, &authors).await?))
 }
 
 /// The files `git diff-tree -z --raw --numstat` lists: the raw entries (how each changed) then the counts, in the
@@ -1668,18 +1714,24 @@ mod tests {
     #[test]
     fn commits_are_read_back() {
         let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let c = "c".repeat(40);
         let text = format!(
-            "{a}\x1fAda Lovelace\x1f1700000000\x1fAda Lovelace\x1fFirst: the engine\x1e\n\
-             {b}\x1fAda Lovelace\x1f1700000060\x1fClaude\x1fSecond: the notes\x1e\n"
+            "{a}\x1fAda Lovelace\x1f1700000000\x1fAda Lovelace\x1fada@host\x1fada@host\x1fFirst: the engine\x1e\n\
+             {b}\x1fAda Lovelace\x1f1700000060\x1fClaude\x1fada@host\x1fclaude@host\x1fSecond: the notes\x1e\n\
+             {c}\x1fAda Lovelace\x1f1700000120\x1fAda Lovelace\x1fada@host\x1f1+adal@users.noreply.github.com\x1fThird\x1e"
         );
-        let commits = parse_commits(&text);
-        assert_eq!(commits.len(), 2);
+        let listed = parse_commits(&text);
+        assert_eq!(listed.len(), 3);
+        assert_eq!(listed[1].author_address, "ada@host");
+        assert_eq!(listed[1].committer_address, "claude@host");
+        let commits: Vec<CommitSummary> = listed.into_iter().map(|l| l.commit).collect();
         assert_eq!(commits[0].author, "Ada Lovelace");
         assert_eq!(commits[0].time, 1_700_000_000_000);
         assert_eq!(commits[0].summary, "First: the engine");
-        // Its committer only when not its author.
+        // Its committer only when not its author (another name, or another address).
         assert_eq!(commits[0].committer, None);
         assert_eq!(commits[1].committer.as_deref(), Some("Claude"));
+        assert_eq!(commits[2].committer.as_deref(), Some("Ada Lovelace"));
     }
 
     fn someone(github: Option<(&str, i64)>) -> User {
@@ -1755,8 +1807,8 @@ mod tests {
         // And the notices read both.
         let listed = git_in(&dir, &["log", LOG_FORMAT, "-n", "2"], &[]);
         let commits = parse_commits(&listed);
-        assert_eq!(commits[0].committer.as_deref(), Some("Claude"));
-        assert_eq!(commits[1].committer, None);
+        assert_eq!(commits[0].commit.committer.as_deref(), Some("Claude"));
+        assert_eq!(commits[1].commit.committer, None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
