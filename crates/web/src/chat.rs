@@ -853,7 +853,8 @@ fn conversation_header(store: Store) -> View {
                                 let party = u.id;
                                 let presence = move || {
                                     let at = now.get();
-                                    store.statuses.with(|all| crate::parties::presence_words(all.get(&party), at))
+                                    let offset = crate::parties::offset_at(at);
+                                    store.statuses.with(|all| crate::parties::presence_words(all.get(&party), at, offset))
                                 };
                                 let handle = format!("@{} · ", u.username);
                                 view! { p(class="truncate text-xs text-muted") { (handle) (presence()) } }

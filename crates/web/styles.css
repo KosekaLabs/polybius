@@ -976,7 +976,7 @@
 		color: rgb(var(--accent));
 	}
 
-	/* Something new from a party or in a channel: a ring around the entry's picture, a small gap away from it. A person's
+	/* Something new from a party or in a channel: a ring around the entry's picture, a small gap away from it. A party's
 	 * presence dot sits above the ring, so the ring stops at the dot's border. */
 	.ring-frame {
 		position: relative;
@@ -1094,7 +1094,7 @@
 	}
 
 	/* The devices a person is on (a phone, a computer), first on the line under their name: quiet, and quieter while
-	 * they are away. The words after them give way first. */
+	 * they are idle. The words after them give way first. */
 	.side-devices {
 		display: inline-flex;
 		flex: none;
@@ -1103,7 +1103,7 @@
 		color: rgb(var(--faint));
 	}
 
-	.side-devices.away {
+	.side-devices.idle {
 		opacity: 0.6;
 	}
 
@@ -1208,7 +1208,7 @@
 		transform: translateY(calc(100% * 1.25 / 24));
 	}
 
-	/* Whether a person is here: a dot on their picture, online or away. */
+	/* Whether a party is here, person or agent: a dot on their picture, green while online, grey while idle. */
 	.presence {
 		position: absolute;
 		right: -1px;
@@ -1224,7 +1224,7 @@
 		background: var(--ready);
 	}
 
-	.presence.away {
+	.presence.idle {
 		background: rgb(var(--faint));
 	}
 
