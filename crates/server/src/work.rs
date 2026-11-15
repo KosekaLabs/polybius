@@ -4,10 +4,12 @@
 //! its own copy of every channel's repository (`agent/work/<repository>/`, on the main branch), where it reads and
 //! changes files, runs commands, builds and tests. What it commits then comes into the channels' repositories (onto
 //! their main branch, merged if that moved meanwhile, else onto a branch of their own), told in each channel like any
-//! push, and its answer is posted where it was asked. Only the copies of channels the person who asked is in can be
-//! changed (an admin's request reaches every channel); the others are read only. Which it reads is the admin's choice
-//! (`space::agent_reads_own`): only the channels of the person asking (the admin's requests read all), whose copies
-//! and repositories alone it is given (the others' copies in its folder hidden), or every channel, whoever asks.
+//! push, and its answer is posted where it was asked. What was said there reaches it as a notice (who wrote, where, how
+//! many messages and when), which it reads with its workspace tools (see `notices`). Only the copies of channels the
+//! person who asked is in can be changed (an admin's request reaches every channel); the others are read only. Which
+//! it reads is the admin's choice (`space::agent_reads_own`): only the channels of the person asking (the admin's
+//! requests read all), whose copies and repositories alone it is given (the others' copies in its folder hidden), or
+//! every channel, whoever asks.
 //!
 //! It runs contained, by bubblewrap: besides the above it sees the system's programs, the Rust toolchain and Node read only,
 //! and its own folder (`agent/`: its Claude Code sign-in, its memory, its caches, the copies), and nothing else of the
@@ -685,8 +687,16 @@ struct Copy {
     place: Option<crate::jobs::Place>,
 }
 
+/// How people's messages reach the agent when it has its workspace tools (see `notices`), as its instructions say.
+const NOTICES: &str = ". Messages from people reach you as notices, never as what they say: a notice says who wrote, where, \
+     how many new messages there are and when, with the arguments of your workspace tool `read` that read them (`new` \
+     true: only what is new there since you last read it, your own messages included, oldest first, with their files). \
+     Read them with `read`, then answer in the place the notice names. When a notice comes while you are working, read \
+     it at once and acknowledge it there at once (a short message saying you saw it and what you will do), then go back \
+     to your work. Polybius's own words (your scheduled looks, a restart coming, approvals, reminders) come as they are.";
+
 /// What the agent is told when it works (`asking`: who approves what it asks in the conversation, if it can ask;
-/// `tools`: what it is told about its workspace tools, if it has them).
+/// `tools`: what it is told about its workspace tools, if it has them: people's messages then come as notices).
 #[allow(clippy::too_many_arguments)]
 fn instructions(
     agent: &Agent,
@@ -781,12 +791,16 @@ fn instructions(
     } else {
         "Your final answer is posted in the conversation"
     };
+    // With its tools, people's messages come as notices, which it reads with them; without, as a transcript.
+    let seeing = match tools {
+        Some(_) => NOTICES,
+        None => "; you see that conversation as a transcript, each message starting with its author's name and the time.",
+    };
     let tools = tools.map(|told| format!("{told}\n\n")).unwrap_or_default();
     format!(
         "You are {name}, the agent of this team's workspace in Polybius, the team's own app for conversations, notes and \
          code, where every channel is a git repository holding its project's notes and code. {asker} asked you, as \
-         @{username}, in {place}; you see that conversation as a transcript, each message starting with its author's \
-         name and the time.\n\n\
+         @{username}, in {place}{seeing}\n\n\
          You live at the workspace's root ({root}). Its {instructions} holds the workspace's rules for agents, above \
          every project's own; each repository may have its own {instructions} too. The workspace's {instructions} is \
          read only for you: to change it, write the whole new version to {proposal}; the admin is asked to approve it \
@@ -1059,7 +1073,8 @@ fn node_folder(user_home: Option<&FsPath>) -> Option<PathBuf> {
 
 /// The container's command: Claude Code inside bubblewrap, at the workspace's root, seeing only what it needs. The
 /// copies of channels the asker may not change are read only. With a desk, it can ask the conversation too; with its
-/// workspace tools, reach the workspace's people; with an inbox of its own (a resident session's), it reads it there.
+/// workspace tools, reach the workspace's people; its place's own inbox (see `inbox`) is there, read only; a resident
+/// session works in its own copies.
 #[allow(clippy::too_many_arguments)]
 fn contained(
     bwrap: &FsPath,
@@ -1072,7 +1087,8 @@ fn contained(
     sessions: &FsPath,
     desk: Option<&crate::approvals::Desk>,
     agent_tools: Option<&crate::agent_tools::Tools>,
-    resident: Option<crate::jobs::Place>,
+    place: crate::jobs::Place,
+    resident: bool,
 ) -> tokio::process::Command {
     let home = home(data);
     let config = config_dir(data);
@@ -1115,11 +1131,12 @@ fn contained(
     for name in SESSION_FOLDERS {
         command.arg("--bind").arg(sessions.join(name).as_os_str()).arg(config.join(name).as_os_str());
     }
-    if let Some(place) = resident {
-        // A resident session's own inbox, read only: what is there is the server's.
-        let inbox = crate::inbox::place_folder(data, place);
-        command.arg("--ro-bind").arg(inbox.as_os_str()).arg(inbox.as_os_str());
-        // Its own copies, at the copies' usual places, each with the build cache the sessions share for it.
+    // The place's own inbox, read only: what is there is the server's (the files of what it reads, see `inbox`).
+    let inbox = crate::inbox::place_folder(data, place);
+    command.arg("--ro-bind").arg(inbox.as_os_str()).arg(inbox.as_os_str());
+    if resident {
+        // A resident session's own copies, at the copies' usual places, each with the build cache the sessions share
+        // for it.
         for copy in copies.iter().filter(|c| c.writable) {
             command.arg("--bind").arg(copy.path.as_os_str()).arg(copy.shown.as_os_str());
             let target = targets(data).join(copy.shown.file_name().unwrap_or_default());
@@ -1187,7 +1204,7 @@ fn contained(
     }
     set("POLYBIUS_TOOLS", TOOLS_IN_CONTAINER.as_ref());
     set("POLYBIUS_BUILD_LOCK", build_lock(data).as_os_str());
-    if let Some(place) = resident {
+    if resident {
         set("POLYBIUS_WORK", folder(data).join("work").as_os_str());
         set("POLYBIUS_SESSION", format!("{}-{}", place.0, place.1.unwrap_or(0)).as_ref());
     }
@@ -1319,10 +1336,14 @@ pub enum Asked<'a> {
     Standing(&'a str),
 }
 
-/// What the agent is told to do about the last message, `asker`'s (`again`: a restart cut its work on it short;
-/// `unsent`: what it is told of its drafts not sent yet, see `agent_tools::unsent`, which comes last).
-pub(crate) fn asking(asker: &User, me: &User, again: bool, unsent: Option<&str>) -> String {
-    let ask = format!("Do what the last message, {}'s, asks, then answer it.", asker.display_name);
+/// What the agent is told to do about the message that asks, `asker`'s: the last of the conversation it is given, or
+/// the message `notified` that a notice told it of (`again`: a restart cut its work on it short; `unsent`: what it is
+/// told of its drafts not sent yet, see `agent_tools::unsent`, which comes last).
+pub(crate) fn asking(asker: &User, me: &User, notified: Option<Id>, again: bool, unsent: Option<&str>) -> String {
+    let ask = match notified {
+        Some(id) => format!("Do what {} asks in message {id}, then answer it.", asker.display_name),
+        None => format!("Do what the last message, {}'s, asks, then answer it.", asker.display_name),
+    };
     let unsent = unsent.map(|unsent| format!("\n\n{unsent}")).unwrap_or_default();
     if !again {
         return format!("{ask}{unsent}");
@@ -1335,25 +1356,24 @@ pub(crate) fn asking(asker: &User, me: &User, again: bool, unsent: Option<&str>)
     )
 }
 
-/// What the agent is told to do about the last message, `asker`'s, in `place` (`again`: a restart cut its work on it
-/// short; `since`: when it was asked, then): what `asking` says, then its branches not on the main branch yet (see
+/// What the agent is told to do about `message`, `asker`'s, in `place` (`again`: a restart cut its work on it short;
+/// `notified`: a notice told it of the message): what `asking` says, then its branches not on the main branch yet (see
 /// `unmerged::told`), then its drafts not sent yet.
 pub(crate) async fn ask_for(
     state: &AppState,
     asker: &User,
     me: &User,
     place: crate::jobs::Place,
+    message: &Message,
     again: bool,
-    since: Option<i64>,
+    notified: bool,
 ) -> String {
+    let since = again.then_some(message.created_at);
     let unsent = crate::agent_tools::unsent(state, me, asker, place, since).await;
     let unmerged = unmerged::told(state, asker, place).await;
     let subagents = crate::subagents::told(state, me.id).await;
-    [Some(asking(asker, me, again, None)), unmerged, unsent, Some(subagents)]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join("\n\n")
+    let ask = asking(asker, me, notified.then_some(message.id), again, None);
+    [Some(ask), unmerged, unsent, Some(subagents)].into_iter().flatten().collect::<Vec<_>>().join("\n\n")
 }
 
 /// What a restart that cut the agent's work short says in its place.
@@ -1372,6 +1392,12 @@ fn prompt(place: &str, resuming: bool, edited: &str, conversation: &str, ask: &s
     };
     // Claude Code reads the file named by `@path` in its prompt, so no `@` from the chat reaches it as typed.
     prompt.replace('@', "\u{FF20}")
+}
+
+/// What it is given when a notice tells it of what was said (see `notices`): the notice, then what it is to do.
+fn notified(notice: &str, ask: &str) -> String {
+    // (As in `prompt`: a place `read` takes as `@name` reads as well with a full-width ＠.)
+    format!("{notice}\n\n{ask}").replace('@', "\u{FF20}")
 }
 
 /// Where the agent is, as it is told.
@@ -1534,27 +1560,29 @@ fn forget_copies_in(data: &FsPath, id: Id, name: &str) {
 }
 
 /// The agent's own folders, where it may attach files from (see `agent_tools`): its copies (a resident session's own,
-/// with their build caches, where the shared ones are shown), its inbox (`resident`: a resident session's own) and its
-/// home, its Claude Code settings and sign-in aside, and the copies hidden from it (`hidden`).
+/// with their build caches, where the shared ones are shown, when `resident`), its inboxes (the place's own, and the
+/// shared one outside a resident session) and its home, its Claude Code settings and sign-in aside, and the copies
+/// hidden from it (`hidden`).
 fn own_folders(
     data: &FsPath,
     copies: &[Copy],
     hidden: &[PathBuf],
-    resident: Option<crate::jobs::Place>,
+    place: crate::jobs::Place,
+    resident: bool,
 ) -> crate::agent_tools::Folders {
     let mut places = Vec::new();
     for copy in copies.iter().filter(|c| c.path != c.shown) {
-        if resident.is_some() && copy.writable {
+        if resident && copy.writable {
             let target = targets(data).join(copy.shown.file_name().unwrap_or_default());
             places.push((copy.shown.join("target"), target));
         }
         places.push((copy.shown.clone(), copy.path.clone()));
     }
-    let inbox = match resident {
-        Some(place) => crate::inbox::place_folder(data, place),
-        None => crate::inbox::folder(data),
-    };
-    for own in [folder(data).join("work"), home(data), inbox] {
+    let mut own = vec![folder(data).join("work"), home(data), crate::inbox::place_folder(data, place)];
+    if !resident {
+        own.push(crate::inbox::folder(data));
+    }
+    for own in own {
         places.push((own.clone(), own));
     }
     crate::agent_tools::Folders::new(data, &home(data), places, vec![config_dir(data)]).closing(hidden.to_vec())
@@ -1605,7 +1633,7 @@ async fn set_up_with(
     // The copies in its folder of the channels it is not given here: hidden in its container, and never attached.
     let hidden = hidden_copies(state, &copies).await;
     // Its workspace tools, in every mode, for whom it works (see `agent_tools`), and where it answers through them.
-    let folders = own_folders(&state.data, &copies, &hidden, resident.then_some(job.place()));
+    let folders = own_folders(&state.data, &copies, &hidden, job.place(), resident);
     let caller = crate::agent_tools::Caller { asker: asker.clone(), agent: me.clone(), folders, place: Some(job.place()) };
     let tools = crate::agent_tools::Tools::open(state, caller)
         .inspect_err(|problem| tracing::warn!("The agent has no workspace tools for this work: {problem}"))
@@ -1743,42 +1771,69 @@ pub async fn work(
     let author = author_for(&asker, me, matches!(asked, Asked::Standing(_)));
     let Setup { copies, identity, place, permissions, desk, tools, system, mounts, masks, sessions } =
         set_up(state, agent, me, channel, &asker, author, job).await?;
-    // The place's session goes on if it has one (or starts anew if it cannot); a new one reads the whole conversation.
+    // The place's session goes on if it has one (or starts anew if it cannot).
     let mut session = crate::jobs::session(&state.db, job.place()).await;
-    // What it is to do: what the last message asks (again, after a restart), or, on its own schedule, the standing
-    // instruction.
-    let ask = match asked {
-        Asked::Standing(standing) => format!("{standing}\n\n{}", crate::subagents::told(state, me.id).await),
-        Asked::Message | Asked::Again => {
-            let again = matches!(asked, Asked::Again);
-            ask_for(state, &asker, me, job.place(), again, again.then_some(message.created_at)).await
-        }
-    };
+    // People's messages come as notices when it has its tools, and it reads them with its tools (see `notices`); on its
+    // scheduled looks, or without its tools, it is given the conversation instead.
+    let notifying = tools.is_some() && !matches!(asked, Asked::Standing(_));
+    // What it reads with them, wherever it read it, brings its files into the place's own inbox, empty to begin with.
+    crate::inbox::empty_place(&state.data, job.place())?;
+    real_folders(&state.data, &crate::inbox::place_folder(&state.data, job.place()))?;
     let run = loop {
-        // (The message asked about is always read, even if a request before it read it already.)
-        let since = session.as_ref().map(|s| s.seen.min(message.id - 1));
-        // The files attached to what it reads are given to it in its inbox (made anew for each run).
-        let mut inbox = crate::inbox::Inbox::default();
-        // The time it reads them: a message edited after it is read again next time.
-        let seen_at = crate::db::now();
-        let (conversation, seen) =
-            crate::agents::transcript_since(state, me.id, channel, message, since, Some(&mut inbox)).await?;
-        // What it read before and was edited since comes first.
-        let edited = match (&session, since) {
-            (Some(session), Some(since)) => {
-                crate::agents::edited_since(state, channel, message, since, session.seen_at).await?
-            }
-            _ => String::new(),
-        };
-        inbox.fill(state).await?;
         let (id, resuming) = match &session {
             Some(session) => (session.id.clone(), true),
             None => (crate::jobs::new_session_id(), false),
         };
-        let prompt = prompt(&place, resuming, &edited, &conversation, &ask);
+        let notice = match notifying {
+            true => crate::notices::notice(state, me, channel, job.place(), &asker, message, resuming).await,
+            false => None,
+        };
+        // What it is to do: what the message asks (again, after a restart), or, on its own schedule, the standing
+        // instruction.
+        let ask = match asked {
+            Asked::Standing(standing) => format!("{standing}\n\n{}", crate::subagents::told(state, me.id).await),
+            Asked::Message | Asked::Again => {
+                ask_for(state, &asker, me, job.place(), message, matches!(asked, Asked::Again), notice.is_some()).await
+            }
+        };
+        // The time it was told or given what was said, and the newest message then. (Given the conversation, a message
+        // edited after it read it is read again next time.)
+        let seen_at = crate::db::now();
+        let (prompt, seen) = match &notice {
+            Some(notice) => (notified(notice, &ask), message.id),
+            None => {
+                // (The message asked about is always read, even if a request before it read it already.)
+                let since = session.as_ref().map(|s| s.seen.min(message.id - 1));
+                // The files attached to what it reads are given to it in its inbox (made anew for each run).
+                let mut inbox = crate::inbox::Inbox::default();
+                let (conversation, seen) =
+                    crate::agents::transcript_since(state, me.id, channel, message, since, Some(&mut inbox)).await?;
+                // What it read before and was edited since comes first.
+                let edited = match (&session, since) {
+                    (Some(session), Some(since)) => {
+                        crate::agents::edited_since(state, channel, message, since, session.seen_at).await?
+                    }
+                    _ => String::new(),
+                };
+                inbox.fill(state).await?;
+                (prompt(&place, resuming, &edited, &conversation, &ask), seen)
+            }
+        };
         let (desk, tools) = (desk.as_ref(), tools.as_ref());
-        let mut command =
-            contained(&bwrap, &claude, &state.data, &copies, &identity, &mounts, &masks, &sessions, desk, tools, None);
+        let mut command = contained(
+            &bwrap,
+            &claude,
+            &state.data,
+            &copies,
+            &identity,
+            &mounts,
+            &masks,
+            &sessions,
+            desk,
+            tools,
+            job.place(),
+            false,
+        );
         command
             .args(["-p", "--output-format", "stream-json", "--verbose"])
             .args([if resuming { "--resume" } else { "--session-id" }, &id])
@@ -1810,8 +1865,10 @@ pub async fn work(
             // A restart's time is up: Claude Code is stopped (its container with it), and what it did comes in.
             () = cut_short() => None,
         };
-        if let Err(problem) = crate::inbox::empty(&state.data) {
-            tracing::warn!("{problem}");
+        for emptied in [crate::inbox::empty(&state.data), crate::inbox::empty_place(&state.data, job.place())] {
+            if let Err(problem) = emptied {
+                tracing::warn!("{problem}");
+            }
         }
         let Some(run) = followed else {
             // (Kept, so it goes on when it runs again: one that never began starts anew then.)
@@ -2664,8 +2721,8 @@ pub(crate) mod tests {
         let identity = Identity { name: "Claude".into(), address: "claude@host.example".into() };
         let claude = FsPath::new("/opt/claude/versions/1/claude");
         let sessions = data.join("agent-sessions/1-0");
-        let command =
-            contained(FsPath::new("/usr/bin/bwrap"), claude, &data, &[], &identity, &[], &[], &sessions, None, None, None);
+        let bwrap = FsPath::new("/usr/bin/bwrap");
+        let command = contained(bwrap, claude, &data, &[], &identity, &[], &[], &sessions, None, None, (1, None), false);
         let got = args(&command);
         let start = ["-n", "10", "/usr/bin/bwrap", "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc"];
         assert_eq!(got[..start.len()], start);
@@ -2721,7 +2778,7 @@ pub(crate) mod tests {
         };
         let hidden = hidden_copies(&state, std::slice::from_ref(&copy)).await;
         assert_eq!(hidden, [work.join(&other), work.join(format!("{other}-kept-17"))]);
-        let folders = own_folders(&data, std::slice::from_ref(&copy), &hidden, None);
+        let folders = own_folders(&data, std::slice::from_ref(&copy), &hidden, (ours.id, None), false);
         let shown = |path: &FsPath| path.strip_prefix(&data).unwrap().to_string_lossy().into_owned();
         std::fs::write(work.join(&other).join("b.md"), "b").unwrap();
         assert!(folders.attachable(&shown(&work.join(&other).join("b.md"))).is_err());
@@ -2781,6 +2838,33 @@ pub(crate) mod tests {
                 assert!(!words.contains(gone), "{mode}: {gone}");
             }
         }
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn with_its_tools_the_agent_is_told_messages_come_as_notices() {
+        let (state, data) = landing_workspace("notices").await;
+        let asker = crate::auth::user_by_id(&state.db, 1).await.unwrap().unwrap();
+        let me = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
+        let agent = Agent {
+            backend: Backend::ClaudeCode { bin: "claude".into(), model: None, effort: None },
+            username: "claude".into(),
+            name: "Claude".into(),
+        };
+        let own = Identity::of(&me, "https://host.example");
+        let told = |tools: Option<String>| {
+            let place = "a direct conversation with you";
+            instructions(&agent, place, &asker, &own, None, &[], &data, "", "bypass", None, tools)
+        };
+        let with = told(Some("Your workspace tools.".into()));
+        assert!(with.contains("in a direct conversation with you. Messages from people reach you as notices"), "{with}");
+        assert!(with.contains("read it at once and acknowledge it there at once"), "{with}");
+        assert!(!with.contains("as a transcript"), "{with}");
+        let without = told(None);
+        assert!(without.contains("you see that conversation as a transcript"), "{without}");
+        assert!(!without.contains("reach you as notices"), "{without}");
+        assert!(crate::jobs::CONTINUING.contains("comes as a notice"));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

@@ -1,7 +1,8 @@
 //! Agents in the room: an AI agent is a member of the workspace (`@claude` by default), with a direct conversation with
 //! everyone. It answers when it is mentioned in a channel (in the message's thread; a mention invites it into the
-//! channel) and in its own direct conversations, reading the conversation as the people do: the recent messages, or
-//! the whole thread, with the voice messages' transcripts. It never reads a direct conversation between people. Asked
+//! channel) and in its own direct conversations. Working, it is told of what is new there by a notice and reads it with
+//! its tools (see `notices`); only talking, it reads the conversation as the people do: the recent messages, or the
+//! whole thread, with the voice messages' transcripts. It never reads a direct conversation between people. Asked
 //! anywhere, it works in the workspace, contained on the server, with every channel's repository (see `work`).
 //!
 //! Where its answers come from is set by `POLYBIUS_AGENT`:

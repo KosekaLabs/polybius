@@ -220,7 +220,9 @@ pub fn told(asker: &User, here: Option<&str>) -> String {
         Some(here) => format!(
             "Answer this request that way, here ({here}): as soon as you start writing your answer, write it as your \
              draft, add to it as you go and attach what helps, then send it. What you send here is your answer: your \
-             final words are posted for you only if you sent nothing here, so once it is sent, end with a word or two."
+             final words are posted for you only if you sent nothing here, so once it is sent, end with a word or two. \
+             A short acknowledgment you sent here counts as sent too: when the work is done, send your answer here as \
+             well."
         ),
         None => "Your answer here is posted for you.".to_owned(),
     };
@@ -228,12 +230,13 @@ pub fn told(asker: &User, here: Option<&str>) -> String {
         "Your workspace tools (`mcp__{SERVER}__…`) let you see and reach the people here. Everyone in the workspace, \
          person or agent, is a party, with a role: the admin (one), an agent, or a member. `parties` and `channels` say \
          who is where, and which repositories you may change for whom; `read` reads your direct conversation with a \
-         party, or a channel you are in, when {asker} can see it too, and `drafts` what is being written there now \
-         (your own draft too). You write as people do, through a draft the others see live as you write it: `draft` \
-         sets your draft in a place (to a party, in your direct conversation with them, opened if needed; or in a \
-         channel {asker} is in), or adds to it with `append`; `attach` adds a file from your own folders (your copies, \
-         your inbox, your home) to it; `send` posts it, with its files. {answer} `post` writes a short message at once, \
-         for one-off messages elsewhere. Use the tools when asked (\"tell Sam I liked the demo\": tell Sam, saying it \
+         party, or a channel you are in, when {asker} can see it too (with `new` true, only what is new there since you \
+         last read it, as a notice gives you to), and `drafts` what is being written there now (your own draft too). \
+         You write as people do, through a draft the others see live as you write it: `draft` sets your draft in a \
+         place (to a party, in your direct conversation with them, opened if needed; or in a channel {asker} is in), \
+         or adds to it with `append`; `attach` adds a file from your own folders (your copies, your inbox, your home) \
+         to it; `send` posts it, with its files. {answer} `post` writes a short message at once, for one-off messages \
+         elsewhere. Use the tools when asked (\"tell Sam I liked the demo\": tell Sam, saying it \
          is from {asker}), and on your own when something needs a person (a finished job, a problem). Use them \
          sparingly, and never to reach what {asker} may not see or change. Whoever answers elsewhere is answered in \
          that conversation, not here. `update` updates Polybius (it builds what Polybius follows in its update source, \
@@ -242,10 +245,11 @@ pub fn told(asker: &User, here: Option<&str>) -> String {
     )
 }
 
-/// How the tools name the place a piece of work was asked in (a conversation, and the thread in it), for the agent to
-/// answer there: none if they cannot (a conversation with no one else).
-pub async fn address(state: &AppState, channel: &Channel, thread_root: Option<Id>, agent: Id) -> Option<String> {
-    let to = match channel.kind {
+/// How the tools name a conversation (`to`, `from`): `@username` for the agent's direct conversation with a party,
+/// `#name` for a channel (`#ID` when another channel has its name). None if they cannot (a conversation with no one
+/// else).
+pub async fn place_name(state: &AppState, channel: &Channel, agent: Id) -> Option<String> {
+    Some(match channel.kind {
         ChannelKind::Direct => {
             let users = crate::auth::all_users(&state.db).await.ok()?;
             let other = channel.members.iter().find(|m| **m != agent)?;
@@ -256,7 +260,13 @@ pub async fn address(state: &AppState, channel: &Channel, thread_root: Option<Id
             let named = channels.iter().filter(|c| c.name == channel.name).count();
             if named > 1 { format!("#{}", channel.id) } else { format!("#{}", channel.name) }
         }
-    };
+    })
+}
+
+/// How the tools name the place a piece of work was asked in (a conversation, and the thread in it), for the agent to
+/// answer there: none if they cannot (a conversation with no one else).
+pub async fn address(state: &AppState, channel: &Channel, thread_root: Option<Id>, agent: Id) -> Option<String> {
+    let to = place_name(state, channel, agent).await?;
     Some(match thread_root {
         Some(root) => format!("`to` {to} with `thread` {root}"),
         None => format!("`to` {to}"),
@@ -632,29 +642,103 @@ async fn readable(state: &AppState, caller: &Caller, from: &str) -> Result<(Opti
     }
 }
 
-/// `read`: a page of a conversation the agent is in and the asker can see too, oldest first.
+/// `read`: a conversation the agent is in and the asker can see too, oldest first: what is new there since the agent
+/// last read it (`new`: the messages after its mark, the newest `limit` of them, and before them those it had read and
+/// were edited since), or a page of it (`before` pages back). Neither asked for, it gives what is new if anything is,
+/// else the latest page. The agent has read the place then: its mark moves up to the newest message it was given (an
+/// older page moves nothing back). The files of what it is given go into the inbox of its piece of work, where it opens
+/// them.
 async fn read(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Value, String> {
     let from = arguments["from"].as_str().unwrap_or_default();
     let thread = id_in(arguments, "thread")?;
-    let before = id_in(arguments, "before")?.unwrap_or(Id::MAX);
+    let before = id_in(arguments, "before")?;
     let limit = arguments["limit"].as_i64().unwrap_or(READ_DEFAULT).clamp(1, READ_MAX);
+    let asked = match &arguments["new"] {
+        Value::Null => None,
+        Value::Bool(new) => Some(*new),
+        _ => return Err("`new` is true or false.".into()),
+    };
+    if asked == Some(true) && before.is_some() {
+        return Err("`new` gives what is new there, `before` pages back: ask for one or the other.".into());
+    }
     let (channel, said) = readable(state, caller, from).await?;
     let Some(channel) = channel else { return Ok(json!({ "from": said, "messages": [], "older": false })) };
     let thread_root = thread_in(state, &channel, thread).await?;
-    // (One more than asked says whether there are older ones.)
-    let mut messages =
-        crate::chat::messages_before(&state.db, channel.id, thread_root, before, limit + 1).await.map_err(failed)?;
-    let older = messages.len() as i64 > limit;
-    if older {
-        messages.remove(0);
-    }
-    // The agent has read the place up to the newest message it was given (if it is a party there).
-    if let Some(newest) = messages.last() {
-        crate::reads::mark(state, caller.agent.id, &channel, thread_root, newest.id).await;
-    }
+    let agent = caller.agent.id;
+    let news = match (asked, before) {
+        (Some(true), _) | (None, None) => Some(crate::notices::news(state, agent, (channel.id, thread_root), limit).await?),
+        _ => None,
+    };
+    // (Not asked for, and nothing is new: the latest page.)
+    let news = news.filter(|news| asked == Some(true) || !news.is_empty());
+    let new = news.is_some();
+    let (messages, edited, left_out) = match news {
+        Some(news) => {
+            if let Some(newest) = news.newest {
+                crate::reads::mark(state, agent, &channel, thread_root, newest).await;
+            }
+            if !news.edited.is_empty() {
+                crate::reads::reread(&state.db, agent, channel.id, thread_root, now()).await;
+            }
+            (news.messages, news.edited, news.left_out)
+        }
+        None => {
+            // (One more than asked says whether there are older ones.)
+            let before = before.unwrap_or(Id::MAX);
+            let mut messages =
+                crate::chat::messages_before(&state.db, channel.id, thread_root, before, limit + 1).await.map_err(failed)?;
+            if messages.len() as i64 > limit {
+                messages.remove(0);
+            }
+            if let Some(newest) = messages.last() {
+                crate::reads::mark(state, agent, &channel, thread_root, newest.id).await;
+            }
+            (messages, HashSet::new(), 0)
+        }
+    };
+    let first = messages.first().map_or(Id::MAX, |m| m.id);
+    let older = !crate::chat::messages_before(&state.db, channel.id, thread_root, first, 1).await.map_err(failed)?.is_empty();
+    let inbox = given(state, caller, &messages).await;
     let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
-    let shown: Vec<Value> = messages.iter().map(|m| message(m, &users)).collect();
-    Ok(json!({ "from": said, "thread": thread_root, "messages": shown, "older": older }))
+    let shown: Vec<Value> = messages
+        .iter()
+        .map(|m| {
+            let mut shown = message(m, &users, inbox.as_ref());
+            if edited.contains(&m.id) {
+                shown["edited_since_you_read"] = Value::Bool(true);
+            }
+            shown
+        })
+        .collect();
+    let mut answer = json!({ "from": said, "thread": thread_root, "new": new, "messages": shown, "older": older });
+    if new && shown.is_empty() {
+        answer["note"] = json!("Nothing is new there since you last read it.");
+    } else if left_out > 0 {
+        answer["left_out"] = json!(left_out);
+        answer["note"] = json!(format!(
+            "{left_out} older new {} not shown: page back with `before` {first}.",
+            if left_out == 1 { "message is" } else { "messages are" }
+        ));
+    }
+    Ok(answer)
+}
+
+/// The files of the messages the agent reads, given to it in the inbox of its place (see `inbox`): none outside a
+/// piece of work, or when they could not be given (it is told only their names then).
+async fn given(state: &AppState, caller: &Caller, messages: &[Message]) -> Option<crate::inbox::Inbox> {
+    let place = caller.place?;
+    if messages.iter().all(|m| m.attachments.iter().all(|a| a.kind == AttachmentKind::Voice)) {
+        return None;
+    }
+    let mut inbox = crate::inbox::Inbox::of_place(&state.data, place);
+    inbox.replan(&state.data, messages);
+    match inbox.fill(state).await {
+        Ok(()) => Some(inbox),
+        Err(problem) => {
+            tracing::warn!("The files the agent read could not be given to it: {problem}");
+            None
+        }
+    }
 }
 
 /// A time as the tools show it: in UTC, to the minute (`seconds`: to the second).
@@ -663,9 +747,10 @@ fn time(at: i64, seconds: bool) -> String {
     format!("{} UTC", &time[..if seconds { 19 } else { 16 }])
 }
 
-/// A message as `read` shows it: who wrote it (with their role), when, what it says (with `[attached: name]` where it
-/// placed a file), and what it carries, by name.
-fn message(m: &Message, users: &[User]) -> Value {
+/// A message as `read` shows it: who wrote it (with their role), when, what it says (with `[attached: name, at path]`
+/// where it placed a file, the path in `inbox`, if given), and what it carries (each file by name and where it is, each
+/// voice message by its transcript).
+fn message(m: &Message, users: &[User], inbox: Option<&crate::inbox::Inbox>) -> Value {
     let author = users.iter().find(|u| u.id == m.author_id);
     let attachments: Vec<String> = m
         .attachments
@@ -673,7 +758,7 @@ fn message(m: &Message, users: &[User]) -> Value {
         .map(|a| match (&a.kind, &a.transcript) {
             (AttachmentKind::Voice, Some(t)) if !t.is_empty() => format!("voice message: {t}"),
             (AttachmentKind::Voice, _) => "voice message, no transcript".to_owned(),
-            _ => a.name.clone(),
+            _ => crate::inbox::given(inbox, a),
         })
         .collect();
     let mut shown = json!({
@@ -683,7 +768,7 @@ fn message(m: &Message, users: &[User]) -> Value {
         "role": author.map(role),
         "time": time(m.created_at, false),
         "text": polybius_protocol::marks::replace(&m.body, |id| {
-            m.attachments.iter().find(|a| a.id == id).map(|a| format!("[attached: {}]", a.name))
+            m.attachments.iter().find(|a| a.id == id).map(|a| format!("[attached: {}]", crate::inbox::given(inbox, a)))
         }),
     });
     if !attachments.is_empty() {
@@ -728,13 +813,20 @@ fn listing() -> Value {
             "name": "read",
             "description": "Reads a conversation you are in, oldest first: your direct conversation with a party, or a \
                 channel you are in, or a thread in either. Only what the person you work for can see too; and the \
-                archived channels the admin lets you read.",
+                archived channels the admin lets you read. With `new`, what is new there since you last read it (your \
+                own messages included, and what you had read and was edited since): what a notice tells you of, with \
+                the arguments it gives. Without `new` or `before`, what is new if anything is, else the latest messages. \
+                Each message comes with its author, their role and the time, its files where you find them \
+                (`[attached: name, at path]`) and its voice messages' transcripts.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "from": { "type": "string", "description": format!("Where to read: {place}.") },
                     "thread": { "type": "integer", "description": "A thread's first message id, to read that thread." },
-                    "limit": { "type": "integer", "description": "How many messages, 50 if not given, at most 200." },
+                    "new": { "type": "boolean", "description": "true: only what is new there since you last read it; \
+                        false: the latest messages, read or not." },
+                    "limit": { "type": "integer", "description": "How many messages, 50 if not given, at most 200 (with \
+                        `new`, the newest of what is new)." },
                     "before": { "type": "integer", "description": "Only messages older than this message id, to page back." },
                 },
                 "required": ["from"],
@@ -889,12 +981,12 @@ fn call_through(socket: &str, params: &Value) -> (bool, String) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A workspace of its own: Ada (the admin), Bo and Cy (members), and the agent; #general (Ada, Bo, the agent),
     /// #design (Cy alone) and #team (Bo, Cy, the agent); a direct conversation between Bo and Cy.
-    pub(super) async fn workspace(name: &str) -> (AppState, PathBuf, Vec<User>) {
+    pub(crate) async fn workspace(name: &str) -> (AppState, PathBuf, Vec<User>) {
         let data = std::env::temp_dir().join(format!("polybius-tools-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
@@ -1221,6 +1313,95 @@ mod tests {
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
+    #[tokio::test]
+    async fn read_gives_what_is_new_once_with_its_files_in_place() {
+        use polybius_protocol::marks::mark;
+        let (state, data, users) = workspace("read-new").await;
+        let calls = Calls::default();
+        let (ada, agent) = (users[0].clone(), users[3].clone());
+        let (direct, _) = crate::chat::direct_between(&state, agent.id, ada.id).await.unwrap();
+        let place = (direct.id, None);
+        // Ada's picture (1) and voice message (2), stored.
+        state
+            .db
+            .conn()
+            .await
+            .execute_batch(
+                "INSERT INTO attachments (uploader_id, name, mime, size, kind, transcript, created_at)
+                 VALUES (1, 'plan.png', 'image/png', 3, 'image', NULL, 0),
+                        (1, 'voice.webm', 'audio/webm', 3, 'voice', 'Call me.', 0);",
+            )
+            .await
+            .unwrap();
+        std::fs::create_dir_all(&state.files).unwrap();
+        std::fs::write(crate::files::file_path(&state.files, 1), "png").unwrap();
+        let say = |body: String, attachments: Vec<Id>| NewMessage { body, thread_root: None, attachments, anchor: None };
+        let (hello, _) = crate::chat::post_anchored(&state, direct.id, &ada, say("Hello.".into(), vec![]), None).await.unwrap();
+        let look = say(format!("Look at {} please.", mark(1)), vec![1, 2]);
+        let (looked, _) = crate::chat::post_anchored(&state, direct.id, &ada, look, None).await.unwrap();
+        // Read in a piece of work there: what is new, oldest first, each file where it sits and where to find it.
+        let ada_asks = Caller { place: Some(place), ..caller(&users, 0) };
+        let read = |arguments: Value| {
+            let (state, caller) = (state.clone(), ada_asks.clone());
+            async move { call(&state, &caller, &Calls::default(), "read", &arguments).await }
+        };
+        let got = read(json!({ "from": "@ada", "new": true })).await.unwrap();
+        let inbox = crate::inbox::place_folder(&data, place).join(looked.id.to_string()).join("plan.png");
+        assert_eq!((got["new"].as_bool(), got["older"].as_bool()), (Some(true), Some(false)));
+        let messages = got["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["text"], "Hello.");
+        assert_eq!(messages[1]["text"], format!("Look at [attached: plan.png, at {}] please.", inbox.display()));
+        assert_eq!(messages[1]["attachments"], json!([format!("plan.png, at {}", inbox.display()), "voice message: Call me."]));
+        assert_eq!(std::fs::read_to_string(&inbox).unwrap(), "png");
+        // Its mark moved there (its read receipt): nothing is new any more.
+        let read_up_to = |state: AppState| async move {
+            crate::reads::last_read(&state.db, 4, direct.id, None).await.unwrap().map(|(at, _)| at)
+        };
+        assert_eq!(read_up_to(state.clone()).await, Some(looked.id));
+        let got = read(json!({ "from": "@ada", "new": true })).await.unwrap();
+        assert_eq!((got["messages"].as_array().unwrap().len(), got["older"].as_bool()), (0, Some(true)));
+        assert_eq!(got["note"], "Nothing is new there since you last read it.");
+        // Not told, it gives the latest messages then (read already).
+        let got = read(json!({ "from": "@ada" })).await.unwrap();
+        assert_eq!((got["new"].as_bool(), got["messages"].as_array().unwrap().len()), (Some(false), 2));
+        // A message that came while it wrote stays new, its own answer after it too; not told, it gives what is new.
+        let (third, _) = crate::chat::post_anchored(&state, direct.id, &ada, say("Third.".into(), vec![]), None).await.unwrap();
+        call(&state, &ada_asks, &calls, "post", &json!({ "to": "@ada", "text": "On it." })).await.unwrap();
+        assert_eq!(read_up_to(state.clone()).await, Some(looked.id));
+        let got = read(json!({ "from": "@ada" })).await.unwrap();
+        let texts: Vec<&str> = got["messages"].as_array().unwrap().iter().map(|m| m["text"].as_str().unwrap()).collect();
+        assert_eq!((got["new"].as_bool(), texts), (Some(true), vec!["Third.", "On it."]));
+        // What it had read and was edited since is new again, said so.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let edited = "UPDATE messages SET body = 'Hello again.', edited_at = ?1 WHERE id = ?2";
+        state.db.conn().await.execute(edited, (now(), hello.id)).await.unwrap();
+        let got = read(json!({ "from": "@ada", "new": true })).await.unwrap();
+        assert_eq!(got["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            (got["messages"][0]["text"].as_str(), got["messages"][0]["edited_since_you_read"].as_bool()),
+            (Some("Hello again."), Some(true))
+        );
+        assert!(read(json!({ "from": "@ada", "new": true })).await.unwrap()["messages"].as_array().unwrap().is_empty());
+        // Only the newest of many, and how many were left out is said.
+        for n in 0..3 {
+            crate::chat::post_anchored(&state, direct.id, &ada, say(format!("More {n}."), vec![]), None).await.unwrap();
+        }
+        let got = read(json!({ "from": "@ada", "new": true, "limit": 2 })).await.unwrap();
+        let texts: Vec<&str> = got["messages"].as_array().unwrap().iter().map(|m| m["text"].as_str().unwrap()).collect();
+        assert_eq!((texts, got["left_out"].as_i64()), (vec!["More 1.", "More 2."], Some(1)));
+        let first = got["messages"][0]["id"].as_i64().unwrap();
+        assert_eq!(got["note"], format!("1 older new message is not shown: page back with `before` {first}."));
+        assert!(third.id < first);
+        // `new` pages nothing back, and the rules of reading hold: Bo reads nothing of Ada's.
+        assert!(read(json!({ "from": "@ada", "new": true, "before": first })).await.unwrap_err().contains("one or the other"));
+        assert!(read(json!({ "from": "@ada", "new": "yes" })).await.is_err());
+        let refused = call(&state, &caller(&users, 1), &calls, "read", &json!({ "from": "@ada", "new": true })).await;
+        assert!(refused.unwrap_err().contains("Only Ada and the admin"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
     #[tokio::test]
     async fn an_answer_to_a_post_reads_it_first() {
         let (state, data, users) = workspace("answer").await;

@@ -749,6 +749,73 @@ pub async fn messages_before(
     Ok(messages)
 }
 
+/// The condition on `messages m` of a place: the conversation `?1`, outside threads when `?2` is 0, else the thread
+/// `?2` (its first message and its replies).
+const IN_PLACE: &str =
+    "m.channel_id = ?1 AND ((?2 = 0 AND m.thread_root IS NULL) OR (?2 <> 0 AND (m.id = ?2 OR m.thread_root = ?2)))";
+
+/// The messages of a place (outside threads, or a thread) that came after the message `after`, oldest first: the
+/// newest `limit` of them (never more than a page holds).
+pub async fn messages_after(
+    db: &Db,
+    channel_id: Id,
+    thread_root: Option<Id>,
+    after: Id,
+    limit: i64,
+) -> ApiResult<Vec<Message>> {
+    let limit = limit.clamp(1, MAX_PAGE);
+    let mut messages = {
+        let conn = db.conn().await;
+        let sql =
+            format!("SELECT {MESSAGE_COLUMNS} FROM messages m WHERE {IN_PLACE} AND m.id > ?3 ORDER BY m.id DESC LIMIT ?4");
+        let mut rows = conn.query(sql, (channel_id, thread_root.unwrap_or(0), after, limit)).await?;
+        let mut messages = Vec::new();
+        while let Some(row) = rows.next().await? {
+            messages.push(message_from(&row)?);
+        }
+        messages
+    };
+    messages.reverse();
+    complete(db, &mut messages).await?;
+    Ok(messages)
+}
+
+/// The messages of a place up to the message `up_to` that were edited after the time `since`, oldest first (a page at
+/// most).
+pub async fn edited_after(db: &Db, channel_id: Id, thread_root: Option<Id>, up_to: Id, since: i64) -> ApiResult<Vec<Message>> {
+    let mut messages = {
+        let conn = db.conn().await;
+        let sql = format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages m
+             WHERE {IN_PLACE} AND m.id <= ?3 AND m.edited_at > ?4 ORDER BY m.id LIMIT ?5"
+        );
+        let mut rows = conn.query(sql, (channel_id, thread_root.unwrap_or(0), up_to, since, MAX_PAGE)).await?;
+        let mut messages = Vec::new();
+        while let Some(row) = rows.next().await? {
+            messages.push(message_from(&row)?);
+        }
+        messages
+    };
+    complete(db, &mut messages).await?;
+    Ok(messages)
+}
+
+/// Who wrote each message of a place after the message `after`, oldest first: its id, its author, when, and whether
+/// it is a commit notice (Polybius's words, posted as from its commits' author).
+pub async fn senders_after(db: &Db, channel_id: Id, thread_root: Option<Id>, after: Id) -> ApiResult<Vec<(Id, Id, i64, bool)>> {
+    let conn = db.conn().await;
+    let sql = format!(
+        "SELECT m.id, m.author_id, m.created_at, m.push IS NOT NULL FROM messages m
+         WHERE {IN_PLACE} AND m.id > ?3 ORDER BY m.id"
+    );
+    let mut rows = conn.query(sql, (channel_id, thread_root.unwrap_or(0), after)).await?;
+    let mut senders = Vec::new();
+    while let Some(row) = rows.next().await? {
+        senders.push((row.get(0)?, row.get(1)?, row.get(2)?, row.get::<i64>(3)? != 0));
+    }
+    Ok(senders)
+}
+
 /// `POST /api/channels/{id}/messages`: posts a message, or a reply in a thread.
 pub async fn post_message(
     State(state): State<AppState>,
@@ -886,8 +953,8 @@ pub async fn post_anchored(
         None => None,
     };
     state.live.send(audience(&channel), Event::MessagePosted { message: message.clone(), root });
-    // Its writer has read the place up to it.
-    crate::reads::mark(state, me.id, &channel, thread_root, message.id).await;
+    // Its writer has read the place up to it (an agent, only if it had read what came before: see `reads::wrote`).
+    crate::reads::wrote(state, me, &channel, thread_root, message.id).await;
     // The draft it was written in is gone, for everyone: it is this message now.
     crate::drafts::posted(state, me.id, id, &[form.thread_root, thread_root], message.id).await;
     crate::push::notify(state, &channel, &message, me);

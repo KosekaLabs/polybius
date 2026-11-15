@@ -1,7 +1,8 @@
 //! Work in a place's resident session (`POLYBIUS_AGENT_RESIDENT=1`): one Claude Code process per place, kept between
 //! messages (see `crate::resident`). A message goes into the place's session if one is live there for the same person,
-//! or starts one (a session has the rights of whom it works for). The session's own task posts each answer as its turn
-//! ends and brings the changes in.
+//! or starts one (a session has the rights of whom it works for), as a notice of what is new there (see
+//! `crate::notices`): into the turn under way, if one runs, which reads it with its tools when it chooses. The
+//! session's own task posts each answer as its turn ends and brings the changes in.
 //!
 //! Sessions work side by side, each in copies of its own: a clone of every channel its person may change, made from
 //! the channel's main branch when it starts and removed when it closes, at the copies' usual place in its container;
@@ -25,7 +26,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::{
     Asked, CUT_SHORT, Copy, Done, Landing, Setup, TURN, ask_for, bring_in_as, bubblewrap, claude_program, contained, in_folder,
-    mcp, place_in_words, prepare, prepare_in, prompt, ready_folders, real_folders, reset, session_work, set_up_with,
+    mcp, notified, place_in_words, prepare, prepare_in, prompt, ready_folders, real_folders, reset, session_work, set_up_with,
     shared_as_it_is, targets,
 };
 use crate::{
@@ -45,6 +46,8 @@ type Slot = tokio::sync::SemaphorePermit<'static>;
 struct Handle {
     /// What its task is told: the jobs of the messages sent in, for it to carry.
     notes: mpsc::UnboundedSender<Note>,
+    /// It has its workspace tools: people's messages go in as notices, which it reads with them (see `notices`).
+    notices: bool,
     shared: Mutex<Shared>,
     /// Whether its task has finished (the session closed, its last changes in).
     done: watch::Receiver<bool>,
@@ -247,7 +250,6 @@ async fn send_in(
 ) -> Result<Option<Done>, String> {
     let asker =
         crate::auth::user_by_id(&state.db, message.author_id).await.map_err(|e| e.to_string())?.ok_or("the asker left")?;
-    let ask = ask_for(state, &asker, me, job.place(), again, again.then_some(message.created_at)).await;
     let stopped = |who: String| Ok(Some(Done::new(format!("{who} stopped this before I began."), Vec::new())));
     loop {
         if super::paused() {
@@ -257,7 +259,7 @@ async fn send_in(
                 who = job.stopped() => return stopped(who),
             }
         }
-        match send_once(state, agent, me, channel, message, &asker, &ask, job).await? {
+        match send_once(state, agent, me, channel, message, &asker, again, job).await? {
             Sent::In => return Ok(None),
             Sent::Paused => {}
             Sent::Stopped(who) => return stopped(who),
@@ -265,7 +267,7 @@ async fn send_in(
     }
 }
 
-/// One try at sending a message in (see `send_in`).
+/// One try at sending a message in (see `send_in`; `again`: a restart cut its work on it short).
 #[allow(clippy::too_many_arguments)]
 async fn send_once(
     state: &AppState,
@@ -274,7 +276,7 @@ async fn send_once(
     channel: &Channel,
     message: &Message,
     asker: &User,
-    ask: &str,
+    again: bool,
     job: &Job,
 ) -> Result<Sent, String> {
     let at = job.place();
@@ -282,14 +284,14 @@ async fn send_once(
     let _sending = lock.lock().await;
     let mut slot = None;
     if let Some(handle) = theirs(at, asker.id) {
-        let mut delivered = deliver(state, me, channel, message, ask, at, &handle, &mut slot).await;
+        let mut delivered = deliver(state, me, asker, channel, message, again, at, &handle, &mut slot).await;
         if matches!(delivered, Err(Undelivered::Idle)) {
             match take_slot(job).await {
                 Ok(taken) => slot = Some(taken),
                 Err(who) => return Ok(Sent::Stopped(who)),
             }
             job.started();
-            delivered = deliver(state, me, channel, message, ask, at, &handle, &mut slot).await;
+            delivered = deliver(state, me, asker, channel, message, again, at, &handle, &mut slot).await;
         }
         match delivered {
             Ok(()) => return Ok(Sent::In),
@@ -313,7 +315,7 @@ async fn send_once(
         }
         job.started();
     }
-    start(state, agent, me, channel, message, asker, ask, job, &mut slot).await
+    start(state, agent, me, channel, message, asker, again, job, &mut slot).await
 }
 
 /// Waits for a slot; answers who stopped the job, if someone did meanwhile.
@@ -328,16 +330,18 @@ async fn take_slot(job: &Job) -> Result<Slot, String> {
     }
 }
 
-/// Sends a message into a live session (`me`: the agent). Without a slot, only into a session that holds one; with it,
-/// the slot becomes the session's (and comes back if the message could not be sent). Nothing goes in while a restart
-/// holds its safe point.
+/// Sends a message into a live session (`me`: the agent; `asker`: whom it works for), as a notice when it has its
+/// tools: into the turn under way, if one runs. Without a slot, only into a session that holds one; with it, the slot
+/// becomes the session's (and comes back if the message could not be sent). Nothing goes in while a restart holds its
+/// safe point.
 #[allow(clippy::too_many_arguments)]
 async fn deliver(
     state: &AppState,
     me: &User,
+    asker: &User,
     channel: &Channel,
     message: &Message,
-    ask: &str,
+    again: bool,
     at: Place,
     handle: &Handle,
     slot: &mut Option<Slot>,
@@ -358,7 +362,8 @@ async fn deliver(
     };
     let sent = async {
         let session = crate::jobs::session(&state.db, at).await.ok_or("the place's session is not kept")?;
-        let (prompt, seen, seen_at) = read_in(state, me.id, channel, message, ask, at, Some(&session)).await?;
+        let (prompt, seen, seen_at) =
+            read_in(state, me, asker, channel, message, again, at, Some(&session), handle.notices).await?;
         resident::send(at, &prompt).await.map_err(|refused| match refused {
             Refused::Ending => "it is ending".to_owned(),
             refused => refused.to_string(),
@@ -384,31 +389,43 @@ async fn deliver(
     Ok(())
 }
 
-/// What a message brings its session: what was said since it last read the place (the files attached given in its
-/// inbox), and what to do (`ask`). Answers it with the newest message read, and when it was read. `reader`: the agent.
+/// What a message brings its session (`me`: the agent, working for `asker`; `again`: a restart cut its work on it
+/// short): with its tools (`notices`), a notice of what is new in the place, which it reads with them (see `notices`);
+/// without, what was said since it last read the place (the files attached given in its inbox). Then what to do.
+/// Answers it with the newest message it was told of or given, and when.
+#[allow(clippy::too_many_arguments)]
 async fn read_in(
     state: &AppState,
-    reader: Id,
+    me: &User,
+    asker: &User,
     channel: &Channel,
     message: &Message,
-    ask: &str,
+    again: bool,
     at: Place,
     session: Option<&crate::jobs::Session>,
+    notices: bool,
 ) -> Result<(String, Id, i64), String> {
+    // The time it is told or given what was said: given it, a message edited after it read it is read again next time.
+    let seen_at = crate::db::now();
+    let notice = match notices {
+        true => crate::notices::notice(state, me, channel, at, asker, message, session.is_some()).await,
+        false => None,
+    };
+    let ask = ask_for(state, asker, me, at, message, again, notice.is_some()).await;
+    if let Some(notice) = notice {
+        return Ok((notified(&notice, &ask), message.id, seen_at));
+    }
     // (The message asked about is always read, even if a request before it read it already.)
     let since = session.map(|s| s.seen.min(message.id - 1));
     let mut inbox = crate::inbox::Inbox::of_place(&state.data, at);
-    // The time it reads them: a message edited after it is read again next time.
-    let seen_at = crate::db::now();
-    let (conversation, seen) =
-        crate::agents::transcript_since(state, reader, channel, message, since, Some(&mut inbox)).await?;
+    let (conversation, seen) = crate::agents::transcript_since(state, me.id, channel, message, since, Some(&mut inbox)).await?;
     // What it read before and was edited since comes first.
     let edited = match (session, since) {
         (Some(session), Some(since)) => crate::agents::edited_since(state, channel, message, since, session.seen_at).await?,
         _ => String::new(),
     };
     inbox.fill(state).await?;
-    Ok((prompt(&place_in_words(channel), session.is_some(), &edited, &conversation, ask), seen, seen_at))
+    Ok((prompt(&place_in_words(channel), session.is_some(), &edited, &conversation, &ask), seen, seen_at))
 }
 
 /// A session's copies: its own clone of each channel `asker` may change (in `own`, made from the channel's main
@@ -433,9 +450,9 @@ async fn session_copies(state: &AppState, me: &User, asker: &User, own: &std::pa
     Ok(copies)
 }
 
-/// Starts a place's session, working for `asker`, with a slot, and sends it its first message (`ask`: what it is to do
-/// about it). The copies are made ready here, when a session starts, not with each message. None starts while a
-/// restart holds its safe point.
+/// Starts a place's session, working for `asker`, with a slot, and sends it its first message (`again`: a restart cut
+/// its work on it short). The copies are made ready here, when a session starts, not with each message. None starts
+/// while a restart holds its safe point.
 #[allow(clippy::too_many_arguments)]
 async fn start(
     state: &AppState,
@@ -444,7 +461,7 @@ async fn start(
     channel: &Channel,
     message: &Message,
     asker: &User,
-    ask: &str,
+    again: bool,
     job: &Job,
     slot: &mut Option<Slot>,
 ) -> Result<Sent, String> {
@@ -470,9 +487,10 @@ async fn start(
     crate::inbox::empty_place(&state.data, at)?;
     let inbox = crate::inbox::place_folder(&state.data, at);
     real_folders(&state.data, &inbox)?;
-    // The place's session goes on if it has one; a new one reads the whole conversation.
+    // The place's session goes on if it has one. With its tools, people's messages go in as notices.
     let session = crate::jobs::session(&state.db, at).await;
-    let (prompt, seen, seen_at) = read_in(state, me.id, channel, message, ask, at, session.as_ref()).await?;
+    let notices = tools.is_some();
+    let (prompt, seen, seen_at) = read_in(state, me, asker, channel, message, again, at, session.as_ref(), notices).await?;
     let (id, resuming) = match &session {
         Some(session) => (session.id.clone(), true),
         None => (crate::jobs::new_session_id(), false),
@@ -488,7 +506,8 @@ async fn start(
         &sessions,
         desk.as_ref(),
         tools.as_ref(),
-        Some(at),
+        at,
+        true,
     );
     command
         .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
@@ -511,7 +530,7 @@ async fn start(
     let (finished, done) = watch::channel(false);
     let asks = VecDeque::from([Ask::Request { message: message.id, anchor: message.anchor.clone() }]);
     let shared = Shared { slot: None, pending: 1, running: false, background: false, asks, taken: 0 };
-    let handle = Arc::new(Handle { notes, shared: Mutex::new(shared), done });
+    let handle = Arc::new(Handle { notes, notices, shared: Mutex::new(shared), done });
     resident::spawn(at, asker.id, command, state.data.clone(), events).map_err(|e| format!("I could not be started: {e}"))?;
     handle.shared().slot = slot.take();
     handles().insert(at, handle.clone());
@@ -1153,5 +1172,59 @@ mod tests {
         shared.taken = 1;
         assert_eq!(shared.answer_all(), Answered { anchor: None, requests: vec![4, 5], last_call: false });
         assert_eq!(shared.taken, 0);
+    }
+
+    #[tokio::test]
+    async fn a_message_goes_into_a_running_turn_as_a_notice() {
+        use crate::resident::tests::{QUICK, data, fake_claude, folder, next};
+        let (state, root, users) = crate::agent_tools::tests::workspace("session-notice").await;
+        let (ada, agent) = (&users[0], &users[3]);
+        let (direct, _) = crate::chat::direct_between(&state, agent.id, ada.id).await.unwrap();
+        let say = |body: &str| polybius_protocol::NewMessage {
+            body: body.into(),
+            thread_root: None,
+            attachments: Vec::new(),
+            anchor: None,
+        };
+        crate::chat::post_anchored(&state, direct.id, ada, say("First, the logo."), None).await.unwrap();
+        let (second, _) = crate::chat::post_anchored(&state, direct.id, ada, say("Then the font."), None).await.unwrap();
+        let at = (direct.id, None);
+        let session = crate::jobs::Session { id: "s".into(), seen: 0, seen_at: 0 };
+        // What goes in: a notice of both messages, not what they say, and what to do; the agent has read nothing yet.
+        let (sent, seen, _) = read_in(&state, agent, ada, &direct, &second, false, at, Some(&session), true).await.unwrap();
+        assert!(sent.starts_with("Ada wrote to you in your direct conversation (2 new messages, the last at "), "{sent}");
+        assert!(sent.contains("{\"from\": \"\u{FF20}ada\", \"new\": true}"), "{sent}");
+        assert!(sent.contains(&format!("Do what Ada asks in message {}, then answer it.", second.id)), "{sent}");
+        assert!(!sent.contains("logo") && !sent.contains("font"), "{sent}");
+        assert_eq!(seen, second.id);
+        assert!(crate::reads::last_read(&state.db, agent.id, direct.id, None).await.unwrap().is_none());
+        // Sent while a turn runs, it is taken into that turn, which answers once for all.
+        let place = (9401, None);
+        let (sender, mut events) = mpsc::unbounded_channel();
+        resident::spawn_with(place, ada.id, fake_claude("notice"), data(), sender, QUICK).unwrap();
+        resident::send(place, "slow down").await.unwrap();
+        while !matches!(next(&mut events).await, Happening::Step(_)) {}
+        resident::send(place, &sent).await.unwrap();
+        let mut answers = Vec::new();
+        while answers.is_empty() {
+            match next(&mut events).await {
+                Happening::Result { text, .. } => answers.push(text),
+                Happening::Closed { why } => panic!("it closed ({why:?})"),
+                _ => {}
+            }
+        }
+        assert_eq!(answers, ["Slept."]);
+        resident::close(place).await;
+        let _ = std::fs::remove_dir_all(folder("notice"));
+        // Without its tools, it is given what was said instead, and has read it then.
+        let (given, ..) = read_in(&state, agent, ada, &direct, &second, false, at, None, false).await.unwrap();
+        assert!(given.contains("First, the logo.") && given.contains("Then the font."), "{given}");
+        assert!(given.contains("Do what the last message, Ada's, asks"), "{given}");
+        assert_eq!(
+            crate::reads::last_read(&state.db, agent.id, direct.id, None).await.unwrap().map(|(m, _)| m),
+            Some(second.id)
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
