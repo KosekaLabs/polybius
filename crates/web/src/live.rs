@@ -4,7 +4,8 @@
 //! it cannot open because the session ended, the person is taken back to the sign-in screen. The connection also tells
 //! the server whether the page is in front of its person, so notifications reach only those who would not see the
 //! message otherwise, when its person uses the page (at most every half a minute), for whether they are online or away,
-//! what they start or stop doing in a conversation (`activity.rs`), and what they write (`drafts.rs`).
+//! what they start or stop doing in a conversation (`activity.rs`), and what they write (`drafts.rs`). As it opens, it
+//! says whether the page is on a phone or a computer, for the devices others see a person on.
 
 use std::cell::RefCell;
 
@@ -12,7 +13,7 @@ use futures_channel::mpsc::{UnboundedSender, unbounded};
 use futures_util::{SinkExt, StreamExt, stream};
 use gloo_net::websocket::{Message, State, WebSocketError, futures::WebSocket};
 use gloo_timers::future::TimeoutFuture;
-use polybius_protocol::Event;
+use polybius_protocol::{Device, Event};
 use wasm_bindgen::{JsCast, closure::Closure};
 use wasm_bindgen_futures::spawn_local;
 
@@ -92,10 +93,25 @@ enum Input {
     Closed,
 }
 
+/// The kind of device the page is on: a phone when the browser says it is a mobile one, or else when its main pointer is
+/// a finger that cannot hover (so a tablet counts as a phone); a computer otherwise.
+fn device() -> Device {
+    let Some(window) = web_sys::window() else { return Device::Computer };
+    let mobile = js_sys::Reflect::get(&window.navigator(), &"userAgentData".into())
+        .ok()
+        .filter(wasm_bindgen::JsValue::is_object)
+        .and_then(|data| js_sys::Reflect::get(&data, &"mobile".into()).ok())
+        .and_then(|mobile| mobile.as_bool())
+        .unwrap_or(false);
+    let touch =
+        || window.match_media("(pointer: coarse) and (hover: none)").ok().flatten().is_some_and(|query| query.matches());
+    if mobile || touch() { Device::Phone } else { Device::Computer }
+}
+
 fn live_url() -> Option<String> {
     let location = web_sys::window()?.location();
     let scheme = if location.protocol().ok()? == "https:" { "wss" } else { "ws" };
-    Some(format!("{scheme}://{}/api/live", location.host().ok()?))
+    Some(format!("{scheme}://{}/api/live?device={}", location.host().ok()?, device().as_str()))
 }
 
 /// Whether the socket opened within five seconds.
