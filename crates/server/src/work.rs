@@ -626,9 +626,10 @@ fn instructions(
         .map(|c| {
             let rights = if c.writable { "" } else { ", read only for this request" };
             format!(
-                "- #{}: {} (its repository {}/repositories/{}.git){rights}",
+                "- #{}: {}, on its main branch {} (its repository {}/repositories/{}.git){rights}",
                 c.channel.name,
                 c.shown.display(),
+                c.main,
                 data.display(),
                 c.channel.id
             )
@@ -645,16 +646,17 @@ fn instructions(
         None => String::new(),
     };
     let commit = format!(
-        "When you change something, commit it in its copy, on dev, with a clear message in the Conventional Commits style \
-         ending with the line `Asked-by: {asker_name}`; leave nothing uncommitted that should not go in, stay on dev, and \
-         build on what is there (never rewrite its history). {authored}You never push: when you finish, Polybius brings \
-         your commits into the channels' repositories and tells each channel."
+        "When you change something, commit it in its copy, on its main branch, with a clear message that follows the \
+         repository's own conventions, as its {INSTRUCTIONS} says, ending with the line `Asked-by: {asker_name}` \
+         (Polybius reads it); leave nothing uncommitted that should not go in, stay on its main branch, and build on \
+         what is there (never rewrite its history). {authored}You never push: when you finish, Polybius brings your \
+         commits into the channels' repositories and tells each channel."
     );
     // What the admin's permission mode lets it do (Claude Code holds it to that; this says so beforehand), and how it
     // asks for the rest, when it can ask.
     let uncommitted = format!(
-        "stay on dev, and leave your changes uncommitted, for Polybius commits them for you when you finish, brings them \
-         into the channels' repositories and tells each channel (with `Asked-by: {asker_name}`)"
+        "stay on each copy's main branch, and leave your changes uncommitted, for Polybius commits them for you when \
+         you finish, brings them into the channels' repositories and tells each channel (with `Asked-by: {asker_name}`)"
     );
     let doing = match (permissions, asking) {
         ("plan", Some(_)) => format!(
@@ -680,10 +682,8 @@ fn instructions(
             .to_owned(),
         ("accept-edits", _) => format!(
             "You may read and change files in the copies, but commands are refused (git, builds, tests, scripts), apart \
-             from simple ones on files, as the workspace's admin set it: change the files, stay on dev, and leave your \
-             changes uncommitted, for Polybius commits them for you when you finish, brings them into the channels' \
-             repositories and tells each channel (with `Asked-by: {asker_name}`). Say what you could not check for want \
-             of running it."
+             from simple ones on files, as the workspace's admin set it: change the files, {uncommitted}. Say what you \
+             could not check for want of running it."
         ),
         ("auto", _) => format!(
             "Work in the copies: read and change files, run commands, build and test. Claude Code's own check refuses what \
@@ -710,8 +710,7 @@ fn instructions(
          You live at the workspace's root ({root}). Its {instructions} holds the workspace's rules for agents, above \
          every project's own; each repository may have its own {instructions} too. The workspace's {instructions} is \
          read only for you: to change it, write the whole new version to {proposal}; the admin is asked to approve it \
-         when your work ends. Your copies of the channels' \
-         repositories, each on its main branch (dev: the team follows Phased Versioning, so there is no main or master), \
+         when your work ends. Your copies of the channels' repositories, each on its own main branch (named below), \
          with each repository itself, all its branches and history, to read:\n\
          {listed}\n\
          {doing} Use subagents for the work when it is large or splits well; never a swarm.\n\n\
@@ -2017,7 +2016,7 @@ async fn land(
             } else {
                 format!("Both sides added to {}: every entry is kept, {main}'s first.\n\n", logs.join(", "))
             };
-            let message = format!("merge: {what} with {main}\n\n{kept}Asked-by: {asked_by}\n");
+            let message = format!("Merge {what} into {main}\n\n{kept}Asked-by: {asked_by}\n");
             // By whoever the work was for, the agent the committer.
             let by = identity.making(copy.author.as_ref().unwrap_or(identity));
             let made = state
@@ -2092,8 +2091,8 @@ async fn side_branch(
     Err(format!("git update-ref failed: {}", refused.trim()))
 }
 
-/// What the agent's commits from `now` to `tip` are, in a few words, for a merge's message: the newest one's subject
-/// without its type (`feat: `), and how many more there are.
+/// What the agent's commits from `now` to `tip` are, in a few words, for a merge's message: the newest one's subject,
+/// quoted, and how many more there are.
 async fn what_merged(state: &AppState, repo: &FsPath, now: &str, tip: &str, me: &User) -> String {
     let range = format!("{now}..{tip}");
     let subjects: Vec<String> = match state.git.run(repo, &["log", "--no-merges", "--format=%s", &range], None, 1 << 20).await {
@@ -2106,20 +2105,9 @@ async fn what_merged(state: &AppState, repo: &FsPath, now: &str, tip: &str, me: 
 /// The commits merged, newest first by their subjects, in a few words (`agent`: whose work it is, for none).
 fn merged_in_words(subjects: &[String], agent: &str) -> String {
     let Some(newest) = subjects.first() else { return format!("{agent}'s work") };
-    // A Conventional Commits subject, `type(scope)!: what`, says what after its type.
-    let what = match newest.split_once(": ") {
-        Some((kind, what))
-            if !kind.is_empty()
-                && kind.len() <= 40
-                && !what.trim().is_empty()
-                && kind.chars().all(|c| c.is_ascii_alphanumeric() || "()!-_/.,".contains(c)) =>
-        {
-            what.trim()
-        }
-        _ => newest.as_str(),
-    };
+    let what = format!("\"{newest}\"");
     match subjects.len() - 1 {
-        0 => what.to_owned(),
+        0 => what,
         1 => format!("{what} (and 1 more commit)"),
         more => format!("{what} (and {more} more commits)"),
     }
@@ -2306,7 +2294,7 @@ pub(crate) mod tests {
         assert_eq!(git_in(&repo, &["--git-dir", &repo.to_string_lossy(), "rev-parse", &format!("{merge}^1")]), now);
         assert_eq!(git_in(&repo, &["--git-dir", &repo.to_string_lossy(), "rev-parse", &format!("{merge}^2")]), tip);
         let message = message_of(&repo, &merge);
-        assert_eq!(message, "merge: the answer is one with dev\n\nAsked-by: Amon");
+        assert_eq!(message, "Merge \"fix(server): the answer is one\" into dev\n\nAsked-by: Amon");
         assert_eq!(file_at(&repo, "dev:b.md"), "b, better");
         assert_eq!(file_at(&repo, "dev:a.rs"), "fn a() { 1 }");
 
@@ -2337,8 +2325,8 @@ pub(crate) mod tests {
         let message = message_of(&repo, "dev");
         assert_eq!(
             message,
-            "merge: b by the agent (and 1 more commit) with dev\n\nBoth sides added to Log.md, notes/DevLog.md: every \
-             entry is kept, dev's first.\n\nAsked-by: Amon"
+            "Merge \"docs: b by the agent\" (and 1 more commit) into dev\n\nBoth sides added to Log.md, \
+             notes/DevLog.md: every entry is kept, dev's first.\n\nAsked-by: Amon"
         );
         // Nothing was set aside.
         assert!(unmerged::sweep(&state, None).await.is_empty());
@@ -2455,12 +2443,65 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
+    #[tokio::test]
+    async fn the_agent_is_told_each_copys_own_main_branch() {
+        let (state, data) = landing_workspace("told").await;
+        let (channel, ..) = channel_with(&state, "engine", &[("a.md", "a\n")]).await;
+        let asker = crate::auth::user_by_id(&state.db, 1).await.unwrap().unwrap();
+        let me = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
+        let shown = super::folder(&data).join("work").join("engine");
+        let copy = Copy {
+            channel,
+            path: shown.clone(),
+            shown,
+            main: "trunk".into(),
+            base: String::new(),
+            writable: true,
+            author: None,
+            place: None,
+        };
+        let agent = Agent {
+            backend: Backend::ClaudeCode { bin: "claude".into(), model: None, effort: None },
+            username: "claude".into(),
+            name: "Claude".into(),
+        };
+        let own = Identity::of(&me, "https://host.example");
+        let told = |mode: &str| {
+            instructions(
+                &agent,
+                "the channel #engine",
+                &asker,
+                &own,
+                None,
+                std::slice::from_ref(&copy),
+                &data,
+                "",
+                mode,
+                None,
+                None,
+            )
+        };
+        let bypass = told("bypass");
+        assert!(bypass.contains("engine, on its main branch trunk (its repository"), "{bypass}");
+        assert!(bypass.contains("on its main branch, with a clear message that follows the repository's own conventions"));
+        assert!(bypass.contains("stay on its main branch") && bypass.contains("`Asked-by: Amon`"), "{bypass}");
+        assert!(told("accept-edits").contains("stay on each copy's main branch"));
+        for mode in ["bypass", "accept-edits", "auto", "plan"] {
+            let words = told(mode);
+            for gone in ["Phased Versioning", "Conventional Commits", "on dev", "no main or master"] {
+                assert!(!words.contains(gone), "{mode}: {gone}");
+            }
+        }
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
     #[test]
     fn a_merge_is_named_for_what_it_brings() {
         let subjects = |s: &[&str]| s.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-        assert_eq!(merged_in_words(&subjects(&["feat(web)!: a new sidebar"]), "Claude"), "a new sidebar");
-        assert_eq!(merged_in_words(&subjects(&["Fix the thing"]), "Claude"), "Fix the thing");
-        assert_eq!(merged_in_words(&subjects(&["docs: x", "fix: y", "fix: z"]), "Claude"), "x (and 2 more commits)");
+        assert_eq!(merged_in_words(&subjects(&["feat(web)!: a new sidebar"]), "Claude"), "\"feat(web)!: a new sidebar\"");
+        assert_eq!(merged_in_words(&subjects(&["Fix the thing"]), "Claude"), "\"Fix the thing\"");
+        assert_eq!(merged_in_words(&subjects(&["docs: x", "fix: y", "fix: z"]), "Claude"), "\"docs: x\" (and 2 more commits)");
         assert_eq!(merged_in_words(&[], "Claude"), "Claude's work");
     }
 
