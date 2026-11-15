@@ -890,9 +890,11 @@ async fn restart_with(
     }
     set_step("Restarting");
     crate::folders::flush_all_drafts(state).await;
-    crate::drafts::flush(state).await;
     let writes = state.writes.lock().await;
     let conn = state.db.conn().await;
+    // The messages being written are kept as they are now, the database held from here on: none changed before is
+    // left unwritten.
+    crate::drafts::flush_on(state, &conn).await;
     let _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)", ()).await;
     tracing::info!("Restarting into the version now in place");
     let error = exec();
@@ -1509,10 +1511,15 @@ pub(crate) mod tests {
         let mut told = Vec::new();
         let mut at_restart = None;
         let mut installed = None;
+        let writing = polybius_protocol::DraftUpdate { channel_id: 5, body: "Half a thought".into(), ..Default::default() };
         let problem = restart_with(
             &state,
             &wait,
-            |stage| told.push((stage, in_place(), served_in(&web))),
+            |stage| {
+                // Someone writes while it waits.
+                state.live.drafts(|d| d.update(1, 1, writing.clone(), Vec::new(), &[1, 2], now()));
+                told.push((stage, in_place(), served_in(&web)));
+            },
             || {
                 installed = Some(staged.swap_in().map_err(|e| e.to_string())?);
                 Ok(())
@@ -1539,6 +1546,13 @@ pub(crate) mod tests {
         }
         assert_eq!(files, ("new binary".to_owned(), "new page".to_owned()));
         assert_eq!(served, commit);
+        // What was written while it waited is kept, for the server it restarts into.
+        let kept: String = {
+            let conn = state.db.conn().await;
+            let mut rows = conn.query("SELECT body FROM drafts WHERE user_id = 1 AND channel_id = 5", ()).await.unwrap();
+            rows.next().await.unwrap().unwrap().get(0).unwrap()
+        };
+        assert_eq!(kept, "Half a thought");
         // The restart failed: the agent works again, and what ran comes back.
         assert!(!crate::work::paused());
         installed.unwrap().undo();

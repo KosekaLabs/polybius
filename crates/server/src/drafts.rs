@@ -384,12 +384,8 @@ pub async fn shares(db: &Db, user: Id) -> bool {
     }
 }
 
-/// Writes the drafts changed since they were last written.
-pub async fn write(db: &Db, changes: Vec<(Key, Option<Stored>)>) {
-    if changes.is_empty() {
-        return;
-    }
-    let conn = db.conn().await;
+/// Writes drafts changed, on the database's connection `conn`.
+async fn write_on(conn: &turso::Connection, changes: Vec<(Key, Option<Stored>)>) {
     for ((user, channel, thread), stored) in changes {
         let thread = thread.unwrap_or(0);
         let written = match stored {
@@ -469,10 +465,18 @@ pub async fn read(db: &Db) -> (Vec<Restored>, Vec<Id>) {
     (drafts, private)
 }
 
-/// Writes the drafts changed since they were last written, now (before the server stops or restarts).
+/// Writes the drafts changed since they were last written, now (every second, and before the server stops).
 pub async fn flush(state: &AppState) {
+    let conn = state.db.conn().await;
+    flush_on(state, &conn).await;
+}
+
+/// `flush`, on the database's connection `conn`, which the caller holds: a restart holds it from here until the process
+/// is replaced, so nothing changed before is left unwritten. (The changes are taken only once the connection is held,
+/// so none taken waits for it while a restart holds it, and is lost.)
+pub async fn flush_on(state: &AppState, conn: &turso::Connection) {
     let changes = state.live.drafts(Drafts::unwritten);
-    write(&state.db, changes).await;
+    write_on(conn, changes).await;
 }
 
 /// Starts keeping the drafts: those stored are read first, then every second those changed are written.
@@ -485,8 +489,7 @@ pub async fn start(state: &AppState) {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            let changes = state.live.drafts(Drafts::unwritten);
-            write(&state.db, changes).await;
+            flush(&state).await;
         }
     });
 }
@@ -707,6 +710,37 @@ mod tests {
         assert_eq!(audience(&restored.end((ADA, HERE, None), None)), vec![vec![BO, CY]]);
     }
 
+    #[test]
+    fn a_restart_keeps_words_and_files_not_recording() {
+        let mut drafts = Drafts::default();
+        // Ada records a voice message under her words and a file; Bo only records.
+        drafts.update(ADA, 1, DraftUpdate { recording: true, ..update("Listen \u{FFFC}") }, vec![file(5)], &members(), 100);
+        drafts.update(BO, 2, DraftUpdate { recording: true, ..update("") }, Vec::new(), &members(), 100);
+        // A restart: what was stored is read back, as `read` gives it.
+        let stored: Vec<Restored> = drafts
+            .unwritten()
+            .into_iter()
+            .filter_map(|(key, stored)| {
+                let (body, ids, started_at, updated_at) = stored?;
+                Some((key, body, ids.into_iter().map(file).collect(), started_at, updated_at, members()))
+            })
+            .collect();
+        let mut again = Drafts::default();
+        again.restore(stored, Vec::new());
+        // The recording belonged to a connection gone with the server: no one records, and a draft that was only a
+        // recording is gone.
+        let seen = again.seen_by(CY, &HashSet::from([HERE]));
+        assert_eq!(seen.len(), 1);
+        assert_eq!((seen[0].user_id, seen[0].recording, seen[0].attachments.clone()), (ADA, false, vec![file(5)]));
+        // A new connection given the old one's number stops nothing.
+        assert!(again.disconnected(ADA, 1, 150).is_empty());
+        // Her client comes back with what she wrote meanwhile: it wins over what was stored, its file kept.
+        let outcome = again.update(ADA, 1, update("Listen to this \u{FFFC}"), vec![file(5)], &members(), 200);
+        assert_eq!(outcome.typing, Some(true));
+        let draft = again.draft((ADA, HERE, None)).unwrap();
+        assert_eq!((draft.body.as_str(), draft.started_at, draft.attachments), ("Listen to this \u{FFFC}", 100, vec![file(5)]));
+    }
+
     /// A workspace of its own: Ada and Bo in #general (1), Cy alone in #design (2).
     async fn workspace(name: &str) -> (AppState, std::path::PathBuf) {
         let data = std::env::temp_dir().join(format!("polybius-drafts-{}-{name}", std::process::id()));
@@ -766,7 +800,7 @@ mod tests {
         assert!(heard.drain().is_empty());
 
         // Kept in the database, and read back as it was.
-        write(&state.db, state.live.drafts(Drafts::unwritten)).await;
+        flush(&state).await;
         let (stored, private) = read(&state.db).await;
         assert_eq!(stored.len(), 1);
         assert_eq!((stored[0].0, stored[0].1.as_str(), stored[0].2.len()), ((1, 1, None), "Plan \u{FFFC}", 1));
@@ -780,7 +814,7 @@ mod tests {
         assert!(events.iter().any(|(who, e)| who.as_deref() == Some(&[2][..])
             && *e == Event::DraftEnded { user_id: 1, channel_id: 1, thread_root: None, posted: Some(message.id) }));
         assert!(state.live.drafts(|d| d.seen_by(1, &HashSet::new())).is_empty());
-        write(&state.db, state.live.drafts(Drafts::unwritten)).await;
+        flush(&state).await;
         assert!(read(&state.db).await.0.is_empty());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
@@ -802,7 +836,7 @@ mod tests {
         share(&state, 2, false).await.unwrap();
         assert!(!shares(&state.db, 2).await);
         assert!(heard.drain().iter().any(|(who, e)| who.as_deref() == Some(&[1][..]) && matches!(e, Event::DraftEnded { .. })));
-        write(&state.db, state.live.drafts(Drafts::unwritten)).await;
+        flush(&state).await;
         // A restart: the draft comes back, and stays Bo's alone.
         let mut again = Drafts::default();
         let (stored, private) = read(&state.db).await;
