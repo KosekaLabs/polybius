@@ -22,7 +22,7 @@ use crate::{
     auth::{CurrentUser, MAX_PASSWORD, clean_username, hash_password, user_by_id, user_where, verify_password},
     db::now,
     error::{ApiError, ApiResult, to_completion},
-    files::{SANDBOX, store_body, temporary_name},
+    files::{SANDBOX, TempFile, store_body, temporary_name},
 };
 
 /// The largest profile picture accepted (the app shrinks one before sending it; this is for other clients).
@@ -240,16 +240,36 @@ fn avatar_path(state: &AppState, id: Id) -> std::path::PathBuf {
     state.avatars.join(id.to_string())
 }
 
-/// Sets `id`'s profile picture from a request's body (a PNG, JPEG, GIF or WebP image), and tells everyone.
-pub async fn put_avatar(state: AppState, id: Id, body: Body) -> ApiResult<Json<User>> {
+/// A picture sent in a request's body, kept aside in the pictures' folder until it is put in its place: a PNG, JPEG, GIF
+/// or WebP image, not empty. `what` names it in the problem (`A profile picture`).
+pub async fn received_picture(state: &AppState, body: Body, what: &str) -> ApiResult<TempFile> {
     let (size, temporary) = store_body(body, &state.avatars.join(temporary_name("avatar")), MAX_AVATAR).await?;
     if size == 0 {
         return Err(ApiError::BadRequest("The picture is empty.".into()));
     }
     let head = head_of(temporary.path()).await.unwrap_or_default();
     if sniff_image(&head).is_none() {
-        return Err(ApiError::BadRequest("A profile picture is a PNG, JPEG, GIF or WebP image.".into()));
+        return Err(ApiError::BadRequest(format!("{what} is a PNG, JPEG, GIF or WebP image.")));
     }
+    Ok(temporary)
+}
+
+/// A picture kept on disk, answered with its type and cached for good (its address carries its version).
+pub async fn picture_response(path: &std::path::Path, not_found: impl Fn() -> ApiError) -> ApiResult<Response> {
+    let bytes = tokio::fs::read(path).await.map_err(|_| not_found())?;
+    let kind = sniff_image(&bytes).ok_or_else(&not_found)?;
+    let headers = [
+        (header::CONTENT_TYPE, HeaderValue::from_static(kind)),
+        (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+        (header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(SANDBOX)),
+        (header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=31536000, immutable")),
+    ];
+    Ok((headers, bytes).into_response())
+}
+
+/// Sets `id`'s profile picture from a request's body (a PNG, JPEG, GIF or WebP image), and tells everyone.
+pub async fn put_avatar(state: AppState, id: Id, body: Body) -> ApiResult<Json<User>> {
+    let temporary = received_picture(&state, body, "A profile picture").await?;
     to_completion(async move {
         let _gate = state.writes.lock().await;
         temporary.persist(&avatar_path(&state, id)).await.map_err(|e| {
@@ -288,15 +308,7 @@ pub async fn remove_avatar(State(state): State<AppState>, CurrentUser(me): Curre
 pub async fn avatar(State(state): State<AppState>, CurrentUser(_): CurrentUser, Path(id): Path<Id>) -> ApiResult<Response> {
     let not_found = || ApiError::NotFound("This person has no profile picture.".into());
     user_by_id(&state.db, id).await?.and_then(|u| u.avatar).ok_or_else(not_found)?;
-    let bytes = tokio::fs::read(avatar_path(&state, id)).await.map_err(|_| not_found())?;
-    let kind = sniff_image(&bytes).ok_or_else(not_found)?;
-    let headers = [
-        (header::CONTENT_TYPE, HeaderValue::from_static(kind)),
-        (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
-        (header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(SANDBOX)),
-        (header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=31536000, immutable")),
-    ];
-    Ok((headers, bytes).into_response())
+    picture_response(&avatar_path(&state, id), not_found).await
 }
 
 #[cfg(test)]

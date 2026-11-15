@@ -1,16 +1,21 @@
-//! The space everyone here belongs to: its name, which an admin sets, and its first channel. Polybius ships its own
-//! fonts (Geist, and Geist Mono for code); a workspace no longer uploads any. A workspace that did keeps its `fonts`
-//! table, its `space_font` setting and the files in its data folder's `fonts/`, all unused.
+//! The space everyone here belongs to: its name and its icon, which the admin sets, and its first channel. Its icon is
+//! kept beside the profile pictures (`avatars/workspace` in the data folder), its version in the `space_icon` setting;
+//! without one, the app shows Polybius's own. Polybius ships its own fonts (Geist, and Geist Mono for code); a
+//! workspace no longer uploads any. A workspace that did keeps its `fonts` table, its `space_font` setting and the
+//! files in its data folder's `fonts/`, all unused.
 
-use axum::{Json, extract::State};
+use axum::{Json, body::Body, extract::State, response::Response};
 use polybius_protocol::{EditSpace, Event, Id, Space};
 
 use crate::{
     AppState,
     auth::CurrentUser,
-    db::{Db, set_setting, setting},
+    db::{Db, now, set_setting, setting},
     error::{ApiError, ApiResult, to_completion},
 };
+
+/// The setting that holds the version of the workspace's icon.
+const ICON_SETTING: &str = "space_icon";
 
 /// The workspace's name until an admin sets one, unless `POLYBIUS_WORKSPACE_NAME` (or, as it was first called,
 /// `POLYBIUS_SPACE_NAME`) says otherwise.
@@ -36,7 +41,8 @@ pub async fn space(db: &Db) -> ApiResult<Space> {
             .unwrap_or_else(|| DEFAULT_NAME.to_owned()),
     };
     let home_channel = setting(db, crate::auth::HOME_CHANNEL).await?.and_then(|v| v.parse::<Id>().ok());
-    Ok(Space { name, home_channel })
+    let icon = setting(db, ICON_SETTING).await?.and_then(|v| v.parse::<i64>().ok());
+    Ok(Space { name, home_channel, icon })
 }
 
 /// Tells everyone the space changed, and returns it.
@@ -66,9 +72,91 @@ pub async fn edit(
     .await
 }
 
+/// Where the workspace's icon lives.
+fn icon_path(state: &AppState) -> std::path::PathBuf {
+    state.avatars.join("workspace")
+}
+
+/// Only the admin changes the workspace.
+fn admin_only(me: &polybius_protocol::User) -> ApiResult<()> {
+    if me.is_admin { Ok(()) } else { Err(ApiError::Forbidden("Only the admin can change the workspace.".into())) }
+}
+
+/// `PUT /api/space/icon`: the admin sets the workspace's icon (the body: a PNG, JPEG, GIF or WebP image, made square
+/// by the app).
+pub async fn set_icon(State(state): State<AppState>, CurrentUser(me): CurrentUser, body: Body) -> ApiResult<Json<Space>> {
+    admin_only(&me)?;
+    let temporary = crate::profile::received_picture(&state, body, "A workspace's icon").await?;
+    to_completion(async move {
+        let _gate = state.writes.lock().await;
+        temporary.persist(&icon_path(&state)).await.map_err(|e| {
+            tracing::error!("Could not keep the workspace's icon: {e}");
+            ApiError::Internal
+        })?;
+        set_setting(&state.db, ICON_SETTING, Some(&now().to_string())).await?;
+        Ok(Json(updated(&state).await?))
+    })
+    .await
+}
+
+/// `DELETE /api/space/icon`: the admin removes the workspace's icon (Polybius's own shows again).
+pub async fn remove_icon(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Space>> {
+    admin_only(&me)?;
+    to_completion(async move {
+        let _gate = state.writes.lock().await;
+        set_setting(&state.db, ICON_SETTING, None).await?;
+        let _ = tokio::fs::remove_file(icon_path(&state)).await;
+        Ok(Json(updated(&state).await?))
+    })
+    .await
+}
+
+/// `GET /api/space/icon?v=`: the workspace's icon, for anyone signed in.
+pub async fn icon(State(state): State<AppState>, CurrentUser(_): CurrentUser) -> ApiResult<Response> {
+    let not_found = || ApiError::NotFound("The workspace has no icon of its own.".into());
+    space(&state.db).await?.icon.ok_or_else(not_found)?;
+    crate::profile::picture_response(&icon_path(&state), not_found).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The first bytes of a PNG: enough to be taken for one.
+    fn picture() -> Body {
+        Body::from(vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13])
+    }
+
+    #[tokio::test]
+    async fn only_the_admin_sets_the_workspaces_icon() {
+        let (state, data, users) = crate::deploy::tests::people("space-icon").await;
+        let (ada, bo, claude) = (&users[0], &users[1], &users[3]);
+        assert_eq!(space(&state.db).await.unwrap().icon, None);
+        // A member or an agent may not.
+        for who in [bo, claude] {
+            let refused = set_icon(State(state.clone()), CurrentUser(who.clone()), picture()).await;
+            assert!(matches!(refused, Err(ApiError::Forbidden(_))), "{}", who.username);
+        }
+        assert_eq!(space(&state.db).await.unwrap().icon, None);
+        assert!(!icon_path(&state).exists());
+        // Nor what is not a picture, from the admin.
+        let text = set_icon(State(state.clone()), CurrentUser(ada.clone()), Body::from("<svg/>")).await;
+        assert!(matches!(text, Err(ApiError::BadRequest(_))));
+        // The admin may, and everyone sees it.
+        let set = set_icon(State(state.clone()), CurrentUser(ada.clone()), picture()).await.unwrap().0;
+        assert!(set.icon.is_some());
+        assert!(icon(State(state.clone()), CurrentUser(bo.clone())).await.is_ok());
+        // Only the admin removes it.
+        let refused = remove_icon(State(state.clone()), CurrentUser(bo.clone())).await;
+        assert!(matches!(refused, Err(ApiError::Forbidden(_))));
+        assert!(space(&state.db).await.unwrap().icon.is_some());
+        let removed = remove_icon(State(state.clone()), CurrentUser(ada.clone())).await.unwrap().0;
+        assert_eq!(removed.icon, None);
+        assert!(!icon_path(&state).exists());
+        assert!(matches!(icon(State(state.clone()), CurrentUser(bo.clone())).await, Err(ApiError::NotFound(_))));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
 
     #[tokio::test]
     async fn fonts_uploaded_before_are_left_unused() {
