@@ -1670,6 +1670,54 @@
 		animation-delay: 0.4s;
 	}
 
+	/* A tooltip (tips.js): a small pill of glass saying what the control under the mouse, or at the keyboard's focus,
+	   does. It fades in a little after the pointer comes to rest, above the control or below it, inside the window. */
+	.tooltip {
+		position: fixed;
+		top: 0;
+		left: 0;
+		z-index: 100;
+		width: max-content;
+		max-width: min(18rem, calc(100vw - 16px));
+		padding: 3px var(--space);
+		border-radius: 9999px;
+		background-color: color-mix(in srgb, rgb(var(--surface)) 74%, transparent);
+		background-image: var(--glass-sheen);
+		-webkit-backdrop-filter: var(--blur);
+		backdrop-filter: var(--blur);
+		box-shadow:
+			0 0 0 1px var(--glass-edge),
+			var(--glass-light),
+			var(--glass-lift);
+		color: rgb(var(--text));
+		font-size: 0.75rem;
+		font-weight: 500;
+		line-height: 1.4;
+		text-align: center;
+		text-wrap: balance;
+		pointer-events: none;
+		opacity: 0;
+		visibility: hidden;
+		transform: translateY(3px) scale(0.97);
+		transition:
+			opacity var(--fast) var(--ease-soft),
+			transform var(--fast) var(--ease-soft),
+			visibility 0s linear var(--fast);
+	}
+
+	.tooltip[data-side="below"] {
+		transform: translateY(-3px) scale(0.97);
+	}
+
+	.tooltip.shown {
+		opacity: 1;
+		visibility: visible;
+		transform: none;
+		transition:
+			opacity var(--fast) var(--ease-soft),
+			transform var(--fast) var(--ease-soft);
+	}
+
 	/* A notice at the bottom of what can be seen, above a phone's keyboard. */
 	.toast {
 		position: fixed;

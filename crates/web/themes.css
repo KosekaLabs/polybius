@@ -75,10 +75,14 @@
 	--avatar-text: #fff;
 	--avatar-shade: 0 1px 2px rgb(0 0 0 / 0.3);
 
-	/* Motion. */
+	/* Motion: three durations for everything that changes (a colour on hover, a tip or a pressed control: fast; a menu,
+	   a switch's pill or a view: mid; a pane or a dialog: slow), and their curves. */
 	--ease: cubic-bezier(0.2, 0.8, 0.2, 1);
 	--ease-out: cubic-bezier(0.16, 1, 0.3, 1);
 	--ease-soft: cubic-bezier(0.4, 0, 0.2, 1);
+	--fast: 0.15s;
+	--mid: 0.22s;
+	--slow: 0.32s;
 	--motion: 0.28s var(--ease);
 	--spawn: 0.22s;
 	--despawn: 0.13s;
