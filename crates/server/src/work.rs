@@ -29,7 +29,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use polybius_protocol::{Channel, ChannelKind, Message, User};
+use polybius_protocol::{Channel, ChannelKind, Id, Message, User};
 use serde_json::Value;
 use tokio::{io::AsyncWriteExt, sync::watch};
 
@@ -1326,8 +1326,7 @@ async fn set_up(
     ready_folders(&state.data)?;
     // Every channel's copy, up to date: the whole picture. Only the asker's channels can be changed.
     let mut copies = Vec::new();
-    for other in crate::chat::all_channels(&state.db).await.map_err(|e| e.to_string())? {
-        let writable = asker.is_admin || other.members.contains(&asker.id);
+    for (other, writable) in copied_channels(state, asker).await? {
         let id = other.id;
         match prepare(state, me, other, writable).await {
             Ok(Some(copy)) => copies.push(copy),
@@ -1336,6 +1335,89 @@ async fn set_up(
         }
     }
     set_up_with(state, agent, me, channel, asker, author, job, copies, false).await
+}
+
+/// The channels the agent has a copy of when it works for `asker`, each with whether it may change it: every channel
+/// (an archived one is left out, as a deleted one is), changed only where the asker is in it, or for the admin.
+pub(crate) async fn copied_channels(state: &AppState, asker: &User) -> Result<Vec<(Channel, bool)>, String> {
+    let channels = crate::chat::all_channels(&state.db).await.map_err(|e| e.to_string())?;
+    Ok(channels
+        .into_iter()
+        .map(|channel| {
+            let writable = asker.is_admin || channel.members.contains(&asker.id);
+            (channel, writable)
+        })
+        .collect())
+}
+
+/// Stops the agent's work in a channel being archived or deleted, politely, as `who`: what was asked there and not
+/// answered yet is forgotten, its pieces of work under way there are stopped (what they did comes in onto a branch of
+/// its own, as with any stop, while the repository is there) and its sessions there closed. Waits until they have
+/// ended, `within` at most.
+pub async fn leave_channel(state: &AppState, channel_id: Id, who: &str, within: Duration) {
+    crate::pending::forget_channel(&state.db, channel_id).await;
+    crate::jobs::stop_in(channel_id, who);
+    let ended = async {
+        session::close_in(channel_id).await;
+        while crate::jobs::under_way_in(channel_id) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    if tokio::time::timeout(within, ended).await.is_err() {
+        tracing::warn!("The agent's work in channel {channel_id} did not end in time: it ends on its own");
+    }
+}
+
+/// Removes the agent's copies of a deleted channel, wherever they are: the shared one and those set aside beside it,
+/// each resident session's own clone and its build cache, and the inboxes and Claude Code sessions of the channel's
+/// places (they hold its messages and files). Nothing is followed through a link the agent left there.
+pub async fn forget_copies(state: &AppState, channel: &Channel) {
+    let (data, id, name) = (state.data.clone(), channel.id, copy_name(channel));
+    let removed = tokio::task::spawn_blocking(move || forget_copies_in(&data, id, &name)).await;
+    if removed.is_err() {
+        tracing::error!("The agent's copies of channel {id} could not all be removed");
+    }
+}
+
+/// `forget_copies`, in the workspace's folder `data`, for the channel `id` whose copies are called `name`.
+fn forget_copies_in(data: &FsPath, id: Id, name: &str) {
+    let entries = |folder: &FsPath| -> Vec<(String, PathBuf)> {
+        std::fs::read_dir(folder)
+            .map(|list| list.flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())).collect())
+            .unwrap_or_default()
+    };
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    // A copy set aside is `<name>-kept-<time>`; a session's, `<channel>-<thread>-<name>-kept-<time>`.
+    let set_aside = |file: &str| file.rsplit_once("-kept-").is_some_and(|(copy, time)| copy == name && digits(time));
+    let of_session = |file: &str| {
+        let parts: Vec<&str> = file.splitn(3, '-').collect();
+        matches!(parts.as_slice(), [channel, thread, copy] if digits(channel) && digits(thread) && set_aside(copy))
+    };
+    let of_place = |file: &str| file.strip_prefix(&format!("{id}-")).is_some_and(digits);
+    let shared = folder(data).join("work");
+    let mut doomed = vec![shared.join(name), targets(data).join(name)];
+    doomed.extend(entries(&shared).into_iter().filter(|(file, _)| set_aside(file)).map(|(_, path)| path));
+    for (file, path) in entries(&sessions_work(data)) {
+        if file == "aside" {
+            doomed.extend(entries(&path).into_iter().filter(|(file, _)| of_session(file)).map(|(_, path)| path));
+        } else {
+            doomed.push(path.join(name));
+        }
+    }
+    for root in [data.join("agent-sessions"), data.join("agent-inbox")] {
+        doomed.extend(entries(&root).into_iter().filter(|(file, _)| of_place(file)).map(|(_, path)| path));
+    }
+    for path in doomed {
+        // (A link is removed, never followed; a folder is emptied without following the links in it.)
+        let removed = match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&path),
+            Ok(_) => std::fs::remove_file(&path),
+            Err(_) => continue,
+        };
+        if let Err(e) = removed {
+            tracing::warn!("Could not remove {} of a deleted channel: {e}", path.display());
+        }
+    }
 }
 
 /// The agent's own folders, where it may attach files from (see `agent_tools`): its copies (a resident session's own,

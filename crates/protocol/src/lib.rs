@@ -424,6 +424,10 @@ pub struct Channel {
     /// shows in place of its icon.
     #[serde(default)]
     pub picture: Option<i64>,
+    /// When the admin archived it, if it is archived: it keeps everything, but no one is in it and no one sees it
+    /// listed, until the admin brings it back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<Timestamp>,
 }
 
 impl Channel {
@@ -491,6 +495,36 @@ pub struct EditChannel {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AddMember {
     pub user_id: Id,
+}
+
+/// Someone who was in a channel when it was archived: since when, and when the archive took them out.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormerMember {
+    pub user_id: Id,
+    pub joined_at: Timestamp,
+    pub archived_at: Timestamp,
+}
+
+/// An archived channel, as the admin sees it (`GET /api/channels/archived`): the channel, and who was in it when it was
+/// archived (the admin included, if they were).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchivedChannel {
+    pub channel: Channel,
+    pub former_members: Vec<FormerMember>,
+}
+
+/// What `POST /api/channels/{id}/unarchive` takes: the former members invited back. The admin is always in it again;
+/// no one else is unless chosen here.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Unarchive {
+    #[serde(default)]
+    pub reinvite: Vec<Id>,
+}
+
+/// What `DELETE /api/channels/{id}` takes: the channel's display name, typed by the admin to confirm.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeleteChannel {
+    pub confirm: String,
 }
 
 /// What `POST /api/directs` takes: the other person in the conversation.
@@ -697,7 +731,7 @@ pub enum Event {
     },
     /// A channel was created or changed (its name, topic, icon, folder, members).
     ChannelUpdated(Channel),
-    /// You are no longer in this channel (you left, or were removed).
+    /// You are no longer in this channel (you left, were removed, or it was archived or deleted).
     ChannelLeft {
         channel_id: Id,
     },
@@ -747,6 +781,8 @@ pub enum Event {
     },
     /// A party read a place further (sent to the conversation's members).
     Read(ReadMark),
+    /// A channel was archived, brought back or deleted, so the list of archived channels changed (sent to the admin).
+    ArchivedChanged,
 }
 
 /// What an entry of a conversation's files is, which decides how it opens.

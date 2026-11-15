@@ -68,7 +68,7 @@ async fn channels_where(db: &Db, condition: &str, params: impl turso::IntoParams
                         c.icon, c.has_folder, c.created_by, r.kind, r.name, r.remote,
                         COALESCE(NULLIF(c.display_name, ''), c.name) AS shown,
                         (SELECT group_concat(user_id) FROM members WHERE channel_id = c.id AND may_manage = 1),
-                        c.picture
+                        c.picture, c.archived_at
                  FROM channels c LEFT JOIN repositories r ON r.channel_id = c.id
                  WHERE {condition} ORDER BY lower(shown), c.id"
             ),
@@ -93,25 +93,32 @@ async fn channels_where(db: &Db, condition: &str, params: impl turso::IntoParams
             repository: crate::repos::repository_from(row.get(9)?, row.get(10)?, row.get(11)?),
             managers: ids(managers),
             picture: row.get(14)?,
+            archived_at: row.get(15)?,
         });
     }
     Ok(channels)
 }
 
-/// Every channel of the workspace (not the direct conversations).
+/// Every channel of the workspace (not the direct conversations), those archived aside: they are listed for no one.
 pub async fn all_channels(db: &Db) -> ApiResult<Vec<Channel>> {
-    channels_where(db, "c.kind = 'channel'", ()).await
+    channels_where(db, "c.kind = 'channel' AND c.archived_at IS NULL", ()).await
+}
+
+/// The channels the admin archived, by name.
+pub async fn archived_channels(db: &Db) -> ApiResult<Vec<Channel>> {
+    channels_where(db, "c.kind = 'channel' AND c.archived_at IS NOT NULL", ()).await
 }
 
 pub async fn channel_by_id(db: &Db, id: Id) -> ApiResult<Option<Channel>> {
     Ok(channels_where(db, "c.id = ?1", [id]).await?.pop())
 }
 
-/// The channel `id`, if `user` is in it; one they are not in answers as if it did not exist.
+/// The channel `id`, if `user` is in it; one they are not in answers as if it did not exist, as does an archived one
+/// (no one is in it).
 pub async fn accessible_channel(db: &Db, id: Id, user: &User) -> ApiResult<Channel> {
     channel_by_id(db, id)
         .await?
-        .filter(|c| c.members.contains(&user.id))
+        .filter(|c| c.members.contains(&user.id) && c.archived_at.is_none())
         .ok_or_else(|| ApiError::NotFound("This conversation does not exist.".into()))
 }
 
@@ -137,15 +144,17 @@ pub async fn message_by_id(db: &Db, id: Id) -> ApiResult<Option<Message>> {
 pub async fn accessible_message(db: &Db, id: Id, user: &User) -> ApiResult<(Message, Channel)> {
     let not_found = || ApiError::NotFound("This message does not exist.".into());
     let message = message_by_id(db, id).await?.ok_or_else(not_found)?;
-    let channel =
-        channel_by_id(db, message.channel_id).await?.filter(|c| c.members.contains(&user.id)).ok_or_else(not_found)?;
+    let channel = channel_by_id(db, message.channel_id)
+        .await?
+        .filter(|c| c.members.contains(&user.id) && c.archived_at.is_none())
+        .ok_or_else(not_found)?;
     Ok((message, channel))
 }
 
 /// Puts `user_id` in `channel` if they are not in it yet, and tells its members (the newcomer among them). Returns the
-/// channel as it now is.
+/// channel as it now is. No one joins an archived channel (the agent bringing its work in, say): it answers as gone.
 pub async fn add_member(state: &AppState, channel: Channel, user_id: Id) -> ApiResult<Channel> {
-    if channel.members.contains(&user_id) {
+    if channel.members.contains(&user_id) && channel.archived_at.is_none() {
         return Ok(channel);
     }
     state
@@ -153,11 +162,15 @@ pub async fn add_member(state: &AppState, channel: Channel, user_id: Id) -> ApiR
         .conn()
         .await
         .execute(
-            "INSERT OR IGNORE INTO members (channel_id, user_id, joined_at) VALUES (?1, ?2, ?3)",
+            "INSERT OR IGNORE INTO members (channel_id, user_id, joined_at)
+             SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM channels WHERE id = ?1 AND archived_at IS NULL)",
             (channel.id, user_id, now()),
         )
         .await?;
-    let channel = channel_by_id(&state.db, channel.id).await?.ok_or(ApiError::Internal)?;
+    let channel = channel_by_id(&state.db, channel.id)
+        .await?
+        .filter(|c| c.archived_at.is_none())
+        .ok_or_else(|| ApiError::NotFound("This conversation does not exist.".into()))?;
     state.live.send(audience(&channel), Event::ChannelUpdated(channel.clone()));
     Ok(channel)
 }
@@ -237,7 +250,12 @@ fn clean_icon(raw: &str) -> ApiResult<Option<String>> {
 /// `GET /api/workspace`: who you are, who else is here, the conversations you are in, and the space.
 pub async fn workspace(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Workspace>> {
     let users = all_users(&state.db).await?;
-    let channels = channels_where(&state.db, "c.id IN (SELECT channel_id FROM members WHERE user_id = ?1)", [me.id]).await?;
+    let channels = channels_where(
+        &state.db,
+        "c.id IN (SELECT channel_id FROM members WHERE user_id = ?1) AND c.archived_at IS NULL",
+        [me.id],
+    )
+    .await?;
     let space = crate::space::space(&state.db).await?;
     let terminal = crate::terminal::offered(&me);
     let now = crate::db::now();
@@ -399,7 +417,7 @@ pub async fn edit_channel(
 }
 
 /// Where a channel's picture lives, beside the profile pictures.
-fn picture_path(state: &AppState, id: Id) -> std::path::PathBuf {
+pub(crate) fn picture_path(state: &AppState, id: Id) -> std::path::PathBuf {
     state.avatars.join(format!("channel-{id}"))
 }
 
@@ -482,7 +500,8 @@ pub async fn invite_member(
 }
 
 /// `DELETE /api/channels/{id}/members/{user_id}`: someone leaves the channel, or its creator (or whoever manages it)
-/// removes them. The last person in a channel cannot leave it (it would be lost to everyone).
+/// removes them. The last person in a channel cannot leave it (it would be lost to everyone), and the admin never
+/// leaves one, nor is removed from it: the admin archives a channel instead.
 pub async fn remove_member(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -500,6 +519,14 @@ pub async fn remove_member(
             return Err(ApiError::NotFound("This person is not in the channel.".into()));
         }
         let users = all_users(&state.db).await?;
+        if users.iter().any(|u| u.id == user_id && u.is_admin) {
+            let why = if user_id == me.id {
+                "The admin never leaves a channel: archive it instead."
+            } else {
+                "The admin is never removed from a channel."
+            };
+            return Err(ApiError::BadRequest(why.into()));
+        }
         let people_left =
             channel.members.iter().filter(|m| **m != user_id && users.iter().any(|u| u.id == **m && !u.is_agent)).count();
         if people_left == 0 {
@@ -546,7 +573,7 @@ async fn set_manager(state: AppState, me: User, id: Id, user_id: Id, manages: bo
         // (The admin decides it for any channel, from the settings, even one they are not in.)
         let channel = channel_by_id(&state.db, id)
             .await?
-            .filter(|c| c.kind == ChannelKind::Channel)
+            .filter(|c| c.kind == ChannelKind::Channel && c.archived_at.is_none())
             .ok_or_else(|| ApiError::NotFound("This channel does not exist.".into()))?;
         let user = user_by_id(&state.db, user_id)
             .await?

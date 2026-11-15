@@ -372,6 +372,35 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (channel_id, branch)
     );
     ",
+    // 27: channels the admin archives (when, if they are), with who was in each when it was archived, and since when;
+    // and a channel deleted never gives its id to the next one (its folders, and what devices keep by it, are named by
+    // it), so the table is made again with AUTOINCREMENT, as messages were in migration 4.
+    "
+    CREATE TABLE channels_next (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL,
+        name TEXT NOT NULL,
+        topic TEXT NOT NULL DEFAULT '',
+        created_by INTEGER NOT NULL REFERENCES users(id),
+        created_at INTEGER NOT NULL,
+        icon TEXT,
+        has_folder INTEGER NOT NULL DEFAULT 0,
+        display_name TEXT NOT NULL DEFAULT '',
+        picture INTEGER,
+        archived_at INTEGER
+    );
+    INSERT INTO channels_next (id, kind, name, topic, created_by, created_at, icon, has_folder, display_name, picture)
+        SELECT id, kind, name, topic, created_by, created_at, icon, has_folder, display_name, picture FROM channels;
+    DROP TABLE channels;
+    ALTER TABLE channels_next RENAME TO channels;
+    CREATE TABLE former_members (
+        channel_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        joined_at INTEGER NOT NULL,
+        archived_at INTEGER NOT NULL,
+        PRIMARY KEY (channel_id, user_id, archived_at)
+    );
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:

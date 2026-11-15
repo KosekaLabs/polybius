@@ -417,8 +417,7 @@ async fn read_in(
 async fn session_copies(state: &AppState, me: &User, asker: &User, own: &std::path::Path) -> Result<Vec<Copy>, String> {
     let shared = TURN.try_lock().ok();
     let mut copies = Vec::new();
-    for other in crate::chat::all_channels(&state.db).await.map_err(|e| e.to_string())? {
-        let writable = asker.is_admin || other.members.contains(&asker.id);
+    for (other, writable) in super::copied_channels(state, asker).await? {
         let id = other.id;
         let copy = match (writable, &shared) {
             (true, _) => prepare_in(state, me, other, true, own).await,
@@ -561,6 +560,19 @@ pub(super) async fn close(at: Place) {
     let handle = handle(at);
     resident::close(at).await;
     finished(handle).await;
+}
+
+/// Closes every session in a channel's places now (the channel is being archived or deleted), each bringing in what
+/// it can, and waits until their tasks have finished.
+pub(super) async fn close_in(channel_id: Id) {
+    let mut places: Vec<Place> = resident::live_places().into_iter().filter(|at| at.0 == channel_id).collect();
+    let tasks: Vec<Place> = handles().keys().copied().filter(|at| at.0 == channel_id).collect();
+    for at in tasks {
+        if !places.contains(&at) {
+            places.push(at);
+        }
+    }
+    futures_util::future::join_all(places.iter().map(|at| close(*at))).await;
 }
 
 /// Ends a place's session once it is idle (it finishes its turns and background tasks first), and waits until its

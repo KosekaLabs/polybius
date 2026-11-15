@@ -599,7 +599,7 @@ async fn carry(state: &AppState, config: &Agent, agent: &User, channel: Channel,
 }
 
 /// Runs a request kept again (at start-up, or when a restart did not happen after all), in its place. One whose
-/// message or conversation is gone is dropped.
+/// message or conversation is gone, or whose channel was archived, is dropped.
 pub(crate) async fn carry_again(state: AppState, pending: crate::pending::Pending) {
     let Some(config) = configured_in(&state.db).await else {
         tracing::warn!("No agent to run again the request of message {}: it stays kept", pending.message);
@@ -609,7 +609,7 @@ pub(crate) async fn carry_again(state: AppState, pending: crate::pending::Pendin
         tracing::warn!("The agent has no account to run again the request of message {}", pending.message);
         return;
     };
-    let channel = crate::chat::channel_by_id(&state.db, pending.place.0).await;
+    let channel = crate::chat::channel_by_id(&state.db, pending.place.0).await.map(|c| c.filter(|c| c.archived_at.is_none()));
     let message = crate::chat::message_by_id(&state.db, pending.message).await;
     let (Ok(Some(channel)), Ok(Some(message))) = (channel, message) else {
         tracing::info!("The request of message {} to the agent is gone: it is dropped", pending.message);
@@ -1139,6 +1139,7 @@ mod tests {
             repository: None,
             managers: Vec::new(),
             picture: None,
+            archived_at: None,
         }
     }
 
