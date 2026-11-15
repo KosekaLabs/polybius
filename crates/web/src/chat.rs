@@ -161,7 +161,7 @@ pub fn Sidebar() -> View {
     // The list scrolls under the header and the footer, through their blur gradients.
     view! {
         // The workspace's icon lines up with the pictures and badges of the rows below: the same inset, the same size.
-        div(class="pane-bar top flex items-center gap-1 pt-2 pr-2 pb-1 pl-1", data-size-var="--bar-top") {
+        div(class="pane-bar top flex items-center gap-1 px-1 pt-2 pb-1", data-size-var="--bar-top") {
             span(class="ml-1/2 grid h-9 w-9 flex-none place-items-center rounded-full glass-chip") {
                 img(src="/icons/icon.svg", alt="", class="h-5 w-5")
             }
@@ -175,12 +175,13 @@ pub fn Sidebar() -> View {
                     })
                 }
             }
-            // The admin's terminals on the server, when the server has them on.
+            // The admin's terminals on the server, when the server has them on: just before the button that puts the
+            // sidebar away.
             (if store.terminal.get() {
                 view! {
                     button(
                         r#type="button",
-                        class="btn btn-icon btn-small",
+                        class="btn btn-icon",
                         aria-label="Terminal",
                         title="Terminal",
                         aria-pressed=move || terminals.shown.get().to_string(),
@@ -193,11 +194,14 @@ pub fn Sidebar() -> View {
             } else {
                 view! {}
             })
+            // Puts the sidebar away, on a phone as on a computer (where it stays retracted until brought back, from the
+            // main pane's header), on the line of the controls below it.
             button(
                 r#type="button",
-                class="btn btn-icon btn-small md:hidden",
-                aria-label="Close the menu",
-                on:click=move |_| store.sidebar_open.set(false),
+                class="btn btn-icon side-end",
+                aria-label="Hide the menu",
+                title="Hide the menu",
+                on:click=move |_| store.hide_sidebar(),
             ) { (icon("alt-arrow-left", "h-5 w-5")) }
         }
         nav(class="under-bars from-top to-bottom absolute inset-0 overflow-y-auto overscroll-contain px-1", data-scroll-edges="fade") {
@@ -738,15 +742,7 @@ fn conversation_header(store: Store) -> View {
     view! {
         header(class="absolute inset-x-0 top-0 z-30 px-[var(--space)] pt-[calc(var(--space)+env(safe-area-inset-top))] pb-1/3", data-size-var="--header-height") {
             div(class="mx-auto flex h-12 w-full max-w-[60rem] items-center gap-1 pl-1/3") {
-                button(
-                    r#type="button",
-                    class="btn btn-icon btn-glass relative md:hidden",
-                    aria-label="Open the menu",
-                    on:click=move |_| store.sidebar_open.set(true),
-                ) {
-                    (icon("hamburger-menu", "h-5 w-5"))
-                    (if store.unread.with(|u| !u.is_empty()) { view! { span(class="dot absolute top-1/3 right-1/3") } } else { view! {} })
-                }
+                (crate::app::menu_button(store))
                 (match shown.get_clone() {
                     Some((id, kind, title, topic, channel_icon, (has_folder, has_code), members, other)) => {
                         let lead = match other {

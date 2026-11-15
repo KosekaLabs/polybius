@@ -1097,9 +1097,7 @@ pub fn Settings() -> View {
             div(class="menu-blur upper", data-blur="to top", aria-hidden="true")
             header(class="absolute inset-x-0 top-0 z-30 px-[var(--space)] pt-[calc(var(--space)+env(safe-area-inset-top))] pb-1/3", data-size-var="--header-height") {
                 div(class="mx-auto flex h-12 w-full max-w-2xl items-center gap-1") {
-                    button(r#type="button", class="btn btn-icon btn-glass md:hidden", aria-label="Open the menu", on:click=move |_| store.sidebar_open.set(true)) {
-                        (icon("hamburger-menu", "h-5 w-5"))
-                    }
+                    (crate::app::menu_button(store))
                     h1(class="flex-1 pl-1/3 text-xl font-semibold tracking-tight") { "Settings" }
                     button(r#type="button", class="btn btn-glass", on:click=move |_| store.screen.set(crate::store::Screen::Chat)) {
                         (icon("close-circle", "h-[18px] w-[18px]")) "Close"
