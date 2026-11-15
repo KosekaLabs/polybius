@@ -826,10 +826,17 @@
 	.side-count {
 		display: inline-flex;
 		flex: none;
-		align-items: center;
+		align-items: baseline;
 		gap: 2px;
 		color: rgb(var(--muted));
 		font-variant-numeric: tabular-nums;
+	}
+
+	/* The robot's visible bottom sits on the count's baseline, as the bottom of a 2 or an H does. On a baseline, the
+	   icon's box ends at the baseline, and the drawing stops 1.25 of its 24 units above that box's bottom, so it moves
+	   down by that much. */
+	.side-count > .icon {
+		transform: translateY(calc(100% * 1.25 / 24));
 	}
 
 	.side-count.idle {
