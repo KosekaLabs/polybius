@@ -1086,16 +1086,27 @@ pub fn ThreadPanel() -> View {
     let store = use_context::<Store>();
     let editing = Editing(create_signal(None::<Id>), create_signal(String::new()));
     let list = create_node_ref();
-    let replies = create_memo(move || store.thread.with(|t| t.as_ref().map(|t| rows(&t.replies)).unwrap_or_default()));
-    // Who has read one's messages in the thread (its first message and its replies), by the thread's marks.
-    let receipts = create_memo(move || {
+    // The replies, and who has read one's messages in the thread (its first message and its replies), by the thread's
+    // marks. Kept as they were once the thread closes, while its pane goes.
+    let replies = create_signal(Vec::<Row>::new());
+    create_effect(move || {
+        if let Some(laid) = store.thread.with(|t| t.as_ref().map(|t| rows(&t.replies))) {
+            replies.set(laid);
+        }
+    });
+    let read_marks = create_signal(HashMap::new());
+    let receipts: Receipts = *read_marks;
+    create_effect(move || {
         let me = store.me_id();
-        store.thread.with(|t| {
-            let Some(t) = t else { return HashMap::new() };
+        let read = store.thread.with(|t| {
+            let t = t.as_ref()?;
             let members = store.channel(t.root.channel_id).map(|c| c.members).unwrap_or_default();
             let shown: Vec<(Id, Id)> = std::iter::once(&t.root).chain(&t.replies).map(|m| (m.id, m.author_id)).collect();
-            store.reads.with(|marks| crate::reads::receipts(&shown, me, &members, marks, Some(t.root.id)))
-        })
+            Some(store.reads.with(|marks| crate::reads::receipts(&shown, me, &members, marks, Some(t.root.id))))
+        });
+        if let Some(read) = read {
+            read_marks.set(read);
+        }
     });
     create_effect(move || {
         replies.track();
@@ -1112,11 +1123,14 @@ pub fn ThreadPanel() -> View {
             None
         }
     });
-    let reply_count = create_selector(move || store.thread.with(|t| t.as_ref().map_or(0, |t| t.replies.len())));
+    let reply_count = create_selector(move || replies.with(Vec::len));
+    // A thread closed stays a moment, its pane going as it came.
+    let (open_root, leaving) = crate::ui::linger(move || root_id.get(), crate::ui::LEAVING_MS);
+    let shown_root = create_selector(move || open_root.get());
 
     // Rebuilt only when another thread opens, so the composer keeps what is being written as replies arrive.
     let panel = move || {
-        let Some(root_id) = root_id.get() else {
+        let Some(root_id) = shown_root.get() else {
             return view! {};
         };
         let Some(root) = store.thread.with_untracked(|t| t.as_ref().map(|t| t.root.clone())) else {
@@ -1130,7 +1144,7 @@ pub fn ThreadPanel() -> View {
             let drafts_view = crate::drafts::live_bubbles(store, channel_id, Some(root_id));
             follow_drafts(store, channel_id, Some(root_id), list);
             view! {
-                aside(class="thread-pane glass pane layered") {
+                aside(class=move || if leaving.get() { "thread-pane glass pane layered leaving" } else { "thread-pane glass pane layered" }) {
                     // The replies scroll under the header, through its blur, and under the composer, through its own.
                     div(class="pane-bar top flex items-center gap-1 px-2 pt-1 pb-1", data-size-var="--bar-top") {
                         div(class="min-w-0 flex-1 pl-1/3") {

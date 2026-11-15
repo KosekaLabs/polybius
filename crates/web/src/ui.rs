@@ -260,6 +260,49 @@ fn segmented_with<T: Clone + PartialEq + 'static>(
     }
 }
 
+/// How long what leaves (a dialog, the thread, a notice) stays for its leaving animation (styles.css, `.leaving`).
+pub const LEAVING_MS: u32 = 160;
+/// The same for a veil, which fades as slowly as the pane it was behind slides away (`--slow`).
+pub const VEIL_LEAVING_MS: u32 = 320;
+
+/// Keeps what `source` says shown a little after it goes, for its leaving animation: the value to show (the last one,
+/// while it leaves), and whether it is leaving. A value that comes meanwhile shows at once.
+pub fn linger<T: Clone + PartialEq + 'static>(
+    source: impl Fn() -> Option<T> + 'static,
+    ms: u32,
+) -> (ReadSignal<Option<T>>, ReadSignal<bool>) {
+    let shown = create_signal(None::<T>);
+    let leaving = create_signal(false);
+    let turn = create_signal(0u32);
+    create_effect(move || {
+        let now = source();
+        let next = turn.get_untracked().wrapping_add(1);
+        turn.set(next);
+        match now {
+            Some(value) => {
+                if leaving.get_untracked() {
+                    leaving.set(false);
+                }
+                if shown.with_untracked(|s| s.as_ref() != Some(&value)) {
+                    shown.set(Some(value));
+                }
+            }
+            None if shown.with_untracked(Option::is_some) => {
+                leaving.set(true);
+                gloo_timers::callback::Timeout::new(ms, move || {
+                    if turn.is_alive() && turn.get_untracked() == next {
+                        shown.set(None);
+                        leaving.set(false);
+                    }
+                })
+                .forget();
+            }
+            None => {}
+        }
+    });
+    (*shown, *leaving)
+}
+
 /// The classes of one of several views kept in the page while another may show in its place (a conversation's
 /// messages and its files, the conversation and the settings): laid over one another, the one not shown hidden.
 pub fn layer_class(shown: bool) -> &'static str {

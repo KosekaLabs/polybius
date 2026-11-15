@@ -524,9 +524,12 @@ fn channel_settings(store: Store, id: Id) -> View {
 #[component]
 pub fn Dialogs() -> View {
     let store = use_context::<Store>();
-    let which = create_selector(move || store.dialog.get());
+    // A dialog closed stays a moment, going as it came.
+    let (shown, leaving) = crate::ui::linger(move || store.dialog.get(), crate::ui::LEAVING_MS);
+    let which = create_selector(move || shown.get());
     let close = move || store.dialog.set(None);
     view! {
+        div(class=move || if leaving.get() { "contents leaving" } else { "contents" }) {
         (match which.get() {
             None => view! {},
             Some(kind) => untrack(|| match kind {
@@ -540,5 +543,6 @@ pub fn Dialogs() -> View {
                 Dialog::Profile(id) => dialog(close, "Profile", true, crate::profile::party_profile(store, id)),
             }),
         })
+        }
     }
 }

@@ -83,7 +83,7 @@
 	--fast: 0.15s;
 	--mid: 0.22s;
 	--slow: 0.32s;
-	--motion: 0.28s var(--ease);
+	--motion: var(--mid) var(--ease);
 	--spawn: 0.22s;
 	--despawn: 0.13s;
 	--veil-in: 0.5s;
