@@ -780,9 +780,16 @@ fn message(m: &Message, users: &[User], inbox: Option<&crate::inbox::Inbox>) -> 
     if m.edited_at.is_some() {
         shown["edited"] = Value::Bool(true);
     }
-    // A commit notice is posted as from its commits' author, in words Polybius wrote: not what they said.
+    // A commit notice is posted as from its commits' author, in words Polybius wrote: not what they said. A notice of
+    // Polybius's own (about its agent: its work stopped, failed or cut short, where its changes went) is Polybius's.
     if m.push.is_some() {
         shown["kind"] = json!("commit notice");
+    }
+    if m.by_polybius {
+        shown["author"] = json!("Polybius");
+        shown["username"] = Value::Null;
+        shown["role"] = Value::Null;
+        shown["kind"] = json!("notice from Polybius");
     }
     shown
 }

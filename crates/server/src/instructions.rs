@@ -226,8 +226,9 @@ pub async fn offer(state: &AppState, channel: &Channel, thread_root: Option<Id>,
     let content = match content {
         Ok(content) => content,
         Err(why) => {
-            let body = format!("I proposed a new {INSTRUCTIONS}, but {why}, so it was not put to the admin.");
-            crate::agents::post_answer(state, channel, agent, thread_root, None, body).await;
+            let body =
+                format!("{} proposed a new {INSTRUCTIONS}, but {why}, so it was not put to the admin.", agent.display_name);
+            crate::ended::notice(state, channel, agent, thread_root, &body).await;
             return;
         }
     };

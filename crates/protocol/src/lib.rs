@@ -867,6 +867,10 @@ pub struct Message {
     /// What the agent asks to be allowed to do as it works: its card in the conversation, approved or denied there.
     #[serde(default)]
     pub permission: Option<PermissionRequest>,
+    /// A notice of Polybius's own, about the agent whose id is its `author_id` (its work stopped, failed or was cut
+    /// short, where its changes went): Polybius's words, never the agent's, and shown as Polybius's.
+    #[serde(default)]
+    pub by_polybius: bool,
 }
 
 /// Something the agent asks to be allowed to do as it works (a command, a change to a file, carrying out its plan),

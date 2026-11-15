@@ -1310,9 +1310,12 @@ fn mounts(data: &FsPath, asker: &User, copies: &[Copy]) -> Vec<Mount> {
     found
 }
 
-/// What a piece of work came to: the agent's answer, and where its changes went, in words (none if it changed nothing).
+/// What a piece of work came to: the agent's answer (its own words, empty if it said none), Polybius's word on how it
+/// ended if it ended badly (stopped, failed, cut short), and where its changes went, in Polybius's words (none if it
+/// changed nothing). See `ended`.
 pub struct Done {
     pub answer: String,
+    pub notice: Option<String>,
     pub changes: Vec<String>,
     /// A restart cut it short: it runs again once the server is back.
     pub resumes: bool,
@@ -1323,7 +1326,12 @@ pub struct Done {
 impl Done {
     /// An answer, with where the changes went.
     pub fn new(answer: String, changes: Vec<String>) -> Self {
-        Done { answer, changes, resumes: false, sent_here: false }
+        Done { answer, notice: None, changes, resumes: false, sent_here: false }
+    }
+
+    /// Work that ended badly, as Polybius says it, with where the changes went.
+    pub fn ended(notice: String, changes: Vec<String>) -> Self {
+        Done { notice: Some(notice), ..Done::new(String::new(), changes) }
     }
 }
 
@@ -1377,9 +1385,6 @@ pub(crate) async fn ask_for(
     let ask = asking(asker, me, notified.then_some(message.id), again, None);
     [Some(ask), unmerged, unsent, Some(subagents)].into_iter().flatten().collect::<Vec<_>>().join("\n\n")
 }
-
-/// What a restart that cut the agent's work short says in its place.
-pub(crate) const CUT_SHORT: &str = "Polybius is restarting before I finished: I'll carry on once it is back.";
 
 /// What it is given to read: the conversation (or what was said since it last read it, edited messages first), then
 /// what it is to do.
@@ -1730,7 +1735,7 @@ pub async fn work(
     let claude = claude_program(bin)?;
     let asker =
         crate::auth::user_by_id(&state.db, message.author_id).await.map_err(|e| e.to_string())?.ok_or("the asker left")?;
-    let stopped = |who: String| Ok(Done::new(format!("{who} stopped this before I began."), Vec::new()));
+    let stopped = |who: String| Ok(Done::ended(crate::ended::stopped_before_it_began(&who, &me.display_name), Vec::new()));
     // The place is this work's alone meanwhile (no resident session starts there), and a resident session of this
     // place ends first, once it has finished what it was doing: both would carry on the place's Claude Code session.
     // Then another piece of work on the shared copies first, if one is under way, and a slot, beside the resident
@@ -1858,7 +1863,7 @@ pub async fn work(
             command.args(["--effort", effort]);
         }
         job.step("Starting");
-        let mut child = command.spawn().map_err(|e| format!("I could not be started: {e}"))?;
+        let mut child = command.spawn().map_err(|e| format!("Claude Code could not be started: {e}"))?;
         if let Some(mut stdin) = child.stdin.take() {
             let bytes = prompt.into_bytes();
             tokio::spawn(async move {
@@ -1918,8 +1923,8 @@ pub async fn work(
             Err(problem) => {
                 tracing::error!("The agent's work in channel {} could not come in: {problem}", copy.channel.id);
                 changes.push(format!(
-                    "My changes to #{} could not come in yet ({problem}); they are kept for next time.",
-                    copy.channel.name
+                    "{}'s changes to #{} could not come in yet ({problem}); they are kept for next time.",
+                    me.display_name, copy.channel.name
                 ));
             }
         }
@@ -1930,10 +1935,9 @@ pub async fn work(
         Ok(answer) if !answer.is_empty() => Ok(Done { sent_here, ..Done::new(answer, changes) }),
         Ok(_) => Ok(Done { sent_here, ..Done::new(String::new(), changes) }),
         Err(_) if let Some((who, step)) = stopped => {
-            let last = if step.is_empty() { String::new() } else { format!(" Last step: {step}.") };
-            Ok(Done::new(format!("{who} stopped me before I finished.{last}"), changes))
+            Ok(Done::ended(crate::ended::stopped(&who, &me.display_name, &step), changes))
         }
-        Err(problem) if !changes.is_empty() => Ok(Done::new(format!("I stopped before I could answer ({problem})."), changes)),
+        Err(problem) if !changes.is_empty() => Ok(Done::ended(crate::ended::failed(&me.display_name, &problem, true), changes)),
         Err(problem) => Err(problem),
     }
 }
@@ -1957,14 +1961,14 @@ async fn cut(state: &AppState, copies: &[Copy], me: &User, asker: &User, channel
             Err(problem) => {
                 tracing::error!("The agent's work in channel {} could not come in: {problem}", copy.channel.id);
                 changes.push(format!(
-                    "My changes to #{} could not come in yet ({problem}); they are kept for next time.",
-                    copy.channel.name
+                    "{}'s changes to #{} could not come in yet ({problem}); they are kept for next time.",
+                    me.display_name, copy.channel.name
                 ));
             }
         }
     }
     crate::instructions::offer(state, channel, job.place().1, asker, me).await;
-    Done { answer: CUT_SHORT.to_owned(), changes, resumes: true, sent_here: false }
+    Done { resumes: true, ..Done::ended(crate::ended::cut_short(&me.display_name), changes) }
 }
 
 /// A program by name or path, as the server's `PATH` finds it.
@@ -2077,7 +2081,7 @@ async fn bring_in_as(
         copy_git(state, &copy.path, None, &["bundle", "create", "--quiet", &outgoing_text, "HEAD"], &[]).await?;
     }
     if !std::fs::symlink_metadata(&outgoing).is_ok_and(|m| m.is_file()) {
-        return Err("the bundle of my commits is not where it should be".into());
+        return Err("the bundle of the commits is not where it should be".into());
     }
 
     let lock = state.git.push_lock(channel.id);
@@ -2103,9 +2107,10 @@ async fn bring_in_as(
         // The agent tells the channel, so it joins it if it is not in it yet.
         let channel = crate::chat::add_member(state, channel.clone(), me.id).await.unwrap_or_else(|_| channel.clone());
         crate::announce::said_in_channel(state, me, channel.id, &channel.name, &repo, &before).await;
-        // Work on a branch of its own is said in the channel too, for everyone there to see that it is not merged.
+        // Work on a branch of its own is said in the channel too, for everyone there to see that it is not merged (by
+        // Polybius, as a notice of its own).
         if let Some(notice) = &landed.notice {
-            crate::agents::post_answer(state, &channel, me, None, None, notice.clone()).await;
+            crate::ended::notice(state, &channel, me, None, notice).await;
         }
         // What reached the main branch may hold the agent's branches merged earlier.
         if landed.onto_main {
@@ -2151,35 +2156,37 @@ async fn land(
         .unwrap_or(0);
     let said = if commits == 1 { "1 commit".to_owned() } else { format!("{commits} commits") };
     let place = format!("#{}", channel.name);
-    // What a branch of their own is said as, in the place and in the channel: loudly, for someone to merge it.
-    let (said, place) = (&said, &place);
+    // What a branch of their own is said as, in the place and in the channel: loudly, for someone to merge it. (In
+    // Polybius's words, of the agent in the third person.)
+    let (said, place, a) = (&said, &place, &me.display_name);
     let aside = |files: Vec<String>, why: &'static str| async move {
         let side = side_branch(state, repo, copy, me, identity, tip, why, files.clone()).await?;
         let branch = &side.branch;
-        let reminded = "I am told of it at each of my turns until it is merged.";
+        let reminded = format!("{a} is told of it at each of its turns until it is merged.");
         let (are, were, they_are) = if commits == 1 { ("is", "was", "it is") } else { ("are", "were", "they are") };
         let (here, there) = match why {
             "clashing" => {
                 let files = if files.is_empty() { String::new() } else { format!(" ({})", in_words(&files)) };
                 (
                     format!(
-                        "{main} in {place} changed the same lines while I worked{files}, so my {said} {are} on the branch {branch}"
+                        "{main} in {place} changed the same lines while {a} worked{files}, so its {said} {are} on the branch {branch}"
                     ),
                     format!("clashed with what {main} got meanwhile{files}, so {they_are} on the branch {branch}"),
                 )
             }
             "rewritten" => (
-                format!("my {said} in {place} did not build on {main}, so {they_are} on the branch {branch}"),
+                format!("{a}'s {said} in {place} did not build on {main}, so {they_are} on the branch {branch}"),
                 format!("did not build on {main}, so {they_are} on the branch {branch}"),
             ),
             "kept" => (
-                format!("my {said} in {place}, from an earlier request that did not finish, {are} on the branch {branch}"),
+                format!("{a}'s {said} in {place}, from an earlier request that did not finish, {are} on the branch {branch}"),
                 format!("came from an earlier request that did not finish, so {they_are} on the branch {branch}"),
             ),
             _ => (
-                format!("my {said} in {place} {were} left unfinished, so {they_are} on the branch {branch}"),
+                format!("{a}'s {said} in {place} {were} left unfinished, so {they_are} on the branch {branch}"),
                 format!(
-                    "{were} left unfinished (stopped, failed or cut short by a restart), so {they_are} on the branch {branch}"
+                    "{were} left unfinished (stopped, failed, or cut short by a restart or the session's limit), so \
+                     {they_are} on the branch {branch}"
                 ),
             ),
         };
@@ -2187,7 +2194,7 @@ async fn land(
             said: format!("**Not on {main}:** {here}: it is not on {main}. {reminded}"),
             onto_main: false,
             notice: Some(format!(
-                "**Not on {main}:** my {said} (asked by {asked_by}) {there}: it is not on {main}. {reminded}"
+                "**Not on {main}:** {a}'s {said} (asked by {asked_by}) {there}: it is not on {main}. {reminded}"
             )),
         })
     };
@@ -2207,7 +2214,11 @@ async fn land(
             if !moved.ok {
                 return Err(format!("{main} moved meanwhile: {}", moved.stderr.trim()));
             }
-            Ok(Landed { said: format!("My {said} went onto {main} in {place}."), onto_main: true, notice: None })
+            Ok(Landed {
+                said: format!("{}'s {said} went onto {main} in {place}.", me.display_name),
+                onto_main: true,
+                notice: None,
+            })
         }
         Landing::Main => {
             let (tree, logs) = match crate::conflicts::merge_keeping_logs(&state.git, repo, now, tip).await {
@@ -2248,7 +2259,10 @@ async fn land(
             let logs =
                 if logs.is_empty() { String::new() } else { format!(", both sides' entries kept in {}", in_words(&logs)) };
             Ok(Landed {
-                said: format!("{main} in {place} moved while I worked, so my {said} came in with a merge{logs}."),
+                said: format!(
+                    "{main} in {place} moved while {} worked, so its {said} came in with a merge{logs}.",
+                    me.display_name
+                ),
                 onto_main: true,
                 notice: None,
             })
@@ -2488,7 +2502,7 @@ pub(crate) mod tests {
         let tip = agent_commits(&tree, &repo, &base, &[(&[("a.rs", "fn a() { 1 }\n")], "fix: a")]);
         let done = landed(&state, &channel, &repo, &base, &base, &tip, Landing::Main, place).await;
         assert!(done.onto_main && done.notice.is_none());
-        assert_eq!(done.said, "My 1 commit went onto dev in #forward.");
+        assert_eq!(done.said, "Claude's 1 commit went onto dev in #forward.");
         assert_eq!(state.git.branch(&repo, "dev").await.unwrap(), tip);
 
         // Dev moved elsewhere: a merge, named for what it brings.
@@ -2497,7 +2511,7 @@ pub(crate) mod tests {
         let now = dev_moves(&tree, &repo, &[("b.md", "b, better\n")], "docs: b");
         let done = landed(&state, &channel, &repo, &base, &now, &tip, Landing::Main, place).await;
         assert!(done.onto_main && done.notice.is_none());
-        assert_eq!(done.said, "dev in #clean moved while I worked, so my 1 commit came in with a merge.");
+        assert_eq!(done.said, "dev in #clean moved while Claude worked, so its 1 commit came in with a merge.");
         let merge = state.git.branch(&repo, "dev").await.unwrap();
         assert_eq!(git_in(&repo, &["--git-dir", &repo.to_string_lossy(), "rev-parse", &format!("{merge}^1")]), now);
         assert_eq!(git_in(&repo, &["--git-dir", &repo.to_string_lossy(), "rev-parse", &format!("{merge}^2")]), tip);
@@ -2518,7 +2532,7 @@ pub(crate) mod tests {
         assert!(done.onto_main && done.notice.is_none(), "{}", done.said);
         assert_eq!(
             done.said,
-            "dev in #logs moved while I worked, so my 2 commits came in with a merge, both sides' entries kept in Log.md, \
+            "dev in #logs moved while Claude worked, so its 2 commits came in with a merge, both sides' entries kept in Log.md, \
              notes/DevLog.md."
         );
         let both =
@@ -2571,21 +2585,22 @@ pub(crate) mod tests {
         assert_eq!(
             done.said,
             format!(
-                "**Not on dev:** dev in #polybius changed the same lines while I worked (Log.md, a.rs), so my 1 commit is \
-                 on the branch {branch}: it is not on dev. I am told of it at each of my turns until it is merged."
+                "**Not on dev:** dev in #polybius changed the same lines while Claude worked (Log.md, a.rs), so its 1 \
+                 commit is on the branch {branch}: it is not on dev. Claude is told of it at each of its turns until it is \
+                 merged."
             )
         );
         let notice = done.notice.unwrap();
-        assert!(
-            notice.starts_with("**Not on dev:** my 1 commit (asked by Ada) clashed with what dev got meanwhile (Log.md, a.rs)")
-        );
+        assert!(notice.starts_with(
+            "**Not on dev:** Claude's 1 commit (asked by Ada) clashed with what dev got meanwhile (Log.md, a.rs)"
+        ));
         assert!(notice.contains(&format!("on the branch {branch}: it is not on dev.")), "{notice}");
 
         // Work a restart cut short, elsewhere: on a branch of its own too.
         let unfinished = agent_commits(&tree, &repo, &now, &[(&[("b.md", "half\n")], "wip: b")]);
         let done = landed(&state, &channel, &repo, &now, &now, &unfinished, Landing::Branch("stopped"), elsewhere).await;
         assert!(
-            !done.onto_main && done.said.contains("my 1 commit in #polybius was left unfinished, so it is on"),
+            !done.onto_main && done.said.contains("Claude's 1 commit in #polybius was left unfinished, so it is on"),
             "{}",
             done.said
         );

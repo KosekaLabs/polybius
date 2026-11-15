@@ -39,9 +39,9 @@ pub type Place = (Id, Option<Id>);
 /// What the agent is told of its sessions, besides its instructions.
 pub const CONTINUING: &str = "Each place where you are asked (a channel's thread, a direct conversation) is one session \
      of yours that goes on: each new request there comes as a notice of what is new since you last read the place, which \
-     you read with `read`, your own answers included as they were posted (when someone stopped your work, or it failed, \
-     the answer posted in your name says so); without your workspace tools, it brings what was said since instead. Carry \
-     on from where you left off.";
+     you read with `read`, your own answers included as they were posted (when someone stopped your work, it failed, or it \
+     was cut short, Polybius says so in a notice of its own, never in your name, as it says where your changes went); \
+     without your workspace tools, it brings what was said since instead. Carry on from where you left off.";
 
 /// The longest step shown, in characters.
 const STEP_LENGTH: usize = 120;
@@ -433,7 +433,7 @@ impl Run {
     pub fn answer(&self, limit: &str) -> Result<String, String> {
         match (&self.ended, &self.result) {
             (Ended::TimedOut, _) => Err(format!("the work took more than {limit}, so it was stopped")),
-            (Ended::Stopped(who), _) => Err(format!("{who} stopped me")),
+            (Ended::Stopped(who), _) => Err(format!("{who} stopped it")),
             (Ended::Exited, Some(result)) if result["is_error"] != true => {
                 Ok(result["result"].as_str().unwrap_or_default().trim().to_owned())
             }

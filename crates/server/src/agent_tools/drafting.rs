@@ -885,23 +885,24 @@ mod tests {
         let (state, data, users) = workspace("twice").await;
         let (calls, bo) = (Calls::default(), caller(&users, 1));
         let here = (3, Some(1));
-        let said = vec!["My 1 commit went onto dev in #team.".to_owned()];
+        let said = vec!["Claude's 1 commit went onto dev in #team.".to_owned()];
+        let ending =
+            |answer: &str, changes: &[String], sent_here| crate::ended::Ending::of(answer.into(), sent_here, None, changes);
         // A turn that wrote elsewhere only: its answer is posted, as before.
         call(&state, &bo, &calls, "post", &json!({ "to": "@cy", "text": "From Bo: lunch?" })).await.unwrap();
         assert!(!calls.wrote_in(here));
-        assert_eq!(crate::agents::turn_body("Done.".into(), &[], false).as_deref(), Some("Done."));
-        // A turn that said nothing posts nothing: no word stands in for it.
-        assert_eq!(crate::agents::turn_body(String::new(), &[], false), None);
-        assert!(crate::agents::turn_body(" ".into(), &["My changes went to dev.".into()], false).is_some());
-        // A turn that sent its answer here: only where its changes went is said, if anywhere.
+        assert_eq!(ending("Done.", &[], false).answer.as_deref(), Some("Done."));
+        // A turn that said nothing posts nothing: no word stands in for it (where its changes went is Polybius's).
+        assert_eq!(ending("", &[], false), crate::ended::Ending::default());
+        let quiet = ending(" ", &said, false);
+        assert_eq!((quiet.answer, quiet.notice), (None, Some(said[0].clone())));
+        // A turn that sent its answer here: only where its changes went is said, if anywhere, by Polybius.
         call(&state, &bo, &calls, "draft", &json!({ "to": "#team", "thread": 2, "text": "Lunch is at noon." })).await.unwrap();
         call(&state, &bo, &calls, "send", &json!({ "to": "#team", "thread": 1 })).await.unwrap();
         assert!(calls.wrote_in(here));
-        assert_eq!(crate::agents::turn_body("Sent.".into(), &[], true), None);
-        assert_eq!(
-            crate::agents::turn_body("Sent.".into(), &said, true).as_deref(),
-            Some("_My 1 commit went onto dev in #team._")
-        );
+        assert_eq!(ending("Sent.", &[], true), crate::ended::Ending::default());
+        let sent = ending("Sent.", &said, true);
+        assert_eq!((sent.answer, sent.notice), (None, Some(said[0].clone())));
         // The next turn starts afresh.
         assert!(!calls.wrote_in(here));
         // Where it answers, as the tools name it.

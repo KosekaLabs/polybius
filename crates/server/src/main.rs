@@ -20,6 +20,7 @@ mod deploy;
 mod devices;
 mod drafts;
 mod edits;
+mod ended;
 mod error;
 mod files;
 mod folders;
