@@ -3,8 +3,8 @@
 //! deploy's or a rollback's restart), and at `GET /api/version`, asked every few minutes and when the page comes back in
 //! front (for a page that stays connected through a change). While the two differ, a small pill at the top says
 //! "Polybius was updated", with Reload: it covers nothing of the conversation, cannot be dismissed, and goes once they
-//! match, after a reload in practice. A local build, or a server a deploy did not build, is `dev`, which never counts as
-//! a difference.
+//! match, after a reload in practice (what is being written reaches the server first, and survives it). A local build,
+//! or a server a deploy did not build, is `dev`, which never counts as a difference.
 
 use std::cell::Cell;
 
@@ -80,9 +80,15 @@ pub fn pill(store: Store) -> View {
                 div(class="glass fixed inset-x-0 top-[calc(env(safe-area-inset-top)+var(--space-1-2))] z-[85] mx-auto flex w-max max-w-[calc(100vw_-_2*var(--space))] items-center gap-1/2 rounded-full py-1/4 pl-1 pr-1/4 text-sm text-text", role="status") {
                     span(class="truncate") { "Polybius was updated" }
                     button(r#type="button", class="btn btn-small btn-primary shrink-0", on:click=|_| {
-                        if let Some(window) = web_sys::window() {
-                            let _ = window.location().reload();
-                        }
+                        // What is being written reaches the server first (a change waiting its turn goes now, and has
+                        // a moment to leave before the page does).
+                        crate::drafts::flush_all(true);
+                        gloo_timers::callback::Timeout::new(200, || {
+                            if let Some(window) = web_sys::window() {
+                                let _ = window.location().reload();
+                            }
+                        })
+                        .forget();
                     }) {
                         (icon("restart", "h-4 w-4"))
                         "Reload"

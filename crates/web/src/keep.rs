@@ -1,0 +1,442 @@
+//! What survives a reload, on this device. Each place's draft is copied into the browser's storage as it changes (its
+//! text, its files, when it changed, and whether the server was told it), so what the server never got (written while
+//! the connection was down, or in the last instant before a reload) comes back at the start; the server's copy wins when
+//! it is newer, or when the server was told this one (it was then sent, or changed, on another device). The bytes of a
+//! file still uploading, and the pieces of a voice message being recorded, wait in IndexedDB (`public/ui/keep.js`):
+//! after a reload the upload starts again, and the recording becomes a voice message in its place's draft.
+
+use std::cell::{Cell, RefCell};
+
+use polybius_protocol::Id;
+use serde::{Deserialize, Serialize};
+use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen_futures::JsFuture;
+
+use crate::store::{Draft, DraftKey};
+
+const DRAFT_PREFIX: &str = "polybius-draft-";
+const RECORDING_PREFIX: &str = "polybius-recording-";
+/// How long a recording's note may go unchanged before it counts as left behind (its page closed without saying so,
+/// a phone ending an app in the background). A recording goes on writing it every second.
+const STALE_MS: f64 = 5_000.0;
+
+thread_local! {
+    /// Whose drafts these are: the person signed in (none yet: 0).
+    static ME: Cell<Id> = const { Cell::new(0) };
+    /// The places where this page records now.
+    static RECORDING_HERE: RefCell<Vec<DraftKey>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The person signed in, whose drafts are kept.
+pub fn set_me(id: Id) {
+    ME.with(|me| me.set(id));
+}
+
+fn me() -> Id {
+    ME.with(Cell::get)
+}
+
+fn storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.local_storage().ok().flatten()
+}
+
+fn now() -> f64 {
+    js_sys::Date::now()
+}
+
+/// A place as its keys name it: the conversation, then the thread (0 for none).
+fn place_name(key: DraftKey) -> String {
+    format!("{}-{}", key.0, key.1.unwrap_or(0))
+}
+
+fn parse_place(name: &str) -> Option<DraftKey> {
+    let (channel, thread) = name.split_once('-')?;
+    let thread: Id = thread.parse().ok()?;
+    Some((channel.parse().ok()?, (thread != 0).then_some(thread)))
+}
+
+/// The browser storage's items whose key starts with `prefix`: what follows the prefix, and the value.
+fn stored_under(prefix: &str) -> Vec<(String, String)> {
+    let Some(storage) = storage() else { return Vec::new() };
+    let mut found = Vec::new();
+    for index in 0..storage.length().unwrap_or(0) {
+        if let Ok(Some(key)) = storage.key(index)
+            && let Some(rest) = key.strip_prefix(prefix)
+            && let Ok(Some(value)) = storage.get_item(&key)
+        {
+            found.push((rest.to_owned(), value));
+        }
+    }
+    found
+}
+
+/// A place's draft as this device keeps it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Backup {
+    pub draft: Draft,
+    /// When it last changed, by this device's clock (milliseconds).
+    pub at: f64,
+    /// Whether the server was told it (its text and its uploaded files) over an open connection.
+    pub told: bool,
+}
+
+/// Which copy of a place's draft comes back at the start.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Winner {
+    /// This device's: the same as the server's (perhaps with files still uploading), or newer and never told.
+    Local,
+    /// The server's (or none, if it has none): this device's copy was told it, or is older.
+    Server,
+}
+
+/// The server's copy of a place's draft, as `winner` compares it: its text, its files' ids, when it last changed (by
+/// the server's clock, in milliseconds).
+pub type ServerCopy<'a> = (&'a str, &'a [Id], i64);
+
+/// Which copy of a place's draft comes back: this device's, if the server has the same, or if the server was never
+/// told it and has nothing newer.
+pub fn winner(local: &Backup, server: Option<ServerCopy>) -> Winner {
+    let (body, files) = local.draft.uploaded();
+    let ids: Vec<Id> = files.iter().map(|a| a.id).collect();
+    let same = match server {
+        Some((text, files, _)) => text == body && files == ids.as_slice(),
+        None => body.is_empty() && ids.is_empty(),
+    };
+    if same {
+        return Winner::Local;
+    }
+    if local.told {
+        return Winner::Server;
+    }
+    match server {
+        #[allow(clippy::cast_precision_loss)]
+        Some((_, _, updated_at)) if updated_at as f64 > local.at => Winner::Server,
+        _ => Winner::Local,
+    }
+}
+
+/// What a backup becomes after a change: told only if it was and what the server keeps did not change.
+fn next_backup(before: Option<Backup>, draft: &Draft, at: f64) -> Backup {
+    let told = before.is_some_and(|b| b.told && b.draft.uploaded() == draft.uploaded());
+    Backup { draft: draft.clone(), at, told }
+}
+
+fn draft_item(key: DraftKey) -> String {
+    format!("{DRAFT_PREFIX}{}-{}", me(), place_name(key))
+}
+
+fn read(key: DraftKey) -> Option<Backup> {
+    storage()?.get_item(&draft_item(key)).ok().flatten().and_then(|text| serde_json::from_str(&text).ok())
+}
+
+fn write(key: DraftKey, backup: &Backup) {
+    if let (Some(storage), Ok(text)) = (storage(), serde_json::to_string(backup)) {
+        let _ = storage.set_item(&draft_item(key), &text);
+    }
+}
+
+/// Keeps a place's draft as it is now (an empty one is forgotten).
+pub fn save(key: DraftKey, draft: &Draft) {
+    if me() == 0 {
+        return;
+    }
+    if draft.is_empty() {
+        forget(key);
+        return;
+    }
+    write(key, &next_backup(read(key), draft, now()));
+}
+
+/// Keeps the server's copy of a place's draft, taken in: the server knows it.
+pub fn save_told(key: DraftKey, draft: &Draft) {
+    if me() == 0 {
+        return;
+    }
+    if draft.is_empty() {
+        forget(key);
+        return;
+    }
+    write(key, &Backup { draft: draft.clone(), at: now(), told: true });
+}
+
+/// Forgets a place's draft (it was sent, or emptied).
+pub fn forget(key: DraftKey) {
+    if let Some(storage) = storage() {
+        let _ = storage.remove_item(&draft_item(key));
+    }
+}
+
+/// The server was told a place's draft (its text, and its uploaded files' ids): if it is the one kept, it is told.
+pub fn told(key: DraftKey, body: &str, ids: &[Id]) {
+    let Some(mut backup) = read(key).filter(|b| !b.told) else { return };
+    let (text, files) = backup.draft.uploaded();
+    if text == body && files.iter().map(|a| a.id).eq(ids.iter().copied()) {
+        backup.told = true;
+        write(key, &backup);
+    }
+}
+
+/// Every place's draft this device keeps for the person signed in.
+pub fn backups() -> Vec<(DraftKey, Backup)> {
+    if me() == 0 {
+        return Vec::new();
+    }
+    stored_under(&format!("{DRAFT_PREFIX}{}-", me()))
+        .into_iter()
+        .filter_map(|(place, text)| Some((parse_place(&place)?, serde_json::from_str(&text).ok()?)))
+        .collect()
+}
+
+// ---- IndexedDB, through `public/ui/keep.js` ----------------------------------------------------------------------
+
+fn helper() -> Option<JsValue> {
+    web_sys::window().and_then(|w| js_sys::Reflect::get(&w, &JsValue::from_str("polybiusKeep")).ok()).filter(JsValue::is_object)
+}
+
+/// Waits for the helper to load (it loads beside the app), five seconds at most.
+async fn ready() -> bool {
+    for _ in 0..100 {
+        if helper().is_some() {
+            return true;
+        }
+        gloo_timers::future::TimeoutFuture::new(50).await;
+    }
+    false
+}
+
+/// Asks the helper something now (so what is asked runs in that order), and gives its promise.
+fn ask(name: &str, args: &[JsValue]) -> Option<js_sys::Promise> {
+    let helper = helper()?;
+    let function = js_sys::Reflect::get(&helper, &JsValue::from_str(name)).ok()?.dyn_into::<js_sys::Function>().ok()?;
+    let args: js_sys::Array = args.iter().collect();
+    function.apply(&helper, &args).ok()?.dyn_into::<js_sys::Promise>().ok()
+}
+
+async fn answer(promise: Option<js_sys::Promise>) -> JsValue {
+    match promise {
+        Some(promise) => JsFuture::from(promise).await.unwrap_or(JsValue::UNDEFINED),
+        None => JsValue::UNDEFINED,
+    }
+}
+
+fn upload_item(key: &str) -> String {
+    format!("{}:up:{key}", me())
+}
+
+/// Keeps the bytes of a file being uploaded until it is in.
+pub fn keep_upload(key: &str, blob: &web_sys::Blob) {
+    let _ = ask("put", &[JsValue::from_str(&upload_item(key)), blob.into()]);
+}
+
+/// The bytes kept of a file that was uploading, if any.
+pub async fn upload_bytes(key: &str) -> Option<web_sys::Blob> {
+    if !ready().await {
+        return None;
+    }
+    answer(ask("get", &[JsValue::from_str(&upload_item(key))])).await.dyn_into::<web_sys::Blob>().ok()
+}
+
+/// Forgets the bytes of a file that is in (or given up on).
+pub fn forget_upload(key: &str) {
+    let _ = ask("remove", &[JsValue::from_str(&upload_item(key))]);
+}
+
+/// Forgets the bytes of every file that was uploading, but those still wanted (once, at the start).
+pub async fn clean_uploads(wanted: Vec<String>) {
+    if !ready().await {
+        return;
+    }
+    let keep: js_sys::Array = wanted.iter().map(|key| JsValue::from_str(&upload_item(key))).collect();
+    answer(ask("clean", &[JsValue::from_str(&format!("{}:up:", me())), keep.into()])).await;
+}
+
+/// What is noted of a recording under way in a place: which one, its type, its length so far, when it was last noted,
+/// and whether its page has gone.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct RecordingNote {
+    id: u64,
+    mime: String,
+    ms: i64,
+    at: f64,
+    #[serde(default)]
+    left: bool,
+}
+
+fn recording_item(key: DraftKey) -> String {
+    format!("{RECORDING_PREFIX}{}-{}", me(), place_name(key))
+}
+
+fn pieces_prefix(key: DraftKey, id: u64) -> String {
+    format!("{}:rec:{}:{id}:", me(), place_name(key))
+}
+
+fn read_note(key: DraftKey) -> Option<RecordingNote> {
+    storage()?.get_item(&recording_item(key)).ok().flatten().and_then(|text| serde_json::from_str(&text).ok())
+}
+
+fn write_note(key: DraftKey, note: &RecordingNote) {
+    if let (Some(storage), Ok(text)) = (storage(), serde_json::to_string(note)) {
+        let _ = storage.set_item(&recording_item(key), &text);
+    }
+}
+
+/// Keeps the next piece of a recording under way (`seq`: its number), with its type and its length so far.
+pub fn keep_piece(key: DraftKey, id: u64, seq: u32, mime: &str, ms: i64, piece: &web_sys::Blob) {
+    if me() == 0 {
+        return;
+    }
+    let _ = ask("put", &[JsValue::from_str(&format!("{}{seq:06}", pieces_prefix(key, id))), piece.into()]);
+    write_note(key, &RecordingNote { id, mime: mime.to_owned(), ms, at: now(), left: false });
+    RECORDING_HERE.with(|here| {
+        let mut here = here.borrow_mut();
+        if !here.contains(&key) {
+            here.push(key);
+        }
+    });
+}
+
+/// Forgets a recording's pieces: it was sent, kept in its draft, or thrown away.
+pub fn forget_recording(key: DraftKey, id: u64) {
+    let _ = ask("clean", &[JsValue::from_str(&pieces_prefix(key, id)), js_sys::Array::new().into()]);
+    if read_note(key).is_some_and(|n| n.id == id)
+        && let Some(storage) = storage()
+    {
+        let _ = storage.remove_item(&recording_item(key));
+    }
+    RECORDING_HERE.with(|here| here.borrow_mut().retain(|k| *k != key));
+}
+
+/// The page is going: its recordings under way are left behind, for the next start to take in.
+pub fn leaving() {
+    for key in RECORDING_HERE.with(|here| here.borrow().clone()) {
+        if let Some(mut note) = read_note(key) {
+            note.left = true;
+            write_note(key, &note);
+        }
+    }
+}
+
+/// Whether a recording's note says it was left behind: its page said so, or it stopped being noted a while ago.
+fn left_behind(left: bool, at: f64, now: f64) -> bool {
+    left || now - at > STALE_MS
+}
+
+/// A recording left behind by a page that went: its place, which one, its length, and its pieces as one file.
+pub struct LeftRecording {
+    pub key: DraftKey,
+    pub id: u64,
+    pub ms: i64,
+    pub blob: web_sys::Blob,
+}
+
+/// The recordings left behind (once, at the start): those this page does not record, whose page went.
+pub async fn left_recordings() -> Vec<LeftRecording> {
+    if me() == 0 || !ready().await {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for (place, text) in stored_under(&format!("{RECORDING_PREFIX}{}-", me())) {
+        let (Some(key), Ok(note)) = (parse_place(&place), serde_json::from_str::<RecordingNote>(&text)) else { continue };
+        if !left_behind(note.left, note.at, now()) || RECORDING_HERE.with(|here| here.borrow().contains(&key)) {
+            continue;
+        }
+        let pieces = answer(ask("list", &[JsValue::from_str(&pieces_prefix(key, note.id))])).await;
+        let pieces: js_sys::Array = pieces.dyn_into().unwrap_or_default();
+        if pieces.length() == 0 {
+            forget_recording(key, note.id);
+            continue;
+        }
+        let options = web_sys::BlobPropertyBag::new();
+        options.set_type(&note.mime);
+        match web_sys::Blob::new_with_blob_sequence_and_options(&pieces, &options) {
+            Ok(blob) => found.push(LeftRecording { key, id: note.id, ms: note.ms, blob }),
+            Err(_) => forget_recording(key, note.id),
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use polybius_protocol::{Attachment, AttachmentKind};
+
+    use super::*;
+    use crate::store::{DraftFile, Upload};
+
+    fn file(id: Id) -> DraftFile {
+        DraftFile::Uploaded(Attachment {
+            id,
+            name: format!("{id}.png"),
+            mime: "image/png".into(),
+            size: 1,
+            kind: AttachmentKind::Image,
+            duration_ms: None,
+            transcript: None,
+        })
+    }
+
+    fn uploading(key: &str) -> DraftFile {
+        DraftFile::Uploading(Upload { key: key.into(), name: "big.pdf".into(), mime: "".into(), size: 9, voice_ms: None })
+    }
+
+    fn backup(text: &str, files: Vec<DraftFile>, at: f64, told: bool) -> Backup {
+        Backup { draft: Draft { text: text.into(), files }, at, told }
+    }
+
+    #[test]
+    fn the_same_copy_comes_back_with_its_uploads() {
+        let local = backup("Look \u{FFFC} and \u{FFFC}", vec![file(7), uploading("u1")], 1_000.0, true);
+        // The server keeps the uploaded file only, and its place.
+        assert_eq!(winner(&local, Some(("Look \u{FFFC} and ", &[7], 5_000))), Winner::Local);
+        // A draft of files still uploading only: the server has nothing of it.
+        assert_eq!(winner(&backup("\u{FFFC}", vec![uploading("u1")], 1_000.0, true), None), Winner::Local);
+    }
+
+    #[test]
+    fn what_the_server_never_got_comes_back() {
+        // Written while the connection was down, or just before a reload.
+        let local = backup("Hello world", Vec::new(), 2_000.0, false);
+        assert_eq!(winner(&local, Some(("Hello", &[], 1_500))), Winner::Local);
+        assert_eq!(winner(&local, None), Winner::Local);
+        // Unless the server's is newer: written on another device afterwards.
+        assert_eq!(winner(&local, Some(("Hello there", &[], 9_000))), Winner::Server);
+    }
+
+    #[test]
+    fn what_the_server_was_told_follows_the_server() {
+        // Sent from another device: the server has nothing, and the message must not come back as a draft.
+        let local = backup("Hello", Vec::new(), 2_000.0, true);
+        assert_eq!(winner(&local, None), Winner::Server);
+        // Changed on another device, even by a clock behind this one's.
+        assert_eq!(winner(&local, Some(("Hello again", &[], 1_000))), Winner::Server);
+    }
+
+    #[test]
+    fn a_change_is_told_again_only_if_what_the_server_keeps_changed() {
+        let told = backup("Hi", Vec::new(), 1.0, true);
+        // A file starts uploading: the server keeps the same.
+        let more = Draft { text: "Hi\u{FFFC}".into(), files: vec![uploading("u1")] };
+        assert!(next_backup(Some(told.clone()), &more, 2.0).told);
+        // The words change: not told yet.
+        let other = Draft { text: "Hi!".into(), files: Vec::new() };
+        assert!(!next_backup(Some(told), &other, 2.0).told);
+        assert!(!next_backup(None, &other, 2.0).told);
+    }
+
+    #[test]
+    fn places_are_named_and_read_back() {
+        assert_eq!(place_name((4, None)), "4-0");
+        assert_eq!(place_name((4, Some(12))), "4-12");
+        assert_eq!(parse_place("4-0"), Some((4, None)));
+        assert_eq!(parse_place("4-12"), Some((4, Some(12))));
+        assert_eq!(parse_place("4"), None);
+        assert_eq!(parse_place("x-1"), None);
+    }
+
+    #[test]
+    fn a_recording_is_left_behind_when_its_page_said_so_or_went_quiet() {
+        assert!(left_behind(true, 10_000.0, 10_100.0));
+        assert!(!left_behind(false, 10_000.0, 12_000.0));
+        assert!(left_behind(false, 10_000.0, 16_000.0));
+    }
+}

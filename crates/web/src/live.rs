@@ -27,13 +27,9 @@ thread_local! {
 const USE_EVERY_MS: f64 = 30_000.0;
 
 /// Tells the server something over the connection open now (nothing if none is: what goes on is told again when one
-/// opens).
-pub fn say(text: String) {
-    OUTGOING.with(|slot| {
-        if let Some(sender) = slot.borrow().as_ref() {
-            let _ = sender.unbounded_send(text);
-        }
-    });
+/// opens), and says whether one was.
+pub fn say(text: String) -> bool {
+    OUTGOING.with(|slot| slot.borrow().as_ref().is_some_and(|sender| sender.unbounded_send(text).is_ok()))
 }
 
 /// Says when the person uses the page (a key, a click, a touch, the pointer or the wheel moving), at most every half a
@@ -51,7 +47,7 @@ fn report_use() {
         let now = js_sys::Date::now();
         if now - LAST.with(std::cell::Cell::get) >= USE_EVERY_MS {
             LAST.with(|last| last.set(now));
-            say("active".to_owned());
+            let _ = say("active".to_owned());
         }
     });
     let options = web_sys::AddEventListenerOptions::new();
@@ -80,7 +76,9 @@ fn report_visibility() {
         return;
     }
     let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
-    let on_change = Closure::<dyn FnMut()>::new(|| say(visibility().to_owned()));
+    let on_change = Closure::<dyn FnMut()>::new(|| {
+        let _ = say(visibility().to_owned());
+    });
     let _ = document.add_event_listener_with_callback("visibilitychange", on_change.as_ref().unchecked_ref());
     on_change.forget(); // lives as long as the page
 }
@@ -113,6 +111,7 @@ async fn opened(socket: &WebSocket) -> bool {
 pub fn connect(store: Store) {
     report_visibility();
     report_use();
+    crate::drafts::watch_leaving();
     // A new sign-in starts a new connection; the previous one (if its loop still runs) stops at its next event.
     let generation = store.live_generation.get_untracked().wrapping_add(1);
     store.live_generation.set(generation);
