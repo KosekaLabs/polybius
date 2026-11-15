@@ -111,14 +111,15 @@ fn doing(activity: Activity) -> &'static str {
     }
 }
 
-/// What an agent is doing, in a word or two: using tools while a tool use of its own is under way, else thinking while
-/// a turn of its runs. None while it rests, or while only its subagents work (their count shows apart).
+/// What an agent is doing, in a word or two, as it goes on (`Thinking…`): using tools while a tool use of its own is
+/// under way, else thinking while a turn of its runs. None while it rests, or while only its subagents work (their
+/// count shows apart).
 pub fn agent_state(status: Option<&PartyStatus>) -> Option<&'static str> {
     let status = status?;
     if status.tools {
-        Some("Using tools")
+        Some("Using tools…")
     } else if status.thinking {
-        Some("Thinking")
+        Some("Thinking…")
     } else {
         None
     }
@@ -493,7 +494,7 @@ mod tests {
         assert_eq!(line_under_name(None, false, 0.0).as_deref(), Some("Offline"));
         // Else an agent's state, and nothing while it rests.
         let thinking = PartyStatus { thinking: true, ..PartyStatus::default() };
-        assert_eq!(line_under_name(Some(&thinking), true, 0.0).as_deref(), Some("Thinking"));
+        assert_eq!(line_under_name(Some(&thinking), true, 0.0).as_deref(), Some("Thinking…"));
         assert_eq!(line_under_name(Some(&PartyStatus::default()), true, 0.0), None);
         assert_eq!(line_under_name(None, true, 0.0), None);
     }
@@ -501,9 +502,9 @@ mod tests {
     #[test]
     fn an_agent_thinks_or_uses_tools() {
         let thinking = PartyStatus { thinking: true, ..PartyStatus::default() };
-        assert_eq!(agent_state(Some(&thinking)), Some("Thinking"));
+        assert_eq!(agent_state(Some(&thinking)), Some("Thinking…"));
         let tools = PartyStatus { thinking: true, tools: true, ..PartyStatus::default() };
-        assert_eq!(agent_state(Some(&tools)), Some("Using tools"));
+        assert_eq!(agent_state(Some(&tools)), Some("Using tools…"));
         // Its subagents alone at work leave it at rest: their count shows apart.
         let tasks = PartyStatus { subagents: 2, ..PartyStatus::default() };
         assert_eq!(agent_state(Some(&tasks)), None);

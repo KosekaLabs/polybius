@@ -4,7 +4,7 @@
 //! the person shares their drafts (Settings → Profile).
 //!
 //! The others' drafts show at the bottom of the conversation or thread, as faded bubbles in the order they began, each
-//! with its writer's picture and name, "writing…" (or "recording…"), its text as it will read once sent and its files.
+//! with its writer's picture and name, "Writing…" (or "Recording…"), its text as it will read once sent and its files.
 
 use std::{cell::RefCell, collections::HashMap};
 
@@ -224,7 +224,7 @@ pub fn writers_in(drafts: &[SharedDraft], channel_id: Id, thread_root: Option<Id
     here.into_iter().map(|d| d.user_id).collect()
 }
 
-/// One of the others' drafts, live: faded, with its writer's picture, name and role, "writing…" (or "recording…"), its
+/// One of the others' drafts, live: faded, with its writer's picture, name and role, "Writing…" (or "Recording…"), its
 /// text as it will read once sent, and its files.
 fn bubble(store: Store, channel_id: Id, thread_root: Option<Id>, user_id: Id) -> View {
     let current = create_selector(move || {
@@ -253,9 +253,9 @@ fn bubble(store: Store, channel_id: Id, thread_root: Option<Id>, user_id: Id) ->
                     span(class="text-sm font-semibold text-text") { (name.get_clone()) }
                     (tag)
                     (if recording.get() {
-                        view! { span(class="flex items-center gap-1/2 text-xs text-faint") { span(class="dot recording") "recording…" } }
+                        view! { span(class="flex items-center gap-1/2 text-xs text-faint") { span(class="dot recording") "Recording…" } }
                     } else {
-                        view! { span(class="text-xs text-faint") { "writing…" } }
+                        view! { span(class="text-xs text-faint") { "Writing…" } }
                     })
                 }
                 (match html.get_clone() {
