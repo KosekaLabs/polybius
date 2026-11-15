@@ -3,7 +3,8 @@
 //! whether its page is visible, which kind of device it is on, and which conversation it shows. An agent counts while a
 //! turn of its runs, in the conversation it runs for. The server credits the time every few seconds, split evenly
 //! between what is on screen at once, so two devices in front of someone never count twice. It keeps the time in
-//! minute buckets per party, per conversation shown (0: none) and per kind of device (none for an agent); after 30 days
+//! minute buckets per party, per conversation shown (0: none) and per kind of device (`phone`, `laptop` or `desktop`,
+//! `computer` before there were three; none for an agent); after 30 days
 //! the minutes are folded into their hours, and after 400 days they go.
 
 use std::{
@@ -63,6 +64,13 @@ impl Screens {
     /// A connection opened for `user` on a `device`: its page is in front of them until it says otherwise.
     pub fn open(&mut self, connection: u64, user: Id, device: Device) {
         self.pages.insert(connection, Page { user, device, visible: true, viewing: None });
+    }
+
+    /// A connection's device is now said to be of another kind.
+    pub fn kind(&mut self, connection: u64, device: Device) {
+        if let Some(page) = self.pages.get_mut(&connection) {
+            page.device = device;
+        }
     }
 
     /// A connection's page showed or hid.
@@ -358,14 +366,14 @@ mod tests {
     #[test]
     fn a_visible_page_counts_whether_or_not_it_is_used() {
         let mut screens = Screens::default();
-        screens.open(1, CY, Device::Computer);
+        screens.open(1, CY, Device::Laptop);
         screens.credit(T, &[]);
         // Nothing before the first credit.
         assert!(screens.take().is_empty());
         screens.view(1, Some(10));
         screens.credit(T + 5_000, &[]);
         screens.credit(T + 10_000, &[]);
-        assert_eq!(totals(&screens.take()), BTreeMap::from([((CY, 10, "computer"), 10_000)]));
+        assert_eq!(totals(&screens.take()), BTreeMap::from([((CY, 10, "laptop"), 10_000)]));
         // Hidden, it counts no more; shown again, it does, in no conversation.
         screens.visible(1, false);
         screens.credit(T + 15_000, &[]);
@@ -373,7 +381,7 @@ mod tests {
         screens.visible(1, true);
         screens.view(1, None);
         screens.credit(T + 20_000, &[]);
-        assert_eq!(totals(&screens.take()), BTreeMap::from([((CY, 0, "computer"), 5_000)]));
+        assert_eq!(totals(&screens.take()), BTreeMap::from([((CY, 0, "laptop"), 5_000)]));
         // Closed, nothing.
         screens.close(1);
         screens.credit(T + 25_000, &[]);
@@ -383,9 +391,9 @@ mod tests {
     #[test]
     fn two_screens_at_once_never_count_twice() {
         let mut screens = Screens::default();
-        screens.open(1, CY, Device::Computer);
+        screens.open(1, CY, Device::Laptop);
         screens.open(2, CY, Device::Phone);
-        screens.open(3, CY, Device::Computer);
+        screens.open(3, CY, Device::Laptop);
         screens.view(1, Some(10));
         screens.view(2, Some(11));
         screens.view(3, Some(10));
@@ -394,7 +402,7 @@ mod tests {
         screens.credit(T + 6_000, &[]);
         let sums = totals(&screens.take());
         // Cy's six seconds, half on each of the two things on his screens (two pages on the same count once).
-        assert_eq!(sums[&(CY, 10, "computer")], 3_000);
+        assert_eq!(sums[&(CY, 10, "laptop")], 3_000);
         assert_eq!(sums[&(CY, 11, "phone")], 3_000);
         assert_eq!(sums[&(ADA, 0, "phone")], 6_000);
         assert_eq!(sums.len(), 3);
@@ -413,10 +421,10 @@ mod tests {
     #[test]
     fn a_stall_credits_little() {
         let mut screens = Screens::default();
-        screens.open(1, CY, Device::Computer);
+        screens.open(1, CY, Device::Laptop);
         screens.credit(T, &[]);
         screens.credit(T + 10 * MINUTE, &[]);
-        assert_eq!(totals(&screens.take())[&(CY, 0, "computer")], MAX_GAP);
+        assert_eq!(totals(&screens.take())[&(CY, 0, "laptop")], MAX_GAP);
         // A clock going back credits nothing.
         screens.credit(T, &[]);
         assert!(screens.take().is_empty());
@@ -435,7 +443,7 @@ mod tests {
         let (db, dir) = workspace("fold").await;
         let now = T + 40 * DAY;
         let old = T + 3 * HOUR; // more than 30 days before now
-        let bucket = |start, channel| Bucket { user: CY, start, channel, device: "computer" };
+        let bucket = |start, channel| Bucket { user: CY, start, channel, device: "laptop" };
         store(&db, &[(bucket(old + MINUTE, 10), 20_000), (bucket(old + 2 * MINUTE, 10), 30_000)]).await;
         store(&db, &[(bucket(old + 2 * MINUTE, 10), 10_000), (bucket(old, 10), 5_000)]).await;
         store(&db, &[(bucket(old + 5 * MINUTE, 11), 1_000), (bucket(now - MINUTE, 10), 60_000)]).await;
@@ -451,9 +459,9 @@ mod tests {
         assert_eq!(
             kept,
             [
-                (old, 10, "computer".to_owned(), 65_000),
-                (old, 11, "computer".to_owned(), 1_000),
-                (now - MINUTE, 10, "computer".to_owned(), 60_000)
+                (old, 10, "laptop".to_owned(), 65_000),
+                (old, 11, "laptop".to_owned(), 1_000),
+                (now - MINUTE, 10, "laptop".to_owned(), 60_000)
             ]
         );
         // Folding again changes nothing.

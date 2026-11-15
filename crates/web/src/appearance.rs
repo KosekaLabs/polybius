@@ -1,8 +1,9 @@
 //! The theme and the mode: applied to the root element (`data-theme`, `data-mode`), remembered on this device, and kept
 //! in step with the system when the mode is `System`. index.html applies the remembered theme before the first paint;
-//! this module takes over once the app runs. The fonts are Polybius's own (themes.css), the same for everyone.
+//! this module takes over once the app runs. Each change is told to the server, which keeps how each device shows
+//! Polybius for its person's profile (`live.rs`). The fonts are Polybius's own (themes.css), the same for everyone.
 
-use polybius_protocol::{Mode, Theme};
+use polybius_protocol::{Appearance, Mode, Theme};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 
 const THEME_KEY: &str = "polybius-theme";
@@ -34,13 +35,28 @@ fn system_is_dark() -> bool {
     web_sys::window().and_then(|w| w.match_media(DARK_QUERY).ok().flatten()).is_some_and(|q| q.matches())
 }
 
+/// Whether a mode shows dark now (for `System`, as the system says).
+fn shows_dark(mode: Mode) -> bool {
+    match mode {
+        Mode::Light => false,
+        Mode::Dark => true,
+        Mode::System => system_is_dark(),
+    }
+}
+
+/// How this device shows Polybius now: the theme and the mode remembered, and whether it shows dark.
+pub fn current() -> Appearance {
+    let (theme, mode) = remembered();
+    Appearance { theme, mode, dark: shows_dark(mode) }
+}
+
 /// The choice remembered on this device, or the defaults (the house style, following the system).
 pub fn remembered() -> (Theme, Mode) {
     let get = |key| storage().and_then(|s| s.get_item(key).ok().flatten());
     // The default theme had another name before it was "mono"; a device that chose it keeps it.
     let theme = get(THEME_KEY)
         .map(|id| if id == "koseka" { "mono".to_owned() } else { id })
-        .and_then(|id| Theme::ALL.into_iter().find(|t| t.id() == id))
+        .and_then(|id| Theme::of_id(&id))
         .unwrap_or_default();
     let mode = match get(MODE_KEY).as_deref() {
         Some("light") => Mode::Light,
@@ -55,30 +71,20 @@ pub fn change(theme: Theme, mode: Mode) {
     with_transition(move || apply(theme, mode));
 }
 
-/// Paints the root element with the theme and the mode, and remembers them on this device.
+/// Paints the root element with the theme and the mode, remembers them on this device, and tells the server.
 pub fn apply(theme: Theme, mode: Mode) {
     let Some(root) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.document_element()) else {
         return;
     };
-    let dark = match mode {
-        Mode::Light => false,
-        Mode::Dark => true,
-        Mode::System => system_is_dark(),
-    };
+    let dark = shows_dark(mode);
     let _ = root.set_attribute("data-theme", theme.id());
     let _ = root.set_attribute("data-mode", if dark { "dark" } else { "light" });
     paint_browser_bar(&root);
     if let Some(s) = storage() {
         let _ = s.set_item(THEME_KEY, theme.id());
-        let _ = s.set_item(
-            MODE_KEY,
-            match mode {
-                Mode::System => "system",
-                Mode::Light => "light",
-                Mode::Dark => "dark",
-            },
-        );
+        let _ = s.set_item(MODE_KEY, mode.id());
     }
+    crate::live::say_appearance(Appearance { theme, mode, dark });
 }
 
 /// Gives the browser's (and an installed app's) bar the theme's background, read from the `--bg` token.

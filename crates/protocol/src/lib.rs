@@ -42,6 +42,24 @@ impl Theme {
             Theme::Rose => "rose",
         }
     }
+
+    /// Its name, as people read it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Theme::Mono => "Mono",
+            Theme::Clay => "Clay",
+            Theme::Honey => "Honey",
+            Theme::Sage => "Sage",
+            Theme::Tide => "Tide",
+            Theme::Heather => "Heather",
+            Theme::Rose => "Rose",
+        }
+    }
+
+    /// The theme of a name, as `id` gives it.
+    pub fn of_id(id: &str) -> Option<Theme> {
+        Theme::ALL.into_iter().find(|t| t.id() == id)
+    }
 }
 
 /// Whether a theme is shown light, dark, or as the system says.
@@ -52,6 +70,26 @@ pub enum Mode {
     System,
     Light,
     Dark,
+}
+
+impl Mode {
+    /// Its name, as kept: `system`, `light`, `dark`.
+    pub fn id(self) -> &'static str {
+        match self {
+            Mode::System => "system",
+            Mode::Light => "light",
+            Mode::Dark => "dark",
+        }
+    }
+
+    /// The mode of a name, as `id` gives it (`System` for any other).
+    pub fn of_id(id: &str) -> Mode {
+        match id {
+            "light" => Mode::Light,
+            "dark" => Mode::Dark,
+            _ => Mode::System,
+        }
+    }
 }
 
 /// Every record is identified by the integer the database gives it.
@@ -139,49 +177,123 @@ pub enum Presence {
     Offline,
 }
 
-/// The kind of device a live connection is open on: a phone (a tablet counts as one) or a computer. A client says which
-/// as it connects (`/api/live?device=phone`); one that says nothing is taken for a computer.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// The kind of a device: a phone (a tablet counts as one), a laptop or a desktop computer, in the order they show. A
+/// page guesses its kind as it connects (a computer is taken for a laptop: a browser cannot tell the two apart), and its
+/// person may set it in the settings; an older page says `computer`, taken for a laptop too.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Device {
     Phone,
     #[default]
-    Computer,
+    #[serde(alias = "computer")]
+    Laptop,
+    Desktop,
 }
 
 impl Device {
-    /// The device's name, as a client says it.
+    /// Every kind, in the order they show: a phone, a laptop, a desktop.
+    pub const ALL: [Device; 3] = [Device::Phone, Device::Laptop, Device::Desktop];
+
+    /// The kind's name, as a client says it and the server keeps it.
     pub fn as_str(self) -> &'static str {
         match self {
             Device::Phone => "phone",
-            Device::Computer => "computer",
+            Device::Laptop => "laptop",
+            Device::Desktop => "desktop",
         }
     }
 
-    /// The device a client says it is on (a computer, unless it says `phone`).
+    /// The kind a client says it is on: a laptop, unless it says `phone` or `desktop` (an older page says `computer`).
     pub fn named(name: Option<&str>) -> Self {
-        if name == Some("phone") { Device::Phone } else { Device::Computer }
-    }
-}
-
-/// The kinds of device a person is on: while they are online, those they used in the last five minutes; while they are
-/// idle, those Polybius is open on; none while they are offline, nor for an agent.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Devices {
-    #[serde(default)]
-    pub phone: bool,
-    #[serde(default)]
-    pub computer: bool,
-}
-
-impl Devices {
-    /// Adds a device of this kind.
-    pub fn add(&mut self, device: Device) {
-        match device {
-            Device::Phone => self.phone = true,
-            Device::Computer => self.computer = true,
+        match name {
+            Some("phone") => Device::Phone,
+            Some("desktop") => Device::Desktop,
+            _ => Device::Laptop,
         }
     }
+
+    /// The kind in a word, for a label: `Phone`, `Laptop`, `Desktop`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Device::Phone => "Phone",
+            Device::Laptop => "Laptop",
+            Device::Desktop => "Desktop",
+        }
+    }
+}
+
+/// A device a person is on, as their status tells it: its kind and its name (empty for a page too old to say).
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct OnDevice {
+    pub kind: Device,
+    #[serde(default)]
+    pub name: String,
+}
+
+/// The longest name a device may have, in characters.
+pub const MAX_DEVICE_NAME: usize = 40;
+
+/// A device's name as it is kept, or what is wrong with it: trimmed, one line, `MAX_DEVICE_NAME` characters at most, and
+/// not empty.
+pub fn clean_device_name(raw: &str) -> Result<String, &'static str> {
+    let name = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() {
+        return Err("A device needs a name.");
+    }
+    if name.chars().count() > MAX_DEVICE_NAME {
+        return Err("A device's name is 40 characters at most.");
+    }
+    if name.chars().any(char::is_control) {
+        return Err("A device's name holds no control characters.");
+    }
+    Ok(name)
+}
+
+/// How a device shows Polybius: the theme and the mode chosen there, and whether it shows dark now (the mode, or the
+/// system's, for `System`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Appearance {
+    pub theme: Theme,
+    pub mode: Mode,
+    #[serde(default)]
+    pub dark: bool,
+}
+
+/// What a client says over its live connection when its appearance changes (`{"appearance": {...}}`): the theme or the
+/// mode chosen on its device, or the system switching between light and dark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppearanceSignal {
+    pub appearance: Appearance,
+}
+
+/// A device of a person's, as Polybius knows it (`GET /api/parties/{id}/devices`): each browser they use it in keeps an
+/// id of its own and says, as it connects, its kind, a name guessed for it and how it shows Polybius. The person renames
+/// it, sets its kind or forgets it in the settings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnownDevice {
+    pub id: Id,
+    pub name: String,
+    pub kind: Device,
+    pub appearance: Appearance,
+    pub first_seen: Timestamp,
+    /// When its person last used it (while it is in use, about now).
+    pub last_active: Timestamp,
+    /// Whether it is open now: online while used in the last five minutes, idle while open but untouched, else
+    /// offline.
+    pub presence: Presence,
+    /// The id the browser keeps, told only to the device's person (so a page knows which is itself).
+    #[serde(default)]
+    pub key: Option<String>,
+}
+
+/// What `PATCH /api/me/devices/{id}` takes: a device's new name, or kind, each changed only if given.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EditDevice {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub kind: Option<Device>,
 }
 
 /// What a person is doing in a conversation: writing a message, recording a voice message, or sending a file.
@@ -205,7 +317,7 @@ pub enum WritingTo {
 }
 
 /// A party as everyone sees them, wherever they are: whether they are here (and when they were last online, since when
-/// they are idle, and on which kinds of device), what they are doing now (never where), and for an agent, whether a turn
+/// they are idle, and on which devices), what they are doing now (never where), and for an agent, whether a turn
 /// of its runs, whether a tool use of its own is under way in it, and how many of its subagents run. The server tells
 /// each one looking to whom the party writes, in its own terms (`writing_to`), and nothing more of where.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,8 +343,11 @@ pub struct PartyStatus {
     pub tools: bool,
     #[serde(default)]
     pub subagents: u32,
+    /// The devices a person is on (none for an agent, nor while offline): while they are online, those used in the
+    /// last five minutes; while they are idle, those open. Each device once, by kind (a phone, a laptop, a desktop)
+    /// then name.
     #[serde(default)]
-    pub devices: Devices,
+    pub on: Vec<OnDevice>,
 }
 
 /// What a person is doing in a conversation (or a thread in it), as the others there see it.
@@ -435,8 +550,15 @@ pub struct TimeConnected {
     pub step: i64,
     /// The start of each bucket of the period with time in it, and how many seconds.
     pub buckets: Vec<(Timestamp, u32)>,
-    /// The seconds of the period spent on a phone, and on a computer (none for an agent).
+    /// The seconds of the period spent on a phone, a laptop and a desktop (none for an agent). Time recorded before
+    /// devices had three kinds, on a "computer", counts as a laptop's.
     pub phone: u64,
+    #[serde(default)]
+    pub laptop: u64,
+    #[serde(default)]
+    pub desktop: u64,
+    /// A laptop's and a desktop's together (for pages from before the three kinds).
+    #[serde(default)]
     pub computer: u64,
 }
 
@@ -998,6 +1120,11 @@ pub enum Event {
     ChannelOrder(ChannelOrder),
     /// The admin let someone watch the server's resources, or no longer: those who may now (the admin always may).
     MonitorGrants(Vec<Id>),
+    /// A person's devices changed: one was added, renamed, given another kind or forgotten, opened or closed, or shows
+    /// another theme (sent to everyone, who read the list again if they show it).
+    DevicesChanged {
+        user_id: Id,
+    },
 }
 
 /// What an entry of a conversation's files is, which decides how it opens.

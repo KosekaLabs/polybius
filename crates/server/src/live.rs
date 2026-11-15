@@ -1,7 +1,9 @@
 //! Live events: every change is broadcast inside the server, and each signed-in client's WebSocket (`GET /api/live`)
 //! forwards the events meant for its person. A client that falls too far behind is disconnected; it reconnects and
 //! reloads what it shows. A connection whose session ended (signed out, expired) closes within a minute. A client says
-//! as it connects whether it is on a phone or a computer (`?device=phone`; a computer if it says nothing), and it says
+//! as it connects which device it is on (`?device=phone&id=…&name=iPhone&theme=clay&mode=system&dark=true`: its kind,
+//! the id its browser keeps, a name guessed for it and how it shows Polybius, for the devices each person has,
+//! `devices.rs`; a laptop if it says nothing), and again when how it shows Polybius changes (an `AppearanceSignal`); it says
 //! whether its page is in front of its person (`visible` or `hidden`), so notifications go only to those who would not
 //! see the message otherwise, and when its person uses it (`active`) or starts or stops doing something in a
 //! conversation (an `ActivitySignal`), for who is here and what they are doing (`presence.rs`). It also sends what its
@@ -27,14 +29,17 @@ use axum::{
     response::Response,
 };
 use futures_util::{SinkExt, StreamExt};
-use polybius_protocol::{ActivitySignal, Device, DraftSignal, Event, Id, PartyStatus, PlaceActivity, ViewingSignal};
+use polybius_protocol::{
+    ActivitySignal, AppearanceSignal, Device, DraftSignal, Event, Id, PartyStatus, PlaceActivity, ViewingSignal,
+};
 use tokio::sync::broadcast;
 
 use crate::{
     AppState,
     auth::CurrentUser,
+    devices::Seen,
     drafts::Drafts,
-    presence::{Audience, Changes, Status, Tracker},
+    presence::{Audience, Changes, OpenOn, Status, Tracker},
     screentime::Screens,
 };
 
@@ -160,11 +165,23 @@ impl Live {
     }
 }
 
-/// What a client says as it opens its live connection: the kind of device it is on (`phone` or `computer`).
+/// What a client says as it opens its live connection: the kind of device it is on (`phone`, `laptop` or `desktop`;
+/// `computer` from an older page), and from a page that keeps one, its device's id, a name for it, and how it shows
+/// Polybius (theme, mode, dark).
 #[derive(serde::Deserialize)]
 pub struct Opening {
     #[serde(default)]
     device: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    theme: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    dark: bool,
 }
 
 /// `GET /api/live`: the WebSocket that carries the signed-in person's events.
@@ -177,24 +194,48 @@ pub async fn connect(
 ) -> Response {
     let events = state.live.tx.subscribe();
     let session = crate::auth::session_hash(&headers).unwrap_or_default();
-    let device = Device::named(opening.device.as_deref());
-    ws.on_upgrade(move |socket| forward(socket, events, me.id, device, state, session))
+    let kind = Device::named(opening.device.as_deref());
+    // A person's page names its device, which is kept among theirs; an agent has none.
+    let seen = Seen::from_opening(
+        opening.id.as_deref(),
+        kind,
+        opening.name.as_deref(),
+        opening.theme.as_deref(),
+        opening.mode.as_deref(),
+        opening.dark,
+    )
+    .filter(|_| !me.is_agent);
+    let on = match seen {
+        Some(seen) => match crate::devices::seen(&state.db, me.id, &seen, crate::db::now()).await {
+            Ok(on) => on,
+            Err(e) => {
+                tracing::warn!("Could not keep a device of user {}: {e:?}", me.id);
+                OpenOn::from(kind)
+            }
+        },
+        None => OpenOn::from(kind),
+    };
+    ws.on_upgrade(move |socket| forward(socket, events, me.id, on, state, session))
 }
 
 async fn forward(
     socket: WebSocket,
     mut events: broadcast::Receiver<Envelope>,
     me: Id,
-    device: Device,
+    on: OpenOn,
     state: AppState,
     session: String,
 ) {
     let (mut outgoing, mut incoming) = socket.split();
     // A page that just connected is in front of its person until it says otherwise.
     let connection = state.live.next_connection.fetch_add(1, Ordering::Relaxed);
-    let joined = state.live.track(|tracker| tracker.connect(connection, me, device, crate::db::now()));
-    state.live.screens(|screens| screens.open(connection, me, device));
+    let device = on.id;
+    state.live.screens(|screens| screens.open(connection, me, on.kind));
+    let joined = state.live.track(|tracker| tracker.connect(connection, me, on, crate::db::now()));
     crate::presence::tell(&state, joined).await;
+    if device.is_some() {
+        crate::devices::tell_changed(&state, me);
+    }
     let mut members: HashMap<Id, (Instant, Audience)> = HashMap::new();
     let mut reader = Reader::new(me);
     let mut check = tokio::time::interval(std::time::Duration::from_secs(60));
@@ -236,6 +277,14 @@ async fn forward(
                                 let audience = audience_of(&state, draft.channel_id, me, &mut members).await;
                                 crate::drafts::take(&state, connection, me, draft, audience).await;
                                 state.live.track(|tracker| tracker.used(connection, now))
+                            } else if let Ok(AppearanceSignal { appearance }) = serde_json::from_str::<AppearanceSignal>(other) {
+                                // How its device shows Polybius now, kept with it.
+                                if let Some(id) = device
+                                    && crate::devices::appearance(&state.db, me, id, appearance).await.unwrap_or(false)
+                                {
+                                    crate::devices::tell_changed(&state, me);
+                                }
+                                Changes::default()
                             } else if let Ok(ViewingSignal { viewing }) = serde_json::from_str::<ViewingSignal>(other) {
                                 // Only a conversation its person is in counts as shown.
                                 let viewing = match viewing {
@@ -257,8 +306,14 @@ async fn forward(
         }
     }
     state.live.screens(|screens| screens.close(connection));
+    // When its device was last used is kept as the page goes.
+    let last_use = state.live.track(|tracker| tracker.connection_use(connection));
     let left = state.live.track(|tracker| tracker.disconnect(connection, crate::db::now()));
     crate::presence::tell(&state, left).await;
+    if let Some(used) = last_use {
+        crate::devices::used(&state.db, &[used]).await;
+        crate::devices::tell_changed(&state, me);
+    }
     crate::drafts::disconnected(&state, me, connection);
     let _ = outgoing.close().await;
 }
