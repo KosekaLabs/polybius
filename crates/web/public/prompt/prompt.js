@@ -12,8 +12,8 @@
 //   box.destroy()
 //
 // `look` is "glass" (the default: a pill of glass, the attach and record buttons at its start) or "bubble" (no glass of
-// its own, the text flush with the host's messages, those buttons beside the send button at its end), for a box that is
-// a bubble of a conversation.
+// its own, the attach button at its start and the record button at its end, which the send button replaces while there
+// is something to send), for a box that is a bubble of a conversation.
 //
 // Content is {text, files}: the text holds one U+FFFC OBJECT REPLACEMENT CHARACTER where each file sits, and `files`
 // lists the files' descriptions ({key, name, mime, size, kind, url, pending, …}) in the order of those characters.
@@ -791,9 +791,11 @@ function mount(host, options) {
 	const bandTop = element("div", "pbx-band pbx-band-top")
 	const bandBottom = element("div", "pbx-band pbx-band-bottom")
 	const caret = element("div", "pbx-caret")
-	// Attach and record, side by side; while a voice message is recorded, its pill (pause, resume) takes their place.
+	// Attach and record, side by side (in the bubble look, record at the end, in the send button's place while there is
+	// nothing to send); while a voice message is recorded, its pill (pause, resume) takes their place.
+	const bubble = options.look === "bubble"
 	const tools = element("div", "pbx-tools")
-	const attachButton = roundButton("pbx-attach", labels.attach, "paperclip")
+	const attachButton = roundButton("pbx-attach", labels.attach, "add")
 	const recordButton = roundButton("pbx-record", labels.record, "microphone")
 	const recording = element("button", "pbx-rec")
 	const recordingGlyph = element("span", "pbx-rec-glyph")
@@ -807,7 +809,7 @@ function mount(host, options) {
 	recording.type = "button"
 	recording.hidden = true
 	recording.append(recordingGlyph, recordingTime)
-	tools.append(attachButton, recordButton, recording)
+	tools.append(attachButton, ...(bubble ? [] : [recordButton]), recording)
 	send.setAttribute("aria-disabled", "true")
 	mentions.id = `pbx-parties-${++boxesMounted}`
 	mentions.setAttribute("role", "listbox")
@@ -827,7 +829,8 @@ function mount(host, options) {
 	editor.setAttribute("aria-autocomplete", "list")
 	editor.spellcheck = true
 
-	root.append(glass, editor, placeholder, bandTop, bandBottom, caret, tools, send, mentions, preview)
+	root.append(glass, editor, placeholder, bandTop, bandBottom, caret, tools, ...(bubble ? [recordButton] : []), send)
+	root.append(mentions, preview)
 
 	// ---- State -----------------------------------------------------------------------------------------------------
 
