@@ -2,7 +2,7 @@
 //! and the members (who they are, the channels they are in, and their rights). The admin is in neither list: their
 //! profile is their own card. The server checks every change as the admin's.
 
-use polybius_protocol::{ChannelName, EditParty, Event, Id, PartyChannels, Role, User};
+use polybius_protocol::{Channel, ChannelName, EditParty, Event, Id, PartyChannels, Role, User};
 use sycamore::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -198,11 +198,40 @@ pub fn members_card(store: Store) -> View {
             Keyed(list=members, view=move |id| member_row(store, id, places, mine), key=|id| *id)
         }
     };
-    card("Members", "Only the admin sees this. Members change their own name and picture.", content)
+    card(
+        "Members",
+        "Only the admin sees this. Members change their own name and picture. A crown lets a member manage that channel.",
+        content,
+    )
 }
 
-/// One member: their picture, name and handle, the channels they are in (removable from those the admin is in), and
-/// their rights.
+/// Lets a member manage one of their channels, or no longer, and marks it so in the list (the admin only).
+fn set_manager(store: Store, places: Signal<Option<Vec<PartyChannels>>>, party: Id, channel: Id, manages: bool) {
+    spawn_local(async move {
+        let path = format!("/api/channels/{channel}/managers/{party}");
+        let done = if manages { api::put::<Channel>(&path, &()).await } else { api::delete::<Channel>(&path).await };
+        match done {
+            Ok(changed) => {
+                // (Kept only where the admin is in it: a channel they are not in stays out of their sidebar.)
+                if store.channel(changed.id).is_some() {
+                    store.apply(Event::ChannelUpdated(changed));
+                }
+                if places.is_alive() {
+                    places.update(|all| {
+                        let theirs = all.iter_mut().flatten().filter(|p| p.party == party).flat_map(|p| p.channels.iter_mut());
+                        for listed in theirs.filter(|c| c.id == channel) {
+                            listed.manages = manages;
+                        }
+                    });
+                }
+            }
+            Err(e) => store.fail(e),
+        }
+    });
+}
+
+/// One member: their picture, name and handle, the channels they are in (removable from those the admin is in, each
+/// with a crown to let them manage it), and their rights.
 fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, mine: ReadSignal<Vec<(Id, Vec<Id>)>>) -> View {
     let who = create_selector(move || store.user(id).map(|u| (u.display_name, format!("@{}", u.username))).unwrap_or_default());
     let channels = create_selector(move || {
@@ -231,8 +260,35 @@ fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, 
             .into_iter()
             .map(|channel| {
                 let removable = mine.with(|all| all.iter().any(|(c, _)| *c == channel.id));
-                let glyph = icon(channel.icon.clone().unwrap_or_else(|| "linear/hashtag".into()), "h-3.5 w-3.5 shrink-0");
+                // (A channel's picture is shown to its members only.)
+                let glyph = match channel.picture.filter(|_| removable) {
+                    Some(version) => {
+                        let src = format!("/api/channels/{}/picture?v={version}", channel.id);
+                        view! { img(class="h-3.5 w-3.5 shrink-0 rounded-full object-cover", src=src, alt="", loading="lazy") }
+                    }
+                    None => icon(channel.icon.clone().unwrap_or_else(|| "linear/hashtag".into()), "h-3.5 w-3.5 shrink-0"),
+                };
                 let name = channel.name.clone();
+                let manages = channel.manages;
+                let channel_id = channel.id;
+                let crown = {
+                    let label = if manages {
+                        format!("{person} manages {}: let them no longer", channel.name)
+                    } else {
+                        format!("Let {person} manage {}", channel.name)
+                    };
+                    let title = label.clone();
+                    view! {
+                        button(
+                            r#type="button",
+                            class="manage-toggle",
+                            aria-pressed=manages.to_string(),
+                            title=title,
+                            aria-label=label,
+                            on:click=move |_| set_manager(store, places, id, channel_id, !manages),
+                        ) { (icon(if manages { "bold/crown-minimalistic" } else { "crown-minimalistic" }, "h-3.5 w-3.5")) }
+                    }
+                };
                 let action = if removable {
                     let label = format!("Remove {person} from #{}", channel.name);
                     let title = label.clone();
@@ -248,6 +304,7 @@ fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, 
                     li(class="glass-chip inline-flex max-w-full items-center gap-1/3 rounded-full py-1/5 pl-1/2 pr-1/2 text-xs") {
                         (glyph)
                         span(class="truncate") { (name) }
+                        (crown)
                         (action)
                     }
                 }

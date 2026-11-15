@@ -781,6 +781,26 @@
 		}
 	}
 
+	/* In the settings' Members card, whether a member manages a channel: a crown, filled with the accent when they do. */
+	.manage-toggle {
+		display: inline-grid;
+		flex: none;
+		place-items: center;
+		width: 1.25rem;
+		height: 1.25rem;
+		border-radius: 9999px;
+		color: rgb(var(--faint));
+		transition: color 0.2s var(--ease);
+	}
+
+	.manage-toggle:hover {
+		color: rgb(var(--text));
+	}
+
+	.manage-toggle[aria-pressed="true"] {
+		color: rgb(var(--accent));
+	}
+
 	/* The drop for something new, on the same axis (past the row's own padding); beside an action, just before it. */
 	.side-row > .dot {
 		margin-right: calc(var(--side-axis) - var(--space) - 0.25rem);
