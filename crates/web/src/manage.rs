@@ -344,6 +344,11 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
     };
     let updates =
         right("May update", "Updates and rolls back Polybius, only for someone who may update too.", update_switch(store, id));
+    let monitors = right(
+        "May monitor the server",
+        "Lets it watch the server's resources. It has no tool for that yet.",
+        crate::monitor::monitor_switch(store, id),
+    );
     let subagents = right(
         "Subagents at once",
         "From 0 to 10, for all its work together. It is told at each turn, and Polybius refuses more; a lower number stops none already running.",
@@ -411,7 +416,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
             }
             div {
                 span(class="label mb-0") { "Rights" }
-                ul(class="divide-y divide-border text-sm") { (updates) (subagents) }
+                ul(class="divide-y divide-border text-sm") { (updates) (monitors) (subagents) }
             }
             div {
                 span(class="label") { "Scheduled looks" }
@@ -575,6 +580,11 @@ fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, 
         view! { ul(class="flex flex-wrap gap-1/2") { (chips) } }
     };
     let updates = right("May update", "Updates and rolls back Polybius.", update_switch(store, id));
+    let monitors = right(
+        "May monitor the server",
+        "Sees the server's resources live: its processors, memory, disks, network and processes.",
+        crate::monitor::monitor_switch(store, id),
+    );
     view! {
         li(class="space-y-1 py-2 first:pt-0 last:pb-0") {
             div(class="flex items-center gap-1") {
@@ -588,7 +598,7 @@ fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, 
                 span(class="label") { (count) }
                 (chips)
             }
-            ul(class="divide-y divide-border text-sm") { (updates) }
+            ul(class="divide-y divide-border text-sm") { (updates) (monitors) }
         }
     }
 }

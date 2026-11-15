@@ -3483,6 +3483,265 @@
 		font-size: 0.875rem;
 	}
 
+	/* ---------------------------------------------------------------------------------------------------------------
+	 * The server's resources (monitor.rs): a pane docked where the terminals' docks (one of the two at a time), its own
+	 * height (--monitor-height), its cards side by side on a computer and stacked on a phone. The charts take the
+	 * theme's tokens only, as the profile's do: the accent's lines over a faint wash of it, a second series in a lighter
+	 * step of the same ramp, hairline axes of the border's colour; a meter fills with the record colour from 90 %.
+	 * ------------------------------------------------------------------------------------------------------------- */
+
+	.terminal-panel.monitor-panel {
+		--axis-room: 3.75rem;
+		--series-2: color-mix(in srgb, var(--accent-strong) 46%, rgb(var(--surface)));
+		height: var(--monitor-height, 380px);
+	}
+
+	.app-root.monitor-docked .main-area {
+		bottom: calc(var(--monitor-height, 380px) + var(--space) + var(--safe-bottom));
+	}
+
+	.app-root.monitor-docked .thread-pane {
+		bottom: calc(var(--monitor-height, 380px) + var(--space-2) + var(--safe-bottom));
+	}
+
+	@media (max-width: 767px) {
+		.terminal-panel.monitor-panel {
+			height: auto;
+		}
+
+		.app-root.monitor-docked .main-area {
+			bottom: 0;
+		}
+
+		.app-root.monitor-docked .thread-pane {
+			bottom: calc(var(--space) + var(--safe-bottom));
+		}
+	}
+
+	.monitor-title {
+		display: flex;
+		flex: 1 1 0%;
+		align-items: center;
+		gap: var(--space-1-2);
+		min-width: 0;
+		height: 1.875rem;
+		padding: 0 var(--space-1-2);
+		color: rgb(var(--muted));
+		font-size: 0.8125rem;
+	}
+
+	.monitor-body {
+		position: relative;
+		flex: 1 1 0%;
+		min-height: 0;
+		padding: var(--space-1-2);
+		overflow-y: auto;
+		overscroll-behavior: contain;
+	}
+
+	.monitor-grid {
+		display: grid;
+		grid-template-columns: repeat(auto-fill, minmax(17.5rem, 1fr));
+		align-items: start;
+		gap: var(--space-1-2);
+	}
+
+	.monitor-card {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space);
+		min-width: 0;
+		padding: var(--space);
+		border-radius: calc(var(--radius) - var(--space-1-2));
+		background-color: rgb(var(--surface));
+		box-shadow: inset 0 0 0 1px var(--glass-edge);
+		font-size: 0.8125rem;
+	}
+
+	.monitor-card-head {
+		display: flex;
+		align-items: center;
+		gap: var(--space-1-2);
+	}
+
+	.monitor-card-head h3 {
+		color: rgb(var(--text));
+		font-weight: 600;
+	}
+
+	.monitor-figure,
+	.monitor-number {
+		color: rgb(var(--text));
+		font-variant-numeric: tabular-nums;
+		text-align: right;
+		white-space: nowrap;
+	}
+
+	.monitor-figure {
+		font-weight: 600;
+	}
+
+	.monitor-row {
+		display: flex;
+		align-items: baseline;
+		gap: var(--space);
+		min-height: 1.375rem;
+	}
+
+	.monitor-note {
+		color: rgb(var(--faint));
+		font-size: 0.75rem;
+	}
+
+	.monitor-legend {
+		display: flex;
+		flex-wrap: wrap;
+		gap: var(--space-1-3) var(--space);
+		color: rgb(var(--muted));
+		font-size: 0.75rem;
+	}
+
+	.monitor-panel .split-part,
+	.monitor-panel .split-key {
+		background-color: rgb(var(--accent));
+	}
+
+	.monitor-panel .split-part.second,
+	.monitor-panel .split-key.second {
+		background-color: var(--series-2);
+	}
+
+	.monitor-panel .split-part.empty,
+	.monitor-panel .split-key.empty {
+		background-color: rgb(var(--border));
+	}
+
+	/* How full something is: a thin pill, its track the border's colour. */
+	.meter {
+		height: 6px;
+		overflow: hidden;
+		border-radius: 9999px;
+		background-color: rgb(var(--border));
+	}
+
+	.meter-fill {
+		display: block;
+		height: 100%;
+		border-radius: 9999px;
+		background-color: rgb(var(--accent));
+	}
+
+	.meter-fill.full {
+		background-color: rgb(var(--record));
+	}
+
+	/* Each core's use: a thin column per core on a hairline. */
+	.core-bars {
+		display: flex;
+		align-items: flex-end;
+		gap: 2px;
+		height: 2.5rem;
+		border-bottom: 1px solid rgb(var(--border));
+	}
+
+	/* A chart of the last ten minutes: the lines drawn in a box stretched to the chart (their strokes keep their
+	 * width), hairlines at the top and the bottom with their values on the right, a crosshair where the pointer is. */
+	.spark {
+		position: relative;
+		height: 3.5rem;
+		margin-right: var(--axis-room);
+		cursor: crosshair;
+		touch-action: pan-y;
+	}
+
+	.spark-svg {
+		position: absolute;
+		inset: 0;
+		width: 100%;
+		height: 100%;
+		overflow: visible;
+	}
+
+	.spark-line {
+		fill: none;
+		stroke: rgb(var(--accent));
+		stroke-width: 1.5px;
+		stroke-linecap: round;
+		stroke-linejoin: round;
+	}
+
+	.spark-line.second {
+		stroke: var(--series-2);
+	}
+
+	.spark-area {
+		fill: rgb(var(--accent) / 0.1);
+		stroke: none;
+	}
+
+	.spark-area.second {
+		fill: none;
+	}
+
+	.spark-cross {
+		position: absolute;
+		top: 0;
+		bottom: 0;
+		width: 0;
+		border-left: 1px solid rgb(var(--muted));
+		pointer-events: none;
+	}
+
+	.spark-dot {
+		position: absolute;
+		width: 8px;
+		height: 8px;
+		margin: -4px 0 0 -4px;
+		border-radius: 9999px;
+		background-color: rgb(var(--accent));
+		box-shadow: 0 0 0 2px rgb(var(--surface));
+		pointer-events: none;
+	}
+
+	.spark-dot.second {
+		background-color: var(--series-2);
+	}
+
+	.spark-axis {
+		display: flex;
+		justify-content: space-between;
+		margin-right: var(--axis-room);
+		color: rgb(var(--faint));
+		font-size: 10px;
+	}
+
+	.monitor-table {
+		width: 100%;
+		border-collapse: collapse;
+		font-size: 0.75rem;
+		table-layout: fixed;
+	}
+
+	.monitor-table th {
+		padding-bottom: var(--space-1-5);
+		color: rgb(var(--faint));
+		font-weight: 500;
+		text-align: left;
+	}
+
+	.monitor-table th:first-child {
+		width: 50%;
+	}
+
+	.monitor-table td {
+		padding: var(--space-1-5) 0;
+		white-space: nowrap;
+	}
+
+	.monitor-table :is(td, th) + :is(td, th) {
+		padding-left: var(--space-1-2);
+	}
+
 	/* A party's profile: its figures, refreshed in place (the last ones stay, faded, while another project's load). The
 	 * charts use the theme's tokens only. The calendar's steps run from the surface to the strong accent, one hue, light
 	 * to dark (dark to light in a dark mode): checked in every theme and mode, each step's lightness apart from the next
