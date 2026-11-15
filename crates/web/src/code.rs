@@ -327,12 +327,20 @@ fn linked(repository: Repository) -> View {
 }
 
 fn empty(store: Store, channel: Id, info: Signal<Load<RepositoryView>>) -> View {
-    // Its first file is written from here, or a project kept elsewhere is brought in, once.
+    // Its first file is written from here, or a project kept elsewhere is brought in, once. It goes on the branch HEAD
+    // names, the repository's main branch.
     let writing = create_selector(move || store.code.with(|v| matches!(v, CodeView::Edit { .. })));
+    let main = move || {
+        info.with_untracked(|i| match i {
+            Load::Ready(view) => view.head.clone().or_else(|| view.default_branch.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| "main".into())
+    };
     let body = move || {
         if writing.get() {
             return untrack(|| {
-                let editor = crate::edit::editor(store, channel, info, "dev".into(), None, String::new());
+                let editor = crate::edit::editor(store, channel, info, main(), None, String::new());
                 view! { div(class="mx-auto max-w-3xl pt-1") { (editor) } }
             });
         }
@@ -345,7 +353,7 @@ fn empty(store: Store, channel: Id, info: Signal<Load<RepositoryView>>) -> View 
                         "Write its first file here, or bring in a project kept elsewhere. It lives on this server only, and every change is said in the channel."
                     }
                 }
-                button(r#type="button", class="btn btn-primary", on:click=move |_| store.code.set(CodeView::Edit { branch: "dev".into(), path: None, folder: String::new() })) {
+                button(r#type="button", class="btn btn-primary", on:click=move |_| store.code.set(CodeView::Edit { branch: main(), path: None, folder: String::new() })) {
                     (icon("file-add", "h-[18px] w-[18px]")) "Write the first file"
                 }
                 (import)

@@ -1,4 +1,5 @@
-//! The space everyone here belongs to: its name and its icon, which the admin sets, and its first channel. Its icon is
+//! The space everyone here belongs to: its name and its icon, which the admin sets, its first channel, and the branch
+//! its new repositories start on (`default_branch`, see `repos::default_branch`). Its icon is
 //! kept beside the profile pictures (`avatars/workspace` in the data folder), its version in the `space_icon` setting;
 //! without one, the app shows Polybius's own. Polybius ships its own fonts (Geist, and Geist Mono for code); a
 //! workspace no longer uploads any. A workspace that did keeps its `fonts` table, its `space_font` setting and the
@@ -42,7 +43,8 @@ pub async fn space(db: &Db) -> ApiResult<Space> {
     };
     let home_channel = setting(db, crate::auth::HOME_CHANNEL).await?.and_then(|v| v.parse::<Id>().ok());
     let icon = setting(db, ICON_SETTING).await?.and_then(|v| v.parse::<i64>().ok());
-    Ok(Space { name, home_channel, icon })
+    let default_branch = crate::repos::default_branch(db).await;
+    Ok(Space { name, home_channel, icon, default_branch })
 }
 
 /// Tells everyone the space changed, and returns it.
@@ -52,7 +54,7 @@ async fn updated(state: &AppState) -> ApiResult<Space> {
     Ok(space)
 }
 
-/// `PATCH /api/space`: an admin renames the space.
+/// `PATCH /api/space`: the admin renames the space, or sets the branch new repositories start on.
 pub async fn edit(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -63,9 +65,18 @@ pub async fn edit(
     }
     to_completion(async move {
         let name = form.name.as_deref().map(|n| clean_name(n, 64, "A workspace's name")).transpose()?;
+        let branch = form.default_branch.as_deref().map(str::trim);
+        if let Some(branch) = branch
+            && (branch.is_empty() || branch.len() > 100 || !state.git.valid_branch(branch).await)
+        {
+            return Err(ApiError::BadRequest(format!("{branch} cannot be a branch's name.")));
+        }
         let _gate = state.writes.lock().await;
         if let Some(name) = &name {
             set_setting(&state.db, "space_name", Some(name)).await?;
+        }
+        if let Some(branch) = branch {
+            set_setting(&state.db, crate::repos::DEFAULT_BRANCH, Some(branch)).await?;
         }
         Ok(Json(updated(&state).await?))
     })

@@ -106,7 +106,7 @@ pub(crate) async fn sweep(state: &AppState, channel: Option<Id>) -> Vec<(Unmerge
         // (A repository that cannot be read now keeps its branches listed.)
         let Some((refs, head)) = read else {
             if repo.is_dir() {
-                left.push((unmerged, "dev".to_owned()));
+                left.push((unmerged, "the main branch".to_owned()));
             } else {
                 gone.push(unmerged);
             }

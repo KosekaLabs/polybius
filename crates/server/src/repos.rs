@@ -326,11 +326,11 @@ impl Git {
         }
     }
 
-    /// Makes a bare repository, its first branch `dev`, keeping a log of every change to its branches (so a commit
-    /// lost to a forced push can be found again).
-    pub async fn init(&self, path: &FsPath) -> ApiResult<()> {
+    /// Makes a bare repository, its first branch `branch` (the workspace's default branch, see `default_branch`),
+    /// keeping a log of every change to its branches (so a commit lost to a forced push can be found again).
+    pub async fn init(&self, path: &FsPath, branch: &str) -> ApiResult<()> {
         let mut command = self.command();
-        command.args(["init", "--bare", "--quiet", "--initial-branch=dev"]).arg(path);
+        command.args(["init", "--bare", "--quiet"]).arg(format!("--initial-branch={branch}")).arg(path);
         let output = command.output().await.map_err(|e| failed("start git", &e))?;
         if !output.status.success() {
             tracing::error!("git init failed: {}", String::from_utf8_lossy(&output.stderr));
@@ -575,8 +575,8 @@ impl Git {
         }
     }
 
-    /// Points `HEAD` (the branch a clone checks out, and the one shown first) at a branch that exists: once the
-    /// first push brings branches, `dev`, else `main`, else `master`, else the first one.
+    /// Points `HEAD` (the repository's main branch, and the one shown first) at a branch that exists, when the one it
+    /// names has none yet and branches come: `main`, else `master`, else the first one.
     pub async fn settle_head(&self, repo: &FsPath, refs: &Refs) {
         let head = match self.run(repo, &["symbolic-ref", "--quiet", "HEAD"], None, 1024).await {
             Ok(ran) => ran.text().trim().to_owned(),
@@ -586,7 +586,7 @@ impl Git {
             return;
         }
         let branches: Vec<&String> = refs.keys().filter(|r| r.starts_with("refs/heads/")).collect();
-        let pick = ["refs/heads/dev", "refs/heads/main", "refs/heads/master"]
+        let pick = ["refs/heads/main", "refs/heads/master"]
             .into_iter()
             .find(|wanted| branches.iter().any(|b| b == wanted))
             .map(str::to_owned)
@@ -707,10 +707,12 @@ pub async fn hosted(state: &AppState, id: Id, me: &User) -> ApiResult<(Channel, 
     Ok((channel, repository, state.git.path_of(id)))
 }
 
-/// Brings what an import fetched (set apart as `refs/import/…`) into the channel's repository, the lock held: the branch
-/// shown first (`remote_head` if it is among them) becomes the main branch, merged with what the channel holds (both
-/// histories kept; files at the same paths refused), its other branches and tags come in beside the channel's, and the
-/// set-apart refs go, in one transaction. `label` says where it came from (in the merge's message).
+/// Brings what an import fetched (set apart as `refs/import/…`) into the channel's repository, the lock held: the
+/// project's main branch (`remote_head`, its `HEAD`, if it is among them) becomes the repository's main branch, under
+/// its own name, merged with what the channel holds on its main branch (both histories kept; files at the same paths
+/// refused); its other branches and tags come in beside the channel's, and the set-apart refs go, in one transaction.
+/// The channel's main branch by another name, merged into it, goes. `label` says where it came from (in the merge's
+/// message).
 async fn bring_in_fetched(
     state: &AppState,
     _id: Id,
@@ -733,15 +735,28 @@ async fn bring_in_fetched(
         forget_import(&state.git, &repo).await;
         return Err(ApiError::BadRequest("It has no branch to bring in.".into()));
     }
+    let head = self_head(&state.git, &repo).await?;
+    let main = head.strip_prefix("refs/heads/").unwrap_or(&head).to_owned();
+    // (Without a HEAD to read, the channel's own main branch's name, else main, else master, else the first.)
     let shown_first = remote_head
         .filter(|h| branches.iter().any(|(b, _)| b == h))
-        .or_else(|| ["dev", "main", "master"].iter().find(|w| branches.iter().any(|(b, _)| b == *w)).map(|w| (*w).to_owned()))
+        .or_else(|| {
+            [main.as_str(), "main", "master"].iter().find(|w| branches.iter().any(|(b, _)| b == *w)).map(|w| (*w).to_owned())
+        })
         .unwrap_or_else(|| branches[0].0.to_owned());
     let imported_tip =
         branches.iter().find(|(b, _)| *b == shown_first).map(|(_, o)| (*o).to_owned()).ok_or(ApiError::Internal)?;
-    let head = self_head(&state.git, &repo).await?;
-    let main = head.strip_prefix("refs/heads/").unwrap_or("dev").to_owned();
     let local_tip = before.get(&head).map(|(_, commit)| commit.clone());
+    // The project's main branch keeps its name: the repository's main branch is called so from now on.
+    let target = format!("refs/heads/{shown_first}");
+    let renamed = target != head;
+    if renamed && before.contains_key(&target) {
+        forget_import(&state.git, &repo).await;
+        return Err(ApiError::Conflict(format!(
+            "The channel has a branch {shown_first} already, beside its main branch {main}: the project's main branch \
+             cannot come in under its name. Delete or rename the channel's {shown_first}, then import again."
+        )));
+    }
     // The channel's main branch takes the project: as it is, if the channel had nothing yet; else merged with what the
     // channel holds (its notes), both histories kept.
     let main_commit = match &local_tip {
@@ -804,19 +819,27 @@ async fn bring_in_fetched(
             commit
         }
     };
-    // One transaction: the main branch, its other branches and tags (those the channel does not have already), and
-    // the set-apart refs gone.
+    // One transaction: the main branch (under the project's name, the channel's former one gone), its other branches
+    // and tags (those the channel does not have already), and the set-apart refs gone.
     let mut transaction = String::from("start\n");
     match &local_tip {
-        Some(local) if *local == main_commit => {}
-        Some(local) => transaction.push_str(&format!("update {head} {main_commit} {local}\n")),
-        None => transaction.push_str(&format!("create {head} {main_commit}\n")),
+        Some(local) if *local == main_commit && !renamed => {}
+        Some(local) if !renamed => transaction.push_str(&format!("update {head} {main_commit} {local}\n")),
+        // (Its commits are in the new main branch: the former one goes, or follows the project's branch of its name.)
+        Some(local) => {
+            transaction.push_str(&format!("create {target} {main_commit}\n"));
+            match branches.iter().find(|(b, _)| *b == main) {
+                Some((_, object)) => transaction.push_str(&format!("update {head} {object} {local}\n")),
+                None => transaction.push_str(&format!("delete {head} {local}\n")),
+            }
+        }
+        None => transaction.push_str(&format!("create {target} {main_commit}\n")),
     }
     // The other branches come in beside it (the one taken into the main branch is not repeated); one the channel has
     // already follows the project when it only moved on.
     for (branch, object) in &branches {
         let full = format!("refs/heads/{branch}");
-        if *branch == main || *branch == shown_first {
+        if *branch == shown_first || (renamed && local_tip.is_some() && *branch == main) {
             continue;
         }
         match before.get(&full) {
@@ -843,6 +866,13 @@ async fn bring_in_fetched(
         tracing::error!("git update-ref failed: {}", moved.stderr);
         forget_import(&state.git, &repo).await;
         return Err(ApiError::Conflict("The repository changed meanwhile: import again.".into()));
+    }
+    if renamed {
+        let pointed = state.git.run(&repo, &["symbolic-ref", "HEAD", &target], None, 1024).await?;
+        if !pointed.ok {
+            tracing::error!("git symbolic-ref failed: {}", pointed.stderr);
+            return Err(ApiError::Internal);
+        }
     }
     Ok(())
 }
@@ -903,9 +933,10 @@ pub async fn import_local(state: &AppState, id: Id, folder: &FsPath, who: &User)
     let repo = state.git.path_of(id);
     crate::folders::flush_drafts(state, id, &repo).await?;
     let before = state.git.refs(&repo).await?;
-    // (A bundle names no branch as its own: dev, main or master is taken.)
+    // Its main branch: where its HEAD points (in a bundle, the branch at HEAD's commit, if it holds HEAD).
     let remote_head = if bundle {
-        None
+        let heads = state.git.command().arg("--git-dir").arg(&repo).args(["bundle", "list-heads"]).arg(&git_dir).output().await;
+        heads.ok().filter(|o| o.status.success()).and_then(|o| bundle_head(&String::from_utf8_lossy(&o.stdout)))
     } else {
         let head = state
             .git
@@ -943,11 +974,53 @@ pub async fn import_local(state: &AppState, id: Id, folder: &FsPath, who: &User)
     Ok(format!("{} came into {} with its history.", folder.display(), channel.name))
 }
 
-/// Where a repository's `HEAD` points (`refs/heads/…`).
+/// A bundle's main branch, from what `git bundle list-heads` says: the branch at its `HEAD`'s commit (`main`, else
+/// `master`, when several are), if it holds one.
+fn bundle_head(listed: &str) -> Option<String> {
+    let heads: Vec<(&str, &str)> = listed.lines().filter_map(|l| l.trim().split_once(' ')).collect();
+    let (at, _) = heads.iter().find(|(_, name)| *name == "HEAD")?;
+    let there: Vec<&str> =
+        heads.iter().filter(|(object, _)| object == at).filter_map(|(_, name)| name.strip_prefix("refs/heads/")).collect();
+    ["main", "master"].into_iter().find(|w| there.contains(w)).or_else(|| there.first().copied()).map(str::to_owned)
+}
+
+/// Where a repository's `HEAD` points (`refs/heads/…`): its main branch, whatever it is called.
 pub(crate) async fn self_head(git: &Git, repo: &FsPath) -> ApiResult<String> {
     let head = git.run(repo, &["symbolic-ref", "--quiet", "HEAD"], None, 1024).await?;
     let head = head.text().trim().to_owned();
-    Ok(if head.starts_with("refs/heads/") { head } else { "refs/heads/dev".to_owned() })
+    if head.starts_with("refs/heads/") && head.len() > "refs/heads/".len() {
+        Ok(head)
+    } else {
+        tracing::error!("The repository {} has no main branch: its HEAD names none", repo.display());
+        Err(ApiError::Internal)
+    }
+}
+
+/// The setting that holds the branch a new repository starts on.
+pub const DEFAULT_BRANCH: &str = "default_branch";
+
+/// The branch a new repository starts on, as the admin set it (`main` until then).
+pub async fn default_branch(db: &crate::db::Db) -> String {
+    match crate::db::setting(db, DEFAULT_BRANCH).await {
+        Ok(Some(branch)) if !branch.trim().is_empty() => branch,
+        _ => "main".to_owned(),
+    }
+}
+
+/// Gives the workspace its default branch at its first start with none: `dev` if its repositories are on `dev`
+/// already (made before the setting, when every repository started there), so nothing changes for them; else `main`.
+pub async fn settle_default_branch(state: &AppState) {
+    if !matches!(crate::db::setting(&state.db, DEFAULT_BRANCH).await, Ok(None)) {
+        return;
+    }
+    let on_dev =
+        std::fs::read_dir(&state.git.root).into_iter().flatten().flatten().any(|repo| {
+            std::fs::read_to_string(repo.path().join("HEAD")).is_ok_and(|head| head.trim() == "ref: refs/heads/dev")
+        });
+    let branch = if on_dev { "dev" } else { "main" };
+    if let Err(e) = crate::db::set_setting(&state.db, DEFAULT_BRANCH, Some(branch)).await {
+        tracing::error!("Could not keep the workspace's default branch: {e:?}");
+    }
 }
 
 /// Forgets what an import set apart (`refs/import/…`), when it does not come in.
@@ -992,10 +1065,10 @@ async fn repository_name(state: &AppState, channel: &Channel) -> ApiResult<Strin
     Err(ApiError::Internal)
 }
 
-/// Makes sure a channel is a repository: its row (named after the channel) and its bare repository on disk, on `dev`
-/// until something is written there. Every channel is one, made with it; one only linked on GitHub before becomes one
-/// hosted here, its address kept (for the mirror to come). A direct conversation is a chat only: one it had is set
-/// aside.
+/// Makes sure a channel is a repository: its row (named after the channel) and its bare repository on disk, on the
+/// workspace's default branch until something is written there. Every channel is one, made with it; one only linked
+/// on GitHub before becomes one hosted here, its address kept (for the mirror to come). A direct conversation is a
+/// chat only: one it had is set aside.
 pub async fn establish(state: &AppState, id: Id) -> ApiResult<()> {
     state.git.available()?;
     let channel =
@@ -1049,7 +1122,7 @@ pub async fn establish(state: &AppState, id: Id) -> ApiResult<()> {
     state.db.conn().await.execute("UPDATE channels SET has_folder = 1 WHERE id = ?1 AND has_folder = 0", [id]).await?;
     let path = state.git.path_of(id);
     if !path.exists() {
-        state.git.init(&path).await?;
+        state.git.init(&path, &default_branch(&state.db).await).await?;
     }
     Ok(())
 }
@@ -1160,10 +1233,10 @@ fn import_source(raw: &str) -> ApiResult<(String, String, u16)> {
 }
 
 /// `POST /api/channels/{id}/repository/import`: brings a project into the channel's repository, once, from its HTTPS
-/// address (with a token if it is private, used for this import only and never kept): its branch shown first becomes
-/// the channel's main branch (merged with the channel's own files, if it has some, both histories kept), and its other
-/// branches and tags come in beside those of the channel. Said in the channel as the branches it moved, by whoever
-/// imported it.
+/// address (with a token if it is private, used for this import only and never kept): its main branch (where its
+/// `HEAD` points) becomes the repository's main branch, keeping its name (merged with the channel's own files, if it
+/// has some, both histories kept), and its other branches and tags come in beside those of the channel. Said in the
+/// channel as the branches it moved, by whoever imported it.
 pub async fn import(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -1327,7 +1400,8 @@ pub async fn view(
     let head = state.git.run(&path, &["symbolic-ref", "--quiet", "--short", "HEAD"], None, 1024).await?.text();
     let head = head.trim();
     let default_branch = branches.iter().find(|b| b.name == head).or_else(|| branches.first()).map(|b| b.name.clone());
-    Ok(Json(RepositoryView { repository, default_branch, branches, tags }))
+    let head = (!head.is_empty()).then(|| head.to_owned());
+    Ok(Json(RepositoryView { repository, default_branch, head, branches, tags }))
 }
 
 #[derive(Deserialize)]
@@ -1810,5 +1884,161 @@ mod tests {
         assert_eq!(commits[0].commit.committer.as_deref(), Some("Claude"));
         assert_eq!(commits[1].commit.committer, None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A fresh workspace in a folder of its own (`prepare`: done to its folder first), with its admin, Ada.
+    async fn workspace(name: &str, prepare: impl FnOnce(&FsPath)) -> (AppState, User) {
+        let data = std::env::temp_dir().join(format!("polybius-branches-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        prepare(&data);
+        let state = crate::open_workspace(data).await.unwrap();
+        state
+            .db
+            .conn()
+            .await
+            .execute(
+                "INSERT INTO users (username, display_name, password_hash, is_admin, is_agent, created_at)
+                 VALUES ('ada', 'Ada', '!', 1, 0, 0)",
+                (),
+            )
+            .await
+            .unwrap();
+        let ada = crate::auth::user_by_id(&state.db, 1).await.unwrap().unwrap();
+        (state, ada)
+    }
+
+    /// A channel, its repository made.
+    async fn channel(state: &AppState, name: &str) -> Id {
+        let conn = state.db.conn().await;
+        conn.execute("INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', ?1, 1, 0)", [name])
+            .await
+            .unwrap();
+        let mut rows = conn.query("SELECT id FROM channels WHERE name = ?1", [name]).await.unwrap();
+        let id: Id = rows.next().await.unwrap().unwrap().get(0).unwrap();
+        drop(rows);
+        drop(conn);
+        establish(state, id).await.unwrap();
+        id
+    }
+
+    /// A project's repository elsewhere, on `main` (with a file per branch), its other branches beside it.
+    fn project(name: &str, branches: &[&str]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("polybius-project-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let me = Identity { name: "Bo".into(), address: "bo@host.example".into() }.env();
+        git_in(&dir, &["init", "--quiet", "--initial-branch=main"], &[]);
+        std::fs::write(dir.join("README.md"), "# Project\n").unwrap();
+        git_in(&dir, &["add", "README.md"], &[]);
+        git_in(&dir, &["commit", "--quiet", "-m", "first"], &me);
+        for branch in branches {
+            git_in(&dir, &["checkout", "--quiet", "-b", branch, "main"], &[]);
+            std::fs::write(dir.join(format!("{branch}.txt")), branch).unwrap();
+            git_in(&dir, &["add", "--all"], &[]);
+            git_in(&dir, &["commit", "--quiet", "-m", branch], &me);
+        }
+        git_in(&dir, &["checkout", "--quiet", "main"], &[]);
+        dir
+    }
+
+    /// Where a bare repository's `HEAD` points, and its branches.
+    fn head_and_branches(repo: &FsPath) -> (String, Vec<String>) {
+        let head = git_in(repo, &["symbolic-ref", "--short", "HEAD"], &[]);
+        let branches = git_in(repo, &["for-each-ref", "--format=%(refname:short)", "refs/heads"], &[]);
+        (head, branches.lines().map(str::to_owned).collect())
+    }
+
+    #[tokio::test]
+    async fn a_new_workspace_starts_its_repositories_on_main_and_an_older_one_keeps_dev() {
+        let (state, _) = workspace("new", |_| {}).await;
+        assert_eq!(default_branch(&state.db).await, "main");
+        let id = channel(&state, "design").await;
+        assert_eq!(head_and_branches(&state.git.path_of(id)), ("main".to_owned(), Vec::new()));
+        // The admin chooses another for the repositories to come; those made keep theirs.
+        crate::db::set_setting(&state.db, DEFAULT_BRANCH, Some("trunk")).await.unwrap();
+        let next = channel(&state, "engine").await;
+        assert_eq!(head_and_branches(&state.git.path_of(next)).0, "trunk");
+        assert_eq!(head_and_branches(&state.git.path_of(id)).0, "main");
+        assert_eq!(crate::space::space(&state.db).await.unwrap().default_branch, "trunk");
+        std::fs::remove_dir_all(&state.data).unwrap();
+
+        // A workspace from before the setting, whose repositories are on dev, keeps dev for its new ones.
+        let (state, _) = workspace("older", |data| {
+            let repo = crate::announce::root_in(data).join("1.git");
+            std::fs::create_dir_all(&repo).unwrap();
+            git_in(&repo, &["init", "--quiet", "--bare", "--initial-branch=dev"], &[]);
+        })
+        .await;
+        assert_eq!(crate::db::setting(&state.db, DEFAULT_BRANCH).await.unwrap().as_deref(), Some("dev"));
+        let id = channel(&state, "design").await;
+        assert_eq!(head_and_branches(&state.git.path_of(id)).0, "dev");
+        std::fs::remove_dir_all(&state.data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_import_keeps_the_projects_own_main_branch() {
+        let (state, ada) = workspace("import", |data| {
+            let repo = crate::announce::root_in(data).join("1.git");
+            std::fs::create_dir_all(&repo).unwrap();
+            git_in(&repo, &["init", "--quiet", "--bare", "--initial-branch=dev"], &[]);
+        })
+        .await;
+        let one = project("one", &["feature"]);
+        // Into an empty repository (on dev, this workspace's default): the project's main stays main, HEAD with it.
+        let empty = channel(&state, "empty").await;
+        import_local(&state, empty, &one, &ada).await.unwrap();
+        let repo = state.git.path_of(empty);
+        assert_eq!(head_and_branches(&repo), ("main".to_owned(), vec!["feature".to_owned(), "main".to_owned()]));
+        // Brought in again: nothing moves.
+        import_local(&state, empty, &one, &ada).await.unwrap();
+        assert_eq!(head_and_branches(&repo).0, "main");
+
+        // Into a channel with notes on its main branch, dev: the project's main takes them in, with a merge, and is
+        // the main branch from then on; dev, all in it, goes.
+        let notes = channel(&state, "notes").await;
+        let repo = state.git.path_of(notes);
+        let tree = state.data.join("notes-tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        let me = Identity { name: "Ada".into(), address: "ada@host.example".into() }.env();
+        git_in(&tree, &["init", "--quiet", "--initial-branch=dev"], &[]);
+        std::fs::write(tree.join("Notes.md"), "notes").unwrap();
+        git_in(&tree, &["add", "Notes.md"], &[]);
+        git_in(&tree, &["commit", "--quiet", "-m", "notes"], &me);
+        git_in(&tree, &["push", "--quiet", &repo.to_string_lossy(), "dev"], &[]);
+        import_local(&state, notes, &one, &ada).await.unwrap();
+        assert_eq!(head_and_branches(&repo), ("main".to_owned(), vec!["feature".to_owned(), "main".to_owned()]));
+        let files = git_in(&repo, &["ls-tree", "--name-only", "main"], &[]);
+        assert_eq!(files.lines().collect::<Vec<_>>(), ["Notes.md", "README.md"]);
+        assert_eq!(git_in(&repo, &["rev-list", "--count", "--merges", "main"], &[]), "1");
+
+        // A project with a dev branch of its own beside main: dev follows it, the notes being in main.
+        let both = project("both", &["dev"]);
+        let other = channel(&state, "other").await;
+        let repo = state.git.path_of(other);
+        git_in(&tree, &["push", "--quiet", &repo.to_string_lossy(), "dev"], &[]);
+        import_local(&state, other, &both, &ada).await.unwrap();
+        assert_eq!(head_and_branches(&repo), ("main".to_owned(), vec!["dev".to_owned(), "main".to_owned()]));
+        assert_eq!(git_in(&repo, &["show", "dev:dev.txt"], &[]), "dev");
+
+        // A bundle says its main branch by its HEAD.
+        let bundle = std::env::temp_dir().join(format!("polybius-project-{}.bundle", std::process::id()));
+        git_in(&one, &["bundle", "create", "--quiet", &bundle.to_string_lossy(), "--all"], &[]);
+        let bundled = channel(&state, "bundled").await;
+        import_local(&state, bundled, &bundle, &ada).await.unwrap();
+        assert_eq!(head_and_branches(&state.git.path_of(bundled)).0, "main");
+        for dir in [&state.data, &one, &both] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        std::fs::remove_file(bundle).unwrap();
+    }
+
+    #[test]
+    fn a_bundles_main_branch_is_the_one_at_its_head() {
+        let listed = "aaa refs/heads/feature\nbbb refs/heads/trunk\nbbb refs/tags/v1\nbbb HEAD\n";
+        assert_eq!(bundle_head(listed).as_deref(), Some("trunk"));
+        let both = "bbb refs/heads/next\nbbb refs/heads/main\nbbb HEAD\n";
+        assert_eq!(bundle_head(both).as_deref(), Some("main"));
+        assert_eq!(bundle_head("aaa refs/heads/main\n"), None);
     }
 }

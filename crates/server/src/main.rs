@@ -405,7 +405,9 @@ pub async fn open_workspace(data: PathBuf) -> Result<AppState> {
         public_origin: origin_of(&url),
         writes: std::sync::Arc::default(),
     };
-    // Every channel is a repository: those made before are made so, and their folders brought in.
+    // The branch new repositories start on, at the first start with none (before any is made), then every channel is
+    // a repository: those made before are made so, and their folders brought in.
+    repos::settle_default_branch(&state).await;
     repos::establish_all(&state).await.context("Could not make the channels' repositories.")?;
     folders::bring_in_folders(&state).await;
     // Drafts the server left when it stopped are committed now.

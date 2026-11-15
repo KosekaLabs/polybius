@@ -618,10 +618,28 @@ fn space_card(store: Store) -> View {
     let saved = create_selector(move || store.space.with(|s| s.name.clone()));
     let rename = move |e: web_sys::SubmitEvent| {
         e.prevent_default();
-        let form = EditSpace { name: Some(name.get_clone()) };
+        let form = EditSpace { name: Some(name.get_clone()), ..EditSpace::default() };
         spawn_local(async move {
             match api::patch::<Space>("/api/space", &form).await {
                 Ok(space) => store.apply(polybius_protocol::Event::SpaceUpdated(space)),
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    // The branch a new repository starts on.
+    let branch = create_signal(store.space.with_untracked(|s| s.default_branch.clone()));
+    let saved_branch = create_selector(move || store.space.with(|s| s.default_branch.clone()));
+    let set_branch = move |e: web_sys::SubmitEvent| {
+        e.prevent_default();
+        let form = EditSpace { default_branch: Some(branch.get_clone().trim().to_owned()), ..EditSpace::default() };
+        spawn_local(async move {
+            match api::patch::<Space>("/api/space", &form).await {
+                Ok(space) => {
+                    if branch.is_alive() {
+                        branch.set(space.default_branch.clone());
+                    }
+                    store.apply(polybius_protocol::Event::SpaceUpdated(space));
+                }
                 Err(e) => store.fail(e),
             }
         });
@@ -650,6 +668,20 @@ fn space_card(store: Store) -> View {
             } else {
                 view! {}
             })
+        }
+        div {
+            form(class="flex items-end gap-1", on:submit=set_branch) {
+                label(class="block min-w-0 flex-1") {
+                    span(class="label") { "Default branch" }
+                    input(class="field", maxlength="100", autocapitalize="off", autocomplete="off", "spellcheck"="false", bind:value=branch)
+                }
+                (if branch.with(|b| saved_branch.with(|s| b.trim() != s && !b.trim().is_empty())) {
+                    view! { button(r#type="submit", class="btn btn-primary h-11") { "Save" } }
+                } else {
+                    view! {}
+                })
+            }
+            p(class="hint") { "The branch a new channel's repository starts on. Each repository keeps its own main branch: an imported project keeps the one it had." }
         }
         div {
             span(class="label") { "Invite someone" }

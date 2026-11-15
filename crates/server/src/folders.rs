@@ -1,5 +1,5 @@
 //! A conversation's files. Every conversation is a git repository on the server (`repos.rs`), and its files are what is
-//! tracked on its main branch, `dev` (where `HEAD` points, by Phased Versioning). The Files pane reads them from git and
+//! tracked on its main branch (where `HEAD` points, whatever it is called). The Files pane reads them from git and
 //! changes them by commits, each by whoever made it, written without a working tree under the repository's lock: a
 //! folder made (git keeps no empty folder: a hidden `.keep` file holds it), an entry moved or deleted, a file
 //! uploaded. These commits are not said in the conversation; they show in the history.
