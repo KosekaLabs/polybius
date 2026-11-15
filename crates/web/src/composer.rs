@@ -21,9 +21,8 @@ use wasm_bindgen_futures::spawn_local;
 use crate::{
     api,
     attachments::Recorder,
-    parties::role_tag_of,
     store::{DraftKey, Store},
-    ui::{avatar, icon},
+    ui::icon,
 };
 
 /// Where a file sits in the text.
@@ -540,11 +539,8 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
     // What the others are doing here, when their drafts do not show.
     let here = crate::parties::here(store, channel_id, thread_root);
 
-    // The bubble's header: one's picture, name and role, and while one writes where others would see it, that they do.
+    // No picture, name or role: one knows who is writing. Only, while one writes where others would see it, that they do.
     let me = store.me_id();
-    let picture = avatar(store, me, "h-9 w-9 text-xs");
-    let tag = role_tag_of(store, me);
-    let name = create_selector(move || store.me.with(|m| m.as_ref().map(|u| u.display_name.clone()).unwrap_or_default()));
     let watched = create_selector(move || {
         let others = store
             .channel(channel_id)
@@ -559,18 +555,13 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         ) {
             div(class="mx-auto w-full max-w-[60rem]") {
                 (here)
-                div(class="draft-bubble flex gap-1 px-1 pt-1") {
-                    div(class="flex-none") { (picture) }
-                    div(class="min-w-0 flex-1") {
-                        p(class="flex items-baseline gap-1") {
-                            span(class="text-sm font-semibold text-text") { (name.get_clone()) }
-                            (tag)
-                            (if watched.get() {
-                                view! { span(class="text-xs text-faint", title="The others here see your draft as you write it (Settings, Profile)") { "shown as you write" } }
-                            } else {
-                                view! {}
-                            })
-                        }
+                div(class="draft-bubble px-1 pt-1") {
+                    div(class="min-w-0") {
+                        (if watched.get() {
+                            view! { p(class="text-xs text-faint", title="The others here see your draft as you write it (Settings, Profile)") { "shown as you write" } }
+                        } else {
+                            view! {}
+                        })
                         (if recorder.busy() {
                             view! {
                                 div(class="spawn mt-1/3 flex flex-wrap items-center gap-1", role="status") {
