@@ -244,7 +244,7 @@
 		width: 272px;
 		transition:
 			transform 0.42s var(--ease-out),
-			box-shadow 0.3s var(--ease);
+			box-shadow var(--slow) var(--ease);
 		/* The line every control on the right of the sidebar is centred on (an agent's Stop, the settings' gear, a
 		 * section's +, the header's buttons): this far in from the edge of its rows. */
 		--side-axis: 1.5rem;
@@ -253,7 +253,7 @@
 	/* (Layered: its glass and its parts fade, not the pane.) */
 	.sidebar-pane::before,
 	.sidebar-pane > * {
-		transition: opacity 0.3s var(--ease);
+		transition: opacity var(--slow) var(--ease);
 	}
 
 	.main-area {
@@ -397,6 +397,41 @@
 		animation: spawn var(--spawn) var(--ease) both;
 	}
 
+	/* What leaves (a dialog, the thread, a notice: ui.rs, `linger`) goes as it came, quicker, and takes no more clicks.
+	   A layered pane goes by its glass and its parts, as it comes in. */
+	.leaving,
+	.leaving .backdrop,
+	.leaving .spawn {
+		pointer-events: none;
+	}
+
+	.leaving .backdrop {
+		animation: veil-out var(--despawn) var(--ease-soft) forwards;
+	}
+
+	/* A veil left alone (behind the sidebar on a phone, behind the thread) fades as the pane slides away. */
+	.backdrop.leaving {
+		pointer-events: none;
+		animation: veil-out var(--slow) var(--ease-soft) forwards;
+	}
+
+	.leaving .spawn,
+	.toast.leaving {
+		animation: despawn var(--despawn) var(--ease-soft) forwards;
+	}
+
+	.leaving .spawn.layered,
+	.thread-pane.layered.leaving {
+		animation: despawn-layered var(--despawn) var(--ease-soft) forwards;
+	}
+
+	.leaving .spawn.layered::before,
+	.leaving .spawn.layered > *,
+	.thread-pane.layered.leaving::before,
+	.thread-pane.layered.leaving > * {
+		animation: disappear var(--despawn) var(--ease-soft) forwards;
+	}
+
 	/* The blurs a conversation's messages pass under: below the header, and behind the composer (blur.js paints them). */
 	.menu-blur {
 		position: absolute;
@@ -498,7 +533,7 @@
 		font-weight: 500;
 		white-space: nowrap;
 		transition-property: background-color, color, transform, box-shadow, opacity;
-		transition-duration: 0.28s;
+		transition-duration: var(--fast);
 		transition-timing-function: var(--ease);
 	}
 
@@ -768,8 +803,9 @@
 		color: rgb(var(--muted));
 		font-size: 0.875rem;
 		text-align: left;
-		transition-property: background-color, color, box-shadow;
-		transition-duration: 0.28s;
+		/* (Geist's weight varies smoothly: an entry turning unread grows bolder rather than jumping.) */
+		transition-property: background-color, color, box-shadow, font-weight;
+		transition-duration: var(--fast);
 		transition-timing-function: var(--ease);
 	}
 
@@ -859,7 +895,7 @@
 	.side-gear {
 		opacity: 0;
 		pointer-events: none;
-		transition: opacity 0.2s var(--ease);
+		transition: opacity var(--fast) var(--ease);
 	}
 
 	.side-gear:focus-visible {
@@ -919,7 +955,7 @@
 		height: 1.25rem;
 		border-radius: 9999px;
 		color: rgb(var(--faint));
-		transition: color 0.2s var(--ease);
+		transition: color var(--fast) var(--ease);
 	}
 
 	.manage-toggle:hover {
@@ -948,7 +984,7 @@
 		border-radius: 9999px;
 		opacity: 0;
 		pointer-events: none;
-		transition: opacity 0.28s var(--ease);
+		transition: opacity var(--mid) var(--ease);
 	}
 
 	.side-row.unread .ring-frame::before {
@@ -1044,6 +1080,7 @@
 		gap: 2px;
 		color: rgb(var(--muted));
 		font-variant-numeric: tabular-nums;
+		transition: color var(--mid) var(--ease);
 	}
 
 	/* The robot's visible bottom sits on the count's baseline, as the bottom of a 2 or an H does. On a baseline, the
@@ -1082,7 +1119,7 @@
 
 	/* The settings' gear, a target apart from the element it sits in: a circle of its own and a turn on hover. */
 	.settings-button .icon {
-		transition: transform 0.28s var(--ease);
+		transition: transform var(--mid) var(--ease);
 	}
 
 	.settings-button:hover .icon,
@@ -1155,6 +1192,7 @@
 		height: 0.5rem;
 		border-radius: 9999px;
 		box-shadow: 0 0 0 2px rgb(var(--surface));
+		transition: background-color var(--mid) var(--ease);
 	}
 
 	.presence.online {
@@ -1348,7 +1386,7 @@
 	.msg {
 		position: relative;
 		border-radius: var(--radius);
-		transition: background-color 0.2s var(--ease);
+		transition: background-color var(--fast) var(--ease);
 	}
 
 	.msg.msg-held {
@@ -1588,7 +1626,7 @@
 			0 0 0 1px var(--glass-edge),
 			var(--glass-light);
 		color: rgb(var(--muted));
-		transition: color var(--motion);
+		transition: color var(--fast) var(--ease);
 	}
 
 	.code-action:hover,
@@ -1771,7 +1809,7 @@
 		color: rgb(var(--text));
 		font-size: 0.875rem;
 		text-align: left;
-		transition: background-color var(--motion);
+		transition: background-color var(--fast) var(--ease);
 	}
 
 	.menu-item:hover,
@@ -1786,7 +1824,7 @@
 		border-radius: 9999px;
 		color: rgb(var(--muted));
 		transition-property: background-color, color;
-		transition-duration: 0.28s;
+		transition-duration: var(--fast);
 		transition-timing-function: var(--ease);
 	}
 
@@ -2046,7 +2084,7 @@
 		text-overflow: ellipsis;
 		white-space: nowrap;
 		transition-property: background-color, color;
-		transition-duration: 0.28s;
+		transition-duration: var(--fast);
 		transition-timing-function: var(--ease);
 	}
 
@@ -2071,7 +2109,7 @@
 		color: rgb(var(--muted));
 		font-family: var(--font-mono);
 		font-size: 0.75rem;
-		transition: color var(--motion);
+		transition: color var(--fast) var(--ease);
 	}
 
 	button.sha:hover {
@@ -2086,7 +2124,7 @@
 		padding: var(--space);
 		border-radius: var(--radius);
 		text-align: left;
-		transition: background-color var(--motion);
+		transition: background-color var(--fast) var(--ease);
 	}
 
 	.commit-row:hover {
@@ -2260,7 +2298,7 @@
 		width: 100%;
 		min-height: 2.75rem;
 		padding: var(--space-1-2) var(--space);
-		transition: background-color var(--motion);
+		transition: background-color var(--fast) var(--ease);
 	}
 
 	.diff-head:hover:not(:disabled) {
@@ -2383,7 +2421,7 @@
 	.diff.commentable .dl[data-i] > :nth-child(1),
 	.diff.commentable .dl[data-i] > :nth-child(2) {
 		cursor: pointer;
-		transition: color var(--motion);
+		transition: color var(--fast) var(--ease);
 	}
 
 	.diff.commentable .dl[data-i]:hover > :nth-child(1),
@@ -2468,7 +2506,7 @@
 		border-radius: 9999px;
 		color: rgb(var(--muted));
 		font-size: 0.8125rem;
-		transition: background-color var(--motion);
+		transition: background-color var(--fast) var(--ease);
 	}
 
 	.earlier-toggle:hover {
@@ -2494,7 +2532,7 @@
 		padding: var(--space-1-2) var(--space);
 		color: rgb(var(--muted));
 		text-align: left;
-		transition: background-color var(--motion);
+		transition: background-color var(--fast) var(--ease);
 	}
 
 	button.quote-head:hover {
@@ -2549,7 +2587,7 @@
 		color: rgb(var(--text));
 		font-size: 0.875rem;
 		text-align: left;
-		transition: background-color var(--motion);
+		transition: background-color var(--fast) var(--ease);
 	}
 
 	.push-commit:hover {
@@ -2702,6 +2740,7 @@
 		.group:hover .row-hover,
 		.group:focus-within .row-hover {
 			display: inline-flex;
+			animation: appear var(--fast) var(--ease);
 		}
 	}
 
@@ -2801,7 +2840,7 @@
 		color: rgb(var(--faint));
 		font-size: 0.75rem;
 		transition-property: background-color, color;
-		transition-duration: 0.28s;
+		transition-duration: var(--fast);
 		transition-timing-function: var(--ease);
 	}
 
@@ -3045,7 +3084,7 @@
 		font-size: 0.8125rem;
 		font-weight: 500;
 		transition-property: background-color, color, box-shadow;
-		transition-duration: 0.28s;
+		transition-duration: var(--fast);
 		transition-timing-function: var(--ease);
 	}
 
@@ -3137,7 +3176,7 @@
 		display: flex;
 		flex-direction: column;
 		gap: var(--space-2);
-		transition: opacity 0.2s var(--ease);
+		transition: opacity var(--mid) var(--ease);
 	}
 
 	.profile-figures.refreshing {
@@ -3169,6 +3208,7 @@
 		aspect-ratio: 1;
 		border-radius: 2px;
 		background-color: var(--heat-0);
+		transition: box-shadow var(--fast) var(--ease);
 	}
 
 	.heat-cell[data-level="1"] {
@@ -3268,7 +3308,7 @@
 		max-width: 24px;
 		border-radius: 4px 4px 0 0;
 		background-color: rgb(var(--accent));
-		transition: opacity 0.2s var(--ease);
+		transition: opacity var(--fast) var(--ease);
 	}
 
 	.chart-slot:hover > .chart-bar,
@@ -3402,6 +3442,35 @@
 @keyframes appear {
 	from {
 		opacity: 0;
+	}
+}
+
+/* The reverse of each entrance, for what leaves. */
+@keyframes despawn {
+	to {
+		opacity: 0;
+		transform: translateY(var(--spawn-shift, 6px)) scale(0.98);
+	}
+}
+
+@keyframes despawn-layered {
+	to {
+		transform: translateY(var(--spawn-shift, 6px)) scale(0.98);
+		box-shadow: none;
+	}
+}
+
+@keyframes disappear {
+	to {
+		opacity: 0;
+	}
+}
+
+@keyframes veil-out {
+	to {
+		background-color: transparent;
+		-webkit-backdrop-filter: blur(0) saturate(1);
+		backdrop-filter: blur(0) saturate(1);
 	}
 }
 

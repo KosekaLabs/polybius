@@ -20,9 +20,16 @@ const SETTINGS_KEPT_MS: u32 = 60_000;
 
 /// A problem (or a confirmation) to show, until it is dismissed.
 fn notice(store: Store) -> View {
-    match store.notice.get_clone() {
+    // (Dismissed, it stays a moment, going as it came.)
+    let (shown, leaving) = crate::ui::linger(move || store.notice.get_clone(), crate::ui::LEAVING_MS);
+    let text = create_selector(move || shown.get_clone());
+    view! { (move || notice_view(store, text.get_clone(), leaving)) }
+}
+
+fn notice_view(store: Store, text: Option<String>, leaving: ReadSignal<bool>) -> View {
+    match text {
         Some(text) => view! {
-            div(class="toast glass", role="status") {
+            div(class=move || if leaving.get() { "toast glass leaving" } else { "toast glass" }, role="status") {
                 span(class="text-text") { (text) }
                 button(r#type="button", class="btn btn-icon btn-small", aria-label="Dismiss", on:click=move |_| store.notice.set(None)) {
                     (icon("close-circle", "h-[18px] w-[18px]"))
@@ -293,6 +300,11 @@ pub fn App() -> View {
     let thread_open = create_selector(move || {
         store.thread.with(Option::is_some) && store.screen.get() == Screen::Chat && store.pane.get() == Pane::Chat
     });
+    // The veils behind the sidebar on a phone and behind the thread on a narrow window fade out as these go.
+    let (sidebar_veil, sidebar_veil_going) =
+        crate::ui::linger(move || sidebar_open.get().then_some(()), crate::ui::VEIL_LEAVING_MS);
+    let (thread_veil, thread_veil_going) =
+        crate::ui::linger(move || thread_open.get().then_some(()), crate::ui::VEIL_LEAVING_MS);
     // The admin's terminals: their panel, and the Run buttons of code blocks (shown through the root's class).
     let terminal = create_selector(move || store.terminal.get() && store.phase.get() == Phase::Ready);
     create_effect(move || {
@@ -345,8 +357,13 @@ pub fn App() -> View {
                     format!("app-root{docked}{retracted}")
                 }) {
                     // On a phone the sidebar slides in over the conversation, over a blur; from md up it stays.
-                    (if sidebar_open.get() {
-                        view! { div(class="backdrop z-[39] md:hidden", on:click=move |_| store.sidebar_open.set(false)) }
+                    (if sidebar_veil.get().is_some() {
+                        view! {
+                            div(
+                                class=move || if sidebar_veil_going.get() { "backdrop leaving z-[39] md:hidden" } else { "backdrop z-[39] md:hidden" },
+                                on:click=move |_| store.sidebar_open.set(false),
+                            )
+                        }
                     } else {
                         view! {}
                     })
@@ -366,8 +383,13 @@ pub fn App() -> View {
                         }
                     }
                     // On a phone or a narrow window the thread covers the conversation, over a blur too.
-                    (if thread_open.get() {
-                        view! { div(class="backdrop thread-backdrop z-[44]", on:click=move |_| store.thread.set(None)) }
+                    (if thread_veil.get().is_some() {
+                        view! {
+                            div(
+                                class=move || if thread_veil_going.get() { "backdrop thread-backdrop leaving z-[44]" } else { "backdrop thread-backdrop z-[44]" },
+                                on:click=move |_| store.thread.set(None),
+                            )
+                        }
                     } else {
                         view! {}
                     })
