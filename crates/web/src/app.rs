@@ -264,6 +264,8 @@ pub fn App() -> View {
     provide_context(store);
     let terminals = crate::terminal::Terminals::new(store);
     provide_context(terminals);
+    let monitor = crate::monitor::Monitor::new(terminals);
+    provide_context(monitor);
     // The voice messages' one player, above every view.
     provide_context(crate::player::Player::new(store));
     crate::terminal::listen_for_code_buttons(store, terminals);
@@ -316,6 +318,10 @@ pub fn App() -> View {
         }
     });
     let docked = create_selector(move || terminal.get() && terminals.shown.get());
+    // The server's resources, for those who may watch the server: their panel docks where the terminals' does, one at a
+    // time.
+    let monitoring = create_selector(move || store.phase.get() == Phase::Ready && store.may_monitor());
+    let monitor_docked = create_selector(move || monitoring.get() && monitor.shown.get());
     // The conversation stays in the page under the settings, as it was left. The settings are made when they first
     // open and kept while they are away for a minute (back at once if they open again), then let go, to be made afresh.
     let settings_made = create_signal(false);
@@ -355,8 +361,9 @@ pub fn App() -> View {
             Phase::Ready => view! {
                 div(class=move || {
                     let docked = if docked.get() { " terminal-docked" } else { "" };
+                    let monitored = if monitor_docked.get() { " monitor-docked" } else { "" };
                     let retracted = if retracted.get() { " sidebar-retracted" } else { "" };
-                    format!("app-root{docked}{retracted}")
+                    format!("app-root{docked}{monitored}{retracted}")
                 }) {
                     // On a phone the sidebar slides in over the conversation, over a blur; from md up it stays.
                     (if sidebar_veil.get().is_some() {
@@ -397,6 +404,7 @@ pub fn App() -> View {
                     })
                     ThreadPanel()
                     (if terminal.get() { view! { crate::terminal::TerminalPanel() } } else { view! {} })
+                    (if monitoring.get() { view! { crate::monitor::MonitorPanel() } } else { view! {} })
                     Dialogs()
                 }
             },

@@ -22,6 +22,7 @@ mod looks;
 mod manage;
 mod markdown;
 mod menu;
+mod monitor;
 mod notes;
 mod notify;
 mod page;

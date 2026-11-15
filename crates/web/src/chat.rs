@@ -303,6 +303,8 @@ pub fn Sidebar() -> View {
             } else {
                 view! {}
             })
+            // The server's resources, for those who may watch the server: right of the terminal's button.
+            (crate::monitor::header_button(store))
             // Puts the sidebar away, on a phone as on a computer (where it stays retracted until brought back, from the
             // main pane's header), on the line of the controls below it.
             button(

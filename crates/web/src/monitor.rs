@@ -1,0 +1,1249 @@
+//! The server's resources, live (the admin, and the parties the admin lets watch the server): a panel docked at the
+//! bottom of the app, where the terminals' panel docks (one of the two at a time: opening one puts the other away), a
+//! sheet over everything on a phone. It opens from the server button in the sidebar's header, right of the terminal's.
+//!
+//! While it shows, it holds a live connection to `/api/monitor/live`: the server's one sampler sends what it kept of
+//! the last ten minutes, then a sample every two seconds; hidden, the connection closes, and nothing streams. A dropped
+//! connection comes back by itself; a refused one (the right taken back) says so.
+//!
+//! The cards stack on a phone and sit side by side on a computer: the processors, the memory, the disks, the network,
+//! each graphics card, the temperatures, the busiest processes, and Polybius itself. The charts use the theme's tokens
+//! only, as the profile's do: thin lines in the accent (a second series in a lighter step of the same ramp, named in a
+//! legend), hairline axes in the border's colour, and tooltips; numbers in tabular figures, with their units.
+
+use std::{cell::RefCell, rc::Rc};
+
+use gloo_timers::future::TimeoutFuture;
+use polybius_protocol::{
+    Id,
+    monitor::{HISTORY_MS, Machine, MonitorFrame, MonitorGrant, Point, Sample},
+};
+use sycamore::prelude::*;
+use wasm_bindgen::{JsCast, JsValue, closure::Closure};
+use wasm_bindgen_futures::spawn_local;
+
+use crate::{api, store::Store, terminal::Terminals, ui::icon};
+
+/// The panel's height on a desktop, as last dragged (kept on this device).
+const HEIGHT_KEY: &str = "polybius-monitor-height";
+const DEFAULT_HEIGHT: f64 = 380.0;
+const MIN_HEIGHT: f64 = 160.0;
+/// The charts' drawing box: a unit per second of the history across, and their height.
+const BOX_WIDTH: f64 = 600.0;
+const BOX_HEIGHT: f64 = 40.0;
+/// A gap this long between two samples breaks a chart's line (the server was away).
+const GAP_MS: i64 = 45_000;
+/// What separates a tooltip's value from what it is of (in `data-tip`).
+const TIP_SEPARATOR: char = '\u{1f}';
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Words and numbers.
+
+/// A size in binary units: `512 B`, `7.2 GiB`, `512 MiB`.
+pub fn bytes(value: u64) -> String {
+    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+    #[allow(clippy::cast_precision_loss)]
+    let mut amount = value as f64;
+    let mut unit = 0;
+    while amount >= 1024.0 && unit < UNITS.len() - 1 {
+        amount /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{value} B")
+    } else if amount < 100.0 {
+        format!("{amount:.1} {}", UNITS[unit])
+    } else {
+        format!("{amount:.0} {}", UNITS[unit])
+    }
+}
+
+/// A rate: `1.2 MiB/s`.
+pub fn rate(value: u64) -> String {
+    format!("{}/s", bytes(value))
+}
+
+/// A share: `37 %` (`<1 %` for a little).
+pub fn percent(value: f64) -> String {
+    if value > 0.0 && value < 1.0 { "<1 %".to_owned() } else { format!("{value:.0} %") }
+}
+
+/// How long the system has been up: `3 d 4 h`, `5 h 12 min`, `12 min`.
+pub fn uptime(seconds: u64) -> String {
+    let (days, hours, minutes) = (seconds / 86_400, seconds % 86_400 / 3600, seconds % 3600 / 60);
+    if days > 0 {
+        format!("{days} d {hours} h")
+    } else if hours > 0 {
+        format!("{hours} h {minutes} min")
+    } else {
+        format!("{minutes} min")
+    }
+}
+
+/// How long ago a moment was, from `now`: `Now`, `12 s ago`, `3 min ago`.
+pub fn ago(at: i64, now: i64) -> String {
+    let seconds = (now - at).max(0) / 1000;
+    if seconds < 2 {
+        "Now".to_owned()
+    } else if seconds < 120 {
+        format!("{seconds} s ago")
+    } else {
+        format!("{} min ago", seconds / 60)
+    }
+}
+
+/// The top of a chart's scale for values up to `most`: the next of 1, 2 and 5 times a power of 1024 (or, for
+/// shares, of 10), never under `least`.
+pub fn scale_top(most: f64, least: f64, binary: bool) -> f64 {
+    let most = most.max(least);
+    let base: f64 = if binary { 1024.0 } else { 10.0 };
+    let mut power = 1.0;
+    while power * base <= most {
+        power *= base;
+    }
+    for step in [1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0] {
+        if power * step >= most {
+            return power * step;
+        }
+    }
+    power * base
+}
+
+/// A chart's line and the area under it, in the drawing box: a point's x is its age (the newest at the right edge, ten
+/// minutes back at the left), its y its value against `top`. A gap of more than `GAP_MS` breaks the line.
+pub fn spark_paths(points: &[(i64, f64)], now: i64, top: f64) -> (String, String) {
+    let mut line = String::new();
+    let mut area = String::new();
+    let mut run: Vec<(f64, f64)> = Vec::new();
+    let mut last_at = None::<i64>;
+    let finish = |run: &mut Vec<(f64, f64)>, line: &mut String, area: &mut String| {
+        let (Some(first), Some(end)) = (run.first().copied(), run.last().copied()) else { return };
+        line.push_str(&format!("M{:.1},{:.2}", first.0, first.1));
+        area.push_str(&format!("M{:.1},{BOX_HEIGHT}L{:.1},{:.2}", first.0, first.0, first.1));
+        for (x, y) in run.iter().skip(1) {
+            line.push_str(&format!("L{x:.1},{y:.2}"));
+            area.push_str(&format!("L{x:.1},{y:.2}"));
+        }
+        if run.len() == 1 {
+            // (A lone point still shows: a stroke this short, with round ends, is a dot.)
+            line.push_str("h0.01");
+        }
+        area.push_str(&format!("L{:.1},{BOX_HEIGHT}Z", end.0));
+        run.clear();
+    };
+    for (at, value) in points {
+        #[allow(clippy::cast_precision_loss)]
+        let x = BOX_WIDTH - (now - at) as f64 / 1000.0;
+        if x < 0.0 {
+            continue;
+        }
+        if last_at.is_some_and(|last| at - last > GAP_MS) {
+            finish(&mut run, &mut line, &mut area);
+        }
+        let share = if top > 0.0 { (value / top).clamp(0.0, 1.0) } else { 0.0 };
+        run.push((x, 1.0 + (1.0 - share) * (BOX_HEIGHT - 2.0)));
+        last_at = Some(*at);
+    }
+    finish(&mut run, &mut line, &mut area);
+    (line, area)
+}
+
+/// A tooltip's text: the value, strong, then what it is of.
+fn tip(value: &str, label: &str) -> String {
+    format!("{value}{TIP_SEPARATOR}{label}")
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn float(value: u64) -> f64 {
+    value as f64
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The live connection.
+
+/// Where the live connection stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Status {
+    Connecting,
+    Live,
+    /// It dropped; it comes back by itself.
+    Lost,
+    /// The system does not give what the monitor reads.
+    Unavailable(String),
+    /// The server refused: the person may not watch the server (any more).
+    Refused(String),
+}
+
+/// A live connection, and what it calls (kept alive as long as it is).
+type Socket = (web_sys::WebSocket, Vec<Closure<dyn FnMut(JsValue)>>);
+
+thread_local! {
+    /// The live connection open now.
+    static SOCKET: RefCell<Option<Socket>> = const { RefCell::new(None) };
+}
+
+fn storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.local_storage().ok().flatten()
+}
+
+fn live_url() -> Option<String> {
+    let location = web_sys::window()?.location();
+    let scheme = if location.protocol().ok()? == "https:" { "wss" } else { "ws" };
+    Some(format!("{scheme}://{}/api/monitor/live", location.host().ok()?))
+}
+
+/// Closes the live connection, if one is open.
+fn close() {
+    if let Some((socket, listeners)) = SOCKET.with_borrow_mut(Option::take) {
+        socket.set_onclose(None);
+        socket.set_onmessage(None);
+        let _ = socket.close();
+        drop(listeners);
+    }
+}
+
+/// The server's resources, shared by the whole app (in Sycamore's context).
+#[derive(Clone, Copy)]
+pub struct Monitor {
+    /// Whether the panel shows.
+    pub shown: Signal<bool>,
+    status: Signal<Status>,
+    machine: Signal<Option<Machine>>,
+    history: Signal<Vec<Point>>,
+    latest: Signal<Option<Sample>>,
+    /// The panel's height on a desktop, in pixels.
+    height: Signal<f64>,
+    /// Counts the connections, so that only the current one's end reconnects; and the attempts since one last spoke.
+    connection: Signal<u32>,
+    attempts: Signal<u32>,
+}
+
+impl Monitor {
+    pub fn new(terminals: Terminals) -> Self {
+        let height = storage()
+            .and_then(|s| s.get_item(HEIGHT_KEY).ok().flatten())
+            .and_then(|h| h.parse::<f64>().ok())
+            .filter(|h| h.is_finite())
+            .unwrap_or(DEFAULT_HEIGHT);
+        let monitor = Self {
+            shown: create_signal(false),
+            status: create_signal(Status::Connecting),
+            machine: create_signal(None),
+            history: create_signal(Vec::new()),
+            latest: create_signal(None),
+            height: create_signal(height),
+            connection: create_signal(0),
+            attempts: create_signal(0),
+        };
+        // One panel at a time at the bottom: the terminals', shown, puts this one away.
+        create_effect(move || {
+            if terminals.shown.get() {
+                monitor.shown.set(false);
+            }
+        });
+        // Live only while it shows.
+        create_effect(move || {
+            if monitor.shown.get() {
+                untrack(|| monitor.open());
+            } else {
+                close();
+            }
+        });
+        monitor
+    }
+
+    /// Shows the panel (putting the terminals' away), or hides it.
+    pub fn toggle(self, terminals: Terminals) {
+        if self.shown.get_untracked() {
+            self.shown.set(false);
+        } else {
+            terminals.shown.set(false);
+            self.shown.set(true);
+        }
+    }
+
+    /// Opens the live connection.
+    fn open(self) {
+        close();
+        if self.status.with_untracked(|s| matches!(s, Status::Unavailable(_) | Status::Refused(_))) {
+            self.status.set(Status::Connecting);
+        }
+        let connection = self.connection.get_untracked().wrapping_add(1);
+        self.connection.set(connection);
+        let Some(socket) = live_url().and_then(|url| web_sys::WebSocket::new(&url).ok()) else {
+            self.lost(connection);
+            return;
+        };
+        let on_message = Closure::<dyn FnMut(JsValue)>::new(move |e: JsValue| {
+            let text = e.dyn_ref::<web_sys::MessageEvent>().and_then(|m| m.data().as_string());
+            if let Some(frame) = text.and_then(|t| serde_json::from_str::<MonitorFrame>(&t).ok())
+                && self.shown.is_alive()
+            {
+                self.take(frame);
+            }
+        });
+        let on_close = Closure::<dyn FnMut(JsValue)>::new(move |_: JsValue| {
+            if self.connection.is_alive() {
+                self.lost(connection);
+            }
+        });
+        socket.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
+        socket.set_onclose(Some(on_close.as_ref().unchecked_ref()));
+        SOCKET.with_borrow_mut(|slot| *slot = Some((socket, vec![on_message, on_close])));
+    }
+
+    /// The connection dropped (or would not open): asks why, and opens it again after a while, longer each time (up to
+    /// 15 seconds), while the panel shows.
+    fn lost(self, connection: u32) {
+        if self.connection.get_untracked() != connection || !self.shown.get_untracked() {
+            return;
+        }
+        let attempt = self.attempts.get_untracked().saturating_add(1);
+        self.attempts.set(attempt);
+        spawn_local(async move {
+            // A refused live connection says nothing of why; the same question asked once does.
+            match api::get::<MonitorFrame>("/api/monitor").await {
+                Err(e) if e.status == 401 || e.status == 403 => {
+                    if self.status.is_alive() {
+                        self.status.set(Status::Refused(e.message));
+                    }
+                    return;
+                }
+                Ok(MonitorFrame::Unavailable { reason }) => {
+                    if self.status.is_alive() {
+                        self.status.set(Status::Unavailable(reason));
+                    }
+                    return;
+                }
+                _ => {}
+            }
+            if !self.status.is_alive() {
+                return;
+            }
+            let had = self.latest.with_untracked(Option::is_some);
+            self.status.set(if had { Status::Lost } else { Status::Connecting });
+            TimeoutFuture::new(1_000_u32.saturating_mul(1 << attempt.min(4)).min(15_000)).await;
+            if self.shown.is_alive() && self.shown.get_untracked() && self.connection.get_untracked() == connection {
+                self.open();
+            }
+        });
+    }
+
+    /// Takes in what the server said.
+    fn take(self, frame: MonitorFrame) {
+        self.attempts.set(0);
+        match frame {
+            MonitorFrame::Start { machine, history, latest } => {
+                self.machine.set(Some(machine));
+                self.history.set(history);
+                self.latest.set(latest.map(|s| *s));
+                self.status.set(Status::Live);
+            }
+            MonitorFrame::Sample { sample } => {
+                let sample = *sample;
+                self.history.update(|history| {
+                    history.push(Point::of(&sample));
+                    let oldest = sample.at - HISTORY_MS;
+                    history.retain(|p| p.at >= oldest);
+                });
+                self.latest.set(Some(sample));
+                if self.status.with_untracked(|s| *s != Status::Live) {
+                    self.status.set(Status::Live);
+                }
+            }
+            MonitorFrame::Unavailable { reason } => self.status.set(Status::Unavailable(reason)),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Who may watch (the settings' switches).
+
+/// Lets a party watch the server, or no longer (the admin only), and keeps the page's list current.
+fn grant(store: Store, id: Id, on: bool) {
+    spawn_local(async move {
+        match api::put::<Vec<Id>>(&format!("/api/monitor/grants/{id}"), &MonitorGrant { may_monitor: on }).await {
+            Ok(ids) => store.monitors.set(ids),
+            Err(e) => store.fail(e),
+        }
+    });
+}
+
+/// A party's "May monitor the server" switch (the admin only), saved at once.
+pub(crate) fn monitor_switch(store: Store, id: Id) -> View {
+    let on = create_selector(move || store.monitors.with(|ids| ids.contains(&id)));
+    let label = create_selector(move || {
+        store.user(id).map(|u| format!("{} may monitor the server", u.display_name)).unwrap_or_default()
+    });
+    crate::ui::switch(move || on.get(), move |may| grant(store, id, may), move || label.get_clone())
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The button and the panel.
+
+/// The server button of the sidebar's header (right of the terminal's), for those who may watch the server.
+pub fn header_button(store: Store) -> View {
+    let monitor = use_context::<Monitor>();
+    let terminals = use_context::<Terminals>();
+    let may = create_selector(move || store.may_monitor());
+    view! {
+        (if may.get() {
+            view! {
+                button(
+                    r#type="button",
+                    class="btn btn-icon",
+                    aria-label="Server",
+                    title="Server",
+                    aria-pressed=move || monitor.shown.get().to_string(),
+                    on:click=move |_| {
+                        store.sidebar_open.set(false);
+                        monitor.toggle(terminals);
+                    },
+                ) { (icon("server-minimalistic", "h-[18px] w-[18px]")) }
+            }
+        } else {
+            view! {}
+        })
+    }
+}
+
+/// A tooltip shown in the panel: its value, its label, and where it points (the middle of its mark's top, in pixels
+/// from the top left of what scrolls).
+#[derive(Clone, Debug, PartialEq)]
+struct Tip {
+    value: String,
+    label: String,
+    x: f64,
+    y: f64,
+}
+
+/// The tooltip of the mark `element` (or of the mark it is in), placed over it inside `frame` (which scrolls).
+fn tip_of(element: &web_sys::Element, frame: &web_sys::Element) -> Option<Tip> {
+    let mark = element.closest("[data-tip]").ok().flatten()?;
+    let text = mark.get_attribute("data-tip")?;
+    let (value, label) = text.split_once(TIP_SEPARATOR).unwrap_or((text.as_str(), ""));
+    let (mark_box, frame_box) = (mark.get_bounding_client_rect(), frame.get_bounding_client_rect());
+    let half = 80.0_f64.min(frame_box.width() / 2.0);
+    let x = (mark_box.left() + mark_box.width() / 2.0 - frame_box.left()).clamp(half, frame_box.width() - half);
+    let y = mark_box.top() - frame_box.top() + f64::from(frame.scroll_top());
+    Some(Tip { value: value.to_owned(), label: label.to_owned(), x, y })
+}
+
+fn tip_view(value: String, label: String, style: String) -> View {
+    let label = if label.is_empty() {
+        view! {}
+    } else {
+        view! { span(class="text-muted") { (label) } }
+    };
+    view! {
+        div(class="chart-tip", style=style, aria-hidden="true") {
+            span(class="font-semibold text-text") { (value) }
+            (label)
+        }
+    }
+}
+
+/// The panel, for those who may watch the server: docked at the bottom on a desktop (its top edge dragged to resize
+/// it), a sheet over everything on a phone. It stays in the page while hidden, its connection closed.
+#[component]
+pub fn MonitorPanel() -> View {
+    let monitor = use_context::<Monitor>();
+    let panel = create_node_ref();
+    let body = create_node_ref();
+    on_cleanup(move || {
+        close();
+        if monitor.shown.is_alive() {
+            monitor.shown.set(false);
+        }
+    });
+    // The panel's height, for the layout (the conversation and the thread end above it).
+    create_effect(move || {
+        let height = monitor.height.get();
+        if let Some(root) = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.document_element())
+            .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
+        {
+            let _ = root.style().set_property("--monitor-height", &format!("{height:.0}px"));
+        }
+    });
+    let dragging = create_signal(false);
+    let on_grab = move |e: web_sys::PointerEvent| {
+        if let Some(grip) = e.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) {
+            let _ = grip.set_pointer_capture(e.pointer_id());
+        }
+        e.prevent_default();
+        dragging.set(true);
+    };
+    let on_drag = move |e: web_sys::PointerEvent| {
+        if !dragging.get_untracked() {
+            return;
+        }
+        let Some(element) = panel.try_get().and_then(|n| n.dyn_into::<web_sys::Element>().ok()) else { return };
+        let bottom = element.get_bounding_client_rect().bottom();
+        let most = web_sys::window().and_then(|w| w.inner_height().ok()).and_then(|h| h.as_f64()).unwrap_or(800.0) * 0.8;
+        monitor.height.set((bottom - f64::from(e.client_y())).clamp(MIN_HEIGHT, most.max(MIN_HEIGHT)));
+    };
+    let on_drop = move |_: web_sys::PointerEvent| {
+        if dragging.get_untracked() {
+            dragging.set(false);
+            if let Some(s) = storage() {
+                let _ = s.set_item(HEIGHT_KEY, &format!("{:.0}", monitor.height.get_untracked()));
+            }
+        }
+    };
+    // The pointer shows the tooltip of the mark it is over (a bar, a meter, a figure), and none between marks.
+    let shown_tip = create_signal(None::<Tip>);
+    let point = move |target: Option<web_sys::EventTarget>| {
+        let found = target.and_then(|t| t.dyn_into::<web_sys::Element>().ok()).zip(body.try_get()).and_then(|(el, frame)| {
+            let frame: web_sys::Element = frame.unchecked_into();
+            tip_of(&el, &frame)
+        });
+        shown_tip.set(found);
+    };
+    let status = create_selector(move || monitor.status.get_clone());
+    let ready = create_selector(move || monitor.latest.with(Option::is_some));
+    let content = move || match status.get_clone() {
+        Status::Unavailable(reason) | Status::Refused(reason) => view! { div(class="terminal-empty") { p { (reason) } } },
+        _ if !ready.get() => view! { div(class="terminal-empty") { p { "Reading the server…" } } },
+        _ => untrack(|| cards(monitor)),
+    };
+
+    view! {
+        section(
+            r#ref=panel,
+            class=move || if monitor.shown.get() { "terminal-panel monitor-panel glass pane" } else { "terminal-panel monitor-panel glass pane hidden" },
+            aria-label="The server",
+        ) {
+            div(
+                class="terminal-grip",
+                aria-hidden="true",
+                on:pointerdown=on_grab,
+                on:pointermove=on_drag,
+                on:pointerup=on_drop,
+                on:pointercancel=on_drop,
+            )
+            div(class="terminal-bar monitor-bar") {
+                (title(monitor, status))
+                button(
+                    r#type="button",
+                    class="btn btn-icon btn-small shrink-0",
+                    aria-label="Hide the server",
+                    title="Hide",
+                    on:click=move |_| monitor.shown.set(false),
+                ) { (icon("alt-arrow-down", "h-[18px] w-[18px]")) }
+            }
+            div(
+                r#ref=body,
+                class="monitor-body",
+                on:pointerover=move |e: web_sys::PointerEvent| point(e.target()),
+                on:pointerleave=move |_| shown_tip.set(None),
+                on:scroll=move |_| shown_tip.set(None),
+            ) {
+                (content)
+                (match shown_tip.get_clone() {
+                    Some(Tip { value, label, x, y }) => tip_view(value, label, format!("left:{x}px;top:{y}px")),
+                    None => view! {},
+                })
+            }
+        }
+    }
+}
+
+/// The panel's title: the machine, and whether it is live.
+fn title(monitor: Monitor, status: ReadSignal<Status>) -> View {
+    let about = create_selector(move || {
+        monitor.machine.with(|m| {
+            m.as_ref().map(|m| {
+                [m.host.as_str(), m.system.as_str(), m.kernel.as_str()]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            })
+        })
+    });
+    let state = move || match status.get_clone() {
+        Status::Live => view! { span(class="dot live h-1.5 w-1.5") span { "Live" } },
+        Status::Connecting => view! { span(class="dot h-1.5 w-1.5 opacity-60") span { "Connecting…" } },
+        Status::Lost => view! { span(class="dot h-1.5 w-1.5 opacity-60") span { "Reconnecting…" } },
+        Status::Unavailable(_) | Status::Refused(_) => view! {},
+    };
+    view! {
+        div(class="monitor-title") {
+            (icon("server-minimalistic", "h-[18px] w-[18px] shrink-0"))
+            span(class="font-semibold text-text") { "Server" }
+            span(class="min-w-0 truncate text-faint") { (about.get_clone().unwrap_or_default()) }
+            span(class="flex shrink-0 items-center gap-1/2 text-xs text-faint") { (state) }
+        }
+    }
+}
+
+/// A card of the panel: its icon, its title, its main figure (right), and what it shows.
+fn card(glyph: &'static str, name: View, figure: View, content: View) -> View {
+    view! {
+        section(class="monitor-card") {
+            header(class="monitor-card-head") {
+                (icon(glyph, "h-4 w-4 shrink-0 text-muted"))
+                h3(class="min-w-0 flex-1 truncate") { (name) }
+                span(class="monitor-figure") { (figure) }
+            }
+            (content)
+        }
+    }
+}
+
+/// A line of a card: what it is (left), its figure (right).
+fn row(name: View, figure: View) -> View {
+    view! {
+        div(class="monitor-row") {
+            span(class="min-w-0 flex-1 truncate text-muted") { (name) }
+            span(class="monitor-number") { (figure) }
+        }
+    }
+}
+
+/// A thin meter of how full something is: the accent, the record colour from 90 %; its tooltip says how full.
+fn meter(used: u64, total: u64, label: String) -> View {
+    let share = if total > 0 { float(used) / float(total) * 100.0 } else { 0.0 };
+    let class = if share >= 90.0 { "meter-fill full" } else { "meter-fill" };
+    let style = format!("width:{:.1}%", share.clamp(0.0, 100.0));
+    let text = tip(&percent(share), &label);
+    let aria = format!("{label}: {}", percent(share));
+    view! {
+        div(class="meter", role="img", aria-label=aria, data-tip=text) {
+            span(class=class, style=style)
+        }
+    }
+}
+
+/// A series of a chart: its name (in the legend and the tooltip), whether it is the second (the lighter step), and its
+/// value at a point.
+#[derive(Clone)]
+struct Series {
+    name: &'static str,
+    second: bool,
+    value: Rc<dyn Fn(&Point) -> f64>,
+}
+
+impl Series {
+    fn new(name: &'static str, second: bool, value: impl Fn(&Point) -> f64 + 'static) -> Self {
+        Self { name, second, value: Rc::new(value) }
+    }
+}
+
+/// How a chart's scale is set: fixed (shares, to 100), or from what it shows (rates, in steps of 1, 2 and 5 times a
+/// power of 1024; shares over 100, in round steps), or the latest sample's total (the memory).
+#[derive(Clone)]
+enum Scale {
+    Fixed(f64),
+    Rates,
+    Shares,
+    Total(Rc<dyn Fn(&Sample) -> f64>),
+}
+
+/// A chart of the last ten minutes, newest at the right: thin lines over a faint area, hairlines at its top and
+/// bottom with their values on the right, a crosshair and a tooltip where the pointer is. Built once; it follows the
+/// history.
+fn chart(monitor: Monitor, series: Vec<Series>, scale: Scale, format: fn(f64) -> String, label: &'static str) -> View {
+    let series = Rc::new(series);
+    let drawn = create_memo({
+        let (series, scale) = (Rc::clone(&series), scale.clone());
+        move || {
+            monitor.history.with(|points| {
+                let now = points.last().map_or(0, |p| p.at);
+                let most = points.iter().flat_map(|p| series.iter().map(|s| (s.value)(p))).fold(0.0_f64, f64::max);
+                let top = match &scale {
+                    Scale::Fixed(top) => *top,
+                    Scale::Rates => scale_top(most, 1024.0, true),
+                    Scale::Shares => scale_top(most, 100.0, false).max(100.0),
+                    Scale::Total(total) => monitor.latest.with(|s| s.as_ref().map_or(1.0, |s| total(s))).max(most).max(1.0),
+                };
+                let paths: Vec<(String, String)> = series
+                    .iter()
+                    .map(|s| {
+                        let values: Vec<(i64, f64)> = points.iter().map(|p| (p.at, (s.value)(p))).collect();
+                        spark_paths(&values, now, top)
+                    })
+                    .collect();
+                (paths, top, now)
+            })
+        }
+    });
+    // Where the pointer is: the point nearest it (by its time), and the chart's width then.
+    let hover = create_signal(None::<(i64, f64)>);
+    let on_point = move |e: web_sys::PointerEvent| {
+        let Some(element) = e.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) else { return };
+        let rect = element.get_bounding_client_rect();
+        if rect.width() <= 0.0 {
+            return;
+        }
+        let share = ((f64::from(e.client_x()) - rect.left()) / rect.width()).clamp(0.0, 1.0);
+        let now = drawn.with(|d| d.2);
+        #[allow(clippy::cast_possible_truncation)]
+        let wanted = now - ((1.0 - share) * BOX_WIDTH * 1000.0) as i64;
+        let nearest = monitor.history.with(|points| points.iter().min_by_key(|p| (p.at - wanted).abs()).map(|p| p.at));
+        hover.set(nearest.map(|at| (at, rect.width())));
+    };
+    let paths: Vec<View> = (0..series.len())
+        .map(|i| {
+            let class = if series[i].second { "spark-line second" } else { "spark-line" };
+            let area = if series[i].second { "spark-area second" } else { "spark-area" };
+            view! {
+                path("class"=area, "d"=move || drawn.with(|d| d.0[i].1.clone()))
+                path("class"=class, "d"=move || drawn.with(|d| d.0[i].0.clone()), "vector-effect"="non-scaling-stroke")
+            }
+        })
+        .collect();
+    let legend = if series.len() > 1 {
+        let keys: Vec<View> = series
+            .iter()
+            .map(|s| {
+                let class = if s.second { "split-key second" } else { "split-key" };
+                let name = s.name;
+                view! { span(class="inline-flex items-center gap-1/3") { span(class=class) span { (name) } } }
+            })
+            .collect();
+        view! { div(class="monitor-legend", aria-hidden="true") { (keys) } }
+    } else {
+        view! {}
+    };
+    let crosshair = {
+        let series = Rc::clone(&series);
+        move || {
+            let Some((at, width)) = hover.get() else { return view! {} };
+            let (top, now) = drawn.with(|d| (d.1, d.2));
+            let Some(point) = monitor.history.with(|points| points.iter().find(|p| p.at == at).cloned()) else {
+                return view! {};
+            };
+            #[allow(clippy::cast_precision_loss)]
+            let x = ((BOX_WIDTH - (now - at) as f64 / 1000.0) / BOX_WIDTH).clamp(0.0, 1.0);
+            let dots: Vec<View> = series
+                .iter()
+                .map(|s| {
+                    let y = 1.0 - ((s.value)(&point) / top).clamp(0.0, 1.0);
+                    let class = if s.second { "spark-dot second" } else { "spark-dot" };
+                    let style = format!("left:{:.2}%;top:{:.2}%", x * 100.0, y * 100.0);
+                    view! { span(class=class, style=style) }
+                })
+                .collect();
+            let value = series
+                .iter()
+                .map(|s| {
+                    if series.len() > 1 {
+                        format!("{} {}", s.name, format((s.value)(&point)))
+                    } else {
+                        format((s.value)(&point))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let first = series.first().map_or(0.0, |s| 1.0 - ((s.value)(&point) / top).clamp(0.0, 1.0));
+            let half = 90.0_f64.min(width / 2.0);
+            let left = (x * width).clamp(half, (width - half).max(half));
+            let style = format!("left:{left:.1}px;top:{:.2}%", first * 100.0);
+            let cross = format!("left:{:.2}%", x * 100.0);
+            let tip = tip_view(value, ago(at, now), style);
+            view! {
+                span(class="spark-cross", style=cross)
+                (dots)
+                (tip)
+            }
+        }
+    };
+    let aria = {
+        let series = Rc::clone(&series);
+        move || {
+            let latest = monitor.history.with(|points| points.last().cloned());
+            let now = latest
+                .map(|p| series.iter().map(|s| format!("{} {}", s.name, format((s.value)(&p)))).collect::<Vec<_>>().join(", "));
+            format!("{label}, the last ten minutes: {}", now.unwrap_or_default())
+        }
+    };
+    view! {
+        div(class="space-y-1/3") {
+            (legend)
+            div(
+                class="spark",
+                role="img",
+                aria-label=aria,
+                on:pointermove=on_point,
+                on:pointerdown=on_point,
+                on:pointerleave=move |_| hover.set(None),
+            ) {
+                svg("class"="spark-svg", "viewBox"=format!("0 0 {BOX_WIDTH} {BOX_HEIGHT}"), "preserveAspectRatio"="none", "aria-hidden"="true") {
+                    (paths)
+                }
+                div(class="chart-grid", style="top:0") { span(class="chart-tick") { (move || format(drawn.with(|d| d.1))) } }
+                div(class="chart-grid", style="top:100%") { span(class="chart-tick") { "0" } }
+                (crosshair)
+            }
+            div(class="spark-axis", aria-hidden="true") { span { "10 min ago" } span { "Now" } }
+        }
+    }
+}
+
+fn format_percent(value: f64) -> String {
+    percent(value)
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn format_bytes(value: f64) -> String {
+    bytes(value.max(0.0) as u64)
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn format_rate(value: f64) -> String {
+    rate(value.max(0.0) as u64)
+}
+
+/// The cards, built once the first sample is in; each follows the samples as they come.
+fn cards(monitor: Monitor) -> View {
+    let latest = monitor.latest;
+    let gpus = create_selector(move || latest.with(|s| s.as_ref().map_or(0, |s| s.gpus.len())));
+    let has_sensors = create_selector(move || latest.with(|s| s.as_ref().is_some_and(|s| !s.sensors.is_empty())));
+    view! {
+        div(class="monitor-grid") {
+            (processors_card(monitor))
+            (memory_card(monitor))
+            (disks_card(monitor))
+            (network_card(monitor))
+            Keyed(list=move || (0..gpus.get()).collect::<Vec<_>>(), view=move |i| gpu_card(monitor, i), key=|i| *i)
+            (if has_sensors.get() { sensors_card(monitor) } else { view! {} })
+            (processes_card(monitor))
+            (polybius_card(monitor))
+        }
+    }
+}
+
+/// A figure of the latest sample, as text that follows it.
+fn figure(monitor: Monitor, read: impl Fn(&Sample) -> String + 'static) -> View {
+    view! { (move || monitor.latest.with(|s| s.as_ref().map(&read).unwrap_or_default())) }
+}
+
+fn processors_card(monitor: Monitor) -> View {
+    let latest = monitor.latest;
+    let about = create_selector(move || {
+        monitor.machine.with(|m| {
+            m.as_ref().map(|m| {
+                let cores = if m.cores == 1 { "1 core".to_owned() } else { format!("{} cores", m.cores) };
+                if m.processor.is_empty() { cores } else { format!("{} · {cores}", m.processor) }
+            })
+        })
+    });
+    let cores = move || {
+        let shares = latest.with(|s| s.as_ref().map(|s| s.cpu.cores.clone()).unwrap_or_default());
+        let bars: Vec<View> = shares
+            .into_iter()
+            .enumerate()
+            .map(|(i, share)| {
+                let share = f64::from(share);
+                let style = format!("height:{:.1}%", share.clamp(0.0, 100.0));
+                let text = tip(&percent(share), &format!("Core {i}"));
+                let aria = format!("Core {i}: {}", percent(share));
+                view! {
+                    div(class="chart-slot", data-tip=text, aria-label=aria, role="img") {
+                        span(class="chart-bar thin", style=style)
+                    }
+                }
+            })
+            .collect();
+        view! { div(class="core-bars") { (bars) } }
+    };
+    let chart = chart(
+        monitor,
+        vec![Series::new("Processors", false, |p| f64::from(p.cpu))],
+        Scale::Fixed(100.0),
+        format_percent,
+        "Processors",
+    );
+    card(
+        "cpu",
+        view! { "Processors" },
+        figure(monitor, |s| percent(f64::from(s.cpu.total))),
+        view! {
+            p(class="monitor-note") { (about.get_clone().unwrap_or_default()) }
+            (chart)
+            div(class="space-y-1/3") {
+                p(class="text-xs text-muted") { "Each core" }
+                (cores)
+            }
+            (row(view! { "Load (1, 5, 15 min)" }, figure(monitor, |s| format!("{:.2} · {:.2} · {:.2}", s.cpu.load[0], s.cpu.load[1], s.cpu.load[2]))))
+            (row(view! { "Up for" }, figure(monitor, |s| uptime(s.uptime))))
+        },
+    )
+}
+
+fn memory_card(monitor: Monitor) -> View {
+    let latest = monitor.latest;
+    let split = move || {
+        let Some(memory) = latest.with(|s| s.as_ref().map(|s| s.memory.clone())) else { return view! {} };
+        let total = memory.total.max(1);
+        let used = memory.used.min(total);
+        let cached = memory.cached.min(total - used);
+        let free = total - used - cached;
+        let part = move |value: u64, class: &'static str, name: &'static str| {
+            if value == 0 {
+                return view! {};
+            }
+            let style = format!("flex-grow:{value}");
+            let text = tip(&bytes(value), &format!("{name}, {}", percent(float(value) / float(total) * 100.0)));
+            view! { span(class=class, style=style, data-tip=text) }
+        };
+        let aria = format!("Used {}, cached {}, free {}", bytes(used), bytes(cached), bytes(free));
+        view! {
+            div(class="split-bar", role="img", aria-label=aria) {
+                (part(used, "split-part", "Used"))
+                (part(cached, "split-part second", "Cached"))
+                (part(free, "split-part empty", "Free"))
+            }
+            div(class="monitor-legend", aria-hidden="true") {
+                span(class="inline-flex items-center gap-1/3") { span(class="split-key") span { "Used" } span(class="monitor-number") { (bytes(used)) } }
+                span(class="inline-flex items-center gap-1/3") { span(class="split-key second") span { "Cached" } span(class="monitor-number") { (bytes(cached)) } }
+                span(class="inline-flex items-center gap-1/3") { span(class="split-key empty") span { "Free" } span(class="monitor-number") { (bytes(free)) } }
+            }
+        }
+    };
+    let swap = move || {
+        let Some(memory) = latest.with(|s| s.as_ref().map(|s| s.memory.clone())) else { return view! {} };
+        if memory.swap_total == 0 {
+            return row(view! { "Swap" }, view! { "None" });
+        }
+        let line = row(view! { "Swap" }, view! { (format!("{} of {}", bytes(memory.swap_used), bytes(memory.swap_total))) });
+        let bar = meter(memory.swap_used, memory.swap_total, "Swap used".to_owned());
+        view! { div(class="space-y-1/3") { (line) (bar) } }
+    };
+    let chart = chart(
+        monitor,
+        vec![Series::new("Used", false, |p| float(p.memory))],
+        Scale::Total(Rc::new(|s: &Sample| float(s.memory.total))),
+        format_bytes,
+        "Memory used",
+    );
+    card(
+        "layers-minimalistic",
+        view! { "Memory" },
+        figure(monitor, |s| format!("{} of {}", bytes(s.memory.used), bytes(s.memory.total))),
+        view! {
+            div(class="space-y-1/3") { (split) }
+            (chart)
+            (row(view! { "Available" }, figure(monitor, |s| bytes(s.memory.available))))
+            (swap)
+        },
+    )
+}
+
+fn disks_card(monitor: Monitor) -> View {
+    let latest = monitor.latest;
+    let filesystems = move || {
+        let list = latest.with(|s| s.as_ref().map(|s| s.filesystems.clone()).unwrap_or_default());
+        if list.is_empty() {
+            return view! { p(class="monitor-note") { "No filesystem on a disk." } };
+        }
+        let rows: Vec<View> = list
+            .into_iter()
+            .map(|fs| {
+                let label = format!("{} used ({}, {})", fs.mount, fs.device, fs.kind);
+                let used = fs.total.saturating_sub(fs.available).max(fs.used);
+                let figure = format!("{} of {}", bytes(fs.used), bytes(fs.total));
+                let mount = fs.mount.clone();
+                let line = row(view! { span(class="font-mono text-xs text-text") { (mount) } }, view! { (figure) });
+                let bar = meter(used, fs.total, label);
+                view! { div(class="space-y-1/3") { (line) (bar) } }
+            })
+            .collect();
+        view! { div(class="space-y-1") { (rows) } }
+    };
+    let chart = chart(
+        monitor,
+        vec![Series::new("Read", false, |p| float(p.read)), Series::new("Written", true, |p| float(p.written))],
+        Scale::Rates,
+        format_rate,
+        "Disks",
+    );
+    card(
+        "ssd-round",
+        view! { "Disks" },
+        figure(monitor, |s| {
+            let (read, written): (u64, u64) = (s.disks.iter().map(|d| d.read).sum(), s.disks.iter().map(|d| d.written).sum());
+            format!("{} · {}", rate(read), rate(written))
+        }),
+        view! {
+            (filesystems)
+            (chart)
+        },
+    )
+}
+
+fn network_card(monitor: Monitor) -> View {
+    let latest = monitor.latest;
+    let interfaces = move || {
+        let list = latest.with(|s| s.as_ref().map(|s| s.interfaces.clone()).unwrap_or_default());
+        if list.is_empty() {
+            return view! { p(class="monitor-note") { "No network interface in use." } };
+        }
+        let rows: Vec<View> = list
+            .into_iter()
+            .map(|i| {
+                let name = i.name.clone();
+                let figures = format!("{} in · {} out", rate(i.received), rate(i.sent));
+                row(view! { span(class="font-mono text-xs text-text") { (name) } }, view! { (figures) })
+            })
+            .collect();
+        view! { div { (rows) } }
+    };
+    let chart = chart(
+        monitor,
+        vec![Series::new("Received", false, |p| float(p.received)), Series::new("Sent", true, |p| float(p.sent))],
+        Scale::Rates,
+        format_rate,
+        "Network",
+    );
+    card(
+        "wi-fi-router-minimalistic",
+        view! { "Network" },
+        figure(monitor, |s| {
+            let (received, sent): (u64, u64) =
+                (s.interfaces.iter().map(|i| i.received).sum(), s.interfaces.iter().map(|i| i.sent).sum());
+            format!("{} · {}", rate(received), rate(sent))
+        }),
+        view! {
+            (chart)
+            (interfaces)
+        },
+    )
+}
+
+fn gpu_card(monitor: Monitor, index: usize) -> View {
+    let latest = monitor.latest;
+    let gpu = create_selector(move || latest.with(|s| s.as_ref().and_then(|s| s.gpus.get(index).cloned())));
+    let name = move || gpu.with(|g| g.as_ref().map(|g| g.name.clone()).unwrap_or_default());
+    let figure =
+        move || gpu.with(|g| g.as_ref().and_then(|g| g.utilisation).map(|u| percent(f64::from(u))).unwrap_or_default());
+    let details = move || {
+        let Some(gpu) = gpu.get_clone() else { return view! {} };
+        let memory = match (gpu.memory_used, gpu.memory_total) {
+            (Some(used), Some(total)) => {
+                let line = row(view! { "Memory" }, view! { (format!("{} of {}", bytes(used), bytes(total))) });
+                let bar = meter(used, total, "Memory used".to_owned());
+                view! { div(class="space-y-1/3") { (line) (bar) } }
+            }
+            (Some(used), None) => row(view! { "Memory" }, view! { (bytes(used)) }),
+            _ => view! {},
+        };
+        let temperature =
+            gpu.temperature.map_or_else(|| view! {}, |t| row(view! { "Temperature" }, view! { (format!("{t:.0} °C")) }));
+        let power = match (gpu.power, gpu.power_limit) {
+            (Some(power), Some(limit)) => row(view! { "Power" }, view! { (format!("{power:.0} W of {limit:.0} W")) }),
+            (Some(power), None) => row(view! { "Power" }, view! { (format!("{power:.0} W")) }),
+            _ => view! {},
+        };
+        let processes = if gpu.processes.is_empty() {
+            view! { p(class="monitor-note") { "No process on it." } }
+        } else {
+            let rows: Vec<View> = gpu
+                .processes
+                .into_iter()
+                .map(|p| {
+                    let memory = p.memory.map(bytes).unwrap_or_default();
+                    view! {
+                        tr {
+                            td(class="truncate font-mono text-text") { (p.name) }
+                            td(class="truncate text-faint") { (p.user) }
+                            td(class="monitor-number") { (memory) }
+                        }
+                    }
+                })
+                .collect();
+            view! {
+                table(class="monitor-table") {
+                    thead { tr { th { "Process" } th { "User" } th(class="text-right") { "Memory" } } }
+                    tbody { (rows) }
+                }
+            }
+        };
+        view! { (memory) (temperature) (power) (processes) }
+    };
+    let chart = chart(
+        monitor,
+        vec![Series::new("Use", false, move |p| p.gpus.get(index).map_or(0.0, |g| f64::from(g.utilisation)))],
+        Scale::Fixed(100.0),
+        format_percent,
+        "Graphics card",
+    );
+    card(
+        "cpu-bolt",
+        view! { (name) },
+        view! { (figure) },
+        view! {
+            (chart)
+            (details)
+        },
+    )
+}
+
+fn sensors_card(monitor: Monitor) -> View {
+    let latest = monitor.latest;
+    let rows = move || {
+        let list = latest.with(|s| s.as_ref().map(|s| s.sensors.clone()).unwrap_or_default());
+        list.into_iter().map(|s| row(view! { (s.name) }, view! { (format!("{:.0} °C", s.celsius)) })).collect::<Vec<View>>()
+    };
+    card(
+        "temperature",
+        view! { "Temperatures" },
+        figure(monitor, |s| {
+            s.sensors.iter().map(|s| s.celsius).reduce(f32::max).map(|t| format!("{t:.0} °C")).unwrap_or_default()
+        }),
+        view! { div { (rows) } },
+    )
+}
+
+fn processes_card(monitor: Monitor) -> View {
+    let latest = monitor.latest;
+    let table = move |by_cpu: bool| {
+        let list = latest
+            .with(|s| s.as_ref().map(|s| if by_cpu { s.by_cpu.clone() } else { s.by_memory.clone() }).unwrap_or_default());
+        if list.is_empty() {
+            return view! { p(class="monitor-note") { "Nothing is busy." } };
+        }
+        let rows: Vec<View> = list
+            .into_iter()
+            .map(|p| {
+                let figure = if by_cpu { percent(f64::from(p.cpu)) } else { bytes(p.memory) };
+                let pid = format!("Process {}", p.pid);
+                view! {
+                    tr(title=pid) {
+                        td(class="truncate font-mono text-text") { (p.name) }
+                        td(class="truncate text-faint") { (p.user) }
+                        td(class="monitor-number") { (figure) }
+                    }
+                }
+            })
+            .collect();
+        let head = if by_cpu { "Processor" } else { "Memory" };
+        view! {
+            table(class="monitor-table") {
+                thead { tr { th { "Process" } th { "User" } th(class="text-right") { (head) } } }
+                tbody { (rows) }
+            }
+        }
+    };
+    card(
+        "list",
+        view! { "Processes" },
+        view! {},
+        view! {
+            div(class="space-y-1/3") {
+                p(class="text-xs text-muted") { "By processor (100 % is one core)" }
+                (move || table(true))
+            }
+            div(class="space-y-1/3") {
+                p(class="text-xs text-muted") { "By memory" }
+                (move || table(false))
+            }
+        },
+    )
+}
+
+fn polybius_card(monitor: Monitor) -> View {
+    let latest = monitor.latest;
+    let agent = move || {
+        let Some(agent) = latest.with(|s| s.as_ref().and_then(|s| s.polybius.agent.clone())) else { return view! {} };
+        let work = match (agent.work, agent.waiting) {
+            (0, _) => "None".to_owned(),
+            (n, 0) => format!("{n} under way"),
+            (n, waiting) => format!("{n} under way, {waiting} waiting"),
+        };
+        let sessions = match (agent.sessions, agent.sessions_at_work) {
+            (0, _) => "None".to_owned(),
+            (n, 0) => n.to_string(),
+            (n, busy) => format!("{n}, {busy} in a turn"),
+        };
+        let slot = match agent.building {
+            Some(true) => "A build holds it",
+            Some(false) => "Free",
+            None => "Unknown",
+        };
+        let subagents = agent.subagents.to_string();
+        let rows = vec![
+            row(view! { "The agent's work" }, view! { (work) }),
+            row(view! { "Sessions" }, view! { (sessions) }),
+            row(view! { "Subagents" }, view! { (subagents) }),
+            row(view! { "Build slot" }, view! { (slot) }),
+        ];
+        View::from(rows)
+    };
+    let chart = chart(
+        monitor,
+        vec![Series::new("Polybius", false, |p| f64::from(p.polybius))],
+        Scale::Shares,
+        format_percent,
+        "Polybius and what it runs",
+    );
+    card(
+        "widget",
+        view! { "Polybius" },
+        figure(monitor, |s| percent(f64::from(s.polybius.tree_cpu))),
+        view! {
+            p(class="monitor-note") { "With what it runs: the agent's sessions, their builds and commands." }
+            (chart)
+            (row(view! { "Itself" }, figure(monitor, |s| format!("{} · {}", percent(f64::from(s.polybius.cpu)), bytes(s.polybius.memory)))))
+            (row(view! { "With what it runs" }, figure(monitor, |s| {
+                let children = match s.polybius.children { 1 => "1 process".to_owned(), n => format!("{n} processes") };
+                format!("{} · {} · {children}", percent(f64::from(s.polybius.tree_cpu)), bytes(s.polybius.tree_memory))
+            })))
+            (row(view! { "Database" }, figure(monitor, |s| bytes(s.polybius.database))))
+            (row(view! { "Data folder" }, figure(monitor, |s| s.polybius.data.map_or_else(|| "Measuring…".to_owned(), bytes))))
+            (agent)
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_rates_and_shares_in_words() {
+        assert_eq!(bytes(0), "0 B");
+        assert_eq!(bytes(512), "512 B");
+        assert_eq!(bytes(1536), "1.5 KiB");
+        assert_eq!(bytes(7_730_941_133), "7.2 GiB");
+        assert_eq!(bytes(512 * 1024 * 1024), "512 MiB");
+        assert_eq!(bytes(16_000_000 * 1024), "15.3 GiB");
+        assert_eq!(rate(1_258_291), "1.2 MiB/s");
+        assert_eq!(percent(37.4), "37 %");
+        assert_eq!(percent(0.3), "<1 %");
+        assert_eq!(percent(0.0), "0 %");
+        assert_eq!(uptime(3 * 86_400 + 4 * 3600 + 59), "3 d 4 h");
+        assert_eq!(uptime(5 * 3600 + 12 * 60), "5 h 12 min");
+        assert_eq!(uptime(12 * 60 + 5), "12 min");
+        assert_eq!(ago(10_000, 10_500), "Now");
+        assert_eq!(ago(10_000, 22_000), "12 s ago");
+        assert_eq!(ago(0, 180_000), "3 min ago");
+    }
+
+    #[test]
+    fn scales_end_on_round_figures() {
+        assert!((scale_top(0.0, 1024.0, true) - 1024.0).abs() < f64::EPSILON);
+        assert!((scale_top(1500.0, 1024.0, true) - 2048.0).abs() < f64::EPSILON);
+        assert!((scale_top(3.0 * 1_048_576.0, 1024.0, true) - 5.0 * 1_048_576.0).abs() < f64::EPSILON);
+        assert!((scale_top(37.0, 100.0, false) - 100.0).abs() < f64::EPSILON);
+        assert!((scale_top(150.0, 100.0, false) - 200.0).abs() < f64::EPSILON);
+        assert!((scale_top(380.0, 100.0, false) - 500.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn charts_draw_by_time_and_break_at_gaps() {
+        let now = 600_000;
+        let (line, area) = spark_paths(&[(now - 4000, 0.0), (now - 2000, 50.0), (now, 100.0)], now, 100.0);
+        assert_eq!(line, "M596.0,39.00L598.0,20.00L600.0,1.00");
+        assert_eq!(area, "M596.0,40L596.0,39.00L598.0,20.00L600.0,1.00L600.0,40Z");
+        // A minute without samples breaks the line; a lone point still shows; what is older than the box is left out.
+        let (line, _) = spark_paths(&[(-10_000, 1.0), (now - 120_000, 0.0), (now - 60_000, 0.0), (now, 0.0)], now, 1.0);
+        assert_eq!(line, "M480.0,39.00h0.01M540.0,39.00h0.01M600.0,39.00h0.01");
+        assert_eq!(spark_paths(&[], now, 1.0), (String::new(), String::new()));
+        // Above the top, a value stays at the top.
+        assert_eq!(spark_paths(&[(now, 300.0)], now, 100.0).0, "M600.0,1.00h0.01");
+    }
+}
