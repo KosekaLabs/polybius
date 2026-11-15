@@ -354,6 +354,11 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
         "From 0 to 10, for all its work together. It is told at each turn, and Polybius refuses more; a lower number stops none already running.",
         crate::subagents::limit_stepper(store, id),
     );
+    let session = right(
+        "Session limit",
+        "How long each of its sessions may run. Near it, a session at work is told to round things up; at it, to finish, and it is closed 10 minutes later.",
+        crate::session_limit::limit_menu(store, id),
+    );
     let looks = crate::looks::section(store, id);
     let archived = crate::archived_reading::section(store, id);
     view! {
@@ -416,7 +421,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
             }
             div {
                 span(class="label mb-0") { "Rights" }
-                ul(class="divide-y divide-border text-sm") { (updates) (monitors) (subagents) }
+                ul(class="divide-y divide-border text-sm") { (updates) (monitors) (subagents) (session) }
             }
             div {
                 span(class="label") { "Scheduled looks" }
