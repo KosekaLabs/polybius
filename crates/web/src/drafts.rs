@@ -1,19 +1,27 @@
 //! Live drafts. What the person writes in a place streams to the server as it changes (its text, the files already
 //! uploaded for it, and whether a voice message is being recorded), about four times a second at most and the last
 //! change always. The server keeps it, so it comes back after a reload, and shows it to the place's other members while
-//! the person shares their drafts (Settings → Profile).
+//! the person shares their drafts (Settings → Profile). What is written while the connection is down goes once it is
+//! back, and the server's copy, read again then, never replaces it. A change still waiting its turn goes at once when
+//! the page is hidden or about to go, and this device keeps a copy of each draft too (`keep.rs`), in case the server
+//! never got the last of it.
 //!
 //! The others' drafts show at the bottom of the conversation or thread, as faded bubbles in the order they began, each
 //! with its writer's picture and name, "Writing…" (or "Recording…"), its text as it will read once sent and its files.
 
-use std::{cell::RefCell, collections::HashMap};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+};
 
 use polybius_protocol::{Attachment, Draft as SharedDraft, DraftSignal, DraftUpdate, Id};
 use sycamore::prelude::*;
+use wasm_bindgen::{JsCast, closure::Closure};
 
 use crate::{
+    keep::{self, Winner},
     parties::role_tag_of,
-    store::{DraftKey, Store},
+    store::{Draft, DraftFile, DraftKey, Store},
     ui::avatar,
 };
 
@@ -109,14 +117,42 @@ impl Outbox {
         list
     }
 
+    /// Every draft the server has not been told as it is now, to tell at once (the page is hidden, or going).
+    fn waiting(&mut self, now: f64) -> Vec<DraftUpdate> {
+        let mut list: Vec<DraftUpdate> = self
+            .0
+            .values_mut()
+            .filter(|place| place.sent.as_ref() != Some(&place.current))
+            .map(|place| {
+                place.waiting = false;
+                place.sent = Some(place.current.clone());
+                place.sent_at = now;
+                place.current.clone()
+            })
+            .collect();
+        list.sort_by_key(|u| (u.channel_id, u.thread_root));
+        list
+    }
+
+    /// Whether this page holds a place's draft (what it holds stays: the server hears it when it connects).
+    fn holds(&self, key: DraftKey) -> bool {
+        self.0.contains_key(&key)
+    }
+
     /// Takes in a draft the server kept that this page does not know (written before a reload, or on another device):
     /// the server knows it already.
     fn known(&mut self, key: DraftKey, update: DraftUpdate) -> bool {
-        if self.0.contains_key(&key) {
+        if self.holds(key) {
             return false;
         }
         self.0.insert(key, Place { current: update.clone(), sent: Some(update), ..Place::default() });
         true
+    }
+
+    /// Takes in a draft this device kept that the server may not have (`server`: what it has), for the server to hear
+    /// when the connection opens.
+    fn restored(&mut self, key: DraftKey, update: DraftUpdate, server: Option<DraftUpdate>) {
+        self.0.insert(key, Place { current: update, sent: server, ..Place::default() });
     }
 }
 
@@ -124,22 +160,25 @@ thread_local! {
     static OUTBOX: RefCell<Outbox> = RefCell::new(Outbox::default());
 }
 
-fn send(update: DraftUpdate) {
-    if let Ok(text) = serde_json::to_string(&DraftSignal { draft: update }) {
-        crate::live::say(text);
+/// Sends a draft over the connection open now, if one is; this device's copy is then told it (unless `told` is false:
+/// the page is going, and may be gone before it leaves).
+fn send(update: DraftUpdate, told: bool) {
+    let Ok(text) = serde_json::to_string(&DraftSignal { draft: update.clone() }) else { return };
+    if crate::live::say(text) && told {
+        keep::told((update.channel_id, update.thread_root), &update.body, &update.attachments);
     }
 }
 
 fn act(key: DraftKey, next: Next) {
     match next {
-        Next::Send(update) => send(update),
+        Next::Send(update) => send(update, true),
         Next::Wait(ms) => {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let ms = ms.ceil().max(0.0) as u32;
             gloo_timers::callback::Timeout::new(ms, move || {
                 let now = js_sys::Date::now();
                 if let Some(update) = OUTBOX.with(|o| o.borrow_mut().due(key, now)) {
-                    send(update);
+                    send(update, true);
                 }
             })
             .forget();
@@ -176,39 +215,124 @@ pub fn recording(key: DraftKey, on: bool) {
 pub fn flush(key: DraftKey) {
     let now = js_sys::Date::now();
     if let Some(update) = OUTBOX.with(|o| o.borrow_mut().flush(key, now)) {
-        send(update);
+        send(update, true);
     }
+}
+
+/// Tells the server at once every change still waiting its turn: the page is hidden, or about to go (`going`: a reload,
+/// after which this device's copy still counts, since the page may be gone before the change leaves).
+pub fn flush_all(going: bool) {
+    let now = js_sys::Date::now();
+    for update in OUTBOX.with(|o| o.borrow_mut().waiting(now)) {
+        send(update, !going);
+    }
+}
+
+/// When the page is hidden or goes, the changes waiting their turn go at once; when it goes, its recordings under way
+/// are left for the next start (listening once for the page's life).
+pub fn watch_leaving() {
+    thread_local!(static LISTENING: Cell<bool> = const { Cell::new(false) });
+    if LISTENING.with(|l| l.replace(true)) {
+        return;
+    }
+    let Some(window) = web_sys::window() else { return };
+    let on_hide = Closure::<dyn FnMut()>::new(|| {
+        if web_sys::window().and_then(|w| w.document()).is_some_and(|d| d.hidden()) {
+            flush_all(false);
+        }
+    });
+    let on_leave = Closure::<dyn FnMut()>::new(|| {
+        flush_all(true);
+        keep::leaving();
+    });
+    if let Some(document) = window.document() {
+        let _ = document.add_event_listener_with_callback("visibilitychange", on_hide.as_ref().unchecked_ref());
+    }
+    let _ = window.add_event_listener_with_callback("pagehide", on_leave.as_ref().unchecked_ref());
+    // (They live as long as the page.)
+    on_hide.forget();
+    on_leave.forget();
 }
 
 /// The live connection opened (again): every draft goes as it is now.
 pub fn resend() {
     let now = js_sys::Date::now();
     for update in OUTBOX.with(|o| o.borrow_mut().all(now)) {
-        send(update);
+        send(update, true);
+    }
+}
+
+fn update_of(key: DraftKey, body: String, attachments: &[Attachment]) -> DraftUpdate {
+    DraftUpdate {
+        channel_id: key.0,
+        thread_root: key.1,
+        body,
+        attachments: attachments.iter().map(|a| a.id).collect(),
+        recording: false,
     }
 }
 
 /// Takes in the person's drafts the server kept: each place this page knows nothing of gets its draft back (after a
-/// reload, or written on another device); what this page holds stays, and goes to the server when it connects.
+/// reload, or written on another device); what this page holds stays, and goes to the server when it connects. At the
+/// start, this device's copies count too: one the server has the same of, or never got, comes back instead (with its
+/// files still uploading, which start again, and the recordings left behind, which become voice messages).
 pub fn adopt(store: Store, mine: Vec<SharedDraft>) {
+    thread_local!(static STARTED: Cell<bool> = const { Cell::new(false) });
+    let start = !STARTED.with(|s| s.replace(true));
+    let mut kept: HashMap<DraftKey, keep::Backup> = if start { keep::backups().into_iter().collect() } else { HashMap::new() };
+    let mut uploads = Vec::new();
     for draft in mine {
         let key = (draft.channel_id, draft.thread_root);
-        let update = DraftUpdate {
-            channel_id: draft.channel_id,
-            thread_root: draft.thread_root,
-            body: draft.body.clone(),
-            attachments: draft.attachments.iter().map(|a| a.id).collect(),
-            recording: false,
-        };
-        if OUTBOX.with(|o| o.borrow_mut().known(key, update)) {
-            // (Straight into the drafts, not through `update_draft`: the server knows it already.)
-            store.drafts.update(|all| {
-                let kept = all.entry(key).or_default();
-                kept.text = draft.body;
-                kept.pending = draft.attachments;
-            });
+        let local = kept.remove(&key);
+        if OUTBOX.with(|o| o.borrow().holds(key)) {
+            continue;
+        }
+        let update = update_of(key, draft.body.clone(), &draft.attachments);
+        let ids = update.attachments.clone();
+        match local.filter(|l| keep::winner(l, Some((&draft.body, &ids, draft.updated_at))) == Winner::Local) {
+            Some(local) => restore(store, key, local.draft, Some(update), &mut uploads),
+            None => {
+                OUTBOX.with(|o| o.borrow_mut().known(key, update));
+                let taken = Draft { text: draft.body, files: draft.attachments.into_iter().map(DraftFile::Uploaded).collect() };
+                keep::save_told(key, &taken);
+                // (Straight into the drafts, not through `update_draft`: the server knows it already.)
+                store.drafts.update(|all| {
+                    all.insert(key, taken);
+                });
+            }
         }
     }
+    // What this device kept where the server has nothing (written while it could not be reached, or sent elsewhere).
+    for (key, local) in kept {
+        if OUTBOX.with(|o| o.borrow().holds(key)) {
+            continue;
+        }
+        // (A conversation the person left takes its drafts with it.)
+        if store.channel(key.0).is_none() || keep::winner(&local, None) == Winner::Server {
+            keep::forget(key);
+            continue;
+        }
+        restore(store, key, local.draft, None, &mut uploads);
+    }
+    if start {
+        crate::composer::resume(store, uploads);
+    }
+}
+
+/// Puts back a draft this device kept, for the server to hear when the connection opens.
+fn restore(
+    store: Store,
+    key: DraftKey,
+    draft: Draft,
+    server: Option<DraftUpdate>,
+    uploads: &mut Vec<(DraftKey, crate::store::Upload)>,
+) {
+    let (body, files) = draft.uploaded();
+    OUTBOX.with(|o| o.borrow_mut().restored(key, update_of(key, body, &files), server));
+    uploads.extend(draft.uploads().cloned().map(|u| (key, u)));
+    store.drafts.update(|all| {
+        all.insert(key, draft);
+    });
 }
 
 /// A draft's text as it will read once sent: without the characters where its files sit.
@@ -340,6 +464,30 @@ mod tests {
         assert_eq!(outbox.change(HERE, |u| u.body = "From before".into(), 0.0), Next::Nothing);
         // What this page holds stays.
         assert!(!outbox.known(HERE, with_body("Older")));
+    }
+
+    #[test]
+    fn a_page_going_tells_what_waits_at_once() {
+        let mut outbox = Outbox::default();
+        outbox.change(HERE, |u| u.body = "H".into(), 0.0);
+        assert_eq!(outbox.change(HERE, |u| u.body = "Hello".into(), 100.0), Next::Wait(150.0));
+        outbox.change((5, None), |u| u.body = "Told".into(), 0.0);
+        // Only what waits goes, and its turn then says nothing.
+        assert_eq!(outbox.waiting(120.0), vec![with_body("Hello")]);
+        assert_eq!(outbox.due(HERE, 250.0), None);
+        assert!(outbox.waiting(300.0).is_empty());
+        // What changes afterwards goes as usual.
+        assert_eq!(outbox.change(HERE, |u| u.body = "Hello!".into(), 1_000.0), Next::Send(with_body("Hello!")));
+    }
+
+    #[test]
+    fn a_draft_kept_on_this_device_goes_to_the_server_once_connected() {
+        let mut outbox = Outbox::default();
+        outbox.restored(HERE, with_body("Written offline"), Some(with_body("Written")));
+        assert!(outbox.holds(HERE));
+        // The server's older copy, read again, does not replace it.
+        assert!(!outbox.known(HERE, with_body("Written")));
+        assert_eq!(outbox.all(0.0), vec![with_body("Written offline")]);
     }
 
     #[test]

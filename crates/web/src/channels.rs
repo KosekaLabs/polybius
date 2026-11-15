@@ -1,17 +1,20 @@
-//! Channels as projects: creating one (its name written freely, its icon, the people invited from the start), its
-//! details (renaming it, its topic and icon, its people: inviting, removing, leaving, and adding its project folder or
-//! its repository), and the icon picker over the whole Solar set. A direct conversation opens from its party in the
-//! sidebar, or from the parties' + (`parties.rs`).
+//! Channels as projects: creating one (its display name, its icon, the people invited from the start), and its
+//! settings, a dialog over the whole app: its display name, picture or icon and topic, who manages it, its people
+//! (inviting, removing, leaving), its files and its repository. Whoever manages it changes them (the admin, and the
+//! members the admin lets); the others see them. A channel keeps its slug, its fixed name, whatever its display name
+//! becomes. A direct conversation opens from its party in the sidebar, or from the parties' + (`parties.rs`).
 
 use polybius_protocol::{AddMember, Channel, ChannelKind, EditChannel, Event, Id, NewChannel, channel_display_name};
 use sycamore::prelude::*;
+use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     api,
     parties::{face, role_tag_of},
+    settings::{picked_file, square_picture},
     store::{Dialog, Pane, Store},
-    ui::{channel_badge, dialog, icon},
+    ui::{channel_badge, channel_face, dialog, icon},
 };
 
 /// Someone to choose (to invite, to talk with): a pill with their picture, names and role.
@@ -49,14 +52,16 @@ fn name_problem(name: Signal<String>) -> ReadSignal<Option<&'static str>> {
     create_selector(move || name.with(|n| if n.trim().is_empty() { None } else { channel_display_name(n).err() }))
 }
 
-/// The channel's name, topic and icon fields, shared by the creation and the details. The name is checked as it is
-/// written.
+/// The channel's name, topic and icon fields, shared by the creation and the settings: `face` draws its picture or
+/// icon, `under_name` says more under the name. The name is checked as it is written.
 fn identity_fields(
     name: Signal<String>,
     topic: Signal<String>,
     chosen_icon: Signal<Option<String>>,
     picking: Signal<bool>,
     locked: bool,
+    face: impl Fn() -> View + 'static,
+    under_name: View,
 ) -> View {
     let problem = name_problem(name);
     view! {
@@ -68,7 +73,7 @@ fn identity_fields(
                 aria-label="Choose the icon",
                 title="Choose the icon",
                 on:click=move |_| picking.set(!picking.get()),
-            ) { (channel_badge(chosen_icon.get_clone(), "h-11 w-11", "h-5 w-5")) }
+            ) { (face()) }
             div(class="min-w-0 flex-1 space-y-1") {
                 label(class="block") {
                     span(class="label") { "Name" }
@@ -84,6 +89,7 @@ fn identity_fields(
                         Some(problem) => view! { p(class="hint text-record", aria-live="polite") { (problem) } },
                         None => view! {},
                     })
+                    (under_name)
                 }
                 label(class="block") {
                     span(class="label") { "Topic" }
@@ -169,9 +175,17 @@ fn new_channel(store: Store) -> View {
     view! {
         form(class="space-y-2", on:submit=create) {
             p(class="text-sm text-muted") {
-                "A channel is a project: only the people in it see it, its messages and its files. Anyone in it can invite others."
+                "A channel is a project: only the people in it see it, its messages and its files. The admin, and those the admin lets manage it, invite others."
             }
-            (identity_fields(name, topic, chosen_icon, picking, false))
+            (identity_fields(
+                name,
+                topic,
+                chosen_icon,
+                picking,
+                false,
+                move || channel_badge(chosen_icon.get_clone(), "h-11 w-11", "h-5 w-5"),
+                view! { p(class="hint") { "Letters, digits, spaces, hyphens, underscores and dots." } },
+            ))
             div {
                 span(class="label") { "People" }
                 div(class="space-y-1/5") { (others) }
@@ -187,8 +201,107 @@ fn new_channel(store: Store) -> View {
     }
 }
 
-/// A channel's details: its name, topic and icon, its folder, its people.
-fn channel_details(store: Store, id: Id) -> View {
+/// The channel's picture, in its settings: uploaded (made square, as a profile picture is), changed or removed.
+fn picture_buttons(store: Store, id: Id, has_picture: ReadSignal<bool>) -> View {
+    let picker = create_node_ref();
+    let uploading = create_signal(false);
+    let on_picture = move |e: web_sys::Event| {
+        let Some(file) = picked_file(&e) else { return };
+        uploading.set(true);
+        spawn_local(async move {
+            let picture = square_picture(&file).await;
+            match api::send_blob::<Channel>("PUT", &format!("/api/channels/{id}/picture"), &picture).await {
+                Ok(channel) => store.apply(Event::ChannelUpdated(channel)),
+                Err(e) => store.fail(e),
+            }
+            if uploading.is_alive() {
+                uploading.set(false);
+            }
+        });
+    };
+    let remove = move |_| {
+        spawn_local(async move {
+            match api::delete::<Channel>(&format!("/api/channels/{id}/picture")).await {
+                Ok(channel) => store.apply(Event::ChannelUpdated(channel)),
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    view! {
+        div(class="flex flex-wrap gap-1 pt-1/2") {
+            input(r#ref=picker, r#type="file", accept="image/png,image/jpeg,image/gif,image/webp,image/*", class="hidden", on:change=on_picture)
+            button(r#type="button", class="btn btn-small btn-glass", disabled=move || uploading.get(), on:click=move |_| {
+                if let Some(input) = picker.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) { input.click(); }
+            }) {
+                (icon("camera-add", "h-4 w-4"))
+                (if uploading.get() { "Uploading…" } else if has_picture.get() { "Change the picture" } else { "Upload a picture" })
+            }
+            (if has_picture.get() {
+                view! { button(r#type="button", class="btn btn-small btn-danger", on:click=remove) { "Remove the picture" } }
+            } else {
+                view! {}
+            })
+        }
+    }
+}
+
+/// Lets a member manage the channel, or no longer (the admin only).
+fn set_manager(store: Store, id: Id, user_id: Id, manages: bool) {
+    spawn_local(async move {
+        let path = format!("/api/channels/{id}/managers/{user_id}");
+        let done = if manages { api::put::<Channel>(&path, &()).await } else { api::delete::<Channel>(&path).await };
+        match done {
+            Ok(channel) => store.apply(Event::ChannelUpdated(channel)),
+            Err(e) => store.fail(e),
+        }
+    });
+}
+
+/// Who manages the channel, besides the admin (the admin only): each person in it, with an On and Off switch.
+fn managers_section(store: Store, id: Id) -> View {
+    let people = create_selector(move || {
+        let Some(channel) = store.channel(id) else { return Vec::new() };
+        store.users.with(|all| {
+            all.iter().filter(|u| channel.members.contains(&u.id) && !u.is_agent && !u.is_admin).map(|u| u.id).collect()
+        })
+    });
+    view! {
+        div {
+            span(class="label") { "Who manages it" }
+            p(class="hint mt-0 mb-1") { "Besides you, those you let change its name, picture, icon and topic, and invite and remove people." }
+            (if people.with(Vec::is_empty) {
+                view! { p(class="px-1 py-1 text-sm text-faint") { "No one else is in this channel yet." } }
+            } else {
+                view! {}
+            })
+            ul(class="divide-y divide-border text-sm") {
+                Keyed(
+                    list=people,
+                    view=move |user| {
+                        let on = create_selector(move || store.channel(id).is_some_and(|c| c.managers.contains(&user)));
+                        let name = store.user(user).map(|u| u.display_name).unwrap_or_default();
+                        let label = format!("{name} manages the channel");
+                        view! {
+                            li(class="flex items-center gap-1 py-1/2") {
+                                (face(store, user, "h-8 w-8 text-[11px]"))
+                                span(class="min-w-0 flex-1 truncate") { (name) }
+                                div(class="segmented glass-chip shrink-0", role="group", aria-label=label) {
+                                    button(r#type="button", class="segment", aria-pressed=move || on.get().to_string(), on:click=move |_| if !on.get_untracked() { set_manager(store, id, user, true) }) { "On" }
+                                    button(r#type="button", class="segment", aria-pressed=move || (!on.get()).to_string(), on:click=move |_| if on.get_untracked() { set_manager(store, id, user, false) }) { "Off" }
+                                }
+                            }
+                        }
+                    },
+                    key=|id| *id,
+                )
+            }
+        }
+    }
+}
+
+/// A channel's settings: its display name, picture or icon and topic, who manages it, its folder, its people. Whoever
+/// manages it changes them; the others see them.
+fn channel_settings(store: Store, id: Id) -> View {
     let Some(channel) = store.channel(id).filter(|c| c.kind == ChannelKind::Channel) else {
         return view! { p(class="text-sm text-muted") { "This channel is gone." } };
     };
@@ -199,29 +312,41 @@ fn channel_details(store: Store, id: Id) -> View {
     let inviting = create_signal(false);
     let importing = create_signal(false);
     let saved = create_selector(move || store.channel(id).map(|c| (c.shown_name().to_owned(), c.topic, c.icon)));
+    let picture = create_selector(move || store.channel(id).and_then(|c| c.picture));
+    let has_picture = create_selector(move || picture.get().is_some());
+    let icon_changed = move || saved.with(|s| s.as_ref().is_some_and(|(_, _, i)| chosen_icon.with(|x| x != i)));
     let changed = move || {
-        saved.with(|s| {
-            s.as_ref().is_some_and(|(n, t, i)| name.with(|x| x != n) || topic.with(|x| x != t) || chosen_icon.with(|x| x != i))
-        })
+        saved.with(|s| s.as_ref().is_some_and(|(n, t, _)| name.with(|x| x != n) || topic.with(|x| x != t))) || icon_changed()
     };
     let members = create_selector(move || store.channel(id).map(|c| c.members).unwrap_or_default());
+    let managers = create_selector(move || store.channel(id).map(|c| c.managers).unwrap_or_default());
     let me = store.me_id();
-    let may_remove = store.is_admin() || channel.created_by == me;
-    // Every newcomer joins the space's first channel: what it is, only an admin changes.
-    // What a channel is called and shows, and who is in it, is an admin's to change.
-    let may_edit = store.is_admin();
+    let is_admin = store.is_admin();
+    // Whoever manages it changes it, and who is in it; its creator may remove people too.
+    let may_manage = store.me.with_untracked(|m| m.as_ref().is_some_and(|m| channel.manageable_by(m)));
+    let may_remove = may_manage || channel.created_by == me;
     let creator = channel.created_by;
+    let slug = channel.name.clone();
 
     let save = move |e: web_sys::SubmitEvent| {
         e.prevent_default();
+        if name.with(|n| channel_display_name(n).is_err()) {
+            return;
+        }
+        // (An icon is sent only when chosen anew: it takes the picture's place.)
         let form = EditChannel {
             display_name: Some(name.get_clone()),
             topic: Some(topic.get_clone()),
-            icon: Some(chosen_icon.get_clone().unwrap_or_default()),
+            icon: icon_changed().then(|| chosen_icon.get_clone().unwrap_or_default()),
         };
         spawn_local(async move {
             match api::patch::<Channel>(&format!("/api/channels/{id}"), &form).await {
-                Ok(channel) => store.apply(Event::ChannelUpdated(channel)),
+                Ok(channel) => {
+                    if name.is_alive() {
+                        name.set(channel.shown_name().to_owned());
+                    }
+                    store.apply(Event::ChannelUpdated(channel));
+                }
                 Err(e) => store.fail(e),
             }
         });
@@ -257,14 +382,24 @@ fn channel_details(store: Store, id: Id) -> View {
         let inside = members.get_clone();
         store.users.with(|us| us.iter().filter(|u| !inside.contains(&u.id)).map(|u| u.id).collect::<Vec<_>>())
     });
+    // Its picture, unless an icon was just chosen to take its place.
+    let shown_face = move || match picture.get().filter(|_| !icon_changed()) {
+        Some(version) => channel_face(id, Some(version), None, "h-11 w-11", "h-5 w-5"),
+        None => channel_badge(chosen_icon.get_clone(), "h-11 w-11", "h-5 w-5"),
+    };
+    let under_name = view! {
+        p(class="hint") { "Its fixed name, which never changes, is " span(class="font-mono") { "#" (slug) } "." }
+        (if may_manage { picture_buttons(store, id, has_picture) } else { view! {} })
+    };
+    let identity = identity_fields(name, topic, chosen_icon, picking, !may_manage, shown_face, under_name);
 
     view! {
         div(class="space-y-2") {
-            (if may_edit { view! {} } else {
-                view! { p(class="hint mt-0") { "Only the admin changes a channel's name, topic and icon, and invites people into it." } }
+            (if may_manage { view! {} } else {
+                view! { p(class="hint mt-0") { "Only the admin, and those the admin lets manage this channel, change it and invite people into it." } }
             })
             form(class="space-y-2", on:submit=save) {
-                (identity_fields(name, topic, chosen_icon, picking, !may_edit))
+                (identity)
                 (if changed() {
                     view! {
                         div(class="flex justify-end gap-1") {
@@ -278,6 +413,7 @@ fn channel_details(store: Store, id: Id) -> View {
                     view! {}
                 })
             }
+            (if is_admin { managers_section(store, id) } else { view! {} })
             div(class="flex items-center gap-1 rounded bg-[var(--hover)] p-1 pl-2") {
                 span(class="channel-badge h-9 w-9") { (icon("folder-with-files", "h-[18px] w-[18px]")) }
                 div(class="min-w-0 flex-1") {
@@ -298,7 +434,7 @@ fn channel_details(store: Store, id: Id) -> View {
             div {
                 div(class="flex items-center justify-between pb-1/2") {
                     span(class="label mb-0") { (move || format!("People · {}", members.with(Vec::len))) }
-                    (if may_edit {
+                    (if may_manage {
                         view! {
                             button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| inviting.set(!inviting.get())) {
                                 (icon("user-plus-rounded", "h-4 w-4")) (if inviting.get() { "Done" } else { "Invite" })
@@ -332,7 +468,15 @@ fn channel_details(store: Store, id: Id) -> View {
                         list=members,
                         view=move |user| {
                             let (display, username) = store.user(user).map_or((String::new(), String::new()), |u| (u.display_name, u.username));
-                            let note = if user == creator { " · created it" } else { "" };
+                            let note = move || {
+                                let manages = managers.with(|m| m.contains(&user));
+                                match (user == creator, manages) {
+                                    (true, true) => " · created it · manages it",
+                                    (true, false) => " · created it",
+                                    (false, true) => " · manages it",
+                                    (false, false) => "",
+                                }
+                            };
                             let picture = face(store, user, "h-8 w-8 text-[11px]");
                             let tag = role_tag_of(store, user);
                             view! {
@@ -379,7 +523,10 @@ pub fn Dialogs() -> View {
             Some(kind) => untrack(|| match kind {
                 Dialog::NewChannel => dialog(close, "New channel", false, new_channel(store)),
                 Dialog::NewDirect => dialog(close, "New conversation", false, crate::parties::new_conversation(store)),
-                Dialog::Channel(id) => dialog(close, "Channel", false, channel_details(store, id)),
+                Dialog::Channel(id) => {
+                    let manages = store.channel(id).is_some_and(|c| store.me.with(|me| me.as_ref().is_some_and(|me| c.manageable_by(me))));
+                    dialog(close, if manages { "Channel settings" } else { "Channel" }, false, channel_settings(store, id))
+                }
                 Dialog::EntryIcon(id) => dialog(close, "Icon", false, crate::notes::entry_icon(store, id)),
             }),
         })

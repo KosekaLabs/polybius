@@ -352,6 +352,11 @@ const MIGRATIONS: &[&str] = &[
     "
     ALTER TABLE members ADD COLUMN may_manage INTEGER NOT NULL DEFAULT 0;
     ",
+    // 25: a channel's picture, uploaded by whoever manages it (the version of the one on disk), shown in place of its
+    // icon.
+    "
+    ALTER TABLE channels ADD COLUMN picture INTEGER;
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:

@@ -1,8 +1,13 @@
 //! What messages carry besides their text: images shown in the conversation, files to download, and voice messages
 //! (played at 1× to 3×, with a transcript hidden by default and correctable by its sender). Also the recorder that
-//! makes a voice message, which can be paused and resumed as often as needed before it is sent or thrown away.
+//! makes a voice message, which can be paused and resumed as often as needed before it is sent or thrown away. It
+//! records in pieces of a second, each kept on this device as it comes (`keep.rs`), so a recording cut by a reload
+//! comes back as a voice message in its place's draft; one whose message box goes away waits there too.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use gloo_timers::callback::Interval;
 use polybius_protocol::{Attachment, AttachmentKind, EditTranscript, Message, VOICE_SPEEDS};
@@ -10,7 +15,10 @@ use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
-use crate::{api, store::Store};
+use crate::{
+    api,
+    store::{DraftKey, Store},
+};
 
 pub fn file_url(attachment: &Attachment) -> String {
     format!("/api/files/{}", attachment.id)
@@ -303,6 +311,43 @@ fn voice_player(store: Store, attachment: Attachment, can_edit: bool, current: R
 /// The callbacks the recorder calls, kept alive as long as the recording.
 type RecorderCallbacks = (Closure<dyn FnMut(web_sys::BlobEvent)>, Closure<dyn FnMut()>);
 
+/// How long each piece of a recording is, in milliseconds.
+const PIECE_MS: i32 = 1_000;
+
+/// How a recording ends: sent, kept in its place's draft (its message box went away), or thrown away.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    Send,
+    Keep,
+    Discard,
+}
+
+/// A recording's pieces kept on this device, until it is safe elsewhere (sent, or kept in its draft).
+pub struct Pieces {
+    place: DraftKey,
+    id: u64,
+}
+
+impl Pieces {
+    pub fn forget(&self) {
+        crate::keep::forget_recording(self.place, self.id);
+    }
+}
+
+thread_local! {
+    /// The recordings stopping: kept until the recorder says it stopped (its callbacks must outlive the composer).
+    static ENDING: RefCell<Vec<Rc<Recording>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The type the browser records in, known once recording started (Chrome reports none before), else the recorded
+/// data's own, else WebM (what Chrome and Firefox record).
+fn recorded_type(recorder: &web_sys::MediaRecorder, sample: Option<&web_sys::Blob>) -> String {
+    Some(recorder.mime_type())
+        .filter(|m| !m.is_empty())
+        .or_else(|| sample.map(web_sys::Blob::type_).filter(|m| !m.is_empty()))
+        .unwrap_or_else(|| "audio/webm".to_owned())
+}
+
 /// How long a recording has run, counting only the time it was not paused.
 #[derive(Default)]
 struct Clock {
@@ -320,9 +365,11 @@ impl Clock {
 
 /// A recording under way.
 struct Recording {
+    /// Which one: its pieces are kept under it.
+    id: u64,
     recorder: web_sys::MediaRecorder,
     stream: web_sys::MediaStream,
-    cancelled: Rc<RefCell<bool>>,
+    end: Rc<Cell<End>>,
     clock: Rc<RefCell<Clock>>,
     _ticker: Interval,
     _closures: RecorderCallbacks,
@@ -348,8 +395,9 @@ impl Recording {
         true
     }
 
-    fn stop(&self, cancel: bool) {
-        *self.cancelled.borrow_mut() = cancel;
+    fn stop(self: &Rc<Self>, end: End) {
+        self.end.set(end);
+        ENDING.with(|ending| ending.borrow_mut().push(Rc::clone(self)));
         let _ = self.recorder.stop();
         for track in self.stream.get_tracks().iter() {
             if let Ok(track) = track.dyn_into::<web_sys::MediaStreamTrack>() {
@@ -360,7 +408,7 @@ impl Recording {
 }
 
 /// The recorder's state, shared between the composer's buttons. When the composer goes away (another conversation is
-/// opened, the thread is closed), the recording is thrown away and the microphone released.
+/// opened, the thread is closed), the recording stops and waits in the place's draft, and the microphone is released.
 #[derive(Clone, Copy)]
 pub struct Recorder {
     session: Signal<Option<Rc<Recording>>>,
@@ -388,14 +436,16 @@ impl Recorder {
             if session.is_alive()
                 && let Some(recording) = session.get_clone_untracked()
             {
-                recording.stop(true);
+                recording.stop(End::Keep);
             }
         });
         recorder
     }
 
-    /// Asks for the microphone and starts recording; `done` receives the recording and its length in milliseconds.
-    pub fn start(self, store: Store, done: impl Fn(web_sys::Blob, i64) + 'static) {
+    /// Asks for the microphone and starts recording in `place`; `done` receives the recording, its length in
+    /// milliseconds, whether it is to be sent (else kept in the draft), and its pieces kept on this device, to forget
+    /// once it is safe.
+    pub fn start(self, store: Store, place: DraftKey, done: impl Fn(web_sys::Blob, i64, bool, Pieces) + 'static) {
         if self.starting.get_untracked() || self.session.with_untracked(Option::is_some) {
             return;
         }
@@ -404,22 +454,22 @@ impl Recorder {
         self.paused.set(false);
         self.abandoned.set(false);
         spawn_local(async move {
-            let result = self.begin(done).await;
+            let result = self.begin(place, done).await.map(Rc::new);
             // The composer may be gone by now (the microphone prompt can take a while): then nothing is kept.
             if !self.session.is_alive() {
                 if let Ok(recording) = result {
-                    recording.stop(true);
+                    recording.stop(End::Discard);
                 }
                 return;
             }
             self.starting.set(false);
             match result {
                 // Discarded while the microphone was asked for: it stops at once, nothing recorded.
-                Ok(recording) if self.abandoned.get_untracked() => recording.stop(true),
+                Ok(recording) if self.abandoned.get_untracked() => recording.stop(End::Discard),
                 Ok(recording) => {
                     self.elapsed.set(0.0);
                     self.paused.set(false);
-                    self.session.set(Some(Rc::new(recording)));
+                    self.session.set(Some(recording));
                 }
                 Err(_) => store.notice.set(Some(
                     "The microphone is not available. Allow it for this site (it needs HTTPS) and try again.".into(),
@@ -428,7 +478,11 @@ impl Recorder {
         });
     }
 
-    async fn begin(self, done: impl Fn(web_sys::Blob, i64) + 'static) -> Result<Recording, JsValue> {
+    async fn begin(
+        self,
+        place: DraftKey,
+        done: impl Fn(web_sys::Blob, i64, bool, Pieces) + 'static,
+    ) -> Result<Recording, JsValue> {
         let window = web_sys::window().ok_or(JsValue::NULL)?;
         let devices = window.navigator().media_devices()?;
         let constraints = web_sys::MediaStreamConstraints::new();
@@ -450,54 +504,68 @@ impl Recorder {
             }
         };
         let chunks: Rc<RefCell<Vec<web_sys::Blob>>> = Rc::default();
-        let cancelled = Rc::new(RefCell::new(false));
+        let end = Rc::new(Cell::new(End::Send));
         let clock = Rc::new(RefCell::new(Clock { banked: 0.0, since: Some(js_sys::Date::now()) }));
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let id = js_sys::Date::now() as u64;
 
+        // Each piece is kept on this device as it comes, with the recording's type and length so far.
         let on_data = {
             let chunks = Rc::clone(&chunks);
+            let clock = Rc::clone(&clock);
+            let recorder = recorder.clone();
             Closure::<dyn FnMut(web_sys::BlobEvent)>::new(move |e: web_sys::BlobEvent| {
-                if let Some(data) = e.data() {
-                    chunks.borrow_mut().push(data);
-                }
+                let Some(data) = e.data() else { return };
+                let seq = u32::try_from(chunks.borrow().len()).unwrap_or(u32::MAX);
+                let mime = recorded_type(&recorder, Some(&data));
+                #[allow(clippy::cast_possible_truncation)]
+                let ms = clock.borrow().total_ms() as i64;
+                crate::keep::keep_piece(place, id, seq, &mime, ms, &data);
+                chunks.borrow_mut().push(data);
             })
         };
         let on_stop = {
             let chunks = Rc::clone(&chunks);
-            let cancelled = Rc::clone(&cancelled);
+            let end = Rc::clone(&end);
             let clock = Rc::clone(&clock);
             let recorder = recorder.clone();
             let session = self.session;
             Closure::<dyn FnMut()>::new(move || {
-                if session.is_alive() {
-                    // This closure belongs to the recording being cleared: it is dropped after it returns, not now.
-                    let finished = session.get_clone_untracked();
+                // This closure belongs to the recording being cleared: it is dropped after it returns, not now.
+                let finished = ENDING.with(|ending| {
+                    let mut ending = ending.borrow_mut();
+                    ending.iter().position(|r| r.id == id).map(|index| ending.remove(index))
+                });
+                let current = if session.is_alive() {
+                    let current = session.get_clone_untracked();
                     session.set(None);
-                    spawn_local(async move { drop(finished) });
-                }
-                if *cancelled.borrow() {
+                    current
+                } else {
+                    None
+                };
+                spawn_local(async move { drop((finished, current)) });
+                let pieces = Pieces { place, id };
+                if end.get() == End::Discard {
+                    pieces.forget();
                     return;
                 }
                 let parts = js_sys::Array::new();
                 for chunk in chunks.borrow().iter() {
                     parts.push(chunk);
                 }
-                // The type the browser chose, known once recording started (Chrome reports none before), else the
-                // recorded data's own, else WebM (what Chrome and Firefox record).
-                let mime = Some(recorder.mime_type())
-                    .filter(|m| !m.is_empty())
-                    .or_else(|| chunks.borrow().first().map(web_sys::Blob::type_).filter(|m| !m.is_empty()))
-                    .unwrap_or_else(|| "audio/webm".to_owned());
+                let mime = recorded_type(&recorder, chunks.borrow().first());
                 let options = web_sys::BlobPropertyBag::new();
                 options.set_type(&mime);
-                if let Ok(blob) = web_sys::Blob::new_with_blob_sequence_and_options(&parts, &options) {
+                match web_sys::Blob::new_with_blob_sequence_and_options(&parts, &options) {
                     #[allow(clippy::cast_possible_truncation)]
-                    done(blob, clock.borrow().total_ms() as i64);
+                    Ok(blob) => done(blob, clock.borrow().total_ms() as i64, end.get() == End::Send, pieces),
+                    Err(_) => pieces.forget(),
                 }
             })
         };
         recorder.set_ondataavailable(Some(on_data.as_ref().unchecked_ref()));
         recorder.set_onstop(Some(on_stop.as_ref().unchecked_ref()));
-        if let Err(e) = recorder.start() {
+        if let Err(e) = recorder.start_with_time_slice(PIECE_MS) {
             release(&stream);
             return Err(e);
         }
@@ -508,7 +576,7 @@ impl Recorder {
                 elapsed.set(ticking.borrow().total_ms() / 1000.0);
             }
         });
-        Ok(Recording { recorder, stream, cancelled, clock, _ticker: ticker, _closures: (on_data, on_stop) })
+        Ok(Recording { id, recorder, stream, end, clock, _ticker: ticker, _closures: (on_data, on_stop) })
     }
 
     /// Pauses the recording (the microphone stays open), or resumes it.
@@ -532,7 +600,7 @@ impl Recorder {
     /// microphone still being asked for), there is nothing to send: it will not start.
     pub fn stop(&self, cancel: bool) {
         match self.session.get_clone_untracked() {
-            Some(recording) => recording.stop(cancel),
+            Some(recording) => recording.stop(if cancel { End::Discard } else { End::Send }),
             None if self.starting.get_untracked() => self.abandoned.set(true),
             None => {}
         }

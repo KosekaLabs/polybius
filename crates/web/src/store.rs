@@ -13,6 +13,7 @@ use polybius_protocol::{
     AgentJob, Attachment, Channel, ChannelKind, ConflictFile, Draft as SharedDraft, Entry, Event, Id, Message, PartyStatus,
     PlaceActivity, ReadMark, Resolved, Side, Space, Thread, User, Workspace,
 };
+use serde::{Deserialize, Serialize};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -152,11 +153,97 @@ pub type EditKey = (Id, String, String);
 /// Where a draft is written: a conversation, and the thread in it (or none).
 pub type DraftKey = (Id, Option<Id>);
 
-/// A message being written: its text and the files already uploaded for it.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// Where each file sits in a draft's text.
+const OBJECT: char = '\u{FFFC}';
+
+/// A message being written: its text, with one U+FFFC object character where each file sits, and its files in that
+/// order (those already uploaded, and those still uploading).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Draft {
     pub text: String,
-    pub pending: Vec<Attachment>,
+    pub files: Vec<DraftFile>,
+}
+
+/// A file of a draft: uploaded, or still uploading.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum DraftFile {
+    Uploaded(Attachment),
+    Uploading(Upload),
+}
+
+/// A file being uploaded into a draft: the key the message box knows it by (its bytes wait on this device under it
+/// until it is in, `keep.rs`), its name, type and size, and a voice message's length.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Upload {
+    pub key: String,
+    pub name: String,
+    pub mime: String,
+    pub size: i64,
+    #[serde(default)]
+    pub voice_ms: Option<i64>,
+}
+
+impl Draft {
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.files.is_empty()
+    }
+
+    /// What the server keeps of it: the text with the places of the uploaded files only, and those files in order (a
+    /// file whose place is missing from the text, in a draft written before files sat in it, gets one at the end).
+    pub fn uploaded(&self) -> (String, Vec<Attachment>) {
+        let mut files = self.files.iter();
+        let mut text = String::with_capacity(self.text.len());
+        let mut kept = Vec::new();
+        for c in self.text.chars() {
+            if c != OBJECT {
+                text.push(c);
+            } else if let Some(DraftFile::Uploaded(attachment)) = files.next() {
+                text.push(OBJECT);
+                kept.push(attachment.clone());
+            }
+        }
+        for file in files {
+            if let DraftFile::Uploaded(attachment) = file {
+                text.push(OBJECT);
+                kept.push(attachment.clone());
+            }
+        }
+        (text, kept)
+    }
+
+    /// The files still uploading.
+    pub fn uploads(&self) -> impl Iterator<Item = &Upload> {
+        self.files.iter().filter_map(|f| match f {
+            DraftFile::Uploading(upload) => Some(upload),
+            DraftFile::Uploaded(_) => None,
+        })
+    }
+
+    /// Puts a file where an upload sat (`None`: takes the upload out, with its place in the text). Nothing changes if
+    /// the upload is no longer there (it was taken out of the message box meanwhile).
+    pub fn settle(&mut self, key: &str, into: Option<Attachment>) {
+        let Some(index) = self.files.iter().position(|f| matches!(f, DraftFile::Uploading(u) if u.key == key)) else {
+            return;
+        };
+        match into {
+            Some(attachment) => self.files[index] = DraftFile::Uploaded(attachment),
+            None => {
+                self.files.remove(index);
+                let mut seen = 0;
+                self.text = self
+                    .text
+                    .chars()
+                    .filter(|c| {
+                        if *c != OBJECT {
+                            return true;
+                        }
+                        seen += 1;
+                        seen != index + 1
+                    })
+                    .collect();
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -455,6 +542,7 @@ impl Store {
     /// first one joined); after a reconnection it keeps what is open and only refreshes it.
     fn take(&self, workspace: Workspace, initial: bool) {
         let me = workspace.me.id;
+        crate::keep::set_me(me);
         self.me.set(Some(workspace.me));
         self.users.set(workspace.users);
         let mut channels = workspace.channels;
@@ -723,19 +811,21 @@ impl Store {
         self.drafts.with_untracked(|d| d.get(&key).cloned().unwrap_or_default())
     }
 
-    /// Changes the draft for a conversation (and thread); an empty draft is forgotten. The server hears of it (it keeps
-    /// it, and shows it live to the others there).
+    /// Changes the draft for a conversation (and thread); an empty draft is forgotten. This device keeps a copy (for a
+    /// reload), and the server hears of it (it keeps it, and shows it live to the others there).
     pub fn update_draft(&self, key: DraftKey, change: impl FnOnce(&mut Draft)) {
         let mut now = Draft::default();
         self.drafts.update(|drafts| {
             let draft = drafts.entry(key).or_default();
             change(draft);
             now = draft.clone();
-            if draft.text.is_empty() && draft.pending.is_empty() {
+            if draft.is_empty() {
                 drafts.remove(&key);
             }
         });
-        crate::drafts::changed(key, &now.text, &now.pending);
+        crate::keep::save(key, &now);
+        let (body, files) = now.uploaded();
+        crate::drafts::changed(key, &body, &files);
     }
 
     /// Takes in an event from the server.
@@ -890,5 +980,59 @@ impl Store {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use polybius_protocol::AttachmentKind;
+
+    use super::*;
+
+    fn file(id: Id) -> DraftFile {
+        DraftFile::Uploaded(Attachment {
+            id,
+            name: format!("{id}.txt"),
+            mime: "text/plain".into(),
+            size: 1,
+            kind: AttachmentKind::File,
+            duration_ms: None,
+            transcript: None,
+        })
+    }
+
+    fn uploading(key: &str) -> DraftFile {
+        DraftFile::Uploading(Upload { key: key.into(), name: "a.pdf".into(), mime: String::new(), size: 1, voice_ms: None })
+    }
+
+    fn ids(files: &[Attachment]) -> Vec<Id> {
+        files.iter().map(|a| a.id).collect()
+    }
+
+    #[test]
+    fn the_server_keeps_the_uploaded_files_in_their_places() {
+        let draft = Draft { text: "a\u{FFFC}b\u{FFFC}c\u{FFFC}".into(), files: vec![file(1), uploading("u1"), file(3)] };
+        let (text, files) = draft.uploaded();
+        assert_eq!(text, "a\u{FFFC}bc\u{FFFC}");
+        assert_eq!(ids(&files), vec![1, 3]);
+        // A draft written before files sat in the text: their places at the end.
+        let old = Draft { text: "Hi".into(), files: vec![file(4)] };
+        assert_eq!(old.uploaded().0, "Hi\u{FFFC}");
+    }
+
+    #[test]
+    fn an_upload_settles_in_its_place() {
+        let mut draft = Draft { text: "a\u{FFFC}b\u{FFFC}c".into(), files: vec![uploading("u1"), uploading("u2")] };
+        let Some(DraftFile::Uploaded(done)) = Some(file(9)) else { unreachable!() };
+        draft.settle("u2", Some(done));
+        assert_eq!(draft.files[1], file(9));
+        // Given up on: gone, with its place.
+        draft.settle("u1", None);
+        assert_eq!(draft.text, "ab\u{FFFC}c");
+        assert_eq!(draft.files, vec![file(9)]);
+        // Taken out of the message box meanwhile: nothing changes.
+        draft.settle("u3", None);
+        assert_eq!(draft.text, "ab\u{FFFC}c");
+        assert_eq!(draft.uploads().count(), 0);
     }
 }

@@ -15,6 +15,7 @@ mod drafts;
 mod edit;
 mod highlight;
 mod icons;
+mod keep;
 mod live;
 mod manage;
 mod markdown;
