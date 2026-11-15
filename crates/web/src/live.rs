@@ -5,8 +5,11 @@
 //! the server whether the page is in front of its person, so notifications reach only those who would not see the
 //! message otherwise, when its person uses the page (at most every half a minute), for whether they are online or away,
 //! what they start or stop doing in a conversation (`activity.rs`), what they write (`drafts.rs`), and which
-//! conversation the page shows, for the time connected a profile shows per project. As it opens, it says whether the
-//! page is on a phone or a computer, for the devices others see a person on.
+//! conversation the page shows, for the time connected a profile shows per project. As it opens, it says which device
+//! the page is on, for the devices each person has (the server's `devices.rs`): the id this browser keeps (random, made
+//! the first time), its kind (a phone, a tablet counting as one, or else a laptop: a browser cannot tell a laptop from a
+//! desktop, which its person says in the settings), a name guessed from the browser ("iPhone", "Mac", "Windows PC") and
+//! how it shows Polybius (theme, mode, dark), which it says again whenever that changes (`appearance.rs`).
 
 use std::cell::RefCell;
 
@@ -109,9 +112,9 @@ enum Input {
 }
 
 /// The kind of device the page is on: a phone when the browser says it is a mobile one, or else when its main pointer is
-/// a finger that cannot hover (so a tablet counts as a phone); a computer otherwise.
+/// a finger that cannot hover (so a tablet counts as a phone); a laptop otherwise (a desktop cannot be told apart).
 fn device() -> Device {
-    let Some(window) = web_sys::window() else { return Device::Computer };
+    let Some(window) = web_sys::window() else { return Device::Laptop };
     let mobile = js_sys::Reflect::get(&window.navigator(), &"userAgentData".into())
         .ok()
         .filter(wasm_bindgen::JsValue::is_object)
@@ -120,13 +123,86 @@ fn device() -> Device {
         .unwrap_or(false);
     let touch =
         || window.match_media("(pointer: coarse) and (hover: none)").ok().flatten().is_some_and(|query| query.matches());
-    if mobile || touch() { Device::Phone } else { Device::Computer }
+    if mobile || touch() { Device::Phone } else { Device::Laptop }
+}
+
+/// Where this browser keeps its device's id.
+const DEVICE_KEY: &str = "polybius-device";
+
+/// This browser's device id: made the first time (24 random letters and digits), then kept in its storage. None where
+/// storage is refused: the page then names no device.
+pub fn device_key() -> Option<String> {
+    let storage = web_sys::window()?.local_storage().ok().flatten()?;
+    let valid =
+        |key: &str| (8..=64).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if let Some(key) = storage.get_item(DEVICE_KEY).ok().flatten().filter(|k| valid(k)) {
+        return Some(key);
+    }
+    const LETTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let key: String = (0..24)
+        .map(|_| char::from(LETTERS[(js_sys::Math::random() * LETTERS.len() as f64) as usize % LETTERS.len()]))
+        .collect();
+    storage.set_item(DEVICE_KEY, &key).ok()?;
+    Some(key)
+}
+
+/// A name for a device, guessed from its browser's user agent and how many touch points it has: `iPhone`, `iPad`,
+/// `Android phone`, `Android tablet`, `Chromebook`, `Mac`, `Windows PC`, `Linux PC`, else its kind's.
+pub fn guess_name(agent: &str, touch_points: i32, kind: Device) -> String {
+    let name = if agent.contains("iPhone") {
+        "iPhone"
+    } else if agent.contains("iPad") || (agent.contains("Macintosh") && touch_points > 1) {
+        // (An iPad asks for the desktop site by default, as a Mac with a touch screen, which no Mac has.)
+        "iPad"
+    } else if agent.contains("Android") {
+        if agent.contains("Mobile") { "Android phone" } else { "Android tablet" }
+    } else if agent.contains("CrOS") {
+        "Chromebook"
+    } else if agent.contains("Macintosh") || agent.contains("Mac OS X") {
+        "Mac"
+    } else if agent.contains("Windows") {
+        "Windows PC"
+    } else if agent.contains("Linux") {
+        "Linux PC"
+    } else {
+        kind.label()
+    };
+    name.to_owned()
+}
+
+/// What the page says of its device as it connects: its kind, and with its id, a name for it and how it shows Polybius.
+fn device_query() -> String {
+    let kind = device();
+    let mut query = format!("device={}", kind.as_str());
+    let Some(window) = web_sys::window() else { return query };
+    if let Some(key) = device_key() {
+        let navigator = window.navigator();
+        let name = guess_name(&navigator.user_agent().unwrap_or_default(), navigator.max_touch_points(), kind);
+        let shown = crate::appearance::current();
+        let name: String = js_sys::encode_uri_component(&name).into();
+        query.push_str(&format!(
+            "&id={key}&name={name}&theme={}&mode={}&dark={}",
+            shown.theme.id(),
+            shown.mode.id(),
+            shown.dark
+        ));
+    }
+    query
 }
 
 fn live_url() -> Option<String> {
     let location = web_sys::window()?.location();
     let scheme = if location.protocol().ok()? == "https:" { "wss" } else { "ws" };
-    Some(format!("{scheme}://{}/api/live?device={}", location.host().ok()?, device().as_str()))
+    Some(format!("{scheme}://{}/api/live?{}", location.host().ok()?, device_query()))
+}
+
+/// Tells the server how this device shows Polybius now (its theme, its mode, dark or light), over the connection open,
+/// if one is (one opening says it anyway).
+pub fn say_appearance(appearance: polybius_protocol::Appearance) {
+    if let Ok(text) = serde_json::to_string(&polybius_protocol::AppearanceSignal { appearance }) {
+        let _ = say(text);
+    }
 }
 
 /// Whether the socket opened within five seconds.
@@ -203,4 +279,35 @@ pub fn connect(store: Store) {
             delay = (delay * 2).min(15_000);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_device_is_named_from_its_browser() {
+        let name = |agent: &str, touch: i32, kind: Device| guess_name(agent, touch, kind);
+        let iphone = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1";
+        assert_eq!(name(iphone, 5, Device::Phone), "iPhone");
+        // An iPad asking for the desktop site reads as a Mac with touch points.
+        let ipad = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15";
+        assert_eq!(name(ipad, 5, Device::Phone), "iPad");
+        assert_eq!(name(ipad, 0, Device::Laptop), "Mac");
+        let android =
+            "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
+        assert_eq!(name(android, 5, Device::Phone), "Android phone");
+        assert_eq!(name(&android.replace(" Mobile", ""), 5, Device::Phone), "Android tablet");
+        let windows =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+        assert_eq!(name(windows, 0, Device::Laptop), "Windows PC");
+        assert_eq!(name("Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) Chrome/131.0.0.0", 0, Device::Laptop), "Chromebook");
+        assert_eq!(
+            name("Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0", 0, Device::Laptop),
+            "Linux PC"
+        );
+        // Anything else is named by its kind.
+        assert_eq!(name("Something", 0, Device::Desktop), "Desktop");
+        assert_eq!(name("", 1, Device::Phone), "Phone");
+    }
 }

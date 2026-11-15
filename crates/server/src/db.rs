@@ -427,6 +427,24 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX voice_positions_by_attachment ON voice_positions(attachment_id);
     ",
+    // 30: each person's devices: the id each browser keeps (unique per person), the name and the kind (phone, laptop,
+    // desktop) it was first seen with or its person gave it, how it shows Polybius (theme, mode, dark), when it was
+    // first seen and when it was last used.
+    "
+    CREATE TABLE devices (
+        id INTEGER PRIMARY KEY,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        key TEXT NOT NULL,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        theme TEXT NOT NULL DEFAULT 'mono',
+        mode TEXT NOT NULL DEFAULT 'system',
+        dark INTEGER NOT NULL DEFAULT 0,
+        first_seen INTEGER NOT NULL,
+        last_active INTEGER NOT NULL
+    );
+    CREATE UNIQUE INDEX devices_by_key ON devices(user_id, key);
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:

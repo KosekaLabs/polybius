@@ -1128,31 +1128,6 @@
 		}
 	}
 
-	/* A device's visible bottom sits on the line's baseline, as the bottom of a 2 or an H does. On a baseline, the
-	   icon's box ends at the baseline, and the phone's drawing stops 1.25 of its 24 units above that box's bottom, the
-	   laptop's 2.25, so each moves down by that much. */
-	.side-devices > .mark-phone {
-		transform: translateY(calc(100% * 1.25 / 24));
-	}
-
-	.side-devices > .mark-computer {
-		transform: translateY(calc(100% * 2.25 / 24));
-	}
-
-	/* The devices a person is on (a phone, a computer), first on the line under their name: quiet, and quieter while
-	 * they are idle. The words after them give way first. */
-	.side-devices {
-		display: inline-flex;
-		flex: none;
-		align-items: baseline;
-		gap: 2px;
-		color: rgb(var(--faint));
-	}
-
-	.side-devices.idle {
-		opacity: 0.6;
-	}
-
 	/* The settings' gear, a target apart from the element it sits in: a circle of its own and a turn on hover. */
 	.settings-button .icon {
 		transition: transform var(--mid) var(--ease);
@@ -1264,6 +1239,39 @@
 		margin-top: -1em;
 		margin-left: 2px;
 		transform: translateY(calc(100% * 1.25 / 24));
+	}
+
+	/* The devices a person is on, as tags after their role: one per kind (a phone, a laptop, a desktop), its icon after
+	   their number from two on. Shaped like the role, quieter and apart from it and from an agent's subagents: no fill,
+	   a thin neutral ring, the ink of the role's words; fainter while they are idle. */
+	.device-tag {
+		background: transparent;
+		box-shadow: inset 0 0 0 1px rgb(var(--faint) / 0.5);
+		font-variant-numeric: tabular-nums;
+		transition: opacity var(--mid) var(--ease-out);
+	}
+
+	.device-tag.idle {
+		opacity: 0.55;
+	}
+
+	/* The number and the icon on one line, as the subagents' tag has them: the icon's visible bottom on the number's
+	   baseline (an empty box's baseline is its bottom, and the drawing stops 1.25 of its 24 units above it for a phone
+	   or a monitor, 2.25 for a laptop, so it moves down by that much), its negative top margin keeping the line as tall
+	   as the role's. */
+	.device-tag-line > .icon {
+		width: 1em;
+		height: 1em;
+		margin-top: -1em;
+		transform: translateY(calc(100% * 1.25 / 24));
+	}
+
+	.device-tag-line > .mark-laptop {
+		transform: translateY(calc(100% * 2.25 / 24));
+	}
+
+	.device-tag-line > .tag-count + .icon {
+		margin-left: 2px;
 	}
 
 	/* Whether a party is here, person or agent: a dot on their picture, green while online, grey while idle. */

@@ -7,8 +7,9 @@
 //! person's last use of Polybius before their last connection closed, an agent's last turn ending or the last thing it
 //! wrote or recorded lapsing, whichever came later), kept in the database too. So an agent idle for three hours through
 //! its subagents, whose last subagent then ends, was last online three hours ago, as a person idle as long who closes
-//! their page. Each connection also says whether it is on a phone or a computer, so everyone sees which kinds of device a
-//! person is on: while they are online, those used in the last five minutes; while they are idle, those open. What a
+//! their page. Each connection also says which of its person's devices it is on (`devices.rs`: its kind, a phone, a
+//! laptop or a desktop, and its name), so everyone sees which devices a person is on: while they are online, those used
+//! in the last five minutes; while they are idle, those open; each device once, however many pages it has open. What a
 //! person does in a conversation (typing, recording, attaching a file) is told to its members as it starts and stops;
 //! the client renews it every few seconds, and it lapses on its own otherwise (typing is read from their drafts,
 //! `drafts.rs`, and lapses four seconds after the last change). An agent is thinking while a turn of its runs anywhere,
@@ -23,7 +24,7 @@ use std::{
 };
 
 use polybius_protocol::{
-    Activity, Channel, ChannelKind, Device, Devices, Id, PartyStatus, PlaceActivity, Presence, Timestamp, WritingTo,
+    Activity, Channel, ChannelKind, Device, Id, OnDevice, PartyStatus, PlaceActivity, Presence, Timestamp, WritingTo,
 };
 
 use crate::{AppState, db::Db};
@@ -33,12 +34,27 @@ pub const IDLE_AFTER: i64 = 5 * 60 * 1000;
 /// How long something a person does lasts without being renewed (their client renews it every three seconds).
 pub const ACTIVITY_LASTS: i64 = 8 * 1000;
 
-/// An open connection: whose, on which kind of device, whether its page is in front of them, and when they last used it.
+/// An open connection: whose, on which device, whether its page is in front of them, and when they last used it.
 struct Connection {
     user: Id,
-    device: Device,
+    on: OpenOn,
     visible: bool,
     used_at: Timestamp,
+}
+
+/// The device a connection is open on: its record among its person's devices (none for a page too old to say which),
+/// its kind and its name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OpenOn {
+    pub id: Option<Id>,
+    pub kind: Device,
+    pub name: String,
+}
+
+impl From<Device> for OpenOn {
+    fn from(kind: Device) -> Self {
+        Self { id: None, kind, name: String::new() }
+    }
 }
 
 /// The other party of a direct conversation, and whether it is an agent: what decides the words for someone writing
@@ -183,9 +199,9 @@ impl Tracker {
         }
     }
 
-    /// A connection opened for `user` on a `device`, its page in front of them.
-    pub fn connect(&mut self, connection: u64, user: Id, device: Device, now: Timestamp) -> Changes {
-        self.connections.insert(connection, Connection { user, device, visible: true, used_at: now });
+    /// A connection opened for `user` on a device, its page in front of them.
+    pub fn connect(&mut self, connection: u64, user: Id, on: impl Into<OpenOn>, now: Timestamp) -> Changes {
+        self.connections.insert(connection, Connection { user, on: on.into(), visible: true, used_at: now });
         self.note_use(user, now);
         self.changes(now, Vec::new(), Vec::new())
     }
@@ -212,6 +228,48 @@ impl Tracker {
     fn note_use(&mut self, user: Id, now: Timestamp) {
         let used = self.used.entry(user).or_insert(now);
         *used = (*used).max(now);
+    }
+
+    /// A device of theirs was renamed or given another kind: the connections open on it, which it returns, say so.
+    pub fn relabel(&mut self, device: Id, kind: Device, name: &str, now: Timestamp) -> (Vec<u64>, Changes) {
+        let mut open = Vec::new();
+        for (connection, c) in &mut self.connections {
+            if c.on.id == Some(device) {
+                c.on.kind = kind;
+                c.on.name = name.to_owned();
+                open.push(*connection);
+            }
+        }
+        open.sort_unstable();
+        (open, self.changes(now, Vec::new(), Vec::new()))
+    }
+
+    /// Whether a device is open now, and when it was last used: online while used in the last five minutes, idle
+    /// while open but untouched; none while no page is open on it.
+    pub fn device(&self, device: Id, now: Timestamp) -> Option<(Presence, Timestamp)> {
+        let used_at = self.connections.values().filter(|c| c.on.id == Some(device)).map(|c| c.used_at).max()?;
+        let presence = if now - used_at < IDLE_AFTER { Presence::Online } else { Presence::Idle };
+        Some((presence, used_at))
+    }
+
+    /// The devices open now, each with when it was last used, as it is to be kept.
+    pub fn device_uses(&self) -> Vec<(Id, Timestamp)> {
+        let mut uses: HashMap<Id, Timestamp> = HashMap::new();
+        for c in self.connections.values() {
+            if let Some(id) = c.on.id {
+                let at = uses.entry(id).or_insert(c.used_at);
+                *at = (*at).max(c.used_at);
+            }
+        }
+        let mut uses: Vec<(Id, Timestamp)> = uses.into_iter().collect();
+        uses.sort_unstable();
+        uses
+    }
+
+    /// The device a connection is open on, if it names one, and when its page was last used.
+    pub fn connection_use(&self, connection: u64) -> Option<(Id, Timestamp)> {
+        let open = self.connections.get(&connection)?;
+        Some((open.on.id?, open.used_at))
     }
 
     /// A connection closed. Its person's last one, and they have left: what they were doing ends.
@@ -333,13 +391,20 @@ impl Tracker {
             Some(at) if now - at < IDLE_AFTER => Presence::Online,
             _ => Presence::Idle,
         };
-        // Online, the devices used lately; idle, those open (offline, there are none).
-        let mut devices = Devices::default();
+        // Online, the devices used lately; idle, those open (offline, there are none). Each device once: by its record,
+        // or for pages too old to name one, by their kind.
+        let mut on: Vec<OnDevice> = Vec::new();
+        let mut counted: HashSet<(Option<Id>, Option<Device>)> = HashSet::new();
         for open in self.connections.values().filter(|c| c.user == user) {
-            if presence == Presence::Idle || now - open.used_at < IDLE_AFTER {
-                devices.add(open.device);
+            let which = match open.on.id {
+                Some(id) => (Some(id), None),
+                None => (None, Some(open.on.kind)),
+            };
+            if (presence == Presence::Idle || now - open.used_at < IDLE_AFTER) && counted.insert(which) {
+                on.push(OnDevice { kind: open.on.kind, name: open.on.name.clone() });
             }
         }
+        on.sort();
         // While writing shows, with whom they write in direct conversations.
         let mut with: Vec<Party> = Vec::new();
         if activity == Some(Activity::Typing) {
@@ -359,7 +424,7 @@ impl Tracker {
             thinking: work.thinking,
             tools: work.thinking && work.tools,
             subagents: work.tasks,
-            devices,
+            on,
         };
         Status { shown, with }
     }
@@ -495,8 +560,8 @@ pub async fn tell(state: &AppState, changes: Changes) {
 
 /// Starts following who is here: when parties were last online is read from the database first, then every second what
 /// lapsed ends, who is no longer active shows as idle and the agents' work is followed, and every minute when the
-/// parties connected were last online is stored (so a server that stops without closing its connections, or cutting
-/// its agents' work short, keeps it).
+/// parties connected were last online is stored, with when each device open was last used (so a server that stops
+/// without closing its connections, or cutting its agents' work short, keeps it).
 pub async fn start(state: &AppState) {
     let seen = stored(&state.db).await;
     state.live.track(|tracker| tracker.remember(seen));
@@ -505,6 +570,7 @@ pub async fn start(state: &AppState) {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut written: HashMap<Id, Timestamp> = HashMap::new();
+        let mut devices_written: HashMap<Id, Timestamp> = HashMap::new();
         let mut ticks: u64 = 0;
         loop {
             tick.tick().await;
@@ -526,6 +592,14 @@ pub async fn start(state: &AppState) {
                     .collect();
                 store(&state.db, &fresh).await;
                 written.extend(fresh);
+                let used: Vec<(Id, Timestamp)> = state
+                    .live
+                    .track(|tracker| tracker.device_uses())
+                    .into_iter()
+                    .filter(|(device, at)| devices_written.get(device) != Some(at))
+                    .collect();
+                crate::devices::used(&state.db, &used).await;
+                devices_written.extend(used);
             }
         }
     });
@@ -555,7 +629,7 @@ mod tests {
         assert_eq!(tracker.status(CY, ADA, 0).presence, Presence::Offline);
 
         // Connecting puts them online, and says so once.
-        let changes = tracker.connect(1, CY, Device::Computer, 1_000);
+        let changes = tracker.connect(1, CY, Device::Laptop, 1_000);
         assert_eq!(changes.statuses.len(), 1);
         assert_eq!(changes.statuses[0].shown.presence, Presence::Online);
         assert_eq!(changes.statuses[0].shown.last_active, None);
@@ -577,69 +651,120 @@ mod tests {
         assert_eq!(tracker.visible(1, true, 700_000).statuses[0].shown.presence, Presence::Online);
     }
 
-    fn on(phone: bool, computer: bool) -> Devices {
-        Devices { phone, computer }
+    /// The kinds of the devices a status shows, in order.
+    fn kinds(status: &PartyStatus) -> Vec<Device> {
+        status.on.iter().map(|d| d.kind).collect()
+    }
+
+    /// A device of a person's, by its record.
+    fn device(id: Id, kind: Device, name: &str) -> OpenOn {
+        OpenOn { id: Some(id), kind, name: name.to_owned() }
     }
 
     #[test]
     fn which_devices_they_are_on() {
+        use Device::{Desktop, Laptop, Phone};
         let mut tracker = Tracker::default();
         // Offline: none.
-        assert_eq!(tracker.status(CY, ADA, 0).devices, on(false, false));
+        assert!(tracker.status(CY, ADA, 0).on.is_empty());
 
-        // A phone only, then a computer too: each said as it changes.
-        assert_eq!(tracker.connect(1, CY, Device::Phone, 1_000).statuses[0].shown.devices, on(true, false));
-        assert_eq!(tracker.connect(2, CY, Device::Computer, 2_000).statuses[0].shown.devices, on(true, true));
-        // A second phone changes nothing.
-        assert!(tracker.connect(3, CY, Device::Phone, 3_000).statuses.is_empty());
+        // A phone only, then a laptop too: each said as it changes.
+        assert_eq!(kinds(&tracker.connect(1, CY, device(10, Phone, "iPhone"), 1_000).statuses[0].shown), [Phone]);
+        assert_eq!(kinds(&tracker.connect(2, CY, device(11, Laptop, "Mac"), 2_000).statuses[0].shown), [Phone, Laptop]);
+        // A second page on the same phone changes nothing; a second phone counts.
+        assert!(tracker.connect(3, CY, device(10, Phone, "iPhone"), 3_000).statuses.is_empty());
+        let two = tracker.connect(4, CY, device(12, Phone, "Pixel"), 3_000);
+        assert_eq!(kinds(&two.statuses[0].shown), [Phone, Phone, Laptop]);
+        // In order of kind, then name.
+        let names: Vec<&str> = two.statuses[0].shown.on.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["Pixel", "iPhone", "Mac"]);
+        assert!(tracker.disconnect(4, 3_000).statuses.len() == 1);
 
-        // The phones left untouched while the computer is used: once they are idle, only the computer counts.
+        // The phones left untouched while the laptop is used: once they are idle, only the laptop counts.
         tracker.used(2, 60_000);
         assert!(tracker.sweep(3_000 + IDLE_AFTER - 1).statuses.is_empty());
         let idle = tracker.sweep(3_000 + IDLE_AFTER);
         assert_eq!(idle.statuses.len(), 1);
         assert_eq!(idle.statuses[0].shown.presence, Presence::Online);
-        assert_eq!(idle.statuses[0].shown.devices, on(false, true));
+        assert_eq!(kinds(&idle.statuses[0].shown), [Laptop]);
         // A phone used again counts again.
-        assert_eq!(tracker.used(1, 3_000 + IDLE_AFTER + 1).statuses[0].shown.devices, on(true, true));
+        assert_eq!(kinds(&tracker.used(1, 3_000 + IDLE_AFTER + 1).statuses[0].shown), [Phone, Laptop]);
 
         // Idle (all of them untouched for a while): every device open counts.
         let idle = tracker.sweep(3_000 + 2 * IDLE_AFTER + 1);
         assert_eq!(idle.statuses[0].shown.presence, Presence::Idle);
-        assert_eq!(idle.statuses[0].shown.devices, on(true, true));
+        assert_eq!(kinds(&idle.statuses[0].shown), [Phone, Laptop]);
 
-        // Both in use again: the computer closing leaves the phone, the idle phone closing changes nothing, and the last
-        // one closing leaves none.
+        // The laptop said to be a desktop, renamed: its pages say so.
+        let (open, changes) = tracker.relabel(11, Desktop, "Studio", 700_000);
+        assert_eq!(open, [2]);
+        assert_eq!(changes.statuses[0].shown.on[1], OnDevice { kind: Desktop, name: "Studio".into() });
+
+        // Both in use again: the desktop closing leaves the phone, a second page of the phone closing changes nothing,
+        // and the last one closing leaves none.
         tracker.used(1, 700_000);
         tracker.used(2, 700_000);
-        assert_eq!(tracker.disconnect(2, 700_001).statuses[0].shown.devices, on(true, false));
+        assert_eq!(kinds(&tracker.disconnect(2, 700_001).statuses[0].shown), [Phone]);
         assert!(tracker.disconnect(3, 700_002).statuses.is_empty());
         let gone = tracker.disconnect(1, 700_003);
         assert_eq!(gone.statuses[0].shown.presence, Presence::Offline);
-        assert_eq!(gone.statuses[0].shown.devices, on(false, false));
+        assert!(gone.statuses[0].shown.on.is_empty());
     }
 
     #[test]
-    fn a_computer_only_and_an_agent_on_none() {
+    fn each_device_open_or_not_and_when_last_used() {
         let mut tracker = Tracker::default();
-        assert_eq!(tracker.connect(1, ADA, Device::Computer, 0).statuses[0].shown.devices, on(false, true));
+        assert_eq!(tracker.device(10, 0), None);
+        tracker.connect(1, CY, device(10, Device::Phone, "iPhone"), 1_000);
+        tracker.connect(2, CY, device(10, Device::Phone, "iPhone"), 2_000);
+        tracker.connect(3, CY, Device::Laptop, 2_000);
+        assert_eq!(tracker.device(10, 3_000), Some((Presence::Online, 2_000)));
+        assert_eq!(tracker.device(10, 2_000 + IDLE_AFTER), Some((Presence::Idle, 2_000)));
+        tracker.used(1, 5_000);
+        // (A page too old to name its device is no device of record.)
+        assert_eq!(tracker.device_uses(), [(10, 5_000)]);
+        assert_eq!(tracker.connection_use(1), Some((10, 5_000)));
+        assert_eq!(tracker.connection_use(3), None);
+        tracker.disconnect(1, 6_000);
+        tracker.disconnect(2, 6_000);
+        assert_eq!(tracker.device(10, 6_000), None);
+    }
+
+    #[test]
+    fn pages_too_old_to_name_their_device_count_once_by_kind() {
+        let mut tracker = Tracker::default();
+        tracker.connect(1, ADA, Device::Laptop, 0);
+        assert!(tracker.connect(2, ADA, Device::Laptop, 0).statuses.is_empty());
+        let phone = tracker.connect(3, ADA, Device::Phone, 0);
+        assert_eq!(kinds(&phone.statuses[0].shown), [Device::Phone, Device::Laptop]);
+    }
+
+    #[test]
+    fn a_laptop_only_and_an_agent_on_none() {
+        let mut tracker = Tracker::default();
+        assert_eq!(kinds(&tracker.connect(1, ADA, Device::Laptop, 0).statuses[0].shown), [Device::Laptop]);
         // Closing it, offline: none.
-        assert_eq!(tracker.disconnect(1, 1).statuses[0].shown.devices, on(false, false));
+        assert!(tracker.disconnect(1, 1).statuses[0].shown.on.is_empty());
         // An agent at work is on no device.
         let changes = tracker.agents(HashMap::from([(AGENT, AtWork { thinking: true, tools: false, tasks: 0 })]), 2);
-        assert_eq!(changes.statuses[0].shown.devices, on(false, false));
+        assert!(changes.statuses[0].shown.on.is_empty());
     }
 
     #[test]
     fn a_client_names_its_device() {
         assert_eq!(Device::named(Some("phone")), Device::Phone);
-        assert_eq!(Device::named(Some("computer")), Device::Computer);
-        // An older client says nothing, another something unknown: a computer.
-        assert_eq!(Device::named(None), Device::Computer);
-        assert_eq!(Device::named(Some("tablet")), Device::Computer);
-        // A status from an older server, without devices, reads as on none.
+        assert_eq!(Device::named(Some("laptop")), Device::Laptop);
+        assert_eq!(Device::named(Some("desktop")), Device::Desktop);
+        // An older client says a computer, or nothing; another something unknown: a laptop.
+        assert_eq!(Device::named(Some("computer")), Device::Laptop);
+        assert_eq!(Device::named(None), Device::Laptop);
+        assert_eq!(Device::named(Some("tablet")), Device::Laptop);
+        assert_eq!(serde_json::from_str::<Device>(r#""computer""#).unwrap(), Device::Laptop);
+        // A status from an older server, without devices (or with them as they were told), reads as on none.
         let old: PartyStatus = serde_json::from_str(r#"{"user_id":1,"presence":"online"}"#).unwrap();
-        assert_eq!(old.devices, on(false, false));
+        assert!(old.on.is_empty());
+        let old: PartyStatus = serde_json::from_str(r#"{"user_id":1,"presence":"online","devices":{"phone":true}}"#).unwrap();
+        assert!(old.on.is_empty());
         // Its words for idle and for when they were last online still read.
         let old: PartyStatus = serde_json::from_str(r#"{"user_id":1,"presence":"away","last_seen":5}"#).unwrap();
         assert_eq!((old.presence, old.last_online), (Presence::Idle, Some(5)));
@@ -652,8 +777,8 @@ mod tests {
         let mut tracker = Tracker::default();
         tracker.remember([(CY, 500)]);
         assert_eq!(tracker.status(CY, ADA, 600).last_online, Some(500));
-        tracker.connect(1, CY, Device::Computer, 1_000);
-        tracker.connect(2, CY, Device::Computer, 2_000);
+        tracker.connect(1, CY, Device::Laptop, 1_000);
+        tracker.connect(2, CY, Device::Laptop, 2_000);
         tracker.used(2, 3_000);
         // One device closing: still online, and nothing to store.
         let one = tracker.disconnect(2, 4_000);
@@ -675,7 +800,7 @@ mod tests {
     #[test]
     fn typing_lapses_unless_renewed() {
         let mut tracker = Tracker::default();
-        tracker.connect(1, CY, Device::Computer, 0);
+        tracker.connect(1, CY, Device::Laptop, 0);
         let began = tracker.activity(typing(CY, 7), true, members(), 1_000);
         assert_eq!(began.activities.len(), 1);
         assert!(began.activities[0].1);
@@ -704,7 +829,7 @@ mod tests {
     #[test]
     fn what_shows_first_and_what_leaving_ends() {
         let mut tracker = Tracker::default();
-        tracker.connect(1, CY, Device::Computer, 0);
+        tracker.connect(1, CY, Device::Laptop, 0);
         tracker.activity(typing(CY, 7), true, members(), 1_000);
         let recording = PlaceActivity { activity: Activity::Recording, ..typing(CY, 8) };
         let changes = tracker.activity(recording, true, members(), 1_000);
@@ -843,7 +968,7 @@ mod tests {
     #[test]
     fn what_to_keep_should_the_server_stop() {
         let mut tracker = Tracker::default();
-        tracker.connect(1, CY, Device::Computer, 1_000);
+        tracker.connect(1, CY, Device::Laptop, 1_000);
         tracker.used(1, 2_000);
         tracker.agents(at_work(true, 1), 3_000);
         // When each was last active: a person's last use; an agent's now, while its turn runs.
@@ -913,7 +1038,7 @@ mod tests {
     #[test]
     fn each_viewer_learns_only_to_whom() {
         let mut tracker = Tracker::default();
-        tracker.connect(1, CY, Device::Computer, 0);
+        tracker.connect(1, CY, Device::Laptop, 0);
         assert_eq!(words(&tracker, CY, ADA), None);
 
         // Cy writes to Ada: Ada is written to, everyone else sees him write to others.
@@ -978,8 +1103,8 @@ mod tests {
     #[test]
     fn present_is_who_has_it_in_front_of_them() {
         let mut tracker = Tracker::default();
-        tracker.connect(1, CY, Device::Computer, 0);
-        tracker.connect(2, ADA, Device::Computer, 0);
+        tracker.connect(1, CY, Device::Laptop, 0);
+        tracker.connect(2, ADA, Device::Laptop, 0);
         tracker.visible(2, false, 1);
         assert_eq!(tracker.present(), HashSet::from([CY]));
     }

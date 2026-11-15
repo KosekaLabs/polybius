@@ -17,6 +17,7 @@ mod conflicts;
 mod contributions;
 mod db;
 mod deploy;
+mod devices;
 mod drafts;
 mod edits;
 mod error;
@@ -223,6 +224,7 @@ fn api() -> Router<AppState> {
         .route("/me", patch(profile::edit))
         .route("/me/password", post(profile::change_password))
         .route("/me/github", put(profile::link_github).delete(profile::unlink_github))
+        .route("/me/devices/{id}", patch(devices::edit).delete(devices::forget))
         .route(
             "/me/avatar",
             put(profile::set_avatar).delete(profile::remove_avatar).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
@@ -232,6 +234,7 @@ fn api() -> Router<AppState> {
         .route("/parties/{id}", patch(parties::edit))
         .route("/parties/{id}/profile", get(profiles::profile))
         .route("/parties/{id}/time", get(profiles::time))
+        .route("/parties/{id}/devices", get(devices::list))
         .route(
             "/parties/{id}/avatar",
             put(parties::set_avatar).delete(parties::remove_avatar).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),

@@ -75,7 +75,8 @@ async fn ids(conn: &turso::Connection, sql: &str, params: impl turso::IntoParams
 
 /// Time connected over the period `from`..`to` as the one asking may see it, from a party's buckets (start,
 /// conversation, kind of device, milliseconds): only those of the conversations `seen` keeps, by quarter of an hour (by
-/// the hour, for a period over 35 days), and by kind of device.
+/// the hour, for a period over 35 days), and by kind of device (a "computer", from before there were three kinds, counts
+/// as a laptop).
 pub fn time_connected(
     buckets: &[(Timestamp, Id, String, i64)],
     seen: impl Fn(Id) -> bool,
@@ -85,7 +86,7 @@ pub fn time_connected(
 ) -> TimeConnected {
     let step = if to - from > QUARTERS_UP_TO { HOUR } else { QUARTER };
     let mut steps: std::collections::BTreeMap<Timestamp, i64> = std::collections::BTreeMap::new();
-    let (mut phone, mut computer) = (0_i64, 0_i64);
+    let (mut phone, mut laptop, mut desktop) = (0_i64, 0_i64, 0_i64);
     for (start, channel, device, ms) in buckets {
         if *start < from || *start >= to || !seen(*channel) {
             continue;
@@ -93,7 +94,8 @@ pub fn time_connected(
         *steps.entry(start - start.rem_euclid(step)).or_default() += ms;
         match device.as_str() {
             "phone" => phone += ms,
-            "computer" => computer += ms,
+            "laptop" | "computer" => laptop += ms,
+            "desktop" => desktop += ms,
             _ => {}
         }
     }
@@ -109,7 +111,9 @@ pub fn time_connected(
             .filter_map(|(at, ms)| u32::try_from(ms / 1000).ok().filter(|s| *s > 0).map(|s| (at, s)))
             .collect(),
         phone: seconds(phone),
-        computer: seconds(computer),
+        laptop: seconds(laptop),
+        desktop: seconds(desktop),
+        computer: seconds(laptop) + seconds(desktop),
     }
 }
 
@@ -199,7 +203,7 @@ mod tests {
             // Two minutes of one quarter, and one of the next.
             bucket(now - DAY, 10, "computer", 60_000),
             bucket(now - DAY + MINUTE, 0, "phone", 30_000),
-            bucket(now - DAY + QUARTER, 10, "computer", 15_000),
+            bucket(now - DAY + QUARTER, 10, "desktop", 15_000),
             // In a conversation the viewer does not share.
             bucket(now - DAY, 11, "phone", 60_000),
             // An hour folded long ago.
@@ -214,13 +218,14 @@ mod tests {
         let quarter = |at: Timestamp| at - at.rem_euclid(QUARTER);
         assert_eq!((time.since, time.first, time.from, time.to, time.step), (Some(T), Some(T + DAY), week.0, now, QUARTER));
         assert_eq!(time.buckets, [(quarter(now - 2 * DAY), 5), (quarter(now - DAY), 90), (quarter(now - DAY + QUARTER), 15)]);
-        assert_eq!((time.phone, time.computer), (30, 75));
+        // (A "computer" from before there were three kinds counts as a laptop.)
+        assert_eq!((time.phone, time.laptop, time.desktop, time.computer), (30, 60, 15, 75));
         // A longer period, by the hour: the folded hour is in it, what came before is not.
         let long = time_connected(&buckets, |c| c != 11, (now - 31 * DAY, now + 5 * DAY), None, None);
         let hour = |at: Timestamp| at - at.rem_euclid(HOUR);
         assert_eq!(long.step, HOUR);
         assert_eq!(long.buckets, [(hour(now - 30 * DAY - 2 * HOUR), 600), (hour(now - 2 * DAY), 5), (hour(now - DAY), 105)]);
-        assert_eq!((long.phone, long.computer), (30, 675));
+        assert_eq!((long.phone, long.laptop, long.desktop, long.computer), (30, 660, 15, 675));
     }
 
     fn channel(id: Id, members: &[Id], repository: bool) -> Channel {
@@ -277,7 +282,7 @@ mod tests {
             &state.db,
             &[
                 (bucket(c, 701, "computer"), 60_000),
-                (bucket(c, 703, "computer"), 120_000),
+                (bucket(c, 703, "laptop"), 120_000),
                 (bucket(c, 704, "phone"), 30_000),
                 (bucket(c, 705, "phone"), 240_000),
                 (bucket(c, 0, "phone"), 6_000),
@@ -303,7 +308,7 @@ mod tests {
         assert_eq!(ids(&seen), [701]);
         let time_seen = time_of(bo, c, day.0, day.1).await.unwrap();
         assert_eq!(seconds(&time_seen), 60 + 30 + 240 + 6);
-        assert_eq!((time_seen.phone, time_seen.computer), (276, 60));
+        assert_eq!((time_seen.phone, time_seen.laptop, time_seen.computer), (276, 60, 60));
         assert_eq!(time_seen.first, Some(minute));
         // A period without it, or an empty one.
         assert_eq!(seconds(&time_of(bo, c, now - 3 * DAY, now - 2 * DAY).await.unwrap()), 0);

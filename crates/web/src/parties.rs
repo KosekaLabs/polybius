@@ -1,12 +1,13 @@
 //! The parties: everyone in the workspace, person or agent, each with a role (`admin`, `agent` or `member`) shown in a
 //! small tag. The sidebar lists everyone but oneself (one's own element, at its bottom, opens one's notes to self),
 //! each opening one's direct conversation with them (as does the + beside them, from a search). Beside each name, their
-//! tag, and for an agent while subagents of its run, a tag of their number and a robot. Everyone's presence follows one
-//! rule, people and agents alike (the server's, `presence.rs`): a green dot on the picture while they are online, a
-//! grey one while they are idle, none while they are offline. Under the name, for a person who is here, small marks of
-//! the devices they are on (a phone, a computer, or both, the phone first), then what they are doing wherever it
-//! happens (never where): writing, recording or attaching a file, an agent thinking or using tools; else `Online`,
-//! `Idle for 12 min` or `Last online 3 h ago`. Of someone writing, the server says only to whom, as one may know it:
+//! tag; then for a person who is here, a tag for each kind of device they are on, in the order phone, laptop, desktop
+//! (the kind's icon, after their number from two on: two phones show "2" and a phone), quieter while they are idle; for
+//! an agent while subagents of its run, a tag of their number and a robot. Everyone's presence follows one rule, people
+//! and agents alike (the server's, `presence.rs`): a green dot on the picture while they are online, a grey one while
+//! they are idle, none while they are offline. Under the name, only what they are doing wherever it happens (never
+//! where): writing, recording or attaching a file, an agent thinking or using tools; else `Online`, `Idle for 12 min`
+//! or `Last online 3 h ago`. Of someone writing, the server says only to whom, as one may know it:
 //! to oneself ("Writing…"), to an agent ("Grinding…"), or anything else ("Chatting…"). Each entry opens its party's
 //! profile (`profile.rs`) from a button shown on hover at its end, or from a long press on a touch screen. (The admin
 //! stops an agent's work in the settings, Agents: `manage.rs`.) In a conversation, what people do there shows above
@@ -14,7 +15,7 @@
 
 use gloo_timers::callback::Interval;
 use polybius_protocol::{
-    Activity, Channel, ChannelKind, Devices, Event, Id, NewDirect, PartyStatus, Presence, Role, WritingTo,
+    Activity, Channel, ChannelKind, Device, Event, Id, NewDirect, OnDevice, PartyStatus, Presence, Role, WritingTo,
 };
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -187,53 +188,85 @@ pub fn line_under_name(status: Option<&PartyStatus>, now: f64, offset: i64) -> S
     }
 }
 
-/// The kinds of device a person is on, in words for a tooltip and a screen reader (none when they are on none).
-pub fn devices_words(devices: Devices) -> Option<&'static str> {
-    match (devices.phone, devices.computer) {
-        (true, true) => Some("On a phone and a computer"),
-        (true, false) => Some("On a phone"),
-        (false, true) => Some("On a computer"),
-        (false, false) => None,
+/// A kind of device's icon (Solar's Linear style, as the sidebar's): a smartphone, a laptop, a monitor.
+pub fn device_icon(kind: Device) -> &'static str {
+    match kind {
+        Device::Phone => "linear/smartphone",
+        Device::Laptop => "linear/laptop",
+        Device::Desktop => "linear/monitor",
     }
 }
 
-/// A phone's mark.
-const PHONE_MARK: &str = "linear/smartphone";
-/// A computer's mark.
-const COMPUTER_MARK: &str = "linear/laptop";
-
-/// The marks of the devices a person is on, in the order they show: a phone first, then a computer.
-fn device_marks_of(devices: Devices) -> Vec<&'static str> {
-    let on = [(devices.phone, PHONE_MARK), (devices.computer, COMPUTER_MARK)];
-    on.into_iter().filter(|(on, _)| *on).map(|(_, mark)| mark).collect()
+/// A kind of device in words, one or many: `phone`, `2 laptops`.
+pub fn kind_words(kind: Device, count: usize) -> String {
+    let word = kind.label().to_lowercase();
+    if count == 1 { word } else { format!("{count} {word}s") }
 }
 
-/// The devices a person is on, as small marks opening the line under their name: a phone, a computer, or both side by
-/// side, the phone first; dimmer while they are idle. Nothing while they are offline, nor for an agent.
-fn device_marks(store: Store, user_id: Id) -> View {
+/// The devices a person is on, by kind in the order they show (a phone, a laptop, a desktop), each kind with the names
+/// of its devices (empty for a page too old to name its own).
+pub fn device_groups(on: &[OnDevice]) -> Vec<(Device, Vec<String>)> {
+    Device::ALL
+        .into_iter()
+        .filter_map(|kind| {
+            let names: Vec<String> = on.iter().filter(|d| d.kind == kind).map(|d| d.name.clone()).collect();
+            (!names.is_empty()).then_some((kind, names))
+        })
+        .collect()
+}
+
+/// A kind's devices in words, for a tag's tooltip and a screen reader: `Phone: iPhone`, `2 phones: iPhone, Pixel`
+/// (those without a name only counted).
+pub fn device_tag_words(kind: Device, names: &[String]) -> String {
+    let count = kind_words(kind, names.len());
+    let mut count = if names.len() == 1 { kind.label().to_owned() } else { count };
+    let named: Vec<&str> = names.iter().map(String::as_str).filter(|n| !n.is_empty()).collect();
+    if !named.is_empty() {
+        count.push_str(": ");
+        count.push_str(&named.join(", "));
+    }
+    count
+}
+
+/// The devices a person is on, as tags after their role: one per kind, in the order phone, laptop, desktop, each the
+/// kind's icon after their number from two on; quieter while they are idle. Nothing while they are offline, nor for an
+/// agent.
+fn device_tags(store: Store, user_id: Id) -> View {
     let shown = create_selector(move || {
         if store.user(user_id).is_none_or(|u| u.is_agent) {
             return None;
         }
         store.statuses.with(|all| {
             let status = all.get(&user_id)?;
-            let here = status.presence != Presence::Offline && devices_words(status.devices).is_some();
-            here.then_some((status.devices, status.presence == Presence::Idle))
+            let here = status.presence != Presence::Offline && !status.on.is_empty();
+            here.then(|| (device_groups(&status.on), status.presence == Presence::Idle))
         })
     });
     view! {
-        (match shown.get() {
-            Some((devices, idle)) => {
-                let words = devices_words(devices).unwrap_or_default();
-                let class = if idle { "side-devices idle" } else { "side-devices" };
-                // (Each mark is lowered by the empty margin under its drawing, so its visible bottom sits on the baseline.)
-                let marks: Vec<View> = device_marks_of(devices)
+        (match shown.get_clone() {
+            Some((groups, idle)) => {
+                let class = if idle { "role-tag device-tag idle" } else { "role-tag device-tag" };
+                groups
                     .into_iter()
-                    .map(|mark| icon(mark, if mark == PHONE_MARK { "h-3 w-3 mark-phone" } else { "h-3 w-3 mark-computer" }))
-                    .collect();
-                view! {
-                    span(class=class, role="img", title=words, aria-label=words) { (marks) }
-                }
+                    .map(|(kind, names)| {
+                        let words = device_tag_words(kind, &names);
+                        let label = words.clone();
+                        // (The number only from two on, as the subagents' tag has it.)
+                        let count = if names.len() > 1 {
+                            let count = names.len().to_string();
+                            view! { span(class="tag-count") { (count) } }
+                        } else {
+                            view! {}
+                        };
+                        let mark = icon(device_icon(kind), &format!("mark-{}", kind.as_str()));
+                        view! {
+                            span(class=class, role="img", title=words, aria-label=label) {
+                                span(class="device-tag-line") { (count) (mark) }
+                            }
+                        }
+                    })
+                    .collect::<Vec<View>>()
+                    .into()
             }
             None => view! {},
         })
@@ -332,9 +365,9 @@ pub fn open_direct(store: Store, user_id: Id) {
     });
 }
 
-/// A party in the sidebar: their picture (with a dot while they are here), their name with their role right beside it
-/// (and for an agent, how many of its subagents run, while any do), and under them the devices a person who is here is
-/// on, then what they are doing, else their presence; a ring around the picture when their conversation with one has something new, and a
+/// A party in the sidebar: their picture (with a dot while they are here), their name with their role right beside it,
+/// then for a person who is here the devices they are on (for an agent, how many of its subagents run, while any do),
+/// and under them what they are doing, else their presence; a ring around the picture when their conversation with one has something new, and a
 /// stop over it while a voice message from that conversation plays; and the button that opens their profile.
 fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
     let direct = create_selector(move || direct_with(store, user_id));
@@ -361,12 +394,8 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
     // While a voice message from one's conversation with them plays, a stop over the picture (a button of its own).
     let stop_voice = crate::player::stop_over_picture(store, move || direct.get());
     let tag = role_tag_of(store, user_id);
-    // (Only an agent has subagents.)
-    let count = if agent {
-        subagents_tag(store, user_id)
-    } else {
-        view! {}
-    };
+    // (Only an agent has subagents; only a person, devices.)
+    let tags = if agent { subagents_tag(store, user_id) } else { device_tags(store, user_id) };
     let held = crate::chat::hold_to_open(store, Dialog::Profile(user_id));
     view! {
         div(class="side-entry with-profile") {
@@ -387,10 +416,9 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
                     span(class="flex min-w-0 items-center gap-1/2") {
                         span(class="truncate") { (name.get_clone()) }
                         (tag)
-                        (count)
+                        (tags)
                     }
                     span(class="side-line") {
-                        (device_marks(store, user_id))
                         span(class="truncate") { (line.get_clone()) }
                     }
                 }
@@ -626,22 +654,34 @@ mod tests {
         assert_eq!(line(&recording), "Recording…");
     }
 
-    #[test]
-    fn device_marks_phone_first() {
-        let on = |phone, computer| Devices { phone, computer };
-        assert_eq!(device_marks_of(on(true, true)), ["linear/smartphone", "linear/laptop"]);
-        assert_eq!(device_marks_of(on(true, false)), ["linear/smartphone"]);
-        assert_eq!(device_marks_of(on(false, true)), ["linear/laptop"]);
-        assert!(device_marks_of(on(false, false)).is_empty());
+    fn on(devices: &[(Device, &str)]) -> Vec<OnDevice> {
+        devices.iter().map(|(kind, name)| OnDevice { kind: *kind, name: (*name).to_owned() }).collect()
     }
 
     #[test]
-    fn devices_in_words() {
-        let on = |phone, computer| Devices { phone, computer };
-        assert_eq!(devices_words(on(true, false)), Some("On a phone"));
-        assert_eq!(devices_words(on(false, true)), Some("On a computer"));
-        assert_eq!(devices_words(on(true, true)), Some("On a phone and a computer"));
-        assert_eq!(devices_words(on(false, false)), None);
+    fn device_tags_by_kind_phone_first() {
+        use Device::{Desktop, Laptop, Phone};
+        let groups = device_groups(&on(&[(Laptop, "Mac"), (Desktop, "Studio"), (Phone, "Pixel"), (Phone, "iPhone")]));
+        let kinds: Vec<Device> = groups.iter().map(|(kind, _)| *kind).collect();
+        assert_eq!(kinds, [Phone, Laptop, Desktop]);
+        assert_eq!(groups[0].1, ["Pixel", "iPhone"]);
+        assert!(device_groups(&[]).is_empty());
+        assert_eq!(device_groups(&on(&[(Desktop, "PC")])), [(Desktop, vec!["PC".to_owned()])]);
+        assert_eq!([Phone, Laptop, Desktop].map(device_icon), ["linear/smartphone", "linear/laptop", "linear/monitor"]);
+    }
+
+    #[test]
+    fn device_tags_in_words() {
+        let names = |list: &[&str]| list.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        assert_eq!(device_tag_words(Device::Phone, &names(&["iPhone"])), "Phone: iPhone");
+        assert_eq!(device_tag_words(Device::Phone, &names(&["iPhone", "Pixel"])), "2 phones: iPhone, Pixel");
+        assert_eq!(
+            device_tag_words(Device::Laptop, &names(&["Mac", "Windows PC", "Linux PC"])),
+            "3 laptops: Mac, Windows PC, Linux PC"
+        );
+        // Pages too old to name their device are only counted.
+        assert_eq!(device_tag_words(Device::Desktop, &names(&[""])), "Desktop");
+        assert_eq!(device_tag_words(Device::Laptop, &names(&["", "Mac"])), "2 laptops: Mac");
     }
 
     #[test]
