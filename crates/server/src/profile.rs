@@ -1,6 +1,12 @@
-//! One's own account: the name shown, the username, the password and the profile picture. Polybius never asks for an
-//! email address. A profile picture is kept on disk under the data folder's `avatars/`, named by its owner's id; the
-//! account records its version (when it was set), so its address changes with it and browsers may cache it for good.
+//! One's own account: the name shown, the username, the password, the profile picture and the GitHub account linked.
+//! Polybius never asks for an email address. A profile picture is kept on disk under the data folder's `avatars/`,
+//! named by its owner's id; the account records its version (when it was set), so its address changes with it and
+//! browsers may cache it for good.
+//!
+//! A GitHub account is linked by its login alone: the server looks it up in GitHub's public API (no token, no app to
+//! register) and keeps its login and its number, which make GitHub's own address for the account, so the commits made
+//! for the person (and the agent's, at their request) show as theirs on GitHub once a repository reaches it. Like git
+//! itself, it takes the person's word that the account is theirs.
 
 use axum::{
     Json,
@@ -9,7 +15,7 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use polybius_protocol::{ChangePassword, EditProfile, Event, Id, User};
+use polybius_protocol::{ChangePassword, EditProfile, Event, Id, LinkGithub, User};
 
 use crate::{
     AppState,
@@ -127,6 +133,108 @@ pub async fn change_password(
     .await
 }
 
+/// Where GitHub's public API answers who an account is (`/users/{login}`).
+const GITHUB_API: &str = "https://api.github.com";
+
+/// How long GitHub has to answer.
+const GITHUB_TIME: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A GitHub login as GitHub allows it: 1 to 39 letters, digits and single hyphens, never at either end. A leading `@`,
+/// or the account's address on GitHub, is taken off first.
+fn clean_github_login(raw: &str) -> ApiResult<String> {
+    let login = raw.trim();
+    let login = login.strip_prefix("https://github.com/").or_else(|| login.strip_prefix("github.com/")).unwrap_or(login);
+    let login = login.trim_end_matches('/').trim_start_matches('@');
+    let fits = (1..=39).contains(&login.len())
+        && login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        && !login.starts_with('-')
+        && !login.ends_with('-')
+        && !login.contains("--");
+    if !fits {
+        return Err(ApiError::BadRequest(
+            "A GitHub username is 1 to 39 letters, digits and single hyphens, never at either end.".into(),
+        ));
+    }
+    Ok(login.to_owned())
+}
+
+/// The account GitHub's API describes (`GET /users/{login}`): its login, as GitHub writes it, and its number. Only a
+/// person's account (an organisation never authors a commit).
+fn github_account(answer: &serde_json::Value) -> ApiResult<(String, i64)> {
+    let login = answer["login"].as_str().filter(|l| clean_github_login(l).is_ok_and(|clean| clean == *l));
+    let id = answer["id"].as_i64().filter(|id| *id > 0);
+    let (Some(login), Some(id)) = (login, id) else {
+        return Err(ApiError::BadRequest("GitHub's answer could not be read. Try again in a moment.".into()));
+    };
+    if answer["type"].as_str().is_some_and(|kind| kind != "User") {
+        return Err(ApiError::BadRequest(format!("{login} is not a person's account on GitHub.")));
+    }
+    Ok((login.to_owned(), id))
+}
+
+/// Looks an account up on GitHub, by its login.
+async fn find_on_github(login: &str) -> ApiResult<(String, i64)> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let client = CLIENT.get_or_init(|| reqwest::Client::builder().timeout(GITHUB_TIME).build().unwrap_or_default());
+    let unreachable = |e: reqwest::Error| {
+        tracing::warn!("GitHub could not be reached to link an account: {e}");
+        ApiError::BadRequest("GitHub could not be reached. Try again in a moment.".into())
+    };
+    let response = client
+        .get(format!("{GITHUB_API}/users/{login}"))
+        .header(header::USER_AGENT, "Polybius")
+        .header(header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(unreachable)?;
+    match response.status() {
+        StatusCode::NOT_FOUND => Err(ApiError::NotFound("No GitHub account has that name.".into())),
+        StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS => Err(ApiError::BadRequest(
+            "GitHub is not answering this server for now (it limits how often it is asked). Try again later.".into(),
+        )),
+        status if !status.is_success() => {
+            Err(ApiError::BadRequest(format!("GitHub answered with an error ({status}). Try again in a moment.")))
+        }
+        _ => github_account(&response.json().await.map_err(unreachable)?),
+    }
+}
+
+/// `PUT /api/me/github`: links one's GitHub account, given its login (looked up on GitHub first).
+pub async fn link_github(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Json(form): Json<LinkGithub>,
+) -> ApiResult<Json<User>> {
+    let login = clean_github_login(&form.login)?;
+    let (login, id) = find_on_github(&login).await?;
+    to_completion(async move {
+        let _gate = state.writes.lock().await;
+        {
+            let conn = state.db.conn().await;
+            // One account for one person here, so nobody's commits show as another's.
+            let mut rows = conn.query("SELECT 1 FROM users WHERE github_id = ?1 AND id <> ?2", (id, me.id)).await?;
+            if rows.next().await?.is_some() {
+                return Err(ApiError::Conflict(format!("Someone here has linked the GitHub account {login} already.")));
+            }
+            drop(rows);
+            conn.execute("UPDATE users SET github_login = ?1, github_id = ?2 WHERE id = ?3", (login.as_str(), id, me.id))
+                .await?;
+        }
+        Ok(Json(updated(&state, me.id).await?))
+    })
+    .await
+}
+
+/// `DELETE /api/me/github`: unlinks one's GitHub account.
+pub async fn unlink_github(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<User>> {
+    to_completion(async move {
+        let _gate = state.writes.lock().await;
+        state.db.conn().await.execute("UPDATE users SET github_login = NULL, github_id = NULL WHERE id = ?1", [me.id]).await?;
+        Ok(Json(updated(&state, me.id).await?))
+    })
+    .await
+}
+
 /// Where someone's profile picture lives.
 fn avatar_path(state: &AppState, id: Id) -> std::path::PathBuf {
     state.avatars.join(id.to_string())
@@ -179,4 +287,44 @@ pub async fn avatar(State(state): State<AppState>, CurrentUser(_): CurrentUser, 
         (header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=31536000, immutable")),
     ];
     Ok((headers, bytes).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn github_logins_are_taken_as_github_allows_them() {
+        for (given, login) in [
+            ("ada", "ada"),
+            (" @Ada-L ", "Ada-L"),
+            ("https://github.com/ada-l/", "ada-l"),
+            ("github.com/a1", "a1"),
+            (&"a".repeat(39), &"a".repeat(39)),
+        ] {
+            assert_eq!(clean_github_login(given).unwrap(), login, "{given}");
+        }
+        for refused in ["", "@", "-ada", "ada-", "a--da", "ada lovelace", "ada_l", "ada/x", "../x", "adà", &"a".repeat(40)] {
+            assert!(clean_github_login(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn githubs_answer_gives_the_login_and_number() {
+        let answer = serde_json::json!({ "login": "AdaL", "id": 1234567, "type": "User", "name": "Ada" });
+        assert_eq!(github_account(&answer).unwrap(), ("AdaL".to_owned(), 1_234_567));
+        // An organisation never authors a commit.
+        let org = serde_json::json!({ "login": "Engines", "id": 99, "type": "Organization" });
+        assert!(matches!(github_account(&org), Err(ApiError::BadRequest(m)) if m.contains("Engines")));
+        // What is not an account's description is refused.
+        for odd in [
+            serde_json::json!({ "message": "Not Found" }),
+            serde_json::json!({ "login": "AdaL" }),
+            serde_json::json!({ "login": "Ada L", "id": 1 }),
+            serde_json::json!({ "login": "AdaL", "id": -1 }),
+            serde_json::json!({ "login": "AdaL", "id": "1" }),
+        ] {
+            assert!(github_account(&odd).is_err(), "{odd}");
+        }
+    }
 }
