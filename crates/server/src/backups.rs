@@ -1,6 +1,6 @@
 //! Backups of the whole workspace: its database, the channels' repositories (with their drafts and icons beside them),
 //! the attachments, the profile pictures, the key that signs notifications and the settings file, copied into a folder
-//! of their own, named by the moment it was made (in UTC), in the backups' place (`/data/backup/polybius/` at Koseka).
+//! of their own, named by the moment it was made (in UTC), in the backups' place (`/var/backups/polybius/`, say).
 //! Polybius makes one a day by itself once a place is set (by `POLYBIUS_BACKUPS`, set at installation, or by an admin
 //! in the settings), and one whenever it is asked (the settings, or `polybius backup`); it keeps the last few, fourteen
 //! unless told otherwise.
@@ -337,7 +337,7 @@ async fn check_folder(state: &AppState, raw: &str) -> ApiResult<PathBuf> {
     use std::path::Component;
     let folder = PathBuf::from(raw.trim());
     if !folder.is_absolute() || folder.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir)) {
-        return Err(ApiError::BadRequest("Give the backups' folder as a full path (/data/backup/polybius, say).".into()));
+        return Err(ApiError::BadRequest("Give the backups' folder as a full path (/var/backups/polybius, say).".into()));
     }
     // Where it would be, checked before anything is made: its nearest folder that exists, resolved, and the rest.
     let mut existing = folder.as_path();

@@ -1,6 +1,6 @@
 //! The Polybius server: accounts, channels, direct conversations and threads behind an HTTP API, live events through a
 //! WebSocket, and the web client's build. The notes, whiteboards, voice and agents grow from here (see the project's
-//! Blueprint in the vault, `Polybius/Blueprint.md`).
+//! `Blueprint.md`).
 
 mod address;
 mod agent_tools;

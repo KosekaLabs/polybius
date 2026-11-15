@@ -1,7 +1,7 @@
 //! The app's shell: the welcome screen before signing in; afterwards the sidebar (a floating pane: the space, its
 //! channels and direct conversations, one's profile), the main area (a conversation or its files, or the settings),
-//! the thread in a pane of its own, and the dialogs over everything. The features are described in the vault,
-//! `Polybius/Blueprint.md`.
+//! the thread in a pane of its own, and the dialogs over everything. The features are described in the project's
+//! `Blueprint.md`.
 
 use sycamore::prelude::*;
 

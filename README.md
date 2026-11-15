@@ -62,7 +62,7 @@ At its first start the server prints an invite link: whoever opens it creates th
 polybius                                  # Runs the server (as `polybius serve` does).
 polybius invite                           # Prints a link that makes one account.
 polybius admin transfer ada               # Makes @ada the workspace's admin, in place of the one before.
-polybius backups folder /data/backup/polybius   # Where the daily backups of the whole workspace go.
+polybius backups folder /var/backups/polybius   # Where the daily backups of the whole workspace go.
 polybius backup                           # Backs up the workspace now; `polybius backups` lists them.
 polybius restore 2026-11-13-030000        # Puts a backup back, the server stopped (what was there is set aside).
 polybius import Polybius ./polybius.bundle    # Brings a project into a channel (a repository, a bundle or a folder).

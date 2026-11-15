@@ -22,7 +22,7 @@ This product includes the following third-party works, under their own licenses:
   licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/); recoloured to currentColor.
   Packaged by Hakim Saoudi (https://github.com/saoudi-h/solar-icons), Copyright (c) 2024 Hakim Saoudi, MIT License.
   The whole set is in crates/web/public/icons/solar/, with both licences (LICENSE, LICENSE-THIRD-PARTY) and the
-  upstream commit (VERSION), copied from koseka-brand by its icons/sync-icons.sh.
+  upstream commit (VERSION), copied unchanged.
 - Geist and Geist Mono (crates/web/public/fonts/geist.woff2 and geist-mono.woff2),
   Copyright 2024 The Geist Project Authors, licensed under the SIL Open Font
   License 1.1 (crates/web/public/fonts/OFL-Geist.txt).

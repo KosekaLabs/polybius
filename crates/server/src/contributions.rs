@@ -240,41 +240,41 @@ mod tests {
     fn git_s_listing_is_read_back() {
         let (a, b) = ("a".repeat(40), "b".repeat(40));
         let text = format!(
-            "{a}\x1fAda@Example.org\x1fclaude@host\x1f1700000000\x1fAmon\x1dAda Lovelace\x1e\n\
+            "{a}\x1fAda@Example.org\x1fclaude@host\x1f1700000000\x1fBo\x1dAda Lovelace\x1e\n\
              {b}\x1fbo@host\x1fbo@host\x1f1700000060\x1f\x1e\nnot a commit\x1e"
         );
         let commits = parse(&text);
         assert_eq!(commits.len(), 2);
         assert_eq!(commits[0].author, "ada@example.org");
         assert_eq!(commits[0].time, 1_700_000_000_000);
-        assert_eq!(commits[0].asked_by, ["amon", "ada lovelace"]);
+        assert_eq!(commits[0].asked_by, ["bo", "ada lovelace"]);
         assert!(commits[1].asked_by.is_empty());
     }
 
     #[test]
     fn a_person_counts_what_they_wrote_or_asked_for() {
-        let ada = Whom::of(&someone("ada", "Ada Lovelace", false, Some(("AdaL", 42))), "https://mainframe.example:3500");
+        let ada = Whom::of(&someone("ada", "Ada Lovelace", false, Some(("AdaL", 42))), "https://host.example:3500");
         // Written by them, before and after they linked GitHub, in either of GitHub's forms.
-        assert!(ada.counts(&commit("ada@mainframe.example", "ada@mainframe.example", &[])));
-        assert!(ada.counts(&commit("42+adal@users.noreply.github.com", "claude@mainframe.example", &[])));
+        assert!(ada.counts(&commit("ada@host.example", "ada@host.example", &[])));
+        assert!(ada.counts(&commit("42+adal@users.noreply.github.com", "claude@host.example", &[])));
         assert!(ada.counts(&commit("adal@users.noreply.github.com", "x@y", &[])));
         // Asked for, by their name or their username.
-        assert!(ada.counts(&commit("claude@mainframe.example", "claude@mainframe.example", &["Ada Lovelace"])));
-        assert!(ada.counts(&commit("claude@mainframe.example", "claude@mainframe.example", &["ada"])));
+        assert!(ada.counts(&commit("claude@host.example", "claude@host.example", &["Ada Lovelace"])));
+        assert!(ada.counts(&commit("claude@host.example", "claude@host.example", &["ada"])));
         // Not someone else's, nor what they only committed.
-        assert!(!ada.counts(&commit("bo@mainframe.example", "bo@mainframe.example", &["Bo"])));
-        assert!(!ada.counts(&commit("bo@mainframe.example", "ada@mainframe.example", &[])));
+        assert!(!ada.counts(&commit("bo@host.example", "bo@host.example", &["Bo"])));
+        assert!(!ada.counts(&commit("bo@host.example", "ada@host.example", &[])));
         assert!(!ada.counts(&commit("ada@elsewhere.example", "ada@elsewhere.example", &["Lovelace"])));
     }
 
     #[test]
     fn an_agent_counts_what_it_committed() {
-        let claude = Whom::of(&someone("claude", "Claude", true, None), "https://mainframe.example");
+        let claude = Whom::of(&someone("claude", "Claude", true, None), "https://host.example");
         // For someone, and on its own.
-        assert!(claude.counts(&commit("ada@mainframe.example", "claude@mainframe.example", &["Ada"])));
-        assert!(claude.counts(&commit("claude@mainframe.example", "claude@mainframe.example", &[])));
+        assert!(claude.counts(&commit("ada@host.example", "claude@host.example", &["Ada"])));
+        assert!(claude.counts(&commit("claude@host.example", "claude@host.example", &[])));
         // Not what someone else committed, even if asked by "Claude".
-        assert!(!claude.counts(&commit("ada@mainframe.example", "ada@mainframe.example", &["Claude"])));
+        assert!(!claude.counts(&commit("ada@host.example", "ada@host.example", &["Claude"])));
     }
 
     /// Git in a repository of a test's own, as a person or the agent.

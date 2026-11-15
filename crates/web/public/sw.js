@@ -1,7 +1,7 @@
 // The service worker: it makes the app installable (a PWA needs one), always goes to the network, and shows the
 // notifications the server pushes (a direct message, a mention, a reply in a thread), opening the conversation they
-// come from when one is tapped. Offline support (caching the shell, queueing messages) is planned; see the Blueprint in
-// the vault.
+// come from when one is tapped. Offline support (caching the shell, queueing messages) is planned; see the project's
+// Blueprint.
 self.addEventListener("install", () => self.skipWaiting())
 self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()))
 self.addEventListener("fetch", () => {})

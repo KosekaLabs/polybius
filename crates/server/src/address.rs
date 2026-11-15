@@ -266,13 +266,13 @@ mod tests {
 
     #[test]
     fn ports_in_addresses() {
-        assert_eq!(port_of_url("https://mainframe.example.net:4443"), Some(4443));
-        assert_eq!(port_of_url("https://mainframe.example.net/"), Some(443));
+        assert_eq!(port_of_url("https://host.example.net:4443"), Some(4443));
+        assert_eq!(port_of_url("https://host.example.net/"), Some(443));
         assert_eq!(port_of_url("http://127.0.0.1:3500"), Some(3500));
         assert_eq!(port_of_url("http://[::1]:8080/x"), Some(8080));
         assert_eq!(port_of_url("http://[::1]/"), Some(80));
-        assert_eq!(with_port("https://mainframe.example.net:4443", 4444), "https://mainframe.example.net:4444");
-        assert_eq!(with_port("https://mainframe.example.net:4443", 443), "https://mainframe.example.net");
+        assert_eq!(with_port("https://host.example.net:4443", 4444), "https://host.example.net:4444");
+        assert_eq!(with_port("https://host.example.net:4443", 443), "https://host.example.net");
         assert_eq!(with_port("http://[::1]:8080/x", 9000), "http://[::1]:9000/x");
         assert_eq!(with_port("http://polybius.test", 3500), "http://polybius.test:3500");
     }

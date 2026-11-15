@@ -2294,7 +2294,7 @@ pub(crate) mod tests {
         git_in(tree, &["rev-parse", "HEAD"])
     }
 
-    /// A workspace to land the agent's work in: its admin (1, Amon), a member (2, Qwent) and the agent (3, Claude).
+    /// A workspace to land the agent's work in: its admin (1, Ada), a member (2, Bo) and the agent (3, Claude).
     async fn landing_workspace(name: &str) -> (AppState, std::path::PathBuf) {
         let data = std::env::temp_dir().join(format!("polybius-landing-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
@@ -2306,7 +2306,7 @@ pub(crate) mod tests {
             .await
             .execute_batch(
                 "INSERT INTO users (username, display_name, password_hash, is_admin, is_agent, created_at)
-                 VALUES ('amon', 'Amon', '!', 1, 0, 0), ('qwent', 'Qwent', '!', 0, 0, 0), ('claude', 'Claude', '!', 0, 1, 0);",
+                 VALUES ('ada', 'Ada', '!', 1, 0, 0), ('bo', 'Bo', '!', 0, 0, 0), ('claude', 'Claude', '!', 0, 1, 0);",
             )
             .await
             .unwrap();
@@ -2381,7 +2381,7 @@ pub(crate) mod tests {
             place: Some(place),
         };
         let identity = Identity::of(&me, &state.public_origin);
-        land(state, repo, &copy, &me, "Amon", &identity, now, tip, landing).await.unwrap()
+        land(state, repo, &copy, &me, "Ada", &identity, now, tip, landing).await.unwrap()
     }
 
     fn message_of(repo: &FsPath, commit: &str) -> String {
@@ -2419,7 +2419,7 @@ pub(crate) mod tests {
         assert_eq!(git_in(&repo, &["--git-dir", &repo.to_string_lossy(), "rev-parse", &format!("{merge}^1")]), now);
         assert_eq!(git_in(&repo, &["--git-dir", &repo.to_string_lossy(), "rev-parse", &format!("{merge}^2")]), tip);
         let message = message_of(&repo, &merge);
-        assert_eq!(message, "Merge \"fix(server): the answer is one\" into dev\n\nAsked-by: Amon");
+        assert_eq!(message, "Merge \"fix(server): the answer is one\" into dev\n\nAsked-by: Ada");
         assert_eq!(file_at(&repo, "dev:b.md"), "b, better");
         assert_eq!(file_at(&repo, "dev:a.rs"), "fn a() { 1 }");
 
@@ -2451,7 +2451,7 @@ pub(crate) mod tests {
         assert_eq!(
             message,
             "Merge \"docs: b by the agent\" (and 1 more commit) into dev\n\nBoth sides added to Log.md, \
-             notes/DevLog.md: every entry is kept, dev's first.\n\nAsked-by: Amon"
+             notes/DevLog.md: every entry is kept, dev's first.\n\nAsked-by: Ada"
         );
         // Nothing was set aside.
         assert!(unmerged::sweep(&state, None).await.is_empty());
@@ -2494,8 +2494,7 @@ pub(crate) mod tests {
         );
         let notice = done.notice.unwrap();
         assert!(
-            notice
-                .starts_with("**Not on dev:** my 1 commit (asked by Amon) clashed with what dev got meanwhile (Log.md, a.rs)")
+            notice.starts_with("**Not on dev:** my 1 commit (asked by Ada) clashed with what dev got meanwhile (Log.md, a.rs)")
         );
         assert!(notice.contains(&format!("on the branch {branch}: it is not on dev.")), "{notice}");
 
@@ -2753,7 +2752,7 @@ pub(crate) mod tests {
         let bypass = told("bypass");
         assert!(bypass.contains("engine, on its main branch trunk (its repository"), "{bypass}");
         assert!(bypass.contains("on its main branch, with a clear message that follows the repository's own conventions"));
-        assert!(bypass.contains("stay on its main branch") && bypass.contains("`Asked-by: Amon`"), "{bypass}");
+        assert!(bypass.contains("stay on its main branch") && bypass.contains("`Asked-by: Ada`"), "{bypass}");
         assert!(told("accept-edits").contains("stay on each copy's main branch"));
         for mode in ["bypass", "accept-edits", "auto", "plan"] {
             let words = told(mode);

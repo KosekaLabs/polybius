@@ -178,6 +178,14 @@ fn new_channel(store: Store) -> View {
             }
         });
     };
+    // (Only when the workspace has an agent, by its own handle and name.)
+    let agent_hint = match store.agent() {
+        Some(agent) => {
+            let said = format!("Mentioning @{} in the channel also brings {} in.", agent.username, agent.display_name);
+            view! { p(class="hint") { (said) } }
+        }
+        None => view! {},
+    };
     view! {
         form(class="space-y-2", on:submit=create) {
             p(class="text-sm text-muted") {
@@ -195,7 +203,7 @@ fn new_channel(store: Store) -> View {
             div {
                 span(class="label") { "People" }
                 div(class="space-y-1/5") { (others) }
-                p(class="hint") { "Mentioning @claude in the channel also brings Claude in." }
+                (agent_hint)
             }
             div(class="flex justify-end gap-1 pt-1/3") {
                 button(r#type="button", class="btn", on:click=move |_| store.dialog.set(None)) { "Cancel" }

@@ -342,8 +342,8 @@ mod tests {
 
     #[test]
     fn the_environment_gives_the_first_looks() {
-        let channels = [channel(3, "onyame"), channel(4, "hq")];
-        let plan = Plan::from_env("onyame:30, #hq:120, nowhere:30, hq:15, onyame:2, bad", &channels);
+        let channels = [channel(3, "design"), channel(4, "engine")];
+        let plan = Plan::from_env("design:30, #engine:120, nowhere:30, engine:15, design:2, bad", &channels);
         assert_eq!(plan, Plan { on: true, looks: vec![Look { channel: 3, minutes: 30 }, Look { channel: 4, minutes: 120 }] });
         assert_eq!(plan.every(3), Some(30));
         assert_eq!(plan.every(5), None);
@@ -355,7 +355,7 @@ mod tests {
 
     #[test]
     fn only_sensible_looks_are_kept() {
-        let channels = [channel(3, "onyame"), channel(4, "hq")];
+        let channels = [channel(3, "design"), channel(4, "engine")];
         let look = |channel_id, minutes| ScheduledLook { channel_id, minutes, last: Some(1) };
         let form = |looks| AgentLooks { on: true, looks, works: true };
         let plan = check(&form(vec![look(3, 60), look(4, 5)]), &channels).unwrap();

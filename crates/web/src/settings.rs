@@ -829,7 +829,7 @@ fn backups_card(store: Store) -> View {
         form(class="space-y-1", on:submit=save) {
             label(class="block") {
                 span(class="label") { "Folder" }
-                input(class="field", placeholder="/data/backup/polybius", bind:value=folder)
+                input(class="field", placeholder="/var/backups/polybius", bind:value=folder)
             }
             div(class="flex items-end gap-1") {
                 label(class="block w-28") {
