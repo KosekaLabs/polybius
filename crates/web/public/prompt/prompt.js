@@ -6,8 +6,8 @@
 // (while a voice message records, files can still be attached, and sending sends them with it). An @ starting a word
 // lists the parties who may be mentioned, narrowed as the word grows.
 //
-//   const box = window.polybiusPrompt.mount(host, {placeholder, labels, look, tools, initial, onSubmit, onChange,
-//                                                  onAttach, onFiles, onRecord, onEscape})
+//   const box = window.polybiusPrompt.mount(host, {placeholder, labels, look, tools, submitIcon, initial, onSubmit,
+//                                                  onChange, onAttach, onFiles, onRecord, onEscape})
 //   box.insertFile(file)  box.updateFile(key, patch)  box.removeFile(key)  box.getContent()  box.setContent(content)
 //   box.clear()  box.focus()  box.setRecording({state, label})  box.setDisabled(flag)  box.setParties(parties)
 //   box.destroy()
@@ -15,7 +15,8 @@
 // `look` is "glass" (the default: a pill of glass, the attach and record buttons at its start) or "bubble" (no glass of
 // its own, the attach button at its start and the record button at its end, which the send button replaces while there
 // is something to send), for a box that is a bubble of a conversation. `tools: false` leaves out the attach and record
-// buttons and takes no files (a message being edited: its send button saves); `onEscape`, if given, hears Escape.
+// buttons and takes no files (a message being edited: its send button saves); `submitIcon` names the send button's
+// icon (an arrow pointing up by default; a message being edited takes a check); `onEscape`, if given, hears Escape.
 //
 // Content is {text, files}: the text holds one U+FFFC OBJECT REPLACEMENT CHARACTER where each file sits, and `files`
 // lists the files' descriptions ({key, name, mime, size, kind, url, pending, …}) in the order of those characters.
@@ -1092,7 +1093,7 @@ function mount(host, options) {
 	const recording = element("button", "pbx-rec")
 	const recordingGlyph = element("span", "pbx-rec-glyph")
 	const recordingTime = element("span", "pbx-rec-time")
-	const send = roundButton("pbx-send", labels.send, "arrow-up")
+	const send = roundButton("pbx-send", labels.send, typeof options.submitIcon === "string" ? options.submitIcon : "arrow-up")
 	const mentions = element("div", "pbx-mentions")
 	const preview = element("div", "pbx-preview")
 

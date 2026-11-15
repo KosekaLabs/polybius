@@ -561,6 +561,8 @@ pub fn edit_box(
             };
             set("placeholder", &JsValue::from_str("Edit the message"));
             set("tools", &JsValue::FALSE);
+            // Saving, not sending: a check in place of the arrow (on a phone, Enter goes to a new line and this saves).
+            set("submitIcon", &JsValue::from_str("check"));
             set("labels", &to_js(&serde_json::json!({ "send": "Save", "parties": "Parties to mention" })));
             set("initial", &to_js(&initial));
             let on_change = {
