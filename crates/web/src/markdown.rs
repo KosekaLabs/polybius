@@ -6,6 +6,7 @@
 //! is highlighted, and every code block has a Copy button (and a Run button, for the admin's terminal, when its language
 //! is a shell's: `terminal.rs` shows it and acts on both).
 
+use polybius_protocol::{Attachment, AttachmentKind, Id, marks};
 use pulldown_cmark::{CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd, TextMergeStream, html};
 
 use crate::highlight::{self, Lang};
@@ -34,7 +35,7 @@ enum Context<'a> {
     Repo(&'a RepoContext<'a>),
 }
 
-fn escape(text: &str) -> String {
+pub(crate) fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -160,6 +161,46 @@ fn autolinks(text: &str, usernames: &[String], out: &mut Vec<Event<'static>>) {
         rest = &rest[start + len..];
     }
     mentions(rest, usernames, out);
+}
+
+/// A message's files, while its text is rendered: those it places where their marks are (`marks`), each once, as chips,
+/// and those it placed so far. Outside a message there are none, and the text is left as it is.
+struct Files<'a> {
+    list: Option<&'a [Attachment]>,
+    placed: Vec<Id>,
+}
+
+impl Files<'_> {
+    /// Text where no chip can go (code, a link's words, a picture's description): each placed file by its name.
+    fn names<'t>(&self, text: CowStr<'t>) -> CowStr<'t> {
+        match self.list {
+            Some(list) if marks::has_marks(&text) => {
+                CowStr::from(marks::replace(&text, |id| list.iter().find(|a| a.id == id).map(|a| a.name.clone())))
+            }
+            _ => text,
+        }
+    }
+
+    /// Text of a paragraph: each file placed in it as its chip (a voice message, a file the message does not carry,
+    /// or one placed already, as nothing), the rest on to the links and mentions.
+    fn text(&mut self, text: &str, usernames: &[String], out: &mut Vec<Event<'static>>) {
+        let Some(list) = self.list.filter(|_| marks::has_marks(text)) else {
+            autolinks(text, usernames, out);
+            return;
+        };
+        for part in marks::parts(text) {
+            match part {
+                marks::Part::Text(text) => autolinks(text, usernames, out),
+                marks::Part::File(id) => {
+                    let file = list.iter().find(|a| a.id == id && a.kind != AttachmentKind::Voice);
+                    if let Some(file) = file.filter(|_| !self.placed.contains(&id)) {
+                        self.placed.push(id);
+                        out.push(Event::InlineHtml(CowStr::from(crate::attachments::chip_html(file))));
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A repository's file, as the browser asks for it.
@@ -390,15 +431,26 @@ pub fn commands(lang: &str, code: &str) -> String {
 
 /// Renders Markdown to HTML that is safe to put in the page.
 pub fn render(source: &str, usernames: &[String], note: Option<&NoteContext>) -> String {
-    render_in(source, usernames, note.map_or(Context::Message, Context::Note))
+    let mut files = Files { list: None, placed: Vec::new() };
+    render_in(source, usernames, note.map_or(Context::Message, Context::Note), &mut files)
+}
+
+/// Renders a message's text to HTML that is safe to put in the page, each of its `files` placed in it as a chip where
+/// its mark is (in a paragraph: in code, a link's words or a picture's description, by its name). Also says which
+/// files it placed: the others show after the text.
+pub fn render_message(source: &str, usernames: &[String], files: &[Attachment]) -> (String, Vec<Id>) {
+    let mut files = Files { list: Some(files), placed: Vec::new() };
+    let html = render_in(source, usernames, Context::Message, &mut files);
+    (html, files.placed)
 }
 
 /// Renders a repository's Markdown document (its README, say) to HTML that is safe to put in the page.
 pub fn render_repo(source: &str, repo: &RepoContext) -> String {
-    render_in(source, &[], Context::Repo(repo))
+    let mut files = Files { list: None, placed: Vec::new() };
+    render_in(source, &[], Context::Repo(repo), &mut files)
 }
 
-fn render_in(source: &str, usernames: &[String], context: Context) -> String {
+fn render_in(source: &str, usernames: &[String], context: Context, files: &mut Files) -> String {
     let note = match context {
         Context::Note(note) => Some(note),
         _ => None,
@@ -414,6 +466,7 @@ fn render_in(source: &str, usernames: &[String], context: Context) -> String {
     let mut events: Vec<Event<'static>> = Vec::new();
     let mut in_code = 0usize;
     let mut in_link = 0usize;
+    let mut in_image = 0usize;
     // In a repository's document, an HTML block's lines, gathered to be read as one.
     let mut html_block: Option<String> = None;
     // A code block: what follows its fence (none when indented) and its code, gathered to be rendered whole.
@@ -438,7 +491,7 @@ fn render_in(source: &str, usernames: &[String], context: Context) -> String {
             }
             Event::Html(raw) | Event::InlineHtml(raw) => match repo {
                 Some(repo) => html_text(&raw, repo, true, &mut events),
-                None => events.push(Event::Text(CowStr::from(raw.into_string()))),
+                None => events.push(Event::Text(CowStr::from(files.names(raw).into_string()))),
             },
             Event::Start(Tag::CodeBlock(kind)) => {
                 in_code += 1;
@@ -455,12 +508,18 @@ fn render_in(source: &str, usernames: &[String], context: Context) -> String {
                 }
             }
             Event::Text(text) if code.is_some() => {
+                let text = files.names(text);
                 if let Some((_, gathered)) = code.as_mut() {
                     gathered.push_str(&text);
                 }
             }
-            Event::Text(text) if in_code == 0 && in_link == 0 => autolinks(&text, usernames, &mut events),
-            Event::Text(text) if in_code == 0 => mentions(&text, usernames, &mut events),
+            Event::Text(text) if in_code == 0 && in_link == 0 && in_image == 0 => files.text(&text, usernames, &mut events),
+            Event::Text(text) if in_code == 0 => mentions(&files.names(text), usernames, &mut events),
+            Event::Code(text) => events.push(Event::Code(CowStr::from(files.names(text).into_string()))),
+            Event::End(TagEnd::Image) => {
+                in_image = in_image.saturating_sub(1);
+                events.push(Event::End(TagEnd::Image));
+            }
             Event::End(TagEnd::Link) => {
                 in_link = in_link.saturating_sub(1);
                 events.push(Event::End(TagEnd::Link));
@@ -509,6 +568,7 @@ fn render_in(source: &str, usernames: &[String], context: Context) -> String {
                     _ if safe_url(&dest_url) => dest_url.into_string(),
                     _ => String::new(),
                 };
+                in_image += 1;
                 events.push(Event::Start(Tag::Image {
                     link_type,
                     dest_url: CowStr::from(url),
@@ -527,6 +587,43 @@ fn render_in(source: &str, usernames: &[String], context: Context) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_placed_in_a_message_show_as_chips_where_they_sit() {
+        use polybius_protocol::marks::mark;
+        let file = |id: Id, name: &str, kind: AttachmentKind| Attachment {
+            id,
+            name: name.into(),
+            mime: String::new(),
+            size: 2048,
+            kind,
+            duration_ms: None,
+            transcript: None,
+        };
+        let files = [
+            file(1, "plan.png", AttachmentKind::Image),
+            file(2, "notes.pdf", AttachmentKind::File),
+            file(3, "voice.webm", AttachmentKind::Voice),
+            file(4, "\"><b>x.txt", AttachmentKind::File),
+        ];
+        let (html, placed) = render_message(&format!("Look at {} and tell me.", mark(1)), &[], &files);
+        assert_eq!(placed, vec![1]);
+        assert!(html.starts_with(r#"<p>Look at <a class="file-chip" href="/api/files/1" target="_blank""#), "{html}");
+        assert!(html.contains(r#"data-type="PNG""#) && html.ends_with("</a> and tell me.</p>\n"), "{html}");
+        // In code, by its name and not placed; a voice message's mark, and one of a file it does not carry, show
+        // nothing; placed twice, a file shows once.
+        let body = format!("`{}` {} {} {} {}", mark(2), mark(3), mark(9), mark(1), mark(1));
+        let (html, placed) = render_message(&body, &[], &files);
+        assert_eq!(placed, vec![1]);
+        assert!(html.contains("<code>notes.pdf</code>"), "{html}");
+        assert_eq!(html.matches(r#"class="file-chip""#).count(), 1);
+        assert!(!html.contains('\u{FFFC}'));
+        // A file to download says so, and its name is escaped.
+        let (html, _) = render_message(&mark(4), &[], &files);
+        assert!(html.contains(r#"download="&quot;&gt;&lt;b&gt;x.txt""#) && !html.contains("<b>"), "{html}");
+        // Outside a message, the text is left as it is.
+        assert!(render(&format!("a{}", mark(1)), &[], None).contains('\u{FFFC}'));
+    }
 
     #[test]
     fn raw_html_is_text() {

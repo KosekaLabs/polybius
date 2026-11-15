@@ -7,7 +7,9 @@
 //!
 //! The island keeps what is being written; this side keeps it in the store's drafts (the text, with one U+FFFC object
 //! character where each file sits, and the uploaded files in that order), which the server keeps too and shows live to
-//! the others there (`drafts.rs`), so switching away and back, or reloading, loses nothing. It uploads the files it is
+//! the others there (`drafts.rs`), so switching away and back, or reloading, loses nothing. A message sent keeps each
+//! file where it sat in the text, as a mark (`polybius_protocol::marks`); a voice message is the message's voice, never
+//! placed. A message being edited is written in a box of its own (`edit_box`), its files where they sit. It uploads the files it is
 //! given (a file still uploading sits in the draft too, its bytes kept on this device until it is in, so a reload or a
 //! restart of the server only delays it), and posts the message. It also tells the island who may be mentioned there,
 //! for the list an `@` opens, tells
@@ -20,7 +22,7 @@ use std::{
 };
 
 use gloo_timers::future::TimeoutFuture;
-use polybius_protocol::{Attachment, AttachmentKind, ChannelKind, Id, Message, NewMessage, User};
+use polybius_protocol::{Attachment, AttachmentKind, ChannelKind, Id, Message, NewMessage, User, marks};
 use serde::{Deserialize, Serialize};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
@@ -169,6 +171,33 @@ impl Content {
 
     fn is_empty(&self) -> bool {
         self.text.trim().is_empty() && self.files.is_empty()
+    }
+
+    /// The text as a message keeps it: a mark where each file sits, never a voice message's (it is the message's voice,
+    /// sent with it), each file once.
+    fn marked(&self) -> String {
+        let ids: Vec<Option<Id>> = self.files.iter().map(|f| f.id.filter(|_| f.voice_ms.is_none())).collect();
+        marks::marks_from_places(&self.text, &ids).trim().to_owned()
+    }
+
+    /// What a message's text shows in a message box: a place where each file of its own placed in it sits (`files`:
+    /// the message's attachments).
+    fn of_message(body: &str, files: &[Attachment]) -> Self {
+        let mut text = String::with_capacity(body.len());
+        let mut shown: Vec<FileRef> = Vec::new();
+        for part in marks::parts(body) {
+            match part {
+                marks::Part::Text(words) => text.push_str(words),
+                marks::Part::File(id) => {
+                    let file = files.iter().find(|a| a.id == id && a.kind != AttachmentKind::Voice);
+                    if let Some(file) = file.filter(|_| !shown.iter().any(|f| f.id == Some(id))) {
+                        text.push(OBJECT);
+                        shown.push(FileRef::of(file));
+                    }
+                }
+            }
+        }
+        Self { text, files: shown }
     }
 }
 
@@ -480,6 +509,114 @@ pub fn resume(store: Store, uploads: Vec<(DraftKey, Upload)>) {
     });
 }
 
+/// The island's module and its `mount`, once it has loaded (it loads beside the app), unless the view waiting for it
+/// went meanwhile (`alive`); if it never loads, the person is told.
+async fn island(store: Store, alive: impl Fn() -> bool) -> Option<(JsValue, js_sys::Function)> {
+    let mut api_object = JsValue::UNDEFINED;
+    for _ in 0..200 {
+        if !alive() {
+            return None;
+        }
+        api_object = web_sys::window()
+            .and_then(|w| js_sys::Reflect::get(&w, &JsValue::from_str("polybiusPrompt")).ok())
+            .unwrap_or(JsValue::UNDEFINED);
+        if api_object.is_object() {
+            break;
+        }
+        TimeoutFuture::new(50).await;
+    }
+    let mount =
+        js_sys::Reflect::get(&api_object, &JsValue::from_str("mount")).ok().and_then(|f| f.dyn_into::<js_sys::Function>().ok());
+    if mount.is_none() && alive() {
+        store.notice.set(Some("The message box could not load. Reload the page.".into()));
+    }
+    Some((api_object, mount?))
+}
+
+/// A message being edited, in a message box of its own: its text written live as a new one is, its files where they
+/// sit as chips (moved, or taken out like characters: a file taken out shows after the text), the parties an `@`
+/// offers, and no attach or record button: its send button saves, as Enter does on a computer, and Escape cancels.
+/// `body` is the text with its marks, `files` the message's attachments; `changed` hears the text (with its marks) at
+/// each change, `save` gets it to save, `cancel` hears Escape.
+pub fn edit_box(
+    store: Store,
+    channel_id: Id,
+    body: &str,
+    files: &[Attachment],
+    changed: impl Fn(String) + 'static,
+    save: impl Fn(String) + 'static,
+    cancel: impl Fn() + 'static,
+) -> View {
+    let host = create_node_ref();
+    let handle = create_signal(None::<JsValue>);
+    let initial = Content::of_message(body, files);
+    let callbacks = std::rc::Rc::new((changed, save, cancel));
+    on_mount(move || {
+        let Some(element) = host.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) else { return };
+        spawn_local(async move {
+            let Some((api_object, mount)) = island(store, move || handle.is_alive()).await else { return };
+            let options = js_sys::Object::new();
+            let set = |name: &str, value: &JsValue| {
+                let _ = js_sys::Reflect::set(&options, &JsValue::from_str(name), value);
+            };
+            set("placeholder", &JsValue::from_str("Edit the message"));
+            set("tools", &JsValue::FALSE);
+            set("labels", &to_js(&serde_json::json!({ "send": "Save", "parties": "Parties to mention" })));
+            set("initial", &to_js(&initial));
+            let on_change = {
+                let callbacks = callbacks.clone();
+                Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
+                    if handle.is_alive() {
+                        (callbacks.0)(from_js::<Content>(&value).unwrap_or_default().marked());
+                    }
+                })
+            };
+            // (Saving and cancelling close the box: after the island's event, not in it.)
+            let on_submit = {
+                let callbacks = callbacks.clone();
+                Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
+                    let body = from_js::<Content>(&value).unwrap_or_default().marked();
+                    let callbacks = callbacks.clone();
+                    spawn_local(async move {
+                        if handle.is_alive() {
+                            (callbacks.1)(body);
+                        }
+                    });
+                })
+            };
+            let on_escape = Closure::<dyn FnMut()>::new(move || {
+                let callbacks = callbacks.clone();
+                spawn_local(async move {
+                    if handle.is_alive() {
+                        (callbacks.2)();
+                    }
+                });
+            });
+            set("onChange", &on_change.into_js_value());
+            set("onSubmit", &on_submit.into_js_value());
+            set("onEscape", &on_escape.into_js_value());
+            match mount.call2(&api_object, &element, &options) {
+                Ok(prompt) if handle.is_alive() => {
+                    call(&prompt, "setParties", &[to_js(&parties(store, channel_id))]);
+                    call(&prompt, "focus", &[]);
+                    handle.set(Some(prompt));
+                }
+                Ok(prompt) => {
+                    call(&prompt, "destroy", &[]);
+                }
+                Err(_) => store.notice.set(Some("The message box could not load. Reload the page.".into())),
+            }
+        });
+    });
+    on_cleanup(move || {
+        if let Some(prompt) = handle.get_clone_untracked() {
+            call(&prompt, "destroy", &[]);
+        }
+    });
+    // (In the message's own type size.)
+    view! { div(r#ref=host, class="prompt-host text-[15px]") }
+}
+
 /// Posts a message (text, attachments, or both) and shows it at once.
 async fn post(store: Store, channel_id: Id, thread_root: Option<Id>, body: String, attachments: Vec<Id>) -> api::ApiResult<()> {
     let form = NewMessage { body, thread_root, attachments, anchor: None };
@@ -551,7 +688,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             recorder.stop(false);
             return;
         }
-        let body = written.text.replace(OBJECT, "").trim().to_owned();
+        let body = written.marked();
         let attachments: Vec<Id> = written.files.iter().filter_map(|f| f.id).collect();
         spawn_local(async move {
             if let Err(e) = post(store, channel_id, thread_root, body, attachments).await {
@@ -583,7 +720,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                 } else {
                     "The message could not be sent. It waits in the message box: send it again."
                 };
-                let body = written.text.replace(OBJECT, "").trim().to_owned();
+                let body = written.marked();
                 let files: Vec<Id> = written.files.iter().filter_map(|f| f.id).collect();
                 match api::upload(&blob, voice_name(&blob.type_()), Some(ms)).await {
                     Ok(voice) => {
@@ -627,26 +764,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         let Some(element) = host.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) else { return };
         let placeholder = placeholder.clone();
         spawn_local(async move {
-            let mut api_object = JsValue::UNDEFINED;
-            for _ in 0..200 {
-                if !handle.is_alive() {
-                    return;
-                }
-                api_object = web_sys::window()
-                    .and_then(|w| js_sys::Reflect::get(&w, &JsValue::from_str("polybiusPrompt")).ok())
-                    .unwrap_or(JsValue::UNDEFINED);
-                if api_object.is_object() {
-                    break;
-                }
-                gloo_timers::future::TimeoutFuture::new(50).await;
-            }
-            let Some(mount) = js_sys::Reflect::get(&api_object, &JsValue::from_str("mount"))
-                .ok()
-                .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
-            else {
-                store.notice.set(Some("The message box could not load. Reload the page.".into()));
-                return;
-            };
+            let Some((api_object, mount)) = island(store, move || handle.is_alive()).await else { return };
             let draft = store.draft(key);
             let options = js_sys::Object::new();
             let set = |name: &str, value: &JsValue| {
@@ -843,5 +961,44 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use polybius_protocol::marks::mark;
+
+    use super::*;
+
+    fn file(id: Id, kind: AttachmentKind) -> Attachment {
+        Attachment {
+            id,
+            name: format!("{id}.png"),
+            mime: "image/png".into(),
+            size: 1,
+            kind,
+            duration_ms: (kind == AttachmentKind::Voice).then_some(1_000),
+            transcript: None,
+        }
+    }
+
+    #[test]
+    fn a_message_keeps_its_files_where_they_were_written() {
+        let picture = FileRef::of(&file(4, AttachmentKind::Image));
+        let voice = FileRef::of(&file(5, AttachmentKind::Voice));
+        let written = Content { text: " Look at \u{FFFC} and tell me \u{FFFC}\n".into(), files: vec![picture, voice] };
+        // (A voice message is the message's voice, sent with it but never placed.)
+        assert_eq!(written.marked(), format!("Look at {} and tell me", mark(4)));
+    }
+
+    #[test]
+    fn a_message_edited_shows_its_files_where_they_sit() {
+        let files = [file(4, AttachmentKind::Image), file(5, AttachmentKind::Voice), file(6, AttachmentKind::File)];
+        let body = format!("{} first, {} then {} and {}", mark(6), mark(5), mark(4), mark(9));
+        let content = Content::of_message(&body, &files);
+        assert_eq!(content.text, "\u{FFFC} first,  then \u{FFFC} and ");
+        assert_eq!(content.files.iter().map(|f| f.id).collect::<Vec<_>>(), vec![Some(6), Some(4)]);
+        // Saved as it was, its marks come back.
+        assert_eq!(content.marked(), format!("{} first,  then {} and", mark(6), mark(4)));
     }
 }

@@ -517,7 +517,17 @@ fn comment_view(review: Review, id: Id, quoted: bool) -> View {
         let name = store.user(message.author_id).map_or_else(|| "Someone".to_owned(), |u| u.display_name);
         let at = when(message.created_at);
         let edited = if message.edited_at.is_some() { " (edited)" } else { "" };
-        let html = crate::markdown::render(&message.body, &usernames, None);
+        // (Its files show as chips, those it placed where they sit and the others after its text.)
+        let (mut html, placed) = crate::markdown::render_message(&message.body, &usernames, &message.attachments);
+        let left: Vec<_> = message
+            .attachments
+            .iter()
+            .filter(|a| a.kind != polybius_protocol::AttachmentKind::Voice && !placed.contains(&a.id))
+            .cloned()
+            .collect();
+        if !left.is_empty() {
+            html.push_str(&format!("<p>{}</p>", crate::attachments::chips_html(&left)));
+        }
         let quote_view = match (&message.anchor, quoted) {
             (Some(anchor), true) => quote(anchor, None),
             _ => view! {},

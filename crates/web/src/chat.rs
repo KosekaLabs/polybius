@@ -405,6 +405,15 @@ fn message_view(
     };
     let at = initial.created_at;
     let usernames: Vec<String> = store.users.with_untracked(|users| users.iter().map(|u| u.username.clone()).collect());
+    // Its text rendered, each file it placed there as a chip where it sits, and which files those are (the others show
+    // after it). A transcript arriving changes neither.
+    let rendered = create_selector(move || {
+        current.with(|m| match m {
+            Some(m) if !m.body.trim().is_empty() => crate::markdown::render_message(&m.body, &usernames, &m.attachments),
+            _ => (String::new(), Vec::new()),
+        })
+    });
+    let placed = create_selector(move || rendered.with(|(_, placed)| placed.clone()));
     let read = if mine {
         let readers = create_selector(move || receipts.with(|r| r.get(&id).cloned().unwrap_or_default()));
         crate::reads::receipts_view(store, readers)
@@ -416,8 +425,8 @@ fn message_view(
         draft.set(text.with_untracked(|t| t.as_ref().map(|t| t.0.clone()).unwrap_or_default()));
         editing.set(Some(id));
     };
-    let save = move || {
-        let form = EditMessage { body: draft.get_clone() };
+    let save = move |body: String| {
+        let form = EditMessage { body };
         editing.set(None);
         spawn_local(async move {
             if let Err(e) = api::patch::<Message>(&format!("/api/messages/{id}"), &form).await {
@@ -437,9 +446,16 @@ fn message_view(
             });
         }
     };
-    // Copies the message's text in one click, and says so by a check in place of its icon for a moment.
+    // Copies the message's text in one click (each file placed in it by its name), and says so by a check in place of
+    // its icon for a moment.
     let copy = move |_| {
-        let body = text.with_untracked(|t| t.as_ref().map(|t| t.0.clone()).unwrap_or_default());
+        let body = current.with_untracked(|m| {
+            m.as_ref().map_or_else(String::new, |m| {
+                polybius_protocol::marks::replace(&m.body, |file| {
+                    m.attachments.iter().find(|a| a.id == file).map(|a| a.name.clone())
+                })
+            })
+        });
         crate::code::copy_then(body, move |done| {
             if !done {
                 store.notice.set(Some("This browser would not copy it: select it and copy it instead.".into()));
@@ -538,15 +554,8 @@ fn message_view(
             release();
         }
     };
-    let on_edit_key = move |e: web_sys::KeyboardEvent| {
-        if e.key() == "Enter" && !e.shift_key() && !e.is_composing() {
-            e.prevent_default();
-            save();
-        } else if e.key() == "Escape" {
-            editing.set(None);
-        }
-    };
-    let attachments = untrack(|| crate::attachments::attachments_view(store, &initial, current));
+    let attachments = untrack(|| crate::attachments::attachments_view(store, &initial, current, placed));
+    let channel_id = initial.channel_id;
     // A comment on a line of a pull request's changes shows the lines it quotes, and leads to them.
     let quote = match &initial.anchor {
         Some(anchor) => {
@@ -588,16 +597,30 @@ fn message_view(
         },
         None => view! {
             (if editing.get() == Some(id) {
+                // Written as a new message is, its files where they sit; what is typed is kept by the list (`Editing`).
+                let files = current.with_untracked(|m| m.as_ref().map(|m| m.attachments.clone()).unwrap_or_default());
+                let edit = crate::composer::edit_box(
+                    store,
+                    channel_id,
+                    &draft.get_clone_untracked(),
+                    &files,
+                    move |body| draft.set(body),
+                    save,
+                    move || editing.set(None),
+                );
                 view! {
                     div(class="space-y-1/2") {
-                        textarea(class="field text-[15px]", rows="3", bind:value=draft, on:keydown=on_edit_key)
-                        p(class="hint") { "Enter saves, Escape cancels." }
+                        (edit)
+                        div(class="flex flex-wrap items-center gap-1/2") {
+                            button(r#type="button", class="btn btn-small", on:click=move |_| editing.set(None)) { "Cancel" }
+                            p(class="hint edit-keys") { "Enter saves, Escape cancels." }
+                        }
                     }
                 }
             } else {
                 // The text and whether it was edited, as one block (none, for a message that is only its files).
-                let (body, edited) = text.get_clone().unwrap_or_default();
-                let html = if body.trim().is_empty() { String::new() } else { crate::markdown::render(&body, &usernames, None) };
+                let edited = text.with(|t| t.as_ref().is_some_and(|t| t.1));
+                let html = rendered.with(|(html, _)| html.clone());
                 if html.is_empty() && !edited {
                     return view! {};
                 }

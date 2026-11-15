@@ -1593,6 +1593,191 @@
 		text-underline-offset: 3px;
 	}
 
+	/* A file in a message's text, where it was placed, as the message box shows it (`attachments::chip_html`): a pill
+	   with its miniature or icon and its type, wrapping like a word. Its name and size show in its preview (a mouse
+	   resting on it, or a tap); a click opens it. */
+	a.file-chip {
+		position: relative;
+		display: inline-block;
+		height: 1.36em;
+		margin: 0 0.14em;
+		padding: 0 0.6em 0 0.18em;
+		overflow: hidden;
+		border-radius: 9999px;
+		background-color: color-mix(in srgb, rgb(var(--muted)) 16%, var(--glass));
+		background-image: var(--glass-sheen);
+		box-shadow:
+			inset 0 1px 0 var(--glass-rim),
+			inset 0 -1px 0 var(--glass-shade);
+		color: rgb(var(--muted));
+		font-style: normal;
+		font-weight: 400;
+		line-height: 1.36em;
+		text-decoration: none;
+		white-space: nowrap;
+		vertical-align: -0.32em;
+		-webkit-touch-callout: none;
+		-webkit-user-select: none;
+		user-select: none;
+		-webkit-tap-highlight-color: transparent;
+	}
+
+	/* The accent over the whole pill, while it is pointed at or its preview shows. */
+	a.file-chip::before {
+		content: "";
+		position: absolute;
+		inset: 0;
+		border-radius: inherit;
+		background-color: rgb(var(--accent));
+		opacity: 0;
+		pointer-events: none;
+		transition: opacity var(--fast) var(--ease);
+	}
+
+	a.file-chip[data-previewed]::before {
+		opacity: 0.12;
+	}
+
+	@media (hover: hover) {
+		a.file-chip:hover::before {
+			opacity: 0.12;
+		}
+	}
+
+	a.file-chip:focus-visible {
+		outline: none;
+		box-shadow: 0 0 0 2px rgb(var(--accent) / 0.55);
+	}
+
+	.file-chip-face {
+		position: relative;
+		display: inline-block;
+		width: 1em;
+		height: 1em;
+		margin: 0.18em 0.32em 0 0;
+		overflow: hidden;
+		border-radius: 50%;
+		vertical-align: top;
+	}
+
+	.message-body .file-chip-face img,
+	.file-chip-face img {
+		display: block;
+		width: 100%;
+		max-width: none;
+		height: 100%;
+		border-radius: 0;
+		object-fit: cover;
+	}
+
+	.file-chip-face .icon {
+		display: block;
+		width: 100%;
+		height: 100%;
+	}
+
+	/* Its type (PNG, PDF…), drawn rather than written: copying the text does not take it. */
+	.file-chip-type {
+		display: inline-block;
+		font-size: 0.75em;
+		font-weight: 600;
+		letter-spacing: 0.02em;
+		line-height: 1.81;
+		white-space: nowrap;
+		vertical-align: top;
+	}
+
+	.file-chip-type::before {
+		content: attr(data-type);
+	}
+
+	/* A file's preview over its chip (under it, without room above): its name and size, then the picture or a card
+	   with its icon and type. Shown by a tap, it is a button that opens the file. */
+	.file-preview {
+		position: fixed;
+		z-index: 70;
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-1-2);
+		width: max-content;
+		min-width: 136px;
+		max-width: min(288px, calc(100vw - var(--space-2)));
+		padding: var(--space-1-2);
+		border-radius: min(var(--radius), 20px);
+		pointer-events: none;
+		transform-origin: bottom center;
+		animation: spawn var(--spawn) var(--ease) both;
+	}
+
+	.file-preview[hidden] {
+		display: none;
+	}
+
+	.file-preview[data-tapped] {
+		cursor: pointer;
+		pointer-events: auto;
+	}
+
+	.file-preview-name {
+		padding: 0 var(--space-1-2);
+		color: rgb(var(--text));
+		font-size: 0.8125rem;
+		font-weight: 500;
+		line-height: 1.4;
+		overflow-wrap: anywhere;
+	}
+
+	.file-preview-size {
+		margin-left: 0.5em;
+		color: rgb(var(--faint));
+		font-weight: 400;
+		white-space: nowrap;
+	}
+
+	.file-preview-picture,
+	.file-preview-card {
+		border-radius: calc(min(var(--radius), 20px) - var(--space-1-2));
+	}
+
+	.file-preview-picture {
+		display: block;
+		max-width: 100%;
+		max-height: 200px;
+		margin: 0 auto;
+		object-fit: contain;
+	}
+
+	.file-preview-card {
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		justify-content: center;
+		gap: var(--space-1-2);
+		min-height: 112px;
+		padding: var(--space);
+		background-color: var(--hover);
+		color: rgb(var(--muted));
+	}
+
+	.file-preview-card .icon {
+		width: 40px;
+		height: 40px;
+	}
+
+	.file-preview-type {
+		color: rgb(var(--text));
+		font-size: 0.8125rem;
+		font-weight: 600;
+		letter-spacing: 0.04em;
+	}
+
+	/* Editing a message: the keys that save and cancel are said only where there is a keyboard to press them. */
+	@media (pointer: coarse) {
+		.edit-keys {
+			display: none;
+		}
+	}
+
 	.message-body :not(pre) > code,
 	.note-body :not(pre) > code {
 		padding: var(--space-1-5) var(--space-1-2);
