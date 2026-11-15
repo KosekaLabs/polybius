@@ -53,6 +53,25 @@ pub fn avatar(store: Store, user_id: Id, size: &'static str) -> View {
     }
 }
 
+/// The workspace's icon: the picture the admin set, else Polybius's own on a disc of glass. `size` gives its classes
+/// (`h-9 w-9`), `mark` the size of Polybius's own inside it.
+pub fn workspace_icon(store: Store, size: &'static str, mark: &'static str) -> View {
+    let version = create_selector(move || store.space.with(|s| s.icon));
+    view! {
+        (match version.get() {
+            Some(version) => {
+                let src = format!("/api/space/icon?v={version}");
+                view! { img(class=format!("flex-none rounded-full object-cover {size}"), src=src, alt="", draggable="false") }
+            }
+            None => view! {
+                span(class=format!("grid flex-none place-items-center rounded-full glass-chip {size}")) {
+                    img(src="/icons/icon.svg", alt="", class=mark)
+                }
+            },
+        })
+    }
+}
+
 /// A channel's icon in a soft circle of the accent (a hash when it has none).
 pub fn channel_badge(icon_name: Option<String>, size: &'static str, icon_size: &'static str) -> View {
     let glyph = icon(icon_name.unwrap_or_else(|| "linear/hashtag".into()), icon_size);
