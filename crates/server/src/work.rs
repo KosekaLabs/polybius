@@ -1595,7 +1595,7 @@ pub async fn work(
     crate::instructions::offer(state, channel, job.place().1, &asker, me).await;
     match answer {
         Ok(answer) if !answer.is_empty() => Ok(Done { sent_here, ..Done::new(answer, changes) }),
-        Ok(_) => Ok(Done { sent_here, ..Done::new("Done.".into(), changes) }),
+        Ok(_) => Ok(Done { sent_here, ..Done::new(String::new(), changes) }),
         Err(_) if let Some((who, step)) = stopped => {
             let last = if step.is_empty() { String::new() } else { format!(" Last step: {step}.") };
             Ok(Done::new(format!("{who} stopped me before I finished.{last}"), changes))
