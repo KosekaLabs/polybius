@@ -49,67 +49,384 @@ fn speed_text(speed: f64) -> String {
     if (speed - speed.round()).abs() < f64::EPSILON { format!("{speed:.0}×") } else { format!("{speed}×") }
 }
 
-/// A message's attachments, as the conversation shows them.
-pub fn attachments_view(store: Store, message: &Message, current: ReadSignal<Option<Message>>) -> View {
+/// The picture formats by type, and the names some extensions go by (as the message box says them).
+const FORMATS: &[(&str, &str)] = &[
+    ("image/png", "PNG"),
+    ("image/jpeg", "JPEG"),
+    ("image/gif", "GIF"),
+    ("image/webp", "WEBP"),
+    ("image/avif", "AVIF"),
+    ("image/svg+xml", "SVG"),
+    ("application/pdf", "PDF"),
+];
+const EXTENSIONS: &[(&str, &str)] = &[("jpg", "JPEG"), ("jpeg", "JPEG"), ("tif", "TIFF"), ("htm", "HTML")];
+
+/// The extension of a file's name, in lower case ("" if it has none, or a long one).
+fn extension_of(name: &str) -> String {
+    match name.rsplit_once('.') {
+        Some((_, ext)) if (1..=8).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric()) => {
+            ext.to_ascii_lowercase()
+        }
+        _ => String::new(),
+    }
+}
+
+fn is_picture(attachment: &Attachment) -> bool {
+    attachment.kind == AttachmentKind::Image || attachment.mime.to_ascii_lowercase().starts_with("image/")
+}
+
+/// What a file's chip says of it: its type, short (a picture's format, else the extension of its name), as the message
+/// box says it (`prompt.js`).
+pub fn type_label(attachment: &Attachment) -> String {
+    let mime = attachment.mime.to_ascii_lowercase();
+    let mime = mime.split(';').next().unwrap_or_default().trim();
+    if let Some((_, label)) = FORMATS.iter().find(|(m, _)| *m == mime) {
+        return (*label).to_owned();
+    }
+    let extension = extension_of(&attachment.name);
+    if !extension.is_empty() && extension.len() <= 5 {
+        return EXTENSIONS
+            .iter()
+            .find(|(e, _)| *e == extension)
+            .map_or_else(|| extension.to_ascii_uppercase(), |(_, label)| (*label).to_owned());
+    }
+    if is_picture(attachment) { "Image" } else { "File" }.to_owned()
+}
+
+/// The icon a file's chip shows when it has no miniature, by its type (as the message box chooses it).
+pub fn icon_name(attachment: &Attachment) -> &'static str {
+    let mime = attachment.mime.to_ascii_lowercase();
+    let extension = extension_of(&attachment.name);
+    let either = |types: &[&str], extensions: &[&str]| {
+        types.iter().any(|t| mime.contains(t)) || extensions.contains(&extension.as_str())
+    };
+    if is_picture(attachment) {
+        "gallery"
+    } else if either(&["audio/"], &["mp3", "wav", "ogg", "oga", "opus", "m4a", "flac", "aac"]) {
+        "file-audio"
+    } else if either(&["video/"], &["mp4", "mov", "webm", "mkv", "avi", "m4v"]) {
+        "file-video-camera"
+    } else if either(
+        &["zip", "compressed", "x-tar", "x-7z", "x-rar", "gzip"],
+        &["zip", "tar", "gz", "tgz", "7z", "rar", "xz", "bz2", "zst"],
+    ) {
+        "file-zip"
+    } else if either(&["spreadsheet", "ms-excel", "csv"], &["csv", "tsv", "xls", "xlsx", "ods", "numbers"]) {
+        "file-spreadsheet"
+    } else if either(
+        &["json", "javascript", "typescript", "xml", "x-sh", "wasm"],
+        &[
+            "json", "js", "mjs", "ts", "rs", "py", "go", "c", "h", "cpp", "java", "sh", "html", "css", "xml", "toml", "yaml",
+            "yml", "wasm", "sql",
+        ],
+    ) {
+        "file-code"
+    } else if either(
+        &["text/", "pdf", "document", "msword", "rtf", "opendocument"],
+        &["pdf", "txt", "md", "doc", "docx", "odt", "rtf", "pages"],
+    ) {
+        "file-text"
+    } else {
+        "file"
+    }
+}
+
+/// A file as a chip, the way the message box shows it: its miniature (a picture's) or its icon, then its type. It
+/// opens the file (a picture in a tab of its own, another file downloads); its name and size show in its preview, on a
+/// hover or a tap (`listen_for_chips`). The text around it flows as it would around a word.
+pub fn chip_html(attachment: &Attachment) -> String {
+    use crate::markdown::escape;
+    let url = file_url(attachment);
+    let name = escape(&attachment.name);
+    let picture = is_picture(attachment);
+    let face = if picture {
+        format!(r#"<img src="{url}" alt="" loading="lazy" draggable="false">"#)
+    } else {
+        format!(r#"<span class="icon" style="--i:url({})"></span>"#, crate::ui::icon_url(icon_name(attachment)))
+    };
+    let download = if picture { String::new() } else { format!(r#" download="{name}""#) };
+    let target = if picture { r#" target="_blank" rel="noopener""# } else { "" };
+    let label = type_label(attachment);
+    format!(
+        r#"<a class="file-chip" href="{url}"{target}{download} data-file="{id}" data-name="{name}" data-size="{size}" data-type="{label}" data-icon="{icon}"{image} aria-label="{name}"><span class="file-chip-face" aria-hidden="true">{face}</span><span class="file-chip-type" data-type="{label}" aria-hidden="true"></span></a>"#,
+        id = attachment.id,
+        size = escape(&size_text(attachment.size)),
+        label = escape(&label),
+        icon = icon_name(attachment),
+        image = if picture { r#" data-image="""# } else { "" },
+    )
+}
+
+/// Files as chips side by side, wrapping like words.
+pub fn chips_html(files: &[Attachment]) -> String {
+    files.iter().map(chip_html).collect::<Vec<_>>().join(" ")
+}
+
+/// Files shown after a text (those not placed in it), as chips on a line of their own that wraps like text.
+pub fn chips_view(files: &[Attachment]) -> View {
+    if files.is_empty() {
+        return view! {};
+    }
+    let html = chips_html(files);
+    view! { div(class="msg-files text-[15px] leading-relaxed", dangerously_set_inner_html=html) }
+}
+
+thread_local! {
+    /// The preview of a file's chip: its element (made once, on the page's body), and the chip it shows.
+    static PREVIEW: RefCell<(Option<web_sys::HtmlElement>, Option<web_sys::Element>)> = const { RefCell::new((None, None)) };
+    /// Which wait for a preview is the current one (a mouse resting on a chip): an older one shows nothing.
+    static PREVIEW_WAIT: Cell<u32> = const { Cell::new(0) };
+    /// What the last press was made with (`mouse`, `touch`, `pen`).
+    static LAST_POINTER: RefCell<String> = RefCell::new("mouse".to_owned());
+}
+
+/// How long a mouse rests on a chip before its preview shows, in milliseconds (as in the message box).
+const HOVER_MS: u32 = 300;
+
+/// The chip of a file an event happened on, if it did on one.
+fn chip_at(target: Option<web_sys::EventTarget>) -> Option<web_sys::Element> {
+    target?.dyn_into::<web_sys::Element>().ok()?.closest("a.file-chip").ok().flatten()
+}
+
+/// Whether an event happened in the preview.
+fn in_preview(target: Option<web_sys::EventTarget>) -> bool {
+    let Some(node) = target.and_then(|t| t.dyn_into::<web_sys::Node>().ok()) else { return false };
+    PREVIEW.with_borrow(|(element, _)| element.as_ref().is_some_and(|e| e.contains(Some(&node))))
+}
+
+fn shown_chip() -> Option<web_sys::Element> {
+    PREVIEW.with_borrow(|(_, chip)| chip.clone())
+}
+
+fn is_shown(chip: &web_sys::Element) -> bool {
+    shown_chip().is_some_and(|shown| js_sys::Object::is(&shown, chip))
+}
+
+/// Shows a chip's preview over it (under it, without the room above): the file's name and size, then the picture or a
+/// card with the file's icon and type. Shown by a tap, a tap on it opens the file.
+fn show_preview(chip: &web_sys::Element, tapped: bool) {
+    use crate::markdown::escape;
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
+    let Some(body) = document.body() else { return };
+    let element = match PREVIEW.with_borrow(|(element, _)| element.clone()) {
+        Some(element) => element,
+        None => {
+            let Some(made) = document.create_element("div").ok().and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok()) else {
+                return;
+            };
+            made.set_class_name("file-preview glass");
+            let _ = made.set_attribute("role", "tooltip");
+            made.set_hidden(true);
+            let _ = body.append_child(&made);
+            PREVIEW.with_borrow_mut(|(element, _)| *element = Some(made.clone()));
+            made
+        }
+    };
+    hide_preview();
+    let read = |name: &str| escape(&chip.get_attribute(name).unwrap_or_default());
+    let size = read("data-size");
+    let size = if size.is_empty() { String::new() } else { format!(r#"<span class="file-preview-size">{size}</span>"#) };
+    let shown = if chip.has_attribute("data-image") {
+        format!(r#"<img class="file-preview-picture" src="{}" alt="" draggable="false">"#, read("href"))
+    } else {
+        format!(
+            r#"<div class="file-preview-card"><span class="icon" style="--i:url({})"></span><span class="file-preview-type">{}</span></div>"#,
+            escape(&crate::ui::icon_url(&chip.get_attribute("data-icon").unwrap_or_else(|| "file".to_owned()))),
+            read("data-type"),
+        )
+    };
+    element.set_inner_html(&format!(r#"<div class="file-preview-name"><span>{}</span>{size}</div>{shown}"#, read("data-name")));
+    if tapped {
+        let _ = element.set_attribute("data-tapped", "");
+        let _ = element.set_attribute("aria-label", "Open the file");
+    } else {
+        let _ = element.remove_attribute("data-tapped");
+        let _ = element.remove_attribute("aria-label");
+    }
+    element.set_hidden(false);
+    let _ = chip.set_attribute("data-previewed", "");
+    PREVIEW.with_borrow_mut(|(_, shown)| *shown = Some(chip.clone()));
+    place_preview();
+    // A picture moves the preview once it is in.
+    if let Ok(Some(picture)) = element.query_selector("img") {
+        let placed = Closure::once_into_js(place_preview);
+        let _ = picture.add_event_listener_with_callback("load", placed.unchecked_ref());
+    }
+}
+
+/// Puts the preview over its chip, centred on it as far as the window allows.
+fn place_preview() {
+    let Some(window) = web_sys::window() else { return };
+    let (Some(element), Some(chip)) = PREVIEW.with_borrow(|(e, c)| (e.clone(), c.clone())) else { return };
+    if element.hidden() {
+        return;
+    }
+    let margin = 10.0;
+    let gap = 5.0;
+    let rect = chip.get_bounding_client_rect();
+    let width = f64::from(element.offset_width());
+    let height = f64::from(element.offset_height());
+    let room_x = window.inner_width().ok().and_then(|w| w.as_f64()).unwrap_or(0.0);
+    let left = (rect.left() + rect.width() / 2.0 - width / 2.0).min(room_x - width - margin).max(margin);
+    let above = rect.top() - height - gap;
+    let top = if above >= margin { above } else { rect.bottom() + gap };
+    let _ = element.style().set_property("left", &format!("{left:.0}px"));
+    let _ = element.style().set_property("top", &format!("{top:.0}px"));
+}
+
+fn hide_preview() {
+    PREVIEW_WAIT.set(PREVIEW_WAIT.get().wrapping_add(1));
+    let (element, chip) = PREVIEW.with_borrow_mut(|(element, chip)| (element.clone(), chip.take()));
+    if let Some(chip) = chip {
+        let _ = chip.remove_attribute("data-previewed");
+    }
+    if let Some(element) = element.filter(|e| !e.hidden()) {
+        element.set_hidden(true);
+        element.set_inner_html("");
+    }
+}
+
+/// Opens a chip's file as a click on it would: a picture in a tab of its own, another file downloaded.
+fn open_chip(chip: &web_sys::Element) {
+    let Some(window) = web_sys::window() else { return };
+    let href = chip.get_attribute("href").unwrap_or_default();
+    if href.is_empty() {
+        return;
+    }
+    if chip.has_attribute("data-image") {
+        let _ = window.open_with_url_and_target_and_features(&href, "_blank", "noopener");
+        return;
+    }
+    let Some(document) = window.document() else { return };
+    let Some(link) = document.create_element("a").ok().and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok()) else {
+        return;
+    };
+    let _ = link.set_attribute("href", &href);
+    let _ = link.set_attribute("download", &chip.get_attribute("data-name").unwrap_or_default());
+    link.click();
+}
+
+/// The previews of the files' chips in messages and live drafts, for the whole page: a mouse resting on a chip shows
+/// its preview, and a click opens the file; on a touch screen a tap shows the preview (a tap on it opens the file,
+/// elsewhere hides it). One set of listeners for the page's life.
+pub fn listen_for_chips() {
+    let Some(window) = web_sys::window() else { return };
+    let Some(document) = window.document() else { return };
+    let on_press = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(|e: web_sys::PointerEvent| {
+        LAST_POINTER.with_borrow_mut(|p| *p = e.pointer_type());
+        let on_shown = chip_at(e.target()).is_some_and(|chip| is_shown(&chip));
+        if !on_shown && !in_preview(e.target()) {
+            hide_preview();
+        }
+    });
+    let _ = document.add_event_listener_with_callback_and_bool("pointerdown", on_press.as_ref().unchecked_ref(), true);
+    on_press.forget(); // lives as long as the page
+    // (After the conversation's own: a press that held a message, or a tap that closed its actions, comes no further.)
+    let on_click = Closure::<dyn FnMut(web_sys::MouseEvent)>::new(|e: web_sys::MouseEvent| {
+        if e.default_prevented() {
+            return;
+        }
+        if in_preview(e.target()) {
+            if let Some(chip) = shown_chip() {
+                e.prevent_default();
+                hide_preview();
+                open_chip(&chip);
+            }
+            return;
+        }
+        let Some(chip) = chip_at(e.target()) else { return };
+        // A click with a mouse, or from the keyboard, opens the file as a link does.
+        let mouse = LAST_POINTER.with_borrow(|p| p == "mouse");
+        if mouse || e.detail() == 0 {
+            hide_preview();
+            return;
+        }
+        e.prevent_default();
+        if is_shown(&chip) {
+            hide_preview();
+        } else {
+            show_preview(&chip, true);
+        }
+    });
+    let _ = document.add_event_listener_with_callback("click", on_click.as_ref().unchecked_ref());
+    on_click.forget(); // lives as long as the page
+    let on_over = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(|e: web_sys::PointerEvent| {
+        if e.pointer_type() != "mouse" || e.buttons() != 0 {
+            return;
+        }
+        let Some(chip) = chip_at(e.target()) else { return };
+        if is_shown(&chip) {
+            return;
+        }
+        let wait = PREVIEW_WAIT.get().wrapping_add(1);
+        PREVIEW_WAIT.set(wait);
+        gloo_timers::callback::Timeout::new(HOVER_MS, move || {
+            if PREVIEW_WAIT.get() == wait && chip.is_connected() {
+                show_preview(&chip, false);
+            }
+        })
+        .forget();
+    });
+    let _ = document.add_event_listener_with_callback("pointerover", on_over.as_ref().unchecked_ref());
+    on_over.forget(); // lives as long as the page
+    let on_out = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(|e: web_sys::PointerEvent| {
+        if e.pointer_type() != "mouse" {
+            return;
+        }
+        let Some(chip) = chip_at(e.target()) else { return };
+        let into = e.related_target().and_then(|t| t.dyn_into::<web_sys::Node>().ok());
+        if into.is_some_and(|node| chip.contains(Some(&node))) {
+            return;
+        }
+        PREVIEW_WAIT.set(PREVIEW_WAIT.get().wrapping_add(1));
+        if is_shown(&chip) {
+            hide_preview();
+        }
+    });
+    let _ = document.add_event_listener_with_callback("pointerout", on_out.as_ref().unchecked_ref());
+    on_out.forget(); // lives as long as the page
+    // What moves the chip away hides its preview: a scroll anywhere, the window resized, Escape.
+    let on_away = Closure::<dyn FnMut(web_sys::Event)>::new(|e: web_sys::Event| {
+        let escape = e.dyn_ref::<web_sys::KeyboardEvent>().is_some_and(|k| k.key() == "Escape");
+        if e.type_() != "keydown" || escape {
+            hide_preview();
+        }
+    });
+    let _ = document.add_event_listener_with_callback_and_bool("scroll", on_away.as_ref().unchecked_ref(), true);
+    let _ = document.add_event_listener_with_callback("keydown", on_away.as_ref().unchecked_ref());
+    let _ = window.add_event_listener_with_callback("resize", on_away.as_ref().unchecked_ref());
+    on_away.forget(); // lives as long as the page
+}
+
+/// What a message carries besides what its text shows: the files it did not place in its text (all of them, for a
+/// message from before files had places, or from a tool that places none), as chips after it, then its voice messages.
+/// `placed` says which files its text shows, as it is now.
+pub fn attachments_view(
+    store: Store,
+    message: &Message,
+    current: ReadSignal<Option<Message>>,
+    placed: ReadSignal<Vec<Id>>,
+) -> View {
     if message.attachments.is_empty() {
         return view! {};
     }
     let sender_or_admin = store.me.with_untracked(|me| me.as_ref().is_some_and(|u| u.id == message.author_id || u.is_admin));
     let place = (message.channel_id, message.author_id);
-    let items = message
+    let files: Vec<Attachment> = message.attachments.iter().filter(|a| a.kind != AttachmentKind::Voice).cloned().collect();
+    let left = create_selector(move || {
+        placed.with(|placed| files.iter().filter(|a| !placed.contains(&a.id)).cloned().collect::<Vec<_>>())
+    });
+    let voices = message
         .attachments
         .iter()
+        .filter(|a| a.kind == AttachmentKind::Voice)
         .cloned()
-        .map(|attachment| match attachment.kind {
-            AttachmentKind::Image => picture(&attachment),
-            AttachmentKind::File => file_chip(&attachment),
-            AttachmentKind::Voice => voice_player(store, attachment, place, sender_or_admin, current),
-        })
+        .map(|attachment| voice_player(store, attachment, place, sender_or_admin, current))
         .collect::<Vec<_>>();
-    view! { (items) }
-}
-
-/// A picture sent with a message, opening in a tab of its own.
-fn picture(attachment: &Attachment) -> View {
-    let url = file_url(attachment);
-    let href = url.clone();
-    let name = attachment.name.clone();
     view! {
-        a(href=href, target="_blank", rel="noopener", class="block w-fit") {
-            img(src=url, alt=name, loading="lazy", class="max-h-72 max-w-full rounded shadow-[var(--glass-lift)]")
-        }
+        (chips_view(&left.get_clone()))
+        (voices)
     }
-}
-
-/// A file sent with a message: a chip with its name and size, which downloads it.
-fn file_chip(attachment: &Attachment) -> View {
-    let url = file_url(attachment);
-    let name = attachment.name.clone();
-    let download = name.clone();
-    let size = size_text(attachment.size);
-    view! {
-        a(href=url, download=download, class="glass-chip flex w-fit max-w-full items-center gap-1 rounded-full py-1/2 pr-2 pl-1/2 transition-transform hover:-translate-y-px") {
-            span(class="channel-badge h-8 w-8") { (crate::ui::icon("document-text", "h-4 w-4")) }
-            span(class="truncate text-sm text-text") { (name) }
-            span(class="shrink-0 text-xs text-faint") { (size) }
-        }
-    }
-}
-
-/// The files of someone's draft, as they will show once it is sent (a draft holds pictures and files; a voice message
-/// is sent as it is recorded).
-pub fn draft_files(files: Vec<Attachment>) -> View {
-    if files.is_empty() {
-        return view! {};
-    }
-    let items = files
-        .iter()
-        .map(|attachment| match attachment.kind {
-            AttachmentKind::Image => picture(attachment),
-            AttachmentKind::File | AttachmentKind::Voice => file_chip(attachment),
-        })
-        .collect::<Vec<_>>();
-    view! { (items) }
 }
 
 /// A voice message: play and pause, a bar whose knob one drags to seek, the speed (1× to 3×), and the transcript. It

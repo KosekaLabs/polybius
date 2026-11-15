@@ -268,6 +268,7 @@ pub fn App() -> View {
     provide_context(crate::player::Player::new(store));
     crate::terminal::listen_for_code_buttons(store, terminals);
     crate::chat::listen_for_held(store);
+    crate::attachments::listen_for_chips();
     crate::notes::listen_for_note_links(store);
     crate::notify::listen_for_taps(store);
     store.start();

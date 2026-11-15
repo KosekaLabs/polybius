@@ -25,8 +25,6 @@ use crate::{
     ui::avatar,
 };
 
-/// Where each file sits in a draft's text.
-const OBJECT: char = '\u{FFFC}';
 /// The shortest time between two updates of one draft.
 const PACE_MS: f64 = 250.0;
 
@@ -335,9 +333,12 @@ fn restore(
     });
 }
 
-/// A draft's text as it will read once sent: without the characters where its files sit.
-pub fn readable(body: &str) -> String {
-    body.chars().filter(|c| *c != OBJECT).collect::<String>().trim().to_owned()
+/// A draft's text as it will read once sent: each file it holds (`files`, in the order of their places) marked where it
+/// sits (`marks`), a voice message left out (it is sent as the message's voice).
+pub fn readable(body: &str, files: &[Attachment]) -> String {
+    let ids: Vec<Option<Id>> =
+        files.iter().map(|a| (a.kind != polybius_protocol::AttachmentKind::Voice).then_some(a.id)).collect();
+    polybius_protocol::marks::marks_from_places(body, &ids).trim().to_owned()
 }
 
 /// The others' drafts in a place, by when they began (their writers, in that order).
@@ -356,15 +357,22 @@ fn bubble(store: Store, channel_id: Id, thread_root: Option<Id>, user_id: Id) ->
             all.iter().find(|d| d.user_id == user_id && d.channel_id == channel_id && d.thread_root == thread_root).cloned()
         })
     });
-    let html = create_selector(move || {
-        let body = current.with(|d| d.as_ref().map(|d| readable(&d.body)).unwrap_or_default());
-        if body.is_empty() {
-            return String::new();
-        }
-        let usernames: Vec<String> = store.users.with_untracked(|us| us.iter().map(|u| u.username.clone()).collect());
-        crate::markdown::render(&body, &usernames, None)
+    // Its text, each file in it as a chip where it sits, and the files it does not show there (a voice message kept in
+    // it) after it.
+    let shown = create_selector(move || {
+        current.with(|d| {
+            let Some(d) = d.as_ref() else { return (String::new(), Vec::new()) };
+            let body = readable(&d.body, &d.attachments);
+            let (html, placed) = if body.is_empty() {
+                (String::new(), Vec::new())
+            } else {
+                let usernames: Vec<String> = store.users.with_untracked(|us| us.iter().map(|u| u.username.clone()).collect());
+                crate::markdown::render_message(&body, &usernames, &d.attachments)
+            };
+            let left: Vec<Attachment> = d.attachments.iter().filter(|a| !placed.contains(&a.id)).cloned().collect();
+            (html, left)
+        })
     });
-    let files = create_selector(move || current.with(|d| d.as_ref().map(|d| d.attachments.clone()).unwrap_or_default()));
     let recording = create_selector(move || current.with(|d| d.as_ref().is_some_and(|d| d.recording)));
     let name = create_selector(move || store.user(user_id).map_or_else(|| "Someone".to_owned(), |u| u.display_name));
     let picture = avatar(store, user_id, "h-9 w-9 text-xs");
@@ -385,13 +393,13 @@ fn bubble(store: Store, channel_id: Id, thread_root: Option<Id>, user_id: Id) ->
                     })
                 }
                 div(class="msg-blocks") {
-                    (match html.get_clone() {
+                    (match shown.with(|(html, _)| html.clone()) {
                         text if text.is_empty() => view! {},
                         text => view! {
                             div(class="message-body break-words text-[15px] leading-relaxed text-text", dangerously_set_inner_html=text)
                         },
                     })
-                    (crate::attachments::draft_files(files.get_clone()))
+                    (shown.with(|(_, left)| crate::attachments::chips_view(left)))
                 }
             }
         }
@@ -513,7 +521,18 @@ mod tests {
 
     #[test]
     fn text_as_it_will_read() {
-        assert_eq!(readable(" Look \u{FFFC} here \u{FFFC}\n"), "Look  here");
-        assert_eq!(readable("\u{FFFC}"), "");
+        use polybius_protocol::{AttachmentKind, marks::mark};
+        let file = |id: Id, kind: AttachmentKind| Attachment {
+            id,
+            name: format!("{id}"),
+            mime: String::new(),
+            size: 1,
+            kind,
+            duration_ms: None,
+            transcript: None,
+        };
+        let files = [file(4, AttachmentKind::Image), file(5, AttachmentKind::Voice)];
+        assert_eq!(readable(" Look \u{FFFC} here \u{FFFC}\n", &files), format!("Look {} here", mark(4)));
+        assert_eq!(readable("\u{FFFC}", &[]), "");
     }
 }

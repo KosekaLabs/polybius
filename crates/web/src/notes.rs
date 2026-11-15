@@ -29,6 +29,10 @@ pub fn follow_link(e: web_sys::MouseEvent) {
     else {
         return;
     };
+    // A file's chip in a message opens its file itself, or shows its preview (`attachments::listen_for_chips`).
+    if anchor.class_list().contains("file-chip") {
+        return;
+    }
     let href = anchor.get_attribute("href").unwrap_or_default();
     let Some(window) = web_sys::window() else { return };
     e.prevent_default();
