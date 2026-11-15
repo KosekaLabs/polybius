@@ -231,6 +231,9 @@ fn message_view(store: Store, initial: Message, with_header: bool, in_thread: bo
     // A push is said by a card, and is not edited.
     let push = initial.push.as_ref().map(|push| crate::code::push_card(store, push));
     let editable = mine && push.is_none() && initial.pull.is_none();
+    // What a message says is copied as it was written (its Markdown); a card's text is not what it shows.
+    let copyable = push.is_none() && initial.pull.is_none() && initial.permission.is_none();
+    let copied = create_signal(false);
     let is_admin = store.me.with_untracked(|me| me.as_ref().is_some_and(|u| u.is_admin));
     // A push is the channel's record of its code: only an admin removes it.
     // A pull request's card holds its discussion: it is closed, never deleted.
@@ -268,6 +271,26 @@ fn message_view(store: Store, initial: Message, with_header: bool, in_thread: bo
                 }
             });
         }
+    };
+    // Copies the message's text in one click, and says so by a check in place of its icon for a moment.
+    let copy = move |_| {
+        let body = text.with_untracked(|t| t.as_ref().map(|t| t.0.clone()).unwrap_or_default());
+        crate::code::copy_then(body, move |done| {
+            if !done {
+                store.notice.set(Some("This browser would not copy it: select it and copy it instead.".into()));
+                return;
+            }
+            if !copied.is_alive() {
+                return;
+            }
+            copied.set(true);
+            spawn_local(async move {
+                gloo_timers::future::TimeoutFuture::new(1_500).await;
+                if copied.is_alive() {
+                    copied.set(false);
+                }
+            });
+        });
     };
     let on_edit_key = move |e: web_sys::KeyboardEvent| {
         if e.key() == "Enter" && !e.shift_key() && !e.is_composing() {
@@ -386,6 +409,16 @@ fn message_view(store: Store, initial: Message, with_header: bool, in_thread: bo
                             (icon("reply", "h-4 w-4"))
                         }
                     }
+                })
+                (if copyable && text.with(|t| t.as_ref().is_some_and(|t| !t.0.trim().is_empty())) {
+                    let said = move || if copied.get() { "Copied" } else { "Copy" };
+                    view! {
+                        button(r#type="button", class="btn btn-icon btn-small", aria-label=said, title=said, on:click=copy) {
+                            (if copied.get() { icon("check-circle", "h-4 w-4") } else { icon("copy", "h-4 w-4") })
+                        }
+                    }
+                } else {
+                    view! {}
                 })
                 (if editable {
                     view! {
