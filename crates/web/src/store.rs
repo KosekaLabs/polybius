@@ -814,6 +814,8 @@ impl Store {
             Event::DraftEnded { user_id, channel_id, thread_root, .. } => self.shared_drafts.update(|all| {
                 all.retain(|d| (d.user_id, d.channel_id, d.thread_root) != (user_id, channel_id, thread_root));
             }),
+            // (How far each party has read is not shown yet.)
+            Event::Read(_) => {}
         }
     }
 }
