@@ -30,10 +30,6 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 const SESSION_DAYS: i64 = 30;
 /// An invite is valid for seven days.
 const INVITE_DAYS: i64 = 7;
-/// The channel the first account creates, which every new account joins (the setting `home_channel` keeps its id, so
-/// it may be renamed).
-const FIRST_CHANNEL: &str = "General";
-pub const HOME_CHANNEL: &str = "home_channel";
 
 /// A new random token (32 bytes, URL-safe base64).
 pub fn new_token() -> ApiResult<String> {
@@ -269,8 +265,8 @@ pub async fn sign_out(State(state): State<AppState>, jar: CookieJar) -> ApiResul
     Ok(jar.remove(Cookie::build(SESSION_COOKIE).path("/")))
 }
 
-/// `POST /api/users`: creates an account with an invite, and signs it in. The first account is the space's admin and
-/// creates its first channel; every account joins that channel, and gets a direct conversation with the agent.
+/// `POST /api/users`: creates an account with an invite, and signs it in. The first account is the space's admin. An
+/// account joins no channel (the admin adds people to channels), and gets a direct conversation with the agent.
 pub async fn sign_up(
     State(state): State<AppState>,
     jar: CookieJar,
@@ -294,110 +290,83 @@ pub async fn sign_up(
         };
         let password_hash = hash_password(form.password).await?;
         let invite_hash = token_hash(form.invite.trim());
-        let created = now();
-
-        let user = {
-            let conn = state.db.conn().await;
-            let mut rows = conn
-                .query(
-                    "SELECT 1 FROM invites WHERE token_hash = ?1 AND used_by IS NULL AND expires_at > ?2",
-                    (invite_hash.as_str(), created),
-                )
-                .await?;
-            if rows.next().await?.is_none() {
-                return Err(ApiError::Forbidden("This invite is not valid: it was used, or it expired.".into()));
-            }
-            drop(rows);
-            let mut rows = conn.query("SELECT 1 FROM users WHERE username = ?1", [username.as_str()]).await?;
-            if rows.next().await?.is_some() {
-                return Err(ApiError::Conflict(format!("The username {username} is taken.")));
-            }
-            drop(rows);
-            let mut rows = conn.query("SELECT COUNT(*) FROM users WHERE is_agent = 0", ()).await?;
-            let first = rows.next().await?.map(|r| r.get::<i64>(0)).transpose()?.unwrap_or(0) == 0;
-            drop(rows);
-
-            conn.execute("BEGIN", ()).await?;
-            let created_user = async {
-                conn.execute(
-                    "INSERT INTO users (username, display_name, password_hash, is_admin, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    (username.as_str(), display_name.as_str(), password_hash.as_str(), first, created),
-                )
-                .await?;
-                let id = conn.last_insert_rowid();
-                conn.execute("UPDATE invites SET used_by = ?1 WHERE token_hash = ?2", (id, invite_hash.as_str())).await?;
-                if first {
-                    // The admin exists: the invites the server printed at its starts are spent.
-                    conn.execute("DELETE FROM invites WHERE created_by IS NULL AND used_by IS NULL", ()).await?;
-                    conn.execute(
-                        "INSERT INTO channels (kind, name, display_name, topic, icon, created_by, created_at)
-                         VALUES ('channel', ?1, ?2, ?3, 'linear/chat-round-dots', ?4, ?5)",
-                        (crate::chat::slug_of(FIRST_CHANNEL), FIRST_CHANNEL, "Where the whole team talks.", id, created),
-                    )
-                    .await?;
-                    let channel = conn.last_insert_rowid();
-                    conn.execute(
-                        "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-                        (HOME_CHANNEL, channel.to_string()),
-                    )
-                    .await?;
-                }
-                conn.execute(
-                    "INSERT INTO members (channel_id, user_id, joined_at)
-                     SELECT CAST(value AS INTEGER), ?1, ?2 FROM settings
-                     WHERE key = ?3
-                       AND CAST(value AS INTEGER) IN (SELECT id FROM channels WHERE archived_at IS NULL)",
-                    (id, created, HOME_CHANNEL),
-                )
-                .await?;
-                Ok::<_, turso::Error>(id)
-            }
-            .await;
-            let id = match created_user {
-                Ok(id) => {
-                    conn.execute("COMMIT", ()).await?;
-                    id
-                }
-                Err(e) => {
-                    let _ = conn.execute("ROLLBACK", ()).await;
-                    return Err(e.into());
-                }
-            };
-            User {
-                id,
-                username,
-                display_name,
-                is_admin: first,
-                is_agent: false,
-                avatar: None,
-                may_update: first,
-                github_login: None,
-                github_id: None,
-                bio: String::new(),
-            }
-        };
-
+        let user = create_account(&state.db, &username, &display_name, &password_hash, &invite_hash).await?;
         let cookie = open_session(&state.db, user.id, state.secure_cookies).await?;
         state.live.send_all(Event::UserJoined(user.clone()));
-        if let Some(home) = crate::db::setting(&state.db, HOME_CHANNEL).await?.and_then(|v| v.parse().ok())
-            && let Some(channel) = crate::chat::channel_by_id(&state.db, home).await?.filter(|c| c.archived_at.is_none())
-        {
-            // The first channel, made with the first account, is a repository like every other.
-            let channel = if channel.repository.is_none() {
-                if let Err(e) = crate::repos::establish(&state, home).await {
-                    tracing::error!("The first channel has no repository: {e:?}");
-                }
-                crate::chat::channel_by_id(&state.db, home).await?.unwrap_or(channel)
-            } else {
-                channel
-            };
-            state.live.send(crate::chat::audience(&channel), Event::ChannelUpdated(channel));
-        }
         crate::agents::open_direct_with(&state, user.id).await;
         Ok((jar.add(cookie), Json(user)))
     })
     .await
+}
+
+/// Makes the account `username` with the invite whose token hashes to `invite_hash`, and spends the invite, in one
+/// transaction (the invite and the username are checked again, under the database's lock). The first account is the
+/// workspace's admin, and the invites the server printed at its starts are then spent. No account joins a channel by
+/// itself, the first one included: the admin makes the channels and adds people to them.
+async fn create_account(
+    db: &Db,
+    username: &str,
+    display_name: &str,
+    password_hash: &str,
+    invite_hash: &str,
+) -> ApiResult<User> {
+    let created = now();
+    let conn = db.conn().await;
+    let mut rows = conn
+        .query("SELECT 1 FROM invites WHERE token_hash = ?1 AND used_by IS NULL AND expires_at > ?2", (invite_hash, created))
+        .await?;
+    if rows.next().await?.is_none() {
+        return Err(ApiError::Forbidden("This invite is not valid: it was used, or it expired.".into()));
+    }
+    drop(rows);
+    let mut rows = conn.query("SELECT 1 FROM users WHERE username = ?1", [username]).await?;
+    if rows.next().await?.is_some() {
+        return Err(ApiError::Conflict(format!("The username {username} is taken.")));
+    }
+    drop(rows);
+    let mut rows = conn.query("SELECT COUNT(*) FROM users WHERE is_agent = 0", ()).await?;
+    let first = rows.next().await?.map(|r| r.get::<i64>(0)).transpose()?.unwrap_or(0) == 0;
+    drop(rows);
+
+    conn.execute("BEGIN", ()).await?;
+    let created_user = async {
+        conn.execute(
+            "INSERT INTO users (username, display_name, password_hash, is_admin, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            (username, display_name, password_hash, first, created),
+        )
+        .await?;
+        let id = conn.last_insert_rowid();
+        conn.execute("UPDATE invites SET used_by = ?1 WHERE token_hash = ?2", (id, invite_hash)).await?;
+        if first {
+            // The admin exists: the invites the server printed at its starts are spent.
+            conn.execute("DELETE FROM invites WHERE created_by IS NULL AND used_by IS NULL", ()).await?;
+        }
+        Ok::<_, turso::Error>(id)
+    }
+    .await;
+    let id = match created_user {
+        Ok(id) => {
+            conn.execute("COMMIT", ()).await?;
+            id
+        }
+        Err(e) => {
+            let _ = conn.execute("ROLLBACK", ()).await;
+            return Err(e.into());
+        }
+    };
+    Ok(User {
+        id,
+        username: username.to_owned(),
+        display_name: display_name.to_owned(),
+        is_admin: first,
+        is_agent: false,
+        avatar: None,
+        may_update: first,
+        github_login: None,
+        github_id: None,
+        bio: String::new(),
+    })
 }
 
 /// Whether an invite (by its token's hash) can still create an account.
@@ -575,6 +544,50 @@ mod tests {
         let admins: Vec<String> =
             all_users(&db).await.unwrap().into_iter().filter(|u| u.is_admin).map(|u| u.username).collect();
         assert_eq!(admins, ["ada"]);
+        drop(db);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// What a query counting rows answers.
+    async fn count(db: &Db, sql: &str) -> i64 {
+        let conn = db.conn().await;
+        let mut rows = conn.query(sql, ()).await.unwrap();
+        rows.next().await.unwrap().unwrap().get(0).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_new_account_joins_no_channel() {
+        let (db, folder) = database("no-channel").await;
+        // The first account is the admin's, with no channel made for it; the other invite the server printed is spent.
+        let printed = [create_invite(&db, None).await.unwrap(), create_invite(&db, None).await.unwrap()];
+        let ada = create_account(&db, "ada", "Ada", "!", &token_hash(&printed[0].token)).await.unwrap();
+        assert!(ada.is_admin && ada.may_update);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM channels").await, 0);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM members").await, 0);
+        let spent = create_account(&db, "bob", "Bob", "!", &token_hash(&printed[1].token)).await;
+        assert!(matches!(spent, Err(ApiError::Forbidden(_))));
+
+        // The admin makes a channel: someone invited then joins it only once the admin adds them.
+        db.conn()
+            .await
+            .execute_batch(
+                "INSERT INTO channels (kind, name, display_name, created_by, created_at)
+                 VALUES ('channel', 'design', 'Design', 1, 0);
+                 INSERT INTO members (channel_id, user_id, joined_at) VALUES (1, 1, 0);",
+            )
+            .await
+            .unwrap();
+        let invite = create_invite(&db, Some(ada.id)).await.unwrap();
+        let bo = create_account(&db, "bo", "Bo", "!", &token_hash(&invite.token)).await.unwrap();
+        assert!(!bo.is_admin && !bo.may_update);
+        assert_eq!(count(&db, &format!("SELECT COUNT(*) FROM members WHERE user_id = {}", bo.id)).await, 0);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM members").await, 1);
+        // An invite makes one account, and a username is one person's.
+        let again = create_account(&db, "cy", "Cy", "!", &token_hash(&invite.token)).await;
+        assert!(matches!(again, Err(ApiError::Forbidden(_))));
+        let other = create_invite(&db, Some(ada.id)).await.unwrap();
+        let taken = create_account(&db, "bo", "Bo", "!", &token_hash(&other.token)).await;
+        assert!(matches!(taken, Err(ApiError::Conflict(_))));
         drop(db);
         std::fs::remove_dir_all(&folder).unwrap();
     }

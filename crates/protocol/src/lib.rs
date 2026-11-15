@@ -460,13 +460,10 @@ pub struct ChangePassword {
     pub new: String,
 }
 
-/// The space everyone here belongs to: its name, its icon and its first channel.
+/// The space everyone here belongs to: its name, its icon and what the admin chose for it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Space {
     pub name: String,
-    /// The space's first channel, which every newcomer joins (changed by admins only).
-    #[serde(default)]
-    pub home_channel: Option<Id>,
     /// The version of the icon the admin set for the workspace (shown from `GET /api/space/icon?v={version}`), or none
     /// for Polybius's own.
     #[serde(default)]
