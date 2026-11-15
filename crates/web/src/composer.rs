@@ -913,7 +913,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
 
     view! {
         div(
-            class="composer-zone absolute inset-x-0 bottom-0 z-10 px-[var(--space)] pb-[calc(var(--space)+var(--safe-bottom))]",
+            class="composer-zone absolute inset-x-0 bottom-0 z-10 px-[var(--space)]",
             data-size-var="--composer-height",
         ) {
             div(class="mx-auto w-full max-w-[60rem]") {

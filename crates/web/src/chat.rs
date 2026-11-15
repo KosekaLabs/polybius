@@ -297,7 +297,7 @@ pub fn Sidebar() -> View {
         div(class="pane-blur upper", data-blur="to top", aria-hidden="true")
         div(class="pane-blur lower", data-blur="to bottom", aria-hidden="true")
         // Oneself: the element opens one's notes to self, and its gear, a target of its own, the settings.
-        div(class="pane-bar bottom px-1 pb-1", data-size-var="--bar-bottom") {
+        div(class="pane-bar bottom side-foot px-1", data-size-var="--bar-bottom") {
             div(class="side-entry") {
                 (crate::player::stop_over_picture(store, move || notes.get()))
                 button(
