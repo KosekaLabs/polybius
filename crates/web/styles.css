@@ -462,10 +462,16 @@
 		height: calc(var(--composer-height, 90px) + var(--space-3) - var(--space));
 	}
 
-	/* Inside a thread's pane the composer sits on the pane, above no home indicator. (Two classes: it beats the
-	   padding utility on the same element.) */
+	/* The composer: its box's buttons centred on the foot axis (themes.css), level with the centre of one's own
+	   picture at the sidebar's bottom, in a conversation and in a thread, on a phone too (its home indicator
+	   included, and with the keyboard up). The box grows upwards from there, its buttons staying on that line. A
+	   conversation reaches the window's bottom; a thread's pane stands a space above it, over the home indicator. */
+	.composer-zone {
+		padding-bottom: calc(var(--foot-axis) + var(--safe-bottom) - var(--prompt-line) / 2);
+	}
+
 	.thread-pane .composer-zone {
-		padding-bottom: var(--space);
+		padding-bottom: calc(var(--foot-axis) - var(--space) - var(--prompt-line) / 2);
 	}
 
 	/* The layers blur.js builds. A field holds stacked blur layers and a tint; a band is a field placed over the top or
@@ -867,7 +873,7 @@
 	/* An entry of the sidebar (a channel, a party, oneself): as tall as one's own element at its bottom, a picture or a
 	 * badge of the same size, the name on a first line and a quieter one under it. */
 	.side-row {
-		height: 3rem;
+		height: var(--entry-height);
 		padding-left: var(--space-1-2);
 	}
 
@@ -890,6 +896,12 @@
 
 	.side-row.has-action {
 		padding-right: calc(2.25rem + var(--space));
+	}
+
+	/* The sidebar's bottom bar: one's own element in it, its centre on the foot axis (themes.css), where the message
+	 * box's buttons are centred too. (The pane already stands a space above the window's bottom.) */
+	.side-foot {
+		padding-bottom: calc(var(--foot-axis) - var(--space) - var(--entry-height) / 2);
 	}
 
 	.side-action {

@@ -896,11 +896,14 @@
 
 /* ------------------------------------------------------------------------------------------------------------------
  * The bubble look (`look: "bubble"`): no glass, attach (or the recording) at the start, and at the end record, which
- * the send button replaces while there is something to send.
+ * the send button replaces while there is something to send. One line of text and 6px above and below it, unless the
+ * page gives the line's height (`--prompt-line`, to set the buttons, centred in it, in line with its own parts): the
+ * text sits centred in it either way.
  * ---------------------------------------------------------------------------------------------------------------- */
 
 .pbx[data-look="bubble"] {
-	--pbx-line: calc(1.5em + 12px);
+	--pbx-line: var(--prompt-line, calc(1.5em + 12px));
+	--pbx-pad: calc((var(--pbx-line) - 1.5em) / 2);
 	--pbx-scroll-edge: 6px;
 	--pbx-scroll-clear: 1px;
 	--pbx-start: calc(var(--pbx-inset) + var(--pbx-left, 32px) + var(--pbx-s));
@@ -913,11 +916,11 @@
 }
 
 .pbx[data-look="bubble"] .pbx-editor {
-	padding: 6px var(--pbx-end) 6px var(--pbx-start);
+	padding: var(--pbx-pad) var(--pbx-end) var(--pbx-pad) var(--pbx-start);
 }
 
 .pbx[data-look="bubble"] .pbx-placeholder {
-	top: 6px;
+	top: var(--pbx-pad);
 	left: var(--pbx-start);
 	right: var(--pbx-end);
 }
