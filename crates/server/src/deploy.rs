@@ -3,10 +3,12 @@
 //! from the settings or the command line: checked out in a build folder kept between deploys (`POLYBIUS_BUILD`,
 //! `~/polybius-build` by default, so each build compiles only what changed; `CARGO_TARGET_DIR` is honoured), built with
 //! the server's own toolchain (cargo and Trunk, from `~/.cargo/bin` and `~/.local/node/bin` or the `PATH`) at the
-//! lowest priority, its new binary tried, the database backed up, and then the binary and the web client put in place
-//! of the running ones by renames, each keeping the one before as `.old`. The server then restarts into the new binary:
-//! the same process (to systemd, or to the terminal that started it) runs the new program, with the same arguments and
-//! environment. The channel hears it: "Deploying abc1234…", then "Deployed abc1234" from the new server once it serves
+//! lowest priority, its new binary tried, the database backed up, and the binary and the web client (stamped with their
+//! commit, in its `version` file) copied beside the running ones. At the restart, they are put in place of the running
+//! ones by renames, together, each keeping the one before as `.old`, and the server restarts into the new binary: the
+//! same process (to systemd, or to the terminal that started it) runs the new program, with the same arguments and
+//! environment. So the web client served is always the running server's: a page asks for a reload only when one brings
+//! a new client. The channel hears it: "Deploying abc1234…", then "Deployed abc1234" from the new server once it serves
 //! (or why the deploy failed). A rollback puts the `.old` ones back and restarts the same way; and a binary just
 //! deployed that cannot start is rolled back by itself when it is started again (systemd does so).
 //!
@@ -75,6 +77,8 @@ const CLOSING: Duration = Duration::from_secs(2 * 60);
 
 /// The commit this binary was built from, when a deploy built it.
 pub const COMMIT: Option<&str> = option_env!("POLYBIUS_COMMIT");
+/// The file in the web client's folder that names the commit a deploy built it from.
+const STAMP: &str = "version";
 
 /// One deploy (or rollback) at a time, and where the current or last one stands.
 static RUNNING: LazyLock<Arc<tokio::sync::Mutex<()>>> = LazyLock::new(Arc::default);
@@ -90,15 +94,27 @@ pub fn version() -> String {
     }
 }
 
-/// The commit this binary was built from, as the web client compares it with its own: `dev` when a deploy did not
-/// build it (a local build, which never asks for a reload).
-pub fn running() -> &'static str {
-    COMMIT.unwrap_or("dev")
+/// The commit of the web client the server serves, as a page compares it with its own (a reload brings that client).
+/// See `served_in`.
+pub fn running() -> String {
+    served_in(&web())
 }
 
-/// `GET /api/version`: the commit the server was built from, for a page to tell whether it is the same version.
+/// The commit of the web client in the folder `web`: as its deploy stamped it; else, without a stamp, the one this
+/// binary was built from (a deploy put both in place together); else `dev` (a local build, which never asks for a
+/// reload).
+fn served_in(web: &Path) -> String {
+    let stamped = std::fs::read_to_string(web.join(STAMP)).ok().map(|text| text.trim().to_owned());
+    match stamped.filter(|id| crate::repos::is_object_id(id)) {
+        Some(id) => id,
+        None => COMMIT.unwrap_or("dev").to_owned(),
+    }
+}
+
+/// `GET /api/version`: the commit of the web client the server serves, for a page to tell whether a reload brings a new
+/// one.
 pub async fn current(CurrentUser(_): CurrentUser) -> Json<polybius_protocol::Version> {
-    Json(polybius_protocol::Version { commit: running().to_owned() })
+    Json(polybius_protocol::Version { commit: running() })
 }
 
 /// The commit named in what `polybius version` printed, if it names one.
@@ -510,9 +526,11 @@ async fn run(state: &AppState, who: &User, asker: Option<Id>, ready: Ready, star
     step(commit, "Backing up the database", started_at);
     let backed_up = back_up(state).await?;
     note(&log, &backed_up);
-    step(commit, "Installing", started_at);
+    step(commit, "Getting it ready to install", started_at);
     let before = read_record(&state.data);
-    let installed = tokio::task::spawn_blocking(move || install(&binary, &site))
+    let exe = exe().ok_or("the server's binary is not known")?;
+    let stamp = commit.to_owned();
+    let staged = tokio::task::spawn_blocking(move || stage(&binary, &site, &exe, &web(), &stamp))
         .await
         .map_err(|_| "the install stopped".to_owned())?
         .map_err(|e| format!("it could not be installed ({e})"))?;
@@ -528,14 +546,23 @@ async fn run(state: &AppState, who: &User, asker: Option<Id>, ready: Ready, star
             asked_by: asker,
         }),
     };
-    if let Err(e) = write_record(&state.data, &record) {
-        installed.undo();
-        return Err(format!("what the restart is for could not be written ({e})"));
-    }
-    note(&log, &format!("Installed {} and {}: restarting.", installed.exe.display(), installed.web.display()));
+    note(&log, "Ready to install: it goes in place at the restart, once the agent is done.");
     step(commit, "Restarting", started_at);
-    let problem = restart(state, Some(ready.channel.id), who.id, "Deploy").await;
-    // Still here: the new version could not be started, and the one that runs stays.
+    let mut installed = None;
+    // The binary and the web client go in place together, at the restart (what the restart is for written then too).
+    let swap = || {
+        let done = staged.swap_in().map_err(|e| format!("it could not be installed ({e})"))?;
+        if let Err(e) = write_record(&state.data, &record) {
+            done.undo();
+            return Err(format!("what the restart is for could not be written ({e})"));
+        }
+        note(&log, &format!("Installed {} and {}: restarting.", done.exe.display(), done.web.display()));
+        installed = Some(done);
+        Ok(())
+    };
+    let problem = restart(state, Some(ready.channel.id), who.id, "Deploy", swap).await;
+    // Still here: the new version could not be put in place or started, and the one that runs stays.
+    let Some(installed) = installed else { return Err(problem) };
     installed.undo();
     let _ = write_record(&state.data, &before);
     Err(format!("the server could not restart into it ({problem})"))
@@ -746,6 +773,52 @@ fn exchange(current: &Path) -> std::io::Result<()> {
     std::fs::rename(&aside, &old)
 }
 
+/// Dates every file in a folder now, as the web client in it comes into service: a page that asks whether its copy of
+/// a file is still current (by its date) then gets this one, even when an older build comes back (a rollback).
+fn freshen(dir: &Path) {
+    let now = std::time::SystemTime::now();
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => freshen(&path),
+            Ok(kind) if kind.is_file() => {
+                if let Ok(file) = std::fs::File::options().write(true).open(&path) {
+                    let _ = file.set_modified(now);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A build copied beside the running one (`.new`), to go in place at the restart: the server's binary, and the web
+/// client's folder.
+struct Staged {
+    exe: PathBuf,
+    web: PathBuf,
+}
+
+impl Staged {
+    /// Puts the build in place by renames, the binary and the web client together, each keeping what was there as
+    /// `.old`. If anything fails, what runs is as it was, and the copies go.
+    fn swap_in(self) -> std::io::Result<Installed> {
+        let (exe_new, web_new) = (beside(&self.exe, ".new"), beside(&self.web, ".new"));
+        let swapped = swap_in(&exe_new, &self.exe).and_then(|()| {
+            swap_in(&web_new, &self.web).inspect_err(|_| {
+                let _ = std::fs::rename(&self.exe, &exe_new);
+                let _ = std::fs::rename(beside(&self.exe, ".old"), &self.exe);
+            })
+        });
+        if let Err(e) = swapped {
+            let _ = remove(&exe_new);
+            let _ = remove(&web_new);
+            return Err(e);
+        }
+        Ok(Installed { exe: self.exe, web: self.web })
+    }
+}
+
 /// What an install put in place: the server's binary and the web client's folder.
 struct Installed {
     exe: PathBuf,
@@ -762,52 +835,59 @@ impl Installed {
                 let _ = std::fs::rename(&old, current);
             }
         }
+        freshen(&self.web);
     }
 }
 
-/// Installs a build: the binary and the web client are first copied beside their places (`.new`), then swapped in by
-/// renames, each keeping what was there as `.old`. If anything fails, what runs is as it was.
-fn install(binary: &Path, site: &Path) -> std::io::Result<Installed> {
+/// Copies a build beside the places it goes to (`.new` beside `exe` and `web`), the web client stamped with the commit
+/// it was built from (its `version` file). Nothing that runs changes: the build goes in place at the restart.
+fn stage(binary: &Path, site: &Path, exe: &Path, web: &Path, commit: &str) -> std::io::Result<Staged> {
     use std::os::unix::fs::PermissionsExt;
-    let exe = exe().ok_or_else(|| std::io::Error::other("the server's binary is not known"))?;
-    let web = web();
-    let (exe_new, web_new) = (beside(&exe, ".new"), beside(&web, ".new"));
+    let (exe_new, web_new) = (beside(exe, ".new"), beside(web, ".new"));
     remove(&exe_new)?;
     remove(&web_new)?;
     std::fs::copy(binary, &exe_new)?;
     std::fs::set_permissions(&exe_new, std::fs::Permissions::from_mode(0o755))?;
     crate::backups::copy_plain(site, &web_new)?;
-    swap_in(&exe_new, &exe)?;
-    if let Err(e) = swap_in(&web_new, &web) {
-        let _ = std::fs::rename(&exe, &exe_new);
-        let _ = std::fs::rename(beside(&exe, ".old"), &exe);
-        let _ = remove(&exe_new);
-        let _ = remove(&web_new);
-        return Err(e);
-    }
-    Ok(Installed { exe, web })
+    std::fs::write(web_new.join(STAMP), format!("{commit}\n"))?;
+    Ok(Staged { exe: exe.to_owned(), web: web.to_owned() })
 }
 
-/// Restarts the server into the binary now in its place: once the agent is at a safe point (see the top), the drafts
-/// committed and nothing being written, the process is replaced by the new program, with the same arguments and
-/// environment. The conversation `channel` hears once, as `by`, that the restart (`what`: "Deploy" or "Rollback") waits
-/// for the agent. Answers only if it could not.
-async fn restart(state: &AppState, channel: Option<Id>, by: Id, what: &'static str) -> String {
+/// Restarts the server: once the agent is at a safe point (see the top), `swap` puts the new version in place, and,
+/// the drafts committed and nothing being written, the process is replaced by the program now in place, with the same
+/// arguments and environment. The conversation `channel` hears once, as `by`, that the restart (`what`: "Deploy" or
+/// "Rollback") waits for the agent. Answers only if it could not (what `swap` answered, if it failed).
+async fn restart(
+    state: &AppState,
+    channel: Option<Id>,
+    by: Id,
+    what: &'static str,
+    swap: impl FnOnce() -> Result<(), String>,
+) -> String {
     let wait = agent_wait(&what.to_lowercase());
-    restart_with(state, &wait, watcher(state, channel, by, what), replace_process).await
+    restart_with(state, &wait, watcher(state, channel, by, what), swap, replace_process).await
 }
 
-/// `restart`, waiting for the agent as `wait` says (`told` hears how it goes), and replacing the process with `exec`.
+/// `restart`, waiting for the agent as `wait` says (`told` hears how it goes), putting the new version in place with
+/// `swap`, and replacing the process with `exec`.
 async fn restart_with(
     state: &AppState,
     wait: &crate::work::Wait,
     told: impl FnMut(crate::work::Waiting),
+    swap: impl FnOnce() -> Result<(), String>,
     exec: impl FnOnce() -> std::io::Error,
 ) -> String {
     // (A moment for the answer to whoever asked to reach them.)
     tokio::time::sleep(Duration::from_millis(500)).await;
     // Nothing the agent runs outlives the old process unseen.
     let quiet = crate::work::safe_point(wait, told).await;
+    set_step("Installing");
+    if let Err(problem) = swap() {
+        // Nothing changed: the agent works again, and the requests that waited go on.
+        drop(quiet);
+        crate::pending::resume_set_aside(state);
+        return problem;
+    }
     set_step("Restarting");
     crate::folders::flush_all_drafts(state).await;
     crate::drafts::flush(state).await;
@@ -832,8 +912,8 @@ fn replace_process() -> std::io::Error {
     std::process::Command::new(exe).args(std::env::args_os().skip(1)).exec()
 }
 
-/// Rolls back to the version kept beside the running one, asked by `who`: tries it, swaps it in with its web client,
-/// and restarts into it (in the background). Answers the commit it puts back, if known.
+/// Rolls back to the version kept beside the running one, asked by `who`: tries it, and restarts into it (in the
+/// background), swapping it in with its web client at the restart. Answers the commit it puts back, if known.
 pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>> {
     let Ok(running) = RUNNING.clone().try_lock_owned() else {
         return Err(ApiError::Conflict("A deploy is under way: roll back once it is done.".into()));
@@ -859,15 +939,6 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>
     tokio::spawn(async move {
         let _running = running;
         let web = web();
-        let swapped = exchange(&exe).and_then(|()| {
-            if std::fs::symlink_metadata(beside(&web, ".old")).is_ok()
-                && let Err(e) = exchange(&web)
-            {
-                let _ = exchange(&exe);
-                return Err(e);
-            }
-            Ok(())
-        });
         let restart_for = Record {
             previous: COMMIT.map(str::to_owned),
             restart: Some(Restart {
@@ -880,19 +951,39 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>
                 asked_by: None,
             }),
         };
-        let problem = match swapped.and_then(|()| write_record(&state.data, &restart_for)) {
-            Ok(()) => {
-                set_phase(DeployState::Running { commit: commit.clone(), step: "Restarting".into(), started_at });
-                let problem = restart(&state, channel, who.id, "Rollback").await;
+        // (Whether the web client was exchanged too: a version installed by hand may have none kept.)
+        let mut swapped: Option<bool> = None;
+        // The version before and its web client go back in place together, at the restart.
+        let swap = || {
+            exchange(&exe).map_err(|e| format!("the earlier version could not be put back ({e})"))?;
+            let with_web = std::fs::symlink_metadata(beside(&web, ".old")).is_ok();
+            let put_back = if with_web { exchange(&web) } else { Ok(()) };
+            if let Err(e) = put_back.and_then(|()| write_record(&state.data, &restart_for)) {
+                if with_web {
+                    let _ = exchange(&web);
+                }
+                let _ = exchange(&exe);
+                return Err(format!("the earlier version could not be put back ({e})"));
+            }
+            if with_web {
+                freshen(&web);
+            }
+            swapped = Some(with_web);
+            Ok(())
+        };
+        let problem = restart(&state, channel, who.id, "Rollback", swap).await;
+        let problem = match swapped {
+            Some(with_web) => {
                 // Still here: what ran stays.
                 let _ = exchange(&exe);
-                if std::fs::symlink_metadata(beside(&web, ".old")).is_ok() {
+                if with_web {
                     let _ = exchange(&web);
+                    freshen(&web);
                 }
                 let _ = write_record(&state.data, &before);
                 format!("the server could not restart into it ({problem})")
             }
-            Err(e) => format!("the earlier version could not be put back ({e})"),
+            None => problem,
         };
         tracing::warn!("The rollback failed: {problem}");
         set_phase(DeployState::Failed { commit, problem: problem.clone(), log: String::new(), at: now() });
@@ -920,10 +1011,11 @@ pub fn recover(data: &Path) {
         return;
     }
     let web = web();
-    if std::fs::symlink_metadata(beside(&web, ".old")).is_ok()
-        && let Err(e) = exchange(&web)
-    {
-        tracing::error!("The web client before could not be put back: {e}");
+    if std::fs::symlink_metadata(beside(&web, ".old")).is_ok() {
+        match exchange(&web) {
+            Ok(()) => freshen(&web),
+            Err(e) => tracing::error!("The web client before could not be put back: {e}"),
+        }
     }
     let (channel, by, failed) = (restart.channel, restart.by, restart.commit.clone());
     let recovered = Record {
@@ -1373,7 +1465,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_restart_comes_once_the_agent_is_done() {
+    async fn a_restart_comes_once_the_agent_is_done_and_only_then_swaps_the_version() {
         use crate::resident::{
             self, Happening,
             tests::{QUICK, fake_claude, folder, next},
@@ -1383,6 +1475,18 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
         let state = crate::open_workspace(data.clone()).await.unwrap();
+        // The running version, and a new build staged beside it.
+        let (exe, web, build) = (data.join("bin/polybius"), data.join("web"), data.join("build"));
+        for dir in [exe.parent().unwrap(), &web, &build.join("site")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(&exe, "old binary").unwrap();
+        std::fs::write(web.join("index.html"), "old page").unwrap();
+        std::fs::write(build.join("polybius"), "new binary").unwrap();
+        std::fs::write(build.join("site/index.html"), "new page").unwrap();
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let staged = stage(&build.join("polybius"), &build.join("site"), &exe, &web, commit).unwrap();
+        let in_place = || (std::fs::read_to_string(&exe).unwrap(), std::fs::read_to_string(web.join("index.html")).unwrap());
         // The agent is at work in a conversation, with a task in the background.
         let place = (9111, None);
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
@@ -1404,29 +1508,81 @@ pub(crate) mod tests {
         let wait = crate::work::tests::quick_wait(|at| at.0 == 9111, Duration::from_secs(20));
         let mut told = Vec::new();
         let mut at_restart = None;
+        let mut installed = None;
         let problem = restart_with(
             &state,
             &wait,
-            |stage| told.push(stage),
+            |stage| told.push((stage, in_place(), served_in(&web))),
             || {
-                at_restart = Some((answered.lock().unwrap().clone(), resident::is_live(place), crate::work::paused()));
+                installed = Some(staged.swap_in().map_err(|e| e.to_string())?);
+                Ok(())
+            },
+            || {
+                let agent = (answered.lock().unwrap().clone(), resident::is_live(place), crate::work::paused());
+                at_restart = Some((agent, in_place(), served_in(&web)));
                 std::io::Error::other("no restart in a test")
             },
         )
         .await;
         // It restarted only once the session had finished its work (told once that a restart waits) and closed.
         assert_eq!(problem, "no restart in a test");
-        let (answers, live, paused) = at_restart.unwrap();
+        let ((answers, live, paused), files, served) = at_restart.unwrap();
         assert_eq!(answers, ["Started it.", "It finished.", "Noted."]);
         assert!(!live && paused);
-        assert_eq!(told.first(), Some(&crate::work::Waiting::Working(1)));
-        assert_eq!(told.last(), Some(&crate::work::Waiting::Closing));
-        // The restart failed: the agent works again.
+        assert_eq!(told.first().map(|t| t.0), Some(crate::work::Waiting::Working(1)));
+        assert_eq!(told.last().map(|t| t.0), Some(crate::work::Waiting::Closing));
+        // While it waited, the old version stayed in place, its page served as the running server's; the new one, its
+        // web client stamped with its commit, went in place only at the restart.
+        for (_, files, served) in &told {
+            assert_eq!(files, &("old binary".to_owned(), "old page".to_owned()));
+            assert_eq!(served, "dev");
+        }
+        assert_eq!(files, ("new binary".to_owned(), "new page".to_owned()));
+        assert_eq!(served, commit);
+        // The restart failed: the agent works again, and what ran comes back.
         assert!(!crate::work::paused());
+        installed.unwrap().undo();
+        assert_eq!(in_place(), ("old binary".to_owned(), "old page".to_owned()));
+        assert_eq!(served_in(&web), "dev");
         tokio::time::timeout(Duration::from_secs(5), watching).await.unwrap().unwrap();
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
         let _ = std::fs::remove_dir_all(folder("restart"));
+    }
+
+    #[test]
+    fn the_client_served_is_named_by_its_stamp() {
+        let web = std::env::temp_dir().join(format!("polybius-deploy-stamp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&web);
+        std::fs::create_dir_all(&web).unwrap();
+        // No stamp: the binary's own commit (none in a test, so dev).
+        assert_eq!(served_in(&web), "dev");
+        let id = "89abcdef0123456789abcdef0123456789abcdef";
+        std::fs::write(web.join(STAMP), format!("{id}\n")).unwrap();
+        assert_eq!(served_in(&web), id);
+        // Not a commit: as if there were none.
+        std::fs::write(web.join(STAMP), "nonsense").unwrap();
+        assert_eq!(served_in(&web), "dev");
+        std::fs::remove_dir_all(&web).unwrap();
+    }
+
+    #[test]
+    fn a_web_client_put_back_is_dated_now() {
+        let web = std::env::temp_dir().join(format!("polybius-deploy-freshen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&web);
+        std::fs::create_dir_all(web.join("ui")).unwrap();
+        let long_ago = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        for name in ["index.html", "ui/blur.js"] {
+            std::fs::write(web.join(name), "x").unwrap();
+            std::fs::File::options().write(true).open(web.join(name)).unwrap().set_modified(long_ago).unwrap();
+        }
+        freshen(&web);
+        for name in ["index.html", "ui/blur.js"] {
+            let modified = std::fs::metadata(web.join(name)).unwrap().modified().unwrap();
+            assert!(modified.elapsed().unwrap() < Duration::from_secs(60), "{name} is dated now");
+            assert_eq!(std::fs::read_to_string(web.join(name)).unwrap(), "x");
+        }
+        std::fs::remove_dir_all(&web).unwrap();
     }
 
     #[tokio::test]
