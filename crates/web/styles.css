@@ -885,7 +885,7 @@
 		z-index: 1;
 	}
 
-	/* How many subagents run, always in an agent's entry, after what it does: a robot and their number, fainter at 0. */
+	/* How many subagents run, always in an agent's entry, after what it does: their number and a robot, fainter at 0. */
 	.side-count {
 		display: inline-flex;
 		flex: none;
