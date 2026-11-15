@@ -448,9 +448,13 @@ fn voice_player(
     let held = create_selector(move || player.holds(id));
     let playing = create_selector(move || held.get() && player.playing.get());
     let position = create_selector(move || if held.get() { player.position.get() } else { player.place(id) });
+    // The length measured while recording comes first: a recording made in pieces (or a WebM from MediaRecorder) may
+    // tell the browser a wrong length (its first piece's, or none at all), though it plays to its end. The browser's
+    // own length serves only when nothing was measured, or when it is longer (a file whose recorder stopped early).
     let duration = create_selector(move || {
         let read = if held.get() { player.duration.get() } else { 0.0 };
-        if read > 0.0 { read } else { recorded }
+        let read = if read.is_finite() { read } else { 0.0 };
+        if recorded > 0.0 { recorded.max(read) } else { read }
     });
     let chosen_speed = create_signal(player.speed_for(id));
     let speed = create_selector(move || if held.get() { player.speed.get() } else { chosen_speed.get() });
