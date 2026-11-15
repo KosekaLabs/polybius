@@ -612,11 +612,51 @@ fn breadcrumb(store: Store, name: &str, path: &str) -> View {
     view! { nav(class="flex min-w-0 flex-wrap items-center gap-1/5 px-1/3", aria-label="Where") { (crumbs) } }
 }
 
-/// A commit, as a row: its first line, who and when, and its short id.
+/// The name a party goes by now, else the name git recorded.
+fn party_name(store: Store, party: Option<Id>, recorded: &str) -> String {
+    party.and_then(|id| store.user(id)).map_or_else(|| recorded.to_owned(), |u| u.display_name)
+}
+
+/// Who made a commit, in words: its author, and its committer when another (`Ada, with Claude`: the agent's work, for
+/// whoever asked). A party goes by the name they have now.
+pub(crate) fn made_by(
+    store: Store,
+    author: &str,
+    author_id: Option<Id>,
+    committer: Option<&str>,
+    committer_id: Option<Id>,
+) -> String {
+    let author = party_name(store, author_id, author);
+    match committer {
+        Some(committer) => format!("{author}, with {}", party_name(store, committer_id, committer)),
+        None => author,
+    }
+}
+
+/// Who made a commit and when, on a line: the author's picture when they are a party, then the words.
+fn byline(store: Store, commit: &CommitSummary, picture: &'static str, class: &'static str) -> View {
+    let words = format!(
+        "{} · {}",
+        made_by(store, &commit.author, commit.author_id, commit.committer.as_deref(), commit.committer_id),
+        when(commit.time)
+    );
+    let picture = match commit.author_id.filter(|id| store.user(*id).is_some()) {
+        Some(id) => crate::ui::avatar(store, id, picture),
+        None => view! {},
+    };
+    view! {
+        span(class=format!("flex min-w-0 items-center gap-1/3 {class}")) {
+            (picture)
+            span(class="min-w-0 truncate") { (words) }
+        }
+    }
+}
+
+/// A commit, as a row: its first line, who (with their picture, for a party) and when, and its short id.
 pub(crate) fn commit_row(store: Store, commit: CommitSummary) -> View {
     let id = commit.id.clone();
     let sha = short(&commit.id);
-    let meta = format!("{} · {}", commit.author, when(commit.time));
+    let meta = byline(store, &commit, "h-4 w-4 shrink-0 text-[7px]", "text-xs text-muted");
     let summary = commit.summary;
     view! {
         button(r#type="button", class="commit-row", on:click=move |_| {
@@ -625,7 +665,7 @@ pub(crate) fn commit_row(store: Store, commit: CommitSummary) -> View {
         }) {
             span(class="min-w-0 flex-1") {
                 span(class="block truncate text-sm font-medium text-text") { (summary) }
-                span(class="block truncate text-xs text-muted") { (meta) }
+                (meta)
             }
             span(class="sha") { (sha) }
         }
@@ -1084,10 +1124,20 @@ fn commit_body(store: Store, commit: CommitDetail) -> View {
     let removed: i64 = commit.files.iter().filter_map(|f| f.deletions).sum();
     let count = commit.files.len();
     let stats = format!("{} {} changed", count, if count == 1 { "file" } else { "files" });
-    let meta = match &commit.committer {
-        Some(committer) => format!("{} · committed by {} · {}", commit.author, committer, when(commit.time)),
-        None => format!("{} · {}", commit.author, when(commit.time)),
-    };
+    let meta = byline(
+        store,
+        &CommitSummary {
+            id: commit.id.clone(),
+            summary: String::new(),
+            author: commit.author.clone(),
+            time: commit.time,
+            committer: commit.committer.clone(),
+            author_id: commit.author_id,
+            committer_id: commit.committer_id,
+        },
+        "h-5 w-5 shrink-0 text-[8px]",
+        "text-xs text-muted",
+    );
     let message = if commit.body.is_empty() {
         view! {}
     } else {
@@ -1121,7 +1171,7 @@ fn commit_body(store: Store, commit: CommitDetail) -> View {
             h2(class="text-lg font-semibold leading-snug tracking-tight") { (summary) }
             (message)
             div(class="flex flex-wrap items-center gap-x-1 gap-y-1/2") {
-                span(class="text-xs text-muted") { (meta) }
+                (meta)
                 button(r#type="button", class="sha", title="Copy the commit's id", on:click=move |_| copy(store, id.clone(), "The commit's id was")) {
                     (sha) (icon("copy", "h-3 w-3"))
                 }
@@ -1228,8 +1278,9 @@ fn update_words(update: &RefUpdate) -> (String, String) {
 const CARD_COMMITS: usize = 5;
 
 /// The card a push makes in its channel's conversation: per branch or tag, what happened and the commits it brought,
-/// each opening in the repository.
-pub fn push_card(store: Store, push: &Push) -> View {
+/// each opening in the repository. Posted as from its commits' author (`poster`), it says quietly who committed them
+/// when another (the agent, for whoever asked).
+pub fn push_card(store: Store, push: &Push, poster: Id) -> View {
     let updates = push
         .refs
         .iter()
@@ -1255,6 +1306,28 @@ pub fn push_card(store: Store, push: &Push) -> View {
             let glyph = if update.tag { "tag" } else { "git-branch" };
             // The branch the commits are on, for their history (none for a tag, or a branch deleted).
             let rev = (update.after.is_some() && !update.tag).then(|| update.name.clone());
+            // Who committed the poster's commits, when another: once for the branch when the same for all it lists,
+            // else on each commit.
+            let shown = &update.commits[..update.commits.len().min(CARD_COMMITS)];
+            let with = |commit: &CommitSummary| {
+                commit
+                    .committer
+                    .as_deref()
+                    .filter(|_| commit.author_id == Some(poster))
+                    .map(|committer| format!("with {}", party_name(store, commit.committer_id, committer)))
+            };
+            let withs: Vec<Option<String>> = shown.iter().map(with).collect();
+            let common = match withs.first() {
+                Some(Some(first)) if withs.iter().all(|w| w.as_ref() == Some(first)) => Some(first.clone()),
+                _ => None,
+            };
+            let with_all = match &common {
+                Some(words) => {
+                    let words = words.clone();
+                    view! { span(class="text-faint") { (words) } }
+                }
+                None => view! {},
+            };
             let at = match (&update.after, update.tag, update.total) {
                 (Some(after), true, _) | (Some(after), false, 0) if update.before.is_some() || update.tag => {
                     let (target, label, rev) = (after.clone(), short(after), rev.clone());
@@ -1266,17 +1339,21 @@ pub fn push_card(store: Store, push: &Push) -> View {
                 }
                 _ => view! {},
             };
-            let commits = update
-                .commits
+            let commits = shown
                 .iter()
-                .take(CARD_COMMITS)
-                .map(|commit| {
+                .zip(withs)
+                .map(|(commit, with)| {
                     let (target, sha, summary, rev) = (commit.id.clone(), short(&commit.id), commit.summary.clone(), rev.clone());
+                    let with = match with.filter(|_| common.is_none()) {
+                        Some(words) => view! { span(class="shrink-0 text-faint") { (words) } },
+                        None => view! {},
+                    };
                     view! {
                         li {
                             button(r#type="button", class="push-commit", on:click=move |_| open_code(store, CodeView::Commit { id: target.clone() }, rev.clone())) {
                                 span(class="sha") { (sha) }
                                 span(class="min-w-0 flex-1 truncate") { (summary) }
+                                (with)
                             }
                         }
                     }
@@ -1309,6 +1386,7 @@ pub fn push_card(store: Store, push: &Push) -> View {
                         span(class="ref-name") { (name) }
                         (after)
                         (at)
+                        (with_all)
                     }
                     (list)
                 }
