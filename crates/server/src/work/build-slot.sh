@@ -84,7 +84,7 @@ cache() {
 fresh() {
     cache || return 0
     [ "$(cat "$root/target/.polybius-session" 2>/dev/null)" = "$POLYBIUS_SESSION" ] && return 0
-    git -C "$root" ls-files -z 2>/dev/null | xargs -0 -r touch -c -- 2>/dev/null
+    (cd "$root" && git ls-files -z 2>/dev/null | xargs -0 -r touch -c -- 2>/dev/null)
     { printf '%s\n' "$POLYBIUS_SESSION" >"$root/target/.polybius-session"; } 2>/dev/null
     return 0
 }
