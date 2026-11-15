@@ -429,7 +429,7 @@ fn find_message(store: Store, id: Id, in_thread: bool) -> Option<Message> {
 }
 
 /// One message, as a conversation or a thread shows it. `with_header` shows its author's picture, name and time (the
-/// first of a group); under one's own, who has read it (from `receipts`). It is built once; each part reads only what
+/// first of a group); on one's own, who has read it, on its corner (from `receipts`). It is built once; each part reads only what
 /// it shows from the store, so a reply arriving does not reset an edit in progress, and a transcript arriving does not
 /// stop a voice message playing.
 fn message_view(
@@ -558,10 +558,11 @@ fn message_view(
         let closing = closing.clone();
         move |e: web_sys::PointerEvent| {
             closing.set(false);
+            // Its tools, its edit box and who read it (a long press there names them) are not the message held.
             let on_tool = e
                 .target()
                 .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
-                .and_then(|el| el.closest(".msg-actions, textarea").ok().flatten())
+                .and_then(|el| el.closest(".msg-actions, textarea, .receipts").ok().flatten())
                 .is_some();
             if e.pointer_type() != "touch" || !e.is_primary() || on_tool || editing.get_untracked() == Some(id) {
                 return;
@@ -786,9 +787,10 @@ fn message_view(
                     } else {
                         view! {}
                     })
-                    (read)
                 }
             }
+            // (Who read it sits on its corner, out of its blocks' flow: `.receipts`.)
+            (read)
             div(class="msg-actions glass", on:click=on_tool_used) {
                 (if in_thread { view! {} } else {
                     view! {

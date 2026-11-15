@@ -1531,14 +1531,22 @@
 	   header keeps to its text, and paragraphs keep their own spacing among themselves (`.message-body`). */
 	.msg,
 	.draft-live {
+		--msg-radius: var(--radius);
 		position: relative;
 		display: flex;
 		gap: var(--msg-inset);
 		padding: var(--msg-inset);
-		border-radius: var(--radius);
+		border-radius: var(--msg-radius);
 	}
 
+	/* Who read it (`.receipts`): their pictures' size, how far each sits from the one before it (half of one: it lies
+	   over half of it), the gap that rings each one over another, and how far in from the message's right and bottom
+	   edges the first one's centre is: the middle of its rounded corner's curve, at 45° on the arc, r·(1 − 1/√2). */
 	.msg {
+		--read-face: 1rem;
+		--read-step: calc(var(--read-face) / 2);
+		--read-gap: 1.5px;
+		--read-at: calc(var(--msg-radius) * 0.2928932);
 		transition: background-color var(--fast) var(--ease);
 	}
 
@@ -1562,23 +1570,20 @@
 		margin-top: var(--space-1-3);
 	}
 
-	.msg-blocks > .receipts {
-		margin-top: 0;
-	}
-
 	/* A group's messages sit close. Where two meet, each keeps only --msg-join from the other when what meets there
 	   is words: the first (or last) block of the message is its text, starting (or ending) with a paragraph, a list
 	   or a heading, or the mark that it was edited. Anything else there (a file, a picture, a voice message, a card,
-	   a quote, a code block, a table, the replies, who read it) keeps the whole inset, so nothing touches the edge of
-	   the message's hover; so does a paragraph or a list there that holds a file or a picture. The first message of
-	   a group keeps the inset above, the last below, as does every message on its sides. */
+	   a quote, a code block, a table, the replies) keeps the whole inset, so nothing touches the edge of the
+	   message's hover; so does a paragraph or a list there that holds a file or a picture. The first message of a
+	   group keeps the inset above, the last below, as does every message on its sides. A message someone read keeps
+	   the room their pictures need below (`.receipts`). */
 	.msg-follow:has(.msg-blocks > .msg-text:first-child > .message-body:first-child > :first-child:is(p, ul, ol, h1, h2, h3, h4, h5, h6)),
 	.msg-follow:has(.msg-blocks > .msg-text:first-child > .msg-edited:first-child) {
 		padding-top: var(--msg-join);
 	}
 
-	.msg:has(+ .msg-follow):has(.msg-blocks > .msg-text:last-child > .message-body:last-child > :last-child:is(p, ul, ol, h1, h2, h3, h4, h5, h6)),
-	.msg:has(+ .msg-follow):has(.msg-blocks > .msg-text:last-child > .msg-edited) {
+	.msg:not(:has(> .receipts)):has(+ .msg-follow):has(.msg-blocks > .msg-text:last-child > .message-body:last-child > :last-child:is(p, ul, ol, h1, h2, h3, h4, h5, h6)),
+	.msg:not(:has(> .receipts)):has(+ .msg-follow):has(.msg-blocks > .msg-text:last-child > .msg-edited) {
 		padding-bottom: var(--msg-join);
 	}
 
@@ -1586,7 +1591,7 @@
 		padding-top: var(--msg-inset);
 	}
 
-	.msg:has(+ .msg-follow):has(.msg-blocks > .msg-text:last-child > .message-body:last-child > :last-child :is(.file-chip, img)) {
+	.msg:not(:has(> .receipts)):has(+ .msg-follow):has(.msg-blocks > .msg-text:last-child > .message-body:last-child > :last-child :is(.file-chip, img)) {
 		padding-bottom: var(--msg-inset);
 	}
 
@@ -1666,12 +1671,67 @@
 		backdrop-filter: var(--blur);
 	}
 
-	/* Who has read one's message: their small pictures at its end, overlapping a little, named on a hover, a focus or
-	   a long press. */
+	/* Who has read one's message: their small pictures on its bottom-right corner, as a presence dot sits on a
+	   picture. The first to read has its centre on the middle of the corner's curve (`--read-at`), half in the
+	   message's rounded shape and half out, yet inside its box: nothing reaches the next message. Each next one sits
+	   to the left of the one before, over half of it, the newest on top; three at most, then a pill counting the
+	   others, over the third as a fourth picture would be. Each one under another is cut away round the one over it
+	   (a mask), so a gap rings the one over it in whatever lies behind: the conversation, a thread's glass, the
+	   message's hover, in every theme. The message keeps room for them below its last block, which they never cover.
+	   Named on a hover, a focus or a long press (reads.rs). */
+	.msg:has(> .receipts) {
+		padding-bottom: max(var(--msg-inset), calc(var(--read-at) + var(--read-face) / 2 + var(--space-1-4)));
+	}
+
 	.receipts {
+		position: absolute;
+		right: calc(var(--read-at) - var(--read-face) / 2);
+		bottom: calc(var(--read-at) - var(--read-face) / 2);
+		z-index: 1;
 		display: flex;
-		justify-content: flex-end;
-		margin-top: var(--space-1-4);
+	}
+
+	.receipt-stack {
+		display: flex;
+		flex-direction: row-reverse;
+		align-items: center;
+	}
+
+	.receipt-stack > * + * {
+		margin-right: calc(var(--read-step) - var(--read-face));
+	}
+
+	/* Cut round the next one (a picture, or the pill's round end, centred where a picture's would be). */
+	.receipt-stack > :not(:last-child) {
+		--read-cut: radial-gradient(
+			circle at calc(var(--read-face) / 2 - var(--read-step)) 50%,
+			transparent calc(var(--read-face) / 2 + var(--read-gap)),
+			#000 calc(var(--read-face) / 2 + var(--read-gap) + 0.5px)
+		);
+		-webkit-mask-image: var(--read-cut);
+		mask-image: var(--read-cut);
+	}
+
+	.receipt-more {
+		display: inline-flex;
+		flex: none;
+		align-items: center;
+		justify-content: center;
+		height: var(--read-face);
+		min-width: var(--read-face);
+		padding: 0 var(--space-1-3);
+		border-radius: 9999px;
+		background-color: var(--glass);
+		background-image: var(--glass-sheen);
+		box-shadow:
+			inset 0 0 0 1px var(--glass-edge),
+			var(--glass-light);
+		color: rgb(var(--text));
+		font-size: 0.625rem;
+		font-weight: 500;
+		font-variant-numeric: tabular-nums;
+		line-height: 1;
+		white-space: nowrap;
 	}
 
 	.receipt-faces {
@@ -1691,12 +1751,8 @@
 
 	.receipt-face {
 		display: block;
+		flex: none;
 		border-radius: 9999px;
-		box-shadow: 0 0 0 1.5px rgb(var(--bg));
-	}
-
-	.receipt-face + .receipt-face {
-		margin-left: -4px;
 	}
 
 	.receipt-names {
