@@ -311,6 +311,25 @@ pub async fn stop(CurrentUser(me): CurrentUser, Json(form): Json<StopAgent>) -> 
     Ok(())
 }
 
+/// Stops every piece of work under way in a channel's places, as `who` (the channel is being archived or deleted).
+/// What each did so far comes in onto a branch of its own, as with any stop.
+pub fn stop_in(channel_id: Id, who: &str) {
+    for entry in running().iter().filter(|r| r.job.channel_id == channel_id) {
+        entry.stop.send_if_modified(|by| {
+            if by.is_some() {
+                return false;
+            }
+            *by = Some(who.to_owned());
+            true
+        });
+    }
+}
+
+/// Whether a piece of work is under way in one of a channel's places.
+pub fn under_way_in(channel_id: Id) -> bool {
+    running().iter().any(|r| r.job.channel_id == channel_id)
+}
+
 /// How a Claude Code run ended.
 pub enum Ended {
     /// It finished on its own (well or not).

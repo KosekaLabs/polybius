@@ -49,6 +49,14 @@ pub async fn answered(db: &Db, messages: &[Id]) {
     }
 }
 
+/// Forgets every request kept in a channel's places: the channel is archived or deleted, so none runs again there.
+pub async fn forget_channel(db: &Db, channel_id: Id) {
+    let conn = db.conn().await;
+    if let Err(e) = conn.execute("DELETE FROM agent_pending WHERE channel_id = ?1", [channel_id]).await {
+        tracing::error!("Could not forget the requests to the agent in channel {channel_id}: {e}");
+    }
+}
+
 /// Every request kept, oldest first.
 pub async fn all(db: &Db) -> Vec<Pending> {
     let conn = db.conn().await;

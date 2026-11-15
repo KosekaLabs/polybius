@@ -23,6 +23,13 @@ Commands:
   admin                        Says who the workspace's admin is (there is always strictly one).
   admin transfer USERNAME      Makes another member the admin, in place of the one before, in one step.
   channels                     Lists the channels, with their numbers.
+  channel archive CHANNEL      Archives a channel (by number or name): it keeps everything, but everyone is taken out
+                               of it and no one sees it listed. Who was in it is kept.
+  channel unarchive CHANNEL    Brings an archived channel back, with only the admin in it: the others are invited
+                               back from its settings.
+  channel delete CHANNEL [--yes]
+                               Deletes a channel for good: its messages, files and repository (asked first, unless
+                               --yes). The backups made before still hold it.
   import CHANNEL PATH          Brings a project into a channel (by number or name; a name no channel has makes the
                                channel): a git repository's folder or a bundle file (`git bundle create x.bundle
                                --all`), with its history and branches, or a plain folder's files. Imported again,
@@ -110,6 +117,17 @@ pub async fn run(args: Vec<String>) -> Result<()> {
         Some(_) => {
             // A path is the command line's, not the server's (which runs elsewhere, in another folder).
             let mut words = words;
+            // Deleting a channel is for good: it is asked here first, unless `--yes` says so.
+            if let [command, verb, named] = words.as_slice()
+                && command == "channel"
+                && verb == "delete"
+                && named != "--yes"
+            {
+                if !confirmed_delete(named)? {
+                    bail!("Nothing was deleted.");
+                }
+                words.push("--yes".to_owned());
+            }
             if words.first().is_some_and(|w| w == "import" || w == "export")
                 && let Some(path) = words.get_mut(2)
             {
@@ -127,6 +145,19 @@ pub async fn run(args: Vec<String>) -> Result<()> {
             }
         }
     }
+}
+
+/// Asks in the terminal whether to delete the channel `named` for good: its name typed again says yes.
+fn confirmed_delete(named: &str) -> Result<bool> {
+    use std::io::Write;
+    print!(
+        "This deletes {named} for good: its messages, files and repository (the backups made before still hold it). \
+         Type its name again to go on: "
+    );
+    std::io::stdout().flush().context("Could not ask in the terminal.")?;
+    let mut typed = String::new();
+    std::io::stdin().read_line(&mut typed).context("Could not read the answer.")?;
+    Ok(typed.trim() == named)
 }
 
 /// The control socket's place in a workspace.
@@ -273,7 +304,7 @@ async fn execute(state: &AppState, words: &[String], serving: bool) -> std::resu
             let conn = state.db.conn().await;
             let mut rows = conn
                 .query(
-                    "SELECT c.id, c.name, (SELECT COUNT(*) FROM members m WHERE m.channel_id = c.id)
+                    "SELECT c.id, c.name, (SELECT COUNT(*) FROM members m WHERE m.channel_id = c.id), c.archived_at
                      FROM channels c WHERE c.kind = 'channel' ORDER BY c.id",
                     (),
                 )
@@ -281,15 +312,58 @@ async fn execute(state: &AppState, words: &[String], serving: bool) -> std::resu
                 .map_err(|e| e.to_string())?;
             let mut lines = Vec::new();
             while let Some(row) = rows.next().await.map_err(|e| e.to_string())? {
-                let (id, name, members): (i64, String, i64) = (
+                let (id, name, members, archived): (i64, String, i64, Option<i64>) = (
                     row.get(0).map_err(|e| e.to_string())?,
                     row.get(1).map_err(|e| e.to_string())?,
                     row.get(2).map_err(|e| e.to_string())?,
+                    row.get(3).map_err(|e| e.to_string())?,
                 );
-                lines.push(format!("{id:>4}  {name}  ({members} {})", if members == 1 { "member" } else { "members" }));
+                let people = match (archived, members) {
+                    (Some(_), _) => "archived".to_owned(),
+                    (None, 1) => "1 member".to_owned(),
+                    (None, n) => format!("{n} members"),
+                };
+                lines.push(format!("{id:>4}  {name}  ({people})"));
             }
             Ok(if lines.is_empty() { "No channel yet.".into() } else { lines.join("\n") })
         }
+        ("channel", ["archive", channel]) => {
+            let who = first_admin(state).await?;
+            let (id, _) = channel_for(state, None, channel).await?;
+            let archived = crate::archive::archive(state, &who, id).await.map_err(said)?;
+            Ok(format!(
+                "Archived {}: everyone is out of it, and it keeps everything. `polybius channel unarchive {}` brings it back.",
+                archived.name, archived.name
+            ))
+        }
+        ("channel", ["unarchive", channel]) => {
+            let who = first_admin(state).await?;
+            let (id, _) = channel_for(state, None, channel).await?;
+            let former = crate::chat::channel_by_id(&state.db, id).await.map_err(said)?.and_then(|c| c.archived_at);
+            let back = crate::archive::unarchive(state, &who, id, &[]).await.map_err(said)?;
+            let users = crate::auth::all_users(&state.db).await.map_err(said)?;
+            let named = |ids: Vec<Id>| -> Vec<String> {
+                users.iter().filter(|u| ids.contains(&u.id) && u.id != who.id).map(|u| format!("@{}", u.username)).collect()
+            };
+            let former = crate::archive::former_members(&state.db, id, former.unwrap_or_default()).await.map_err(said)?;
+            let others = named(former.iter().map(|f| f.user_id).collect());
+            let invite = if others.is_empty() {
+                String::new()
+            } else {
+                format!(" Invite back from its settings whom you want of those who were in it: {}.", others.join(", "))
+            };
+            Ok(format!("Brought back {}, with only {} in it.{invite}", back.name, who.display_name))
+        }
+        ("channel", ["delete", channel, "--yes"] | ["delete", "--yes", channel]) => {
+            let who = first_admin(state).await?;
+            let (id, _) = channel_for(state, None, channel).await?;
+            let deleted = crate::archive::delete(state, &who, id).await.map_err(said)?;
+            Ok(format!(
+                "Deleted {}: its messages, files and repository are gone. The backups made before still hold it.",
+                deleted.name
+            ))
+        }
+        ("channel", ["delete", _]) => Err("Deleting a channel is for good: add --yes to do it without being asked.".into()),
         ("export", [channel, path]) => {
             let (id, _) = channel_for(state, None, channel).await?;
             let repo = state.git.path_of(id);
@@ -609,6 +683,35 @@ mod tests {
         assert_eq!(run(&["deploy", "allow", "ada"]).await.unwrap_err(), "The admin always may deploy.");
         assert_eq!(run(&["deploy", "allow", "nobody"]).await.unwrap_err(), "No one in the workspace is called @nobody.");
         assert!(run(&["deploy", "allow"]).await.is_err());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn channels_are_archived_brought_back_and_deleted_from_the_command_line() {
+        let (state, data, users) = crate::deploy::tests::people("cli-channels").await;
+        let (ada, bo) = (&users[0], &users[1]);
+        let channel = crate::chat::make_channel(&state, ada, "Design", "", None, vec![bo.id]).await.unwrap();
+        let run = |said: &[&str]| {
+            let (state, words) = (state.clone(), said.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+            async move { execute(&state, &words, false).await }
+        };
+        assert!(run(&["channel", "archive", "design"]).await.unwrap().starts_with("Archived design: everyone is out of it"));
+        assert!(run(&["channels"]).await.unwrap().contains("design  (archived)"));
+        assert_eq!(
+            run(&["channel", "unarchive", "design"]).await.unwrap(),
+            "Brought back design, with only Ada in it. Invite back from its settings whom you want of those who were in \
+             it: @bo."
+        );
+        assert!(run(&["channels"]).await.unwrap().contains("design  (1 member)"));
+        assert_eq!(
+            run(&["channel", "delete", "design"]).await.unwrap_err(),
+            "Deleting a channel is for good: add --yes to do it without being asked."
+        );
+        assert!(crate::chat::channel_by_id(&state.db, channel.id).await.unwrap().is_some());
+        assert!(run(&["channel", "delete", "--yes", "design"]).await.unwrap().starts_with("Deleted design:"));
+        assert!(crate::chat::channel_by_id(&state.db, channel.id).await.unwrap().is_none());
+        assert!(run(&["channel", "archive", "design"]).await.is_err());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

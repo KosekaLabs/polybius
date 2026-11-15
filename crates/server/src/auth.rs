@@ -343,7 +343,8 @@ pub async fn sign_up(
                 conn.execute(
                     "INSERT INTO members (channel_id, user_id, joined_at)
                      SELECT CAST(value AS INTEGER), ?1, ?2 FROM settings
-                     WHERE key = ?3 AND CAST(value AS INTEGER) IN (SELECT id FROM channels)",
+                     WHERE key = ?3
+                       AND CAST(value AS INTEGER) IN (SELECT id FROM channels WHERE archived_at IS NULL)",
                     (id, created, HOME_CHANNEL),
                 )
                 .await?;
@@ -376,7 +377,7 @@ pub async fn sign_up(
         let cookie = open_session(&state.db, user.id, state.secure_cookies).await?;
         state.live.send_all(Event::UserJoined(user.clone()));
         if let Some(home) = crate::db::setting(&state.db, HOME_CHANNEL).await?.and_then(|v| v.parse().ok())
-            && let Some(channel) = crate::chat::channel_by_id(&state.db, home).await?
+            && let Some(channel) = crate::chat::channel_by_id(&state.db, home).await?.filter(|c| c.archived_at.is_none())
         {
             // The first channel, made with the first account, is a repository like every other.
             let channel = if channel.repository.is_none() {
