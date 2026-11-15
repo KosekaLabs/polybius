@@ -24,7 +24,7 @@ use polybius_protocol::{Channel, Event, Id, LineAnchor, Message, User};
 use tokio::sync::{mpsc, watch};
 
 use super::{
-    Asked, CUT_SHORT, Copy, Done, Landing, Setup, TURN, asking, bring_in_as, bubblewrap, claude_program, contained, in_folder,
+    Asked, CUT_SHORT, Copy, Done, Landing, Setup, TURN, ask_for, bring_in_as, bubblewrap, claude_program, contained, in_folder,
     mcp, place_in_words, prepare, prepare_in, prompt, ready_folders, real_folders, reset, session_work, set_up_with,
     shared_as_it_is, targets,
 };
@@ -247,9 +247,7 @@ async fn send_in(
 ) -> Result<Option<Done>, String> {
     let asker =
         crate::auth::user_by_id(&state.db, message.author_id).await.map_err(|e| e.to_string())?.ok_or("the asker left")?;
-    let since = again.then_some(message.created_at);
-    let unsent = crate::agent_tools::unsent(state, me, &asker, job.place(), since).await;
-    let ask = asking(&asker, me, again, unsent.as_deref());
+    let ask = ask_for(state, &asker, me, job.place(), again, again.then_some(message.created_at)).await;
     let stopped = |who: String| Ok(Some(Done::new(format!("{who} stopped this before I began."), Vec::new())));
     loop {
         if super::paused() {

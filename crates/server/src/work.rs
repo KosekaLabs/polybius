@@ -40,6 +40,7 @@ use crate::{
 };
 
 mod session;
+mod unmerged;
 
 pub use session::resident_work;
 
@@ -601,6 +602,8 @@ struct Copy {
     /// asked, named in the copy's git settings (see `sign`). None when no person asked (a scheduled look): the agent's
     /// commits are its own then.
     author: Option<Identity>,
+    /// The place the work in it was asked in, if known: a branch its commits go onto is kept with it (see `unmerged`).
+    place: Option<crate::jobs::Place>,
 }
 
 /// What the agent is told when it works (`asking`: who approves what it asks in the conversation, if it can ask;
@@ -864,7 +867,7 @@ async fn shared_as_it_is(state: &AppState, channel: Channel) -> Result<Option<Co
     let refs = state.git.refs(&repo).await.map_err(|e| e.to_string())?;
     let Some((_, base)) = refs.get(&head).cloned() else { return Ok(None) };
     let main = head.strip_prefix("refs/heads/").unwrap_or("dev").to_owned();
-    Ok(Some(Copy { channel, shown: path.clone(), path, main, base, writable: false, author: None }))
+    Ok(Some(Copy { channel, shown: path.clone(), path, main, base, writable: false, author: None, place: None }))
 }
 
 /// `prepare`, with the copy in the folder `work` (a resident session's own copies, say).
@@ -892,7 +895,7 @@ async fn prepare_in(
         let Some((_, base)) = refs.get(&head).cloned() else { return Ok(None) };
         (head.strip_prefix("refs/heads/").unwrap_or("dev").to_owned(), base)
     };
-    let copy = Copy { channel, path: path.clone(), shown, main, base, writable, author: None };
+    let copy = Copy { channel, path: path.clone(), shown, main, base, writable, author: None, place: None };
     let mut sound = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
         && std::fs::symlink_metadata(path.join(".git")).is_ok_and(|m| m.is_dir());
     // What the last piece of work committed or left there, if it did not come in, is kept on a branch first; if it
@@ -1251,6 +1254,22 @@ pub(crate) fn asking(asker: &User, me: &User, again: bool, unsent: Option<&str>)
     )
 }
 
+/// What the agent is told to do about the last message, `asker`'s, in `place` (`again`: a restart cut its work on it
+/// short; `since`: when it was asked, then): what `asking` says, then its branches not on the main branch yet (see
+/// `unmerged::told`), then its drafts not sent yet.
+pub(crate) async fn ask_for(
+    state: &AppState,
+    asker: &User,
+    me: &User,
+    place: crate::jobs::Place,
+    again: bool,
+    since: Option<i64>,
+) -> String {
+    let unsent = crate::agent_tools::unsent(state, me, asker, place, since).await;
+    let unmerged = unmerged::told(state, asker, place).await;
+    [Some(asking(asker, me, again, None)), unmerged, unsent].into_iter().flatten().collect::<Vec<_>>().join("\n\n")
+}
+
 /// What a restart that cut the agent's work short says in its place.
 pub(crate) const CUT_SHORT: &str = "Polybius is restarting before I finished: I'll carry on once it is back.";
 
@@ -1360,6 +1379,7 @@ async fn set_up_with(
     let author = author.map(|author| Identity::of(author, &state.public_origin));
     for copy in copies.iter_mut().filter(|c| c.writable) {
         copy.author = author.clone();
+        copy.place = Some(job.place());
         if let Err(problem) = sign(state, copy).await {
             tracing::warn!("The agent's copy of channel {} does not name who asked: {problem}", copy.channel.id);
         }
@@ -1500,9 +1520,7 @@ pub async fn work(
         Asked::Standing(standing) => standing.to_owned(),
         Asked::Message | Asked::Again => {
             let again = matches!(asked, Asked::Again);
-            let since = again.then_some(message.created_at);
-            let unsent = crate::agent_tools::unsent(state, me, &asker, job.place(), since).await;
-            asking(&asker, me, again, unsent.as_deref())
+            ask_for(state, &asker, me, job.place(), again, again.then_some(message.created_at)).await
         }
     };
     let run = loop {
@@ -1788,16 +1806,35 @@ async fn bring_in_as(
         Err(problem) => Err(problem),
     };
     let _ = state.git.run(&repo, &["update-ref", "-d", incoming], None, 1024).await;
-    if result.is_ok() {
+    if let Ok(landed) = &result {
         // The agent tells the channel, so it joins it if it is not in it yet.
         let channel = crate::chat::add_member(state, channel.clone(), me.id).await.unwrap_or_else(|_| channel.clone());
         crate::announce::said_in_channel(state, me, channel.id, &channel.name, &repo, &before).await;
+        // Work on a branch of its own is said in the channel too, for everyone there to see that it is not merged.
+        if let Some(notice) = &landed.notice {
+            crate::agents::post_answer(state, &channel, me, None, None, notice.clone()).await;
+        }
+        // What reached the main branch may hold the agent's branches merged earlier.
+        if landed.onto_main {
+            unmerged::sweep(state, Some(channel.id)).await;
+        }
     }
-    result.map(|(said, onto_main)| Brought { said: Some(said), tip: onto_main.then_some(tip), branched: !onto_main })
+    result.map(|landed| Brought { said: Some(landed.said), tip: landed.onto_main.then_some(tip), branched: !landed.onto_main })
 }
 
-/// Moves the channel's refs to take the agent's commits (`tip`, fetched), as `landing` says. Answers where they went,
-/// in words, and whether onto the main branch.
+/// Where the agent's commits went.
+struct Landed {
+    /// Where, in words, for the place the work was asked in.
+    said: String,
+    /// They went onto the main branch.
+    onto_main: bool,
+    /// What the channel is told when they went onto a branch of their own instead.
+    notice: Option<String>,
+}
+
+/// Moves the channel's refs to take the agent's commits (`tip`, fetched), as `landing` says. When the main branch moved
+/// meanwhile, they are merged with it, the conflicts in append-only logs resolved by keeping both sides (see
+/// `conflicts::merge_keeping_logs`); only another conflict puts them on a branch of their own. Answers where they went.
 #[allow(clippy::too_many_arguments)]
 async fn land(
     state: &AppState,
@@ -1809,7 +1846,7 @@ async fn land(
     now: &str,
     tip: &str,
     landing: Landing,
-) -> Result<(String, bool), String> {
+) -> Result<Landed, String> {
     let (channel, main, base) = (&copy.channel, copy.main.as_str(), copy.base.as_str());
     let range = format!("{now}..{tip}");
     let commits = state
@@ -1821,32 +1858,52 @@ async fn land(
         .unwrap_or(0);
     let said = if commits == 1 { "1 commit".to_owned() } else { format!("{commits} commits") };
     let place = format!("#{}", channel.name);
-    let to_branch = |why: &str| {
-        let branch = format!("{}/{why}-{}", me.username, crate::db::now() / 1000);
-        let state = state.clone();
-        let (repo, tip, identity) = (repo.to_path_buf(), tip.to_owned(), identity.clone());
-        async move {
-            let made = state
-                .git
-                .run_as(&repo, &["update-ref", &format!("refs/heads/{branch}"), &tip, ""], None, 1024, Some(&identity))
-                .await
-                .map_err(|e| e.to_string())?;
-            if made.ok { Ok(branch) } else { Err(format!("git update-ref failed: {}", made.stderr.trim())) }
-        }
+    // What a branch of their own is said as, in the place and in the channel: loudly, for someone to merge it.
+    let (said, place) = (&said, &place);
+    let aside = |files: Vec<String>, why: &'static str| async move {
+        let side = side_branch(state, repo, copy, me, identity, tip, why, files.clone()).await?;
+        let branch = &side.branch;
+        let reminded = "I am told of it at each of my turns until it is merged.";
+        let (are, were, they_are) = if commits == 1 { ("is", "was", "it is") } else { ("are", "were", "they are") };
+        let (here, there) = match why {
+            "clashing" => {
+                let files = if files.is_empty() { String::new() } else { format!(" ({})", in_words(&files)) };
+                (
+                    format!(
+                        "{main} in {place} changed the same lines while I worked{files}, so my {said} {are} on the branch {branch}"
+                    ),
+                    format!("clashed with what {main} got meanwhile{files}, so {they_are} on the branch {branch}"),
+                )
+            }
+            "rewritten" => (
+                format!("my {said} in {place} did not build on {main}, so {they_are} on the branch {branch}"),
+                format!("did not build on {main}, so {they_are} on the branch {branch}"),
+            ),
+            "kept" => (
+                format!("my {said} in {place}, from an earlier request that did not finish, {are} on the branch {branch}"),
+                format!("came from an earlier request that did not finish, so {they_are} on the branch {branch}"),
+            ),
+            _ => (
+                format!("my {said} in {place} {were} left unfinished, so {they_are} on the branch {branch}"),
+                format!(
+                    "{were} left unfinished (stopped, failed or cut short by a restart), so {they_are} on the branch {branch}"
+                ),
+            ),
+        };
+        Ok::<_, String>(Landed {
+            said: format!("**Not on {main}:** {here}: it is not on {main}. {reminded}"),
+            onto_main: false,
+            notice: Some(format!(
+                "**Not on {main}:** my {said} (asked by {asked_by}) {there}: it is not on {main}. {reminded}"
+            )),
+        })
     };
     // Onto the main branch only what builds on where the work started; anything else (a rewritten history, another
     // repository's) goes onto a branch of its own.
     let builds_on = state.git.contains(repo, base, tip).await == Some(true);
     match landing {
-        Landing::Branch(why) => {
-            let branch = to_branch(why).await?;
-            let reason = if why == "kept" { "from an earlier request that did not finish" } else { "unfinished" };
-            Ok((format!("My {said} in {place} ({reason}) are on the branch {branch}, to look at."), false))
-        }
-        Landing::Main if !builds_on => {
-            let branch = to_branch("rewritten").await?;
-            Ok((format!("My {said} in {place} do not build on {main}, so they are on the branch {branch}, to look at."), false))
-        }
+        Landing::Branch(why) => aside(Vec::new(), why).await,
+        Landing::Main if !builds_on => aside(Vec::new(), "rewritten").await,
         Landing::Main if now == base || state.git.contains(repo, now, tip).await == Some(true) => {
             let full = format!("refs/heads/{main}");
             let moved = state
@@ -1857,53 +1914,128 @@ async fn land(
             if !moved.ok {
                 return Err(format!("{main} moved meanwhile: {}", moved.stderr.trim()));
             }
-            Ok((format!("My {said} went onto {main} in {place}."), true))
+            Ok(Landed { said: format!("My {said} went onto {main} in {place}."), onto_main: true, notice: None })
         }
         Landing::Main => {
-            let merged = state
+            let (tree, logs) = match crate::conflicts::merge_keeping_logs(&state.git, repo, now, tip).await {
+                Ok(crate::conflicts::Merged::Tree { tree, logs }) => (tree, logs),
+                Ok(crate::conflicts::Merged::Conflicts(files)) => return aside(files, "clashing").await,
+                Err(problem) => {
+                    tracing::warn!("The agent's work in channel {} could not be merged: {problem}", channel.id);
+                    return aside(Vec::new(), "clashing").await;
+                }
+            };
+            let what = what_merged(state, repo, now, tip, me).await;
+            let kept = if logs.is_empty() {
+                String::new()
+            } else {
+                format!("Both sides added to {}: every entry is kept, {main}'s first.\n\n", logs.join(", "))
+            };
+            let message = format!("merge: {what} with {main}\n\n{kept}Asked-by: {asked_by}\n");
+            // By whoever the work was for, the agent the committer.
+            let by = identity.making(copy.author.as_ref().unwrap_or(identity));
+            let made = state
                 .git
-                .run(repo, &["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", now, tip], None, 1 << 20)
+                .run_with(repo, &["commit-tree", &tree, "-p", now, "-p", tip], Some(message.into_bytes()), 1024, &by)
                 .await
                 .map_err(|e| e.to_string())?;
-            let text = merged.text();
-            let mut parts = text.split('\0').filter(|p| !p.is_empty());
-            let tree = parts.next().unwrap_or_default().to_owned();
-            if merged.code == Some(0) && is_object_id(&tree) {
-                let message = format!("Merge {}'s work into {main}\n\nAsked-by: {asked_by}\n", me.display_name);
-                // By whoever the work was for, the agent the committer.
-                let by = identity.making(copy.author.as_ref().unwrap_or(identity));
-                let made = state
-                    .git
-                    .run_with(repo, &["commit-tree", &tree, "-p", now, "-p", tip], Some(message.into_bytes()), 1024, &by)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let commit = made.text().trim().to_owned();
-                if !made.ok || !is_object_id(&commit) {
-                    return Err(format!("git commit-tree failed: {}", made.stderr.trim()));
-                }
-                let full = format!("refs/heads/{main}");
-                let moved = state
-                    .git
-                    .run_as(repo, &["update-ref", &full, &commit, now], None, 1024, Some(identity))
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if !moved.ok {
-                    return Err(format!("{main} moved meanwhile: {}", moved.stderr.trim()));
-                }
-                Ok((format!("{main} in {place} moved while I worked, so my {said} came in with a merge."), true))
-            } else {
-                // They clash with what changed meanwhile: a branch of their own, for someone to merge.
-                let clashing: Vec<&str> = parts.take(3).collect();
-                let branch = to_branch("clashing").await?;
-                let files = if clashing.is_empty() { String::new() } else { format!(" ({})", clashing.join(", ")) };
-                Ok((
-                    format!(
-                        "{main} in {place} changed the same lines while I worked{files}, so my {said} are on the branch {branch}, to merge."
-                    ),
-                    false,
-                ))
+            let commit = made.text().trim().to_owned();
+            if !made.ok || !is_object_id(&commit) {
+                return Err(format!("git commit-tree failed: {}", made.stderr.trim()));
             }
+            let full = format!("refs/heads/{main}");
+            let moved = state
+                .git
+                .run_as(repo, &["update-ref", &full, &commit, now], None, 1024, Some(identity))
+                .await
+                .map_err(|e| e.to_string())?;
+            if !moved.ok {
+                return Err(format!("{main} moved meanwhile: {}", moved.stderr.trim()));
+            }
+            let logs =
+                if logs.is_empty() { String::new() } else { format!(", both sides' entries kept in {}", in_words(&logs)) };
+            Ok(Landed {
+                said: format!("{main} in {place} moved while I worked, so my {said} came in with a merge{logs}."),
+                onto_main: true,
+                notice: None,
+            })
         }
+    }
+}
+
+/// Files, in words: the first few, and how many more.
+fn in_words(files: &[String]) -> String {
+    const SHOWN: usize = 5;
+    let mut shown = files.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", ");
+    if files.len() > SHOWN {
+        shown.push_str(&format!(" and {} more", files.len() - SHOWN));
+    }
+    shown
+}
+
+/// Puts the agent's commits (`tip`) onto a branch of their own, named for why (`claude/clashing-…`), and keeps it in
+/// the list of its branches not on the main branch, with the files that clashed (see `unmerged`).
+#[allow(clippy::too_many_arguments)]
+async fn side_branch(
+    state: &AppState,
+    repo: &FsPath,
+    copy: &Copy,
+    me: &User,
+    identity: &Identity,
+    tip: &str,
+    why: &str,
+    files: Vec<String>,
+) -> Result<unmerged::Unmerged, String> {
+    let at = crate::db::now() / 1000;
+    let mut refused = String::new();
+    // (A second branch within the same second gets a number after it.)
+    for n in 0..5 {
+        let branch = if n == 0 { format!("{}/{why}-{at}", me.username) } else { format!("{}/{why}-{at}-{n}", me.username) };
+        let made = state
+            .git
+            .run_as(repo, &["update-ref", &format!("refs/heads/{branch}"), tip, ""], None, 1024, Some(identity))
+            .await
+            .map_err(|e| e.to_string())?;
+        if made.ok {
+            let side = unmerged::Unmerged { channel: copy.channel.id, branch, why: why.to_owned(), files, place: copy.place };
+            unmerged::record(state, &side).await;
+            return Ok(side);
+        }
+        refused = made.stderr;
+    }
+    Err(format!("git update-ref failed: {}", refused.trim()))
+}
+
+/// What the agent's commits from `now` to `tip` are, in a few words, for a merge's message: the newest one's subject
+/// without its type (`feat: `), and how many more there are.
+async fn what_merged(state: &AppState, repo: &FsPath, now: &str, tip: &str, me: &User) -> String {
+    let range = format!("{now}..{tip}");
+    let subjects: Vec<String> = match state.git.run(repo, &["log", "--no-merges", "--format=%s", &range], None, 1 << 20).await {
+        Ok(ran) if ran.ok => ran.text().lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect(),
+        _ => Vec::new(),
+    };
+    merged_in_words(&subjects, &me.display_name)
+}
+
+/// The commits merged, newest first by their subjects, in a few words (`agent`: whose work it is, for none).
+fn merged_in_words(subjects: &[String], agent: &str) -> String {
+    let Some(newest) = subjects.first() else { return format!("{agent}'s work") };
+    // A Conventional Commits subject, `type(scope)!: what`, says what after its type.
+    let what = match newest.split_once(": ") {
+        Some((kind, what))
+            if !kind.is_empty()
+                && kind.len() <= 40
+                && !what.trim().is_empty()
+                && kind.chars().all(|c| c.is_ascii_alphanumeric() || "()!-_/.,".contains(c)) =>
+        {
+            what.trim()
+        }
+        _ => newest.as_str(),
+    };
+    match subjects.len() - 1 {
+        0 => what.to_owned(),
+        1 => format!("{what} (and 1 more commit)"),
+        more => format!("{what} (and {more} more commits)"),
     }
 }
 
@@ -1934,6 +2066,316 @@ pub(crate) mod tests {
             .unwrap()
             .code()
             .unwrap_or(-1)
+    }
+
+    /// Git in a test's own working tree, as a tester.
+    fn git_in(dir: &FsPath, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=Tester", "-c", "user.email=tester@example.com", "-c", "core.hooksPath=/dev/null"])
+            .args(["-c", "commit.gpgsign=false", "-c", "init.defaultBranch=dev"])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// Writes files in a working tree and commits them on the branch it is on.
+    fn commit(tree: &FsPath, files: &[(&str, &str)], message: &str) -> String {
+        for (path, text) in files {
+            let path = tree.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        git_in(tree, &["add", "--all"]);
+        git_in(tree, &["commit", "--quiet", "-m", message]);
+        git_in(tree, &["rev-parse", "HEAD"])
+    }
+
+    /// A workspace to land the agent's work in: its admin (1, Amon), a member (2, Qwent) and the agent (3, Claude).
+    async fn landing_workspace(name: &str) -> (AppState, std::path::PathBuf) {
+        let data = std::env::temp_dir().join(format!("polybius-landing-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let state = crate::open_workspace(data.clone()).await.unwrap();
+        state
+            .db
+            .conn()
+            .await
+            .execute_batch(
+                "INSERT INTO users (username, display_name, password_hash, is_admin, is_agent, created_at)
+                 VALUES ('amon', 'Amon', '!', 1, 0, 0), ('qwent', 'Qwent', '!', 0, 0, 0), ('claude', 'Claude', '!', 0, 1, 0);",
+            )
+            .await
+            .unwrap();
+        (state, data)
+    }
+
+    /// A channel (with its admin in it) whose repository holds `files` on dev, a working tree of it, and the commit.
+    async fn channel_with(state: &AppState, name: &str, files: &[(&str, &str)]) -> (Channel, PathBuf, PathBuf, String) {
+        let id = {
+            let conn = state.db.conn().await;
+            conn.execute("INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', ?1, 1, 0)", [name])
+                .await
+                .unwrap();
+            let mut rows = conn.query("SELECT id FROM channels WHERE name = ?1", [name]).await.unwrap();
+            let id: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();
+            drop(rows);
+            conn.execute("INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, 1, 0)", [id]).await.unwrap();
+            id
+        };
+        let channel = crate::chat::channel_by_id(&state.db, id).await.unwrap().unwrap();
+        let repo = state.git.path_of(id);
+        state.git.init(&repo).await.unwrap();
+        let tree = state.data.join(format!("tree-{name}"));
+        std::fs::create_dir_all(&tree).unwrap();
+        git_in(&tree, &["init", "--quiet"]);
+        let base = commit(&tree, files, "docs: the start");
+        git_in(&tree, &["push", "--quiet", &repo.to_string_lossy(), "dev"]);
+        (channel, repo, tree, base)
+    }
+
+    /// The agent's commits, made from `base`, each with its files, fetched into the repository; the working tree back
+    /// on dev. Answers the last.
+    fn agent_commits(tree: &FsPath, repo: &FsPath, base: &str, commits: &[(&[(&str, &str)], &str)]) -> String {
+        git_in(tree, &["checkout", "--quiet", "-B", "agent", base]);
+        let mut tip = base.to_owned();
+        for (files, message) in commits {
+            tip = commit(tree, files, message);
+        }
+        git_in(tree, &["push", "--quiet", "--force", &repo.to_string_lossy(), "agent:refs/polybius/agent-incoming"]);
+        git_in(tree, &["checkout", "--quiet", "dev"]);
+        tip
+    }
+
+    /// What dev got meanwhile, pushed.
+    fn dev_moves(tree: &FsPath, repo: &FsPath, files: &[(&str, &str)], message: &str) -> String {
+        let now = commit(tree, files, message);
+        git_in(tree, &["push", "--quiet", &repo.to_string_lossy(), "dev"]);
+        now
+    }
+
+    /// Lands the agent's commits (`tip`) as `landing` says, from `base`, while dev is at `now`, for work asked at `place`.
+    #[allow(clippy::too_many_arguments)]
+    async fn landed(
+        state: &AppState,
+        channel: &Channel,
+        repo: &FsPath,
+        base: &str,
+        now: &str,
+        tip: &str,
+        landing: Landing,
+        place: crate::jobs::Place,
+    ) -> Landed {
+        let me = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
+        let copy = Copy {
+            channel: channel.clone(),
+            path: repo.to_path_buf(),
+            shown: repo.to_path_buf(),
+            main: "dev".into(),
+            base: base.into(),
+            writable: true,
+            author: None,
+            place: Some(place),
+        };
+        let identity = Identity::of(&me, &state.public_origin);
+        land(state, repo, &copy, &me, "Amon", &identity, now, tip, landing).await.unwrap()
+    }
+
+    fn message_of(repo: &FsPath, commit: &str) -> String {
+        git_in(repo, &["--git-dir", &repo.to_string_lossy(), "log", "-1", "--format=%B", commit])
+    }
+
+    fn file_at(repo: &FsPath, what: &str) -> String {
+        git_in(repo, &["--git-dir", &repo.to_string_lossy(), "show", what])
+    }
+
+    const LOG: &str = "# Log\n\n## One\n\n- the first entry\n";
+
+    #[tokio::test]
+    async fn the_agents_work_lands_on_dev_fast_forward_or_merged_logs_and_all() {
+        let (state, data) = landing_workspace("main").await;
+        let place = (1, None);
+        let start = [("Log.md", LOG), ("notes/DevLog.md", LOG), ("a.rs", "fn a() {}\n"), ("b.md", "b\n")];
+
+        // Nothing moved on dev: its branch moves forward to the agent's commits.
+        let (channel, repo, tree, base) = channel_with(&state, "forward", &start).await;
+        let tip = agent_commits(&tree, &repo, &base, &[(&[("a.rs", "fn a() { 1 }\n")], "fix: a")]);
+        let done = landed(&state, &channel, &repo, &base, &base, &tip, Landing::Main, place).await;
+        assert!(done.onto_main && done.notice.is_none());
+        assert_eq!(done.said, "My 1 commit went onto dev in #forward.");
+        assert_eq!(state.git.branch(&repo, "dev").await.unwrap(), tip);
+
+        // Dev moved elsewhere: a merge, named for what it brings.
+        let (channel, repo, tree, base) = channel_with(&state, "clean", &start).await;
+        let tip = agent_commits(&tree, &repo, &base, &[(&[("a.rs", "fn a() { 1 }\n")], "fix(server): the answer is one")]);
+        let now = dev_moves(&tree, &repo, &[("b.md", "b, better\n")], "docs: b");
+        let done = landed(&state, &channel, &repo, &base, &now, &tip, Landing::Main, place).await;
+        assert!(done.onto_main && done.notice.is_none());
+        assert_eq!(done.said, "dev in #clean moved while I worked, so my 1 commit came in with a merge.");
+        let merge = state.git.branch(&repo, "dev").await.unwrap();
+        assert_eq!(git_in(&repo, &["--git-dir", &repo.to_string_lossy(), "rev-parse", &format!("{merge}^1")]), now);
+        assert_eq!(git_in(&repo, &["--git-dir", &repo.to_string_lossy(), "rev-parse", &format!("{merge}^2")]), tip);
+        let message = message_of(&repo, &merge);
+        assert_eq!(message, "merge: the answer is one with dev\n\nAsked-by: Amon");
+        assert_eq!(file_at(&repo, "dev:b.md"), "b, better");
+        assert_eq!(file_at(&repo, "dev:a.rs"), "fn a() { 1 }");
+
+        // Both added an entry to the logs (one in a folder): each log keeps both, dev's first, without markers.
+        let (channel, repo, tree, base) = channel_with(&state, "logs", &start).await;
+        let ours = format!("{LOG}\n## Two, by the agent\n\n- its entry\n");
+        let theirs = format!("{LOG}\n## Two, on dev\n\n- dev's entry\n- and a second line\n");
+        let first: &[(&str, &str)] = &[("Log.md", &ours), ("notes/DevLog.md", &ours), ("a.rs", "fn a() { 2 }\n")];
+        let second: &[(&str, &str)] = &[("b.md", "b from the agent\n")];
+        let tip = agent_commits(&tree, &repo, &base, &[(first, "feat: two"), (second, "docs: b by the agent")]);
+        let now = dev_moves(&tree, &repo, &[("Log.md", &theirs), ("notes/DevLog.md", &theirs)], "docs: two on dev");
+        let done = landed(&state, &channel, &repo, &base, &now, &tip, Landing::Main, place).await;
+        assert!(done.onto_main && done.notice.is_none(), "{}", done.said);
+        assert_eq!(
+            done.said,
+            "dev in #logs moved while I worked, so my 2 commits came in with a merge, both sides' entries kept in Log.md, \
+             notes/DevLog.md."
+        );
+        let both =
+            format!("{LOG}\n## Two, on dev\n\n- dev's entry\n- and a second line\n\n## Two, by the agent\n\n- its entry\n");
+        for log in ["Log.md", "notes/DevLog.md"] {
+            let merge = state.git.branch(&repo, "dev").await.unwrap();
+            let ran = state.git.run(&repo, &["show", &format!("{merge}:{log}")], None, 1 << 20).await.unwrap();
+            assert_eq!(ran.text(), both, "{log}");
+        }
+        assert_eq!(file_at(&repo, "dev:a.rs"), "fn a() { 2 }");
+        assert_eq!(file_at(&repo, "dev:b.md"), "b from the agent");
+        let message = message_of(&repo, "dev");
+        assert_eq!(
+            message,
+            "merge: b by the agent (and 1 more commit) with dev\n\nBoth sides added to Log.md, notes/DevLog.md: every \
+             entry is kept, dev's first.\n\nAsked-by: Amon"
+        );
+        // Nothing was set aside.
+        assert!(unmerged::sweep(&state, None).await.is_empty());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_real_clash_goes_onto_a_branch_said_loudly_and_listed_until_merged() {
+        let (state, data) = landing_workspace("clash").await;
+        let (here, elsewhere) = ((1, Some(40)), (1, None));
+        let start = [("Log.md", LOG), ("a.rs", "fn a() {}\n")];
+        let (channel, repo, tree, base) = channel_with(&state, "polybius", &start).await;
+        let ours = format!("{LOG}\n## Two\n\n- the agent's\n");
+        let tip = agent_commits(&tree, &repo, &base, &[(&[("Log.md", &ours), ("a.rs", "fn a() { 1 }\n")], "fix: a is one")]);
+        let theirs = format!("{LOG}\n## Two\n\n- dev's\n");
+        let now = dev_moves(&tree, &repo, &[("Log.md", &theirs), ("a.rs", "fn a() { 2 }\n")], "fix: a is two");
+        let done = landed(&state, &channel, &repo, &base, &now, &tip, Landing::Main, here).await;
+
+        // Dev stays as it was; the commits are on a branch of their own, said in the place and in the channel.
+        assert!(!done.onto_main);
+        assert_eq!(state.git.branch(&repo, "dev").await.unwrap(), now);
+        let listed = unmerged::sweep(&state, None).await;
+        assert_eq!(listed.len(), 1);
+        let (clash, main) = &listed[0];
+        assert_eq!(main, "dev");
+        assert!(clash.branch.starts_with("claude/clashing-"), "{}", clash.branch);
+        assert_eq!(state.git.branch(&repo, &clash.branch).await.unwrap(), tip);
+        assert_eq!(
+            (clash.why.as_str(), clash.files.clone(), clash.place),
+            ("clashing", vec!["Log.md".into(), "a.rs".into()], Some(here))
+        );
+        let branch = &clash.branch;
+        assert_eq!(
+            done.said,
+            format!(
+                "**Not on dev:** dev in #polybius changed the same lines while I worked (Log.md, a.rs), so my 1 commit is \
+                 on the branch {branch}: it is not on dev. I am told of it at each of my turns until it is merged."
+            )
+        );
+        let notice = done.notice.unwrap();
+        assert!(
+            notice
+                .starts_with("**Not on dev:** my 1 commit (asked by Amon) clashed with what dev got meanwhile (Log.md, a.rs)")
+        );
+        assert!(notice.contains(&format!("on the branch {branch}: it is not on dev.")), "{notice}");
+
+        // Work a restart cut short, elsewhere: on a branch of its own too.
+        let unfinished = agent_commits(&tree, &repo, &now, &[(&[("b.md", "half\n")], "wip: b")]);
+        let done = landed(&state, &channel, &repo, &now, &now, &unfinished, Landing::Branch("stopped"), elsewhere).await;
+        assert!(
+            !done.onto_main && done.said.contains("my 1 commit in #polybius was left unfinished, so it is on"),
+            "{}",
+            done.said
+        );
+        let stopped = unmerged::sweep(&state, None).await.into_iter().map(|(u, _)| u).find(|u| u.why == "stopped").unwrap();
+        assert!(stopped.branch.starts_with("claude/stopped-"));
+
+        // The agent is told of both as its turns begin, where it may change the channel; the one from where it is now
+        // marked as such.
+        let admin = crate::auth::user_by_id(&state.db, 1).await.unwrap().unwrap();
+        let member = crate::auth::user_by_id(&state.db, 2).await.unwrap().unwrap();
+        let told = unmerged::told(&state, &admin, here).await.unwrap();
+        let repository = repo.display();
+        assert!(
+            told.contains(&format!(
+                "- #polybius: {branch} in {repository} (it clashed with dev in Log.md, a.rs; from this conversation)"
+            )),
+            "{told}"
+        );
+        assert!(
+            told.contains(&format!(
+                "- #polybius: {} in {repository} (unfinished: stopped, failed or cut short by a restart)\n",
+                stopped.branch
+            )),
+            "{told}"
+        );
+        let told = unmerged::told(&state, &admin, elsewhere).await.unwrap();
+        assert!(
+            told.contains(&format!(
+                "{} in {repository} (unfinished: stopped, failed or cut short by a restart; from this conversation)",
+                stopped.branch
+            )),
+            "{told}"
+        );
+        assert!(!told.contains(&format!("{branch} in {repository} (it clashed with dev in Log.md, a.rs; from")), "{told}");
+        // Not where the asker may not change the channel.
+        assert!(unmerged::told(&state, &member, here).await.is_none());
+
+        // The clash merged into dev (by the agent, through its copy): no longer listed. The stopped branch, deleted: no
+        // longer listed either.
+        git_in(&tree, &["fetch", "--quiet", &repo.to_string_lossy(), branch]);
+        git_in(&tree, &["merge", "--quiet", "-s", "ours", "-m", "merge: the clash, set aside", "FETCH_HEAD"]);
+        git_in(&tree, &["push", "--quiet", &repo.to_string_lossy(), "dev"]);
+        let left: Vec<String> = unmerged::sweep(&state, Some(channel.id)).await.into_iter().map(|(u, _)| u.branch).collect();
+        assert_eq!(left, std::slice::from_ref(&stopped.branch));
+        git_in(&repo, &["--git-dir", &repo.to_string_lossy(), "update-ref", "-d", &format!("refs/heads/{}", stopped.branch)]);
+        assert!(unmerged::told(&state, &admin, here).await.is_none());
+        let rows = state
+            .db
+            .conn()
+            .await
+            .query("SELECT COUNT(*) FROM agent_branches", ())
+            .await
+            .unwrap()
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get::<i64>(0)
+            .unwrap();
+        assert_eq!(rows, 0);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_merge_is_named_for_what_it_brings() {
+        let subjects = |s: &[&str]| s.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(merged_in_words(&subjects(&["feat(web)!: a new sidebar"]), "Claude"), "a new sidebar");
+        assert_eq!(merged_in_words(&subjects(&["Fix the thing"]), "Claude"), "Fix the thing");
+        assert_eq!(merged_in_words(&subjects(&["docs: x", "fix: y", "fix: z"]), "Claude"), "x (and 2 more commits)");
+        assert_eq!(merged_in_words(&[], "Claude"), "Claude's work");
     }
 
     #[test]

@@ -357,6 +357,21 @@ const MIGRATIONS: &[&str] = &[
     "
     ALTER TABLE channels ADD COLUMN picture INTEGER;
     ",
+    // 26: the agent's work left on branches of their own, not on their channel's main branch: the branch, why (it
+    // clashed, or was stopped), the files that clashed, and the place it was asked in (0: none). Each is forgotten once
+    // its commits reach the main branch, or the branch is gone.
+    "
+    CREATE TABLE agent_branches (
+        channel_id INTEGER NOT NULL,
+        branch TEXT NOT NULL,
+        why TEXT NOT NULL,
+        files TEXT NOT NULL DEFAULT '',
+        place_channel INTEGER NOT NULL DEFAULT 0,
+        place_thread INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (channel_id, branch)
+    );
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:
