@@ -589,21 +589,25 @@ fn message_view(
         None => view! {
             (if editing.get() == Some(id) {
                 view! {
-                    div(class="space-y-1/2 py-1/3") {
+                    div(class="space-y-1/2") {
                         textarea(class="field text-[15px]", rows="3", bind:value=draft, on:keydown=on_edit_key)
                         p(class="hint") { "Enter saves, Escape cancels." }
                     }
                 }
             } else {
+                // The text and whether it was edited, as one block (none, for a message that is only its files).
                 let (body, edited) = text.get_clone().unwrap_or_default();
                 let html = if body.trim().is_empty() { String::new() } else { crate::markdown::render(&body, &usernames, None) };
+                if html.is_empty() && !edited {
+                    return view! {};
+                }
                 let body_view = if html.is_empty() {
                     view! {}
                 } else {
                     view! { div(class="message-body break-words text-[15px] leading-relaxed text-text", dangerously_set_inner_html=html, on:click=crate::notes::follow_link) }
                 };
                 let edited_view = if edited { view! { span(class="text-xs text-faint") { "(edited)" } } } else { view! {} };
-                view! { (body_view) (edited_view) }
+                view! { div { (body_view) (edited_view) } }
             })
         },
     };
@@ -627,7 +631,8 @@ fn message_view(
         view! {}
     };
 
-    let base = if with_header { "msg group mt-1 flex gap-1 px-1 pt-1 pb-1/3" } else { "msg group flex gap-1 px-1 py-1/5" };
+    // (Its inset and the space between its blocks are the message's own: `.msg`, `.msg-blocks`.)
+    let base = if with_header { "msg group mt-1" } else { "msg group" };
     let class = move || match (held.get(), pressing.get()) {
         (true, _) => format!("{base} msg-held"),
         (false, true) => format!("{base} msg-pressing"),
@@ -645,27 +650,29 @@ fn message_view(
             on:contextmenu=on_menu,
         ) {
             div(class="flex-none") { (lead) }
-            div(class="min-w-0 flex-1") {
+            div(class="msg-main") {
                 (header)
-                (quote)
-                (body_area)
-                (attachments)
-                (if !in_thread && replies.get() > 0 {
-                    let count = replies.get();
-                    view! {
-                        button(
-                            r#type="button",
-                            class="btn btn-small mt-1/3 -ml-1 text-[var(--accent-strong)]",
-                            on:click=move |_| store.open_thread(id),
-                        ) {
-                            (icon("chat-round-line", "h-4 w-4"))
-                            (if count == 1 { "1 reply".to_string() } else { format!("{count} replies") })
+                div(class="msg-blocks") {
+                    (quote)
+                    (body_area)
+                    (attachments)
+                    (if !in_thread && replies.get() > 0 {
+                        let count = replies.get();
+                        view! {
+                            button(
+                                r#type="button",
+                                class="btn btn-small -ml-1 self-start text-[var(--accent-strong)]",
+                                on:click=move |_| store.open_thread(id),
+                            ) {
+                                (icon("chat-round-line", "h-4 w-4"))
+                                (if count == 1 { "1 reply".to_string() } else { format!("{count} replies") })
+                            }
                         }
-                    }
-                } else {
-                    view! {}
-                })
-                (read)
+                    } else {
+                        view! {}
+                    })
+                    (read)
+                }
             }
             div(class="msg-actions glass", on:click=on_tool_used) {
                 (if in_thread { view! {} } else {
