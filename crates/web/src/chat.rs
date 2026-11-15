@@ -313,7 +313,7 @@ fn message_view(
     // What a message says is copied as it was written (its Markdown); a card's text is not what it shows.
     let copyable = push.is_none() && initial.pull.is_none() && initial.permission.is_none();
     let copied = create_signal(false);
-    // Held on a touch screen, a message shows its actions until the next press elsewhere or a button used.
+    // Held on a touch screen, a message shows its actions until a tap on it, the next press elsewhere or a button used.
     let key = (id, in_thread);
     let held = create_selector(move || store.held.get() == Some(key));
     let pressing = create_signal(false);
@@ -391,9 +391,13 @@ fn message_view(
     // A finger resting on the message: where it went down, and the wait before the actions show. Moving it (a scroll,
     // which also cancels the pointer) or lifting it early drops the press.
     let press: Rc<RefCell<Option<(Timeout, i32, i32)>>> = Rc::default();
+    // Its actions shown, a tap on the message closes them (a press held again keeps them).
+    let closing: Rc<Cell<bool>> = Rc::default();
     let on_press = {
         let press = press.clone();
+        let closing = closing.clone();
         move |e: web_sys::PointerEvent| {
+            closing.set(false);
             let on_tool = e
                 .target()
                 .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
@@ -403,6 +407,7 @@ fn message_view(
                 return;
             }
             *press.borrow_mut() = Some((Timeout::new(HOLD_MS, move || hold(store, key)), e.client_x(), e.client_y()));
+            closing.set(held.get_untracked());
             pressing.set(true);
         }
     };
@@ -430,7 +435,16 @@ fn message_view(
     };
     let on_lift = {
         let drop_press = drop_press.clone();
-        move |_: web_sys::PointerEvent| drop_press()
+        let press = press.clone();
+        move |_: web_sys::PointerEvent| {
+            let tapped = closing.replace(false) && press.borrow().is_some() && !HELD_PRESS.get();
+            drop_press();
+            if tapped {
+                // The click this tap sends goes nowhere (not even to a link): it only closed the actions.
+                HELD_PRESS.set(true);
+                release();
+            }
+        }
     };
     let on_cancel = move |_: web_sys::PointerEvent| drop_press();
     // The touch screen's own long-press menu (Android's) gives way to the message's actions.
