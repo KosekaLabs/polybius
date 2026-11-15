@@ -753,6 +753,34 @@
 		margin: auto 0;
 	}
 
+	/* A channel's gear, for whoever manages it: shown while its entry is hovered, or while it has the keyboard's focus,
+	 * in the drop's place; the name keeps clear of it meanwhile. A touch screen opens the settings with a long press. */
+	.side-gear {
+		opacity: 0;
+		pointer-events: none;
+		transition: opacity 0.2s var(--ease);
+	}
+
+	.side-gear:focus-visible {
+		opacity: 1;
+		pointer-events: auto;
+	}
+
+	@media (hover: hover) {
+		.side-entry.manageable:hover > .side-gear {
+			opacity: 1;
+			pointer-events: auto;
+		}
+
+		.side-entry.manageable:hover > .side-row {
+			padding-right: calc(2.25rem + var(--space));
+		}
+
+		.side-entry.manageable:hover > .side-row > .dot {
+			display: none;
+		}
+	}
+
 	/* The drop for something new, on the same axis (past the row's own padding); beside an action, just before it. */
 	.side-row > .dot {
 		margin-right: calc(var(--side-axis) - var(--space) - 0.25rem);
