@@ -639,6 +639,10 @@ fn message(m: &Message, users: &[User]) -> Value {
     if m.edited_at.is_some() {
         shown["edited"] = Value::Bool(true);
     }
+    // A commit notice is posted as from its commits' author, in words Polybius wrote: not what they said.
+    if m.push.is_some() {
+        shown["kind"] = json!("commit notice");
+    }
     shown
 }
 

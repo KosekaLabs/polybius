@@ -1036,6 +1036,13 @@ pub struct CommitSummary {
     /// Who committed it, if not its author (the agent, for whoever asked).
     #[serde(default)]
     pub committer: Option<String>,
+    /// The party who wrote it, when its author's address is one of a party's (their GitHub account's, or their
+    /// username at the server's host): shown with their picture and name, its commit notice posted as theirs.
+    #[serde(default)]
+    pub author_id: Option<Id>,
+    /// The party who committed it, when another than its author and known.
+    #[serde(default)]
+    pub committer_id: Option<Id>,
 }
 
 /// What `GET /api/channels/{id}/repository/tree?rev=&path=` answers: a folder at a commit, with the latest commit
@@ -1096,6 +1103,11 @@ pub struct CommitDetail {
     pub time: Timestamp,
     /// Who committed it, if not its author.
     pub committer: Option<String>,
+    /// The parties who wrote and committed it, when known (as in `CommitSummary`).
+    #[serde(default)]
+    pub author_id: Option<Id>,
+    #[serde(default)]
+    pub committer_id: Option<Id>,
     pub parents: Vec<String>,
     /// Compared with its first parent.
     pub files: Vec<FileChange>,

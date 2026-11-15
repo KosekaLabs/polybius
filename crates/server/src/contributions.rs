@@ -99,6 +99,60 @@ impl Whom {
     }
 }
 
+/// Which party each address belongs to, to tell who wrote a commit and who committed it: the addresses Polybius gives
+/// each party's commits (their GitHub account's, in either of GitHub's forms, and their username at the server's
+/// host). An address two parties would share names neither.
+#[derive(Clone, Debug, Default)]
+pub struct Authors(HashMap<String, Option<Id>>);
+
+impl Authors {
+    /// The parties `users`, on a server people open at `public_origin`.
+    pub fn of(users: &[User], public_origin: &str) -> Self {
+        let mut map: HashMap<String, Option<Id>> = HashMap::new();
+        for user in users {
+            for address in Whom::of(user, public_origin).addresses {
+                map.entry(address).and_modify(|id| *id = id.filter(|id| *id == user.id)).or_insert(Some(user.id));
+            }
+        }
+        Self(map)
+    }
+
+    /// The workspace's parties, as they are now.
+    pub async fn load(state: &AppState) -> Self {
+        match crate::auth::all_users(&state.db).await {
+            Ok(users) => Self::of(&users, &state.public_origin),
+            Err(e) => {
+                tracing::warn!("Could not read the parties, to tell who wrote the commits: {e}");
+                Self::default()
+            }
+        }
+    }
+
+    /// The party whose address `address` is.
+    pub fn party(&self, address: &str) -> Option<Id> {
+        self.0.get(&address.trim().to_lowercase()).copied().flatten()
+    }
+
+    /// Commits as git listed them, with the parties who wrote and committed them. A commit its author's party
+    /// committed under another address (or name) is theirs alone.
+    pub fn name(&self, listed: Vec<crate::repos::Listed>) -> Vec<polybius_protocol::CommitSummary> {
+        listed.into_iter().map(|listed| self.name_one(listed)).collect()
+    }
+
+    pub fn name_one(&self, listed: crate::repos::Listed) -> polybius_protocol::CommitSummary {
+        let mut commit = listed.commit;
+        commit.author_id = self.party(&listed.author_address);
+        if commit.committer.is_some() {
+            commit.committer_id = self.party(&listed.committer_address);
+            if commit.author_id.is_some() && commit.committer_id == commit.author_id {
+                commit.committer = None;
+                commit.committer_id = None;
+            }
+        }
+        commit
+    }
+}
+
 /// The commits read from each repository (by where it is), with the head they were read at.
 type Cache = Mutex<HashMap<PathBuf, (String, Arc<Vec<Commit>>)>>;
 
