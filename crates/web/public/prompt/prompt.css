@@ -301,11 +301,11 @@
 	white-space: nowrap;
 	vertical-align: -0.32em;
 	cursor: default;
-	/* A long press shows the file's preview, not the system's menu. */
+	/* A finger held on it brings up no system menu (a tap shows its preview). */
 	-webkit-touch-callout: none;
 }
 
-/* The accent laid over the whole pill: hovered or revealed, and selected (the selection's colour paints no chip). */
+/* The accent laid over the whole pill: hovered or previewed, and selected (the selection's colour paints no chip). */
 .pbx-chip::before {
 	content: "";
 	position: absolute;
@@ -317,7 +317,7 @@
 	transition: opacity 0.28s var(--pbx-ease);
 }
 
-.pbx-chip[data-reveal]::before {
+.pbx-chip[data-previewed]::before {
 	opacity: 0.12;
 }
 
@@ -376,32 +376,6 @@
 	color: transparent;
 	font-size: 0;
 	line-height: 0;
-}
-
-.pbx-chip-x {
-	position: absolute;
-	top: 0.18em;
-	left: 0.18em;
-	display: grid;
-	place-items: center;
-	width: 1em;
-	height: 1em;
-	border-radius: 50%;
-	background-color: rgb(var(--pbx-text-rgb) / 0.72);
-	color: var(--pbx-bg);
-	cursor: pointer;
-	opacity: 0;
-	pointer-events: none;
-	transition: opacity 0.28s var(--pbx-ease);
-}
-
-.pbx-chip-x .pbx-icon {
-	width: 70%;
-	height: 70%;
-}
-
-.pbx:not([data-disabled]) .pbx-chip[data-reveal] .pbx-chip-x {
-	opacity: 1;
 }
 
 /* Uploading: the face dims and a band of light sweeps across. */
@@ -902,11 +876,6 @@
 		opacity: 0.12;
 	}
 
-	.pbx:not([data-disabled]) .pbx-chip:hover .pbx-chip-x {
-		opacity: 1;
-		pointer-events: auto;
-	}
-
 	.pbx:not([data-disabled]) .pbx-round:hover,
 	.pbx:not([data-disabled]) .pbx-rec:hover {
 		background-color: var(--pbx-hover);
@@ -979,6 +948,15 @@
 .pbx[data-look="bubble"] .pbx-block {
 	margin-right: 0;
 	margin-left: 0;
+}
+
+/* ------------------------------------------------------------------------------------------------------------------
+ * No tools (`tools: false`, a message being edited): no attach or record button, the text from the box's start.
+ * ---------------------------------------------------------------------------------------------------------------- */
+
+.pbx[data-tools="none"] .pbx-tools,
+.pbx[data-tools="none"] .pbx-record {
+	display: none;
 }
 
 /* ------------------------------------------------------------------------------------------------------------------
