@@ -184,6 +184,37 @@ fn depth(path: &str) -> usize {
     path.matches('/').count()
 }
 
+/// The folders holding a path, outermost first (`a/b/c.md`: `a`, then `a/b`).
+fn folders_above(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/').map(move |(at, _)| &path[..at])
+}
+
+/// Whether a path is the folder's own or under it.
+fn within(path: &str, folder: &str) -> bool {
+    path.strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Where a path goes when `from` moves to `to`: the path moved, or one under the folder moved.
+fn moved(path: &str, from: &str, to: &str) -> Option<String> {
+    let rest = path.strip_prefix(from)?;
+    if rest.is_empty() { Some(to.to_owned()) } else { rest.strip_prefix('/').map(|rest| format!("{to}/{rest}")) }
+}
+
+/// Whether an entry shows in the tree: every folder holding it is open (what is at the top always shows).
+fn in_open_folders(path: &str, opened: &std::collections::HashSet<String>) -> bool {
+    folders_above(path).all(|folder| opened.contains(folder))
+}
+
+/// Opens the folders holding a path, so that it shows in the tree.
+fn open_folders_of(opened: Signal<std::collections::HashSet<String>>, path: &str) {
+    // (Read first, written after: a signal is never written inside another's reading.)
+    let closed: Vec<String> =
+        opened.with_untracked(|o| folders_above(path).filter(|f| !o.contains(*f)).map(str::to_owned).collect());
+    if !closed.is_empty() {
+        opened.update(|o| o.extend(closed));
+    }
+}
+
 fn is_image(path: &str) -> bool {
     let lower = path.to_lowercase();
     [".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif"].iter().any(|ext| lower.ends_with(ext))
@@ -280,7 +311,9 @@ fn load_tree(store: Store, channel_id: Id) {
 pub fn Folder() -> View {
     let store = use_context::<Store>();
     let current = create_selector(move || store.current.get());
-    let collapsed = create_signal(std::collections::HashSet::<String>::new());
+    // The folders opened, by their paths: every folder starts closed. (The pane is made again for each conversation, so
+    // nothing opened in one stays open in another.)
+    let opened = create_signal(std::collections::HashSet::<String>::new());
     // Only documents show at first (notes, whiteboards, PDFs, and the folders holding them); the rest (code, images)
     // is there for whoever asks.
     let show_all = create_signal(false);
@@ -315,6 +348,23 @@ pub fn Folder() -> View {
         }
         if let Some(id) = current.get_untracked() {
             load_tree(store, id);
+        }
+    });
+    // What is open shows in the tree: the note, board or file open, or the code file shown, opens the folders holding it.
+    let open_item = create_selector(move || {
+        store.open_path.get_clone().or_else(|| {
+            if !store.files_repo.get() {
+                return None;
+            }
+            store.code.with(|c| match c {
+                CodeView::File { path } => Some(path.clone()),
+                _ => None,
+            })
+        })
+    });
+    create_effect(move || {
+        if let Some(path) = open_item.get_clone() {
+            open_folders_of(opened, &path);
         }
     });
 
@@ -353,8 +403,14 @@ pub fn Folder() -> View {
         let Some(name) = prompt("Name of the new folder", "") else { return };
         let path = joined(&target_folder(), &name);
         spawn_local(async move {
-            match api::post::<()>(&format!("/api/channels/{channel_id}/folders"), &NewFolder { path }).await {
-                Ok(()) => load_tree(store, channel_id),
+            match api::post::<()>(&format!("/api/channels/{channel_id}/folders"), &NewFolder { path: path.clone() }).await {
+                Ok(()) => {
+                    // The new folder shows: the folders holding it open.
+                    if opened.is_alive() {
+                        open_folders_of(opened, &path);
+                    }
+                    load_tree(store, channel_id);
+                }
                 Err(e) => store.fail(e),
             }
         });
@@ -370,6 +426,7 @@ pub fn Folder() -> View {
             if !is_document(entry_kind_of(&path)) {
                 show_all.set(true);
             }
+            open_folders_of(opened, &path);
             spawn_local(async move {
                 match api::upload_to_folder(channel_id, &path, &file).await {
                     Ok(()) => load_tree(store, channel_id),
@@ -383,9 +440,7 @@ pub fn Folder() -> View {
     // The note open, or the folder holding it, is not moved or deleted while it has changes on their way.
     let busy_with = move |path: &str| {
         store.note_dirty.get_untracked()
-            && store.open_path.with_untracked(|open| {
-                open.as_deref().is_some_and(|open| open == path || open.starts_with(&format!("{path}/")))
-            })
+            && store.open_path.with_untracked(|open| open.as_deref().is_some_and(|open| within(open, path)))
     };
     let rename = move |path: String| {
         let Some(channel_id) = current.get() else { return };
@@ -401,12 +456,13 @@ pub fn Folder() -> View {
                 Ok(()) => {
                     // The note open follows its own move, or its folder's.
                     let open = store.open_path.get_clone_untracked();
-                    if let Some(open) = open {
-                        if open == path {
-                            store.open_path.set(Some(to));
-                        } else if let Some(rest) = open.strip_prefix(&format!("{path}/")) {
-                            store.open_path.set(Some(format!("{to}/{rest}")));
-                        }
+                    if let Some(open) = open.and_then(|open| moved(&open, &path, &to)) {
+                        store.open_path.set(Some(open));
+                    }
+                    // So do the folders opened in it, and what moved shows where it went.
+                    if opened.is_alive() {
+                        opened.update(|o| *o = o.drain().map(|p| moved(&p, &path, &to).unwrap_or(p)).collect());
+                        open_folders_of(opened, &to);
                     }
                     load_tree(store, channel_id);
                 }
@@ -430,6 +486,9 @@ pub fn Folder() -> View {
                     if store.open_path.get_clone().as_deref() == Some(path.as_str()) {
                         store.open_path.set(None);
                     }
+                    if opened.is_alive() {
+                        opened.update(|o| o.retain(|p| !within(p, &path)));
+                    }
                     load_tree(store, channel_id);
                 }
                 Err(e) => store.fail(e),
@@ -438,14 +497,14 @@ pub fn Folder() -> View {
     };
 
     let visible = move || {
-        let hidden = collapsed.get_clone();
+        let open = opened.get_clone();
         let everything = show_all.get();
         store.tree.with(|entries| {
             let shown = shown_entries(entries, everything);
             entries
                 .iter()
                 .filter(|e| shown.contains(e.path.as_str()))
-                .filter(|e| !hidden.iter().any(|folder| e.path.starts_with(&format!("{folder}/"))))
+                .filter(|e| in_open_folders(&e.path, &open))
                 .cloned()
                 .collect::<Vec<_>>()
         })
@@ -468,9 +527,9 @@ pub fn Folder() -> View {
         let click = {
             let path = path.clone();
             move |_| match kind {
-                EntryKind::Folder => collapsed.update(|c| {
-                    if !c.remove(&path) {
-                        c.insert(path.clone());
+                EntryKind::Folder => opened.update(|o| {
+                    if !o.remove(&path) {
+                        o.insert(path.clone());
                     }
                 }),
                 // A code file (any file Polybius does not open itself) shows in the repository's view, on the main branch.
@@ -490,8 +549,8 @@ pub fn Folder() -> View {
             move || {
                 let name = match (&chosen, kind) {
                     (Some(chosen), _) => chosen.clone(),
-                    (None, EntryKind::Folder) if collapsed.with(|c| c.contains(&path)) => "folder".into(),
-                    (None, EntryKind::Folder) => "folder-open".into(),
+                    (None, EntryKind::Folder) if opened.with(|o| o.contains(&path)) => "folder-open".into(),
+                    (None, EntryKind::Folder) => "folder".into(),
                     (None, kind) => default_icon(kind).into(),
                 };
                 crate::ui::icon(name, "h-4 w-4 shrink-0 opacity-80")
@@ -505,7 +564,7 @@ pub fn Folder() -> View {
         let label_class = if kind == EntryKind::File { "min-w-0 truncate text-muted" } else { "min-w-0 truncate" };
         let expanded = {
             let path = path.clone();
-            move || (kind == EntryKind::Folder).then(|| (!collapsed.with(|c| c.contains(&path))).to_string())
+            move || (kind == EntryKind::Folder).then(|| opened.with(|o| o.contains(&path)).to_string())
         };
         let chevron = {
             let path = path.clone();
@@ -513,7 +572,7 @@ pub fn Folder() -> View {
                 if kind != EntryKind::Folder {
                     return view! { span(class="w-3 shrink-0") };
                 }
-                let class = if collapsed.with(|c| c.contains(&path)) { "folder-chevron" } else { "folder-chevron open" };
+                let class = if opened.with(|o| o.contains(&path)) { "folder-chevron open" } else { "folder-chevron" };
                 view! { span(class=class, aria-hidden="true") { (crate::ui::icon("alt-arrow-right", "h-3 w-3")) } }
             }
         };
@@ -593,23 +652,7 @@ pub fn Folder() -> View {
                         }
                     }
                     div(class=move || if others.get() == 0 { "hidden" } else { "px-1 pt-1/3" }) {
-                        button(r#type="button", class="btn btn-small w-full justify-start", on:click=move |_| {
-                            // The other files show with their folders closed (a project's code can be thousands of files):
-                            // only the folders holding documents stay open.
-                            if !show_all.get_untracked() {
-                                // (Read first, written after: a signal is never written inside another's reading.)
-                                let closed: Vec<String> = store.tree.with_untracked(|entries| {
-                                    let documents = shown_entries(entries, false);
-                                    entries
-                                        .iter()
-                                        .filter(|e| e.kind == EntryKind::Folder && !documents.contains(e.path.as_str()))
-                                        .map(|e| e.path.clone())
-                                        .collect()
-                                });
-                                collapsed.update(|c| c.extend(closed));
-                            }
-                            show_all.set(!show_all.get_untracked());
-                        }) {
+                        button(r#type="button", class="btn btn-small w-full justify-start", on:click=move |_| show_all.set(!show_all.get_untracked())) {
                             (move || crate::ui::icon(if show_all.get() { "eye-closed" } else { "eye" }, "h-4 w-4"))
                             (move || match (show_all.get(), others.get()) {
                                 (true, _) => "Show only the documents".to_owned(),
@@ -1194,5 +1237,43 @@ fn whiteboard(store: Store, channel_id: Id, path: String) -> View {
         div(class="relative min-h-0 flex-1") {
             div(r#ref=host, class="absolute inset-0")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn folders_start_closed() {
+        let mut opened = HashSet::new();
+        assert!(in_open_folders("Base.md", &opened));
+        assert!(in_open_folders("docs", &opened));
+        assert!(!in_open_folders("docs/Plan.md", &opened));
+        opened.insert("docs".to_owned());
+        assert!(in_open_folders("docs/Plan.md", &opened));
+        assert!(!in_open_folders("docs/old/Plan.md", &opened));
+        // A folder open inside a closed one stays hidden with it.
+        opened.remove("docs");
+        opened.insert("docs/old".to_owned());
+        assert!(!in_open_folders("docs/old/Plan.md", &opened));
+    }
+
+    #[test]
+    fn folders_holding_a_path() {
+        assert_eq!(folders_above("a/b/c.md").collect::<Vec<_>>(), ["a", "a/b"]);
+        assert_eq!(folders_above("c.md").count(), 0);
+    }
+
+    #[test]
+    fn paths_follow_a_move() {
+        assert_eq!(moved("docs", "docs", "notes").as_deref(), Some("notes"));
+        assert_eq!(moved("docs/old", "docs", "notes").as_deref(), Some("notes/old"));
+        assert_eq!(moved("docs2", "docs", "notes"), None);
+        assert_eq!(moved("other", "docs", "notes"), None);
+        assert!(within("docs/a.md", "docs") && within("docs", "docs"));
+        assert!(!within("docs2/a.md", "docs"));
     }
 }
