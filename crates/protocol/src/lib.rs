@@ -901,6 +901,8 @@ pub enum EntryKind {
     Drawing,
     /// A PDF document (`.pdf`), opened in the browser's own viewer.
     Pdf,
+    /// A page (`.html`, `.htm`): shown in a sandboxed frame of its own, and edited as text like a note.
+    Page,
     /// Anything else (an image, code), served as it is.
     File,
 }

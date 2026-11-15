@@ -87,8 +87,14 @@ fn entry_kind(path: &str) -> EntryKind {
         Some("md") => EntryKind::Note,
         Some("excalidraw") => EntryKind::Drawing,
         Some("pdf") => EntryKind::Pdf,
+        Some("html" | "htm") => EntryKind::Page,
         _ => EntryKind::File,
     }
+}
+
+/// Whether a file opens as text to be read and changed in Polybius: a note, a page or a drawing.
+fn opens_as_text(path: &str) -> bool {
+    matches!(entry_kind(path), EntryKind::Note | EntryKind::Page | EntryKind::Drawing)
 }
 
 /// Whether a path is hidden: one of its names begins with a dot (`.keep`, `.github/…`).
@@ -508,8 +514,8 @@ pub async fn tree(
     Ok(Json(entries))
 }
 
-/// `GET /api/channels/{id}/note?path=`: a note's or a drawing's text (its draft, if someone is writing it), and its
-/// version (what a save is checked against).
+/// `GET /api/channels/{id}/note?path=`: a note's, a page's or a drawing's text (its draft, if someone is writing it),
+/// and its version (what a save is checked against).
 pub async fn read_note(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -518,8 +524,8 @@ pub async fn read_note(
 ) -> ApiResult<Json<NoteContent>> {
     let (_, repo) = files_of(&state, id, &me).await?;
     let path = clean_path(&query.path)?;
-    if !matches!(entry_kind(&path), EntryKind::Note | EntryKind::Drawing) {
-        return Err(ApiError::BadRequest("Only notes and drawings open as text.".into()));
+    if !opens_as_text(&path) {
+        return Err(ApiError::BadRequest("Only notes, pages and drawings open as text.".into()));
     }
     if let Some(draft) = read_draft(&repo, &path).await {
         return Ok(Json(NoteContent { path, content: draft.content, version: draft.version }));
@@ -538,9 +544,9 @@ pub async fn read_note(
     Ok(Json(NoteContent { path, content, version: found.object }))
 }
 
-/// `PUT /api/channels/{id}/note?path=`: saves a note or a drawing. A new one is committed at once; a change to one goes
-/// to its draft, committed once the file is quiet (see the module's notes). With a version, the save is refused if the
-/// file changed since that version was read.
+/// `PUT /api/channels/{id}/note?path=`: saves a note, a page or a drawing. A new one is committed at once; a change to
+/// one goes to its draft, committed once the file is quiet (see the module's notes). With a version, the save is refused
+/// if the file changed since that version was read.
 pub async fn save_note(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -551,8 +557,8 @@ pub async fn save_note(
     to_completion(async move {
         let (channel, repo) = files_of(&state, id, &me).await?;
         let path = clean_path(&query.path)?;
-        if !matches!(entry_kind(&path), EntryKind::Note | EntryKind::Drawing) {
-            return Err(ApiError::BadRequest("A note ends in .md, a drawing in .excalidraw.".into()));
+        if !opens_as_text(&path) {
+            return Err(ApiError::BadRequest("A note ends in .md, a page in .html, a drawing in .excalidraw.".into()));
         }
         if form.content.len() > MAX_TEXT {
             return Err(ApiError::BadRequest("This file is too large.".into()));
@@ -1082,6 +1088,18 @@ mod tests {
         assert_eq!(repository_path(".hidden/x.md").as_deref(), Some("hidden/x.md"));
         assert!(repository_path("../x").is_none());
         assert_eq!(folders_of("a/b/c.md").collect::<Vec<_>>(), vec!["a/b", "a"]);
+    }
+
+    #[test]
+    fn pages_open_as_text() {
+        assert_eq!(entry_kind("Dashboard.html"), EntryKind::Page);
+        assert_eq!(entry_kind("site/Index.HTM"), EntryKind::Page);
+        for text in ["Plan.md", "Board.excalidraw", "Page.html"] {
+            assert!(opens_as_text(text), "{text}");
+        }
+        for other in ["Paper.pdf", "main.rs", "photo.png", "html"] {
+            assert!(!opens_as_text(other), "{other}");
+        }
     }
 
     #[test]

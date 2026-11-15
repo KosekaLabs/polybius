@@ -24,6 +24,7 @@ mod markdown;
 mod menu;
 mod notes;
 mod notify;
+mod page;
 mod parties;
 mod player;
 mod profile;
