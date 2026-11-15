@@ -2866,7 +2866,7 @@ pub(crate) mod tests {
     pub(crate) fn quick_wait(among: fn(crate::jobs::Place) -> bool, cap: Duration) -> Wait {
         Wait {
             cap,
-            note: "A deploy is waiting to restart Polybius: finish what is under way, then end your turn.".into(),
+            note: "An update is waiting to restart Polybius: finish what is under way, then end your turn.".into(),
             last_call: Duration::from_secs(3),
             notice: "Polybius restarts in 3 seconds: commit what is done now, and say where you are.".into(),
             closing: Duration::from_secs(10),

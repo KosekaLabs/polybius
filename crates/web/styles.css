@@ -1137,6 +1137,18 @@
 		color: rgb(var(--accent));
 	}
 
+	/* A quiet mark on the gear while an update of Polybius is out (for those who may update): the "new" marker, small,
+	 * at the gear's upper right, still while the gear turns. */
+	.dot.update-mark {
+		position: absolute;
+		top: 0.375rem;
+		right: 0.375rem;
+		width: 0.4375rem;
+		height: 0.4375rem;
+		pointer-events: none;
+		animation: appear var(--fast) var(--ease);
+	}
+
 	/* On a phone, every target of the sidebar is at least 44 pixels across. */
 	@media (max-width: 767px) {
 		.side-add,

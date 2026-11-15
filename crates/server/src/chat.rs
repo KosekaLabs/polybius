@@ -267,7 +267,20 @@ pub async fn workspace(State(state): State<AppState>, CurrentUser(me): CurrentUs
     let drafts = state.live.drafts(|d| d.seen_by(me.id, &places));
     let live_drafts = crate::drafts::shares(&state.db, me.id).await;
     let version = crate::deploy::running().to_owned();
-    Ok(Json(Workspace { me, users, channels, space, terminal, statuses, activities, drafts, live_drafts, version }))
+    let update_available = crate::updates::mark_for(&me);
+    Ok(Json(Workspace {
+        me,
+        users,
+        channels,
+        space,
+        terminal,
+        statuses,
+        activities,
+        drafts,
+        live_drafts,
+        version,
+        update_available,
+    }))
 }
 
 /// `POST /api/channels`: an admin makes a channel.

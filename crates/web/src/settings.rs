@@ -1,6 +1,7 @@
-//! The settings: one's profile (picture, name, username, GitHub account), password, the appearance on this device
-//! (theme and mode), the space itself (for admins: its name, invites, its agents and members, its archived channels,
-//! its backups and its address), and signing out. Polybius never asks for an email address.
+//! The settings: one's profile (picture, name, username, GitHub account), Polybius's updates (for the admin and those
+//! the admin lets update), password, the appearance on this device (theme and mode), the space itself (for admins: its
+//! name, invites, its agents and members, its archived channels, its backups and its address), and signing out.
+//! Polybius never asks for an email address.
 
 use polybius_protocol::{
     Address, AgentCode, AgentSetup, AgentSignIn, Backup, Backups, ChangePassword, EditAddress, EditAgent, EditBackups,
@@ -1197,8 +1198,15 @@ pub fn Settings() -> View {
     // Built once here, where nothing is tracked: a card read inside the view would be rebuilt whenever what it read
     // changed (the profile, the space), losing what is being typed in it.
     let is_admin = store.me.with_untracked(|m| m.as_ref().is_some_and(|u| u.is_admin));
-    // (Those the admin lets deploy see the deployment too, without the workspace's other settings.)
-    let may_deploy = store.me.with_untracked(|m| m.as_ref().is_some_and(|u| u.is_admin || u.may_deploy));
+    // (Those the admin lets update see the updates too, without the workspace's other settings: high up, right under
+    // one's profile.)
+    let may_update = store.me.with_untracked(|m| m.as_ref().is_some_and(|u| u.is_admin || u.may_update));
+    let updates = if may_update {
+        let card = crate::updates::updates_card(store);
+        view! { div(id=crate::updates::UPDATES, class="scroll-mt-[calc(var(--header-height,64px)+var(--space))]") { (card) } }
+    } else {
+        view! {}
+    };
     let profile_card = profile(store);
     let appearance = appearance_card();
     let notifications = notifications_card(store);
@@ -1215,10 +1223,7 @@ pub fn Settings() -> View {
             div(id=crate::manage::AGENT_SETTINGS, class="scroll-mt-[calc(var(--header-height,64px)+var(--space))]") { (agent_card(store)) }
             (backups_card(store))
             (address_card(store))
-            (crate::deploy::deploy_card(store))
         }
-    } else if may_deploy {
-        crate::deploy::deploy_card(store)
     } else {
         view! {}
     };
@@ -1243,6 +1248,7 @@ pub fn Settings() -> View {
             ) {
                 div(class="mx-auto w-full max-w-2xl space-y-[var(--space)]") {
                     (profile_card)
+                    (updates)
                     (appearance)
                     (notifications)
                     (password_card)

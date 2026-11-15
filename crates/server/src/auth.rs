@@ -160,7 +160,8 @@ pub const USER_COLUMNS: &str =
 /// How many columns `USER_COLUMNS` names.
 const USER_COLUMN_COUNT: usize = 10;
 
-/// A user from a row that starts with `USER_COLUMNS`. The admin always may deploy.
+/// A user from a row that starts with `USER_COLUMNS`. The admin always may update Polybius (the right is kept in
+/// `may_deploy`, its name from when updates were called deploys).
 pub fn user_from(row: &turso::Row) -> turso::Result<User> {
     let is_admin: bool = row.get(3)?;
     let granted: bool = row.get(6)?;
@@ -171,7 +172,7 @@ pub fn user_from(row: &turso::Row) -> turso::Result<User> {
         is_admin,
         is_agent: row.get(4)?,
         avatar: row.get(5)?,
-        may_deploy: is_admin || granted,
+        may_update: is_admin || granted,
         github_login: row.get(7)?,
         github_id: row.get(8)?,
         bio: row.get(9)?,
@@ -370,7 +371,7 @@ pub async fn sign_up(
                 is_admin: first,
                 is_agent: false,
                 avatar: None,
-                may_deploy: first,
+                may_update: first,
                 github_login: None,
                 github_id: None,
                 bio: String::new(),

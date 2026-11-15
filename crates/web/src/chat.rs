@@ -325,14 +325,22 @@ pub fn Sidebar() -> View {
                         })
                     }
                 }
+                // (With a quiet mark while an update of Polybius is out, for those who may update.)
                 button(
                     r#type="button",
                     class="btn btn-icon side-action settings-button",
-                    aria-label="Settings",
-                    title="Settings",
+                    aria-label=move || if store.update_available.get() { "Settings: update available" } else { "Settings" },
+                    title=move || if store.update_available.get() { "Settings: update available" } else { "Settings" },
                     aria-pressed=move || (store.screen.get() == Screen::Settings).to_string(),
                     on:click=open_settings,
-                ) { (icon("settings-minimalistic", "h-5 w-5")) }
+                ) {
+                    (icon("settings-minimalistic", "h-5 w-5"))
+                    (if store.update_available.get() {
+                        view! { span(class="dot update-mark", aria-hidden="true") }
+                    } else {
+                        view! {}
+                    })
+                }
             }
         }
     }
