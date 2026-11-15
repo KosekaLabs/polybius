@@ -278,12 +278,14 @@ fn api() -> Router<AppState> {
         .route("/pulls/{id}/resolve", post(conflicts::resolve).layer(DefaultBodyLimit::max(32 * 1024 * 1024)))
         .route("/channels/{id}/messages", get(chat::list_messages).post(chat::post_message))
         .route("/channels/{id}/reads", get(reads::list).post(reads::read))
+        .route("/channels/{id}/voice-positions", get(voice::positions))
         .route("/directs", post(chat::open_direct))
         .route("/messages/{id}", patch(chat::edit_message).delete(chat::delete_message))
         .route("/messages/{id}/thread", get(chat::thread))
         .route("/uploads", post(files::upload).layer(DefaultBodyLimit::max(files::MAX_UPLOAD)))
         .route("/files/{id}", get(files::serve))
         .route("/attachments/{id}", patch(files::edit_transcript))
+        .route("/attachments/{id}/position", put(voice::set_position))
         .route("/channels/{id}/tree", get(folders::tree))
         .route(
             "/channels/{id}/note",

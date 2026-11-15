@@ -415,6 +415,18 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (user_id, start, channel_id, device)
     );
     ",
+    // 29: where each person stopped in each voice message (milliseconds from its start), so it starts there again for
+    // them, on any device. A message played to its end, or started over, has no row: it starts from the beginning.
+    "
+    CREATE TABLE voice_positions (
+        user_id INTEGER NOT NULL,
+        attachment_id INTEGER NOT NULL,
+        position_ms INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (user_id, attachment_id)
+    );
+    CREATE INDEX voice_positions_by_attachment ON voice_positions(attachment_id);
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:

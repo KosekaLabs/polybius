@@ -358,6 +358,15 @@ pub async fn delete_for(db: &Db, files: &FsPath, message_ids: &[Id]) -> ApiResul
             ids.push(row.get::<Id>(0)?);
         }
         drop(rows);
+        // (Where people stopped in its voice messages goes with them.)
+        conn.execute(
+            format!(
+                "DELETE FROM voice_positions WHERE attachment_id IN \
+                 (SELECT id FROM attachments WHERE message_id IN ({placeholders}))"
+            ),
+            turso::params_from_iter(message_ids.to_vec()),
+        )
+        .await?;
         conn.execute(
             format!("DELETE FROM attachments WHERE message_id IN ({placeholders})"),
             turso::params_from_iter(message_ids.to_vec()),
@@ -440,7 +449,7 @@ pub async fn upload(
 }
 
 /// The attachment `id`, its uploader, and the message it was sent with.
-async fn attachment_by_id(db: &Db, id: Id) -> ApiResult<Option<(Attachment, Id, Option<Id>)>> {
+pub(crate) async fn attachment_by_id(db: &Db, id: Id) -> ApiResult<Option<(Attachment, Id, Option<Id>)>> {
     let conn = db.conn().await;
     let mut rows = conn
         .query(format!("SELECT {ATTACHMENT_COLUMNS}, uploader_id, message_id FROM attachments WHERE id = ?1"), [id])
