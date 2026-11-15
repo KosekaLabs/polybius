@@ -12,7 +12,7 @@
 //! person does in a conversation (typing, recording, attaching a file) is told to its members as it starts and stops;
 //! the client renews it every few seconds, and it lapses on its own otherwise (typing is read from their drafts,
 //! `drafts.rs`, and lapses four seconds after the last change). An agent is thinking while a turn of its runs anywhere,
-//! and its background tasks (its subagents) are counted. Everyone sees each party's status, never where they are. Of
+//! and its subagents at work are counted (never its background commands). Everyone sees each party's status, never where they are. Of
 //! someone writing, each one looking learns only to whom, in their own terms: to them, in their direct conversation;
 //! to an agent, in a direct conversation with it; or to others (`writing_to`).
 
@@ -146,7 +146,7 @@ impl Changes {
 }
 
 /// What an agent is doing: whether a turn of its runs, whether a tool use of its own is under way in one, and how many
-/// background tasks (its subagents among them) run.
+/// of its subagents run (as `subagents` counts them for its limit).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AtWork {
     pub thinking: bool,
@@ -273,7 +273,7 @@ impl Tracker {
         }
     }
 
-    /// What each agent at work is doing now: whether a turn of its runs, and how many background tasks (an agent left out
+    /// What each agent at work is doing now: whether a turn of its runs, and how many subagents (an agent left out
     /// is at rest: not connected). Its turn running, until it ends, is when it is active; an agent first seen with only
     /// its subagents at work had a turn just before (which started them).
     pub fn agents(&mut self, at_work: HashMap<Id, AtWork>, now: Timestamp) -> Changes {
@@ -425,7 +425,8 @@ impl Tracker {
 
 /// What each agent at work is doing now, from the pieces of work under way and the live sessions: a turn runs where a
 /// piece of work is not waiting its turn (and, in a live session, a turn has begun or a message waits for one), a tool
-/// use of its own is under way in such a turn, and the live sessions' background tasks are counted.
+/// use of its own is under way in such a turn, and its subagents at work are counted (as `subagents` counts them for
+/// its limit, in live sessions and other work alike: never background commands).
 fn agents_at_work() -> HashMap<Id, AtWork> {
     let sessions: HashMap<crate::jobs::Place, (bool, bool, usize)> =
         crate::resident::activity().into_iter().map(|(place, turn, tools, tasks)| (place, (turn, tools, tasks))).collect();
@@ -448,6 +449,7 @@ fn agents_at_work() -> HashMap<Id, AtWork> {
             None => {
                 entry.thinking |= working;
                 entry.tools |= working && using_tools.contains(&place);
+                entry.tasks += u32::try_from(crate::subagents::at_work_in(place)).unwrap_or(u32::MAX);
             }
         }
     }
