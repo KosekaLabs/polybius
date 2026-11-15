@@ -27,6 +27,7 @@ mod instructions;
 mod jobs;
 mod live;
 mod looks;
+mod monitor;
 mod notices;
 mod order;
 mod parties;
@@ -320,6 +321,7 @@ fn api() -> Router<AppState> {
         )
         .route("/live", get(live::connect))
         .merge(terminal::routes(terminal::shared()))
+        .merge(monitor::routes())
 }
 
 /// Where the web client is served from (`POLYBIUS_WEB`).
@@ -448,6 +450,7 @@ pub async fn serve(data: PathBuf) -> Result<()> {
     looks::start(&state);
     presence::start(&state).await;
     screentime::start(&state).await;
+    monitor::start(&state);
     drafts::start(&state).await;
     updates::start(&state).await;
     cli::listen(state.clone());

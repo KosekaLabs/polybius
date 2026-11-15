@@ -337,6 +337,8 @@ pub struct Store {
     pub live_generation: Signal<u32>,
     /// Whether the person has a terminal on the server (the admin, when the server has them on).
     pub terminal: Signal<bool>,
+    /// The parties the admin lets watch the server's resources (the admin always may, and is not listed).
+    pub monitors: Signal<Vec<Id>>,
     /// Each party's status: whether they are here, what they are doing (never where), an agent's work.
     pub statuses: Signal<HashMap<Id, PartyStatus>>,
     /// What people are doing now in the conversations the person is in.
@@ -436,6 +438,7 @@ impl Store {
             live_generation: create_signal(0),
             jobs: create_signal(Vec::new()),
             terminal: create_signal(false),
+            monitors: create_signal(Vec::new()),
             statuses: create_signal(HashMap::new()),
             activities: create_signal(Vec::new()),
             shared_drafts: create_signal(Vec::new()),
@@ -523,6 +526,12 @@ impl Store {
         self.me.with(|me| me.as_ref().is_some_and(|u| u.is_admin))
     }
 
+    /// Whether the person may watch the server's resources: the admin, and those the admin lets.
+    pub fn may_monitor(&self) -> bool {
+        let me = self.me_id();
+        self.is_admin() || self.monitors.with(|ids| ids.contains(&me))
+    }
+
     /// Shows a problem. A 401 means the session ended (signed out elsewhere, or expired): back to the sign-in screen.
     pub fn fail(&self, error: api::ApiError) {
         if error.status == 401 && self.phase.get_untracked() == Phase::Ready {
@@ -576,6 +585,7 @@ impl Store {
         self.channels.set(channels);
         self.space.set(workspace.space);
         self.terminal.set(workspace.terminal);
+        self.monitors.set(workspace.monitors);
         self.server_version.set(Some(workspace.version));
         self.update_available.set(workspace.update_available);
         self.statuses.set(workspace.statuses.into_iter().map(|s| (s.user_id, s)).collect());
@@ -1007,6 +1017,7 @@ impl Store {
             }
             Event::ArchivedChanged => self.archived_version.update(|v| *v += 1),
             Event::UpdateAvailable { available } => self.update_available.set(available),
+            Event::MonitorGrants(ids) => self.monitors.set(ids),
             Event::ChannelOrder(ChannelOrder { order }) => {
                 // While the admin's own changes are on their way, the server's word waits for the last of them (an
                 // order from before them would show a moment, then go).
