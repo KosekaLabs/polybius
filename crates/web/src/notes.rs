@@ -635,7 +635,26 @@ pub fn Folder() -> View {
             }
         }
     };
-    let tool = "btn btn-small";
+    // The pane's tools, one line of icons named by their tooltips: what makes a file or a folder, then (at the end) how
+    // the files show: the other files beside the documents, and the repository's history and branches.
+    let tool = |name: &'static str, glyph: &'static str, act: Box<dyn Fn()>| {
+        view! {
+            button(r#type="button", class="btn btn-icon btn-small", title=name, aria-label=name, on:click=move |_| act()) {
+                (crate::ui::icon(glyph, "h-[18px] w-[18px]"))
+            }
+        }
+    };
+    let pressed = |on: bool| if on { "btn btn-icon btn-small bg-[var(--hover)] text-text" } else { "btn btn-icon btn-small" };
+    let others_name = move || match (show_all.get(), others.get()) {
+        (true, _) => "Show only the documents".to_owned(),
+        (false, 1) => "Show 1 other file".to_owned(),
+        (false, n) => format!("Show {n} other files"),
+    };
+    let upload = move || {
+        if let Some(input) = picker.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) {
+            input.click();
+        }
+    };
 
     view! {
         div(class="panes-row flex min-h-0 min-w-0 flex-1 gap-[var(--space)] pt-1/3 pb-[calc(var(--space)+var(--safe-bottom))]") {
@@ -644,42 +663,43 @@ pub fn Folder() -> View {
             } else {
                 "glass pane layered relative flex w-full shrink-0 flex-col overflow-hidden md:w-64"
             }) {
-                // The files scroll under the tools above them and the buttons below, through their blurs.
-                div(class="pane-bar top flex flex-wrap gap-1/5 px-1 pt-1 pb-1/3", data-size-var="--bar-top") {
-                    button(r#type="button", class=tool, on:click=move |_| new_file(EntryKind::Note)) { "New note" }
-                    button(r#type="button", class=tool, on:click=move |_| new_file(EntryKind::Drawing)) { "New board" }
-                    button(r#type="button", class=tool, on:click=move |_| new_file(EntryKind::Page)) { "New page" }
-                    button(r#type="button", class=tool, on:click=move |_| new_folder()) { "New folder" }
+                // The files scroll under the tools, through their blur.
+                div(class="pane-bar top flex items-center gap-1/5 px-1 pt-1 pb-1/3", data-size-var="--bar-top") {
+                    (tool("New note", "document-add", Box::new(move || new_file(EntryKind::Note))))
+                    (tool("New board", "palette-2", Box::new(move || new_file(EntryKind::Drawing))))
+                    (tool("New page", "window-frame", Box::new(move || new_file(EntryKind::Page))))
+                    (tool("Upload files", "upload-minimalistic", Box::new(upload)))
+                    (tool("New folder", "add-folder", Box::new(new_folder)))
                     input(r#ref=picker, r#type="file", multiple=true, class="hidden", on:change=on_upload)
-                    button(r#type="button", class=tool, on:click=move |_| {
-                        if let Some(input) = picker.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) { input.click(); }
-                    }) { "Upload" }
+                    span(class="flex-1")
+                    button(
+                        r#type="button",
+                        class=move || if others.get() == 0 { "hidden" } else { pressed(show_all.get()) },
+                        title=others_name,
+                        aria-label=others_name,
+                        aria-pressed=move || show_all.get().to_string(),
+                        on:click=move |_| show_all.set(!show_all.get_untracked()),
+                    ) {
+                        (move || crate::ui::icon(if show_all.get() { "eye-closed" } else { "eye" }, "h-[18px] w-[18px]"))
+                    }
+                    button(
+                        r#type="button",
+                        class=move || pressed(store.files_repo.get()),
+                        title="History and branches",
+                        aria-label="History and branches",
+                        aria-pressed=move || store.files_repo.get().to_string(),
+                        on:click=move |_| {
+                            store.code.set(CodeView::History);
+                            crate::code::show_in_files(store);
+                        },
+                    ) {
+                        (crate::ui::icon("history", "h-[18px] w-[18px]"))
+                    }
                 }
-                div(class="under-bars from-top to-bottom absolute inset-0 space-y-1/5 overflow-y-auto overscroll-contain px-1", data-scroll-edges="fade") {
+                div(class="under-bars from-top absolute inset-0 space-y-1/5 overflow-y-auto overscroll-contain px-1 pb-1", data-scroll-edges="fade") {
                     Keyed(list=visible, view=row, key=|e| (e.path.clone(), e.kind, e.icon.clone()))
                 }
                 div(class="pane-blur upper", data-blur="to top", aria-hidden="true")
-                div(class="pane-blur lower", data-blur="to bottom", aria-hidden="true")
-                div(class="pane-bar bottom pb-1", data-size-var="--bar-bottom") {
-                    div(class="px-1 pt-1/3") {
-                        button(r#type="button", class=move || if store.files_repo.get() { "btn btn-small w-full justify-start bg-[var(--hover)]" } else { "btn btn-small w-full justify-start" }, on:click=move |_| {
-                            store.code.set(CodeView::History);
-                            crate::code::show_in_files(store);
-                        }) {
-                            (crate::ui::icon("history", "h-4 w-4")) "History and branches"
-                        }
-                    }
-                    div(class=move || if others.get() == 0 { "hidden" } else { "px-1 pt-1/3" }) {
-                        button(r#type="button", class="btn btn-small w-full justify-start", on:click=move |_| show_all.set(!show_all.get_untracked())) {
-                            (move || crate::ui::icon(if show_all.get() { "eye-closed" } else { "eye" }, "h-4 w-4"))
-                            (move || match (show_all.get(), others.get()) {
-                                (true, _) => "Show only the documents".to_owned(),
-                                (false, 1) => "Show 1 other file".to_owned(),
-                                (false, n) => format!("Show {n} other files"),
-                            })
-                        }
-                    }
-                }
             }
             (viewer(store))
         }
