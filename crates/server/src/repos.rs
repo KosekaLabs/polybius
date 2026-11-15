@@ -43,7 +43,7 @@ use crate::{
 
 /// The log format every list of commits is read in: id, author, time (seconds), first line; fields and records apart
 /// by characters a commit's first line never holds.
-const LOG_FORMAT: &str = "--format=%H%x1f%an%x1f%at%x1f%s%x1e";
+const LOG_FORMAT: &str = "--format=%H%x1f%an%x1f%at%x1f%cn%x1f%s%x1e";
 /// How long a browsing command may run.
 const COMMAND_TIME: Duration = Duration::from_secs(30);
 /// The largest file shown or downloaded from the browser.
@@ -94,8 +94,10 @@ pub struct Git {
 }
 
 /// Who a commit made in Polybius is by. Git wants an email address; Polybius asks for none, so it is the person's
-/// username at the server's host (`ada@mainframe.example`), which names them without being a mailbox.
-#[derive(Clone)]
+/// username at the server's host (`ada@mainframe.example`), which names them without being a mailbox. Someone who
+/// linked their GitHub account has GitHub's own address for it instead (`{number}+{login}@users.noreply.github.com`),
+/// so GitHub shows their commits as theirs once a repository reaches it.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identity {
     pub name: String,
     pub address: String,
@@ -108,17 +110,41 @@ impl Identity {
         // Git refuses a name with no letter or digit in it (or with control characters): the username stands in.
         let name: String = user.display_name.chars().filter(|c| !c.is_control() && !"<>".contains(*c)).collect();
         let name = if name.chars().any(char::is_alphanumeric) { name.trim().to_owned() } else { user.username.clone() };
-        Self { name, address: format!("{}@{host}", user.username) }
+        let address = match (&user.github_login, user.github_id) {
+            (Some(login), Some(id)) => format!("{id}+{login}@users.noreply.github.com"),
+            _ => format!("{}@{host}", user.username),
+        };
+        Self { name, address }
     }
 
     /// Who git writes as: the author and the committer.
     pub fn env(&self) -> Vec<(String, String)> {
-        ["AUTHOR", "COMMITTER"]
-            .into_iter()
-            .flat_map(|role| {
-                [(format!("GIT_{role}_NAME"), self.name.clone()), (format!("GIT_{role}_EMAIL"), self.address.clone())]
-            })
-            .collect()
+        self.making(self)
+    }
+
+    /// Who git writes as when this one commits what `author` is the author of (the agent, for whoever asked).
+    pub fn making(&self, author: &Identity) -> Vec<(String, String)> {
+        vec![
+            ("GIT_AUTHOR_NAME".into(), author.name.clone()),
+            ("GIT_AUTHOR_EMAIL".into(), author.address.clone()),
+            ("GIT_COMMITTER_NAME".into(), self.name.clone()),
+            ("GIT_COMMITTER_EMAIL".into(), self.address.clone()),
+        ]
+    }
+
+    /// Who git writes as in the agent's container: this one (the agent) as the committer, and as the author unless the
+    /// repository's own settings name another (`author.name` and `author.email`, which git reads before `user.*`, and
+    /// which Polybius sets in a copy for whoever asked). `user.*` is set too, so git never stops to ask who it is.
+    pub fn committing(&self) -> Vec<(String, String)> {
+        vec![
+            ("GIT_COMMITTER_NAME".into(), self.name.clone()),
+            ("GIT_COMMITTER_EMAIL".into(), self.address.clone()),
+            ("GIT_CONFIG_COUNT".into(), "2".into()),
+            ("GIT_CONFIG_KEY_0".into(), "user.name".into()),
+            ("GIT_CONFIG_VALUE_0".into(), self.name.clone()),
+            ("GIT_CONFIG_KEY_1".into(), "user.email".into()),
+            ("GIT_CONFIG_VALUE_1".into(), self.address.clone()),
+        ]
     }
 }
 
@@ -628,8 +654,10 @@ fn parse_commits(text: &str) -> Vec<CommitSummary> {
             }
             let author = fields.next()?.to_owned();
             let time = fields.next()?.trim().parse::<i64>().ok()? * 1000;
+            let committer = fields.next()?.to_owned();
+            let committer = (!committer.is_empty() && committer != author).then_some(committer);
             let summary = fields.next().unwrap_or_default().trim_end().chars().take(300).collect();
-            Some(CommitSummary { id, summary, author, time })
+            Some(CommitSummary { id, summary, author, time, committer })
         })
         .collect()
 }
@@ -1639,12 +1667,95 @@ mod tests {
 
     #[test]
     fn commits_are_read_back() {
-        let id = "a".repeat(40);
-        let text = format!("{id}\x1fAda Lovelace\x1f1700000000\x1fFirst: the engine\x1e\n");
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let text = format!(
+            "{a}\x1fAda Lovelace\x1f1700000000\x1fAda Lovelace\x1fFirst: the engine\x1e\n\
+             {b}\x1fAda Lovelace\x1f1700000060\x1fClaude\x1fSecond: the notes\x1e\n"
+        );
         let commits = parse_commits(&text);
-        assert_eq!(commits.len(), 1);
+        assert_eq!(commits.len(), 2);
         assert_eq!(commits[0].author, "Ada Lovelace");
         assert_eq!(commits[0].time, 1_700_000_000_000);
         assert_eq!(commits[0].summary, "First: the engine");
+        // Its committer only when not its author.
+        assert_eq!(commits[0].committer, None);
+        assert_eq!(commits[1].committer.as_deref(), Some("Claude"));
+    }
+
+    fn someone(github: Option<(&str, i64)>) -> User {
+        User {
+            id: 7,
+            username: "ada".into(),
+            display_name: "Ada <Lovelace>".into(),
+            is_admin: false,
+            is_agent: false,
+            avatar: None,
+            may_deploy: false,
+            github_login: github.map(|(login, _)| login.to_owned()),
+            github_id: github.map(|(_, id)| id),
+        }
+    }
+
+    #[test]
+    fn a_linked_github_account_gives_the_commits_its_address() {
+        let plain = Identity::of(&someone(None), "https://mainframe.example:3500");
+        assert_eq!(plain, Identity { name: "Ada Lovelace".into(), address: "ada@mainframe.example".into() });
+        let linked = Identity::of(&someone(Some(("AdaL", 1_234_567))), "https://mainframe.example:3500");
+        assert_eq!(linked.name, "Ada Lovelace");
+        assert_eq!(linked.address, "1234567+AdaL@users.noreply.github.com");
+        // A login without its number (or the other way round) is no link.
+        let mut half = someone(Some(("AdaL", 1)));
+        half.github_id = None;
+        assert_eq!(Identity::of(&half, "https://mainframe.example").address, "ada@mainframe.example");
+    }
+
+    /// Git, in a repository of a test's own, with nothing of the machine's own settings and the environment given.
+    fn git_in(dir: &FsPath, args: &[&str], env: &[(String, String)]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    #[test]
+    fn the_agent_commits_as_whoever_asked_with_itself_as_the_committer() {
+        let dir = std::env::temp_dir().join(format!("polybius-authors-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let agent = Identity { name: "Claude".into(), address: "claude@mainframe.example".into() };
+        let ada = Identity::of(&someone(Some(("AdaL", 1_234_567))), "https://mainframe.example");
+        let who = |commit: &str| git_in(&dir, &["log", "-1", "--format=%an <%ae> / %cn <%ce>", commit], &[]);
+        git_in(&dir, &["init", "--quiet", "--initial-branch=dev"], &[]);
+        // In a copy with no author set (the agent's own work), git takes the agent for both, and never asks who it is.
+        git_in(&dir, &["commit", "--quiet", "--allow-empty", "-m", "own"], &agent.committing());
+        assert_eq!(who("HEAD"), "Claude <claude@mainframe.example> / Claude <claude@mainframe.example>");
+        // With the asker set as the copy's author, git takes them as the author, the agent still the committer.
+        git_in(&dir, &["config", "author.name", &ada.name], &[]);
+        git_in(&dir, &["config", "author.email", &ada.address], &[]);
+        git_in(&dir, &["commit", "--quiet", "--allow-empty", "-m", "asked"], &agent.committing());
+        assert_eq!(who("HEAD"), "Ada Lovelace <1234567+AdaL@users.noreply.github.com> / Claude <claude@mainframe.example>");
+        // What it commits on its own initiative, in its own name.
+        let own = format!("--author={} <{}>", agent.name, agent.address);
+        git_in(&dir, &["commit", "--quiet", "--allow-empty", "-m", "mine", &own], &agent.committing());
+        assert_eq!(who("HEAD"), "Claude <claude@mainframe.example> / Claude <claude@mainframe.example>");
+        // What Polybius commits for it names the asker and the agent whatever the copy says.
+        git_in(&dir, &["config", "author.name", "Someone Else"], &[]);
+        git_in(&dir, &["commit", "--quiet", "--allow-empty", "-m", "left"], &agent.making(&ada));
+        assert_eq!(who("HEAD"), "Ada Lovelace <1234567+AdaL@users.noreply.github.com> / Claude <claude@mainframe.example>");
+        // And the notices read both.
+        let listed = git_in(&dir, &["log", LOG_FORMAT, "-n", "2"], &[]);
+        let commits = parse_commits(&listed);
+        assert_eq!(commits[0].committer.as_deref(), Some("Claude"));
+        assert_eq!(commits[1].committer, None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

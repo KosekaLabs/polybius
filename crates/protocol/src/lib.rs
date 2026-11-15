@@ -70,6 +70,13 @@ pub struct User {
     /// Whether they may deploy Polybius: the admin always, anyone else once the admin lets them.
     #[serde(default)]
     pub may_deploy: bool,
+    /// The GitHub account they linked, by its login, if they did: their commits, and those made at their request,
+    /// show as theirs there.
+    #[serde(default)]
+    pub github_login: Option<String>,
+    /// That account's number on GitHub, which the address of their commits carries.
+    #[serde(default)]
+    pub github_id: Option<i64>,
 }
 
 impl User {
@@ -218,6 +225,12 @@ pub struct EditProfile {
     pub username: Option<String>,
     #[serde(default)]
     pub live_drafts: Option<bool>,
+}
+
+/// What `PUT /api/me/github` takes: the login of one's GitHub account.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LinkGithub {
+    pub login: String,
 }
 
 /// What `POST /api/me/password` takes.
@@ -751,6 +764,9 @@ pub struct CommitSummary {
     pub summary: String,
     pub author: String,
     pub time: Timestamp,
+    /// Who committed it, if not its author (the agent, for whoever asked).
+    #[serde(default)]
+    pub committer: Option<String>,
 }
 
 /// What `GET /api/channels/{id}/repository/tree?rev=&path=` answers: a folder at a commit, with the latest commit

@@ -154,7 +154,10 @@ async fn open_session(db: &Db, user_id: Id, secure: bool) -> ApiResult<Cookie<'s
 }
 
 /// The columns `user_from` reads, in order.
-pub const USER_COLUMNS: &str = "id, username, display_name, is_admin, is_agent, avatar, may_deploy";
+pub const USER_COLUMNS: &str = "id, username, display_name, is_admin, is_agent, avatar, may_deploy, github_login, github_id";
+
+/// How many columns `USER_COLUMNS` names.
+const USER_COLUMN_COUNT: usize = 9;
 
 /// A user from a row that starts with `USER_COLUMNS`. The admin always may deploy.
 pub fn user_from(row: &turso::Row) -> turso::Result<User> {
@@ -168,6 +171,8 @@ pub fn user_from(row: &turso::Row) -> turso::Result<User> {
         is_agent: row.get(4)?,
         avatar: row.get(5)?,
         may_deploy: is_admin || granted,
+        github_login: row.get(7)?,
+        github_id: row.get(8)?,
     })
 }
 
@@ -180,7 +185,7 @@ pub async fn user_where(db: &Db, condition: &str, param: impl turso::params::Int
     let Some(row) = rows.next().await? else {
         return Ok(None);
     };
-    Ok(Some((user_from(&row)?, row.get(7)?)))
+    Ok(Some((user_from(&row)?, row.get(USER_COLUMN_COUNT)?)))
 }
 
 /// One user by id.
@@ -355,7 +360,17 @@ pub async fn sign_up(
                     return Err(e.into());
                 }
             };
-            User { id, username, display_name, is_admin: first, is_agent: false, avatar: None, may_deploy: first }
+            User {
+                id,
+                username,
+                display_name,
+                is_admin: first,
+                is_agent: false,
+                avatar: None,
+                may_deploy: first,
+                github_login: None,
+                github_id: None,
+            }
         };
 
         let cookie = open_session(&state.db, user.id, state.secure_cookies).await?;
@@ -555,6 +570,27 @@ mod tests {
         let admins: Vec<String> =
             all_users(&db).await.unwrap().into_iter().filter(|u| u.is_admin).map(|u| u.username).collect();
         assert_eq!(admins, ["ada"]);
+        drop(db);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[tokio::test]
+    async fn accounts_from_before_have_no_github_link_until_one_is_made() {
+        let (_, folder) = database("github-before").await;
+        let path = folder.join("older.db").to_string_lossy().into_owned();
+        let db = Db::open_before(&path, 22).await.unwrap();
+        add(&db, "ada", true, false).await.unwrap();
+        drop(db);
+        let db = Db::open(&path).await.unwrap();
+        let (ada, hash) = user_where(&db, "username = ?1", "ada").await.unwrap().unwrap();
+        assert_eq!((ada.github_login, ada.github_id, hash.as_str()), (None, None, "!"));
+        db.conn()
+            .await
+            .execute("UPDATE users SET github_login = 'AdaL', github_id = 1234567 WHERE id = ?1", [ada.id])
+            .await
+            .unwrap();
+        let (ada, hash) = user_where(&db, "id = ?1", ada.id).await.unwrap().unwrap();
+        assert_eq!((ada.github_login.as_deref(), ada.github_id, hash.as_str()), (Some("AdaL"), Some(1_234_567), "!"));
         drop(db);
         std::fs::remove_dir_all(&folder).unwrap();
     }
