@@ -204,6 +204,7 @@ fn api() -> Router<AppState> {
         .route("/users/{id}/avatar", get(profile::avatar))
         .route("/me", patch(profile::edit))
         .route("/me/password", post(profile::change_password))
+        .route("/me/github", put(profile::link_github).delete(profile::unlink_github))
         .route(
             "/me/avatar",
             put(profile::set_avatar).delete(profile::remove_avatar).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),

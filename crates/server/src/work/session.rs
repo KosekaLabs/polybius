@@ -459,8 +459,10 @@ async fn start(
     for copy in copies.iter().filter(|c| c.writable) {
         real_folders(&state.data, &targets(&state.data).join(copy.shown.file_name().unwrap_or_default()))?;
     }
+    // (The session works for one person: a message from anyone else starts another session.)
+    let author = super::author_for(asker, me, false);
     let Setup { copies, identity, permissions, desk, tools, system, mounts, masks, sessions, .. } =
-        set_up_with(state, agent, me, channel, asker, job, copies, true).await?;
+        set_up_with(state, agent, me, channel, asker, author, job, copies, true).await?;
     // Its inbox is its own, outside the agent's folder, and given to it read only.
     crate::inbox::empty_place(&state.data, at)?;
     let inbox = crate::inbox::place_folder(&state.data, at);
@@ -828,7 +830,7 @@ impl Task {
         if !self.kept && self.own.is_dir() {
             let own = self.own.to_string_lossy().into_owned();
             let find = ["/usr/bin/find", &own, "-mindepth", "1", "-delete"];
-            let removed = match in_folder(&self.state, &self.own, None, &find, None).await {
+            let removed = match in_folder(&self.state, &self.own, None, &find, &[]).await {
                 Ok(_) => std::fs::remove_dir(&self.own).map_err(|e| e.to_string()),
                 Err(problem) => Err(problem),
             };

@@ -335,6 +335,12 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX reads_by_channel ON reads(channel_id);
     ",
+    // 22: the GitHub account each person linked, if any: its login and its number, which the address of their commits
+    // carries (GitHub's own address for an account), so GitHub shows them as theirs.
+    "
+    ALTER TABLE users ADD COLUMN github_login TEXT;
+    ALTER TABLE users ADD COLUMN github_id INTEGER;
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:
