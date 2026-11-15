@@ -61,6 +61,18 @@ fn close_on_escape(store: Store) {
     on_key.forget(); // lives as long as the page
 }
 
+/// The tab's title: the workspace, then the place open (`Team · design`), after the number of conversations with
+/// something new.
+pub fn tab_title(space: &str, place: Option<&str>, unread: usize) -> String {
+    let base = match place {
+        Some(place) if !space.is_empty() => format!("{space} · {place}"),
+        Some(place) => place.to_owned(),
+        None if !space.is_empty() => space.to_owned(),
+        None => "Polybius".to_owned(),
+    };
+    if unread > 0 { format!("({unread}) {base}") } else { base }
+}
+
 #[component]
 pub fn App() -> View {
     appearance::follow_system();
@@ -81,21 +93,13 @@ pub fn App() -> View {
     let phase = create_selector(move || store.phase.get());
     let screen = create_selector(move || store.screen.get());
     let sidebar_open = create_selector(move || store.sidebar_open.get());
-    // The tab's title: the conversation open and the space, after the number of conversations with something new.
     let title = create_selector(move || {
         let space = store.space.with(|s| s.name.clone());
         let place = match store.screen.get() {
             Screen::Settings => Some("Settings".to_owned()),
             Screen::Chat => store.current.get().and_then(|id| store.channel(id)).map(|c| store.title(&c)),
         };
-        let unread = store.unread.with(std::collections::HashSet::len);
-        let base = match place {
-            Some(place) if !space.is_empty() => format!("{place} · {space}"),
-            Some(place) => place,
-            None if !space.is_empty() => space,
-            None => "Polybius".to_owned(),
-        };
-        if unread > 0 { format!("({unread}) {base}") } else { base }
+        tab_title(&space, place.as_deref(), store.unread.with(std::collections::HashSet::len))
     });
     create_effect(move || {
         let text = title.get_clone();
@@ -162,5 +166,19 @@ pub fn App() -> View {
         })
         (notice(store))
         (crate::version::pill(store))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_tab_reads_workspace_first() {
+        assert_eq!(tab_title("Team", Some("design"), 0), "Team · design");
+        assert_eq!(tab_title("Team", Some("Settings"), 2), "(2) Team · Settings");
+        assert_eq!(tab_title("Team", None, 0), "Team");
+        assert_eq!(tab_title("", Some("design"), 0), "design");
+        assert_eq!(tab_title("", None, 1), "(1) Polybius");
     }
 }
