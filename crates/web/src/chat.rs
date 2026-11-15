@@ -19,7 +19,7 @@ use crate::{
     composer::composer,
     store::{Dialog, Pane, Screen, Store},
     time,
-    ui::{avatar, channel_face, icon, ring_frame},
+    ui::{Segment, avatar, channel_face, icon, ring_frame, segmented},
 };
 
 /// Messages from the same person within this many milliseconds share one header.
@@ -796,21 +796,11 @@ fn pane_switch(store: Store, has_folder: bool, has_code: bool) -> View {
     let segments = panes
         .into_iter()
         .map(|(pane, glyph, label)| {
-            view! {
-                button(
-                    r#type="button",
-                    class="segment px-1 sm:px-1",
-                    aria-pressed=move || (store.pane.get() == pane).to_string(),
-                    aria-label=label,
-                    title=label,
-                    on:click=move |_| store.pane.set(pane),
-                ) {
-                    (icon(glyph, "h-4 w-4")) span(class="hidden sm:inline") { (label) }
-                }
-            }
+            let content = view! { (icon(glyph, "h-4 w-4")) span(class="hidden sm:inline") { (label) } };
+            Segment::new(pane, content).named(label).with_tip(label)
         })
         .collect::<Vec<_>>();
-    view! { div(class="segmented glass-chip shrink-0") { (segments) } }
+    segmented(segments, move || Some(store.pane.get()), move |pane| store.pane.set(pane), "glass-chip shrink-0", "Views")
 }
 
 /// The conversation's header: not a floating pane, only its row over the top blur, through which the messages pass.

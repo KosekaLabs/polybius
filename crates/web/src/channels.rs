@@ -287,14 +287,12 @@ fn managers_section(store: Store, id: Id) -> View {
                         let on = create_selector(move || store.channel(id).is_some_and(|c| c.managers.contains(&user)));
                         let name = store.user(user).map(|u| u.display_name).unwrap_or_default();
                         let label = format!("{name} manages the channel");
+                        let switch = crate::ui::switch(move || on.get(), move |manages| set_manager(store, id, user, manages), label);
                         view! {
                             li(class="flex items-center gap-1 py-1/2") {
                                 (face(store, user, "h-8 w-8 text-[11px]"))
                                 span(class="min-w-0 flex-1 truncate") { (name) }
-                                div(class="segmented glass-chip shrink-0", role="group", aria-label=label) {
-                                    button(r#type="button", class="segment", aria-pressed=move || on.get().to_string(), on:click=move |_| if !on.get_untracked() { set_manager(store, id, user, true) }) { "On" }
-                                    button(r#type="button", class="segment", aria-pressed=move || (!on.get()).to_string(), on:click=move |_| if on.get_untracked() { set_manager(store, id, user, false) }) { "Off" }
-                                }
+                                (switch)
                             }
                         }
                     },

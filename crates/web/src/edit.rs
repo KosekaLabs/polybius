@@ -135,16 +135,17 @@ fn commit_box(
         }
     };
     let to_branch = format!("To {branch}");
-    let places = view! {
-        div(class=move || if state.branching.get() { "segmented glass-chip w-fit max-w-full" } else { "hidden" }) {
-            button(r#type="button", class="segment min-w-0", aria-pressed=move || (!state.fresh.get()).to_string(), on:click=move |_| state.fresh.set(false)) {
-                (icon("git-branch", "h-4 w-4 shrink-0")) span(class="truncate") { (to_branch) }
-            }
-            button(r#type="button", class="segment", aria-pressed=move || state.fresh.get().to_string(), on:click=move |_| state.fresh.set(true)) {
-                (icon("git-pull-request", "h-4 w-4 shrink-0")) "To a new branch"
-            }
-        }
-    };
+    let places = crate::ui::segmented(
+        vec![
+            crate::ui::Segment::new(false, view! { (icon("git-branch", "h-4 w-4 shrink-0")) (to_branch) }),
+            crate::ui::Segment::new(true, view! { (icon("git-pull-request", "h-4 w-4 shrink-0")) "To a new branch" }),
+        ],
+        move || Some(state.fresh.get()),
+        move |fresh| state.fresh.set(fresh),
+        "glass-chip",
+        "Where the change goes",
+    );
+    let places = view! { div(class=move || if state.branching.get() { "" } else { "hidden" }) { (places) } };
     let error = move || match state.error.get_clone() {
         Some(message) => view! { p(class="merge-note conflict") { (icon("danger-triangle", "h-4 w-4 shrink-0")) (message) } },
         None => view! {},
@@ -595,10 +596,13 @@ pub(crate) fn editor(
             return view! {};
         }
         view! {
-            div(class="segmented glass-chip w-fit") {
-                button(r#type="button", class="segment", aria-pressed=move || (!preview.get()).to_string(), on:click=move |_| preview.set(false)) { "Write" }
-                button(r#type="button", class="segment", aria-pressed=move || preview.get().to_string(), on:click=move |_| preview.set(true)) { "Preview" }
-            }
+            (crate::ui::segmented(
+                vec![crate::ui::Segment::new(false, "Write"), crate::ui::Segment::new(true, "Preview")],
+                move || Some(preview.get()),
+                move |shown| preview.set(shown),
+                "glass-chip",
+                "Write or preview",
+            ))
         }
     };
     let preview_rev = branch.clone();

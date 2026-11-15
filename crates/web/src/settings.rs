@@ -355,10 +355,7 @@ fn live_drafts_switch(store: Store) -> View {
         div(class="space-y-1/2") {
             div(class="flex flex-wrap items-center justify-between gap-1") {
                 span(class="label mb-0") { "Show my drafts live" }
-                div(class="segmented glass-chip shrink-0", role="group", aria-label="Show my drafts live") {
-                    button(r#type="button", class="segment", aria-pressed=move || store.live_drafts.get().to_string(), on:click=move |_| choose(true)) { "On" }
-                    button(r#type="button", class="segment", aria-pressed=move || (!store.live_drafts.get()).to_string(), on:click=move |_| choose(false)) { "Off" }
-                }
+                (crate::ui::switch(move || store.live_drafts.get(), choose, "Show my drafts live"))
             }
             p(class="hint") {
                 "The others in a conversation see what you write as you write it, with the files you add and while you record. Off, they see only that you are typing."
@@ -546,15 +543,16 @@ fn appearance_card() -> View {
         }
         div {
             span(class="label") { "Mode" }
-            div(class="segmented") {
-                (vec![(Mode::System, "System", "monitor"), (Mode::Light, "Light", "sun"), (Mode::Dark, "Dark", "moon")].into_iter().map(|(m, name, glyph)| {
-                    view! {
-                        button(r#type="button", class="segment", aria-pressed=move || (mode.get() == m).to_string(), on:click=move |_| pick_mode(m)) {
-                            (icon(glyph, "h-4 w-4")) (name)
-                        }
-                    }
-                }).collect::<Vec<_>>())
-            }
+            (crate::ui::segmented(
+                [(Mode::System, "System", "monitor"), (Mode::Light, "Light", "sun"), (Mode::Dark, "Dark", "moon")]
+                    .into_iter()
+                    .map(|(m, name, glyph)| crate::ui::Segment::new(m, view! { (icon(glyph, "h-4 w-4")) (name) }))
+                    .collect(),
+                move || Some(mode.get()),
+                pick_mode,
+                "",
+                "Mode",
+            ))
         }
     };
     card("Appearance", "", content)
@@ -913,20 +911,10 @@ fn agent_card(store: Store) -> View {
             }
         });
     };
-    // One chip per choice, the current one pressed; `make` says what choosing one changes.
+    // One segment per choice, the current one chosen; `make` says what choosing one changes.
     let chips = move |choices: Vec<polybius_protocol::Choice>, current: Option<String>, make: fn(String) -> EditAgent| {
-        choices
-            .into_iter()
-            .map(|choice| {
-                let pressed = current.as_deref() == Some(choice.id.as_str());
-                let id = choice.id.clone();
-                view! {
-                    button(r#type="button", class="segment glass-chip", aria-pressed=pressed.to_string(), on:click=move |_| {
-                        choose(make(id.clone()));
-                    }) { (choice.label) }
-                }
-            })
-            .collect::<Vec<_>>()
+        let segments = choices.into_iter().map(|choice| crate::ui::Segment::new(choice.id, choice.label)).collect();
+        crate::ui::segmented(segments, move || current.clone(), move |id| choose(make(id)), "", None::<&str>)
     };
     let body = move || match info.get_clone() {
         None => {
