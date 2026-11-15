@@ -1304,6 +1304,8 @@ pub(crate) mod tests {
             is_agent: false,
             avatar: None,
             may_deploy: true,
+            github_login: None,
+            github_id: None,
         };
         assert_eq!(asked_by(Some(&ada)), ", asked by Ada");
         assert_eq!(asked_by(None), "");

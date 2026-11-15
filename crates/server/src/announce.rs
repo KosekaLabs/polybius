@@ -3,7 +3,7 @@
 
 use std::path::{Path as FsPath, PathBuf};
 
-use polybius_protocol::{Id, Push, RefUpdate, User};
+use polybius_protocol::{CommitSummary, Id, Push, RefUpdate, User};
 
 use crate::{AppState, repos::Refs};
 
@@ -57,6 +57,15 @@ fn short(id: &str) -> &str {
     id.get(..7).unwrap_or(id)
 }
 
+/// Who a commit is by, in words: its author, and its committer when another (`Ada, with Claude`: the agent's work,
+/// for whoever asked).
+fn by(commit: &CommitSummary) -> String {
+    match &commit.committer {
+        Some(committer) => format!("{}, with {committer}", commit.author),
+        None => commit.author.clone(),
+    }
+}
+
 /// A push in words, as the message's text (what the agents read).
 pub fn describe(push: &Push) -> String {
     let mut lines = Vec::new();
@@ -70,7 +79,7 @@ pub fn describe(push: &Push) -> String {
                 pull.number, pull.title, update.name, push.repository
             ));
             for commit in &update.commits {
-                lines.push(format!("- {} {} ({})", short(&commit.id), commit.summary, commit.author));
+                lines.push(format!("- {} {} ({})", short(&commit.id), commit.summary, by(commit)));
             }
             continue;
         }
@@ -102,7 +111,7 @@ pub fn describe(push: &Push) -> String {
         };
         lines.push(line);
         for commit in &update.commits {
-            lines.push(format!("- {} {} ({})", short(&commit.id), commit.summary, commit.author));
+            lines.push(format!("- {} {} ({})", short(&commit.id), commit.summary, by(commit)));
         }
         if update.total > update.commits.len() as i64 {
             lines.push(format!("- and {} more", update.total - update.commits.len() as i64));
@@ -117,4 +126,34 @@ pub fn describe(push: &Push) -> String {
 /// Where the hosted repositories live, for `main.rs` to make at start.
 pub fn root_in(data: &FsPath) -> PathBuf {
     data.join("repositories")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_commit_made_for_someone_names_both() {
+        let commit = |id: &str, summary: &str, committer: Option<&str>| CommitSummary {
+            id: id.repeat(40),
+            summary: summary.into(),
+            author: "Ada".into(),
+            time: 0,
+            committer: committer.map(str::to_owned),
+        };
+        let update = RefUpdate {
+            name: "dev".into(),
+            tag: false,
+            before: Some("c".repeat(40)),
+            after: Some("a".repeat(40)),
+            forced: false,
+            commits: vec![commit("a", "feat: the engine", Some("Claude")), commit("b", "docs: the notes", None)],
+            total: 2,
+        };
+        let push = Push { repository: "engine".into(), refs: vec![update], more: 0, merged: None };
+        assert_eq!(
+            describe(&push),
+            "Pushed 2 commits to dev in engine:\n- aaaaaaa feat: the engine (Ada, with Claude)\n- bbbbbbb docs: the notes (Ada)"
+        );
+    }
 }

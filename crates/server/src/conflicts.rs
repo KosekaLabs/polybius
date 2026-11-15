@@ -547,7 +547,7 @@ pub async fn resolve(
             StatusCode::CREATED,
             Json(Committed {
                 branch: pull.source.clone(),
-                commit: CommitSummary { id: commit, summary, author: identity.name, time: now() },
+                commit: CommitSummary { id: commit, summary, author: identity.name, time: now(), committer: None },
             }),
         ))
     })
