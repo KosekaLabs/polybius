@@ -241,13 +241,20 @@ pub async fn fold(db: &Db, now: Timestamp) -> crate::error::ApiResult<()> {
     }
 }
 
-/// A party's time connected since `from`: each bucket's start, conversation, kind of device and milliseconds.
-pub async fn read(db: &Db, user: Id, from: Timestamp) -> crate::error::ApiResult<Vec<(Timestamp, Id, String, i64)>> {
+/// A party's time connected from `from` to `to` (excluded): each bucket's start, conversation, kind of device and
+/// milliseconds.
+pub async fn read(
+    db: &Db,
+    user: Id,
+    from: Timestamp,
+    to: Timestamp,
+) -> crate::error::ApiResult<Vec<(Timestamp, Id, String, i64)>> {
     let conn = db.conn().await;
     let mut rows = conn
         .query(
-            "SELECT start, channel_id, device, ms FROM connected_time WHERE user_id = ?1 AND start >= ?2 ORDER BY start",
-            (user, from),
+            "SELECT start, channel_id, device, ms FROM connected_time
+             WHERE user_id = ?1 AND start >= ?2 AND start < ?3 ORDER BY start",
+            (user, from, to),
         )
         .await?;
     let mut buckets = Vec::new();
@@ -255,6 +262,18 @@ pub async fn read(db: &Db, user: Id, from: Timestamp) -> crate::error::ApiResult
         buckets.push((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?));
     }
     Ok(buckets)
+}
+
+/// When a party's earliest time kept falls, in each conversation (0: none).
+pub async fn firsts(db: &Db, user: Id) -> crate::error::ApiResult<Vec<(Id, Timestamp)>> {
+    let conn = db.conn().await;
+    let mut rows =
+        conn.query("SELECT channel_id, MIN(start) FROM connected_time WHERE user_id = ?1 GROUP BY channel_id", [user]).await?;
+    let mut firsts = Vec::new();
+    while let Some(row) = rows.next().await? {
+        firsts.push((row.get(0)?, row.get(1)?));
+    }
+    Ok(firsts)
 }
 
 /// When the server began to record time connected, if it has.
@@ -422,10 +441,10 @@ mod tests {
         store(&db, &[(bucket(old + 5 * MINUTE, 11), 1_000), (bucket(now - MINUTE, 10), 60_000)]).await;
         // Something older than 400 days.
         store(&db, &[(bucket(now - KEPT - HOUR, 10), 9_000)]).await;
-        assert_eq!(read(&db, AMON, old).await.unwrap().len(), 5);
+        assert_eq!(read(&db, AMON, old, i64::MAX).await.unwrap().len(), 5);
 
         fold(&db, now).await.unwrap();
-        let mut kept = read(&db, AMON, 0).await.unwrap();
+        let mut kept = read(&db, AMON, 0, i64::MAX).await.unwrap();
         kept.sort();
         // The old minutes of each conversation are now their hour (the hour's own first minute included), the recent
         // ones stay minutes, and the oldest are gone.
@@ -439,7 +458,7 @@ mod tests {
         );
         // Folding again changes nothing.
         fold(&db, now).await.unwrap();
-        let mut again = read(&db, AMON, 0).await.unwrap();
+        let mut again = read(&db, AMON, 0, i64::MAX).await.unwrap();
         again.sort();
         assert_eq!(again, kept);
         drop(db);

@@ -372,8 +372,8 @@ pub fn clean_bio(raw: &str) -> Result<String, &'static str> {
 }
 
 /// A party's profile beyond what everyone knows of them (`GET /api/parties/{id}/profile?project=`): the projects the
-/// one asking may filter it by, and for the project chosen (none: all of those), the commits counted as theirs and the
-/// time they spent in Polybius. The server says only what the one asking shares with them.
+/// one asking may filter it by, and for the project chosen (none: all of those), the commits counted as theirs (their time
+/// connected is asked apart: `TimeConnected`). The server says only what the one asking shares with them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartyProfile {
     pub party: Id,
@@ -385,19 +385,27 @@ pub struct PartyProfile {
     /// When each commit counted as theirs was made, oldest first: those of the last 53 weeks (and a day more, for time
     /// zones), each counted once.
     pub commits: Vec<Timestamp>,
-    pub time: TimeConnected,
 }
 
 /// The time a party spent in Polybius (a person: with a page of theirs open and visible; an agent: with a turn of its
-/// running), as the one asking may see it.
+/// running), over a period (`GET /api/parties/{id}/time?from=&to=`), as the one asking may see it: only the time in
+/// conversations both are in, or in none (the admin sees all). Projects do not filter it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimeConnected {
     /// When the server began to record it (none before it ever did).
     #[serde(default)]
     pub since: Option<Timestamp>,
-    /// The last 31 days, by quarter of an hour: the start of each quarter with time in it, and how many seconds.
-    pub quarters: Vec<(Timestamp, u32)>,
-    /// The seconds of the last 30 days spent on a phone, and on a computer (none for an agent).
+    /// When the earliest time of theirs the one asking may see falls, whatever the period (none: no time yet).
+    #[serde(default)]
+    pub first: Option<Timestamp>,
+    /// The period answered: from its start to its end (excluded), within what is kept (400 days).
+    pub from: Timestamp,
+    pub to: Timestamp,
+    /// How long each of `buckets` is, in milliseconds: a quarter of an hour, or an hour for a period over 35 days.
+    pub step: i64,
+    /// The start of each bucket of the period with time in it, and how many seconds.
+    pub buckets: Vec<(Timestamp, u32)>,
+    /// The seconds of the period spent on a phone, and on a computer (none for an agent).
     pub phone: u64,
     pub computer: u64,
 }
