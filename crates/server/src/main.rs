@@ -29,6 +29,7 @@ mod presence;
 mod profile;
 mod pulls;
 mod push;
+mod reads;
 mod repos;
 mod resident;
 mod space;
@@ -248,6 +249,7 @@ fn api() -> Router<AppState> {
         .route("/pulls/{id}/conflicts", get(conflicts::list))
         .route("/pulls/{id}/resolve", post(conflicts::resolve).layer(DefaultBodyLimit::max(32 * 1024 * 1024)))
         .route("/channels/{id}/messages", get(chat::list_messages).post(chat::post_message))
+        .route("/channels/{id}/reads", get(reads::list).post(reads::read))
         .route("/directs", post(chat::open_direct))
         .route("/messages/{id}", patch(chat::edit_message).delete(chat::delete_message))
         .route("/messages/{id}/thread", get(chat::thread))

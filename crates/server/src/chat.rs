@@ -634,6 +634,8 @@ pub async fn post_anchored(
         None => None,
     };
     state.live.send(audience(&channel), Event::MessagePosted { message: message.clone(), root });
+    // Its writer has read the place up to it.
+    crate::reads::mark(state, me.id, &channel, thread_root, message.id).await;
     // The draft it was written in is gone, for everyone: it is this message now.
     crate::drafts::posted(state, me.id, id, &[form.thread_root, thread_root], message.id).await;
     crate::push::notify(state, &channel, &message, me);

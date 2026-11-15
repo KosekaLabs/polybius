@@ -579,6 +579,10 @@ async fn read(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Va
     if older {
         messages.remove(0);
     }
+    // The agent has read the place up to the newest message it was given (if it is a party there).
+    if let Some(newest) = messages.last() {
+        crate::reads::mark(state, caller.agent.id, &channel, thread_root, newest.id).await;
+    }
     let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
     let shown: Vec<Value> = messages.iter().map(|m| message(m, &users)).collect();
     Ok(json!({ "from": said, "thread": thread_root, "messages": shown, "older": older }))
@@ -1010,6 +1014,10 @@ mod tests {
         assert_eq!((got["messages"][0]["text"].as_str(), got["older"].as_bool()), (Some("Yes."), Some(true)));
         let got = call(&state, &cy, &calls, "read", &json!({ "from": "#team", "thread": 1, "before": 2 })).await.unwrap();
         assert_eq!((got["messages"][0]["text"].as_str(), got["older"].as_bool()), (Some("Lunch?"), Some(false)));
+        // It has read each place up to the newest message it was given there (an older page moves nothing back).
+        let marks: Vec<(Option<Id>, Id)> =
+            crate::reads::marks(&state.db, 3).await.unwrap().iter().map(|m| (m.thread_root, m.message_id)).collect();
+        assert_eq!(marks, [(None, 1), (Some(1), 2)]);
         // Not a channel the asker is not in (the admin sees what the agent sees), nor one the agent is not in.
         assert!(call(&state, &caller(&users, 2), &calls, "read", &from("#general")).await.is_err());
         assert!(call(&state, &ada, &calls, "read", &from("#team")).await.is_ok());
@@ -1053,7 +1061,8 @@ mod tests {
         .unwrap();
         let (answer, _) = crate::chat::post_anchored(&state, direct.id, &cy, say("Thanks, tell him."), None).await.unwrap();
         // That place's session reads what was said since, the post among it, as its own answer.
-        let (read, newest) = crate::agents::transcript_since(&state, &direct, &answer, Some(first.id), None).await.unwrap();
+        let (read, newest) =
+            crate::agents::transcript_since(&state, agent.id, &direct, &answer, Some(first.id), None).await.unwrap();
         assert_eq!(newest, answer.id);
         let lines: Vec<&str> = read.lines().collect();
         assert_eq!(lines.len(), 2, "{read}");
