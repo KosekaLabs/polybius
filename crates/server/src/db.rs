@@ -318,6 +318,10 @@ const MIGRATIONS: &[&str] = &[
     );
     ALTER TABLE users ADD COLUMN live_drafts INTEGER NOT NULL DEFAULT 1;
     ",
+    // 20: whether each party may deploy Polybius (the admin always may; the others when the admin lets them).
+    "
+    ALTER TABLE users ADD COLUMN may_deploy INTEGER NOT NULL DEFAULT 0;
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:

@@ -53,6 +53,9 @@ Commands:
   deploy rollback              Puts the version before back, and restarts into it.
   deploy channel NAME          Sets the channel whose repository is Polybius's source (by name or number).
   deploy branch NAME|default   Sets the branch deployed (dev by default).
+  deploy allow USERNAME        Lets a member, or an agent, deploy Polybius and roll it back (the admin always may;
+                               the agent deploys only for someone who may too).
+  deploy deny USERNAME         Takes that back.
   help                         Shows this.
 
 The workspace is DIR, else POLYBIUS_DATA, else ./data. With the server running, the commands go through it.
@@ -424,7 +427,7 @@ async fn execute(state: &AppState, words: &[String], serving: bool) -> std::resu
                 return Err("The server is not running: a deploy installs into it and restarts it, so start it first.".into());
             }
             let who = first_admin(state).await?;
-            let commit = crate::deploy::start(state, &who).await.map_err(said)?;
+            let commit = crate::deploy::start(state, &who, None).await.map_err(said)?;
             Ok(format!(
                 "Deploying {}: it builds on the server, then Polybius restarts into it. `polybius deploy status` follows it.",
                 &commit[..commit.len().min(7)]
@@ -450,6 +453,20 @@ async fn execute(state: &AppState, words: &[String], serving: bool) -> std::resu
             let branch = if *branch == "default" { "" } else { branch };
             crate::deploy::choose(state, None, Some(branch)).await.map_err(said)?;
             Ok(format!("Polybius deploys the branch {}.", if branch.is_empty() { "dev" } else { branch }))
+        }
+        ("deploy", [verb @ ("allow" | "deny"), username]) => {
+            let name = username.trim_start_matches('@').to_lowercase();
+            let (party, _) = crate::auth::user_where(&state.db, "username = ?1", name.as_str())
+                .await
+                .map_err(said)?
+                .ok_or_else(|| format!("No one in the workspace is called @{name}."))?;
+            let on = *verb == "allow";
+            let party = crate::deploy::grant(state, party.id, on).await.map_err(said)?;
+            Ok(if on {
+                format!("{} (@{}) may deploy Polybius now.", party.display_name, party.username)
+            } else {
+                format!("{} (@{}) may no longer deploy Polybius.", party.display_name, party.username)
+            })
         }
         ("restore", _) => Err("Stop the server first (`systemctl --user stop polybius`, say), then restore.".into()),
         (command, _) => Err(format!(
@@ -574,5 +591,25 @@ mod tests {
         assert!(parse(&words(&["--data"])).is_err());
         assert_eq!(size(512), "512 B");
         assert_eq!(size(1_572_864), "1.5 MB");
+    }
+
+    #[tokio::test]
+    async fn who_may_deploy_from_the_command_line() {
+        let (state, data, users) = crate::deploy::tests::people("cli").await;
+        let run = |said: &[&str]| {
+            let (state, words) = (state.clone(), said.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+            async move { execute(&state, &words, false).await }
+        };
+        assert_eq!(run(&["deploy", "allow", "bo"]).await.unwrap(), "Bo (@bo) may deploy Polybius now.");
+        assert!(crate::auth::user_by_id(&state.db, users[1].id).await.unwrap().unwrap().may_deploy);
+        assert_eq!(run(&["deploy", "allow", "@Claude"]).await.unwrap(), "Claude (@claude) may deploy Polybius now.");
+        assert!(run(&["deploy", "status"]).await.unwrap().contains("The admin deploys, and so may @bo, @claude."));
+        assert_eq!(run(&["deploy", "deny", "bo"]).await.unwrap(), "Bo (@bo) may no longer deploy Polybius.");
+        assert!(!crate::auth::user_by_id(&state.db, users[1].id).await.unwrap().unwrap().may_deploy);
+        assert_eq!(run(&["deploy", "allow", "ada"]).await.unwrap_err(), "The admin always may deploy.");
+        assert_eq!(run(&["deploy", "allow", "nobody"]).await.unwrap_err(), "No one in the workspace is called @nobody.");
+        assert!(run(&["deploy", "allow"]).await.is_err());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 }

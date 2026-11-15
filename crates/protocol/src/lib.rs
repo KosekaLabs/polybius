@@ -67,6 +67,9 @@ pub struct User {
     /// The version of their profile picture (shown from `GET /api/users/{id}/avatar?v={version}`), or none.
     #[serde(default)]
     pub avatar: Option<i64>,
+    /// Whether they may deploy Polybius: the admin always, anyone else once the admin lets them.
+    #[serde(default)]
+    pub may_deploy: bool,
 }
 
 impl User {
@@ -1200,6 +1203,12 @@ pub struct Deployment {
     pub previous: Option<String>,
     pub can_roll_back: bool,
     pub problem: Option<String>,
+}
+
+/// What `PUT /api/deploy/grants/{user_id}` takes (the admin only): whether that party may deploy Polybius.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeployGrant {
+    pub may_deploy: bool,
 }
 
 /// What `PUT /api/deploy` takes: the source's channel and its branch, each only if given.

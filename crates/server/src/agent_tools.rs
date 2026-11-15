@@ -1,8 +1,9 @@
 //! The agent's own tools in the workspace: who is in it (`parties`), its channels (`channels`), reading its
 //! conversations (`read`), and writing in them as people do, through a draft its members see live (`draft`, `attach`,
 //! `send`, see `drafting`), or at once (`post`), to answer, to pass a message on ("tell Sam I liked the demo") or to
-//! tell someone what needs them. It also sees what the others are writing (`drafts`). Everyone in the workspace, person
-//! or agent, is a party, and each has a role: the admin (exactly one), an agent, or a member.
+//! tell someone what needs them. It also sees what the others are writing (`drafts`), and deploys Polybius (`deploy`).
+//! Everyone in the workspace, person or agent, is a party, and each has a role: the admin (exactly one), an agent, or a
+//! member.
 //!
 //! They reach Claude Code as an MCP server, which is this very program (`polybius mcp-workspace SOCKET`, bound read
 //! only into the container), beside the approvals relay: each call goes over a socket the server opens for that piece
@@ -17,6 +18,9 @@
 //!   asker can see too (a member, the other party of that direct conversation, or the admin): what it reads goes back
 //!   to them. The same holds for the drafts it sees.
 //! - It attaches only files in its own folders (its copies, its inbox, its home), never through a link.
+//! - It deploys only if the admin let it, and only for someone who may deploy too (the admin, or a party the admin let),
+//!   so no one gets through it a deploy they could not start themselves. The deploy starts in the background; the
+//!   restart waits for the agent's work to end.
 
 use std::{
     collections::{HashSet, VecDeque},
@@ -223,7 +227,9 @@ pub fn told(asker: &User, here: Option<&str>) -> String {
          for one-off messages elsewhere. Use the tools when asked (\"tell Sam I liked the demo\": tell Sam, saying it \
          is from {asker}), and on your own when something needs a person (a finished job, a problem). Use them \
          sparingly, and never to reach what {asker} may not see or change. Whoever answers elsewhere is answered in \
-         that conversation, not here."
+         that conversation, not here. `deploy` deploys Polybius (it builds the branch of its channel, then restarts \
+         into it) when both you and {asker} may deploy: it starts in the background, and Polybius restarts only once \
+         your work ends, so after calling it, say that it started and end your turn at once."
     )
 }
 
@@ -287,6 +293,7 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "attach" => drafting::attach(state, caller, calls, arguments).await,
         "send" => drafting::send(state, caller, calls, arguments).await,
         "drafts" => drafting::drafts(state, caller, arguments).await,
+        "deploy" => deploy(state, caller).await,
         _ => Err(format!("There is no tool called {tool}.")),
     }
 }
@@ -321,6 +328,7 @@ async fn parties(state: &AppState) -> Result<Value, String> {
                 .collect();
             let mut shown = party(user);
             shown["channels"] = Value::Array(theirs);
+            shown["may_deploy"] = Value::Bool(crate::deploy::may_deploy(user));
             if role(user) == "admin" {
                 shown["may_change_every_channel"] = Value::Bool(true);
             }
@@ -488,6 +496,38 @@ async fn post(state: &AppState, caller: &Caller, calls: &Calls, arguments: &Valu
     Ok(json!({ "id": posted.id, "to": said, "thread": posted.thread_root }))
 }
 
+/// A party as it is now (the admin may have changed what it may do since the work began).
+async fn as_now(state: &AppState, user: &User) -> Result<User, String> {
+    crate::auth::user_by_id(&state.db, user.id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(|| format!("{} is no longer in the workspace.", user.display_name))
+}
+
+/// `deploy`: deploys Polybius from its channel's branch, if the agent may deploy and so may whom it works for (the
+/// admin, or a party the admin let). It starts in the background and answers at once; the restart waits for the
+/// agent's work to end, which the answer says.
+async fn deploy(state: &AppState, caller: &Caller) -> Result<Value, String> {
+    let (agent, asker) = (as_now(state, &caller.agent).await?, as_now(state, &caller.asker).await?);
+    if !crate::deploy::may_deploy(&agent) {
+        return Err("You may not deploy Polybius: the admin has not let you (Settings, Deployment).".into());
+    }
+    if !crate::deploy::may_deploy(&asker) {
+        return Err(format!(
+            "{} may not deploy Polybius, so you cannot deploy it for them: the admin, or someone the admin lets, can.",
+            asker.display_name
+        ));
+    }
+    let commit =
+        crate::deploy::start(state, &agent, Some(&asker)).await.map_err(|e| format!("The deploy could not start: {e}"))?;
+    tracing::info!("The agent deploys {commit}, for {}", asker.username);
+    Ok(json!({
+        "deploying": commit.chars().take(7).collect::<String>(),
+        "next": "It builds now, then Polybius restarts into it once your work ends: say that it started, end your turn \
+                 now, and do not wait for it.",
+    }))
+}
+
 /// Where the agent reads `from` for whom it works: its direct conversation with a party (none if there is none yet),
 /// or a channel it is in, only when the asker can see it too. With how it is named.
 async fn readable(state: &AppState, caller: &Caller, from: &str) -> Result<(Option<Channel>, String), String> {
@@ -592,7 +632,7 @@ fn listing() -> Value {
             "name": "parties",
             "description": "Everyone in the workspace, people and agents: each is a party, with a role (admin: exactly one; \
                 agent; member), the channels they are in, and for each whether you may change its repository when they \
-                ask (they are in it; the admin may have any channel changed).",
+                ask (they are in it; the admin may have any channel changed), and whether they may deploy Polybius.",
             "inputSchema": { "type": "object", "properties": {} },
         },
         {
@@ -692,6 +732,15 @@ fn listing() -> Value {
                 },
                 "required": ["from"],
             },
+        },
+        {
+            "name": "deploy",
+            "description": "Deploys Polybius: builds the branch of the channel whose repository is its source, then \
+                restarts into the new version. Only when you may deploy and so may the person you work for (the admin, \
+                or someone the admin lets). It starts in the background and answers at once; Polybius restarts only \
+                once your work ends, so after calling it, say that it started and end your turn at once (do not wait \
+                for it or check on it). The channel hears how it goes.",
+            "inputSchema": { "type": "object", "properties": {} },
         },
     ] })
 }
@@ -795,7 +844,7 @@ mod tests {
     fn the_tools_are_listed() {
         let listed = listing();
         let names: Vec<&str> = listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["parties", "channels", "read", "post", "draft", "attach", "send", "drafts"]);
+        assert_eq!(names, ["parties", "channels", "read", "post", "draft", "attach", "send", "drafts", "deploy"]);
         assert_eq!(listed["tools"][5]["inputSchema"]["required"], json!(["to", "path"]));
         assert_eq!(listed["tools"][6]["inputSchema"]["required"], json!(["to"]));
         assert_eq!(listed["tools"][3]["inputSchema"]["required"], json!(["to", "text"]));
@@ -806,6 +855,40 @@ mod tests {
         // Without Polybius to answer, a call says so, as an error.
         let (ok, text) = call_through("/nonexistent/workspace.sock", &json!({ "name": "parties", "arguments": {} }));
         assert!(!ok && text.contains("could not be reached"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn the_agent_deploys_only_for_someone_who_may() {
+        let _one = crate::deploy::tests::one_deploy_at_a_time().await;
+        let (state, data, users) = workspace("deploy").await;
+        let calls = Calls::default();
+        let (ada, bo) = (caller(&users, 0), caller(&users, 1));
+        let deploy = |who: &Caller| {
+            let (state, who) = (state.clone(), who.clone());
+            async move { call(&state, &who, &Calls::default(), "deploy", &json!({})).await.unwrap_err() }
+        };
+        // Not let: not even for the admin.
+        let refused = deploy(&ada).await;
+        assert!(refused.starts_with("You may not deploy Polybius"), "{refused}");
+        crate::deploy::grant(&state, users[3].id, true).await.unwrap();
+        // Let, for someone who may not: no.
+        let refused = deploy(&bo).await;
+        assert!(refused.starts_with("Bo may not deploy Polybius"), "{refused}");
+        // For the admin, and for Bo once let: it starts (and stops here at what is missing, a source to build).
+        crate::deploy::grant(&state, users[1].id, true).await.unwrap();
+        for who in [&ada, &bo] {
+            let started = deploy(who).await;
+            assert!(started.contains("Choose the channel whose repository is Polybius's source"), "{started}");
+        }
+        let got = call(&state, &bo, &calls, "parties", &json!({})).await.unwrap();
+        let may: Vec<bool> = got["parties"].as_array().unwrap().iter().map(|p| p["may_deploy"].as_bool().unwrap()).collect();
+        assert_eq!(may, [true, true, false, true]);
+        // Taken back from the agent: no more, for anyone.
+        crate::deploy::grant(&state, users[3].id, false).await.unwrap();
+        assert!(deploy(&ada).await.starts_with("You may not deploy Polybius"));
+        assert!(told(&users[0], None).contains("`deploy` deploys Polybius"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[tokio::test]

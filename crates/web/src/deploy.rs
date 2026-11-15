@@ -1,9 +1,10 @@
-//! The deployment card of the settings (admins): Polybius deploying itself from the channel whose repository is its
-//! source. It shows the version running and the one waiting on the branch, deploys (following the deploy step by step,
-//! through the server's restart) and rolls back.
+//! The deployment card of the settings (the admin, and those the admin lets deploy): Polybius deploying itself from the
+//! channel whose repository is its source. It shows the version running and the one waiting on the branch, deploys
+//! (following the deploy step by step, through the server's restart) and rolls back. The admin also chooses there who
+//! else may deploy.
 
 use gloo_timers::future::TimeoutFuture;
-use polybius_protocol::{ChannelKind, DeployCommit, DeployState, Deployment, EditDeployment, Id};
+use polybius_protocol::{ChannelKind, DeployCommit, DeployGrant, DeployState, Deployment, EditDeployment, Id, User};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -34,8 +35,61 @@ fn commit_line(commit: &DeployCommit) -> View {
     }
 }
 
-/// The deployment (admins): the source's channel, the version running, the one waiting, a deploy's progress, and the
-/// buttons to deploy and roll back.
+/// Who else may deploy (the admin only): each party but the admin, with its switch, saved at once.
+fn deployers(store: Store) -> View {
+    let choose = move |id: Id, on: bool| {
+        spawn_local(async move {
+            match api::put::<User>(&format!("/api/deploy/grants/{id}"), &DeployGrant { may_deploy: on }).await {
+                Ok(user) => store.users.update(|all| {
+                    if let Some(known) = all.iter_mut().find(|u| u.id == user.id) {
+                        *known = user;
+                    }
+                }),
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    let rows = move || {
+        let parties: Vec<User> = store.users.with(|all| all.iter().filter(|u| !u.is_admin).cloned().collect());
+        if parties.is_empty() {
+            return view! { p(class="hint") { "No one else is in the workspace yet." } };
+        }
+        let rows = parties
+            .into_iter()
+            .map(|user| {
+                let (id, on) = (user.id, user.may_deploy);
+                let handle = format!(" @{}{}", user.username, if user.is_agent { " · agent" } else { "" });
+                let label = format!("{} may deploy", user.display_name);
+                view! {
+                    li(class="flex flex-wrap items-center justify-between gap-x-1 gap-y-1/2 py-1/2") {
+                        span(class="min-w-0 flex-1 truncate") {
+                            (user.display_name)
+                            span(class="text-faint") { (handle) }
+                        }
+                        div(class="flex shrink-0 items-center gap-1/2") {
+                            span(class="text-muted") { "May deploy" }
+                            div(class="segmented glass-chip", role="group", aria-label=label) {
+                                button(r#type="button", class="segment", aria-pressed=on.to_string(), on:click=move |_| if !on { choose(id, true) }) { "On" }
+                                button(r#type="button", class="segment", aria-pressed=(!on).to_string(), on:click=move |_| if on { choose(id, false) }) { "Off" }
+                            }
+                        }
+                    }
+                }
+            })
+            .collect::<Vec<_>>();
+        view! { ul(class="divide-y divide-border text-sm") { (rows) } }
+    };
+    view! {
+        div(class="space-y-1/2") {
+            span(class="label mb-0") { "Who may deploy" }
+            (rows)
+            p(class="hint") { "You always may. Those you let deploy and roll back here too. The agent, when you let it, deploys only for someone who may deploy." }
+        }
+    }
+}
+
+/// The deployment (the admin, and those the admin lets deploy): the source's channel, the version running, the one
+/// waiting, a deploy's progress, the buttons to deploy and roll back, and for the admin, who else may deploy.
 pub fn deploy_card(store: Store) -> View {
     let info = create_signal(None::<Deployment>);
     // The server did not answer while a deploy was followed: it is restarting.
@@ -266,6 +320,12 @@ pub fn deploy_card(store: Store) -> View {
             None => "Roll back".to_owned(),
         })
     };
+    let is_admin = store.me.with_untracked(|m| m.as_ref().is_some_and(|u| u.is_admin));
+    let grants = if is_admin {
+        deployers(store)
+    } else {
+        view! {}
+    };
     let content = view! {
         (picker)
         (versions)
@@ -281,6 +341,7 @@ pub fn deploy_card(store: Store) -> View {
             }
         }
         p(class="hint") { "Deploying builds the branch on the server, backs up the database, then restarts Polybius into the new version: everyone is disconnected for a few seconds. Rolling back puts the version before back the same way." }
+        (grants)
     };
     card("Deployment", "", view! { div(class="space-y-1") { (content) } })
 }
