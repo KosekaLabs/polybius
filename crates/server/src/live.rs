@@ -5,8 +5,10 @@
 //! whether its page is in front of its person (`visible` or `hidden`), so notifications go only to those who would not
 //! see the message otherwise, and when its person uses it (`active`) or starts or stops doing something in a
 //! conversation (an `ActivitySignal`), for who is here and what they are doing (`presence.rs`). It also sends what its
-//! person writes as it changes (a `DraftSignal`), for the drafts others see live (`drafts.rs`). A party's status goes to
-//! each person in their own terms (to whom the party writes, as they may know it), and only when it changed for them.
+//! person writes as it changes (a `DraftSignal`), for the drafts others see live (`drafts.rs`), and which conversation
+//! its page shows (a `ViewingSignal`), for the time connected each conversation counts (`screentime.rs`). A party's
+//! status goes to each person in their own terms (to whom the party writes, as they may know it), and only when it
+//! changed for them.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -25,7 +27,7 @@ use axum::{
     response::Response,
 };
 use futures_util::{SinkExt, StreamExt};
-use polybius_protocol::{ActivitySignal, Device, DraftSignal, Event, Id, PartyStatus, PlaceActivity};
+use polybius_protocol::{ActivitySignal, Device, DraftSignal, Event, Id, PartyStatus, PlaceActivity, ViewingSignal};
 use tokio::sync::broadcast;
 
 use crate::{
@@ -33,6 +35,7 @@ use crate::{
     auth::CurrentUser,
     drafts::Drafts,
     presence::{Audience, Changes, Status, Tracker},
+    screentime::Screens,
 };
 
 /// What goes out: an event, the same for all who receive it, or a party's status, which each sees in their own terms.
@@ -87,6 +90,7 @@ pub struct Live {
     tx: broadcast::Sender<Envelope>,
     tracker: Arc<Mutex<Tracker>>,
     drafts: Arc<Mutex<Drafts>>,
+    screens: Arc<Mutex<Screens>>,
     next_connection: Arc<AtomicU64>,
 }
 
@@ -99,6 +103,7 @@ impl Live {
             tx: broadcast::channel(1024).0,
             tracker: Arc::default(),
             drafts: Arc::default(),
+            screens: Arc::default(),
             next_connection: Arc::default(),
         }
     }
@@ -118,6 +123,12 @@ impl Live {
     pub fn drafts<T>(&self, change: impl FnOnce(&mut Drafts) -> T) -> T {
         let mut drafts = self.drafts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         change(&mut drafts)
+    }
+
+    /// Reads or changes the pages open, for time connected.
+    pub fn screens<T>(&self, change: impl FnOnce(&mut Screens) -> T) -> T {
+        let mut screens = self.screens.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        change(&mut screens)
     }
 
     /// Hears every event sent from now on, with its audience (for tests).
@@ -182,6 +193,7 @@ async fn forward(
     // A page that just connected is in front of its person until it says otherwise.
     let connection = state.live.next_connection.fetch_add(1, Ordering::Relaxed);
     let joined = state.live.track(|tracker| tracker.connect(connection, me, device, crate::db::now()));
+    state.live.screens(|screens| screens.open(connection, me, device));
     crate::presence::tell(&state, joined).await;
     let mut members: HashMap<Id, (Instant, Audience)> = HashMap::new();
     let mut reader = Reader::new(me);
@@ -211,8 +223,11 @@ async fn forward(
                 Some(Ok(WsMessage::Text(text))) => {
                     let now = crate::db::now();
                     let changes = match text.as_str() {
-                        "visible" => state.live.track(|tracker| tracker.visible(connection, true, now)),
-                        "hidden" => state.live.track(|tracker| tracker.visible(connection, false, now)),
+                        "visible" | "hidden" => {
+                            let shown = text.as_str() == "visible";
+                            state.live.screens(|screens| screens.visible(connection, shown));
+                            state.live.track(|tracker| tracker.visible(connection, shown, now))
+                        }
                         "active" => state.live.track(|tracker| tracker.used(connection, now)),
                         other => {
                             if let Ok(signal) = serde_json::from_str::<ActivitySignal>(other) {
@@ -221,6 +236,14 @@ async fn forward(
                                 let audience = audience_of(&state, draft.channel_id, me, &mut members).await;
                                 crate::drafts::take(&state, connection, me, draft, audience).await;
                                 state.live.track(|tracker| tracker.used(connection, now))
+                            } else if let Ok(ViewingSignal { viewing }) = serde_json::from_str::<ViewingSignal>(other) {
+                                // Only a conversation its person is in counts as shown.
+                                let viewing = match viewing {
+                                    Some(id) if audience_of(&state, id, me, &mut members).await.members.contains(&me) => Some(id),
+                                    _ => None,
+                                };
+                                state.live.screens(|screens| screens.view(connection, viewing));
+                                Changes::default()
                             } else {
                                 Changes::default()
                             }
@@ -233,6 +256,7 @@ async fn forward(
             },
         }
     }
+    state.live.screens(|screens| screens.close(connection));
     let left = state.live.track(|tracker| tracker.disconnect(connection, crate::db::now()));
     crate::presence::tell(&state, left).await;
     crate::drafts::disconnected(&state, me, connection);

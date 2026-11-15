@@ -97,7 +97,7 @@ fn agent_row(store: Store, id: Id) -> View {
     };
     let save = move |e: web_sys::SubmitEvent| {
         e.prevent_default();
-        let form = EditParty { display_name: Some(name.get_clone()) };
+        let form = EditParty { display_name: Some(name.get_clone()), ..EditParty::default() };
         spawn_local(async move {
             match api::patch::<User>(&format!("/api/parties/{id}"), &form).await {
                 Ok(user) => {
@@ -346,6 +346,7 @@ mod tests {
             may_deploy: is_admin,
             github_login: None,
             github_id: None,
+            bio: String::new(),
         }
     }
 

@@ -401,6 +401,20 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (channel_id, user_id, archived_at)
     );
     ",
+    // 28: a few words about each party, on their profile; and the time each spent in Polybius (a person with a page of
+    // theirs open and visible, an agent with a turn running), in milliseconds per bucket: a minute (its start), folded
+    // into its hour after 30 days, per conversation shown (0: none) and kind of device ('' for an agent).
+    "
+    ALTER TABLE users ADD COLUMN bio TEXT NOT NULL DEFAULT '';
+    CREATE TABLE connected_time (
+        user_id INTEGER NOT NULL,
+        start INTEGER NOT NULL,
+        channel_id INTEGER NOT NULL DEFAULT 0,
+        device TEXT NOT NULL DEFAULT '',
+        ms INTEGER NOT NULL,
+        PRIMARY KEY (user_id, start, channel_id, device)
+    );
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:

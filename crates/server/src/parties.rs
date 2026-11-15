@@ -56,7 +56,7 @@ async fn agent_to_change(state: &AppState, me: &User, id: Id) -> ApiResult<User>
     Ok(party)
 }
 
-/// `PATCH /api/parties/{id}`: changes an agent's name shown (the admin only).
+/// `PATCH /api/parties/{id}`: changes an agent's name shown and its bio, each only if given (the admin only).
 pub async fn edit(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -66,6 +66,10 @@ pub async fn edit(
     to_completion(async move {
         let agent = agent_to_change(&state, &me, id).await?;
         let name = form.display_name.as_deref().map(profile::clean_display_name).transpose()?;
+        let bio = form.bio.as_deref().map(profile::clean_bio).transpose()?;
+        if let Some(bio) = bio {
+            state.db.conn().await.execute("UPDATE users SET bio = ?1 WHERE id = ?2", (bio.as_str(), id)).await?;
+        }
         if let Some(name) = name {
             let _gate = state.writes.lock().await;
             state.db.conn().await.execute("UPDATE users SET display_name = ?1 WHERE id = ?2", (name.as_str(), id)).await?;
@@ -117,7 +121,7 @@ mod tests {
     }
 
     fn named(name: &str) -> Json<EditParty> {
-        Json(EditParty { display_name: Some(name.into()) })
+        Json(EditParty { display_name: Some(name.into()), ..EditParty::default() })
     }
 
     #[tokio::test]
@@ -160,6 +164,15 @@ mod tests {
             assert!(matches!(refused, Err(ApiError::BadRequest(_))));
         }
         assert!(matches!(edit(s(), as_now(&state, ada).await, Path(99), named("Iris")).await, Err(ApiError::NotFound(_))));
+
+        // The admin writes the agent's bio; a member may not.
+        let bio = |text: &str| Json(EditParty { bio: Some(text.into()), ..EditParty::default() });
+        assert!(forbidden(&edit(s(), as_now(&state, bo).await, Path(claude.id), bio("Hi")).await));
+        let Json(described) =
+            edit(s(), as_now(&state, ada).await, Path(claude.id), bio(" Answers when asked. ")).await.unwrap();
+        assert_eq!((described.bio.as_str(), described.display_name.as_str()), ("Answers when asked.", "Iris"));
+        let too_long = edit(s(), as_now(&state, ada).await, Path(claude.id), bio(&"a".repeat(301))).await;
+        assert!(matches!(too_long, Err(ApiError::BadRequest(_))));
         assert_eq!(as_now(&state, bo).await.0.display_name, "Bo");
 
         drop(state);

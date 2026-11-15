@@ -70,7 +70,13 @@ pub async fn updated(state: &AppState, id: Id) -> ApiResult<User> {
     Ok(user)
 }
 
-/// `PATCH /api/me`: changes the name shown, the username, and whether one's drafts show live, each only if given.
+/// A bio as it is kept (trimmed), or why it is refused.
+pub fn clean_bio(raw: &str) -> ApiResult<String> {
+    polybius_protocol::clean_bio(raw).map_err(|problem| ApiError::BadRequest(problem.into()))
+}
+
+/// `PATCH /api/me`: changes the name shown, the username, one's bio, and whether one's drafts show live, each only if
+/// given.
 pub async fn edit(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -79,6 +85,7 @@ pub async fn edit(
     to_completion(async move {
         let display_name = form.display_name.as_deref().map(clean_display_name).transpose()?;
         let username = form.username.as_deref().map(clean_username).transpose()?;
+        let bio = form.bio.as_deref().map(clean_bio).transpose()?;
         let _gate = state.writes.lock().await;
         {
             // One connection for the check and the change, so a sign-up cannot take the name in between.
@@ -94,6 +101,9 @@ pub async fn edit(
             }
             if let Some(username) = &username {
                 conn.execute("UPDATE users SET username = ?1 WHERE id = ?2", (username.as_str(), me.id)).await?;
+            }
+            if let Some(bio) = &bio {
+                conn.execute("UPDATE users SET bio = ?1 WHERE id = ?2", (bio.as_str(), me.id)).await?;
             }
         }
         if let Some(shared) = form.live_drafts {
@@ -314,6 +324,31 @@ pub async fn avatar(State(state): State<AppState>, CurrentUser(_): CurrentUser, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ones_bio_is_kept_within_its_limits() {
+        let (state, data, users) = crate::deploy::tests::people("bio").await;
+        let bo = &users[1];
+        let me = || async { CurrentUser(user_by_id(&state.db, bo.id).await.unwrap().unwrap()) };
+        let with_bio = |bio: &str| Json(EditProfile { bio: Some(bio.into()), ..EditProfile::default() });
+        let mut heard = state.live.listen();
+        let Json(saved) =
+            edit(State(state.clone()), me().await, with_bio("  Builds the engine.\r\nLikes tea.  ")).await.unwrap();
+        assert_eq!(saved.bio, "Builds the engine.\nLikes tea.");
+        assert!(heard.drain().iter().any(|(to, e)| to.is_none() && *e == Event::UserUpdated(saved.clone())));
+        // Too long, too many lines, or with control characters: refused, and the bio stays.
+        for refused in ["a".repeat(301), "a\nb\nc\nd\ne\nf".to_owned(), "a\u{7}b".to_owned()] {
+            let result = edit(State(state.clone()), me().await, with_bio(&refused)).await;
+            assert!(matches!(result, Err(ApiError::BadRequest(_))), "{refused:?}");
+        }
+        assert!(edit(State(state.clone()), me().await, with_bio(&"é".repeat(300))).await.is_ok());
+        // Changing something else leaves it; emptied, it is gone.
+        let renamed = Json(EditProfile { display_name: Some("Bo B".into()), ..EditProfile::default() });
+        assert_eq!(edit(State(state.clone()), me().await, renamed).await.unwrap().0.bio, "é".repeat(300));
+        assert_eq!(edit(State(state.clone()), me().await, with_bio(" ")).await.unwrap().0.bio, "");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
 
     #[test]
     fn github_logins_are_taken_as_github_allows_them() {

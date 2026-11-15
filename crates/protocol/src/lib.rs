@@ -83,6 +83,9 @@ pub struct User {
     /// That account's number on GitHub, which the address of their commits carries.
     #[serde(default)]
     pub github_id: Option<i64>,
+    /// A few words about them, shown on their profile (empty for none).
+    #[serde(default)]
+    pub bio: String,
 }
 
 impl User {
@@ -293,6 +296,9 @@ pub struct EditProfile {
     pub username: Option<String>,
     #[serde(default)]
     pub live_drafts: Option<bool>,
+    /// The words about oneself on one's profile (`MAX_BIO` characters at most; empty: none).
+    #[serde(default)]
+    pub bio: Option<String>,
 }
 
 /// What `PUT /api/me/github` takes: the login of one's GitHub account.
@@ -301,11 +307,73 @@ pub struct LinkGithub {
     pub login: String,
 }
 
-/// What `PATCH /api/parties/{id}` takes (the admin, for an agent): the name shown, changed only if given.
+/// What `PATCH /api/parties/{id}` takes (the admin, for an agent): the name shown and the words about it on its
+/// profile, each changed only if given.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EditParty {
     #[serde(default)]
     pub display_name: Option<String>,
+    #[serde(default)]
+    pub bio: Option<String>,
+}
+
+/// The longest bio, in characters, and the most lines it may take.
+pub const MAX_BIO: usize = 300;
+pub const MAX_BIO_LINES: usize = 5;
+
+/// A bio as it is kept, or what is wrong with it: trimmed, `MAX_BIO` characters and `MAX_BIO_LINES` lines at most, and
+/// no control characters but line breaks.
+pub fn clean_bio(raw: &str) -> Result<String, &'static str> {
+    let bio = raw.trim().replace("\r\n", "\n");
+    if bio.chars().count() > MAX_BIO {
+        return Err("A bio is 300 characters at most.");
+    }
+    if bio.lines().count() > MAX_BIO_LINES {
+        return Err("A bio is 5 lines at most.");
+    }
+    if bio.chars().any(|c| c.is_control() && c != '\n') {
+        return Err("A bio holds no control characters.");
+    }
+    Ok(bio)
+}
+
+/// A party's profile beyond what everyone knows of them (`GET /api/parties/{id}/profile?project=`): the projects the
+/// one asking may filter it by, and for the project chosen (none: all of those), the commits counted as theirs and the
+/// time they spent in Polybius. The server says only what the one asking shares with them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartyProfile {
+    pub party: Id,
+    /// The projects (channels with a repository) both are in, by name; every project the party is in for the admin.
+    pub projects: Vec<ChannelName>,
+    /// The project the figures are for, if one was chosen.
+    #[serde(default)]
+    pub project: Option<Id>,
+    /// When each commit counted as theirs was made, oldest first: those of the last 53 weeks (and a day more, for time
+    /// zones), each counted once.
+    pub commits: Vec<Timestamp>,
+    pub time: TimeConnected,
+}
+
+/// The time a party spent in Polybius (a person: with a page of theirs open and visible; an agent: with a turn of its
+/// running), as the one asking may see it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimeConnected {
+    /// When the server began to record it (none before it ever did).
+    #[serde(default)]
+    pub since: Option<Timestamp>,
+    /// The last 31 days, by quarter of an hour: the start of each quarter with time in it, and how many seconds.
+    pub quarters: Vec<(Timestamp, u32)>,
+    /// The seconds of the last 30 days spent on a phone, and on a computer (none for an agent).
+    pub phone: u64,
+    pub computer: u64,
+}
+
+/// What a client says over its live connection when the conversation its page shows changes (`{"viewing": 12}`, or
+/// `{"viewing": null}` for none), so time connected is kept per conversation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewingSignal {
+    pub viewing: Option<Id>,
 }
 
 /// A channel as a list names it: its id, its name and its icon, and whether the party it is listed for manages it.
