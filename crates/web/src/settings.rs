@@ -1,6 +1,6 @@
 //! The settings: one's profile (picture, name, username), password, the appearance on this device (theme and
-//! mode), the space itself (for admins: its name, invites, its backups and its address), and signing out. Polybius
-//! never asks for an email address.
+//! mode), the space itself (for admins: its name, invites, its agents and members, its backups and its address), and
+//! signing out. Polybius never asks for an email address.
 
 use polybius_protocol::{
     Address, AgentCode, AgentSetup, AgentSignIn, Backup, Backups, ChangePassword, EditAddress, EditAgent, EditBackups,
@@ -39,7 +39,7 @@ pub(crate) fn card(title: &'static str, intro: &'static str, content: View) -> V
 }
 
 /// The file picked in an `<input type=file>`'s event.
-fn picked_file(e: &web_sys::Event) -> Option<web_sys::File> {
+pub(crate) fn picked_file(e: &web_sys::Event) -> Option<web_sys::File> {
     let input = e.target()?.dyn_into::<web_sys::HtmlInputElement>().ok()?;
     let file = input.files()?.get(0);
     input.set_value("");
@@ -48,7 +48,7 @@ fn picked_file(e: &web_sys::Event) -> Option<web_sys::File> {
 
 /// A picture made square and at most 512 px wide, for a profile (a phone's photo is far bigger than needed). Falls back
 /// to the picture as it is if the browser cannot draw it.
-async fn square_picture(file: &web_sys::File) -> web_sys::Blob {
+pub(crate) async fn square_picture(file: &web_sys::File) -> web_sys::Blob {
     async fn shrink(file: &web_sys::File) -> Result<web_sys::Blob, JsValue> {
         let document = web_sys::window().and_then(|w| w.document()).ok_or(JsValue::NULL)?;
         let url = web_sys::Url::create_object_url_with_blob(file)?;
@@ -967,9 +967,13 @@ pub fn Settings() -> View {
     let notifications = notifications_card(store);
     let password_card = password(store);
     let space = if is_admin {
+        let agents = crate::manage::agents_card(store);
+        let members = crate::manage::members_card(store);
         view! {
             (space_card(store))
-            (agent_card(store))
+            (agents)
+            (members)
+            div(id=crate::manage::AGENT_SETTINGS, class="scroll-mt-[calc(var(--header-height,64px)+var(--space))]") { (agent_card(store)) }
             (backups_card(store))
             (address_card(store))
             (crate::deploy::deploy_card(store))

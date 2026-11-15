@@ -16,6 +16,7 @@ mod edit;
 mod highlight;
 mod icons;
 mod live;
+mod manage;
 mod markdown;
 mod notes;
 mod notify;
