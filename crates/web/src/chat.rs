@@ -2,7 +2,9 @@
 //! settings), the conversation open (its header over a blur gradient, its messages, the others' live drafts, and one's
 //! own as an editable bubble at the bottom) and the thread, in a pane of its own.
 
-use polybius_protocol::{Activity, ChannelKind, EditMessage, Id, Message};
+use std::collections::HashMap;
+
+use polybius_protocol::{Activity, ChannelKind, EditMessage, Id, Message, ReadMark};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -203,6 +205,9 @@ pub fn Sidebar() -> View {
 #[derive(Clone, Copy)]
 struct Editing(Signal<Option<Id>>, Signal<String>);
 
+/// Who has read each of one's own messages in a list (a conversation or a thread), by message (`reads::receipts`).
+type Receipts = ReadSignal<HashMap<Id, Vec<ReadMark>>>;
+
 /// A message as it is now in the store (edits, reply counts, transcripts): from the thread open, or the conversation.
 fn find_message(store: Store, id: Id, in_thread: bool) -> Option<Message> {
     if in_thread {
@@ -217,9 +222,17 @@ fn find_message(store: Store, id: Id, in_thread: bool) -> Option<Message> {
 }
 
 /// One message, as a conversation or a thread shows it. `with_header` shows its author's picture, name and time (the
-/// first of a group). It is built once; each part reads only what it shows from the store, so a reply arriving does
-/// not reset an edit in progress, and a transcript arriving does not stop a voice message playing.
-fn message_view(store: Store, initial: Message, with_header: bool, in_thread: bool, editing: Editing) -> View {
+/// first of a group); under one's own, who has read it (from `receipts`). It is built once; each part reads only what
+/// it shows from the store, so a reply arriving does not reset an edit in progress, and a transcript arriving does not
+/// stop a voice message playing.
+fn message_view(
+    store: Store,
+    initial: Message,
+    with_header: bool,
+    in_thread: bool,
+    editing: Editing,
+    receipts: Receipts,
+) -> View {
     let Editing(editing, draft) = editing;
     let id = initial.id;
     let author = initial.author_id;
@@ -243,6 +256,12 @@ fn message_view(store: Store, initial: Message, with_header: bool, in_thread: bo
     };
     let at = initial.created_at;
     let usernames: Vec<String> = store.users.with_untracked(|users| users.iter().map(|u| u.username.clone()).collect());
+    let read = if mine {
+        let readers = create_selector(move || receipts.with(|r| r.get(&id).cloned().unwrap_or_default()));
+        crate::reads::receipts_view(store, readers)
+    } else {
+        view! {}
+    };
 
     let start_edit = move |_| {
         draft.set(text.with_untracked(|t| t.as_ref().map(|t| t.0.clone()).unwrap_or_default()));
@@ -378,6 +397,7 @@ fn message_view(store: Store, initial: Message, with_header: bool, in_thread: bo
                 } else {
                     view! {}
                 })
+                (read)
             }
             div(class="msg-actions glass") {
                 (if in_thread { view! {} } else {
@@ -431,13 +451,13 @@ fn rows(messages: &[Message]) -> Vec<Row> {
     rows
 }
 
-fn row_view(store: Store, row: Row, in_thread: bool, editing: Editing) -> View {
+fn row_view(store: Store, row: Row, in_thread: bool, editing: Editing, receipts: Receipts) -> View {
     // Built here, outside `view!`, so that nothing re-runs them: each part of the message updates itself.
     let divider = match row.day {
         Some(day) => view! { div(class="day-pill glass-chip") { (day) } },
         None => view! {},
     };
-    let message = message_view(store, row.message, row.with_header, in_thread, editing);
+    let message = message_view(store, row.message, row.with_header, in_thread, editing, receipts);
     view! { (divider) (message) }
 }
 
@@ -618,6 +638,14 @@ pub fn Conversation() -> View {
     let list = create_node_ref();
     let editing = Editing(create_signal(None::<Id>), create_signal(String::new()));
     let laid_out = create_memo(move || store.messages.with(|m| rows(m)));
+    // Who has read one's messages here, outside threads; and the server hears how far the person reads.
+    let receipts = create_memo(move || {
+        let me = store.me_id();
+        let members = store.current.get().and_then(|id| store.channel(id)).map(|c| c.members).unwrap_or_default();
+        let shown: Vec<(Id, Id)> = store.messages.with(|m| m.iter().map(|m| (m.id, m.author_id)).collect());
+        store.reads.with(|marks| crate::reads::receipts(&shown, me, &members, marks, None))
+    });
+    crate::reads::follow(store);
 
     // Keep the newest message in view as messages arrive, unless the person scrolled up to read.
     let last_count = create_signal(0usize);
@@ -641,7 +669,7 @@ pub fn Conversation() -> View {
     let body = move || {
         let (current, pane) = current.get();
         untrack(move || match pane {
-            Pane::Chat => conversation_body(store, current, list, editing, laid_out),
+            Pane::Chat => conversation_body(store, current, list, editing, laid_out, receipts),
             Pane::Folder if current.is_some() => view! {
                 div(class="absolute inset-x-0 bottom-0 top-[var(--header-height,64px)] flex") { crate::notes::Folder() }
             },
@@ -669,6 +697,7 @@ fn conversation_body(
     list: NodeRef,
     editing: Editing,
     laid_out: ReadSignal<Vec<Row>>,
+    receipts: Receipts,
 ) -> View {
     let Some(channel) = current.and_then(|id| store.channel(id)) else {
         return view! {
@@ -741,7 +770,7 @@ fn conversation_body(
                 })
                 Keyed(
                     list=laid_out,
-                    view=move |row| row_view(store, row, false, editing),
+                    view=move |row| row_view(store, row, false, editing, receipts),
                     key=|row| (row.message.id, row.with_header, row.day.clone()),
                 )
                 (drafts_view)
@@ -758,6 +787,16 @@ pub fn ThreadPanel() -> View {
     let editing = Editing(create_signal(None::<Id>), create_signal(String::new()));
     let list = create_node_ref();
     let replies = create_memo(move || store.thread.with(|t| t.as_ref().map(|t| rows(&t.replies)).unwrap_or_default()));
+    // Who has read one's messages in the thread (its first message and its replies), by the thread's marks.
+    let receipts = create_memo(move || {
+        let me = store.me_id();
+        store.thread.with(|t| {
+            let Some(t) = t else { return HashMap::new() };
+            let members = store.channel(t.root.channel_id).map(|c| c.members).unwrap_or_default();
+            let shown: Vec<(Id, Id)> = std::iter::once(&t.root).chain(&t.replies).map(|m| (m.id, m.author_id)).collect();
+            store.reads.with(|marks| crate::reads::receipts(&shown, me, &members, marks, Some(t.root.id)))
+        })
+    });
     create_effect(move || {
         replies.track();
         if at_end(list) {
@@ -786,7 +825,7 @@ pub fn ThreadPanel() -> View {
         let channel_id = root.channel_id;
         untrack(move || {
             let place = store.channel(channel_id).map(|c| store.title(&c)).unwrap_or_default();
-            let root_view = message_view(store, root.clone(), true, true, editing);
+            let root_view = message_view(store, root.clone(), true, true, editing, receipts);
             let composer_view = composer(store, channel_id, Some(root_id), "Reply".to_string());
             let drafts_view = crate::drafts::live_bubbles(store, channel_id, Some(root_id));
             follow_drafts(store, channel_id, Some(root_id), list);
@@ -823,7 +862,7 @@ pub fn ThreadPanel() -> View {
                             }
                             Keyed(
                                 list=replies,
-                                view=move |row| row_view(store, Row { day: None, ..row }, true, editing),
+                                view=move |row| row_view(store, Row { day: None, ..row }, true, editing, receipts),
                                 key=|row| (row.message.id, row.with_header),
                             )
                             (drafts_view)
