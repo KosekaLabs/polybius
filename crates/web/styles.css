@@ -644,13 +644,59 @@
 		line-height: 1.45;
 	}
 
-	/* A choice among a few: pills in a soft tray. */
+	/* A choice among a few (ui.rs, `segmented`): its segments in a soft tray, all as wide as the widest (the track is a
+	   grid of equal columns, as wide as its widest content needs), and a pill of glass under them that slides to the one
+	   chosen (--at, of --n). Too wide for its place, the tray scrolls sideways rather than squeeze its words. */
 	.segmented {
 		display: inline-flex;
-		gap: var(--space-1-5);
+		max-width: 100%;
+		overflow-x: auto;
+		overscroll-behavior-x: contain;
 		padding: var(--space-1-3);
 		border-radius: 9999px;
 		background-color: var(--hover);
+		vertical-align: middle;
+	}
+
+	.segment-track {
+		position: relative;
+		display: grid;
+		flex: none;
+		grid-auto-columns: 1fr;
+		grid-auto-flow: column;
+		gap: var(--space-1-5);
+		width: max-content;
+		isolation: isolate;
+	}
+
+	.segment-pill {
+		position: absolute;
+		top: 0;
+		bottom: 0;
+		left: 0;
+		z-index: -1;
+		width: calc((100% - (var(--n, 1) - 1) * var(--space-1-5)) / var(--n, 1));
+		border-radius: 9999px;
+		background-color: rgb(var(--surface));
+		background-image: var(--glass-sheen);
+		box-shadow:
+			inset 0 0 0 1px var(--glass-edge),
+			var(--glass-lift);
+		opacity: var(--pill, 1);
+		transform: translateX(calc(var(--at, 0) * (100% + var(--space-1-5))));
+		transition:
+			transform var(--mid) var(--ease-out),
+			background-color var(--mid) var(--ease),
+			opacity var(--fast) var(--ease);
+	}
+
+	/* An On and Off switch: while it is on, its pill takes the accent's tint. */
+	.segmented.switch.on .segment-pill {
+		background-color: color-mix(in srgb, rgb(var(--accent)) 22%, rgb(var(--surface)));
+	}
+
+	.segmented.switch.on .segment[aria-pressed="true"] {
+		color: var(--accent-strong);
 	}
 
 	.segment {
@@ -664,21 +710,26 @@
 		color: rgb(var(--muted));
 		font-size: 0.8125rem;
 		font-weight: 500;
-		transition-property: background-color, color, box-shadow;
-		transition-duration: 0.28s;
-		transition-timing-function: var(--ease);
+		white-space: nowrap;
+		transition:
+			color var(--mid) var(--ease),
+			transform var(--fast) var(--ease);
 	}
 
 	.segment:hover {
 		color: rgb(var(--text));
 	}
 
+	.segment:active {
+		transform: scale(0.97);
+	}
+
+	/* (Inside the tray, which scrolls and so clips what passes its edge.) */
+	.segment:focus-visible {
+		outline-offset: -2px;
+	}
+
 	.segment[aria-pressed="true"] {
-		background-color: rgb(var(--surface));
-		background-image: var(--glass-sheen);
-		box-shadow:
-			inset 0 0 0 1px var(--glass-edge),
-			var(--glass-lift);
 		color: rgb(var(--text));
 	}
 

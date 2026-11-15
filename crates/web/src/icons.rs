@@ -315,28 +315,15 @@ pub fn icon_picker(selected: Signal<Option<String>>, styles: bool, hint: String)
     });
     let pick = move |name: String| selected.set(Some(format!("{}/{name}", style.get_clone_untracked())));
     let style_choice = if styles {
-        let buttons = STYLES
-            .iter()
-            .map(|(id, label)| {
-                let id = (*id).to_owned();
-                let pressed = id.clone();
-                view! {
-                    button(
-                        r#type="button",
-                        class="segment",
-                        aria-pressed=move || style.with(|s| *s == pressed).to_string(),
-                        on:click=move |_| {
-                            style.set(id.clone());
-                            let current = selected.get_clone_untracked();
-                            if let Some((_, name)) = current.as_deref().and_then(|s| s.split_once('/')) {
-                                selected.set(Some(format!("{id}/{name}")));
-                            }
-                        },
-                    ) { (*label) }
-                }
-            })
-            .collect::<Vec<_>>();
-        view! { div(class="segmented") { (buttons) } }
+        let segments = STYLES.iter().map(|(id, label)| crate::ui::Segment::new((*id).to_owned(), *label)).collect();
+        let choose = move |id: String| {
+            style.set(id.clone());
+            let current = selected.get_clone_untracked();
+            if let Some((_, name)) = current.as_deref().and_then(|s| s.split_once('/')) {
+                selected.set(Some(format!("{id}/{name}")));
+            }
+        };
+        crate::ui::segmented(segments, move || Some(style.get_clone()), choose, "", "Style")
     } else {
         view! {}
     };

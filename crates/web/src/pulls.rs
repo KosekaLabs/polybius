@@ -109,14 +109,16 @@ pub fn list(store: Store, channel: Id) -> View {
     view! {
         div(class="space-y-1 px-1 pb-2 sm:px-1") {
             div(class="flex flex-wrap items-center gap-1 px-1/3") {
-                div(class="segmented") {
-                    button(r#type="button", class="segment", aria-pressed=move || showing_open.get().to_string(), on:click=move |_| showing_open.set(true)) {
-                        "Open " span(class="tabular-nums text-faint") { (move || counts.get().0.to_string()) }
-                    }
-                    button(r#type="button", class="segment", aria-pressed=move || (!showing_open.get()).to_string(), on:click=move |_| showing_open.set(false)) {
-                        "Done " span(class="tabular-nums text-faint") { (move || counts.get().1.to_string()) }
-                    }
-                }
+                (crate::ui::segmented(
+                    vec![
+                        crate::ui::Segment::new(true, view! { "Open " span(class="tabular-nums text-faint") { (move || counts.get().0.to_string()) } }),
+                        crate::ui::Segment::new(false, view! { "Done " span(class="tabular-nums text-faint") { (move || counts.get().1.to_string()) } }),
+                    ],
+                    move || Some(showing_open.get()),
+                    move |open| showing_open.set(open),
+                    "",
+                    "Pull requests",
+                ))
                 div(class="flex-1")
                 button(r#type="button", class="btn btn-small btn-primary", on:click=move |_| store.code.set(CodeView::NewPull { source: None, target: None })) {
                     (icon("git-pull-request", "h-4 w-4")) "New pull request"
@@ -683,10 +685,13 @@ fn pull_body(store: Store, view: PullView, choices: Choices) -> View {
             } else if clean {
                 view! {
                     div(class="flex flex-wrap items-center gap-1") {
-                        div(class="segmented") {
-                            button(r#type="button", class="segment", aria-pressed=move || (method.get() == MergeMethod::Merge).to_string(), on:click=move |_| method.set(MergeMethod::Merge)) { "Merge commit" }
-                            button(r#type="button", class="segment", aria-pressed=move || (method.get() == MergeMethod::Squash).to_string(), on:click=move |_| method.set(MergeMethod::Squash)) { "Squash" }
-                        }
+                        (crate::ui::segmented(
+                            vec![crate::ui::Segment::new(MergeMethod::Merge, "Merge commit"), crate::ui::Segment::new(MergeMethod::Squash, "Squash")],
+                            move || Some(method.get()),
+                            move |m| method.set(m),
+                            "",
+                            "How to merge",
+                        ))
                         button(r#type="button", class="btn btn-primary", disabled=move || busy.get(), on:click=move |_| act(path.clone(), Action::Merge(method.get()))) {
                             (icon("git-pull-request", "h-[18px] w-[18px]")) "Merge"
                         }
@@ -774,11 +779,15 @@ fn what_it_brings(store: Store, channel: Id, thread: Id, open: bool, compare: Op
                 }
             };
             // Each list is made once, then shown or hidden.
+            let tabs = crate::ui::segmented(
+                vec![crate::ui::Segment::new(0, commit_count), crate::ui::Segment::new(1, file_count)],
+                move || Some(tab.get()),
+                move |t| tab.set(t),
+                "",
+                "Commits or files",
+            );
             view! {
-                div(class="segmented") {
-                    button(r#type="button", class="segment", aria-pressed=move || (tab.get() == 0).to_string(), on:click=move |_| tab.set(0)) { (commit_count) }
-                    button(r#type="button", class="segment", aria-pressed=move || (tab.get() == 1).to_string(), on:click=move |_| tab.set(1)) { (file_count) }
-                }
+                (tabs)
                 div(class=move || if tab.get() == 0 { "listing p-1/2" } else { "hidden" }) { (commits) }
                 div(class=move || if tab.get() == 1 { "space-y-1" } else { "hidden" }) { (how) (truncated) (elsewhere_view) (files) }
             }

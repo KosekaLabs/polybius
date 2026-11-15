@@ -2,7 +2,7 @@
 //! (their profile picture, or their initials on a gradient of the theme), channel badges, and the floating dialog.
 
 use polybius_protocol::Id;
-use sycamore::prelude::*;
+use sycamore::{prelude::*, web::StringAttribute};
 use wasm_bindgen::JsCast;
 
 use crate::store::Store;
@@ -158,6 +158,103 @@ pub fn dialog(close: impl Fn() + Copy + 'static, title: &'static str, wide: bool
                 }
                 div(class="pane-blur upper", data-blur="to top", aria-hidden="true")
                 div(class="under-bars from-top min-h-0 flex-1 overflow-y-auto px-2 pb-2", data-scroll-edges="fade") { (content) }
+            }
+        }
+    }
+}
+
+/// One of a segmented control's choices: its value, what it shows, its name for screen readers (when its words may be
+/// hidden, only an icon showing on a phone), and its tooltip.
+pub struct Segment<T> {
+    pub value: T,
+    pub content: View,
+    pub name: Option<String>,
+    pub tip: Option<String>,
+}
+
+impl<T> Segment<T> {
+    pub fn new(value: T, content: impl Into<View>) -> Self {
+        Self { value, content: content.into(), name: None, tip: None }
+    }
+
+    /// The same segment, named for screen readers.
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// The same segment, with a tooltip.
+    pub fn with_tip(mut self, tip: impl Into<String>) -> Self {
+        self.tip = Some(tip.into());
+        self
+    }
+}
+
+/// A choice among a few, as one control: its segments in a soft tray, all as wide as the widest whatever their words,
+/// and a pill of glass that slides to the one chosen (styles.css, `.segmented`). `chosen` is read reactively; `pick` is
+/// called with another segment's value when it is pressed. `class` goes on the tray (`glass-chip shrink-0`), `label`
+/// names the group. Too wide for its place, the tray scrolls sideways rather than squeeze its words.
+pub fn segmented<T: Clone + PartialEq + 'static>(
+    segments: Vec<Segment<T>>,
+    chosen: impl Fn() -> Option<T> + 'static,
+    pick: impl Fn(T) + 'static,
+    class: &'static str,
+    label: impl Into<StringAttribute>,
+) -> View {
+    segmented_with(segments, chosen, pick, format!("segmented {class}"), label)
+}
+
+/// An On and Off switch: a segmented control whose pill takes the accent's tint while it is on.
+pub fn switch(on: impl Fn() -> bool + 'static, set: impl Fn(bool) + 'static, label: impl Into<StringAttribute>) -> View {
+    let on = create_memo(on);
+    let segments = vec![Segment::new(true, "On"), Segment::new(false, "Off")];
+    let class =
+        move || if on.get() { "segmented switch on glass-chip shrink-0" } else { "segmented switch glass-chip shrink-0" };
+    segmented_with(segments, move || Some(on.get()), set, class, label)
+}
+
+fn segmented_with<T: Clone + PartialEq + 'static>(
+    segments: Vec<Segment<T>>,
+    chosen: impl Fn() -> Option<T> + 'static,
+    pick: impl Fn(T) + 'static,
+    class: impl Into<StringAttribute>,
+    label: impl Into<StringAttribute>,
+) -> View {
+    let count = segments.len();
+    let values: Vec<T> = segments.iter().map(|s| s.value.clone()).collect();
+    let at = create_memo(move || {
+        let now = chosen();
+        now.and_then(|v| values.iter().position(|x| *x == v))
+    });
+    let pick = std::rc::Rc::new(pick);
+    let buttons = segments
+        .into_iter()
+        .enumerate()
+        .map(|(i, segment)| {
+            let pick = pick.clone();
+            let Segment { value, content, name, tip } = segment;
+            view! {
+                button(
+                    r#type="button",
+                    class="segment",
+                    aria-pressed=move || (at.get() == Some(i)).to_string(),
+                    aria-label=name,
+                    title=tip,
+                    on:click=move |_| if at.get_untracked() != Some(i) { pick(value.clone()) },
+                ) { (content) }
+            }
+        })
+        .collect::<Vec<_>>();
+    // Where the pill stands: the number of segments and the one chosen (none: the pill fades away).
+    let style = move || match at.get() {
+        Some(i) => format!("--n:{count};--at:{i}"),
+        None => format!("--n:{count};--at:0;--pill:0"),
+    };
+    view! {
+        div(class=class, role="group", aria-label=label) {
+            div(class="segment-track", style=style) {
+                span(class="segment-pill", aria-hidden="true")
+                (buttons)
             }
         }
     }

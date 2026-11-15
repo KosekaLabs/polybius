@@ -56,12 +56,7 @@ fn grant(store: Store, id: Id, on: bool) {
 pub(crate) fn deploy_switch(store: Store, id: Id) -> View {
     let on = create_selector(move || store.user(id).is_some_and(|u| u.may_deploy));
     let label = create_selector(move || store.user(id).map(|u| format!("{} may deploy", u.display_name)).unwrap_or_default());
-    view! {
-        div(class="segmented glass-chip shrink-0", role="group", aria-label=move || label.get_clone()) {
-            button(r#type="button", class="segment", aria-pressed=move || on.get().to_string(), on:click=move |_| if !on.get_untracked() { grant(store, id, true) }) { "On" }
-            button(r#type="button", class="segment", aria-pressed=move || (!on.get()).to_string(), on:click=move |_| if on.get_untracked() { grant(store, id, false) }) { "Off" }
-        }
-    }
+    crate::ui::switch(move || on.get(), move |may| grant(store, id, may), move || label.get_clone())
 }
 
 /// Who else may deploy (the admin only): each party but the admin, with its switch.

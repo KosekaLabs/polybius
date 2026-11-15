@@ -22,7 +22,7 @@ use crate::{
     menu::{Choice, Look},
     store::{CodeView, Pane, Store},
     time,
-    ui::icon,
+    ui::{Segment, icon, segmented},
 };
 
 /// Something loaded from the server: on its way, here, or the sentence saying why not.
@@ -511,6 +511,35 @@ fn browser(store: Store, channel: Id, info: Signal<Load<RepositoryView>>) -> Vie
             matches!(v, CodeView::Pulls | CodeView::Pull { .. } | CodeView::NewPull { .. } | CodeView::Resolve { .. })
         }) || (store.code.with(|v| matches!(v, CodeView::Commit { .. })) && from_pull())
     };
+    // The three sections of the code: its files, its history and its pull requests (0, 1, 2).
+    let sections = move || {
+        let segments = [
+            ("folder", "Files", "code-label"),
+            ("history", "History", "code-label"),
+            ("git-pull-request", "Pull requests", "code-label wide"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (glyph, label, class))| {
+            Segment::new(i, view! { (icon(glyph, "h-4 w-4")) span(class=class) { (label) } }).named(label)
+        })
+        .collect();
+        let section = move || {
+            Some(if in_pulls() {
+                2
+            } else if in_history() {
+                1
+            } else {
+                0
+            })
+        };
+        let open = move |i: usize| match i {
+            1 => store.code.set(CodeView::History),
+            2 => store.code.set(CodeView::Pulls),
+            _ => store.code.set(CodeView::Files { path: String::new() }),
+        };
+        segmented(segments, section, open, "glass-chip shrink-0", "Sections")
+    };
     // A push to the branch shown brings the files and the history up to date; the other views read what they show on
     // their own.
     // (Folders and files read again in place, so what is being written there, an upload, a deletion asked, stays.)
@@ -554,17 +583,7 @@ fn browser(store: Store, channel: Id, info: Signal<Load<RepositoryView>>) -> Vie
     view! {
         div(class="code-toolbar pane-bar top flex items-center gap-1 p-1 sm:px-2", data-size-var="--bar-top") {
             (picker())
-            div(class="segmented glass-chip shrink-0") {
-                button(r#type="button", class="segment", aria-label="Files", aria-pressed=move || (!in_history() && !in_pulls()).to_string(), on:click=move |_| store.code.set(CodeView::Files { path: String::new() })) {
-                    (icon("folder", "h-4 w-4")) span(class="code-label") { "Files" }
-                }
-                button(r#type="button", class="segment", aria-label="History", aria-pressed=move || in_history().to_string(), on:click=move |_| store.code.set(CodeView::History)) {
-                    (icon("history", "h-4 w-4")) span(class="code-label") { "History" }
-                }
-                button(r#type="button", class="segment", aria-label="Pull requests", aria-pressed=move || in_pulls().to_string(), on:click=move |_| store.code.set(CodeView::Pulls)) {
-                    (icon("git-pull-request", "h-4 w-4")) span(class="code-label wide") { "Pull requests" }
-                }
-            }
+            (sections())
         }
         div(class="pane-blur upper", data-blur="to top", aria-hidden="true")
         div(r#ref=scroller, class="under-bars from-top absolute inset-0 overflow-y-auto overscroll-contain", data-scroll-edges="fade") {
@@ -959,10 +978,7 @@ fn file(store: Store, channel: Id, info: Signal<Load<RepositoryView>>, name: Str
     let lang = Lang::from_path(&file_name);
     let toggle = if markdown_file {
         view! {
-            div(class="segmented glass-chip") {
-                button(r#type="button", class="segment", aria-pressed=move || rendered.get().to_string(), on:click=move |_| rendered.set(true)) { "Rendered" }
-                button(r#type="button", class="segment", aria-pressed=move || (!rendered.get()).to_string(), on:click=move |_| rendered.set(false)) { "Source" }
-            }
+            (segmented(vec![Segment::new(true, "Rendered"), Segment::new(false, "Source")], move || Some(rendered.get()), move |r| rendered.set(r), "glass-chip", "Show"))
         }
     } else {
         view! {}
