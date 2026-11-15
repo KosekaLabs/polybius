@@ -585,6 +585,19 @@ impl Recorder {
         }
     }
 
+    /// Whether a recording is under way (paused or not), past the microphone's asking. Not tracked.
+    pub fn started(&self) -> bool {
+        self.session.with_untracked(Option::is_some)
+    }
+
+    /// The recording under way is being sent with words or files (`draft`): they are kept with its pieces on this
+    /// device until it is sent (`keep.rs`).
+    pub fn send_with(&self, place: DraftKey, draft: &crate::store::Draft) {
+        if let Some(recording) = self.session.get_clone_untracked() {
+            crate::keep::send_with_recording(place, recording.id, draft);
+        }
+    }
+
     /// Whether a recording is starting (the microphone being asked for) or under way.
     pub fn busy(&self) -> bool {
         (self.starting.get() && !self.abandoned.get()) || self.session.with(Option::is_some)

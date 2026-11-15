@@ -3,7 +3,8 @@
 //! the connection was down, or in the last instant before a reload) comes back at the start; the server's copy wins when
 //! it is newer, or when the server was told this one (it was then sent, or changed, on another device). The bytes of a
 //! file still uploading, and the pieces of a voice message being recorded, wait in IndexedDB (`public/ui/keep.js`):
-//! after a reload the upload starts again, and the recording becomes a voice message in its place's draft.
+//! after a reload the upload starts again, and the recording becomes a voice message in its place's draft, with the
+//! words and files it was being sent with, if it was.
 
 use std::cell::{Cell, RefCell};
 
@@ -251,7 +252,7 @@ pub async fn clean_uploads(wanted: Vec<String>) {
 }
 
 /// What is noted of a recording under way in a place: which one, its type, its length so far, when it was last noted,
-/// and whether its page has gone.
+/// whether its page has gone, and once it is being sent with words or files, those (they left the draft as it went).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct RecordingNote {
     id: u64,
@@ -260,6 +261,8 @@ struct RecordingNote {
     at: f64,
     #[serde(default)]
     left: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    with: Option<Draft>,
 }
 
 fn recording_item(key: DraftKey) -> String {
@@ -286,13 +289,37 @@ pub fn keep_piece(key: DraftKey, id: u64, seq: u32, mime: &str, ms: i64, piece: 
         return;
     }
     let _ = ask("put", &[JsValue::from_str(&format!("{}{seq:06}", pieces_prefix(key, id))), piece.into()]);
-    write_note(key, &RecordingNote { id, mime: mime.to_owned(), ms, at: now(), left: false });
+    let with = read_note(key).filter(|n| n.id == id).and_then(|n| n.with);
+    write_note(key, &RecordingNote { id, mime: mime.to_owned(), ms, at: now(), left: false, with });
+    recording_here(key);
+}
+
+fn recording_here(key: DraftKey) {
     RECORDING_HERE.with(|here| {
         let mut here = here.borrow_mut();
         if !here.contains(&key) {
             here.push(key);
         }
     });
+}
+
+/// A recording is being sent with words or files (`draft`, which left its place's draft as it went): they are kept
+/// with its pieces, so a reload before it is sent brings them back with it, into the draft.
+pub fn send_with_recording(key: DraftKey, id: u64, draft: &Draft) {
+    if me() == 0 || draft.is_empty() {
+        return;
+    }
+    let mut note = read_note(key).filter(|n| n.id == id).unwrap_or(RecordingNote {
+        id,
+        mime: String::new(),
+        ms: 0,
+        at: now(),
+        left: false,
+        with: None,
+    });
+    note.with = Some(draft.clone());
+    write_note(key, &note);
+    recording_here(key);
 }
 
 /// Forgets a recording's pieces: it was sent, kept in its draft, or thrown away.
@@ -321,12 +348,14 @@ fn left_behind(left: bool, at: f64, now: f64) -> bool {
     left || now - at > STALE_MS
 }
 
-/// A recording left behind by a page that went: its place, which one, its length, and its pieces as one file.
+/// A recording left behind by a page that went: its place, which one, its length, its pieces as one file (none if it
+/// had none yet), and the words and files it was being sent with, if any.
 pub struct LeftRecording {
     pub key: DraftKey,
     pub id: u64,
     pub ms: i64,
-    pub blob: web_sys::Blob,
+    pub blob: Option<web_sys::Blob>,
+    pub with: Option<Draft>,
 }
 
 /// The recordings left behind (once, at the start): those this page does not record, whose page went.
@@ -342,16 +371,18 @@ pub async fn left_recordings() -> Vec<LeftRecording> {
         }
         let pieces = answer(ask("list", &[JsValue::from_str(&pieces_prefix(key, note.id))])).await;
         let pieces: js_sys::Array = pieces.dyn_into().unwrap_or_default();
-        if pieces.length() == 0 {
+        let blob = if pieces.length() == 0 {
+            None
+        } else {
+            let options = web_sys::BlobPropertyBag::new();
+            options.set_type(&note.mime);
+            web_sys::Blob::new_with_blob_sequence_and_options(&pieces, &options).ok()
+        };
+        if blob.is_none() && note.with.is_none() {
             forget_recording(key, note.id);
             continue;
         }
-        let options = web_sys::BlobPropertyBag::new();
-        options.set_type(&note.mime);
-        match web_sys::Blob::new_with_blob_sequence_and_options(&pieces, &options) {
-            Ok(blob) => found.push(LeftRecording { key, id: note.id, ms: note.ms, blob }),
-            Err(_) => forget_recording(key, note.id),
-        }
+        found.push(LeftRecording { key, id: note.id, ms: note.ms, blob, with: note.with });
     }
     found
 }
@@ -438,5 +469,18 @@ mod tests {
         assert!(left_behind(true, 10_000.0, 10_100.0));
         assert!(!left_behind(false, 10_000.0, 12_000.0));
         assert!(left_behind(false, 10_000.0, 16_000.0));
+    }
+
+    #[test]
+    fn a_recording_keeps_what_it_is_sent_with() {
+        // A note from before: nothing sent with it.
+        let old: RecordingNote = serde_json::from_str(r#"{"id":7,"mime":"audio/webm","ms":1200,"at":5.0}"#).unwrap();
+        assert!(!old.left && old.with.is_none());
+        assert!(!serde_json::to_string(&old).unwrap().contains("with"));
+        // Sent with words and a file: they come back with it.
+        let with = Draft { text: "See \u{FFFC}".into(), files: vec![file(3)] };
+        let note = RecordingNote { with: Some(with.clone()), ..old };
+        let read: RecordingNote = serde_json::from_str(&serde_json::to_string(&note).unwrap()).unwrap();
+        assert_eq!(read.with, Some(with));
     }
 }
