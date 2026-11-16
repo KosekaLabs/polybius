@@ -4,26 +4,15 @@
 //! Polybius for its person's profile (`live.rs`). The fonts are Polybius's own (themes.css), the same for everyone.
 
 use polybius_protocol::{Appearance, Mode, Theme};
-use wasm_bindgen::{JsCast, JsValue, closure::Closure};
+use wasm_bindgen::{JsCast, closure::Closure};
 
 const THEME_KEY: &str = "polybius-theme";
 const MODE_KEY: &str = "polybius-mode";
 
 /// Runs `change` as a view transition where the browser has them (the page cross-fades into the new theme), else at
-/// once.
+/// once (`transition.rs`).
 fn with_transition(change: impl FnOnce() + 'static) {
-    let document = web_sys::window().and_then(|w| w.document());
-    let start = document
-        .as_ref()
-        .and_then(|d| js_sys::Reflect::get(d, &JsValue::from_str("startViewTransition")).ok())
-        .and_then(|f| f.dyn_into::<js_sys::Function>().ok());
-    match (document, start) {
-        (Some(document), Some(start)) => {
-            let callback = Closure::once_into_js(change);
-            let _ = start.call1(&document, &callback);
-        }
-        _ => change(),
-    }
+    crate::transition::run(crate::transition::Kind::Theme, change);
 }
 const DARK_QUERY: &str = "(prefers-color-scheme: dark)";
 
