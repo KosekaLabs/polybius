@@ -1243,8 +1243,9 @@ pub fn Settings() -> View {
                     }
                 }
             }
+            // (A page of glass panes that scroll: theirs is glass without a blur of its own, `.glass-page`.)
             div(
-                class="absolute inset-0 overflow-y-auto overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
+                class="glass-page absolute inset-0 overflow-y-auto overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
                 style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--space-3) + var(--safe-bottom));",
             ) {
                 div(class="mx-auto w-full max-w-2xl space-y-[var(--space)]") {

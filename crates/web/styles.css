@@ -118,6 +118,16 @@
 			var(--glass-shadow);
 	}
 
+	/* Panes of glass on a page that scrolls (the settings' cards): the same glass, without a blur of its own. A blur
+	   behind something that moves is worked out afresh at every frame of a scroll, once for each pane in view, which
+	   made such a page scroll heavily; and all that lies behind these panes is the window's wash, already soft, so
+	   they look the same without it (only a touch less of the wash's colour shows through). The blur under the page's
+	   header stays, as over a conversation. */
+	.glass-page .glass {
+		-webkit-backdrop-filter: none;
+		backdrop-filter: none;
+	}
+
 	/* The same material for what sits on a pane: nothing to blur there, and a smaller shadow. */
 	.glass-chip {
 		background-color: var(--glass);
