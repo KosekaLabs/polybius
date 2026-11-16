@@ -973,6 +973,19 @@ pub struct ReadMark {
     pub at: Timestamp,
 }
 
+/// Where the person stands in one of their conversations, outside threads (`GET /api/reads`, and with the workspace):
+/// the newest message they have read there, and the newest someone else wrote there that is new to them (none: none
+/// is). The conversation is unread while that one is past the one read. It is the person's, kept on the server, so
+/// each of their devices shows the same: their read marks move live on all of them (`Event::Read`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadState {
+    pub channel_id: Id,
+    #[serde(default)]
+    pub read: Option<Id>,
+    #[serde(default)]
+    pub newest: Option<Id>,
+}
+
 /// What `POST /api/channels/{id}/reads` takes: the person has read the place (the conversation, or the thread in it)
 /// up to this message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1025,6 +1038,9 @@ pub struct Workspace {
     /// Whether an update of Polybius, or a newer version of it, is out: told only to those who may update.
     #[serde(default)]
     pub update_available: bool,
+    /// Where the person stands in each of their conversations: what is unread for them.
+    #[serde(default)]
+    pub read_states: Vec<ReadState>,
 }
 
 /// What `GET /api/version` answers: the commit the server was built from, `dev` when an update did not build it.

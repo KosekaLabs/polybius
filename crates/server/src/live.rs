@@ -142,6 +142,12 @@ impl Live {
         Listener(self.tx.subscribe())
     }
 
+    /// Opens a connection of `me`'s from now on, which takes what goes out as a page's would (for tests).
+    #[cfg(test)]
+    pub fn connect_as(&self, me: Id) -> Connection {
+        Connection { reader: Reader::new(me), events: self.tx.subscribe() }
+    }
+
     /// Tells what changed: a party's status to everyone (each in their own terms), what someone does in a conversation
     /// to its members.
     pub fn tell(&self, changes: &Changes) {
@@ -387,6 +393,27 @@ impl Listener {
             heard.push((envelope.audience.map(|a| a.to_vec()), event));
         }
         heard
+    }
+}
+
+/// One of a person's connections (for tests): what goes out reaches it as it reaches their pages.
+#[cfg(test)]
+pub struct Connection {
+    reader: Reader,
+    events: broadcast::Receiver<Envelope>,
+}
+
+#[cfg(test)]
+impl Connection {
+    /// The events its page would have been sent since last asked.
+    pub fn drain(&mut self) -> Vec<Event> {
+        let mut sent = Vec::new();
+        while let Ok(envelope) = self.events.try_recv() {
+            if let Some(event) = self.reader.read(&envelope) {
+                sent.push((*event).clone());
+            }
+        }
+        sent
     }
 }
 

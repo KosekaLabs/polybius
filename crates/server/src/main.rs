@@ -304,6 +304,7 @@ fn api() -> Router<AppState> {
         .route("/pulls/{id}/resolve", post(conflicts::resolve).layer(DefaultBodyLimit::max(32 * 1024 * 1024)))
         .route("/channels/{id}/messages", get(chat::list_messages).post(chat::post_message))
         .route("/channels/{id}/reads", get(reads::list).post(reads::read))
+        .route("/reads", get(reads::mine))
         .route("/channels/{id}/voice-positions", get(voice::positions))
         .route("/directs", post(chat::open_direct))
         .route("/messages/{id}", patch(chat::edit_message).delete(chat::delete_message))
@@ -419,11 +420,12 @@ pub async fn open_workspace(data: PathBuf) -> Result<AppState> {
         public_origin: origin_of(&url),
         writes: std::sync::Arc::default(),
     };
-    // The branch new repositories start on and what the agent reads, at the first start with none (before any
-    // repository is made), then every channel is a repository: those made before are made so, and their folders
-    // brought in.
+    // The branch new repositories start on, what the agent reads and from when messages are unread, at the first start
+    // with none (before any repository is made), then every channel is a repository: those made before are made so,
+    // and their folders brought in.
     repos::settle_default_branch(&state).await;
     space::settle_agent_reading(&state.db).await;
+    reads::settle_unread_since(&state.db).await;
     repos::establish_all(&state).await.context("Could not make the channels' repositories.")?;
     folders::bring_in_folders(&state).await;
     // Drafts the server left when it stopped are committed now.
