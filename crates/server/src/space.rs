@@ -116,7 +116,7 @@ pub async fn edit(
 
 /// Where the workspace's icon lives.
 fn icon_path(state: &AppState) -> std::path::PathBuf {
-    state.avatars.join("workspace")
+    state.layout.avatars().join("workspace")
 }
 
 /// Only the admin changes the workspace.

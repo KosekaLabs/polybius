@@ -273,7 +273,7 @@ async fn forget_file(state: &AppState, attachment: Id) {
     let conn = state.db.conn().await;
     let forgotten = conn.execute("DELETE FROM attachments WHERE id = ?1 AND message_id IS NULL", [attachment]).await;
     if matches!(forgotten, Ok(1)) {
-        let _ = tokio::fs::remove_file(crate::files::file_path(&state.files, attachment)).await;
+        let _ = tokio::fs::remove_file(crate::files::file_path(&state.layout.files(), attachment)).await;
     }
 }
 

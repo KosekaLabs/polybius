@@ -10,7 +10,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 use polybius_protocol::{Id, User};
 
-use crate::{AppState, backups, error::ApiError};
+use crate::{AppState, backups, error::ApiError, layout::Layout};
 
 const HELP: &str = "\
 Polybius: a team's conversations, notes and files, on one server.
@@ -107,9 +107,9 @@ pub fn serves(args: &[String]) -> bool {
 /// Runs what the arguments say.
 pub async fn run(args: Vec<String>) -> Result<()> {
     let (data, words) = parse(&args)?;
-    let data = crate::data_folder(data);
+    let layout = Layout::from_folder(data);
     match words.first().map(String::as_str) {
-        None | Some("serve") => crate::serve(data).await,
+        None | Some("serve") => crate::serve(layout).await,
         Some("help" | "--help" | "-h") => {
             print!("{HELP}");
             Ok(())
@@ -118,8 +118,8 @@ pub async fn run(args: Vec<String>) -> Result<()> {
             println!("{}", crate::deploy::version());
             Ok(())
         }
-        Some("restore") => restore(&data, &words[1..]).await,
-        Some("agent") if words.get(1).is_some_and(|w| w == "sign-in") => agent_sign_in(&data).await,
+        Some("restore") => restore(&layout, &words[1..]).await,
+        Some("agent") if words.get(1).is_some_and(|w| w == "sign-in") => agent_sign_in(&layout).await,
         Some(_) => {
             // A path is the command line's, not the server's (which runs elsewhere, in another folder).
             let mut words = words;
@@ -150,9 +150,9 @@ pub async fn run(args: Vec<String>) -> Result<()> {
                 *source =
                     std::path::absolute(&*source).context(format!("Could not find {source}."))?.to_string_lossy().into_owned();
             }
-            let answer = match ask_server(&data, &words).await? {
+            let answer = match ask_server(&layout, &words).await? {
                 Some(answer) => answer,
-                None => run_directly(&data, &words).await?,
+                None => run_directly(&layout, &words).await?,
             };
             if answer.ok {
                 println!("{}", answer.text.trim_end());
@@ -177,14 +177,9 @@ fn confirmed_delete(named: &str) -> Result<bool> {
     Ok(typed.trim() == named)
 }
 
-/// The control socket's place in a workspace.
-fn socket_path(data: &Path) -> PathBuf {
-    data.join("polybius.sock")
-}
-
 /// Asks the running server to do the command; none if no server is running on the workspace.
-async fn ask_server(data: &Path, words: &[String]) -> Result<Option<Answer>> {
-    let Ok(mut stream) = tokio::net::UnixStream::connect(socket_path(data)).await else { return Ok(None) };
+async fn ask_server(layout: &Layout, words: &[String]) -> Result<Option<Answer>> {
+    let Ok(mut stream) = tokio::net::UnixStream::connect(layout.command_socket()).await else { return Ok(None) };
     let mut request = serde_json::to_vec(words).context("Could not write the command.")?;
     request.push(b'\n');
     stream.write_all(&request).await.context("Could not reach the server.")?;
@@ -195,12 +190,12 @@ async fn ask_server(data: &Path, words: &[String]) -> Result<Option<Answer>> {
 }
 
 /// Does the command on the workspace itself (no server running), holding its lock.
-async fn run_directly(data: &Path, words: &[String]) -> Result<Answer> {
-    if !data.join("polybius.db").is_file() {
-        bail!("There is no workspace in {} (start the server once to make it, or give --data).", data.display());
+async fn run_directly(layout: &Layout, words: &[String]) -> Result<Answer> {
+    if !layout.database().is_file() {
+        bail!("There is no workspace in {} (start the server once to make it, or give --data).", layout.root().display());
     }
-    let _lock = crate::lock_workspace(data)?;
-    let state = crate::open_workspace(data.to_path_buf()).await?;
+    let _lock = crate::lock_workspace(layout)?;
+    let state = crate::open_workspace(layout.clone()).await?;
     Ok(match execute(&state, words, false).await {
         Ok(text) => Answer { ok: true, text },
         Err(text) => Answer { ok: false, text },
@@ -210,7 +205,7 @@ async fn run_directly(data: &Path, words: &[String]) -> Result<Answer> {
 /// Opens the control socket, for the commands run while the server is: only the server's user can open it.
 pub fn listen(state: AppState) {
     use std::os::unix::fs::PermissionsExt;
-    let path = socket_path(&state.data);
+    let path = state.layout.command_socket();
     let _ = std::fs::remove_file(&path);
     let listener = match tokio::net::UnixListener::bind(&path) {
         Ok(listener) => listener,
@@ -265,7 +260,7 @@ async fn answer(state: AppState, stream: tokio::net::UnixStream) -> std::io::Res
 
 /// Removes the control socket when the server stops.
 pub fn forget_socket(state: &AppState) {
-    let _ = std::fs::remove_file(socket_path(&state.data));
+    let _ = std::fs::remove_file(state.layout.command_socket());
 }
 
 /// The workspace's admin, as whom the command line acts (the server's owner stands for the workspace's).
@@ -658,13 +653,15 @@ async fn channel_for(state: &AppState, who: Option<&User>, named: &str) -> std::
 
 /// Signs the agent in to Claude on its own (`polybius agent sign-in`): Claude Code's own sign-in, in this terminal,
 /// kept in the agent's folder. Polybius never sees what is typed or kept.
-async fn agent_sign_in(data: &Path) -> Result<()> {
+async fn agent_sign_in(layout: &Layout) -> Result<()> {
     let Some(agent) = crate::agents::configured() else { bail!("No agent: POLYBIUS_AGENT is not set (see the README).") };
     let crate::agents::Backend::ClaudeCode { bin, .. } = &agent.backend else {
         bail!("The agent answers through an API, not Claude Code: it has nothing to sign in to.")
     };
+    let data = layout.root();
     std::fs::create_dir_all(data).context(format!("Could not make {}.", data.display()))?;
-    let data = std::fs::canonicalize(data).context(format!("Could not find {}.", data.display()))?;
+    let layout = layout.resolved().context(format!("Could not find {}.", data.display()))?;
+    let data = layout.root().to_path_buf();
     // (Its folders are made by the container's setup, which never follows a link the agent left there.)
     let config = crate::work::config_dir(&data);
     println!("Signing {} in to Claude on its own (kept in {}).", agent.name, config.display());
@@ -689,11 +686,12 @@ async fn agent_sign_in(data: &Path) -> Result<()> {
 
 /// Puts a backup back (`polybius restore NAME|PATH`): by its name in the backups' folder, or its path. The server must
 /// be stopped: the workspace's lock says so.
-async fn restore(data: &Path, words: &[String]) -> Result<()> {
+async fn restore(layout: &Layout, words: &[String]) -> Result<()> {
     let [given] = words else { bail!("Say which backup: `polybius restore NAME` (see `polybius backups`) or its path.") };
     // (Into a workspace that is not there yet, too: a server rebuilt from its backups.)
+    let data = layout.root();
     std::fs::create_dir_all(data).context(format!("Could not make {}.", data.display()))?;
-    let Ok(_lock) = crate::lock_workspace(data) else {
+    let Ok(_lock) = crate::lock_workspace(layout) else {
         bail!("Stop the server first (`systemctl --user stop polybius`, say), then restore.")
     };
     let backup = if given.contains('/') {
@@ -701,7 +699,7 @@ async fn restore(data: &Path, words: &[String]) -> Result<()> {
     } else {
         // The backups' folder is the workspace's setting (read, then the database closed before it is replaced), else
         // POLYBIUS_BACKUPS: a database too broken to open is often why one restores.
-        let chosen = match crate::db::Db::open(&data.join("polybius.db").to_string_lossy()).await {
+        let chosen = match crate::db::Db::open(&layout.database().to_string_lossy()).await {
             Ok(db) => backups::folder_in(&db).await.ok().flatten(),
             Err(_) => None,
         };
@@ -711,8 +709,8 @@ async fn restore(data: &Path, words: &[String]) -> Result<()> {
         folder.join(given)
     };
     let aside = tokio::task::spawn_blocking({
-        let (data, backup) = (data.to_path_buf(), backup.clone());
-        move || backups::restore(&data, &backup)
+        let (layout, backup) = (layout.clone(), backup.clone());
+        move || backups::restore(&layout, &backup)
     })
     .await
     .context("The restore stopped.")?

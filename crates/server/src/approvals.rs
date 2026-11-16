@@ -1377,7 +1377,7 @@ mod tests {
         std::fs::create_dir_all(&data).unwrap();
         let file = data.join(INSTRUCTIONS);
         std::fs::write(&file, "Be kind.\n").unwrap();
-        let state = crate::open_workspace(data.clone()).await.unwrap();
+        let state = crate::open_workspace(crate::layout::Layout::legacy(&data)).await.unwrap();
         state
             .db
             .conn()

@@ -32,7 +32,7 @@ pub fn transcribe_later(state: AppState, id: Id) {
         return;
     };
     tokio::spawn(async move {
-        let path = file_path(&state.files, id);
+        let path = file_path(&state.layout.files(), id);
         let mut words = command.split_whitespace();
         let Some(program) = words.next() else {
             return;
@@ -133,7 +133,7 @@ mod tests {
         let data = std::env::temp_dir().join(format!("polybius-voice-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
-        let state = crate::open_workspace(data.clone()).await.unwrap();
+        let state = crate::open_workspace(crate::layout::Layout::legacy(&data)).await.unwrap();
         state
             .db
             .conn()
@@ -216,7 +216,7 @@ mod tests {
         set(&state, bo, 1, 2_000).await.unwrap();
         set(&state, bo, 4, 3_000).await.unwrap();
 
-        crate::files::delete_for(&state.db, &state.files, &[1]).await.unwrap();
+        crate::files::delete_for(&state.db, &state.layout.files(), &[1]).await.unwrap();
         assert!(listed(&state, ada, 1).await.unwrap().is_empty());
         assert_eq!(listed(&state, bo, 1).await.unwrap(), [(4, 3_000)]);
         let mut rows = state.db.conn().await.query("SELECT COUNT(*) FROM voice_positions", ()).await.unwrap();

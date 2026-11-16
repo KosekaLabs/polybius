@@ -52,6 +52,7 @@ use crate::{
     auth::CurrentUser,
     db::{Db, now},
     error::{ApiError, ApiResult, to_completion},
+    layout::Layout,
 };
 
 /// The setting that lists the parties the admin lets watch the server (their ids, separated by commas).
@@ -348,9 +349,9 @@ pub fn start(state: &AppState) {
     if !monitor.available || monitor.started.swap(true, Ordering::SeqCst) {
         return;
     }
-    let data = state.data.clone();
+    let layout = state.layout.clone();
     tokio::spawn(async move {
-        let reader = Arc::new(Mutex::new(Reader::new(data.clone())));
+        let reader = Arc::new(Mutex::new(Reader::new(layout.clone())));
         let mut gpus = Gpus::default();
         // A first reading, which the next one is measured against.
         let _ = read_now(&reader, Vec::new(), None).await;
@@ -358,7 +359,7 @@ pub fn start(state: &AppState) {
         loop {
             let began = Instant::now();
             if monitor.watched() {
-                monitor.measure_data(&data);
+                monitor.measure_data(layout.root());
             }
             let cards = gpus.read().await;
             if let Some(sample) = read_now(&reader, cards, monitor.data_size()).await {
@@ -381,7 +382,7 @@ async fn read_now(reader: &Arc<Mutex<Reader>>, gpus: Vec<Gpu>, data: Option<u64>
 
 /// What the sampler remembers between two readings, to measure what happened in between.
 struct Reader {
-    data: PathBuf,
+    layout: Layout,
     ticks_per_second: f64,
     page: u64,
     own: u32,
@@ -396,13 +397,13 @@ struct Reader {
 }
 
 impl Reader {
-    fn new(data: PathBuf) -> Self {
+    fn new(layout: Layout) -> Self {
         // SAFETY: sysconf only reads the system's configuration.
         let (ticks, page) = unsafe { (libc::sysconf(libc::_SC_CLK_TCK), libc::sysconf(libc::_SC_PAGESIZE)) };
         #[allow(clippy::cast_precision_loss)]
         let ticks_per_second = if ticks > 0 { ticks as f64 } else { 100.0 };
         Self {
-            data,
+            layout,
             ticks_per_second,
             page: u64::try_from(page).ok().filter(|p| *p > 0).unwrap_or(4096),
             own: std::process::id(),
@@ -485,13 +486,13 @@ impl Reader {
         self.interfaces = counted.into_iter().map(|(name, rx, tx)| (name, (rx, tx))).collect();
 
         let (by_cpu, by_memory, mut polybius) = self.processes(elapsed, since_ticks);
-        polybius.database = ["polybius.db", "polybius.db-wal"]
+        polybius.database = [self.layout.database(), self.layout.database_log()]
             .iter()
-            .filter_map(|name| std::fs::metadata(self.data.join(name)).ok())
+            .filter_map(|path| std::fs::metadata(path).ok())
             .map(|m| m.len())
             .sum();
         polybius.data = data;
-        polybius.agent = agent_load(&self.data);
+        polybius.agent = agent_load(&self.layout);
         for gpu in &mut gpus {
             for process in &mut gpu.processes {
                 process.user = self.owner(process.pid);
@@ -602,7 +603,7 @@ fn descends(pid: u32, root: u32, parents: &HashMap<u32, u32>, known: &mut HashMa
 }
 
 /// The agent's work, when it has one.
-fn agent_load(data: &FsPath) -> Option<AgentLoad> {
+fn agent_load(layout: &Layout) -> Option<AgentLoad> {
     crate::agents::configured()?;
     let work = crate::jobs::snapshot();
     let sessions = crate::resident::activity();
@@ -613,7 +614,7 @@ fn agent_load(data: &FsPath) -> Option<AgentLoad> {
         sessions: count(sessions.len()),
         sessions_at_work: count(sessions.iter().filter(|(_, busy, _, _)| *busy).count()),
         subagents: count(crate::subagents::at_work()),
-        building: build_slot_taken(&crate::work::build_lock(data)),
+        building: build_slot_taken(&layout.build_lock()),
     })
 }
 
@@ -1191,7 +1192,7 @@ mod tests {
         let data = std::env::temp_dir().join(format!("polybius-monitor-{}", std::process::id()));
         std::fs::create_dir_all(&data).unwrap();
         std::fs::write(data.join("polybius.db"), vec![0; 4096]).unwrap();
-        let mut reader = Reader::new(data.clone());
+        let mut reader = Reader::new(Layout::legacy(&data));
         let first = reader.read(Vec::new(), None).unwrap();
         assert!(first.cpu.total.abs() < f32::EPSILON, "the first reading has nothing to compare to");
         // Some work, for the second reading to see.

@@ -79,7 +79,7 @@ impl Inbox {
             {
                 return Err(format!("could not make {}: {e}", parent.display()));
             }
-            if let Err(e) = copy(&crate::files::file_path(&state.files, id), path).await {
+            if let Err(e) = copy(&crate::files::file_path(&state.layout.files(), id), path).await {
                 tracing::warn!("Attachment {id} could not be given to the agent: {e}");
             }
         }
@@ -101,7 +101,7 @@ impl Inbox {
                 return Err(format!("could not make {}: {e}", parent.display()));
             }
             // (A file given with an earlier message is there already.)
-            match copy(&crate::files::file_path(&state.files, id), path).await {
+            match copy(&crate::files::file_path(&state.layout.files(), id), path).await {
                 Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
                     tracing::warn!("Attachment {id} could not be given to the agent: {e}");
                 }

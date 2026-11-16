@@ -1049,7 +1049,7 @@ pub(crate) mod tests {
         let data = std::env::temp_dir().join(format!("polybius-tools-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
-        let state = crate::open_workspace(data.clone()).await.unwrap();
+        let state = crate::open_workspace(crate::layout::Layout::legacy(&data)).await.unwrap();
         state
             .db
             .conn()
@@ -1392,8 +1392,8 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
-        std::fs::create_dir_all(&state.files).unwrap();
-        std::fs::write(crate::files::file_path(&state.files, 1), "png").unwrap();
+        std::fs::create_dir_all(state.layout.files()).unwrap();
+        std::fs::write(crate::files::file_path(&state.layout.files(), 1), "png").unwrap();
         let say = |body: String, attachments: Vec<Id>| NewMessage { body, thread_root: None, attachments, anchor: None };
         let (hello, _) = crate::chat::post_anchored(&state, direct.id, &ada, say("Hello.".into(), vec![]), None).await.unwrap();
         let look = say(format!("Look at {} please.", mark(1)), vec![1, 2]);

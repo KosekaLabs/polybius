@@ -247,13 +247,13 @@ pub async fn unlink_github(State(state): State<AppState>, CurrentUser(me): Curre
 
 /// Where someone's profile picture lives.
 fn avatar_path(state: &AppState, id: Id) -> std::path::PathBuf {
-    state.avatars.join(id.to_string())
+    state.layout.avatars().join(id.to_string())
 }
 
 /// A picture sent in a request's body, kept aside in the pictures' folder until it is put in its place: a PNG, JPEG, GIF
 /// or WebP image, not empty. `what` names it in the problem (`A profile picture`).
 pub async fn received_picture(state: &AppState, body: Body, what: &str) -> ApiResult<TempFile> {
-    let (size, temporary) = store_body(body, &state.avatars.join(temporary_name("avatar")), MAX_AVATAR).await?;
+    let (size, temporary) = store_body(body, &state.layout.avatars().join(temporary_name("avatar")), MAX_AVATAR).await?;
     if size == 0 {
         return Err(ApiError::BadRequest("The picture is empty.".into()));
     }

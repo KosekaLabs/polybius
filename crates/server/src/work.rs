@@ -1744,7 +1744,7 @@ async fn set_up_with(
     // Each channel's data folder, written to for those who may change it, read only for its other people (see
     // `channel_data`).
     let given = copied_channels(state, asker).await.unwrap_or_default();
-    let data_folders = crate::channel_data::mounts(&state.data, asker, &given);
+    let data_folders = crate::channel_data::mounts(&state.layout, asker, &given);
     system.push_str(&crate::channel_data::told(&data_folders));
     mounts.extend(data_folders.into_iter().map(|(_, mount)| mount));
     // The graphics cards, when the admin lets it use them.
@@ -2495,7 +2495,7 @@ pub(crate) mod tests {
         let data = std::env::temp_dir().join(format!("polybius-landing-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
-        let state = crate::open_workspace(data.clone()).await.unwrap();
+        let state = crate::open_workspace(crate::layout::Layout::legacy(&data)).await.unwrap();
         state
             .db
             .conn()

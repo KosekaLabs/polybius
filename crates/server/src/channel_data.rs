@@ -1,6 +1,7 @@
-//! Each channel's own directory in the workspace, `channels/<slug>/` in the data folder (`channel_folder`), meant to hold
-//! everything about the channel outside the database, and in it the channel's data folder, `data/`: the place for its
-//! large, changing files that do not belong in git (training runs, model binaries, logs, datasets), never committed.
+//! Each channel's own directory in the workspace, `channels/<slug>/` in the data folder (`Layout::channel`), meant to
+//! hold everything about the channel outside the database, and in it the channel's data folder, `data/`
+//! (`Layout::channel_data`): the place for its large, changing files that do not belong in git (training runs, model
+//! binaries, logs, datasets), never committed.
 //!
 //! It is made when first used. The agent's container has it at the same path, written to when the person asking may
 //! change the channel (they are in it, or the admin), read only when they are in it all the same, and not at all for
@@ -41,12 +42,13 @@ use crate::{
     agent_access::Mount,
     auth::CurrentUser,
     error::{ApiError, ApiResult},
+    layout::Layout,
 };
 
 /// The folder of the channels' own directories, in the data folder.
 pub const CHANNELS: &str = "channels";
 /// A channel's data folder, in its own directory.
-const DATA: &str = "data";
+pub const DATA: &str = "data";
 /// How deep the server goes into a data folder to measure it or back it up.
 const DEEPEST: usize = 64;
 /// How long a data folder's measure stays good.
@@ -58,9 +60,9 @@ fn folder_name(slug: &str) -> Option<&str> {
     fits.then_some(slug)
 }
 
-/// A channel's own directory in the workspace: `channels/<slug>/` in the data folder `data`, meant to hold everything
-/// about it outside the database. None for a direct conversation. (A slug that could not name a folder, from before
-/// slugs were made from names, gives the channel's number instead.)
+/// A channel's own directory in the workspace laid out in one data folder, `data` (see `Layout::channel`):
+/// `channels/<slug>/` there, meant to hold everything about it outside the database. None for a direct conversation. (A
+/// slug that could not name a folder, from before slugs were made from names, gives the channel's number instead.)
 pub fn channel_folder(data: &FsPath, channel: &Channel) -> Option<PathBuf> {
     if channel.kind != ChannelKind::Channel {
         return None;
@@ -69,16 +71,11 @@ pub fn channel_folder(data: &FsPath, channel: &Channel) -> Option<PathBuf> {
     Some(data.join(CHANNELS).join(name))
 }
 
-/// A channel's data folder: `data/` in its own directory. None for a direct conversation.
-pub fn folder(data: &FsPath, channel: &Channel) -> Option<PathBuf> {
-    channel_folder(data, channel).map(|own| own.join(DATA))
-}
-
 /// Makes a channel's data folder, if it is not there yet (every folder from the workspace's down made real: see
 /// `work::real_folders`).
-pub fn ready(data: &FsPath, channel: &Channel) -> Result<PathBuf, String> {
-    let folder = folder(data, channel).ok_or("a direct conversation has no data folder")?;
-    crate::work::real_folders(data, &folder)?;
+pub fn ready(layout: &Layout, channel: &Channel) -> Result<PathBuf, String> {
+    let folder = layout.channel_data(channel).ok_or("a direct conversation has no data folder")?;
+    crate::work::real_folders(layout.root(), &folder)?;
     Ok(folder)
 }
 
@@ -103,19 +100,19 @@ pub fn access(channel: &Channel, asker: &User, may_change: bool) -> Option<bool>
 /// The data folders bound into the agent's container for a request by `asker`, among the channels it is given
 /// (`given`, each with whether it may change it), each with its channel (see `access`): made first when written to,
 /// and left out when read only and not there yet, or when it cannot be made.
-pub fn mounts(data: &FsPath, asker: &User, given: &[(Channel, bool)]) -> Vec<(Channel, Mount)> {
+pub fn mounts(layout: &Layout, asker: &User, given: &[(Channel, bool)]) -> Vec<(Channel, Mount)> {
     let mut found = Vec::new();
     for (channel, may_change) in given {
         let Some(writable) = access(channel, asker, *may_change) else { continue };
         let path = match writable {
-            true => match ready(data, channel) {
+            true => match ready(layout, channel) {
                 Ok(path) => path,
                 Err(problem) => {
                     tracing::warn!("The data folder of channel {} could not be made: {problem}", channel.id);
                     continue;
                 }
             },
-            false => match folder(data, channel).filter(|f| there(f)) {
+            false => match layout.channel_data(channel).filter(|f| there(f)) {
                 Some(path) => path,
                 None => continue,
             },
@@ -148,8 +145,8 @@ pub fn told(mounts: &[(Channel, Mount)]) -> String {
 
 /// Removes a deleted channel's data folder (nothing in it followed through a link), and its own directory with it once
 /// that holds nothing more.
-pub async fn forget(data: &FsPath, channel: &Channel) {
-    let (Some(own), Some(folder)) = (channel_folder(data, channel), folder(data, channel)) else { return };
+pub async fn forget(layout: &Layout, channel: &Channel) {
+    let (Some(own), Some(folder)) = (layout.channel(channel), layout.channel_data(channel)) else { return };
     if let Ok(meta) = tokio::fs::symlink_metadata(&folder).await {
         let removed =
             if meta.is_dir() { tokio::fs::remove_dir_all(&folder).await } else { tokio::fs::remove_file(&folder).await };
@@ -306,8 +303,10 @@ fn listing(root: &FsPath, parts: &[String]) -> std::io::Result<DataListing> {
 /// The channel `id`, if `me` is in it, and its data folder.
 async fn data_of(state: &AppState, id: Id, me: &User) -> ApiResult<(Channel, PathBuf)> {
     let channel = crate::chat::accessible_channel(&state.db, id, me).await?;
-    let folder =
-        folder(&state.data, &channel).ok_or_else(|| ApiError::NotFound("A direct conversation has no data folder.".into()))?;
+    let folder = state
+        .layout
+        .channel_data(&channel)
+        .ok_or_else(|| ApiError::NotFound("A direct conversation has no data folder.".into()))?;
     Ok((channel, folder))
 }
 
@@ -432,15 +431,15 @@ mod tests {
         let channels = crate::chat::all_channels(&state.db).await.unwrap();
         let general = channels.iter().find(|c| c.name == "general").unwrap().clone();
         assert_eq!(channel_folder(&data, &general), Some(data.join("channels/general")));
-        assert_eq!(folder(&data, &general), Some(data.join("channels/general/data")));
+        assert_eq!(state.layout.channel_data(&general), Some(data.join("channels/general/data")));
         let direct = crate::chat::channel_by_id(&state.db, 4).await.unwrap().unwrap();
-        assert_eq!(folder(&data, &direct), None, "a direct conversation has none");
+        assert_eq!(state.layout.channel_data(&direct), None, "a direct conversation has none");
         let odd = Channel { name: "../up".into(), ..general.clone() };
         assert_eq!(channel_folder(&data, &odd), Some(data.join("channels").join(general.id.to_string())));
         // Made when first used, as a real folder: a link left in the way is taken away, never followed.
         std::fs::create_dir_all(data.join("channels")).unwrap();
         std::os::unix::fs::symlink(std::env::temp_dir(), data.join("channels/general")).unwrap();
-        assert_eq!(ready(&data, &general), Ok(data.join("channels/general/data")));
+        assert_eq!(ready(&state.layout, &general), Ok(data.join("channels/general/data")));
         assert!(std::fs::symlink_metadata(data.join("channels/general")).unwrap().is_dir());
         // Who gets it: written to for those who may change it, read only for its other people, nothing for the rest.
         let (ada, bo, cy) = (&users[0], &users[1], &users[2]);
@@ -466,7 +465,7 @@ mod tests {
             shown
         };
         // The admin's request: every channel's, written to, made as needed.
-        let all = mounts(&data, ada, &given(ada).await);
+        let all = mounts(&state.layout, ada, &given(ada).await);
         for (channel, mount) in &all {
             assert_eq!(mount.path, data.join("channels").join(&channel.name).join("data"));
             assert!(mount.path.is_dir());
@@ -475,12 +474,12 @@ mod tests {
         // A member's: only the channels they are in (the agent may read the others, never their data).
         crate::db::set_setting(&state.db, crate::space::AGENT_READS_OWN, Some("0")).await.unwrap();
         assert_eq!(given(bo).await.len(), 3, "it reads every channel");
-        assert_eq!(shown(mounts(&data, bo, &given(bo).await)), [("general".into(), true), ("team".into(), true)]);
-        assert_eq!(shown(mounts(&data, cy, &given(cy).await)), [("design".into(), true), ("team".into(), true)]);
+        assert_eq!(shown(mounts(&state.layout, bo, &given(bo).await)), [("general".into(), true), ("team".into(), true)]);
+        assert_eq!(shown(mounts(&state.layout, cy, &given(cy).await)), [("design".into(), true), ("team".into(), true)]);
         // In a channel without the right to change it (not a rule Polybius has yet), read only, and only once made.
         let team: Vec<(Channel, bool)> = given(cy).await.into_iter().map(|(c, _)| (c, false)).collect();
-        assert_eq!(shown(mounts(&data, cy, &team)), [("design".into(), false), ("team".into(), false)]);
-        let told = told(&mounts(&data, bo, &given(bo).await));
+        assert_eq!(shown(mounts(&state.layout, cy, &team)), [("design".into(), false), ("team".into(), false)]);
+        let told = told(&mounts(&state.layout, bo, &given(bo).await));
         assert!(told.contains("#general: ") && told.contains("(read and write)") && !told.contains("#design"), "{told}");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);

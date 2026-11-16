@@ -1,7 +1,7 @@
-//! Repositories in channels. A channel's repository is either hosted here (a bare git repository in the data folder,
-//! `repositories/{channel id}.git`, cloned, pulled and pushed over HTTPS with a Polybius account: see `githttp.rs`) or
-//! linked: an address on GitHub, where the code stays. A hosted one is browsed from the channel (its folders, files,
-//! history and commits), and every push to it is said in the conversation.
+//! Repositories in channels. A channel's repository is either hosted here (a bare git repository in the workspace,
+//! where its layout puts it, cloned, pulled and pushed over HTTPS with a Polybius account: see `githttp.rs`) or linked:
+//! an address on GitHub, where the code stays. A hosted one is browsed from the channel (its folders, files, history
+//! and commits), and every push to it is said in the conversation.
 //!
 //! Polybius runs the system's `git` for all of it, as other forges do, rather than linking git's code: git is GPL, and
 //! a separate program it runs stays separate. Every command gets a clean environment (no system or global config, no
@@ -39,6 +39,7 @@ use crate::{
     chat::{accessible_channel, channel_by_id},
     db::now,
     error::{ApiError, ApiResult, to_completion},
+    layout::Layout,
 };
 
 /// The log format every list of commits is read in: id, author, time (seconds), first line; fields and records apart
@@ -83,8 +84,11 @@ const IMPORT_TIME: Duration = Duration::from_secs(10 * 60);
 /// The git program, and where the hosted repositories live.
 pub struct Git {
     program: PathBuf,
-    /// Where hosted repositories are kept, each named `{channel id}.git`.
-    pub root: PathBuf,
+    /// Where the workspace keeps everything, the hosted repositories among it.
+    layout: Layout,
+    /// Where each channel's hosted repository is, by the channel's id: placed at the start for every channel, and as
+    /// each is made (see `place`).
+    paths: std::sync::RwLock<HashMap<Id, PathBuf>>,
     /// Whether git runs on this server (repositories are hosted only if it does).
     available: bool,
     /// How many browsing commands run at once.
@@ -169,17 +173,25 @@ impl Ran {
 pub type Refs = BTreeMap<String, (String, String)>;
 
 impl Git {
-    /// Finds git (`POLYBIUS_GIT`, else `git` on the `PATH`) and makes the folder of the hosted repositories.
-    pub async fn start(program: PathBuf, root: PathBuf) -> Self {
-        let mut git =
-            Self { program, root, available: false, browsing: Semaphore::new(8), pushes: std::sync::Mutex::default() };
-        if let Err(e) = std::fs::create_dir_all(&git.root) {
-            tracing::error!("Repositories are off: could not create {}: {e}", git.root.display());
+    /// Finds git (`POLYBIUS_GIT`, else `git` on the `PATH`) and makes the folder of the hosted repositories (where
+    /// `layout` says).
+    pub async fn start(program: PathBuf, layout: Layout) -> Self {
+        let mut git = Self {
+            program,
+            layout,
+            paths: std::sync::RwLock::default(),
+            available: false,
+            browsing: Semaphore::new(8),
+            pushes: std::sync::Mutex::default(),
+        };
+        let root = git.layout.repositories();
+        if let Err(e) = std::fs::create_dir_all(&root) {
+            tracing::error!("Repositories are off: could not create {}: {e}", root.display());
             return git;
         }
         // What a commit or a merge left in a repository's folder when the server stopped (an index, versions to merge).
-        for repo in std::fs::read_dir(&git.root).into_iter().flatten().flatten() {
-            for entry in std::fs::read_dir(repo.path()).into_iter().flatten().flatten() {
+        for (_, repo) in git.repositories() {
+            for entry in std::fs::read_dir(&repo).into_iter().flatten().flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if name.starts_with("polybius-") && name.ends_with(".part") {
                     let path = entry.path();
@@ -232,9 +244,26 @@ impl Git {
         command
     }
 
-    /// Where the channel's hosted repository is.
+    /// Where the channel's hosted repository is (or would be).
     pub fn path_of(&self, channel_id: Id) -> PathBuf {
-        self.root.join(format!("{channel_id}.git"))
+        let paths = self.paths.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        paths.get(&channel_id).cloned().unwrap_or_else(|| self.layout.repository(channel_id, ""))
+    }
+
+    /// Notes where the repository of the channel `id`, whose slug is `slug`, is (see `Layout::repository`).
+    pub fn place(&self, id: Id, slug: &str) {
+        let path = self.layout.repository(id, slug);
+        self.paths.write().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id, path);
+    }
+
+    /// The hosted repositories on disk, each with its channel's id.
+    pub fn repositories(&self) -> Vec<(Id, PathBuf)> {
+        self.layout.repositories_on_disk()
+    }
+
+    /// Where repositories that are no longer a channel's are set aside.
+    pub fn removed(&self) -> PathBuf {
+        self.layout.removed()
     }
 
     /// The lock a push to the channel's repository holds.
@@ -889,7 +918,7 @@ pub async fn import_local(state: &AppState, id: Id, folder: &FsPath, who: &User)
     let folder =
         tokio::fs::canonicalize(folder).await.map_err(|e| ApiError::BadRequest(format!("{}: {e}.", folder.display())))?;
     // Neither inside the workspace's folder nor holding it (its database, keys and repositories would come in).
-    if folder.starts_with(&state.data) || state.data.starts_with(&folder) {
+    if state.layout.overlaps(&folder) {
         return Err(ApiError::BadRequest("That folder is the workspace's own, or holds it.".into()));
     }
     establish(state, id).await?;
@@ -1013,10 +1042,11 @@ pub async fn settle_default_branch(state: &AppState) {
     if !matches!(crate::db::setting(&state.db, DEFAULT_BRANCH).await, Ok(None)) {
         return;
     }
-    let on_dev =
-        std::fs::read_dir(&state.git.root).into_iter().flatten().flatten().any(|repo| {
-            std::fs::read_to_string(repo.path().join("HEAD")).is_ok_and(|head| head.trim() == "ref: refs/heads/dev")
-        });
+    let on_dev = state
+        .git
+        .repositories()
+        .iter()
+        .any(|(_, repo)| std::fs::read_to_string(repo.join("HEAD")).is_ok_and(|head| head.trim() == "ref: refs/heads/dev"));
     let branch = if on_dev { "dev" } else { "main" };
     if let Err(e) = crate::db::set_setting(&state.db, DEFAULT_BRANCH, Some(branch)).await {
         tracing::error!("Could not keep the workspace's default branch: {e:?}");
@@ -1120,6 +1150,7 @@ pub async fn establish(state: &AppState, id: Id) -> ApiResult<()> {
         }
     }
     state.db.conn().await.execute("UPDATE channels SET has_folder = 1 WHERE id = ?1 AND has_folder = 0", [id]).await?;
+    state.git.place(id, &channel.name);
     let path = state.git.path_of(id);
     if !path.exists() {
         state.git.init(&path, &default_branch(&state.db).await).await?;
@@ -1127,12 +1158,12 @@ pub async fn establish(state: &AppState, id: Id) -> ApiResult<()> {
     Ok(())
 }
 
-/// Sets aside the repository a direct conversation was given before they became chats only (kept in
-/// `repositories/.removed/`, where an admin of the server can find it).
+/// Sets aside the repository a direct conversation was given before they became chats only (kept with the repositories
+/// set aside, where an admin of the server can find it).
 async fn retire_direct(state: &AppState, id: Id) -> ApiResult<()> {
     let path = state.git.path_of(id);
     if path.exists() {
-        let aside = state.git.root.join(".removed");
+        let aside = state.git.removed();
         tokio::fs::create_dir_all(&aside).await.map_err(|e| failed("set a repository aside", &e))?;
         let target = aside.join(format!("direct-{id}-{}.git", now()));
         tokio::fs::rename(&path, &target).await.map_err(|e| failed("set a repository aside", &e))?;
@@ -1141,6 +1172,16 @@ async fn retire_direct(state: &AppState, id: Id) -> ApiResult<()> {
     let conn = state.db.conn().await;
     conn.execute("DELETE FROM repositories WHERE channel_id = ?1", [id]).await?;
     conn.execute("UPDATE channels SET has_folder = 0 WHERE id = ?1", [id]).await?;
+    Ok(())
+}
+
+/// Notes where every channel's repository is (see `Git::place`), as the workspace opens, before anything looks for one.
+pub async fn place_all(db: &crate::db::Db, git: &Git) -> ApiResult<()> {
+    let conn = db.conn().await;
+    let mut rows = conn.query("SELECT id, name FROM channels", ()).await?;
+    while let Some(row) = rows.next().await? {
+        git.place(row.get(0)?, &row.get::<String>(1)?);
+    }
     Ok(())
 }
 
@@ -1892,7 +1933,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
         prepare(&data);
-        let state = crate::open_workspace(data).await.unwrap();
+        let state = crate::open_workspace(crate::layout::Layout::legacy(data)).await.unwrap();
         state
             .db
             .conn()
@@ -1961,11 +2002,11 @@ mod tests {
         assert_eq!(head_and_branches(&state.git.path_of(next)).0, "trunk");
         assert_eq!(head_and_branches(&state.git.path_of(id)).0, "main");
         assert_eq!(crate::space::space(&state.db).await.unwrap().default_branch, "trunk");
-        std::fs::remove_dir_all(&state.data).unwrap();
+        std::fs::remove_dir_all(state.layout.root()).unwrap();
 
         // A workspace from before the setting, whose repositories are on dev, keeps dev for its new ones.
         let (state, _) = workspace("older", |data| {
-            let repo = crate::announce::root_in(data).join("1.git");
+            let repo = crate::layout::Layout::legacy(data).repository(1, "design");
             std::fs::create_dir_all(&repo).unwrap();
             git_in(&repo, &["init", "--quiet", "--bare", "--initial-branch=dev"], &[]);
         })
@@ -1973,13 +2014,13 @@ mod tests {
         assert_eq!(crate::db::setting(&state.db, DEFAULT_BRANCH).await.unwrap().as_deref(), Some("dev"));
         let id = channel(&state, "design").await;
         assert_eq!(head_and_branches(&state.git.path_of(id)).0, "dev");
-        std::fs::remove_dir_all(&state.data).unwrap();
+        std::fs::remove_dir_all(state.layout.root()).unwrap();
     }
 
     #[tokio::test]
     async fn an_import_keeps_the_projects_own_main_branch() {
         let (state, ada) = workspace("import", |data| {
-            let repo = crate::announce::root_in(data).join("1.git");
+            let repo = crate::layout::Layout::legacy(data).repository(1, "design");
             std::fs::create_dir_all(&repo).unwrap();
             git_in(&repo, &["init", "--quiet", "--bare", "--initial-branch=dev"], &[]);
         })
@@ -1998,7 +2039,7 @@ mod tests {
         // the main branch from then on; dev, all in it, goes.
         let notes = channel(&state, "notes").await;
         let repo = state.git.path_of(notes);
-        let tree = state.data.join("notes-tree");
+        let tree = state.layout.root().join("notes-tree");
         std::fs::create_dir_all(&tree).unwrap();
         let me = Identity { name: "Ada".into(), address: "ada@host.example".into() }.env();
         git_in(&tree, &["init", "--quiet", "--initial-branch=dev"], &[]);
@@ -2027,7 +2068,7 @@ mod tests {
         let bundled = channel(&state, "bundled").await;
         import_local(&state, bundled, &bundle, &ada).await.unwrap();
         assert_eq!(head_and_branches(&state.git.path_of(bundled)).0, "main");
-        for dir in [&state.data, &one, &both] {
+        for dir in [state.layout.root(), &one, &both] {
             std::fs::remove_dir_all(dir).unwrap();
         }
         std::fs::remove_file(bundle).unwrap();

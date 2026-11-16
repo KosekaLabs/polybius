@@ -28,6 +28,7 @@ use crate::{
     auth::CurrentUser,
     db::{now, set_setting, setting},
     error::{ApiError, ApiResult, to_completion},
+    layout::Layout,
 };
 
 /// How many backups are kept unless an admin says otherwise.
@@ -291,8 +292,7 @@ async fn copy_workspace(state: &AppState, folder: &FsPath, started: &mut Option<
     {
         let conn = state.db.conn().await;
         let _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)", ()).await;
-        for name in ["polybius.db", "polybius.db-wal"] {
-            let source = state.data.join(name);
+        for (source, name) in [(state.layout.database(), "polybius.db"), (state.layout.database_log(), "polybius.db-wal")] {
             if let Ok(meta) = std::fs::metadata(&source) {
                 tokio::fs::copy(&source, target.join(name)).await.map_err(|e| failed("copy the database", e))?;
                 copied.size += i64::try_from(meta.len()).unwrap_or(0);
@@ -301,53 +301,49 @@ async fn copy_workspace(state: &AppState, folder: &FsPath, started: &mut Option<
         }
     }
     // Each repository under its lock (nothing commits to it meanwhile); those set aside as they are.
-    let repositories = state.git.root.clone();
-    if let Ok(entries) = std::fs::read_dir(&repositories) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let id = name.strip_suffix(".git").and_then(|n| n.parse::<polybius_protocol::Id>().ok());
-            let lock = id.map(|id| state.git.push_lock(id));
-            let _held = match &lock {
-                Some(lock) => Some(lock.lock().await),
-                None => None,
-            };
-            let (from, to) = (entry.path(), target.join("repositories").join(&name));
-            let last = last.as_ref().map(|l| l.join("repositories").join(&name));
-            let part = tokio::task::spawn_blocking(move || {
-                let mut copied = Copied::default();
-                copy_tree(&from, &to, last.as_deref().filter(|l| l.is_dir()), &mut copied).map(|()| copied)
-            })
-            .await
-            .map_err(|_| ApiError::Internal)?
-            .map_err(|e| failed("copy a repository", e))?;
-            copied.size += part.size;
-            copied.new += part.new;
-        }
+    let hosted = state.git.repositories().into_iter().map(|(id, path)| (Some(id), path, format!("{id}.git")));
+    let removed = Some(state.git.removed()).filter(|r| r.is_dir()).map(|r| (None, r, ".removed".to_owned()));
+    for (id, from, name) in hosted.chain(removed) {
+        let lock = id.map(|id| state.git.push_lock(id));
+        let _held = match &lock {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
+        let to = target.join("repositories").join(&name);
+        let last = last.as_ref().map(|l| l.join("repositories").join(&name));
+        let part = tokio::task::spawn_blocking(move || {
+            let mut copied = Copied::default();
+            copy_tree(&from, &to, last.as_deref().filter(|l| l.is_dir()), &mut copied).map(|()| copied)
+        })
+        .await
+        .map_err(|_| ApiError::Internal)?
+        .map_err(|e| failed("copy a repository", e))?;
+        copied.size += part.size;
+        copied.new += part.new;
     }
     // The files no one changes in place (attachments, pictures, the folders brought in), and the keys.
-    let (data, target_folder, last_folder) = (state.data.clone(), target.clone(), last.clone());
+    let (layout, target_folder, last_folder) = (state.layout.clone(), target.clone(), last.clone());
     let rest = tokio::task::spawn_blocking(move || {
         let mut copied = Copied::default();
-        for name in ["files", "avatars", "folders"] {
-            let from = data.join(name);
+        for (from, name) in [(layout.files(), "files"), (layout.avatars(), "avatars"), (layout.folders(), "folders")] {
             if from.is_dir() {
                 let last = last_folder.as_ref().map(|l| l.join(name));
                 copy_tree(&from, &target_folder.join(name), last.as_deref().filter(|l| l.is_dir()), &mut copied)?;
             }
         }
-        // Each channel's data folder (`channels/<channel>/data`), never through a link.
-        let channels = data.join(crate::channel_data::CHANNELS);
+        // Each channel's data folder (`channels/<channel>/data` in the backup), never through a link.
+        let channels = layout.channels();
         for entry in std::fs::read_dir(&channels).into_iter().flatten().flatten() {
             if !entry.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
             }
-            let part = FsPath::new(crate::channel_data::CHANNELS).join(entry.file_name()).join("data");
-            let Ok(from) = crate::channel_data::open_folder(&data.join(&part), &[]) else { continue };
+            let part = FsPath::new(crate::channel_data::CHANNELS).join(entry.file_name()).join(crate::channel_data::DATA);
+            let source = channels.join(entry.file_name()).join(crate::channel_data::DATA);
+            let Ok(from) = crate::channel_data::open_folder(&source, &[]) else { continue };
             let last = last_folder.as_ref().map(|l| l.join(&part)).filter(|l| l.is_dir());
             copy_data(&from, &target_folder.join(&part), last.as_deref(), &mut copied, 0)?;
         }
-        for name in ["push.key", "env"] {
-            let from = data.join(name);
+        for (from, name) in [(layout.push_key(), "push.key"), (layout.environment(), "env")] {
             if let Ok(meta) = std::fs::metadata(&from)
                 && meta.is_file()
             {
@@ -424,7 +420,7 @@ async fn check_folder(state: &AppState, raw: &str) -> ApiResult<PathBuf> {
     let mut resolved =
         tokio::fs::canonicalize(existing).await.map_err(|_| ApiError::BadRequest("This folder cannot be used.".into()))?;
     resolved.extend(rest.iter().rev());
-    if resolved.starts_with(&state.data) || state.data.starts_with(&resolved) {
+    if state.layout.overlaps(&resolved) {
         return Err(ApiError::BadRequest("Backups go outside the workspace's own folder.".into()));
     }
     // (Nor where the web client is served from: a backup holds the workspace's secrets.)
@@ -529,37 +525,41 @@ pub async fn backup_now(State(state): State<AppState>, CurrentUser(me): CurrentU
     .await
 }
 
-/// What a restore replaces in the workspace's folder. Anything else in a backup is left out (an older backup's
-/// `fonts/`, from when a workspace could upload its own), and anything else in the folder stays as it is.
-const RESTORED: [&str; 10] = [
-    "polybius.db",
-    "polybius.db-wal",
-    "polybius.db-shm",
-    "repositories",
-    "channels",
-    "files",
-    "avatars",
-    "folders",
-    "push.key",
-    "env",
-];
+/// What a restore replaces in the workspace: each by its name in a backup, and where it goes. Anything else in a backup
+/// is left out (an older backup's `fonts/`, from when a workspace could upload its own), and anything else in the
+/// workspace stays as it is.
+fn restored(layout: &Layout) -> [(&'static str, PathBuf); 10] {
+    [
+        ("polybius.db", layout.database()),
+        ("polybius.db-wal", layout.database_log()),
+        ("polybius.db-shm", layout.database_index()),
+        ("repositories", layout.repositories()),
+        ("channels", layout.channels()),
+        ("files", layout.files()),
+        ("avatars", layout.avatars()),
+        ("folders", layout.folders()),
+        ("push.key", layout.push_key()),
+        ("env", layout.environment()),
+    ]
+}
 
 /// Puts a backup back in place of the workspace's data (`polybius restore`, the server stopped). The backup is first
 /// copied whole beside the data (`.restoring-{moment}/`; never linked: the database changes in place), and only then
 /// swapped in, by renames: what is there now goes to `.before-restore-{moment}/`. Anything failing puts the workspace
 /// back as it was. Answers where the old data went.
-pub fn restore(data: &FsPath, backup: &FsPath) -> std::io::Result<PathBuf> {
+pub fn restore(layout: &Layout, backup: &FsPath) -> std::io::Result<PathBuf> {
     if !backup.join("backup.json").is_file() {
         return Err(std::io::Error::other(format!("{} is not a backup of Polybius.", backup.display())));
     }
     let moment = stamp(now());
-    let incoming = data.join(format!(".restoring-{moment}"));
-    let aside = data.join(format!(".before-restore-{moment}"));
+    let incoming = layout.root().join(format!(".restoring-{moment}"));
+    let aside = layout.root().join(format!(".before-restore-{moment}"));
+    let restored = restored(layout);
     let copied = (|| {
         std::fs::create_dir_all(&incoming)?;
         for entry in std::fs::read_dir(backup)?.flatten() {
             let name = entry.file_name();
-            if !RESTORED.iter().any(|r| name == *r) {
+            if !restored.iter().any(|(r, _)| name == *r) {
                 continue;
             }
             let (from, to) = (entry.path(), incoming.join(&name));
@@ -586,10 +586,10 @@ pub fn restore(data: &FsPath, backup: &FsPath) -> std::io::Result<PathBuf> {
         }
         Ok(())
     };
-    let swapped = RESTORED
+    let swapped = restored
         .iter()
-        .try_for_each(|name| swap(data.join(name), aside.join(name)))
-        .and_then(|()| RESTORED.iter().try_for_each(|name| swap(incoming.join(name), data.join(name))));
+        .try_for_each(|(name, place)| swap(place.clone(), aside.join(name)))
+        .and_then(|()| restored.iter().try_for_each(|(name, place)| swap(incoming.join(name), place.clone())));
     if let Err(e) = swapped {
         for (from, to) in renamed.iter().rev() {
             let _ = std::fs::rename(to, from);
@@ -656,7 +656,7 @@ mod tests {
         std::fs::write(backup.join("polybius.db"), b"then").unwrap();
         std::fs::write(backup.join("files/1"), b"then").unwrap();
         std::fs::write(backup.join("fonts/2"), b"uploaded").unwrap();
-        let aside = restore(&data, &backup).unwrap();
+        let aside = restore(&Layout::legacy(&data), &backup).unwrap();
         assert_eq!(std::fs::read(data.join("polybius.db")).unwrap(), b"then");
         assert_eq!(std::fs::read(data.join("files/1")).unwrap(), b"then");
         assert_eq!(std::fs::read(aside.join("files/1")).unwrap(), b"now");
@@ -699,7 +699,7 @@ mod tests {
         assert_eq!(std::fs::read(again.join("runs/loss.log")).unwrap(), b"0.5\n0.4\n");
         // A restore brings the channels' data back with the rest.
         std::fs::remove_dir_all(data.join("channels")).unwrap();
-        restore(&data, &place.join(&second.name)).unwrap();
+        restore(&state.layout, &place.join(&second.name)).unwrap();
         assert_eq!(std::fs::read(folder.join("model.bin")).unwrap().len(), 4096);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
