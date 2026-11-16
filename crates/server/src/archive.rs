@@ -449,6 +449,12 @@ mod tests {
         workspace.channels.iter().map(|c| c.id).collect()
     }
 
+    /// `by` makes `user` a lead of the channel `id`.
+    async fn make_lead(state: &AppState, by: &User, id: Id, user: Id) -> ApiResult<Json<polybius_protocol::Channel>> {
+        let access = crate::access::tests::as_access(state, by).await;
+        crate::access::grant_lead(State(state.clone()), access, Path((id, user))).await
+    }
+
     async fn post(state: &AppState, who: &User, id: Id, body: &str) -> Id {
         let form = NewMessage { body: body.into(), thread_root: None, attachments: Vec::new(), anchor: None };
         crate::chat::post_as(state, id, who, form).await.unwrap().0.id
@@ -461,7 +467,7 @@ mod tests {
         let channel = make_channel(&state, ada, "Design", "", None, vec![bo.id, claude.id]).await.unwrap();
         let id = channel.id;
         // Bo manages it, and still may not.
-        let _ = crate::chat::grant_manager(State(state.clone()), me(ada), Path((id, bo.id))).await.unwrap();
+        let _ = make_lead(&state, ada, id, bo.id).await.unwrap();
         for who in [bo, claude] {
             assert!(matches!(archive(&state, who, id).await, Err(ApiError::Forbidden(_))));
             let refused =
@@ -489,8 +495,8 @@ mod tests {
         let remove = |who: &User, user: Id| crate::chat::remove_member(State(state.clone()), me(who), Path((id, user)));
         // Not by leaving, nor removed by someone who manages the channel.
         assert!(matches!(remove(ada, ada.id).await, Err(ApiError::BadRequest(_))));
-        let _ = crate::chat::grant_manager(State(state.clone()), me(ada), Path((id, bo.id))).await.unwrap();
-        assert!(matches!(remove(bo, ada.id).await, Err(ApiError::BadRequest(_))));
+        let _ = make_lead(&state, ada, id, bo.id).await.unwrap();
+        assert!(matches!(remove(bo, ada.id).await, Err(ApiError::Forbidden(_))));
         assert!(channel_by_id(&state.db, id).await.unwrap().unwrap().members.contains(&ada.id));
         // The others still leave, as before.
         assert!(remove(cy, cy.id).await.is_ok());
@@ -533,7 +539,7 @@ mod tests {
         assert!(crate::chat::add_member(&state, archived.clone(), claude.id).await.is_err());
         let rename = Json(EditChannel { display_name: Some("Old".into()), ..EditChannel::default() });
         assert!(crate::chat::edit_channel(State(state.clone()), me(ada), Path(id), rename).await.is_err());
-        assert!(crate::chat::grant_manager(State(state.clone()), me(ada), Path((id, bo.id))).await.is_err());
+        assert!(make_lead(&state, ada, id, bo.id).await.is_err());
         assert_eq!(count(&state, "members", id).await, 0);
 
         // Its messages and repository stay; who was in it is kept; what was asked of the agent there is forgotten.
@@ -721,9 +727,11 @@ mod tests {
             ("polybius", "Polybius", "The app", Some("linear/code"))
         );
         assert_eq!((channel.has_folder, channel.picture, channel.created_by, channel.archived_at), (true, Some(7), 1, None));
-        let mut members = channel.members.clone();
+        let (mut members, mut leads) = (channel.members.clone(), channel.leads.clone());
         members.sort_unstable();
-        assert_eq!((members, channel.managers), (vec![1, 2], vec![2]));
+        leads.sort_unstable();
+        // (The admin then, and who managed it, lead it now.)
+        assert_eq!((members, leads), (vec![1, 2], vec![1, 2]));
         assert_eq!(channel.repository.map(|r| r.name), Some("polybius".to_owned()));
         assert_eq!(channel_by_id(&db, 2).await.unwrap().unwrap().kind, ChannelKind::Direct);
         drop(db);

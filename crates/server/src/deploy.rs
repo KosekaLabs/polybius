@@ -1252,9 +1252,10 @@ pub(crate) mod tests {
             .conn()
             .await
             .execute_batch(
-                "INSERT INTO users (username, display_name, password_hash, is_admin, is_agent, created_at)
-                 VALUES ('ada', 'Ada', '!', 1, 0, 0), ('bo', 'Bo', '!', 0, 0, 0), ('cy', 'Cy', '!', 0, 0, 0),
-                        ('claude', 'Claude', '!', 0, 1, 0);",
+                "INSERT INTO users (username, display_name, password_hash, role, is_agent, created_at)
+                 VALUES ('ada', 'Ada', '!', 'head', 0, 0), ('bo', 'Bo', '!', 'member', 0, 0), ('cy', 'Cy', '!', 'member', 0, 0),
+                        ('claude', 'Claude', '!', 'agent', 1, 0);
+                 INSERT INTO grants (user_id, power, granted_at) SELECT id, 'admin', 0 FROM users WHERE role = 'head';",
             )
             .await
             .unwrap();
@@ -1286,6 +1287,7 @@ pub(crate) mod tests {
             id: 1,
             username: "ada".into(),
             display_name: "Ada".into(),
+            role: polybius_protocol::Role::Head,
             is_admin: true,
             is_agent: false,
             avatar: None,

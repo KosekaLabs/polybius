@@ -1854,6 +1854,7 @@ mod tests {
             id: 7,
             username: "ada".into(),
             display_name: "Ada <Lovelace>".into(),
+            role: polybius_protocol::Role::Member,
             is_admin: false,
             is_agent: false,
             avatar: None,
@@ -1939,8 +1940,8 @@ mod tests {
             .conn()
             .await
             .execute(
-                "INSERT INTO users (username, display_name, password_hash, is_admin, is_agent, created_at)
-                 VALUES ('ada', 'Ada', '!', 1, 0, 0)",
+                "INSERT INTO users (username, display_name, password_hash, role, is_agent, created_at)
+                 VALUES ('ada', 'Ada', '!', 'head', 0, 0)",
                 (),
             )
             .await

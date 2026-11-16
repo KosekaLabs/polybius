@@ -20,13 +20,18 @@ Usage: polybius [--data DIR] [COMMAND]
 Commands:
   serve                        Runs the server (what `polybius` alone does).
   invite                       Prints a link that makes one account (valid a week).
-  admin                        Says who the workspace's admin is (there is always strictly one).
-  admin transfer USERNAME      Makes another member the admin, in place of the one before, in one step.
+  admin                        Lists the admins: those with access to the server from the web app (its terminal,
+                               updates, backups, address). There is always one at least.
+  admin grant USERNAME         Makes a person an admin.
+  admin revoke USERNAME        Takes that back (never from the last admin).
+  workspace                    Lists the workspace's heads, who run it. There is always one at least.
+  workspace head USERNAME      Makes a person a head of the workspace.
+  workspace unhead USERNAME    Takes that back (never from the last head).
   channels                     Lists the channels, with their numbers.
   channel archive CHANNEL      Archives a channel (by number or name): it keeps everything, but everyone is taken out
                                of it and no one sees it listed. Who was in it is kept.
-  channel unarchive CHANNEL    Brings an archived channel back, with only the admin in it: the others are invited
-                               back from its settings.
+  channel unarchive CHANNEL    Brings an archived channel back, with only the first head in it, as its lead: the
+                               others are invited back from its settings.
   channel delete CHANNEL [--yes]
                                Deletes a channel for good: its messages, files and repository (asked first, unless
                                --yes). The backups made before still hold it.
@@ -46,7 +51,7 @@ Commands:
                                limit, goes in whole pieces (--dry-run: only says what would go).
   port [N]                     Shows the address and its port, or moves Polybius to port N.
   export CHANNEL FILE          Writes a channel's repository, its branches and tags, to a git bundle.
-  monitor allow USERNAME       Lets a member, or an agent, watch the server's resources in the web app (the admin
+  monitor allow USERNAME       Lets a member, or an agent, watch the server's resources in the web app (an admin
                                always may).
   monitor deny USERNAME        Takes that back.
   agent                        Says how the agent is set up, and whether it can work in repositories.
@@ -58,7 +63,7 @@ Commands:
                                (anything, within its container: the default). Outside bypass, what it would ask
                                about is asked in the conversation.
   agent approvals WHO|default  Sets who approves what it asks in the conversation: members (the conversation's
-                               members, or the admin: the default) or admin (the admin only).
+                               members, or a head: the default) or heads (the heads only).
   agent sign-in                Signs the agent in to Claude on its own (once, in a terminal), so it can work in the
                                workspace's repositories, contained on the server.
   update                       Checks Polybius's source for an update, and says what runs, what is out, and how the
@@ -69,7 +74,7 @@ Commands:
                                the server (default: the project's own repository).
   update follow NAME|default   Sets what is followed there: a version branch (v1), dev, or a tag (v1-alameda.0).
   update announce CHANNEL|none Sets the channel updates are announced in (by name or number), or none.
-  update allow USERNAME        Lets a member, or an agent, update Polybius and roll it back (the admin always may;
+  update allow USERNAME        Lets a member, or an agent, update Polybius and roll it back (an admin always may;
                                the agent updates only for someone who may too).
   update deny USERNAME         Takes that back.
   rollback                     Puts the version before back, and restarts into it.
@@ -267,12 +272,28 @@ pub fn forget_socket(state: &AppState) {
     let _ = std::fs::remove_file(state.layout.command_socket());
 }
 
-/// The workspace's admin, as whom the command line acts (the server's owner stands for the workspace's).
-async fn first_admin(state: &AppState) -> std::result::Result<User, String> {
-    crate::auth::admin(&state.db)
+/// The workspace's first head, as whom the command line acts in the workspace (the server's holder stands for its
+/// heads).
+async fn first_head(state: &AppState) -> std::result::Result<User, String> {
+    crate::access::first_head(&state.db)
         .await
         .map_err(said)?
-        .ok_or_else(|| "The workspace has no admin yet: make the first account with `polybius invite`.".into())
+        .ok_or_else(|| "The workspace has no head yet: make the first account with `polybius invite`.".into())
+}
+
+/// The server's first admin, as whom the command line acts on the server (the server's holder stands for its admins).
+async fn first_admin(state: &AppState) -> std::result::Result<User, String> {
+    crate::access::admins(&state.db)
+        .await
+        .map_err(said)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "The server has no admin yet: make the first account with `polybius invite`.".into())
+}
+
+/// People, as the command line lists them: `Ada (@ada), Bo (@bo)`.
+fn listed(people: &[User]) -> String {
+    people.iter().map(|u| format!("{} (@{})", u.display_name, u.username)).collect::<Vec<_>>().join(", ")
 }
 
 /// An error, as the command line says it.
@@ -299,22 +320,44 @@ async fn execute(state: &AppState, words: &[String], serving: bool) -> std::resu
         ("invite", []) => {
             let url = crate::address::url_in(&state.db).await.map_err(said)?;
             let first = crate::auth::is_empty(&state.db).await.map_err(said)?;
-            let by = if first { None } else { Some(first_admin(state).await?.id) };
+            let by = if first { None } else { Some(first_head(state).await?.id) };
             let invite = crate::auth::create_invite(&state.db, by).await.map_err(said)?;
             let link = format!("{url}/?invite={}", invite.token);
-            Ok(if first { format!("{link}\nIt makes the first account: the workspace's admin.") } else { link })
+            Ok(if first { format!("{link}\nIt makes the first account: the workspace's head, and an admin.") } else { link })
         }
-        ("admin", []) => match crate::auth::admin(&state.db).await.map_err(said)? {
-            Some(admin) => Ok(format!("{} (@{}) is the workspace's admin.", admin.display_name, admin.username)),
-            None => Ok("The workspace has no admin yet: the first account made with `polybius invite` is.".into()),
-        },
-        ("admin", ["transfer", username]) => {
-            let (before, admin) = crate::auth::transfer_admin(&state.db, username).await.map_err(said)?;
-            for user in before.iter().chain([&admin]) {
-                state.live.send_all(polybius_protocol::Event::UserUpdated(user.clone()));
-            }
-            let was = before.map(|b| format!(", in place of {} (@{})", b.display_name, b.username)).unwrap_or_default();
-            Ok(format!("{} (@{}) is now the workspace's admin{was}.", admin.display_name, admin.username))
+        ("admin", []) => {
+            let admins = crate::access::admins(&state.db).await.map_err(said)?;
+            Ok(if admins.is_empty() {
+                "No one is an admin yet: the first account made with `polybius invite` is one.".into()
+            } else {
+                format!("Admins: {}.", listed(&admins))
+            })
+        }
+        ("admin", [verb @ ("grant" | "revoke"), username]) => {
+            let person = crate::access::person_named(&state.db, username).await.map_err(said)?;
+            let on = *verb == "grant";
+            crate::access::set_admin(state, &person, on, None).await.map_err(said)?;
+            let now = if on { "is an admin now" } else { "is no longer an admin" };
+            Ok(format!("{} (@{}) {now}.", person.display_name, person.username))
+        }
+        ("admin", ["transfer", _]) => Err("There may be several admins now: make the new one with `polybius admin grant \
+                                           USERNAME`, then `polybius admin revoke USERNAME` for the one before, if you \
+                                           want."
+            .into()),
+        ("workspace", []) => {
+            let heads = crate::access::heads(&state.db).await.map_err(said)?;
+            Ok(if heads.is_empty() {
+                "The workspace has no head yet: the first account made with `polybius invite` is one.".into()
+            } else {
+                format!("Heads: {}.", listed(&heads))
+            })
+        }
+        ("workspace", [verb @ ("head" | "unhead"), username]) => {
+            let person = crate::access::person_named(&state.db, username).await.map_err(said)?;
+            let on = *verb == "head";
+            crate::access::set_head(state, &person, on).await.map_err(said)?;
+            let now = if on { "is a head of the workspace now" } else { "is no longer a head of the workspace" };
+            Ok(format!("{} (@{}) {now}.", person.display_name, person.username))
         }
         ("channels", []) => {
             let conn = state.db.conn().await;
@@ -344,7 +387,7 @@ async fn execute(state: &AppState, words: &[String], serving: bool) -> std::resu
             Ok(if lines.is_empty() { "No channel yet.".into() } else { lines.join("\n") })
         }
         ("channel", ["archive", channel]) => {
-            let who = first_admin(state).await?;
+            let who = first_head(state).await?;
             let (id, _) = channel_for(state, None, channel).await?;
             let archived = crate::archive::archive(state, &who, id).await.map_err(said)?;
             Ok(format!(
@@ -353,7 +396,7 @@ async fn execute(state: &AppState, words: &[String], serving: bool) -> std::resu
             ))
         }
         ("channel", ["unarchive", channel]) => {
-            let who = first_admin(state).await?;
+            let who = first_head(state).await?;
             let (id, _) = channel_for(state, None, channel).await?;
             let former = crate::chat::channel_by_id(&state.db, id).await.map_err(said)?.and_then(|c| c.archived_at);
             let back = crate::archive::unarchive(state, &who, id, &[]).await.map_err(said)?;
@@ -371,7 +414,7 @@ async fn execute(state: &AppState, words: &[String], serving: bool) -> std::resu
             Ok(format!("Brought back {}, with only {} in it.{invite}", back.name, who.display_name))
         }
         ("channel", ["delete", channel, "--yes"] | ["delete", "--yes", channel]) => {
-            let who = first_admin(state).await?;
+            let who = first_head(state).await?;
             let (id, _) = channel_for(state, None, channel).await?;
             let deleted = crate::archive::delete(state, &who, id).await.map_err(said)?;
             Ok(format!(
@@ -396,7 +439,7 @@ async fn execute(state: &AppState, words: &[String], serving: bool) -> std::resu
                 .map_err(said)?
                 .ok_or_else(|| format!("No one in the workspace is called @{name}."))?;
             let on = *verb == "allow";
-            let (party, _) = crate::monitor::grant(state, party.id, on).await.map_err(said)?;
+            let (party, _) = crate::monitor::grant(state, None, party.id, on).await.map_err(said)?;
             Ok(if on {
                 format!("{} (@{}) may watch the server now.", party.display_name, party.username)
             } else {
@@ -471,7 +514,7 @@ async fn execute(state: &AppState, words: &[String], serving: bool) -> std::resu
             if !Path::new(path).exists() {
                 return Err(format!("There is nothing at {path}."));
             }
-            let who = first_admin(state).await?;
+            let who = first_head(state).await?;
             let (id, made) = channel_for(state, Some(&who), channel).await?;
             let said_back = crate::repos::import_local(state, id, Path::new(path), &who).await.map_err(said)?;
             Ok(if made { format!("Made the channel {channel} ({id}).\n{said_back}") } else { said_back })
@@ -582,7 +625,7 @@ async fn execute(state: &AppState, words: &[String], serving: bool) -> std::resu
                 .map_err(said)?
                 .ok_or_else(|| format!("No one in the workspace is called @{name}."))?;
             let on = *verb == "allow";
-            let party = crate::updates::grant(state, party.id, on).await.map_err(said)?;
+            let party = crate::updates::grant(state, party.id, on, None).await.map_err(said)?;
             Ok(if on {
                 format!("{} (@{}) may update Polybius now.", party.display_name, party.username)
             } else {
@@ -767,12 +810,12 @@ mod tests {
         assert!(crate::auth::user_by_id(&state.db, users[1].id).await.unwrap().unwrap().may_update);
         assert_eq!(run(&["update", "allow", "@Claude"]).await.unwrap(), "Claude (@claude) may update Polybius now.");
         let status = run(&["update"]).await.unwrap();
-        assert!(status.contains("The admin updates, and so may @bo, @claude."), "{status}");
+        assert!(status.contains("The admins update, and so may @bo, @claude."), "{status}");
         assert!(status.contains("The check failed: The source could not be reached:"), "{status}");
         assert!(status.contains("Updates are announced nowhere"), "{status}");
         assert_eq!(run(&["update", "deny", "bo"]).await.unwrap(), "Bo (@bo) may no longer update Polybius.");
         assert!(!crate::auth::user_by_id(&state.db, users[1].id).await.unwrap().unwrap().may_update);
-        assert_eq!(run(&["update", "allow", "ada"]).await.unwrap_err(), "The admin always may update.");
+        assert_eq!(run(&["update", "allow", "ada"]).await.unwrap_err(), "An admin always may update.");
         assert_eq!(run(&["update", "allow", "nobody"]).await.unwrap_err(), "No one in the workspace is called @nobody.");
         assert!(run(&["update", "allow"]).await.is_err());
         // Installing and rolling back go through the server.
@@ -806,7 +849,7 @@ mod tests {
         assert!(crate::monitor::may_monitor(&state.db, &users[1]).await);
         assert_eq!(run(&["monitor", "deny", "bo"]).await.unwrap(), "Bo (@bo) may no longer watch the server.");
         assert!(!crate::monitor::may_monitor(&state.db, &users[1]).await);
-        assert_eq!(run(&["monitor", "allow", "ada"]).await.unwrap_err(), "The admin always may watch the server.");
+        assert_eq!(run(&["monitor", "allow", "ada"]).await.unwrap_err(), "An admin always may watch the server.");
         assert_eq!(run(&["monitor", "allow", "nobody"]).await.unwrap_err(), "No one in the workspace is called @nobody.");
         assert!(run(&["monitor"]).await.is_err());
         drop(state);

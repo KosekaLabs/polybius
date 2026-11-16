@@ -445,6 +445,39 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE UNIQUE INDEX devices_by_key ON devices(user_id, key);
     ",
+    // 31: roles and powers. Each party has a role in the workspace (`head`, `member` or `agent`), and each member of a
+    // channel one in it (`lead` or `member`); the powers over the server (`admin`, `update`, `monitor` granted by an
+    // admin, `monitor_passed` passed on by a head) are grants, each with who made it. The admin before becomes a head,
+    // keeps admin, and leads every channel (joining those they had left); those who managed a channel lead it; who
+    // could deploy may update. There may now be several admins. (`is_admin`, `may_deploy` and `may_manage` are no longer
+    // read, kept for a build rolled back to; the watchers granted before, kept in a setting, become grants at the next
+    // start: `access::settle`, which also gives a lead to each channel left without one.)
+    "
+    ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'member';
+    UPDATE users SET role = 'agent' WHERE is_agent = 1;
+    UPDATE users SET role = 'head' WHERE is_admin = 1 AND is_agent = 0;
+    ALTER TABLE members ADD COLUMN role TEXT NOT NULL DEFAULT 'member';
+    UPDATE members SET role = 'lead' WHERE may_manage = 1 AND user_id IN (SELECT id FROM users WHERE is_agent = 0);
+    INSERT OR IGNORE INTO members (channel_id, user_id, joined_at, role)
+        SELECT c.id, u.id, c.created_at, 'lead' FROM channels c, users u
+        WHERE c.kind = 'channel' AND c.archived_at IS NULL AND u.is_admin = 1 AND u.is_agent = 0;
+    UPDATE members SET role = 'lead'
+        WHERE user_id IN (SELECT id FROM users WHERE is_admin = 1 AND is_agent = 0)
+        AND channel_id IN (SELECT id FROM channels WHERE kind = 'channel' AND archived_at IS NULL);
+    CREATE TABLE grants (
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        power TEXT NOT NULL,
+        granted_by INTEGER,
+        granted_at INTEGER NOT NULL,
+        PRIMARY KEY (user_id, power)
+    );
+    INSERT INTO grants (user_id, power, granted_by, granted_at)
+        SELECT id, 'admin', NULL, created_at FROM users WHERE is_admin = 1 AND is_agent = 0;
+    INSERT INTO grants (user_id, power, granted_by, granted_at)
+        SELECT id, 'update', (SELECT MIN(id) FROM users WHERE is_admin = 1 AND is_agent = 0), created_at
+        FROM users WHERE may_deploy = 1 AND is_admin = 0;
+    DROP INDEX one_admin;
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:

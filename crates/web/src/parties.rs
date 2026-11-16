@@ -33,7 +33,7 @@ pub fn role_tag(role: Role) -> View {
 
 /// A party's role tag, as their profile says now (nothing for someone unknown).
 pub fn role_tag_of(store: Store, user_id: Id) -> View {
-    let role = create_selector(move || store.user(user_id).map(|u| u.role()));
+    let role = create_selector(move || store.user(user_id).map(|u| polybius_protocol::access::workspace_role(&u)));
     view! {
         (match role.get() {
             Some(role) => role_tag(role),

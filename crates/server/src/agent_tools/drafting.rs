@@ -31,7 +31,6 @@ use serde_json::{Value, json};
 use super::{Caller, Calls, Target, enter, failed, held, id_in, may_write, readable, record, target, thread_in, time};
 use crate::{
     AppState,
-    auth::role,
     drafts::{MAX_FILES, OBJECT, words},
     jobs::Place,
     presence::{Audience, Party},
@@ -375,7 +374,7 @@ fn shown(draft: &Draft, users: &[User]) -> Value {
     let mut shown = json!({
         "author": author.map_or("Someone", |u| u.display_name.as_str()),
         "username": author.map(|u| u.username.as_str()),
-        "role": author.map(role),
+        "role": author.map(|a| polybius_protocol::access::workspace_role(a).id()),
         "thread": draft.thread_root,
         "text": words(&draft.body).trim(),
         "began": time(draft.started_at, true),

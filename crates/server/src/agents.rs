@@ -223,8 +223,8 @@ async fn join_space(state: &AppState) -> bool {
                 .conn()
                 .await
                 .execute(
-                    "INSERT INTO users (username, display_name, password_hash, is_admin, is_agent, created_at)
-                     VALUES (?1, ?2, '!', 0, 1, ?3)",
+                    "INSERT INTO users (username, display_name, password_hash, role, is_agent, created_at)
+                     VALUES (?1, ?2, '!', 'agent', 1, ?3)",
                     (username.as_str(), agent.name.as_str(), now()),
                 )
                 .await;
@@ -632,12 +632,20 @@ pub(crate) async fn look_in(state: &AppState, channel_id: Id, minutes: i64) -> R
         .await
         .map_err(said)?
         .ok_or("the agent has no account")?;
-    let admin = crate::auth::admin(&state.db).await.map_err(said)?.ok_or("the workspace has no admin")?;
     let channel = crate::chat::channel_by_id(&state.db, channel_id).await.map_err(said)?;
     let Some(channel) = channel.filter(|c| c.kind == ChannelKind::Channel && c.archived_at.is_none()) else {
         tracing::info!("The agent does not look in on channel {channel_id}: it is gone or archived");
         return Ok(());
     };
+    // The look is for one of the channel's leads (the first of them in it), else the workspace's first head: its work
+    // has their rights.
+    let users = crate::auth::all_users(&state.db).await.map_err(said)?;
+    let lead = channel
+        .members
+        .iter()
+        .find_map(|m| users.iter().find(|u| u.id == *m && !u.is_agent && polybius_protocol::access::leads(&channel, u.id)));
+    let head = || users.iter().find(|u| polybius_protocol::access::workspace_role(u) == polybius_protocol::Role::Head);
+    let admin = lead.or_else(head).cloned().ok_or("the workspace has no head")?;
     let name = channel.name.clone();
     let every = crate::looks::every(minutes);
     let channel = crate::chat::add_member(state, channel, agent.id).await.map_err(said)?;
@@ -657,12 +665,12 @@ pub(crate) async fn look_in(state: &AppState, channel_id: Id, minutes: i64) -> R
             root.id
         }
     };
-    // The look goes on from the thread's newest message, in the admin's name (whose rights it has).
+    // The look goes on from the thread's newest message, in the name of whom it is for (whose rights it has).
     let thread = crate::chat::thread_messages(&state.db, root).await.map_err(said)?;
     let mut message = thread.last().cloned().ok_or("the thread is empty")?;
     message.author_id = admin.id;
     let standing = format!(
-        "No one has written: this is your scheduled look at #{name}, {every}, set up by the workspace's admin \
+        "No one has written: this is your scheduled look at #{name}, {every}, set up by the workspace's heads, for \
          {admin}. Do what the workspace's {instructions} says to do on these looks for this channel: follow what \
          is under way and act on what is due. If nothing needs a person, send nothing and answer only the word quiet; \
          otherwise say briefly, here, what they should know or decide (what is for someone in particular may go to \
@@ -1115,7 +1123,7 @@ mod tests {
             has_folder: false,
             created_by: 1,
             repository: None,
-            managers: Vec::new(),
+            leads: Vec::new(),
             picture: None,
             archived_at: None,
         }

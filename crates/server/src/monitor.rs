@@ -1,6 +1,7 @@
-//! A live view of the server's resources, for the admin and the parties the admin lets watch the server (`may
-//! monitor`, kept in the settings: `monitor_parties`; `polybius monitor allow|deny USERNAME`). Every route here checks
-//! that right, and a live connection checks it again every few seconds: one taken back closes it.
+//! A live view of the server's resources, for the admins and the parties let watch the server (`may monitor`, a grant:
+//! made by an admin, `polybius monitor allow|deny USERNAME` included, or passed on by a head an admin let watch it; see
+//! `access.rs`). Every route here checks that right, and a live connection checks it again every few seconds: one taken
+//! back closes it.
 //!
 //! One sampler, for every viewer: it reads Linux's `/proc` and `/sys` directly (the processors, the memory, the
 //! filesystems mounted on disks, the disks' and network interfaces' throughput, the temperatures, the processes), and
@@ -39,7 +40,8 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use polybius_protocol::{
-    Event, Id, User,
+    Id, Role, User,
+    access::{self, Act},
     monitor::{
         AgentLoad, Cpu, DiskIo, Filesystem, Gpu, GpuProcess, HISTORY_MS, Interface, Machine, Memory, MonitorFrame,
         MonitorGrant, Own, Point, Process, Sample, Sensor,
@@ -49,14 +51,16 @@ use tokio::sync::{Notify, broadcast};
 
 use crate::{
     AppState,
+    access::Access,
     auth::CurrentUser,
     db::{Db, now},
     error::{ApiError, ApiResult, to_completion},
     layout::Layout,
 };
 
-/// The setting that lists the parties the admin lets watch the server (their ids, separated by commas).
-const GRANTS_KEY: &str = "monitor_parties";
+/// The setting that listed the parties the admin let watch the server (their ids, separated by commas), before grants
+/// were kept as grants (`access::settle` makes them grants).
+pub const GRANTS_KEY: &str = "monitor_parties";
 /// How often the sampler samples while someone watches, and otherwise.
 const WATCHED_EVERY: Duration = Duration::from_secs(2);
 const IDLE_EVERY: Duration = Duration::from_secs(15);
@@ -84,69 +88,72 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 // ---------------------------------------------------------------------------------------------------------------------
 // Who may watch.
 
-/// Ids written in a setting, in order, each once.
-fn ids_in(text: &str) -> Vec<Id> {
-    let mut ids: Vec<Id> = text.split(',').filter_map(|s| s.trim().parse().ok()).collect();
-    ids.sort_unstable();
-    ids.dedup();
-    ids
-}
-
-/// The parties the admin lets watch the server (never the admin, who always may).
+/// The parties granted to watch the server (never the admins, who always may).
 pub async fn granted(db: &Db) -> ApiResult<Vec<Id>> {
-    Ok(ids_in(&crate::db::setting(db, GRANTS_KEY).await?.unwrap_or_default()))
+    Ok(crate::access::monitor_holders(db).await?.iter().map(|h| h.user_id).collect())
 }
 
-/// Whether a party may watch the server: the admin always, anyone else once the admin lets them.
+/// Whether a party may watch the server: an admin always, anyone else once let.
 pub async fn may_monitor(db: &Db, user: &User) -> bool {
-    user.is_admin || granted(db).await.is_ok_and(|ids| ids.contains(&user.id))
+    crate::access::powers(db, user).await.is_ok_and(|p| p.may_monitor)
 }
 
 async fn watchers_only(db: &Db, me: &User) -> ApiResult<()> {
-    if may_monitor(db, me).await {
-        Ok(())
-    } else {
-        Err(ApiError::Forbidden("Only the admin, and those the admin lets, watch the server.".into()))
-    }
+    crate::access::require(&crate::access::standing(db, me).await?, Act::WatchServer)
 }
 
-/// Lets a party (a member or an agent) watch the server, or no longer: the admin's to decide, and the admin always may.
-/// Answers the party, and those who may now; tells everyone.
-pub async fn grant(state: &AppState, user_id: Id, on: bool) -> ApiResult<(User, Vec<Id>)> {
+/// Lets a party (a member or an agent) watch the server, or no longer, as `by` decides (none: the server's command
+/// line, as an admin). An admin grants it to anyone who is not an admin, and takes back any grant; a head an admin let
+/// watch the server passes it on to a member or an agent, and takes back only what they passed on. Answers the party,
+/// and those who may now; tells everyone.
+pub async fn grant(state: &AppState, by: Option<&Access>, user_id: Id, on: bool) -> ApiResult<(User, Vec<Id>)> {
     let user = crate::auth::user_by_id(&state.db, user_id)
         .await?
         .ok_or_else(|| ApiError::NotFound("There is no such party.".into()))?;
-    if user.is_admin {
-        return Err(ApiError::BadRequest("The admin always may watch the server.".into()));
+    if crate::access::powers(&state.db, &user).await?.admin {
+        return Err(ApiError::BadRequest("An admin always may watch the server.".into()));
     }
-    let ids = {
+    {
         let _writing = state.writes.lock().await;
-        let mut ids = granted(&state.db).await?;
-        ids.retain(|id| *id != user_id);
-        if on {
-            ids.push(user_id);
-            ids.sort_unstable();
+        match by {
+            Some(by) if !by.standing.powers.admin => {
+                if access::workspace_role(&user) == Role::Head {
+                    return Err(ApiError::BadRequest("A head is let watch the server by an admin.".into()));
+                }
+                if !on {
+                    let theirs = crate::access::grants(&state.db).await?.iter().any(|g| {
+                        g.user_id == user_id && g.power == crate::access::MONITOR_PASSED && g.granted_by == Some(by.me.id)
+                    });
+                    if !theirs {
+                        return Err(ApiError::Forbidden("Only an admin, or the head who let them, takes this back.".into()));
+                    }
+                }
+                crate::access::set_grant(&state.db, user_id, crate::access::MONITOR_PASSED, on, Some(by.me.id)).await?;
+            }
+            _ => {
+                let by = by.map(|b| b.me.id);
+                crate::access::set_grant(&state.db, user_id, crate::access::MONITOR, on, by).await?;
+                if !on {
+                    crate::access::set_grant(&state.db, user_id, crate::access::MONITOR_PASSED, false, None).await?;
+                }
+            }
         }
-        let text = ids.iter().map(Id::to_string).collect::<Vec<_>>().join(",");
-        crate::db::set_setting(&state.db, GRANTS_KEY, (!ids.is_empty()).then_some(text.as_str())).await?;
-        ids
-    };
+    }
     tracing::info!("@{} {} watch the server", user.username, if on { "may now" } else { "may no longer" });
-    state.live.send_all(Event::MonitorGrants(ids.clone()));
-    Ok((user, ids))
+    crate::access::tell_powers(state).await;
+    Ok((user, granted(&state.db).await?))
 }
 
-/// `PUT /api/monitor/grants/{id}`: lets a party watch the server, or no longer (the admin only). Answers those who may.
+/// `PUT /api/monitor/grants/{id}`: lets a party watch the server, or no longer (an admin; a head an admin let watch it,
+/// for the members and agents). Answers those who may.
 pub async fn set_grant(
     State(state): State<AppState>,
-    CurrentUser(me): CurrentUser,
+    access: Access,
     Path(id): Path<Id>,
     Json(form): Json<MonitorGrant>,
 ) -> ApiResult<Json<Vec<Id>>> {
-    if !me.is_admin {
-        return Err(ApiError::Forbidden("Only the admin decides who may watch the server.".into()));
-    }
-    to_completion(async move { Ok(Json(grant(&state, id, form.may_monitor).await?.1)) }).await
+    access.require(Act::GrantMonitor)?;
+    to_completion(async move { Ok(Json(grant(&state, Some(&access), id, form.may_monitor).await?.1)) }).await
 }
 
 /// `GET /api/monitor`: the machine, the history kept and the latest sample (those who may watch).
@@ -1075,6 +1082,7 @@ fn gpu_processes_in(text: &str) -> Vec<(String, GpuProcess)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use polybius_protocol::Event;
 
     #[test]
     fn the_processors_are_read() {
@@ -1178,12 +1186,6 @@ mod tests {
         assert!(gpus_in("NVIDIA-SMI has failed\n").is_empty());
     }
 
-    #[test]
-    fn grants_are_ids_each_once() {
-        assert_eq!(ids_in("5, 2,x,5,,3"), [2, 3, 5]);
-        assert!(ids_in("").is_empty());
-    }
-
     #[tokio::test]
     async fn this_system_is_sampled() {
         if !FsPath::new("/proc/stat").is_file() {
@@ -1234,7 +1236,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_the_admin_decides_who_watches_the_server() {
+    async fn admins_decide_who_watches_the_server_and_heads_pass_it_on() {
         let (state, data, users) = crate::deploy::tests::people("monitor").await;
         let (ada, bo, cy, claude) = (&users[0], &users[1], &users[2], &users[3]);
         assert!(may_monitor(&state.db, ada).await);
@@ -1242,27 +1244,46 @@ mod tests {
         let refused = view(State(state.clone()), CurrentUser(bo.clone())).await;
         assert!(matches!(refused, Err(ApiError::Forbidden(_))));
         assert!(view(State(state.clone()), CurrentUser(ada.clone())).await.is_ok());
+        let put = |by: User, id: Id, on: bool| {
+            let state = state.clone();
+            async move {
+                let access = crate::access::tests::as_access(&state, &by).await;
+                set_grant(State(state.clone()), access, Path(id), Json(MonitorGrant { may_monitor: on })).await.map(|j| j.0)
+            }
+        };
         // A member may not let anyone, even themselves.
-        let form = |on| Json(MonitorGrant { may_monitor: on });
-        let refused = set_grant(State(state.clone()), CurrentUser(bo.clone()), Path(bo.id), form(true)).await;
-        assert!(matches!(refused, Err(ApiError::Forbidden(_))));
+        assert!(matches!(put(bo.clone(), bo.id, true).await, Err(ApiError::Forbidden(_))));
         let mut heard = state.live.listen();
-        let Json(ids) = set_grant(State(state.clone()), CurrentUser(ada.clone()), Path(bo.id), form(true)).await.unwrap();
-        assert_eq!(ids, [bo.id]);
-        assert!(heard.drain().iter().any(|(to, e)| to.is_none() && *e == Event::MonitorGrants(vec![bo.id])));
+        assert_eq!(put(ada.clone(), bo.id, true).await.unwrap(), [bo.id]);
+        let heard = heard.drain();
+        let holders = vec![polybius_protocol::MonitorHolder { user_id: bo.id, granted_by: Some(ada.id) }];
+        assert!(heard.iter().any(|(to, e)| to.is_none() && *e == Event::MonitorHolders(holders.clone())));
+        assert!(heard.iter().any(|(to, e)| *to == Some(vec![bo.id]) && matches!(e, Event::PowersChanged(p) if p.may_monitor)));
         assert!(may_monitor(&state.db, bo).await && !may_monitor(&state.db, cy).await);
         assert!(view(State(state.clone()), CurrentUser(bo.clone())).await.is_ok());
-        let Json(ids) = set_grant(State(state.clone()), CurrentUser(ada.clone()), Path(claude.id), form(true)).await.unwrap();
-        assert_eq!(ids, [bo.id, claude.id]);
-        let Json(ids) = set_grant(State(state.clone()), CurrentUser(ada.clone()), Path(bo.id), form(false)).await.unwrap();
-        assert_eq!(ids, [claude.id]);
+        assert_eq!(put(ada.clone(), claude.id, true).await.unwrap(), [bo.id, claude.id]);
+        assert_eq!(put(ada.clone(), bo.id, false).await.unwrap(), [claude.id]);
         assert!(!may_monitor(&state.db, bo).await);
-        let refused = set_grant(State(state.clone()), CurrentUser(ada.clone()), Path(ada.id), form(false)).await;
-        assert!(matches!(refused, Err(ApiError::BadRequest(_))));
-        let refused = set_grant(State(state.clone()), CurrentUser(ada.clone()), Path(999), form(true)).await;
-        assert!(matches!(refused, Err(ApiError::NotFound(_))));
-        let Json(ids) = set_grant(State(state.clone()), CurrentUser(ada.clone()), Path(claude.id), form(false)).await.unwrap();
-        assert!(ids.is_empty());
+        assert!(matches!(put(ada.clone(), ada.id, false).await, Err(ApiError::BadRequest(_))));
+        assert!(matches!(put(ada.clone(), 999, true).await, Err(ApiError::NotFound(_))));
+        assert!(put(ada.clone(), claude.id, false).await.unwrap().is_empty());
+
+        // A head passes it on to members and agents once an admin let them watch, and takes back only what they passed on.
+        state.db.conn().await.execute("UPDATE users SET role = 'head' WHERE id = ?1", [bo.id]).await.unwrap();
+        assert!(matches!(put(bo.clone(), cy.id, true).await, Err(ApiError::Forbidden(_))));
+        assert_eq!(put(ada.clone(), bo.id, true).await.unwrap(), [bo.id]);
+        assert_eq!(put(bo.clone(), cy.id, true).await.unwrap(), [bo.id, cy.id]);
+        assert_eq!(put(bo.clone(), claude.id, true).await.unwrap(), [bo.id, cy.id, claude.id]);
+        assert!(may_monitor(&state.db, cy).await && may_monitor(&state.db, claude).await);
+        // (Never to an admin, and one level only: a member passes nothing on.)
+        assert!(matches!(put(bo.clone(), ada.id, true).await, Err(ApiError::BadRequest(_))));
+        assert!(matches!(put(cy.clone(), claude.id, false).await, Err(ApiError::Forbidden(_))));
+        assert_eq!(put(bo.clone(), claude.id, false).await.unwrap(), [bo.id, cy.id]);
+        assert_eq!(put(ada.clone(), claude.id, true).await.unwrap(), [bo.id, cy.id, claude.id]);
+        assert!(matches!(put(bo.clone(), claude.id, false).await, Err(ApiError::Forbidden(_))));
+        // The head's own grant taken back, what they passed on lapses; what an admin granted stays.
+        assert_eq!(put(ada.clone(), bo.id, false).await.unwrap(), [claude.id]);
+        assert!(!may_monitor(&state.db, cy).await && may_monitor(&state.db, claude).await);
         assert_eq!(crate::db::setting(&state.db, GRANTS_KEY).await.unwrap(), None);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
