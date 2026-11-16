@@ -332,7 +332,7 @@ pub struct DataQuery {
 }
 
 /// `GET /api/channels/{id}/data`: a channel's data folder: whether it is there, what its files weigh and how many there
-/// are, and where it is, for the admin.
+/// are, and where it is, for an admin.
 pub async fn view(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -341,8 +341,9 @@ pub async fn view(
     let (_, folder) = data_of(&state, id, &me).await?;
     let exists = there(&folder);
     let (size, files) = if exists { measured(folder.clone()).await } else { (0, 0) };
-    let admin = crate::access::powers(&state.db, &me).await?.admin;
-    let path = if admin && !me.is_agent { folder.display().to_string() } else { String::new() };
+    let standing = crate::access::standing(&state.db, &me).await?;
+    let shown = polybius_protocol::access::may(&standing, polybius_protocol::access::Act::SeeServerPaths, None);
+    let path = if shown { folder.display().to_string() } else { String::new() };
     Ok(Json(DataFolder { path, exists, size, files }))
 }
 
