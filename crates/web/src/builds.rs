@@ -11,6 +11,7 @@ use wasm_bindgen_futures::spawn_local;
 use crate::{
     api,
     attachments::size_text,
+    i18n::{plural, pluralf, tr, trf},
     menu::{Choice, Look, menu},
     settings::card,
     store::Store,
@@ -20,12 +21,9 @@ use crate::{
 /// How many days, in words: weeks and months when they are whole.
 fn days_in_words(days: u32) -> String {
     match days {
-        1 => "1 day".to_owned(),
-        7 => "1 week".to_owned(),
-        30 => "1 month".to_owned(),
-        d if d % 30 == 0 => format!("{} months", d / 30),
-        d if d % 7 == 0 => format!("{} weeks", d / 7),
-        d => format!("{d} days"),
+        d if d % 30 == 0 && d > 0 => plural(d / 30, "{n} month", "{n} months"),
+        d if d % 7 == 0 && d > 0 => plural(d / 7, "{n} week", "{n} weeks"),
+        d => plural(d, "{n} day", "{n} days"),
     }
 }
 
@@ -42,36 +40,42 @@ fn offered(always: &[u32], now: u32) -> Vec<u32> {
 
 /// A size limit, in words.
 fn gigabytes(gb: u32) -> String {
-    format!("{gb} GB")
+    trf("{n} GB", &[("n", &gb)])
 }
 
 /// What the folders hold, in words.
 fn summary(builds: &Builds) -> String {
     match builds.folders.len() {
-        0 => "No build folder yet.".to_owned(),
-        1 => format!("{} in 1 folder.", size_text(builds.size)),
-        n => format!("{} in {n} folders.", size_text(builds.size)),
+        0 => tr("No build folder yet.").to_owned(),
+        n => pluralf(n, "{size} in {n} folder.", "{size} in {n} folders.", &[("size", &size_text(builds.size))]),
     }
 }
 
 /// The last clean, in words: when, what it freed, and whether the next update takes longer for it.
 fn last_in_words(last: Option<&BuildClean>) -> String {
     match last {
-        None => "Not cleaned yet.".to_owned(),
-        Some(last) => clean_in_words(&format!("{} {}", crate::time::day(last.at), crate::time::clock(last.at)), last),
+        None => tr("Not cleaned yet.").to_owned(),
+        Some(last) => clean_in_words(&crate::updates::moment(last.at), last),
     }
 }
 
-/// A clean, in words, said to have been `when`.
+/// A clean, in words, said to have been `when` (`today at 04:10`).
 fn clean_in_words(when: &str, last: &BuildClean) -> String {
-    let freed = if last.freed > 0 { format!("{} freed", size_text(last.freed)) } else { "nothing to remove".to_owned() };
-    let updates = if last.updates { " It cleaned the updates' folder too: the next update takes longer." } else { "" };
-    format!("Last clean: {when}, {freed}.{updates}")
+    let said = if last.freed > 0 {
+        trf("Last clean: {when}, {size} freed.", &[("when", &when), ("size", &size_text(last.freed))])
+    } else {
+        trf("Last clean: {when}, nothing to remove.", &[("when", &when)])
+    };
+    if last.updates {
+        format!("{said} {}", tr("It cleaned the updates' folder too: the next update takes longer."))
+    } else {
+        said
+    }
 }
 
 /// One folder's row: its name (and what it is for), where it is, and what it holds.
 fn folder_row(folder: &BuildFolder) -> View {
-    let name = if folder.updates { "Updates".to_owned() } else { folder.name.clone() };
+    let name = if folder.updates { tr("Updates").to_owned() } else { folder.name.clone() };
     let path = folder.path.clone();
     let title = path.clone();
     let size = size_text(folder.size);
@@ -160,7 +164,7 @@ pub fn builds_card(store: Store) -> View {
         });
     };
     let listing = move || match info.get_clone() {
-        None => view! { p(class="hint mt-0") { "Measuring…" } },
+        None => view! { p(class="hint mt-0") { (tr("Measuring…")) } },
         Some(builds) => {
             let rows = builds.folders.iter().map(folder_row).collect::<Vec<_>>();
             let summary = summary(&builds);
@@ -177,25 +181,28 @@ pub fn builds_card(store: Store) -> View {
         let Some(values) = days_offered.get_clone() else { return view! {} };
         let choices = values.into_iter().map(|v| Choice::new(v, days_in_words(v))).collect();
         let look =
-            Look { name: "Remove what wasn't used for", icon: Some("calendar-minimalistic"), placeholder: "…", class: "" };
+            Look {
+                name: tr("Remove what wasn't used for"), icon: Some("calendar-minimalistic"), placeholder: "…", class: ""
+            };
         menu(choices, move || days.get(), set_days, look)
     };
     let limit_offered = create_selector(move || limit.get().map(|now| offered(&BUILD_LIMITS_GB, now)));
     let limit_menu = move || {
         let Some(values) = limit_offered.get_clone() else { return view! {} };
         let choices = values.into_iter().map(|v| Choice::new(v, gigabytes(v))).collect();
-        let look = Look { name: "Keep each folder under", icon: Some("ssd-round"), placeholder: "…", class: "" };
+        let look = Look { name: tr("Keep each folder under"), icon: Some("ssd-round"), placeholder: "…", class: "" };
         menu(choices, move || limit.get(), set_limit, look)
     };
-    let switch = crate::ui::switch(move || on.get(), set_on, "Clean by itself");
+    let switch = crate::ui::switch(move || on.get(), set_on, tr("Clean by itself"));
     // (Each row built before the view that holds them, which would otherwise move them out of itself.)
-    let by_itself = setting("Clean by itself", "Once a day at a quiet moment, and after each update.", switch);
+    let by_itself = setting(tr("Clean by itself"), tr("Once a day at a quiet moment, and after each update."), switch);
     let unused = setting(
-        "Remove what wasn't used for",
-        "Whole pieces of a folder that no build used for that long.",
+        tr("Remove what wasn't used for"),
+        tr("Whole pieces of a folder that no build used for that long."),
         view! { (days_menu) },
     );
-    let under = setting("Keep each folder under", "Over it, what was used least recently goes first.", view! { (limit_menu) });
+    let under =
+        setting(tr("Keep each folder under"), tr("Over it, what was used least recently goes first."), view! { (limit_menu) });
     let settings = view! {
         ul(class="divide-y divide-border") {
             (by_itself)
@@ -213,13 +220,13 @@ pub fn builds_card(store: Store) -> View {
                 on:click=clean_now,
             ) {
                 (icon("broom", "h-[18px] w-[18px]"))
-                (move || if busy.get() || info.with(|i| i.as_ref().is_some_and(|i| i.cleaning)) { "Cleaning…" } else { "Clean now" })
+                (move || if busy.get() || info.with(|i| i.as_ref().is_some_and(|i| i.cleaning)) { tr("Cleaning…") } else { tr("Clean now") })
             }
         }
         (settings)
-        p(class="hint") { "Only Polybius's own build folders: the agent's builds and the updates'. Whole pieces go, never what a build is using, and the next build makes them again." }
+        p(class="hint") { (tr("Only Polybius's own build folders: the agent's builds and the updates'. Whole pieces go, never what a build is using, and the next build makes them again.")) }
     };
-    card("Build folders", "", content)
+    card(tr("Build folders"), "", content)
 }
 
 #[cfg(test)]

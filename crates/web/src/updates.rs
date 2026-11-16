@@ -14,8 +14,9 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     api,
+    i18n::{plural, tr, trf},
     menu::{Choice, Look, menu},
-    settings::card,
+    settings::{around, card},
     store::Store,
     ui::icon,
 };
@@ -42,9 +43,19 @@ fn named(follows: Option<&str>, commit: &str) -> String {
     }
 }
 
-/// A moment, as the section says it: "Today 14:05", "Monday 9 November 14:05".
+/// A moment, as a label says it: "Today 14:05", "Monday 9 November 14:05".
 fn when(at: i64) -> String {
     format!("{} {}", crate::time::day(at), crate::time::clock(at))
+}
+
+/// A moment, as it ends a sentence: `today at 14:05`, `yesterday at 14:05`, `on Monday 9 November at 14:05`.
+pub(crate) fn moment(at: i64) -> String {
+    let clock = crate::time::clock(at);
+    match crate::time::day_of(at) {
+        crate::time::Day::Today => trf("today at {time}", &[("time", &clock)]),
+        crate::time::Day::Yesterday => trf("yesterday at {time}", &[("time", &clock)]),
+        crate::time::Day::On(day) => trf("on {day} at {time}", &[("day", &day), ("time", &clock)]),
+    }
 }
 
 /// Lets a party update, or no longer (an admin only), and keeps the page's copy of them current.
@@ -61,7 +72,9 @@ fn grant(store: Store, id: Id, on: bool) {
 /// show the same switch, so each follows the others.
 pub(crate) fn update_switch(store: Store, id: Id) -> View {
     let on = create_selector(move || store.user(id).is_some_and(|u| u.may_update));
-    let label = create_selector(move || store.user(id).map(|u| format!("{} may update", u.display_name)).unwrap_or_default());
+    let label = create_selector(move || {
+        store.user(id).map(|u| trf("{name} may update", &[("name", &u.display_name)])).unwrap_or_default()
+    });
     crate::ui::switch(move || on.get(), move |may| grant(store, id, may), move || label.get_clone())
 }
 
@@ -81,12 +94,12 @@ fn updaters(store: Store) -> View {
     let rows = move || {
         let parties = parties.get_clone();
         if parties.is_empty() {
-            return view! { p(class="hint") { "No one else is in the workspace yet." } };
+            return view! { p(class="hint") { (tr("No one else is in the workspace yet.")) } };
         }
         let rows = parties
             .into_iter()
             .map(|(id, display_name, username, is_agent)| {
-                let handle = format!(" @{username}{}", if is_agent { " · agent" } else { "" });
+                let handle = if is_agent { format!(" @{username} · {}", tr("agent")) } else { format!(" @{username}") };
                 let switch = update_switch(store, id);
                 view! {
                     li(class="setting-row py-1/2") {
@@ -95,7 +108,7 @@ fn updaters(store: Store) -> View {
                             span(class="text-faint") { (handle) }
                         }
                         div(class="flex shrink-0 items-center gap-1/2") {
-                            span(class="text-muted") { "May update" }
+                            span(class="text-muted") { (tr("May update")) }
                             (switch)
                         }
                     }
@@ -106,9 +119,9 @@ fn updaters(store: Store) -> View {
     };
     view! {
         div(class="space-y-1/2") {
-            span(class="label mb-0") { "Who may update" }
+            span(class="label mb-0") { (tr("Who may update")) }
             (rows)
-            p(class="hint") { "You always may. Those you let update and roll back here too. The agent, when you let it, updates only for someone who may update." }
+            p(class="hint") { (tr("You always may. Those you let update and roll back here too. The agent, when you let it, updates only for someone who may update.")) }
         }
     }
 }
@@ -145,7 +158,9 @@ fn follow_choices(names: &[String]) -> Vec<Choice<String>> {
         }
     };
     let mut choices = Vec::new();
-    for (group, wanted, mark) in [("Version branches", 0, "git-branch"), ("Development", 1, "git-branch"), ("Tags", 2, "tag")] {
+    for (group, wanted, mark) in
+        [(tr("Version branches"), 0, "git-branch"), (tr("Development"), 1, "git-branch"), (tr("Tags"), 2, "tag")]
+    {
         for name in names.iter().filter(|n| kind(n) == wanted) {
             choices.push(Choice::new(name.clone(), name.clone()).under(group).with_icon(mark));
         }
@@ -269,45 +284,44 @@ pub fn updates_card(store: Store) -> View {
 
     // The version running, and what is out.
     let versions = move || {
-        let Some(u) = info.get_clone() else { return view! { p(class="hint") { "Looking…" } } };
+        let Some(u) = info.get_clone() else { return view! { p(class="hint") { (tr("Looking…")) } } };
         let running = match &u.running.commit {
             Some(commit) => named(u.running.follows.as_deref(), commit),
-            None => "A version built by hand".to_owned(),
+            None => tr("A version built by hand").to_owned(),
         };
-        let built = u.running.built_at.map(|at| format!("Built {}", when(at))).unwrap_or_default();
+        let built = u.running.built_at.map(|at| trf("Built {when}", &[("when", &moment(at))])).unwrap_or_default();
         let target = u.target.clone();
         let out = match (&target, &u.check_problem) {
             (_, Some(problem)) => {
-                let said = format!("The last check failed: {problem}.");
+                let said = trf("The last check failed: {problem}.", &[("problem", problem)]);
                 view! { p(class="text-sm text-muted") { (said) } }
             }
-            (None, None) if u.checking => view! { p(class="text-sm text-muted") { "Checking…" } },
-            (None, None) => view! { p(class="text-sm text-muted") { "Not checked yet." } },
+            (None, None) if u.checking => view! { p(class="text-sm text-muted") { (tr("Checking…")) } },
+            (None, None) => view! { p(class="text-sm text-muted") { (tr("Not checked yet.")) } },
             (Some(target), None) if u.available => {
                 let count = match u.count {
-                    Some(1) => " · 1 new commit".to_owned(),
-                    Some(n) => format!(" · {n} new commits"),
+                    Some(n) => format!(" · {}", plural(n, "{n} new commit", "{n} new commits")),
                     None => String::new(),
                 };
                 let shown: Vec<View> = u.commits.iter().take(SHOWN).map(commit_row).collect();
                 let more = u.count.and_then(|n| usize::try_from(n).ok()).unwrap_or(u.commits.len()).saturating_sub(shown.len());
                 let more = if more > 0 {
-                    let said = format!("And {more} more");
+                    let said = trf("And {count} more", &[("count", &more)]);
                     view! { li(class="py-1/2 text-xs text-faint") { (said) } }
                 } else {
                     view! {}
                 };
                 let list = if u.outside_history {
-                    view! { p(class="text-sm text-muted") { "This build's commit is not in the source's history (the history may have been rewritten): updating installs the source's latest." } }
+                    view! { p(class="text-sm text-muted") { (tr("This build's commit is not in the source's history (the history may have been rewritten): updating installs the source's latest.")) } }
                 } else if u.going_back {
-                    let said = format!("This build is newer than {}: updating goes back to it.", u.follows);
+                    let said = trf("This build is newer than {version}: updating goes back to it.", &[("version", &u.follows)]);
                     view! { p(class="text-sm text-muted") { (said) } }
                 } else if shown.is_empty() {
                     view! {}
                 } else {
                     view! { ul(class="divide-y divide-border text-sm") { (shown) (more) } }
                 };
-                let title = format!("Update available: {}", named(Some(&u.follows), &target.id));
+                let title = trf("Update available: {version}", &[("version", &named(Some(&u.follows), &target.id))]);
                 view! {
                     p(class="merge-note text-text") {
                         span(class="dot") {}
@@ -317,11 +331,11 @@ pub fn updates_card(store: Store) -> View {
                 }
             }
             (Some(target), None) if u.running.commit.is_none() => {
-                let line = format!("{} is at {}.", u.follows, short(&target.id));
+                let line = trf("{version} is at {commit}.", &[("version", &u.follows), ("commit", &short(&target.id))]);
                 view! { p(class="text-sm text-muted") { (line) } }
             }
             (Some(_), None) => {
-                view! { p(class="merge-note clean") { (icon("check-circle", "h-4 w-4 shrink-0")) "Up to date" } }
+                view! { p(class="merge-note clean") { (icon("check-circle", "h-4 w-4 shrink-0")) (tr("Up to date")) } }
             }
         };
         // What the running version is, described by the check when it is what is followed.
@@ -337,11 +351,13 @@ pub fn updates_card(store: Store) -> View {
         } else {
             view! { span(class="block text-xs text-faint") { (built) } }
         };
+        let (before, after) = around(tr("Running {version}"), "version");
         view! {
             div(class="space-y-1") {
                 div(class="text-sm") {
-                    span(class="text-muted") { "Running " }
+                    span(class="text-muted") { (before) }
                     span(class="font-mono text-xs") { (running) }
+                    span(class="text-muted") { (after) }
                     (about)
                     (built)
                 }
@@ -356,11 +372,11 @@ pub fn updates_card(store: Store) -> View {
         let Some(newest) = u.newer.first().cloned() else { return view! {} };
         let following_tag = u.follows.starts_with('v') && u.follows.contains('-');
         let said = if following_tag {
-            format!("Newer versions are out: {}.", u.newer.join(", "))
+            trf("Newer versions are out: {versions}.", &[("versions", &u.newer.join(", "))])
         } else {
-            format!("Polybius {newest} is out.")
+            trf("Polybius {version} is out.", &[("version", &newest)])
         };
-        let label = format!("Move to {newest}");
+        let label = trf("Move to {version}", &[("version", &newest)]);
         view! {
             div(class="flex flex-wrap items-center gap-1/2") {
                 p(class="merge-note text-text") { span(class="dot") {} span { (said) } }
@@ -371,23 +387,25 @@ pub fn updates_card(store: Store) -> View {
                     on:click=move |_| choose(EditUpdates { follows: Some(newest.clone()), ..EditUpdates::default() }),
                 ) { (label) }
             }
-            p(class="hint mt-0") { "A new version may need care: read what changed before you move to it." }
+            p(class="hint mt-0") { (tr("A new version may need care: read what changed before you move to it.")) }
         }
     };
 
     // The last check, and a check now.
     let checked = move || {
         let said = if checking() {
-            "Checking…".to_owned()
+            tr("Checking…").to_owned()
         } else {
-            info.with(|i| i.as_ref().and_then(|i| i.checked_at)).map(|at| format!("Checked {}", when(at))).unwrap_or_default()
+            info.with(|i| i.as_ref().and_then(|i| i.checked_at))
+                .map(|at| trf("Checked {when}", &[("when", &moment(at))]))
+                .unwrap_or_default()
         };
         view! {
             div(class="flex flex-wrap items-center gap-1/2") {
                 span(class="text-xs text-faint") { (said) }
                 button(r#type="button", class="btn btn-glass btn-small", disabled=move || checking() || busy(), on:click=move |_| act("/api/updates/check")) {
                     (icon("refresh", "h-4 w-4"))
-                    "Check now"
+                    (tr("Check now"))
                 }
             }
         }
@@ -397,7 +415,7 @@ pub fn updates_card(store: Store) -> View {
     let status = move || {
         let Some(u) = info.get_clone() else { return view! {} };
         if away.get() {
-            return view! { p(class="merge-note") { (icon("restart", "h-4 w-4 shrink-0")) "Restarting…" } };
+            return view! { p(class="merge-note") { (icon("restart", "h-4 w-4 shrink-0")) (tr("Restarting…")) } };
         }
         match u.state {
             UpdateState::Running { commit, step, started_at } => {
@@ -405,11 +423,16 @@ pub fn updates_card(store: Store) -> View {
                 let now = js_sys::Date::now() as i64;
                 let minutes = (now - started_at).max(0) / 60_000;
                 let what = commit.as_deref().map(short).unwrap_or_default();
-                let elapsed = if minutes > 0 { format!(" · {minutes} min") } else { String::new() };
+                // (The step is the server's, in its words.)
+                let said = if minutes > 0 {
+                    trf("{step}… {commit} · {minutes} min", &[("step", &step), ("commit", &what), ("minutes", &minutes)])
+                } else {
+                    trf("{step}… {commit}", &[("step", &step), ("commit", &what)])
+                };
                 view! {
                     p(class="merge-note") {
                         (icon("refresh", "h-4 w-4 shrink-0"))
-                        (format!("{step}… {what}{elapsed}"))
+                        (said)
                     }
                 }
             }
@@ -421,7 +444,7 @@ pub fn updates_card(store: Store) -> View {
                     view! { pre(class="max-h-60 overflow-auto whitespace-pre-wrap break-words rounded border border-border bg-surface p-1/2 font-mono text-xs text-muted") { (log) } }
                 };
                 view! {
-                    p(class="merge-note conflict") { (icon("danger-triangle", "h-4 w-4 shrink-0")) (format!("{what} failed: {problem}.")) }
+                    p(class="merge-note conflict") { (icon("danger-triangle", "h-4 w-4 shrink-0")) (trf("{commit} failed: {problem}.", &[("commit", &what), ("problem", &problem)])) }
                     (log)
                 }
             }
@@ -440,8 +463,8 @@ pub fn updates_card(store: Store) -> View {
     let cannot_roll_back = move || busy() || info.with(|i| i.as_ref().is_none_or(|i| !i.can_roll_back));
     let back_to = move || {
         info.with(|i| match i.as_ref().and_then(|i| i.previous.as_deref()) {
-            Some(previous) => format!("Roll back to {}", short(previous)),
-            None => "Roll back".to_owned(),
+            Some(previous) => trf("Roll back to {commit}", &[("commit", &short(previous))]),
+            None => tr("Roll back").to_owned(),
         })
     };
     let actions = move || {
@@ -457,7 +480,7 @@ pub fn updates_card(store: Store) -> View {
             div(class="flex flex-wrap items-center gap-1/2") {
                 button(r#type="button", class="btn btn-primary", disabled=move || busy() || !can_update(), on:click=move |_| act("/api/updates")) {
                     (icon("download-minimalistic", "h-[18px] w-[18px]"))
-                    "Update"
+                    (tr("Update"))
                 }
                 button(r#type="button", class="btn btn-glass", disabled=cannot_roll_back, on:click=move |_| act("/api/updates/rollback")) {
                     (icon("undo-left", "h-[18px] w-[18px]"))
@@ -465,7 +488,7 @@ pub fn updates_card(store: Store) -> View {
                 }
             }
             (problem)
-            p(class="hint") { "Updating builds the new version on the server, backs up the database, then restarts Polybius into it: everyone is disconnected for a few seconds. Rolling back puts the version before back the same way." }
+            p(class="hint") { (tr("Updating builds the new version on the server, backs up the database, then restarts Polybius into it: everyone is disconnected for a few seconds. Rolling back puts the version before back the same way.")) }
         }
     };
 
@@ -496,25 +519,25 @@ pub fn updates_card(store: Store) -> View {
         view! {
             form(class="space-y-1/2", on:submit=save_source) {
                 label(class="block") {
-                    span(class="label") { "Source" }
+                    span(class="label") { (tr("Source")) }
                     div(class="flex items-center gap-1") {
-                        input(class="field font-mono text-sm", placeholder="https://github.com/KosekaLabs/polybius", aria-label="The source", "spellcheck"="false", autocapitalize="off", autocomplete="off", bind:value=source_text)
+                        input(class="field font-mono text-sm", placeholder="https://github.com/KosekaLabs/polybius", aria-label=tr("The source"), "spellcheck"="false", autocapitalize="off", autocomplete="off", bind:value=source_text)
                         (if source_changed() {
-                            view! { button(r#type="submit", class="btn btn-primary h-11 shrink-0") { "Save" } }
+                            view! { button(r#type="submit", class="btn btn-primary h-11 shrink-0") { (tr("Save")) } }
                         } else {
                             view! {}
                         })
                     }
                 }
-                p(class="hint") { "Any git address (https or ssh) or a folder on the server. Leave it empty for the project's own repository." }
+                p(class="hint") { (tr("Any git address (https or ssh) or a folder on the server. Leave it empty for the project's own repository.")) }
             }
         }
     } else {
         view! {
             div {
-                span(class="label") { "Source" }
+                span(class="label") { (tr("Source")) }
                 p(class="break-all pl-1/3 font-mono text-sm") { (source_saved.get_clone()) }
-                p(class="hint") { "Only an admin changes where Polybius updates from." }
+                p(class="hint") { (tr("Only an admin changes where Polybius updates from.")) }
             }
         }
     };
@@ -522,7 +545,7 @@ pub fn updates_card(store: Store) -> View {
     let followable = create_selector(move || info.with(|i| i.as_ref().map(|i| (i.follows.clone(), i.choices.clone()))));
     let follows = move || {
         let Some((current, names)) = followable.get_clone() else { return view! {} };
-        let look = Look { name: "What Polybius follows", icon: Some("git-branch"), placeholder: "Choose", class: "" };
+        let look = Look { name: tr("What Polybius follows"), icon: Some("git-branch"), placeholder: tr("Choose"), class: "" };
         let picked = menu(
             follow_choices(&names),
             move || Some(current.clone()),
@@ -531,9 +554,9 @@ pub fn updates_card(store: Store) -> View {
         );
         view! {
             div {
-                span(class="label") { "Follows" }
+                span(class="label") { (tr("Follows")) }
                 (picked)
-                p(class="hint") { "A version branch brings fixes and features, never a breaking change. dev is for those who develop Polybius: each new commit is an update. A tag stays on one version." }
+                p(class="hint") { (tr("A version branch brings fixes and features, never a breaking change. dev is for those who develop Polybius: each new commit is an update. A tag stays on one version.")) }
             }
         }
     };
@@ -556,9 +579,9 @@ pub fn updates_card(store: Store) -> View {
         {
             list.push((id, name));
         }
-        let mut choices = vec![Choice::new(None, "Nowhere")];
+        let mut choices = vec![Choice::new(None, tr("Nowhere"))];
         choices.extend(list.into_iter().map(|(id, name)| Choice::new(Some(id), name).with_icon("hashtag")));
-        let look = Look { name: "Where updates are announced", icon: Some("bell"), placeholder: "Nowhere", class: "" };
+        let look = Look { name: tr("Where updates are announced"), icon: Some("bell"), placeholder: tr("Nowhere"), class: "" };
         let picked = menu(
             choices,
             move || Some(current),
@@ -570,9 +593,9 @@ pub fn updates_card(store: Store) -> View {
         );
         view! {
             div {
-                span(class="label") { "Announce updates in" }
+                span(class="label") { (tr("Announce updates in")) }
                 (picked)
-                p(class="hint") { "One message there says how each update goes, changed as it goes. It always shows here too." }
+                p(class="hint") { (tr("One message there says how each update goes, changed as it goes. It always shows here too.")) }
             }
         }
     };
@@ -597,7 +620,7 @@ pub fn updates_card(store: Store) -> View {
         }
         (grants)
     };
-    card("Updates", "", view! { div(class="space-y-2") { (content) } })
+    card(tr("Updates"), "", view! { div(class="space-y-2") { (content) } })
 }
 
 #[cfg(test)]
