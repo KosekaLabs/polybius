@@ -51,7 +51,7 @@ fn known_bio_problem(problem: &str) -> Option<&'static str> {
 
 /// A sentence with one value shown apart (styled on its own), as `tr` gives it: the words before the value and after
 /// it. `words` holds `{name}` once.
-fn around(words: &'static str, name: &str) -> (&'static str, &'static str) {
+pub(crate) fn around(words: &'static str, name: &str) -> (&'static str, &'static str) {
     let mark = format!("{{{name}}}");
     match words.find(&mark) {
         Some(at) => (&words[..at], &words[at + mark.len()..]),

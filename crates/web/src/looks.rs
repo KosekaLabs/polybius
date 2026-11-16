@@ -7,36 +7,36 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     api,
+    i18n::{tr, trf},
     store::Store,
     time,
     ui::{channel_face, icon},
 };
 
-/// The intervals offered, in minutes, with their words. Any other number of minutes is typed.
-const CHOICES: [(i64, &str); 7] =
-    [(15, "15 min"), (30, "30 min"), (60, "1 h"), (120, "2 h"), (360, "6 h"), (720, "12 h"), (1440, "24 h")];
+/// The intervals offered, in minutes (said by `interval`). Any other number of minutes is typed.
+const CHOICES: [i64; 7] = [15, 30, 60, 120, 360, 720, 1440];
 /// The interval a channel just added starts at.
 const FIRST_INTERVAL: i64 = 60;
 
 /// An interval, shortly: `45 min`, `1 h`, `1 h 30 min`.
 pub fn interval(minutes: i64) -> String {
     match (minutes / 60, minutes % 60) {
-        (0, m) => format!("{m} min"),
-        (h, 0) => format!("{h} h"),
-        (h, m) => format!("{h} h {m} min"),
+        (0, m) => trf("{minutes} min", &[("minutes", &m)]),
+        (h, 0) => trf("{hours} h", &[("hours", &h)]),
+        (h, m) => trf("{hours} h {minutes} min", &[("hours", &h), ("minutes", &m)]),
     }
 }
 
 /// When a look last started, in words.
 fn last_words(last: Option<i64>) -> String {
     match last {
-        None => crate::i18n::tr("No look yet").to_owned(),
+        None => tr("No look yet").to_owned(),
         Some(at) => {
             let clock = time::clock(at);
             match time::day_of(at) {
-                time::Day::Today => crate::i18n::trf("Last look at {time}", &[("time", &clock)]),
-                time::Day::Yesterday => crate::i18n::trf("Last look yesterday at {time}", &[("time", &clock)]),
-                time::Day::On(day) => crate::i18n::trf("Last look on {day} at {time}", &[("day", &day), ("time", &clock)]),
+                time::Day::Today => trf("Last look at {time}", &[("time", &clock)]),
+                time::Day::Yesterday => trf("Last look yesterday at {time}", &[("time", &clock)]),
+                time::Day::On(day) => trf("Last look on {day} at {time}", &[("day", &day), ("time", &clock)]),
             }
         }
     }
@@ -79,12 +79,12 @@ pub fn section(store: Store, agent: Id) -> View {
             save(changed);
         }
     };
-    let switch = crate::ui::switch(move || on.get(), set_on, "Looks in on its own");
+    let switch = crate::ui::switch(move || on.get(), set_on, tr("Looks in on its own"));
     let looks = create_selector(move || plan.with(|p| p.as_ref().map(|p| p.looks.clone()).unwrap_or_default()));
     let rows = move || {
         let list = looks.get_clone();
         if list.is_empty() {
-            return view! { p(class="hint mt-0") { "It looks in on no channel yet." } };
+            return view! { p(class="hint mt-0") { (tr("It looks in on no channel yet.")) } };
         }
         let rows = list.into_iter().map(|look| look_row(store, plan, look, save)).collect::<Vec<_>>();
         view! { ul(class="space-y-1") { (rows) } }
@@ -113,7 +113,7 @@ pub fn section(store: Store, agent: Id) -> View {
         let chips = list
             .into_iter()
             .map(|(id, name, picture, icon_name)| {
-                let label = format!("Look in on {name} too");
+                let label = trf("Look in on {name} too", &[("name", &name)]);
                 let face = channel_face(id, picture, icon_name, "h-3.5 w-3.5", "h-2.5 w-2.5");
                 view! {
                     li {
@@ -128,7 +128,7 @@ pub fn section(store: Store, agent: Id) -> View {
             .collect::<Vec<_>>();
         view! {
             div {
-                span(class="label") { "Add a channel" }
+                span(class="label") { (tr("Add a channel")) }
                 ul(class="flex flex-wrap gap-1/2") { (chips) }
             }
         }
@@ -138,15 +138,15 @@ pub fn section(store: Store, agent: Id) -> View {
         div(class="space-y-1") {
             div(class="setting-row text-sm") {
                 span {
-                    span(class="block") { "Looks in on its own" }
+                    span(class="block") { (tr("Looks in on its own")) }
                     span(class="block text-xs text-faint") {
-                        "In a thread of its own in each channel, with your rights. It posts only when something needs a person."
+                        (tr("In a thread of its own in each channel, with your rights. It posts only when something needs a person."))
                     }
                 }
                 (switch)
             }
             (if plan.with(Option::is_none) {
-                view! { p(class="hint mt-0") { "Loading…" } }
+                view! { p(class="hint mt-0") { (tr("Loading…")) } }
             } else if on.get() {
                 view! { (rows()) (adding()) }
             } else {
@@ -155,7 +155,7 @@ pub fn section(store: Store, agent: Id) -> View {
             (if works.get() {
                 view! {}
             } else {
-                view! { p(class="hint mt-0") { "This agent does not work here now: its looks wait until it does." } }
+                view! { p(class="hint mt-0") { (tr("This agent does not work here now: its looks wait until it does.")) } }
             })
         }
     }
@@ -170,7 +170,7 @@ fn look_row(
 ) -> View {
     let channel_id = look.channel_id;
     let channel = store.channel(channel_id);
-    let name = channel.as_ref().map_or_else(|| "A channel".to_owned(), |c| c.shown_name().to_owned());
+    let name = channel.as_ref().map_or_else(|| tr("A channel").to_owned(), |c| c.shown_name().to_owned());
     let face = channel_face(
         channel_id,
         channel.as_ref().and_then(|c| c.picture),
@@ -179,7 +179,7 @@ fn look_row(
         "h-3.5 w-3.5",
     );
     let current = look.minutes;
-    let offered = CHOICES.iter().any(|(m, _)| *m == current);
+    let offered = CHOICES.contains(&current);
     // The typed interval: open when the interval is not one offered, or when "Other" is pressed.
     let typing = create_signal(!offered);
     let typed = create_signal(current.to_string());
@@ -198,9 +198,8 @@ fn look_row(
         }
     };
     // One control: the intervals offered, then Other (the typed one, named when it is the interval).
-    let other_words = if offered { "Other".to_owned() } else { interval(current) };
-    let mut options: Vec<(Option<i64>, String)> =
-        CHOICES.iter().map(|&(minutes, words)| (Some(minutes), words.to_owned())).collect();
+    let other_words = if offered { tr("Other").to_owned() } else { interval(current) };
+    let mut options: Vec<(Option<i64>, String)> = CHOICES.iter().map(|&minutes| (Some(minutes), interval(minutes))).collect();
     options.push((None, other_words));
     let chosen = move || Some(if typing.get() { None } else { Some(current) });
     let pick = move |choice: Option<i64>| match choice {
@@ -216,13 +215,13 @@ fn look_row(
         chosen,
         pick,
         "glass-chip",
-        format!("How often it looks in on {name}"),
-        "How often it looks in",
+        trf("How often it looks in on {name}", &[("name", &name)]),
+        tr("How often it looks in"),
     );
     let problem = create_selector(move || {
         typed.with(|t| match t.trim().parse::<i64>() {
             Ok(m) if (MIN_LOOK_MINUTES..=MAX_LOOK_MINUTES).contains(&m) => None,
-            _ => Some("From 5 minutes to a week (10,080 minutes)."),
+            _ => Some(tr("From 5 minutes to a week (10,080 minutes).")),
         })
     });
     let set_typed = move |e: web_sys::SubmitEvent| {
@@ -233,7 +232,7 @@ fn look_row(
             set(minutes);
         }
     };
-    let remove_label = format!("Stop looking in on {name}");
+    let remove_label = trf("Stop looking in on {name}", &[("name", &name)]);
     let remove_title = remove_label.clone();
     view! {
         li(class="space-y-1/2") {
@@ -252,10 +251,10 @@ fn look_row(
                 view! {
                     form(class="flex items-end gap-1", on:submit=set_typed) {
                         label(class="block w-40") {
-                            span(class="label") { "Every, in minutes" }
+                            span(class="label") { (tr("Every, in minutes")) }
                             input(class="field", r#type="number", inputmode="numeric", min=MIN_LOOK_MINUTES.to_string(), max=MAX_LOOK_MINUTES.to_string(), aria-invalid=move || problem.get().is_some().to_string(), bind:value=typed)
                         }
-                        button(r#type="submit", class="btn btn-primary h-11", disabled=move || problem.get().is_some()) { "Set" }
+                        button(r#type="submit", class="btn btn-primary h-11", disabled=move || problem.get().is_some()) { (tr("Set")) }
                     }
                     (match problem.get() {
                         Some(problem) => view! { p(class="hint text-record", aria-live="polite") { (problem) } },
