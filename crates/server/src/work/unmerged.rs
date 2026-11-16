@@ -1,7 +1,8 @@
 //! The agent's work left on branches of their own, not on their channel's main branch: commits that clashed with what
-//! the main branch got meanwhile, work stopped or cut short by a restart, work kept from an earlier request. Each such
-//! branch is kept in the database until its commits reach the main branch (or the branch is gone), and the agent is
-//! told of the ones it may merge as each of its turns begins, so none is forgotten.
+//! the main branch got meanwhile, work stopped or cut short by a restart, work kept from an earlier request, commits
+//! held for their authorship (see `authorship`). Each such branch is kept in the database until its commits reach the
+//! main branch (or the branch is gone), and the agent is told of the ones it may merge as each of its turns begins, so
+//! none is forgotten; those held for their authorship it is told to leave, for the admin decides them.
 
 use std::collections::{HashMap, hash_map::Entry};
 
@@ -17,9 +18,11 @@ const TOLD_AT_MOST: usize = 20;
 pub(crate) struct Unmerged {
     pub channel: Id,
     pub branch: String,
-    /// Why it is there: `clashing`, `stopped`, `kept` or `rewritten`.
+    /// Why it is there: `clashing`, `stopped`, `kept` or `rewritten`; `authorship` (held for whom its commits are
+    /// attributed to, until the admin decides), `authorship-denied` (the admin denied them), or `approved` (held only
+    /// for commits another card held, which the admin approved since).
     pub why: String,
-    /// The files that clashed, if it clashed.
+    /// The files that clashed, if it clashed; the commits held, if they were held for their authorship.
     pub files: Vec<String>,
     /// The place the work was asked in, if known.
     pub place: Option<Place>,
@@ -46,6 +49,31 @@ pub(crate) async fn record(state: &AppState, unmerged: &Unmerged) {
         .await;
     if let Err(e) = kept {
         tracing::error!("Could not keep the agent's branch {} of channel {}: {e}", unmerged.branch, unmerged.channel);
+    }
+}
+
+/// The branches of a channel that hold the agent's commits for their authorship (waiting for the admin, or denied).
+pub(crate) async fn held(state: &AppState, channel: Id) -> Vec<Unmerged> {
+    let held = [super::authorship::HELD, super::authorship::DENIED];
+    kept(state, Some(channel)).await.into_iter().filter(|u| held.contains(&u.why.as_str())).collect()
+}
+
+/// Says why a kept branch is there from now on.
+pub(crate) async fn set_why(state: &AppState, channel: Id, branch: &str, why: &str) {
+    let conn = state.db.conn().await;
+    let set =
+        conn.execute("UPDATE agent_branches SET why = ?1 WHERE channel_id = ?2 AND branch = ?3", (why, channel, branch)).await;
+    if let Err(e) = set {
+        tracing::error!("Could not change why the agent's branch {branch} of channel {channel} is kept: {e}");
+    }
+}
+
+/// Forgets a kept branch (its commits have another home now).
+pub(crate) async fn forget(state: &AppState, channel: Id, branch: &str) {
+    let conn = state.db.conn().await;
+    let forgot = conn.execute("DELETE FROM agent_branches WHERE channel_id = ?1 AND branch = ?2", (channel, branch)).await;
+    if let Err(e) = forgot {
+        tracing::error!("Could not forget the agent's branch {branch} of channel {channel}: {e}");
     }
 }
 
@@ -152,38 +180,60 @@ pub(crate) async fn told(state: &AppState, asker: &User, place: Place) -> Option
         return None;
     }
     let channels = crate::chat::all_channels(&state.db).await.ok()?;
-    let mut lines = Vec::new();
+    let (mut lines, mut held) = (Vec::new(), Vec::new());
     for (unmerged, main) in &left {
         let Some(channel) = channels.iter().find(|c| c.id == unmerged.channel) else { continue };
         if !asker.is_admin && !channel.members.contains(&asker.id) {
             continue;
         }
+        let here = if unmerged.place == Some(place) { "; from this conversation" } else { "" };
+        let repo = state.git.path_of(unmerged.channel);
+        let line = |why: String| format!("- #{}: {} in {} ({why}{here})", channel.name, unmerged.branch, repo.display());
         let why = match unmerged.why.as_str() {
             "clashing" if unmerged.files.is_empty() => format!("it clashed with {main}"),
             "clashing" => format!("it clashed with {main} in {}", unmerged.files.join(", ")),
             "stopped" => "unfinished: stopped, failed or cut short by a restart".to_owned(),
             "kept" => "unfinished, from an earlier request".to_owned(),
             "rewritten" => format!("it does not build on {main}"),
+            "approved" => "held for the authorship of commits the admin approved since".to_owned(),
+            super::authorship::HELD => {
+                held.push(line("waiting for the admin's decision".to_owned()));
+                continue;
+            }
+            super::authorship::DENIED => {
+                held.push(line("the admin denied them".to_owned()));
+                continue;
+            }
             other => other.to_owned(),
         };
-        let here = if unmerged.place == Some(place) { "; from this conversation" } else { "" };
-        let repo = state.git.path_of(unmerged.channel);
-        lines.push(format!("- #{}: {} in {} ({why}{here})", channel.name, unmerged.branch, repo.display()));
+        lines.push(line(why));
     }
-    if lines.is_empty() {
-        return None;
-    }
-    let more = lines.len().saturating_sub(TOLD_AT_MOST);
-    lines.truncate(TOLD_AT_MOST);
-    if more > 0 {
-        lines.push(format!("- and {more} more"));
-    }
-    Some(format!(
-        "Some of your earlier work is not on the main branch yet, but on branches of its own in the channels' \
-         repositories:\n{}\nMerge each into the main branch in its copy, in this turn: `git fetch <repository> <branch>`, \
-         then `git merge FETCH_HEAD`, resolving what clashes, and commit. Finish an unfinished one first, or ask whoever \
-         asked for it. If one should not go in, say so, and record it with `git merge -s ours FETCH_HEAD`. A branch is \
-         no longer listed once its commits are on the main branch.",
+    let listed = |mut lines: Vec<String>| {
+        let more = lines.len().saturating_sub(TOLD_AT_MOST);
+        lines.truncate(TOLD_AT_MOST);
+        if more > 0 {
+            lines.push(format!("- and {more} more"));
+        }
         lines.join("\n")
-    ))
+    };
+    let mut told = Vec::new();
+    if !lines.is_empty() {
+        told.push(format!(
+            "Some of your earlier work is not on the main branch yet, but on branches of its own in the channels' \
+             repositories:\n{}\nMerge each into the main branch in its copy, in this turn: `git fetch <repository> \
+             <branch>`, then `git merge FETCH_HEAD`, resolving what clashes, and commit. Finish an unfinished one first, \
+             or ask whoever asked for it. If one should not go in, say so, and record it with `git merge -s ours \
+             FETCH_HEAD`. A branch is no longer listed once its commits are on the main branch.",
+            listed(lines)
+        ));
+    }
+    if !held.is_empty() {
+        told.push(format!(
+            "These branches hold commits of yours attributed to someone else than whom you worked for (or you), so they \
+             wait for the admin, who alone decides whether they come in:\n{}\nLeave them: never merge them yourself; if \
+             their changes are still wanted, ask whoever asked for them.",
+            listed(held)
+        ));
+    }
+    (!told.is_empty()).then(|| told.join("\n\n"))
 }

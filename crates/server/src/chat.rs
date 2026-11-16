@@ -31,7 +31,7 @@ const MESSAGE_COLUMNS: &str = "m.id, m.channel_id, m.author_id, m.thread_root, m
      (SELECT COUNT(*) FROM messages r WHERE r.thread_root = m.id), m.push";
 
 /// What the `push` column of a notice of Polybius's own holds (see `post_notice`), instead of a push.
-const BY_POLYBIUS: &str = r#"{"by":"polybius"}"#;
+pub(crate) const BY_POLYBIUS: &str = r#"{"by":"polybius"}"#;
 
 fn message_from(row: &turso::Row) -> turso::Result<Message> {
     let record = row.get::<Option<String>>(8)?;

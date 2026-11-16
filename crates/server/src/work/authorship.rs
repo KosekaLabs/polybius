@@ -1,0 +1,619 @@
+//! The authorship guard: the agent never attributes commits to someone on its own. Polybius names, in each copy it may
+//! change, who the work there is for, as git's author of what is committed there (the agent the committer, see
+//! `sign`), but the agent could still commit as anyone (`--author`, a history rewritten in its copy). So as its work
+//! comes in, every commit that would be new to the channel's repository (on none of its branches yet, but those that
+//! hold commits for this very reason) is checked: its author must be the person who asked for that work, by either of
+//! their addresses (their username at the server's host, or GitHub's for them if they linked their account), or the
+//! agent itself, for what it did on its own initiative; and its committer must be the agent. A scheduled look, which no
+//! one asked for, may only author as the agent.
+//!
+//! Anything else does not land, wherever it was going: the commits go onto a branch of their own
+//! (`claude/authorship-…`), kept in the list of the agent's unmerged branches, said where the work was asked and in the
+//! channel, but not told as pushed (a commit's notice would show it as from whom it names). Polybius puts them to the
+//! admin on a card of its own (see `approvals::hold_commits`), which names the commits (short hash, subject, author) and
+//! who asked. Only the admin decides, whatever the agent's permission mode, and the card waits until the admin does.
+//! Approved, they come in as they would have (onto the main branch, merged with it if it moved, or a branch of their own
+//! if they clash or were unfinished); denied, they stay on their branch, flagged, and the agent is told to leave them.
+//! Commits held again while a card holds them already, or after the admin denied them (the agent built on them, or
+//! merged their branch in its copy), go onto a branch of their own without another card.
+//!
+//! The guard is for the agent's work only: people's pushes, imports, merges from the web and pull requests keep their
+//! own rules (people push their own commits).
+
+use std::{collections::HashSet, path::Path as FsPath};
+
+use polybius_protocol::{HeldCommit, HeldCommits, Id, User};
+use serde::{Deserialize, Serialize};
+
+use super::{Copy, Landed, Landing, SOMEONE_EARLIER, land_checked, side_branch, unmerged};
+use crate::{
+    AppState,
+    repos::{Identity, Refs, is_object_id},
+};
+
+/// Why a branch holds the agent's commits for their authorship (see `unmerged`): waiting for the admin, or denied.
+pub(crate) const HELD: &str = "authorship";
+pub(crate) const DENIED: &str = "authorship-denied";
+/// A branch held only for commits another card held, which the admin approved since: the agent merges it as any other.
+const RELEASED: &str = "approved";
+
+/// How the commits are read: id, author, committer, subject, one record each.
+const FORMAT: &str = "--format=%H%x00%an%x00%ae%x00%cn%x00%ce%x00%s%x1e";
+/// The most git may say of the new commits, in bytes (more and the work does not come in).
+const MAX_LOG: usize = 16 << 20;
+/// How many held commits a card's text names (the others are counted).
+const SHOWN: usize = 20;
+/// The longest subject kept, in characters.
+const SUBJECT: usize = 200;
+
+/// Someone a commit may name: the names that are theirs (as git writes them), and their addresses.
+#[derive(Clone, Debug)]
+pub(crate) struct Person {
+    names: Vec<String>,
+    addresses: Vec<String>,
+}
+
+impl Person {
+    /// A party of the workspace, as their commits name them: their name (or username), and their username at the
+    /// server's host or GitHub's address for them, if they linked their account (see `Identity::of`).
+    pub(crate) fn of(user: &User, public_origin: &str) -> Self {
+        let named = Identity::of(user, public_origin);
+        let own = Identity::of(&User { github_login: None, github_id: None, ..user.clone() }, public_origin);
+        let mut names = vec![bare(&named.name).to_owned(), bare(&user.username).to_owned()];
+        names.dedup();
+        let mut addresses = vec![bare(&named.address).to_ascii_lowercase(), bare(&own.address).to_ascii_lowercase()];
+        addresses.dedup();
+        Person { names, addresses }
+    }
+
+    /// Whether `name` and `address` (as a commit gives them) are this person's.
+    fn is(&self, name: &str, address: &str) -> bool {
+        self.names.iter().any(|n| n == bare(name)) && self.addresses.iter().any(|a| a.eq_ignore_ascii_case(bare(address)))
+    }
+}
+
+/// A name or an address as git keeps it: without what it drops at either end (spaces and `.,:;<>"\'`).
+fn bare(text: &str) -> &str {
+    text.trim_matches(|c: char| c <= ' ' || ".,:;<>\"\\'".contains(c))
+}
+
+/// A commit as the guard reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Commit {
+    id: String,
+    author: (String, String),
+    committer: (String, String),
+    subject: String,
+}
+
+/// Reads git's list of commits (see `FORMAT`). Anything it cannot read is an error: no commit goes unchecked.
+fn parse(text: &str) -> Result<Vec<Commit>, String> {
+    let mut commits = Vec::new();
+    for record in text.split('\x1e') {
+        let record = record.trim_start_matches(['\n', '\r']);
+        if record.trim().is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = record.splitn(6, '\0').collect();
+        let &[id, author_name, author_address, committer_name, committer_address, subject] = fields.as_slice() else {
+            return Err("git's list of the new commits could not be read".into());
+        };
+        if !is_object_id(id) {
+            return Err("git's list of the new commits could not be read".into());
+        }
+        commits.push(Commit {
+            id: id.to_owned(),
+            author: (author_name.to_owned(), author_address.to_owned()),
+            committer: (committer_name.to_owned(), committer_address.to_owned()),
+            subject: subject.trim_end().to_owned(),
+        });
+    }
+    Ok(commits)
+}
+
+/// What a revision list leaves out to keep only what is new to a repository: every branch's commit (`refs`), but those
+/// holding commits for their authorship (`held`).
+fn known(refs: &Refs, held: &HashSet<String>) -> String {
+    refs.iter()
+        .filter(|(name, _)| name.strip_prefix("refs/heads/").is_some_and(|branch| !held.contains(branch)))
+        .map(|(_, (_, commit))| format!("^{commit}\n"))
+        .collect()
+}
+
+/// The commits of `tip` that bringing it into the repository would add: those on none of its branches, but the
+/// branches holding commits for their authorship (`held`), newest first.
+async fn new_commits(state: &AppState, repo: &FsPath, tip: &str, held: &HashSet<String>) -> Result<Vec<Commit>, String> {
+    let refs = state.git.refs(repo).await.map_err(|e| e.to_string())?;
+    let revs = format!("{tip}\n{}", known(&refs, held));
+    let ran =
+        state.git.run(repo, &["log", "--stdin", FORMAT], Some(revs.into_bytes()), MAX_LOG).await.map_err(|e| e.to_string())?;
+    if !ran.ok {
+        return Err(format!("git log failed: {}", ran.stderr.trim()));
+    }
+    if ran.truncated {
+        return Err("there are too many new commits to check who they are by".into());
+    }
+    parse(&ran.text())
+}
+
+/// Which of the commits `ids` none of the repository's branches holds, but those holding commits for their authorship
+/// (`held`).
+async fn unknown(state: &AppState, repo: &FsPath, ids: &[String], held: &HashSet<String>) -> Result<Vec<String>, String> {
+    let refs = state.git.refs(repo).await.map_err(|e| e.to_string())?;
+    let mut revs: String = ids.iter().filter(|id| is_object_id(id)).map(|id| format!("{id}\n")).collect();
+    if revs.is_empty() {
+        return Ok(Vec::new());
+    }
+    revs.push_str(&known(&refs, held));
+    let ran =
+        state.git.run(repo, &["rev-list", "--stdin"], Some(revs.into_bytes()), MAX_LOG).await.map_err(|e| e.to_string())?;
+    if !ran.ok || ran.truncated {
+        return Err(format!("git rev-list failed: {}", ran.stderr.trim()));
+    }
+    let listed: HashSet<String> = ran.text().lines().map(str::to_owned).collect();
+    Ok(ids.iter().filter(|id| listed.contains(*id)).cloned().collect())
+}
+
+/// Someone as a card names them: `Name (address)`.
+fn written((name, address): &(String, String)) -> String {
+    format!("{name} ({address})")
+}
+
+/// What a check found: the commits attributed to someone they may not be, to whom (each `Name (address)`, in order),
+/// and how many other new commits come with them.
+#[derive(Debug, Default)]
+pub(super) struct Hold {
+    commits: Vec<HeldCommit>,
+    attributed_to: Vec<String>,
+    others: usize,
+}
+
+/// Checks whom the commits that bringing `tip` in from `copy` would add are attributed to (`me`: the agent): their
+/// author must be whom the work was for, or the agent, and their committer the agent. What was found, if anything is
+/// attributed otherwise.
+pub(super) async fn check(state: &AppState, repo: &FsPath, copy: &Copy, me: &User, tip: &str) -> Result<Option<Hold>, String> {
+    let held: HashSet<String> = unmerged::held(state, copy.channel.id).await.into_iter().map(|u| u.branch).collect();
+    let commits = new_commits(state, repo, tip, &held).await?;
+    let agent = Person::of(me, &state.public_origin);
+    let asked_for = copy.asked_for.as_ref().map(|u| Person::of(u, &state.public_origin));
+    let mut hold = Hold::default();
+    for commit in commits {
+        let (name, address) = &commit.author;
+        let author_fits = agent.is(name, address) || asked_for.as_ref().is_some_and(|p| p.is(name, address));
+        let committer_fits = agent.is(&commit.committer.0, &commit.committer.1);
+        if author_fits && committer_fits {
+            hold.others += 1;
+            continue;
+        }
+        let (author, committer) = (written(&commit.author), written(&commit.committer));
+        for (fits, who) in [(author_fits, &author), (committer_fits, &committer)] {
+            if !fits && !hold.attributed_to.contains(who) {
+                hold.attributed_to.push(who.clone());
+            }
+        }
+        let subject: String = commit.subject.chars().take(SUBJECT).collect();
+        hold.commits.push(HeldCommit { id: commit.id, subject, author, committer: (!committer_fits).then_some(committer) });
+    }
+    Ok((!hold.commits.is_empty()).then_some(hold))
+}
+
+/// Commits held for their authorship, as their card keeps them: what it shows, and what bringing them in needs (the
+/// branch they wait on and its commit, where the work started, where it was going, for whom and by which agent, and
+/// where it was asked).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Held {
+    pub channel: Id,
+    pub channel_name: String,
+    pub branch: String,
+    pub tip: String,
+    pub base: String,
+    /// Where they were going: `main`, or the reason of a branch of their own (`stopped`, `kept`).
+    pub landing: String,
+    /// Who asked, as the merge's message and the notices say it.
+    pub asked_by: String,
+    /// Who asked, as the card names them (none: the agent did it on its own, a scheduled look say).
+    pub asked: Option<String>,
+    /// Whose name, besides the agent's, their commits could carry: the person the work was for.
+    pub author: Option<Id>,
+    pub agent: Id,
+    pub place: Option<(Id, Option<Id>)>,
+    pub attributed_to: Vec<String>,
+    /// The commits attributed to someone they may not be, every one (full ids).
+    pub commits: Vec<HeldCommit>,
+    /// How many other commits of the same work wait with them.
+    pub others: usize,
+    /// Once approved, where they went.
+    #[serde(default)]
+    pub outcome: Option<String>,
+}
+
+impl Held {
+    /// What their card shows.
+    pub(crate) fn shown(&self) -> HeldCommits {
+        let short = |c: &HeldCommit| HeldCommit { id: c.id.chars().take(7).collect(), ..c.clone() };
+        HeldCommits {
+            channel: format!("#{}", self.channel_name),
+            branch: self.branch.clone(),
+            asked_by: self.asked.clone(),
+            attributed_to: self.attributed_to.clone(),
+            commits: self.commits.iter().take(SHOWN).map(short).collect(),
+            more: u32::try_from(self.commits.len().saturating_sub(SHOWN)).unwrap_or(u32::MAX),
+            others: u32::try_from(self.others).unwrap_or(u32::MAX),
+            outcome: self.outcome.clone(),
+        }
+    }
+
+    /// Where they were going.
+    fn landing(&self) -> Landing {
+        match self.landing.as_str() {
+            "main" => Landing::Main,
+            "kept" => Landing::Branch("kept"),
+            _ => Landing::Branch("stopped"),
+        }
+    }
+
+    /// Who asked, in words.
+    fn asked_in_words(&self) -> String {
+        self.asked.as_deref().map_or_else(|| "on its own".to_owned(), |asked| format!("asked by {asked}"))
+    }
+
+    /// What their card says (`agent`: the agent's name): that the agent made them, attributed to whom, where and for
+    /// whom, then each (the first few), and the branch they wait on. What the agent wrote in them never mentions
+    /// anyone.
+    fn text(&self, agent: &str) -> String {
+        let n = self.commits.len();
+        let them = if n == 1 { "it" } else { "them" };
+        let mut text = format!(
+            "{agent} made {} attributed to {} in #{} ({}): approve to bring {them} in, or deny.",
+            count(n),
+            names_in_words(&self.attributed_to),
+            self.channel_name,
+            self.asked_in_words()
+        );
+        for commit in self.commits.iter().take(SHOWN) {
+            let short: String = commit.id.chars().take(7).collect();
+            let committed = commit.committer.as_ref().map(|by| format!(", committed by {}", unmention(by))).unwrap_or_default();
+            text.push_str(&format!(
+                "\n- `{short}` {}, by {}{committed}",
+                unmention(&commit.subject),
+                unmention(&commit.author)
+            ));
+        }
+        if n > SHOWN {
+            text.push_str(&format!("\n- and {} more", n - SHOWN));
+        }
+        match self.others {
+            0 => {}
+            1 => text.push_str(&format!("\n1 more commit of the same work waits with {them}.")),
+            more => text.push_str(&format!("\n{more} more commits of the same work wait with {them}.")),
+        }
+        let wait = if n + self.others == 1 { "It waits" } else { "They wait" };
+        text.push_str(&format!("\n{wait} on the branch {}.", self.branch));
+        text
+    }
+}
+
+/// `1 commit`, `2 commits`.
+fn count(n: usize) -> String {
+    if n == 1 { "1 commit".to_owned() } else { format!("{n} commits") }
+}
+
+/// People, in words: `A`, `A and B`, `A, B and C`, `A, B, C and 2 more`.
+fn names_in_words(names: &[String]) -> String {
+    let names: Vec<String> = names.iter().map(|n| unmention(n)).collect();
+    match names.as_slice() {
+        [] => "someone else".to_owned(),
+        [one] => one.clone(),
+        [first @ .., last] if names.len() <= 4 => format!("{} and {last}", first.join(", ")),
+        _ => format!("{} and {} more", names[..3].join(", "), names.len() - 3),
+    }
+}
+
+/// Text written by the agent, made safe to post: an `@` that would start a mention (not inside an address) is shown as
+/// a full-width ＠.
+fn unmention(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut before: Option<char> = None;
+    for c in text.chars() {
+        let mentions = c == '@' && before.is_none_or(|b| !b.is_alphanumeric());
+        out.push(if mentions { '\u{FF20}' } else { c });
+        before = Some(c);
+    }
+    out
+}
+
+/// The cards of held commits in a channel: each one's request, state, and what it keeps.
+async fn cards(state: &AppState, channel: Id) -> Vec<(Id, String, Held)> {
+    match crate::approvals::held_commits_cards(&state.db).await {
+        Ok(cards) => cards
+            .into_iter()
+            .filter_map(|(id, decided, summary)| Some((id, decided, serde_json::from_str::<Held>(&summary).ok()?)))
+            .filter(|(_, _, held)| held.channel == channel)
+            .collect(),
+        Err(e) => {
+            tracing::error!("Could not read the cards of the agent's held commits: {e}");
+            Vec::new()
+        }
+    }
+}
+
+/// Holds the commits a check found (`hold`, in what bringing `tip` in from `copy` would add) on a branch of their own,
+/// and puts them to the admin on a card, unless a card holds them already or the admin denied them. Answers where they
+/// went, in words for the place and for the channel.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn hold(
+    state: &AppState,
+    repo: &FsPath,
+    copy: &Copy,
+    me: &User,
+    asked_by: &str,
+    identity: &Identity,
+    tip: &str,
+    landing: Landing,
+    hold: Hold,
+) -> Result<Landed, String> {
+    let cards = cards(state, copy.channel.id).await;
+    let decided = |wanted: &str| -> HashSet<String> {
+        cards.iter().filter(|(_, d, _)| d == wanted).flat_map(|(_, _, h)| h.commits.iter().map(|c| c.id.clone())).collect()
+    };
+    let (waiting, denied) = (decided("pending"), decided("denied"));
+    let ids: Vec<String> = hold.commits.iter().map(|c| c.id.clone()).collect();
+    let again = ids.iter().all(|id| waiting.contains(id) || denied.contains(id));
+    let refused = again && ids.iter().any(|id| denied.contains(id));
+    let why = if refused { DENIED } else { HELD };
+    let side = side_branch(state, repo, copy, me, identity, tip, why, ids).await?;
+    let asked = match &copy.asked_for {
+        Some(asker) => Some(asker.display_name.clone()),
+        None if asked_by == SOMEONE_EARLIER => Some(SOMEONE_EARLIER.to_owned()),
+        None => None,
+    };
+    let held = Held {
+        channel: copy.channel.id,
+        channel_name: copy.channel.name.clone(),
+        branch: side.branch.clone(),
+        tip: tip.to_owned(),
+        base: copy.base.clone(),
+        landing: match landing {
+            Landing::Main => "main".to_owned(),
+            Landing::Branch(why) => why.to_owned(),
+        },
+        asked_by: asked_by.to_owned(),
+        asked,
+        author: copy.asked_for.as_ref().map(|u| u.id),
+        agent: me.id,
+        place: copy.place,
+        attributed_to: hold.attributed_to,
+        commits: hold.commits,
+        others: hold.others,
+        outcome: None,
+    };
+    // Said where the work was asked and in the channel, in Polybius's words, of the agent in the third person.
+    let (a, main, branch) = (&me.display_name, &copy.main, &side.branch);
+    let (n, total) = (held.commits.len(), held.commits.len() + held.others);
+    let whom = names_in_words(&held.attributed_to);
+    let what = |at: String| match (held.others, n) {
+        (0, 1) => format!("1 commit {at} is attributed to {whom}"),
+        (0, _) => format!("{n} commits {at} are attributed to {whom}"),
+        _ => format!("{} {at} include {n} attributed to {whom}", count(total)),
+    };
+    let (they_are, them) = if total == 1 { ("it is", "it") } else { ("they are", "them") };
+    let then = if refused {
+        format!(", which the admin denied, so {they_are} on the branch {branch}")
+    } else if again {
+        format!(", which wait for the admin's decision already, so {they_are} on the branch {branch} too")
+    } else {
+        format!(", so {they_are} on the branch {branch} until the admin approves or denies {them}")
+    };
+    let here = what(format!("in #{}", copy.channel.name));
+    let there = what(format!("({})", held.asked_in_words()));
+    let landed = Landed {
+        said: format!("**Not on {main}:** {a}'s {here}{then}: it is not on {main}."),
+        onto_main: false,
+        notice: Some(format!("**Not on {main}:** {a}'s {there}{then}: it is not on {main}.")),
+        held: true,
+    };
+    if again {
+        return Ok(landed);
+    }
+    let summary = serde_json::to_string(&held).map_err(|e| e.to_string())?;
+    let action = format!("Bring in {} attributed to {whom}", count(n));
+    let place = card_place(state, copy, me).await;
+    match crate::approvals::hold_commits(state, &place, &action, &summary, &held.text(a)).await {
+        Ok(id) => tracing::info!("The agent's commits on {branch} wait for the admin (request {id})"),
+        Err(e) => tracing::error!("The card of the agent's held commits on {branch} could not be posted: {e}"),
+    }
+    Ok(landed)
+}
+
+/// Where a held commits' card goes: where the work was asked, else the channel itself.
+async fn card_place(state: &AppState, copy: &Copy, me: &User) -> crate::approvals::Place {
+    let asked_in = match copy.place {
+        Some((id, thread_root)) => crate::chat::channel_by_id(&state.db, id).await.ok().flatten().map(|c| (c, thread_root)),
+        None => None,
+    };
+    let (channel, thread_root) = asked_in.unwrap_or_else(|| (copy.channel.clone(), None));
+    crate::approvals::Place {
+        channel,
+        thread_root,
+        asker: copy.asked_for.clone().unwrap_or_else(|| me.clone()),
+        agent: me.clone(),
+    }
+}
+
+/// What came of approving held commits.
+pub(crate) enum Approved {
+    /// Their branch changed or is gone since (or their channel): nothing came in.
+    Outdated,
+    /// They came in: where they went, in words.
+    Landed(String),
+}
+
+/// The admin approved held commits: they come in as they would have, from where their branch is (which must not have
+/// moved), and are told in the channel as pushed. Their branch goes (they are on the main branch, or a branch of their
+/// own now); the branches held only for commits that came in so are let go.
+pub(crate) async fn approve(state: &AppState, held: &Held) -> Result<Approved, String> {
+    let said = |e: crate::error::ApiError| e.to_string();
+    let Some(channel) = crate::chat::channel_by_id(&state.db, held.channel).await.map_err(said)? else {
+        return Ok(Approved::Outdated);
+    };
+    let agent = crate::auth::user_by_id(&state.db, held.agent).await.map_err(said)?.ok_or("the agent is gone")?;
+    let author = match held.author {
+        Some(id) => crate::auth::user_by_id(&state.db, id).await.map_err(said)?,
+        None => None,
+    };
+    let repo = state.git.path_of(channel.id);
+    if !repo.is_dir() {
+        return Ok(Approved::Outdated);
+    }
+    let identity = Identity::of(&agent, &state.public_origin);
+    let lock = state.git.push_lock(channel.id);
+    let _held = lock.lock().await;
+    crate::folders::flush_drafts(state, channel.id, &repo).await.map_err(|e| e.to_string())?;
+    let refs = state.git.refs(&repo).await.map_err(|e| e.to_string())?;
+    let full = format!("refs/heads/{}", held.branch);
+    if refs.get(&full).map(|(_, commit)| commit.as_str()) != Some(held.tip.as_str()) {
+        return Ok(Approved::Outdated);
+    }
+    let head = crate::repos::self_head(&state.git, &repo).await.map_err(|e| e.to_string())?;
+    let now = refs.get(&head).map(|(_, commit)| commit.clone()).ok_or("the main branch is gone")?;
+    let main = head.strip_prefix("refs/heads/").unwrap_or(&head).to_owned();
+    // Their branch goes first, so what comes in is told as new; it comes back if they cannot come in.
+    let gone = state
+        .git
+        .run_as(&repo, &["update-ref", "-d", &full, &held.tip], None, 1024, Some(&identity))
+        .await
+        .map_err(|e| e.to_string())?;
+    if !gone.ok {
+        return Ok(Approved::Outdated);
+    }
+    let before = state.git.refs(&repo).await.map_err(|e| e.to_string())?;
+    let copy = Copy {
+        channel: channel.clone(),
+        path: repo.clone(),
+        shown: repo.clone(),
+        main: main.clone(),
+        base: held.base.clone(),
+        writable: true,
+        author: author.as_ref().map(|a| Identity::of(a, &state.public_origin)),
+        asked_for: author,
+        place: held.place,
+    };
+    let landed = if state.git.contains(&repo, &held.tip, &now).await == Some(true) {
+        let already = format!("{}'s commits were on {main} already.", agent.display_name);
+        Ok(Landed { said: already, onto_main: true, notice: None, held: false })
+    } else {
+        land_checked(state, &repo, &copy, &agent, &held.asked_by, &identity, &now, &held.tip, held.landing()).await
+    };
+    let landed = match landed {
+        Ok(landed) => landed,
+        Err(problem) => {
+            let back = state.git.run_as(&repo, &["update-ref", &full, &held.tip, ""], None, 1024, Some(&identity)).await;
+            if !back.is_ok_and(|ran| ran.ok) {
+                tracing::error!("The agent's held branch {} could not come back", held.branch);
+            }
+            return Err(problem);
+        }
+    };
+    unmerged::forget(state, channel.id, &held.branch).await;
+    // Told in the channel as the agent's push (each commit's notice as from whom it is attributed to, now approved).
+    let channel = crate::chat::add_member(state, channel.clone(), agent.id).await.unwrap_or(channel);
+    crate::announce::said_in_channel(state, &agent, channel.id, &channel.name, &repo, &before).await;
+    if let Some(notice) = &landed.notice {
+        crate::ended::notice(state, &channel, &agent, None, notice).await;
+    }
+    if landed.onto_main {
+        unmerged::sweep(state, Some(channel.id)).await;
+    }
+    release(state, &repo, channel.id).await;
+    Ok(Approved::Landed(landed.said))
+}
+
+/// After the admin approved held commits: a branch held only for commits a card held already, with no card of its own,
+/// is let go once none of its commits waits any more (each is on a branch that holds none for its authorship): the
+/// agent merges it then, as its other branches.
+async fn release(state: &AppState, repo: &FsPath, channel: Id) {
+    let carded: HashSet<String> =
+        cards(state, channel).await.into_iter().filter(|(_, d, _)| d == "pending").map(|(_, _, h)| h.branch).collect();
+    let held = unmerged::held(state, channel).await;
+    let names: HashSet<String> = held.iter().map(|u| u.branch.clone()).collect();
+    for branch in held.iter().filter(|u| u.why == HELD && !carded.contains(&u.branch)) {
+        match unknown(state, repo, &branch.files, &names).await {
+            Ok(left) if left.is_empty() => unmerged::set_why(state, channel, &branch.branch, RELEASED).await,
+            Ok(_) => {}
+            Err(problem) => tracing::warn!("Could not tell whether {} may be let go: {problem}", branch.branch),
+        }
+    }
+}
+
+/// The admin denied held commits: their branch stays, flagged, and so does any branch held only for some of them, with
+/// no card of its own.
+pub(crate) async fn deny(state: &AppState, held: &Held) {
+    unmerged::set_why(state, held.channel, &held.branch, DENIED).await;
+    let denied: HashSet<&str> = held.commits.iter().map(|c| c.id.as_str()).collect();
+    let carded: HashSet<String> = cards(state, held.channel)
+        .await
+        .into_iter()
+        .filter(|(_, d, other)| d == "pending" && other.branch != held.branch)
+        .map(|(_, _, other)| other.branch)
+        .collect();
+    for branch in unmerged::held(state, held.channel).await {
+        let along = branch.why == HELD && branch.branch != held.branch && !carded.contains(&branch.branch);
+        if along && branch.files.iter().any(|id| denied.contains(id.as_str())) {
+            unmerged::set_why(state, held.channel, &branch.branch, DENIED).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user(username: &str, name: &str, github: Option<(&str, i64)>) -> User {
+        serde_json::from_value(serde_json::json!({
+            "id": 7, "username": username, "display_name": name, "is_admin": false,
+            "github_login": github.map(|g| g.0), "github_id": github.map(|g| g.1),
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_person_is_known_by_their_name_and_either_address() {
+        let ada = Person::of(&user("ada", "Ada", Some(("adagh", 42))), "https://chat.example.com:4444");
+        assert!(ada.is("Ada", "42+adagh@users.noreply.github.com"));
+        assert!(ada.is("Ada", "ada@chat.example.com"));
+        assert!(ada.is("ada", "ADA@chat.example.com"));
+        // As git writes them: what it drops at either end is no difference.
+        assert!(ada.is(" Ada.", "<ada@chat.example.com>"));
+        // Her name with another address, or another name with hers: not her.
+        assert!(!ada.is("Ada", "ada@elsewhere.example"));
+        assert!(!ada.is("Bo", "ada@chat.example.com"));
+        // Without a GitHub account linked, only her username at the host.
+        let bo = Person::of(&user("bo", "Bo", None), "https://chat.example.com");
+        assert!(bo.is("Bo", "bo@chat.example.com"));
+        assert!(!bo.is("Bo", "42+adagh@users.noreply.github.com"));
+    }
+
+    #[test]
+    fn git_s_list_is_read_whole_or_not_at_all() {
+        let id = "a".repeat(40);
+        let text = format!("{id}\0Ada\0ada@x\0Claude\0claude@x\0fix: one\x1e\n{id}\0Bo\0bo@x\0Claude\0claude@x\0\x1e\n");
+        let commits = parse(&text).unwrap();
+        assert_eq!(commits.len(), 2);
+        assert_eq!(commits[0].author, ("Ada".to_owned(), "ada@x".to_owned()));
+        assert_eq!(commits[0].committer, ("Claude".to_owned(), "claude@x".to_owned()));
+        assert_eq!((commits[0].subject.as_str(), commits[1].subject.as_str()), ("fix: one", ""));
+        assert!(parse("").unwrap().is_empty());
+        assert!(parse(&format!("{id}\0Ada\0ada@x\x1e\n")).is_err());
+        assert!(parse("nope\0Ada\0ada@x\0Claude\0claude@x\0s\x1e").is_err());
+    }
+
+    #[test]
+    fn what_the_agent_wrote_mentions_no_one() {
+        assert_eq!(unmention("ping @ada about bo@example.com"), "ping \u{FF20}ada about bo@example.com");
+        assert_eq!(unmention("x.@ada"), "x.\u{FF20}ada");
+        assert_eq!(names_in_words(&["A".into(), "B".into()]), "A and B");
+        assert_eq!(names_in_words(&["A".into(), "B".into(), "C".into()]), "A, B and C");
+        let five: Vec<String> = ["A", "B", "C", "D", "E"].iter().map(|s| (*s).to_owned()).collect();
+        assert_eq!(names_in_words(&five), "A, B, C and 2 more");
+    }
+}
