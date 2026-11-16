@@ -621,6 +621,7 @@ pub async fn merge(
             }],
             more: 0,
             merged: Some(PullRef { id: pull.id, number: pull.number, title: pull.title.clone() }),
+            made_by: Some(me.id),
         };
         // Each author's commits in a notice of their own, as for any change.
         crate::announce::post(&state, channel.id, &me, push).await;

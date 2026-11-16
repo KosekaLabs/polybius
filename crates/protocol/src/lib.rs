@@ -904,6 +904,17 @@ pub struct Message {
     pub by_polybius: bool,
 }
 
+impl Message {
+    /// Whether the message is the person `me`'s own doing, so never new to them: what they wrote, or a change they
+    /// made themselves (pushed from their own git, merged), whoever's commits it brought. A change someone else made,
+    /// even one told as from them (the agent's commits in their name, landed by Polybius), is not, nor is a notice of
+    /// Polybius's: they did not do it then, and need to see it arrived. The server counts what is unread by the same
+    /// rule (`reads::states`).
+    pub fn is_own(&self, me: Id) -> bool {
+        !self.by_polybius && self.push.as_ref().and_then(|p| p.made_by).unwrap_or(self.author_id) == me
+    }
+}
+
 /// Something the agent asks to be allowed to do as it works (a command, a change to a file, carrying out its plan),
 /// a new version of the workspace's instructions it proposes, a read of one of the admin's terminals, or commits it
 /// made that are attributed to someone else, answered in the conversation (`POST /api/agent/requests/{id}`).
@@ -1554,6 +1565,10 @@ pub struct Push {
     /// The pull request it merged, when it is a merge made in Polybius.
     #[serde(default)]
     pub merged: Option<PullRef>,
+    /// Who made the change (pushed it, merged it, or had the agent's work landed): its record is told as from the
+    /// author of its commits, who may be someone else. None in records from before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_by: Option<Id>,
 }
 
 /// A pull request, as something else names it.

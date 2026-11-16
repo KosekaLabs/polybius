@@ -6,8 +6,10 @@
 //! conversation (`GET /api/channels/{id}/reads`).
 //!
 //! The same marks say what is unread for a person, so it is theirs and not a device's: a conversation is unread while
-//! someone else wrote there, outside threads, past their mark (`ReadState`, with the workspace and from
-//! `GET /api/reads`). The reader is among the members told of each move, on every connection they have open, so what
+//! something that is not their own doing came there, outside threads, past their mark (`ReadState`, with the workspace
+//! and from `GET /api/reads`): someone else's message, a notice of Polybius's, or a change someone else made, even one
+//! told as from them (the agent's commits in their name), by the rule of `Message::is_own`. A change they made
+//! themselves (a push from their own git, a merge) is theirs, whoever's commits it brought. The reader is among the members told of each move, on every connection they have open, so what
 //! they read on one device stops being unread on the others at once.
 
 use axum::{
@@ -178,8 +180,10 @@ async fn unread_since(db: &Db) -> i64 {
 }
 
 /// Where `user_id` stands in each conversation they are in (an archived channel aside), outside threads: their mark,
-/// and the newest message someone else wrote there that is new to them: past their mark, or with none, since they
-/// joined (and since the server keeps what is unread). A thread's replies do not count: a thread is a place of its own.
+/// and the newest message there that is not their own doing (`Message::is_own`: someone else wrote it, or made the
+/// change it records, or it is a notice of Polybius's) and is new to them: past their mark, or with none, since they
+/// joined (and since the server keeps what is unread). A thread's replies do not count: a thread is a place of its
+/// own.
 pub async fn states(db: &Db, user_id: Id) -> ApiResult<Vec<ReadState>> {
     let since = unread_since(db).await;
     let conn = db.conn().await;
@@ -187,7 +191,10 @@ pub async fn states(db: &Db, user_id: Id) -> ApiResult<Vec<ReadState>> {
         .query(
             "SELECT mb.channel_id, r.message_id,
                     (SELECT MAX(m.id) FROM messages m
-                     WHERE m.channel_id = mb.channel_id AND m.thread_root IS NULL AND m.author_id <> mb.user_id
+                     WHERE m.channel_id = mb.channel_id AND m.thread_root IS NULL
+                       AND (m.push IS ?3 OR COALESCE(
+                            json_extract(CASE WHEN json_valid(m.push) THEN m.push END, '$.made_by'), m.author_id
+                           ) <> mb.user_id)
                        AND m.id > COALESCE(r.message_id, 0)
                        AND (r.message_id IS NOT NULL OR m.created_at >= MAX(mb.joined_at, ?2)))
              FROM members mb
@@ -195,7 +202,7 @@ pub async fn states(db: &Db, user_id: Id) -> ApiResult<Vec<ReadState>> {
              LEFT JOIN reads r ON r.user_id = mb.user_id AND r.channel_id = mb.channel_id AND r.thread_root = 0
              WHERE mb.user_id = ?1 AND c.archived_at IS NULL
              ORDER BY mb.channel_id",
-            (user_id, since),
+            (user_id, since, crate::chat::BY_POLYBIUS),
         )
         .await?;
     let mut states = Vec::new();
@@ -426,6 +433,115 @@ mod tests {
         // An archived channel is no one's.
         state.db.conn().await.execute("UPDATE channels SET archived_at = 1 WHERE id = 2", ()).await.unwrap();
         assert_eq!(standing(&state, ada, 2).await, None);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// A change to #general's repository: one commit on dev, written by `author` (committed by `committer`, if
+    /// another).
+    fn change(author: &User, committer: Option<&User>) -> polybius_protocol::Push {
+        let commit = polybius_protocol::CommitSummary {
+            id: "a".repeat(40),
+            summary: "feat: the engine".into(),
+            author: author.display_name.clone(),
+            time: 0,
+            committer: committer.map(|c| c.display_name.clone()),
+            author_id: Some(author.id),
+            committer_id: committer.map(|c| c.id),
+        };
+        let update = polybius_protocol::RefUpdate {
+            name: "dev".into(),
+            tag: false,
+            before: Some("b".repeat(40)),
+            after: Some("a".repeat(40)),
+            forced: false,
+            commits: vec![commit],
+            total: 1,
+        };
+        polybius_protocol::Push { repository: "general".into(), refs: vec![update], more: 0, merged: None, made_by: None }
+    }
+
+    /// The newest message in #general.
+    async fn last_in_general(state: &AppState) -> polybius_protocol::Message {
+        crate::chat::recent_messages(&state.db, 1, 1).await.unwrap().remove(0)
+    }
+
+    /// Reads #general to its newest message, as `who`, and checks nothing is new to them there then.
+    async fn catch_up(state: &AppState, who: &User) {
+        let newest = last_in_general(state).await.id;
+        post(state, who, MarkRead { thread_root: None, message_id: newest }).await.unwrap();
+        assert_eq!(standing(state, who, 1).await, Some((Some(newest), None)));
+    }
+
+    /// The newest message in #general new to `who` by `Message::is_own` (the page's rule): the server's must agree.
+    async fn new_by_the_page_s_rule(state: &AppState, who: &User) -> Option<Id> {
+        let (read, _) = standing(state, who, 1).await.unwrap();
+        let messages = crate::chat::recent_messages(&state.db, 1, 100).await.unwrap();
+        messages.iter().filter(|m| m.thread_root.is_none() && m.id > read.unwrap_or(0) && !m.is_own(who.id)).map(|m| m.id).max()
+    }
+
+    #[tokio::test]
+    async fn what_the_agent_landed_for_someone_is_unread_for_them_too() {
+        let (state, data, users) = workspace("landed").await;
+        let (ada, bo, claude) = (&users[0], &users[1], &users[3]);
+        for who in [ada, bo] {
+            catch_up(&state, who).await;
+        }
+
+        // The agent's commits in Ada's name, landed by Polybius: told as from her, as before, and new to her as to Bo.
+        crate::announce::post(&state, 1, claude, change(ada, Some(claude))).await;
+        let record = last_in_general(&state).await;
+        assert_eq!((record.author_id, record.push.as_ref().and_then(|p| p.made_by)), (ada.id, Some(claude.id)));
+        assert!(record.body.ends_with("feat: the engine (Ada, with Claude)"), "{}", record.body);
+        for who in [ada, bo] {
+            assert_eq!(standing(&state, who, 1).await, Some((Some(3), Some(record.id))));
+            assert_eq!(new_by_the_page_s_rule(&state, who).await, Some(record.id));
+            catch_up(&state, who).await;
+        }
+
+        // What Ada pushed herself, from her own git: never new to her; new to Bo.
+        crate::announce::post(&state, 1, ada, change(ada, None)).await;
+        let own = last_in_general(&state).await;
+        assert_eq!((own.author_id, own.push.as_ref().and_then(|p| p.made_by)), (ada.id, Some(ada.id)));
+        assert_eq!(standing(&state, ada, 1).await, Some((Some(record.id), None)));
+        assert_eq!(new_by_the_page_s_rule(&state, ada).await, None);
+        assert_eq!(standing(&state, bo, 1).await, Some((Some(record.id), Some(own.id))));
+        catch_up(&state, bo).await;
+
+        // Bo's commits merged by Ada: new to Bo, who did not land them; not to Ada, who did.
+        crate::announce::post(&state, 1, ada, change(bo, None)).await;
+        let merged = last_in_general(&state).await;
+        assert_eq!(merged.author_id, bo.id);
+        assert_eq!(standing(&state, bo, 1).await, Some((Some(own.id), Some(merged.id))));
+        assert_eq!(standing(&state, ada, 1).await, Some((Some(record.id), None)));
+        catch_up(&state, bo).await;
+
+        // A record from before who made the change was kept counts as its author's own, as it did.
+        let mut old = change(ada, Some(claude));
+        old.made_by = None;
+        let id =
+            crate::chat::insert_record(&state.db, 1, ada.id, "Pushed 1 commit to dev in general.", Some(&old)).await.unwrap();
+        assert_eq!(standing(&state, ada, 1).await, Some((Some(record.id), None)));
+        assert_eq!(standing(&state, bo, 1).await, Some((Some(merged.id), Some(id))));
+        catch_up(&state, bo).await;
+
+        // A notice of Polybius's (about the agent, so told as from it): new to every person in the conversation.
+        let notice = crate::chat::post_notice(&state, 1, claude, None, "Claude's 1 commit went onto dev.").await.unwrap();
+        assert!(notice.by_polybius);
+        for who in [ada, bo] {
+            assert_eq!(standing(&state, who, 1).await.and_then(|(_, newest)| newest), Some(notice.id));
+            assert_eq!(new_by_the_page_s_rule(&state, who).await, Some(notice.id));
+        }
+        // Even one about a person, told as from them.
+        let about_ada = crate::chat::post_notice(&state, 1, ada, None, "Ada's update is done.").await.unwrap();
+        assert_eq!(standing(&state, ada, 1).await.and_then(|(_, newest)| newest), Some(about_ada.id));
+        // A record that cannot be read as one counts as its author's, and spoils nothing else.
+        let conn = state.db.conn().await;
+        conn.execute("INSERT INTO messages (channel_id, author_id, body, created_at, push) VALUES (1, 1, '?', 0, '{oops')", ())
+            .await
+            .unwrap();
+        drop(conn);
+        assert_eq!(standing(&state, ada, 1).await.and_then(|(_, newest)| newest), Some(about_ada.id));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
