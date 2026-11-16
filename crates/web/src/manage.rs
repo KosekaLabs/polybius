@@ -457,20 +457,6 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
         },
         None => view! {},
     };
-    let wake = right(
-        tr("Tell it when someone comes back online"),
-        tr(
-            "After 10 minutes or more offline, once an hour at most for each person. It is told in its direct conversation with them, for it alone, and answers there only if it has something for them.",
-        ),
-        crate::wake::wake_switch(store, id),
-    );
-    let downloads = right(
-        tr("Tell it when someone downloads what it sent"),
-        tr(
-            "Once per person and file, at their first download. It is told where it sent the file, for it alone, and answers there only if it has something to say.",
-        ),
-        crate::wake::downloads_switch(store, id),
-    );
     let looks = crate::looks::section(store, id);
     let archived = crate::archived_reading::section(store, id);
     let folders = if may_give_server {
@@ -544,7 +530,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
             }
             div {
                 span(class="label mb-0") { (tr("Rights")) }
-                ul(class="divide-y divide-border text-sm") { (updates) (monitors) (subagents) (session) (gpu) (reading_rights) (wake) (downloads) }
+                ul(class="divide-y divide-border text-sm") { (updates) (monitors) (subagents) (session) (gpu) (reading_rights) }
             }
             div {
                 span(class="label") { (tr("Scheduled looks")) }

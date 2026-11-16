@@ -16,7 +16,7 @@ use crate::{
 /// The intervals offered, in minutes (said by `interval`). Any other number of minutes is typed.
 const CHOICES: [i64; 7] = [15, 30, 60, 120, 360, 720, 1440];
 /// The interval a channel just added starts at.
-const FIRST_INTERVAL: i64 = 60;
+const FIRST_INTERVAL: i64 = polybius_protocol::DEFAULT_LOOK_MINUTES;
 
 /// An interval, shortly: `45 min`, `1 h`, `1 h 30 min`.
 pub fn interval(minutes: i64) -> String {
