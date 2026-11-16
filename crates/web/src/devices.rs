@@ -14,6 +14,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     api,
+    i18n::{tr, trf},
     menu::{Choice, Look, menu},
     parties::{clock, device_icon, minutes_since, offset_at, short_span},
     store::Store,
@@ -28,16 +29,16 @@ const WEEK_MINUTES: i64 = 7 * 24 * 60;
 /// behind UTC.
 pub fn state_words(presence: Presence, last_active: i64, now: f64, offset: i64) -> String {
     match presence {
-        Presence::Online => "Online now".to_owned(),
-        Presence::Idle => "Idle".to_owned(),
+        Presence::Online => tr("Online now").to_owned(),
+        Presence::Idle => tr("Idle").to_owned(),
         Presence::Offline => match minutes_since(now, last_active) {
-            0 => "Last active just now".to_owned(),
-            minutes if minutes < WEEK_MINUTES => format!("Last active {} ago", short_span(minutes)),
+            0 => tr("Last active just now").to_owned(),
+            minutes if minutes < WEEK_MINUTES => trf("Last active {time} ago", &[("time", &short_span(minutes))]),
             _ => {
                 #[allow(clippy::cast_possible_truncation)]
                 let today = crate::profile::local_day(now as i64, offset);
                 let day = crate::profile::local_day(last_active, offset);
-                format!("Last active on {}", crate::profile::date_words(day, today))
+                trf("Last active on {day}", &[("day", &crate::profile::date_words(day, today))])
             }
         },
     }
@@ -47,11 +48,36 @@ pub fn state_words(presence: Presence, last_active: i64, now: f64, offset: i64) 
 /// with what it shows now (`Clay · System, dark`).
 pub fn appearance_words(appearance: Appearance) -> String {
     let mode = match appearance.mode {
-        Mode::Light => "Light".to_owned(),
-        Mode::Dark => "Dark".to_owned(),
-        Mode::System => format!("System, {}", if appearance.dark { "dark" } else { "light" }),
+        Mode::Light => tr("Light"),
+        Mode::Dark => tr("Dark"),
+        Mode::System if appearance.dark => tr("System, dark"),
+        Mode::System => tr("System, light"),
     };
-    format!("{} · {mode}", appearance.theme.name())
+    format!("{} · {mode}", crate::settings::theme_name(appearance.theme))
+}
+
+/// A kind of device in a word, in the language shown (the protocol's `Device::label` is English).
+pub fn kind_name(kind: Device) -> &'static str {
+    match kind {
+        Device::Phone => tr("Phone"),
+        Device::Laptop => tr("Laptop"),
+        Device::Desktop => tr("Desktop"),
+    }
+}
+
+/// A problem with a device's name, in the language shown: the protocol's sentences (`clean_device_name`, in English)
+/// each matched to their own words, any other as it is.
+fn name_problem_words(problem: &'static str) -> &'static str {
+    known_name_problem(problem).unwrap_or(problem)
+}
+
+fn known_name_problem(problem: &str) -> Option<&'static str> {
+    Some(match problem {
+        "A device needs a name." => tr("A device needs a name."),
+        "A device's name is 40 characters at most." => tr("A device's name is 40 characters at most."),
+        "A device's name holds no control characters." => tr("A device's name holds no control characters."),
+        _ => return None,
+    })
 }
 
 /// A person's devices as a list shows them: read from the server, then again when they change (the server says so),
@@ -148,7 +174,7 @@ fn device_line(device: &KnownDevice, now: ReadSignal<f64>) -> View {
 fn this_device(device: &KnownDevice) -> View {
     let mine = device.key.is_some() && device.key == crate::live::device_key();
     if mine {
-        view! { span(class="role-tag") { "This device" } }
+        view! { span(class="role-tag") { (tr("This device")) } }
     } else {
         view! {}
     }
@@ -165,9 +191,9 @@ pub fn devices_section(store: Store, user_id: Id) -> View {
     let rows = move || match devices.get_clone() {
         None => match problem.get_clone() {
             Some(problem) => view! { p(class="text-sm text-record") { (problem) } },
-            None => view! { p(class="text-sm text-faint") { "Loading…" } },
+            None => view! { p(class="text-sm text-faint") { (tr("Loading…")) } },
         },
-        Some(list) if list.is_empty() => view! { p(class="text-sm text-faint") { "No device yet." } },
+        Some(list) if list.is_empty() => view! { p(class="text-sm text-faint") { (tr("No device yet.")) } },
         Some(list) => {
             let rows: Vec<View> = list
                 .into_iter()
@@ -176,7 +202,7 @@ pub fn devices_section(store: Store, user_id: Id) -> View {
                     let mark = this_device(&device);
                     view! {
                         li(class="flex items-center gap-1 py-1/2") {
-                            span(class="device-kind", title=device.kind.label()) { (icon(device_icon(device.kind), "h-5 w-5")) }
+                            span(class="device-kind", title=kind_name(device.kind)) { (icon(device_icon(device.kind), "h-5 w-5")) }
                             div(class="min-w-0 flex-1 space-y-1/5") {
                                 span(class="flex min-w-0 items-center gap-1/2 text-sm font-medium") {
                                     span(class="truncate") { (device.name.clone()) }
@@ -193,7 +219,7 @@ pub fn devices_section(store: Store, user_id: Id) -> View {
     };
     view! {
         section(class="space-y-1/2") {
-            h3(class="text-sm font-semibold") { "Devices" }
+            h3(class="text-sm font-semibold") { (tr("Devices")) }
             (rows)
         }
     }
@@ -242,7 +268,7 @@ fn own_row(store: Store, devices: Signal<Option<Vec<KnownDevice>>>, device: &Kno
             Ok(clean) => name.set(clean),
             Err(problem) => {
                 name.set(kept.get_clone_untracked());
-                store.notice.set(Some(problem.to_owned()));
+                store.notice.set(Some(name_problem_words(problem).to_owned()));
             }
         }
     };
@@ -261,7 +287,7 @@ fn own_row(store: Store, devices: Signal<Option<Vec<KnownDevice>>>, device: &Kno
                     r#ref=field,
                     class="field h-8 min-w-0 flex-1 px-1",
                     maxlength=polybius_protocol::MAX_DEVICE_NAME.to_string(),
-                    aria-label="Device name",
+                    aria-label=tr("Device name"),
                     bind:value=name,
                     on:blur=move |_| save(),
                     on:keydown=move |e: web_sys::KeyboardEvent| match e.key().as_str() {
@@ -274,7 +300,7 @@ fn own_row(store: Store, devices: Signal<Option<Vec<KnownDevice>>>, device: &Kno
         } else {
             let shown = name.get_clone();
             let mark = if mine {
-                view! { span(class="role-tag") { "This device" } }
+                view! { span(class="role-tag") { (tr("This device")) } }
             } else {
                 view! {}
             };
@@ -284,23 +310,23 @@ fn own_row(store: Store, devices: Signal<Option<Vec<KnownDevice>>>, device: &Kno
                 button(
                     r#type="button",
                     class="btn btn-small btn-icon shrink-0",
-                    aria-label="Rename",
-                    title="Rename",
+                    aria-label=tr("Rename"),
+                    title=tr("Rename"),
                     on:click=move |_| renaming.set(true),
                 ) { (icon("pen", "h-4 w-4")) }
             }
         }
     };
     let choices: Vec<Choice<Device>> =
-        Device::ALL.into_iter().map(|k| Choice::new(k, k.label()).with_icon(device_icon(k))).collect();
+        Device::ALL.into_iter().map(|k| Choice::new(k, kind_name(k)).with_icon(device_icon(k))).collect();
     let kinds = menu(
         choices,
         move || Some(kind.get()),
         move |chosen| edit(store, devices, id, EditDevice { name: None, kind: Some(chosen) }),
-        Look { name: "Kind of device", icon: None, placeholder: "Kind", class: "" },
+        Look { name: tr("Kind of device"), icon: None, placeholder: tr("Kind"), class: "" },
     );
     let forget = move |_| {
-        let question = format!("Forget {}? It comes back if it connects again.", name.get_clone_untracked());
+        let question = trf("Forget {name}? It comes back if it connects again.", &[("name", &name.get_clone_untracked())]);
         if !web_sys::window().and_then(|w| w.confirm_with_message(&question).ok()).unwrap_or(false) {
             return;
         }
@@ -323,8 +349,8 @@ fn own_row(store: Store, devices: Signal<Option<Vec<KnownDevice>>>, device: &Kno
             button(
                 r#type="button",
                 class="btn btn-small btn-icon shrink-0",
-                aria-label="Forget this device",
-                title="Forget",
+                aria-label=tr("Forget this device"),
+                title=tr("Forget"),
                 on:click=forget,
             ) { (icon("trash-bin-minimalistic", "h-4 w-4")) }
         }
@@ -334,7 +360,7 @@ fn own_row(store: Store, devices: Signal<Option<Vec<KnownDevice>>>, device: &Kno
     let line = move || current.get_clone().map(|d| device_line(&d, now)).unwrap_or_default();
     view! {
         li(class="flex flex-wrap items-center gap-x-1 gap-y-1/2 py-1") {
-            span(class="device-kind", title=move || kind.get().label()) { (move || icon(device_icon(kind.get()), "h-5 w-5")) }
+            span(class="device-kind", title=move || kind_name(kind.get())) { (move || icon(device_icon(kind.get()), "h-5 w-5")) }
             div(class="min-w-0 flex-1 basis-48 space-y-1/5") {
                 span(class="flex min-w-0 items-center gap-1/2 text-sm font-medium") { (title) }
                 (line)
@@ -357,9 +383,9 @@ pub fn devices_card(store: Store) -> View {
     let rows = move || match ids.get_clone() {
         None => match problem.get_clone() {
             Some(problem) => view! { p(class="text-sm text-record") { (problem) } },
-            None => view! { p(class="text-sm text-faint") { "Loading…" } },
+            None => view! { p(class="text-sm text-faint") { (tr("Loading…")) } },
         },
-        Some(list) if list.is_empty() => view! { p(class="text-sm text-faint") { "No device yet." } },
+        Some(list) if list.is_empty() => view! { p(class="text-sm text-faint") { (tr("No device yet.")) } },
         Some(_) => {
             let list = devices.get_clone_untracked().unwrap_or_default();
             let rows: Vec<View> = list.iter().map(|device| own_row(store, devices, device, now)).collect();
@@ -367,8 +393,8 @@ pub fn devices_card(store: Store) -> View {
         }
     };
     crate::settings::card(
-        "Devices",
-        "Each browser you use Polybius in, with the theme it shows. Your profile lists them for everyone.",
+        tr("Devices"),
+        tr("Each browser you use Polybius in, with the theme it shows. Your profile lists them for everyone."),
         view! { (rows) },
     )
 }
@@ -396,5 +422,15 @@ mod tests {
         assert_eq!(shown(Theme::Mono, Mode::Light, false), "Mono · Light");
         assert_eq!(shown(Theme::Sage, Mode::System, true), "Sage · System, dark");
         assert_eq!(shown(Theme::Rose, Mode::System, false), "Rose · System, light");
+    }
+
+    #[test]
+    fn every_problem_with_a_name_has_its_words() {
+        // The protocol's sentences, each matched (a sentence it changes would show untranslated).
+        let long = "x".repeat(41);
+        for name in ["", long.as_str(), "a\u{7}b"] {
+            let problem = polybius_protocol::clean_device_name(name).unwrap_err();
+            assert_eq!(known_name_problem(problem), Some(problem), "{problem:?}");
+        }
     }
 }

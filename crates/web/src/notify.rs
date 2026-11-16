@@ -6,7 +6,7 @@ use polybius_protocol::{Id, PushEndpoint, PushKey, PushSubscription};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::JsFuture;
 
-use crate::{api, store::Store};
+use crate::{api, i18n::tr, store::Store};
 
 /// What notifications are on this device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,18 +64,18 @@ pub async fn status() -> Status {
 pub async fn enable() -> Result<(), String> {
     let key = api::get::<PushKey>("/api/push").await.map_err(|e| e.message)?;
     let value = call("enable", &[JsValue::from_str(&key.public_key)]).await.map_err(|e| match e.as_str() {
-        "blocked" => "Notifications are blocked for Polybius in this browser's settings.".to_owned(),
-        "dismissed" => "Notifications were not allowed.".to_owned(),
-        "no-worker" | "unsupported" => "This browser cannot show notifications from Polybius.".to_owned(),
-        _ => "Notifications could not be turned on. Try again.".to_owned(),
+        "blocked" => tr("Notifications are blocked for Polybius in this browser's settings.").to_owned(),
+        "dismissed" => tr("Notifications were not allowed.").to_owned(),
+        "no-worker" | "unsupported" => tr("This browser cannot show notifications from Polybius.").to_owned(),
+        _ => tr("Notifications could not be turned on. Try again.").to_owned(),
     })?;
-    let subscription = subscription_of(&value).ok_or("Notifications could not be turned on. Try again.")?;
+    let subscription = subscription_of(&value).ok_or(tr("Notifications could not be turned on. Try again."))?;
     api::post::<()>("/api/push/subscriptions", &subscription).await.map_err(|e| e.message)
 }
 
 /// Unsubscribes this device, and tells the server.
 pub async fn disable() -> Result<(), String> {
-    let endpoint = call("disable", &[]).await.map_err(|_| "Notifications could not be turned off.".to_owned())?;
+    let endpoint = call("disable", &[]).await.map_err(|_| tr("Notifications could not be turned off.").to_owned())?;
     if let Some(endpoint) = endpoint.as_string() {
         api::delete_with::<()>("/api/push/subscriptions", &PushEndpoint { endpoint }).await.map_err(|e| e.message)?;
     }
