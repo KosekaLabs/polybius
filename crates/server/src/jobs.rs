@@ -162,6 +162,17 @@ pub struct Job {
 impl Job {
     /// Says that the agent `agent` begins working in `place` of `channel`, for `asker`.
     pub fn begin(state: &AppState, channel: &Channel, place: Place, agent: Id, asker: Id) -> Self {
+        Self::begin_for(state, channel.members.clone(), place, agent, asker)
+    }
+
+    /// The same, for something Polybius tells the agent alone (someone came back online, see `wake`): the place's members
+    /// are not shown it. It is under way all the same: its agent's status says it is at work (never where), and it is
+    /// stopped as any other, from the settings.
+    pub fn unseen(state: &AppState, place: Place, agent: Id, asker: Id) -> Self {
+        Self::begin_for(state, Vec::new(), place, agent, asker)
+    }
+
+    fn begin_for(state: &AppState, audience: Vec<Id>, place: Place, agent: Id, asker: Id) -> Self {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let (stop, stopped) = watch::channel(None);
         let job = AgentJob {
@@ -174,7 +185,6 @@ impl Job {
             step: String::new(),
             waiting: false,
         };
-        let audience = channel.members.clone();
         state.live.send(Some(audience.clone()), Event::AgentJob(job.clone()));
         running().push(Running { id, job, audience, tools: 0, stop });
         Self { id, place, state: state.clone(), stop: stopped }

@@ -195,7 +195,7 @@ fn listed(names: &[String]) -> String {
 }
 
 /// A time as a notice says it, in UTC: to the minute today, with its date before.
-fn clock(at: i64) -> String {
+pub(crate) fn clock(at: i64) -> String {
     let (when, today) = (crate::db::utc(at), crate::db::utc(crate::db::now()));
     if when[..10] == today[..10] { format!("{} UTC", &when[11..16]) } else { format!("{} UTC", &when[..16]) }
 }

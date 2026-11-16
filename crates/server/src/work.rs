@@ -1252,6 +1252,9 @@ pub enum Asked<'a> {
     Again,
     /// A standing instruction (its scheduled looks).
     Standing(&'a str),
+    /// Something Polybius tells it, for it alone (someone came back online, see `wake`): its words are all it is given,
+    /// no conversation, and no person asked.
+    Told(&'a str),
 }
 
 /// What the agent is told to do about the message that asks, `asker`'s: the last of the conversation it is given, or
@@ -1590,6 +1593,8 @@ async fn set_up_with(
         ));
     }
     system.push_str(&crate::channel_data::told(&data_folders, |c| view::data(&view::name(c))));
+    // That it is told when someone comes back online, when it is.
+    system.push_str(crate::wake::instructions(state, me.id).await);
     // The graphics cards, when the admin lets it use them.
     let gpu = match crate::agent_access::gpu_on(state, me.id).await {
         true => {
@@ -1660,7 +1665,7 @@ pub async fn work(
         }
     };
     job.started();
-    let author = author_for(&asker, me, matches!(asked, Asked::Standing(_)));
+    let author = author_for(&asker, me, matches!(asked, Asked::Standing(_) | Asked::Told(_)));
     let Setup { copies, identity, place, permissions, desk, tools, system, view, gpu } =
         set_up(state, agent, me, channel, &asker, author, job).await?;
     // It may take as long as the agent's sessions may run (the admin's setting), and is stopped then.
@@ -1669,8 +1674,8 @@ pub async fn work(
     // The place's session goes on if it has one (or starts anew if it cannot).
     let mut session = crate::jobs::session(&state.db, job.place()).await;
     // People's messages come as notices when it has its tools, and it reads them with its tools (see `notices`); on its
-    // scheduled looks, or without its tools, it is given the conversation instead.
-    let notifying = tools.is_some() && !matches!(asked, Asked::Standing(_));
+    // scheduled looks, or without its tools, it is given the conversation instead; told something by Polybius, only that.
+    let notifying = tools.is_some() && matches!(asked, Asked::Message | Asked::Again);
     // What it reads with them, wherever it read it, brings its files into the place's own inbox, empty to begin with.
     crate::inbox::empty_place(&state.layout, job.place())?;
     real_folders(state.layout.root(), &state.layout.session_inbox(job.place()))?;
@@ -1684,9 +1689,9 @@ pub async fn work(
             false => None,
         };
         // What it is to do: what the message asks (again, after a restart), or, on its own schedule, the standing
-        // instruction.
+        // instruction, or what Polybius tells it.
         let ask = match asked {
-            Asked::Standing(standing) => {
+            Asked::Standing(standing) | Asked::Told(standing) => {
                 let first = view::notice(state, &me.username).await.map(|notice| format!("{notice}\n\n")).unwrap_or_default();
                 format!("{first}{standing}\n\n{}", crate::subagents::told(state, me.id).await)
             }
@@ -1696,10 +1701,15 @@ pub async fn work(
         };
         // The time it was told or given what was said, and the newest message then. (Given the conversation, a message
         // edited after it read it is read again next time.)
-        let seen_at = crate::db::now();
-        let (prompt, seen) = match &notice {
-            Some(notice) => (notified(notice, &ask), message.id),
-            None => {
+        let mut seen_at = crate::db::now();
+        let (prompt, seen) = match (&notice, asked) {
+            (Some(notice), _) => (notified(notice, &ask), message.id),
+            // (Told something, it reads nothing: what it had read, and when, stays as it was.)
+            (None, Asked::Told(_)) => {
+                seen_at = session.as_ref().map_or(0, |s| s.seen_at);
+                (ask.replace('@', "\u{FF20}"), session.as_ref().map_or(0, |s| s.seen))
+            }
+            (None, _) => {
                 // (The message asked about is always read, even if a request before it read it already.)
                 let since = session.as_ref().map(|s| s.seen.min(message.id - 1));
                 // The files attached to what it reads are given to it in its place's inbox (emptied for each run).

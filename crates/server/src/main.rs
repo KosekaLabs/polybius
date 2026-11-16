@@ -54,6 +54,7 @@ mod subagents;
 mod terminal;
 mod updates;
 mod voice;
+mod wake;
 mod work;
 
 use std::{env, path::PathBuf};
@@ -304,6 +305,7 @@ fn api() -> Router<AppState> {
         .route("/agents/{id}/archived", get(archive::view_access).put(archive::edit_access))
         .route("/agents/{id}/folders", get(agent_access::view_folders).put(agent_access::edit_folders))
         .route("/agents/{id}/gpu", get(agent_access::view_gpu).put(agent_access::edit_gpu))
+        .route("/agents/{id}/wake", get(wake::view).put(wake::edit))
         .route("/pulls/{id}/merge", post(pulls::merge))
         .route("/pulls/{id}/comments", get(comments::list))
         .route("/pulls/{id}/conflicts", get(conflicts::list))

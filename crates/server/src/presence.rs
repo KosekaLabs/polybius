@@ -150,6 +150,8 @@ pub struct Changes {
     /// The parties who just left (a person's last connection closed, an agent's last turn or subagent ended), and when
     /// they were last online: when they were last active.
     pub left: Vec<(Id, Timestamp)>,
+    /// Those who just came back: their first page opened while none was (for the agents told of it, `wake`).
+    pub back: Vec<Back>,
 }
 
 impl Changes {
@@ -158,7 +160,18 @@ impl Changes {
         self.statuses.extend(other.statuses);
         self.activities.extend(other.activities);
         self.left.extend(other.left);
+        self.back.extend(other.back);
     }
+}
+
+/// Someone who came back online: their first page opened (`at`) while none was open, and since when none had been
+/// (`offline_since`: when their last page closed, or, if the server never saw it close, when the server started).
+/// Being idle and active again is not coming back: only being offline is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Back {
+    pub user: Id,
+    pub at: Timestamp,
+    pub offline_since: Timestamp,
 }
 
 /// What an agent is doing: whether a turn of its runs, whether a tool use of its own is under way in one, and how many
@@ -188,6 +201,13 @@ pub struct Tracker {
     turned: HashMap<Id, Timestamp>,
     /// The status each party was last told with.
     told: HashMap<Id, Status>,
+    /// Since when each party with no page open has had none: when their last one closed (kept across restarts, see
+    /// `offline_to_keep`).
+    offline_since: HashMap<Id, Timestamp>,
+    /// How many times `offline_since` changed, so it is stored only when it did.
+    offline_changes: u64,
+    /// When the server started: since then, at least, those whose last page it never saw close have had none.
+    started: Option<Timestamp>,
 }
 
 impl Tracker {
@@ -199,11 +219,34 @@ impl Tracker {
         }
     }
 
-    /// A connection opened for `user` on a device, its page in front of them.
+    /// The server started at `now`; `offline` is since when those whose last page closed before it had none, as stored.
+    /// Anyone else had a page open when it stopped, so has had none since it started (a restart is not being away).
+    pub fn begin(&mut self, now: Timestamp, offline: impl IntoIterator<Item = (Id, Timestamp)>) {
+        self.started = Some(now);
+        self.offline_since.extend(offline);
+    }
+
+    /// Since when each party with no page open has had none, as it is to be stored, with how many times that changed
+    /// (to store it only when it did).
+    pub fn offline_to_keep(&self) -> (u64, Vec<(Id, Timestamp)>) {
+        let mut offline: Vec<(Id, Timestamp)> = self.offline_since.iter().map(|(u, at)| (*u, *at)).collect();
+        offline.sort_unstable();
+        (self.offline_changes, offline)
+    }
+
+    /// A connection opened for `user` on a device, its page in front of them. Their first, while none was open: they
+    /// are back.
     pub fn connect(&mut self, connection: u64, user: Id, on: impl Into<OpenOn>, now: Timestamp) -> Changes {
+        let first = !self.connections.values().any(|c| c.user == user);
         self.connections.insert(connection, Connection { user, on: on.into(), visible: true, used_at: now });
         self.note_use(user, now);
-        self.changes(now, Vec::new(), Vec::new())
+        let mut changes = self.changes(now, Vec::new(), Vec::new());
+        if first {
+            let offline_since = self.offline_since.remove(&user).or(self.started).unwrap_or(now).min(now);
+            self.offline_changes += 1;
+            changes.back.push(Back { user, at: now, offline_since });
+        }
+        changes
     }
 
     /// A connection's page showed (which counts as using it) or hid.
@@ -281,6 +324,8 @@ impl Tracker {
         }
         let at = self.used.remove(&user).unwrap_or(closed.used_at).max(closed.used_at);
         self.remember([(user, at)]);
+        self.offline_since.insert(user, now);
+        self.offline_changes += 1;
         let ended: Vec<PlaceActivity> = self.doing.keys().filter(|a| a.user_id == user).copied().collect();
         let mut activities = Vec::new();
         for activity in ended {
@@ -484,7 +529,7 @@ impl Tracker {
                 statuses.push(status);
             }
         }
-        Changes { statuses, activities, left }
+        Changes { statuses, activities, left, back: Vec::new() }
     }
 }
 
@@ -552,25 +597,32 @@ pub async fn store(db: &Db, seen: &[(Id, Timestamp)]) {
     }
 }
 
-/// Tells what changed, and stores when those who left were last online.
+/// Tells what changed, stores when those who left were last online, and tells the agents who came back (`wake`).
 pub async fn tell(state: &AppState, changes: Changes) {
     state.live.tell(&changes);
     store(&state.db, &changes.left).await;
+    crate::wake::back(state, &changes.back);
 }
 
-/// Starts following who is here: when parties were last online is read from the database first, then every second what
-/// lapsed ends, who is no longer active shows as idle and the agents' work is followed, and every minute when the
-/// parties connected were last online is stored, with when each device open was last used (so a server that stops
-/// without closing its connections, or cutting its agents' work short, keeps it).
+/// Starts following who is here: when parties were last online, and since when those with no page open have had none,
+/// are read from the database first, then every second what lapsed ends, who is no longer active shows as idle, the
+/// agents' work is followed and since when those with no page open have had none is stored if it changed, and every
+/// minute when the parties connected were last online is stored, with when each device open was last used (so a server
+/// that stops without closing its connections, or cutting its agents' work short, keeps it).
 pub async fn start(state: &AppState) {
     let seen = stored(&state.db).await;
-    state.live.track(|tracker| tracker.remember(seen));
+    let offline = crate::wake::offline_stored(&state.db).await;
+    state.live.track(|tracker| {
+        tracker.remember(seen);
+        tracker.begin(crate::db::now(), offline);
+    });
     let state = state.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut written: HashMap<Id, Timestamp> = HashMap::new();
         let mut devices_written: HashMap<Id, Timestamp> = HashMap::new();
+        let mut offline_written = state.live.track(|tracker| tracker.offline_to_keep().0);
         let mut ticks: u64 = 0;
         loop {
             tick.tick().await;
@@ -583,6 +635,12 @@ pub async fn start(state: &AppState) {
                 changes
             });
             tell(&state, changes).await;
+            // (Stored from here alone, so what is stored is always the newest.)
+            let (changed, offline) = state.live.track(|tracker| tracker.offline_to_keep());
+            if changed != offline_written {
+                crate::wake::keep_offline(&state.db, &offline).await;
+                offline_written = changed;
+            }
             if ticks.is_multiple_of(60) {
                 let fresh: Vec<(Id, Timestamp)> = state
                     .live
@@ -621,6 +679,36 @@ mod tests {
 
     fn members() -> Audience {
         Audience::from(Arc::from(vec![CY, ADA]))
+    }
+
+    #[test]
+    fn coming_back_is_from_offline_only() {
+        let mut tracker = Tracker::default();
+        // The server started at 1 000, with Bo's last page closed at 500 before it (as stored).
+        tracker.begin(1_000, [(BO, 500)]);
+        // Cy's first page: back, offline at least since the server started (it never saw Cy's last page close).
+        let came = tracker.connect(1, CY, Device::Laptop, 2_000);
+        assert_eq!(came.back, [Back { user: CY, at: 2_000, offline_since: 1_000 }]);
+        // A second page, being idle, then active again: not coming back.
+        assert!(tracker.connect(2, CY, Device::Phone, 3_000).back.is_empty());
+        assert_eq!(tracker.sweep(3_000 + IDLE_AFTER).statuses[0].shown.presence, Presence::Idle);
+        let active = tracker.used(1, 4_000 + IDLE_AFTER);
+        assert_eq!(active.statuses[0].shown.presence, Presence::Online);
+        assert!(active.back.is_empty());
+        // One page closed, then the other: offline since the last one closed; back when one opens again.
+        assert!(tracker.disconnect(2, 5_000 + IDLE_AFTER).back.is_empty());
+        tracker.disconnect(1, 9_000 + IDLE_AFTER);
+        let (changed, offline) = tracker.offline_to_keep();
+        assert_eq!(offline, [(CY, 9_000 + IDLE_AFTER), (BO, 500)]);
+        let came = tracker.connect(3, CY, Device::Phone, 12_000 + IDLE_AFTER);
+        assert_eq!(came.back, [Back { user: CY, at: 12_000 + IDLE_AFTER, offline_since: 9_000 + IDLE_AFTER }]);
+        assert_eq!(tracker.offline_to_keep(), (changed + 1, vec![(BO, 500)]));
+        // Bo, offline since before the server started, is back after all that time.
+        assert_eq!(tracker.connect(4, BO, Device::Laptop, 20_000).back, [Back { user: BO, at: 20_000, offline_since: 500 }]);
+        assert!(tracker.offline_to_keep().1.is_empty());
+        // Without a start (in tests), a first page is back from no time at all.
+        let mut fresh = Tracker::default();
+        assert_eq!(fresh.connect(1, ADA, Device::Laptop, 7_000).back, [Back { user: ADA, at: 7_000, offline_since: 7_000 }]);
     }
 
     #[test]
