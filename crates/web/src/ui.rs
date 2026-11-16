@@ -139,7 +139,7 @@ pub fn dialog(close: impl Fn() + Copy + 'static, title: &'static str, wide: bool
         }
     });
     view! {
-        div(class="dialog-frame fixed inset-x-0 top-0 z-[70] flex h-[var(--app-height,100dvh)] items-end justify-center sm:items-center", on:keydown=on_key) {
+        div(class="dialog-frame fixed inset-x-0 z-[70] flex items-end justify-center sm:items-center", on:keydown=on_key) {
             div(class="backdrop", on:click=move |_| close())
             div(
                 r#ref=pane,

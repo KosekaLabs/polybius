@@ -124,13 +124,24 @@
 	 * The frame.
 	 * ------------------------------------------------------------------------------------------------------------- */
 
+	/* The app fills the window, from its top to its bottom: a browser that shrinks the page for a phone's keyboard
+	   resizes it in its own layout, in the frame where the page changes size, so the message box stands on the
+	   keyboard at once, and nothing of the window's wash shows under the app as the keyboard goes. Where the keyboard
+	   covers the page without shrinking it (Safari in a tab), index.html marks the root `overlaid`, and the app takes
+	   the part that can be seen: where it starts in the window, and its height. */
 	.app-root {
 		position: fixed;
 		top: 0;
-		left: 0;
 		right: 0;
-		height: var(--app-height, 100dvh);
+		bottom: 0;
+		left: 0;
 		overflow: hidden;
+	}
+
+	:root.overlaid .app-root {
+		top: var(--app-top, 0px);
+		bottom: auto;
+		height: var(--app-height, 100%);
 	}
 
 	/* A pane of glass: the theme's glass over whatever lies behind it, blurred. */
@@ -451,8 +462,17 @@
 	/* Where a dialog floats (ui.rs, `dialog`): a space from the window's edges, and clear of a phone's notch, rounded
 	   corners and home indicator, so a tall one never goes under them. */
 	.dialog-frame {
+		top: 0;
+		bottom: 0;
 		padding: calc(var(--space) + env(safe-area-inset-top, 0px)) calc(var(--space) + env(safe-area-inset-right, 0px))
 			calc(var(--space) + var(--safe-bottom)) calc(var(--space) + env(safe-area-inset-left, 0px));
+	}
+
+	/* (Over the part that can be seen, as the app is: .app-root.) */
+	:root.overlaid .dialog-frame {
+		top: var(--app-top, 0px);
+		bottom: auto;
+		height: var(--app-height, 100%);
 	}
 
 	/* On a phone, a dialog rises from the window's bottom, its bottom corners rounded with the screen's. */
@@ -2635,10 +2655,11 @@
 			transform var(--fast) var(--ease-soft);
 	}
 
-	/* A notice at the bottom of what can be seen, above a phone's keyboard. */
+	/* A notice at the bottom of what can be seen, above a phone's keyboard: the window's bottom, or, with the keyboard
+	   over a page it does not shrink (index.html), the bottom of the part that can be seen. */
 	.toast {
 		position: fixed;
-		top: calc(var(--app-height, 100dvh) - 1.25rem - var(--safe-bottom));
+		bottom: calc(1.25rem + var(--safe-bottom));
 		left: 0;
 		right: 0;
 		z-index: 80;
@@ -2651,8 +2672,13 @@
 		padding: var(--space-1-2) var(--space-1-2) var(--space-1-2) var(--space-2);
 		border-radius: 9999px;
 		font-size: 0.875rem;
-		translate: 0 -100%;
 		animation: rise var(--motion) both;
+	}
+
+	:root.overlaid .toast {
+		top: calc(var(--app-top, 0px) + var(--app-height, 100dvh) - 1.25rem - var(--safe-bottom));
+		bottom: auto;
+		translate: 0 -100%;
 	}
 
 	/* What a bug that stops the app shows (crash.rs): over everything, at the top, the one thing that still takes a
