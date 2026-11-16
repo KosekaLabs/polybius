@@ -462,7 +462,7 @@ pub fn stats(monitor: Monitor) -> View {
         div(class="server-details") {
             div(
                 r#ref=body,
-                class="server-details-scroll",
+                class="server-details-scroll glass-page",
                 data-scroll-edges="fade",
                 on:pointerover=move |e: web_sys::PointerEvent| point(e.target()),
                 on:pointerleave=move |_| shown_tip.set(None),
