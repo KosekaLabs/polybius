@@ -15,10 +15,11 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     api,
+    i18n::{tr, trf},
     parties::{face, role_tag_in, role_tag_of},
     settings::{picked_file, square_picture},
     store::{Dialog, Pane, Store},
-    ui::{channel_badge, channel_face, dialog, icon},
+    ui::{channel_badge, channel_face, dialog, icon, with_code},
 };
 
 /// Someone to choose (to invite, to talk with): a pill with their picture, names and role.
@@ -51,9 +52,27 @@ pub fn person_pill(
 }
 
 /// What is wrong with a display name being written, as the server would say it (nothing while it is empty: the button
-/// waits for a name).
+/// waits for a name), in the language shown.
 fn name_problem(name: Signal<String>) -> ReadSignal<Option<&'static str>> {
-    create_selector(move || name.with(|n| if n.trim().is_empty() { None } else { channel_display_name(n).err() }))
+    create_selector(move || {
+        name.with(|n| if n.trim().is_empty() { None } else { channel_display_name(n).err().map(name_problem_words) })
+    })
+}
+
+/// A problem the protocol's check finds with a channel's name (`channel_display_name`, in English, which the server
+/// says too), in the language shown; one this page does not know, as the check says it.
+fn name_problem_words(problem: &'static str) -> &'static str {
+    match problem {
+        "A channel needs a name." => tr("A channel needs a name."),
+        "A channel's name is at most 64 characters." => tr("A channel's name is at most 64 characters."),
+        "A channel's name holds only letters, digits, spaces, hyphens, underscores and dots." => {
+            tr("A channel's name holds only letters, digits, spaces, hyphens, underscores and dots.")
+        }
+        "A channel's name starts and ends with a letter or a digit." => {
+            tr("A channel's name starts and ends with a letter or a digit.")
+        }
+        other => other,
+    }
 }
 
 /// The channel's name, topic and icon fields, shared by the creation and the settings: `face` draws its picture or
@@ -73,22 +92,22 @@ fn identity_fields(
             // The picture sits beside the name's field, centred on it: an unseen copy of the field's label above it
             // takes the label's height (the picture is as tall as the field).
             div(class="flex flex-none flex-col") {
-                span(class="label invisible w-0 overflow-hidden whitespace-nowrap px-0", aria-hidden="true") { "Name" }
+                span(class="label invisible w-0 overflow-hidden whitespace-nowrap px-0", aria-hidden="true") { (tr("Name")) }
                 button(
                     r#type="button",
                     class="rounded-full transition-transform hover:scale-105 disabled:hover:scale-100",
                     disabled=locked,
-                    aria-label="Choose the icon",
-                    title="Choose the icon",
+                    aria-label=tr("Choose the icon"),
+                    title=tr("Choose the icon"),
                     on:click=move |_| picking.set(!picking.get()),
                 ) { (face()) }
             }
             div(class="min-w-0 flex-1 space-y-1") {
                 label(class="block") {
-                    span(class="label") { "Name" }
+                    span(class="label") { (tr("Name")) }
                     input(
                         class="field",
-                        placeholder="Website redesign",
+                        placeholder=tr("Website redesign"),
                         maxlength="64",
                         disabled=locked,
                         aria-invalid=move || problem.get().is_some().to_string(),
@@ -101,8 +120,8 @@ fn identity_fields(
                     (under_name)
                 }
                 label(class="block") {
-                    span(class="label") { "Topic" }
-                    input(class="field", placeholder="What this channel is for", maxlength="250", disabled=locked, bind:value=topic)
+                    span(class="label") { (tr("Topic")) }
+                    input(class="field", placeholder=tr("What this channel is for"), maxlength="250", disabled=locked, bind:value=topic)
                 }
             }
         }
@@ -112,8 +131,8 @@ fn identity_fields(
                     // Suggested from the channel's name, as it is when the picker opens.
                     (crate::icons::icon_picker(chosen_icon, true, name.get_clone_untracked()))
                     div(class="flex justify-end pt-1") {
-                        button(r#type="button", class="btn btn-small", on:click=move |_| { chosen_icon.set(None); picking.set(false); }) { "No icon" }
-                        button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| picking.set(false)) { "Done" }
+                        button(r#type="button", class="btn btn-small", on:click=move |_| { chosen_icon.set(None); picking.set(false); }) { (tr("No icon")) }
+                        button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| picking.set(false)) { (tr("Done")) }
                     }
                 }
             }
@@ -184,7 +203,10 @@ fn new_channel(store: Store) -> View {
     // (Only when the workspace has an agent, by its own handle and name.)
     let agent_hint = match store.agent() {
         Some(agent) => {
-            let said = format!("Mentioning @{} in the channel also brings {} in.", agent.username, agent.display_name);
+            let said = trf(
+                "Mentioning @{handle} in the channel also brings {name} in.",
+                &[("handle", &agent.username), ("name", &agent.display_name)],
+            );
             view! { p(class="hint") { (said) } }
         }
         None => view! {},
@@ -192,7 +214,7 @@ fn new_channel(store: Store) -> View {
     view! {
         form(class="space-y-2", on:submit=create) {
             p(class="text-sm text-muted") {
-                "A channel is a project: only the people in it see it, its messages and its files. You lead it: its leads, and the heads, invite others."
+                (tr("A channel is a project: only the people in it see it, its messages and its files. You lead it: its leads, and the heads, invite others."))
             }
             (identity_fields(
                 name,
@@ -201,17 +223,17 @@ fn new_channel(store: Store) -> View {
                 picking,
                 false,
                 move || channel_badge(chosen_icon.get_clone(), "h-11 w-11", "h-5 w-5"),
-                view! { p(class="hint") { "Letters, digits, spaces, hyphens, underscores and dots." } },
+                view! { p(class="hint") { (tr("Letters, digits, spaces, hyphens, underscores and dots.")) } },
             ))
             div {
-                span(class="label") { "People" }
+                span(class="label") { (tr("People")) }
                 div(class="space-y-1/5") { (others) }
                 (agent_hint)
             }
             div(class="flex justify-end gap-1 pt-1/3") {
-                button(r#type="button", class="btn", on:click=move |_| store.dialog.set(None)) { "Cancel" }
+                button(r#type="button", class="btn", on:click=move |_| store.dialog.set(None)) { (tr("Cancel")) }
                 button(r#type="submit", class="btn btn-primary", disabled=move || busy.get() || name.with(|n| channel_display_name(n).is_err())) {
-                    (if busy.get() { "Creating…" } else { "Create the channel" })
+                    (if busy.get() { tr("Creating…") } else { tr("Create the channel") })
                 }
             }
         }
@@ -251,10 +273,10 @@ fn picture_buttons(store: Store, id: Id, has_picture: ReadSignal<bool>) -> View 
                 if let Some(input) = picker.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) { input.click(); }
             }) {
                 (icon("camera-add", "h-4 w-4"))
-                (if uploading.get() { "Uploading…" } else if has_picture.get() { "Change the picture" } else { "Upload a picture" })
+                (if uploading.get() { tr("Uploading…") } else if has_picture.get() { tr("Change the picture") } else { tr("Upload a picture") })
             }
             (if has_picture.get() {
-                view! { button(r#type="button", class="btn btn-small btn-danger", on:click=remove) { "Remove the picture" } }
+                view! { button(r#type="button", class="btn btn-small btn-danger", on:click=remove) { (tr("Remove the picture")) } }
             } else {
                 view! {}
             })
@@ -284,20 +306,21 @@ fn leads_section(store: Store, id: Id) -> View {
     });
     view! {
         div {
-            span(class="label") { "Who leads it" }
-            p(class="hint mt-0 mb-1") { "Its leads change its name, picture, icon and topic, invite and remove people, choose its other leads and archive it. The heads may too. It keeps one lead at least." }
+            span(class="label") { (tr("Who leads it")) }
+            p(class="hint mt-0 mb-1") { (tr("Its leads change its name, picture, icon and topic, invite and remove people, choose its other leads and archive it. The heads may too. It keeps one lead at least.")) }
             ul(class="divide-y divide-border text-sm") {
                 Keyed(
                     list=people,
                     view=move |user| {
                         let on = create_selector(move || store.channel(id).is_some_and(|c| c.leads.contains(&user)));
                         let name = store.user(user).map(|u| u.display_name).unwrap_or_default();
-                        let label = format!("{name} leads the channel");
+                        let label = trf("{name} leads the channel", &[("name", &name)]);
                         let switch = crate::ui::switch(move || on.get(), move |leads| set_lead(store, id, user, leads), label);
+                        let shown = if user == me { trf("{name} (you)", &[("name", &name)]) } else { name };
                         view! {
                             li(class="flex items-center gap-1 py-1/2") {
                                 (face(store, user, "h-8 w-8 text-[11px]"))
-                                span(class="min-w-0 flex-1 truncate") { (name) (if user == me { " (you)" } else { "" }) }
+                                span(class="min-w-0 flex-1 truncate") { (shown) }
                                 (switch)
                             }
                         }
@@ -329,19 +352,19 @@ fn place_in_list(store: Store, id: Id) -> View {
     let last = move || place.get().is_none_or(|(i, n)| i + 1 == n);
     view! {
         div(class="space-y-1") {
-            span(class="label mb-0") { "Place in the sidebar" }
+            span(class="label mb-0") { (tr("Place in the sidebar")) }
             div(class="flex items-center gap-1 rounded bg-[var(--hover)] p-1 pl-2") {
                 span(class="channel-badge h-9 w-9") { (icon("sort-vertical", "h-[18px] w-[18px]")) }
                 div(class="min-w-0 flex-1") {
                     p(class="text-sm font-medium", aria-live="polite") {
-                        (move || place.get().map(|(i, n)| format!("{} of {n}", i + 1)).unwrap_or_default())
+                        (move || place.get().map(|(i, n)| trf("{place} of {count}", &[("place", &(i + 1)), ("count", &n)])).unwrap_or_default())
                     }
-                    p(class="text-xs text-muted") { "Everyone sees their channels in this order. You can also drag it in the sidebar." }
+                    p(class="text-xs text-muted") { (tr("Everyone sees their channels in this order. You can also drag it in the sidebar.")) }
                 }
-                button(r#type="button", class="btn btn-icon btn-small btn-glass", aria-label="Move up", title="Move up", disabled=first, on:click=move |_| move_by(true)) {
+                button(r#type="button", class="btn btn-icon btn-small btn-glass", aria-label=tr("Move up"), title=tr("Move up"), disabled=first, on:click=move |_| move_by(true)) {
                     (icon("alt-arrow-up", "h-4 w-4"))
                 }
-                button(r#type="button", class="btn btn-icon btn-small btn-glass", aria-label="Move down", title="Move down", disabled=last, on:click=move |_| move_by(false)) {
+                button(r#type="button", class="btn btn-icon btn-small btn-glass", aria-label=tr("Move down"), title=tr("Move down"), disabled=last, on:click=move |_| move_by(false)) {
                     (icon("alt-arrow-down", "h-4 w-4"))
                 }
             }
@@ -353,7 +376,7 @@ fn place_in_list(store: Store, id: Id) -> View {
 /// head its place among the channels. Its leads and the heads change them; the others see them.
 fn channel_settings(store: Store, id: Id) -> View {
     let Some(channel) = store.channel(id).filter(|c| c.kind == ChannelKind::Channel) else {
-        return view! { p(class="text-sm text-muted") { "This channel is gone." } };
+        return view! { p(class="text-sm text-muted") { (tr("This channel is gone.")) } };
     };
     let name = create_signal(channel.shown_name().to_owned());
     let topic = create_signal(channel.topic.clone());
@@ -420,9 +443,9 @@ fn channel_settings(store: Store, id: Id) -> View {
     let remove = move |user_id: Id| {
         let leaving = user_id == me;
         let question = if leaving {
-            "Leave this channel? You will need someone in it to invite you back."
+            tr("Leave this channel? You will need someone in it to invite you back.")
         } else {
-            "Remove this person from the channel?"
+            tr("Remove this person from the channel?")
         };
         let confirmed = web_sys::window().and_then(|w| w.confirm_with_message(question).ok()).unwrap_or(false);
         if !confirmed {
@@ -445,8 +468,9 @@ fn channel_settings(store: Store, id: Id) -> View {
         Some(version) => channel_face(id, Some(version), None, "h-11 w-11", "h-5 w-5"),
         None => channel_badge(chosen_icon.get_clone(), "h-11 w-11", "h-5 w-5"),
     };
+    let fixed_name = with_code(tr("Its fixed name, which never changes, is {slug}."), &[("slug", format!("#{slug}"))]);
     let under_name = view! {
-        p(class="hint") { "Its fixed name, which never changes, is " span(class="font-mono") { "#" (slug) } "." }
+        p(class="hint") { (fixed_name) }
         (if may_manage { picture_buttons(store, id, has_picture) } else { view! {} })
     };
     let identity = identity_fields(name, topic, chosen_icon, picking, !may_manage, shown_face, under_name);
@@ -454,7 +478,7 @@ fn channel_settings(store: Store, id: Id) -> View {
     view! {
         div(class="space-y-2") {
             (if may_manage { view! {} } else {
-                view! { p(class="hint mt-0") { "Only its leads, and the workspace's heads, change it and invite people into it." } }
+                view! { p(class="hint mt-0") { (tr("Only its leads, and the workspace's heads, change it and invite people into it.")) } }
             })
             form(class="space-y-2", on:submit=save) {
                 (identity)
@@ -463,8 +487,8 @@ fn channel_settings(store: Store, id: Id) -> View {
                         div(class="flex justify-end gap-1") {
                             button(r#type="button", class="btn", on:click=move |_| {
                                 if let Some((n, t, i)) = saved.get_clone() { name.set(n); topic.set(t); chosen_icon.set(i); }
-                            }) { "Undo" }
-                            button(r#type="submit", class="btn btn-primary", disabled=move || name.with(|n| channel_display_name(n).is_err())) { "Save" }
+                            }) { (tr("Undo")) }
+                            button(r#type="submit", class="btn btn-primary", disabled=move || name.with(|n| channel_display_name(n).is_err())) { (tr("Save")) }
                         }
                     }
                 } else {
@@ -475,10 +499,10 @@ fn channel_settings(store: Store, id: Id) -> View {
             div(class="flex items-center gap-1 rounded bg-[var(--hover)] p-1 pl-2") {
                 span(class="channel-badge h-9 w-9") { (icon("folder-with-files", "h-[18px] w-[18px]")) }
                 div(class="min-w-0 flex-1") {
-                    p(class="text-sm font-medium") { "Files" }
-                    p(class="text-xs text-muted") { "Notes, canvases, pages, PDFs and code, kept in this channel's repository." }
+                    p(class="text-sm font-medium") { (tr("Files")) }
+                    p(class="text-xs text-muted") { (tr("Notes, canvases, pages, PDFs and code, kept in this channel's repository.")) }
                 }
-                button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| { store.pane.set(Pane::Folder); store.dialog.set(None); }) { "Open" }
+                button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| { store.pane.set(Pane::Folder); store.dialog.set(None); }) { (tr("Open")) }
             }
             (crate::data_folder::settings_row(store, id))
             (if importing.get() {
@@ -486,17 +510,17 @@ fn channel_settings(store: Store, id: Id) -> View {
             } else {
                 view! {
                     button(r#type="button", class="btn btn-small w-fit", on:click=move |_| importing.set(true)) {
-                        (icon("import", "h-4 w-4")) "Bring in a project from GitHub or elsewhere"
+                        (icon("import", "h-4 w-4")) (tr("Bring in a project from GitHub or elsewhere"))
                     }
                 }
             })
             div {
                 div(class="flex items-center justify-between pb-1/2") {
-                    span(class="label mb-0") { (move || format!("People · {}", members.with(Vec::len))) }
+                    span(class="label mb-0") { (move || trf("People · {count}", &[("count", &members.with(Vec::len))])) }
                     (if may_manage {
                         view! {
                             button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| inviting.set(!inviting.get())) {
-                                (icon("user-plus-rounded", "h-4 w-4")) (if inviting.get() { "Done" } else { "Invite" })
+                                (icon("user-plus-rounded", "h-4 w-4")) (if inviting.get() { tr("Done") } else { tr("Invite") })
                             }
                         }
                     } else {
@@ -507,7 +531,7 @@ fn channel_settings(store: Store, id: Id) -> View {
                     view! {
                         div(class="mb-1 rounded bg-[var(--hover)] p-1/2") {
                             (if outsiders.with(Vec::is_empty) {
-                                view! { p(class="px-1 py-1 text-sm text-faint") { "Everyone in the workspace is here." } }
+                                view! { p(class="px-1 py-1 text-sm text-faint") { (tr("Everyone in the workspace is here.")) } }
                             } else {
                                 view! {
                                     Keyed(
@@ -527,7 +551,12 @@ fn channel_settings(store: Store, id: Id) -> View {
                         list=members,
                         view=move |user| {
                             let (display, username) = store.user(user).map_or((String::new(), String::new()), |u| (u.display_name, u.username));
-                            let note = if user == creator { " · created it" } else { "" };
+                            let handle = if user == creator {
+                                trf("@{handle} · created it", &[("handle", &username)])
+                            } else {
+                                format!("@{username}")
+                            };
+                            let display = if user == me { trf("{name} (you)", &[("name", &display)]) } else { display };
                             let picture = face(store, user, "h-8 w-8 text-[11px]");
                             let tag = role_tag_in(store, user, Some(id));
                             // (Its last lead stays until someone else leads it; only a head takes a head out.)
@@ -539,18 +568,18 @@ fn channel_settings(store: Store, id: Id) -> View {
                                     (picture)
                                     span(class="min-w-0 flex-1 leading-tight") {
                                         span(class="flex min-w-0 items-center gap-1/2") {
-                                            span(class="truncate font-medium") { (display) (if user == me { " (you)" } else { "" }) }
+                                            span(class="truncate font-medium") { (display) }
                                             (tag)
                                         }
-                                        span(class="block truncate text-xs text-faint") { "@" (username) (note) }
+                                        span(class="block truncate text-xs text-faint") { (handle) }
                                     }
                                     (if stays() {
                                         view! {}
                                     } else if user == me {
-                                        view! { button(r#type="button", class="btn btn-small btn-danger", on:click=move |_| remove(user)) { "Leave" } }
+                                        view! { button(r#type="button", class="btn btn-small btn-danger", on:click=move |_| remove(user)) { (tr("Leave")) } }
                                     } else if may_remove {
                                         view! {
-                                            button(r#type="button", class="btn btn-icon btn-small btn-danger", aria-label="Remove from the channel", title="Remove from the channel", on:click=move |_| remove(user)) {
+                                            button(r#type="button", class="btn btn-icon btn-small btn-danger", aria-label=tr("Remove from the channel"), title=tr("Remove from the channel"), on:click=move |_| remove(user)) {
                                                 (icon("close-circle", "h-4 w-4"))
                                             }
                                         }
@@ -583,14 +612,14 @@ pub fn Dialogs() -> View {
         (match which.get() {
             None => view! {},
             Some(kind) => untrack(|| match kind {
-                Dialog::NewChannel => dialog(close, "New channel", false, new_channel(store)),
-                Dialog::NewDirect => dialog(close, "New conversation", false, crate::parties::new_conversation(store)),
+                Dialog::NewChannel => dialog(close, tr("New channel"), false, new_channel(store)),
+                Dialog::NewDirect => dialog(close, tr("New conversation"), false, crate::parties::new_conversation(store)),
                 Dialog::Channel(id) => {
                     let manages = store.may_in(Act::EditChannel, id);
-                    dialog(close, if manages { "Channel settings" } else { "Channel" }, false, channel_settings(store, id))
+                    dialog(close, if manages { tr("Channel settings") } else { tr("Channel") }, false, channel_settings(store, id))
                 }
-                Dialog::EntryIcon(id) => dialog(close, "Icon", false, crate::notes::entry_icon(store, id)),
-                Dialog::Profile(id) => dialog(close, "Profile", true, crate::profile::party_profile(store, id)),
+                Dialog::EntryIcon(id) => dialog(close, tr("Icon"), false, crate::notes::entry_icon(store, id)),
+                Dialog::Profile(id) => dialog(close, tr("Profile"), true, crate::profile::party_profile(store, id)),
             }),
         })
         }

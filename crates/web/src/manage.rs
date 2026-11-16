@@ -21,9 +21,10 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     api,
+    i18n::{plural, pluralf, tr, trf},
     settings::{card, picked_file, square_picture},
     store::{Screen, Store},
-    ui::{avatar, icon},
+    ui::{avatar, icon, with_code},
     updates::update_switch,
 };
 
@@ -44,15 +45,20 @@ pub(crate) fn listed(users: &[User], me: Id, role: Role) -> Vec<Id> {
 /// How many channels a party is in, in words.
 pub(crate) fn in_channels(count: usize) -> String {
     match count {
-        0 => "In no channel".to_owned(),
-        1 => "In 1 channel".to_owned(),
-        n => format!("In {n} channels"),
+        0 => tr("In no channel").to_owned(),
+        n => plural(n, "In {n} channel", "In {n} channels"),
     }
 }
 
-/// A number of conversations, in words.
-fn conversations(count: u32) -> String {
-    if count == 1 { "1 conversation".to_owned() } else { format!("{count} conversations") }
+/// A problem the protocol's check finds with a bio (`clean_bio`, in English, which the server says too), in the
+/// language shown; one this page does not know, as the check says it.
+pub(crate) fn bio_problem_words(problem: &'static str) -> &'static str {
+    match problem {
+        "A bio is 300 characters at most." => tr("A bio is 300 characters at most."),
+        "A bio is 5 lines at most." => tr("A bio is 5 lines at most."),
+        "A bio holds no control characters." => tr("A bio holds no control characters."),
+        other => other,
+    }
 }
 
 /// Where the agents' work stands, as the server says (to the admin only), kept current while the settings show: as
@@ -146,8 +152,13 @@ fn work_row(store: Store, id: Id, work: Work) -> View {
             sending.set(false);
             let name = store.user(id).map(|u| u.display_name).unwrap_or_default();
             match stopped {
-                Ok(0) => result.set(Some(format!("{name} had nothing under way any more."))),
-                Ok(places) => result.set(Some(format!("Stopped {name}'s work in {}.", conversations(places)))),
+                Ok(0) => result.set(Some(trf("{name} had nothing under way any more.", &[("name", &name)]))),
+                Ok(places) => result.set(Some(pluralf(
+                    places,
+                    "Stopped {name}'s work in {n} conversation.",
+                    "Stopped {name}'s work in {n} conversations.",
+                    &[("name", &name)],
+                ))),
                 Err(e) => store.fail(e),
             }
             work.refresh();
@@ -157,11 +168,11 @@ fn work_row(store: Store, id: Id, work: Work) -> View {
     let state = move || {
         let w = now.get_clone();
         if w.places > 0 {
-            format!("At work in {}", conversations(w.places))
+            plural(w.places, "At work in {n} conversation", "At work in {n} conversations")
         } else if w.stopping > 0 {
-            "Stopping…".to_owned()
+            tr("Stopping…").to_owned()
         } else {
-            "Nothing under way".to_owned()
+            tr("Nothing under way").to_owned()
         }
     };
     view! {
@@ -169,7 +180,7 @@ fn work_row(store: Store, id: Id, work: Work) -> View {
             span {
                 span(class="block") { (state()) }
                 span(class="block text-xs text-faint", aria-live="polite") {
-                    (result.get_clone().unwrap_or_else(|| "Stop ends its turns and their subagents, in every conversation.".to_owned()))
+                    (result.get_clone().unwrap_or_else(|| tr("Stop ends its turns and their subagents, in every conversation.").to_owned()))
                 }
             }
             button(
@@ -179,7 +190,7 @@ fn work_row(store: Store, id: Id, work: Work) -> View {
                 on:click=stop,
             ) {
                 (icon("stop-circle", "h-[18px] w-[18px]"))
-                (if stopping() { "Stopping…" } else { "Stop" })
+                (if stopping() { tr("Stopping…") } else { tr("Stop") })
             }
         }
     }
@@ -221,9 +232,13 @@ fn stop_all_row(store: Store, work: Work) -> View {
                 store.fail(e);
             }
             result.set(Some(if places == 0 {
-                "The agents had nothing under way any more.".to_owned()
+                tr("The agents had nothing under way any more.").to_owned()
             } else {
-                format!("Stopped the agents' work in {}.", conversations(places))
+                plural(
+                    places,
+                    "Stopped the agents' work in {n} conversation.",
+                    "Stopped the agents' work in {n} conversations.",
+                )
             }));
             work.refresh();
         });
@@ -232,7 +247,7 @@ fn stop_all_row(store: Store, work: Work) -> View {
     view! {
         div(class="setting-row text-sm") {
             span(class="text-muted", aria-live="polite") {
-                (result.get_clone().unwrap_or_else(|| "Stops every agent's work, in every conversation.".to_owned()))
+                (result.get_clone().unwrap_or_else(|| tr("Stops every agent's work, in every conversation.").to_owned()))
             }
             button(
                 r#type="button",
@@ -241,7 +256,7 @@ fn stop_all_row(store: Store, work: Work) -> View {
                 on:click=stop,
             ) {
                 (icon("stop-circle", "h-[18px] w-[18px]"))
-                (if stopping() { "Stopping…" } else { "Stop all agents" })
+                (if stopping() { tr("Stopping…") } else { tr("Stop all agents") })
             }
         }
     }
@@ -269,7 +284,7 @@ pub fn agents_card(store: Store) -> View {
     let several = create_selector(move || agents.with(|all| all.len() > 1));
     let content = view! {
         (if agents.with(Vec::is_empty) {
-            view! { p(class="hint") { "No agent is in the workspace." } }
+            view! { p(class="hint") { (tr("No agent is in the workspace.")) } }
         } else {
             view! {}
         })
@@ -278,7 +293,8 @@ pub fn agents_card(store: Store) -> View {
             Keyed(list=agents, view=move |id| agent_row(store, id, work), key=|id| *id)
         }
     };
-    let card = card("Agents", "Only the heads see this, change an agent's picture and name, and stop its work.", content);
+    let card =
+        card(tr("Agents"), tr("Only the heads see this, change an agent's picture and name, and stop its work."), content);
     view! { div(r#ref=work.card) { (card) } }
 }
 
@@ -295,7 +311,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
     let bio = create_signal(store.user(id).map(|u| u.bio).unwrap_or_default());
     let saved_bio = create_selector(move || store.user(id).map(|u| u.bio).unwrap_or_default());
     let bio_changed = move || bio.with(|b| saved_bio.with(|s| b.trim() != s));
-    let bio_problem = create_selector(move || bio.with(|b| polybius_protocol::clean_bio(b).err()));
+    let bio_problem = create_selector(move || bio.with(|b| polybius_protocol::clean_bio(b).err().map(bio_problem_words)));
     let save_bio = move |e: web_sys::SubmitEvent| {
         e.prevent_default();
         let form = EditParty { bio: Some(bio.get_clone()), ..EditParty::default() };
@@ -345,7 +361,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
                     if name.is_alive() {
                         name.set(user.display_name.clone());
                     }
-                    store.notice.set(Some(format!("The agent is now called {}.", user.display_name)));
+                    store.notice.set(Some(trf("The agent is now called {name}.", &[("name", &user.display_name)])));
                     take(user);
                 }
                 Err(e) => store.fail(e),
@@ -364,33 +380,43 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
     let (may_grant_update, may_grant_monitor, may_give_server) =
         untrack(|| (store.may(Act::GrantUpdate), store.may(Act::GrantMonitor), store.may(Act::GiveAgentServerAccess)));
     let updates = if may_grant_update {
-        right("May update", "Updates and rolls back Polybius, only for someone who may update too.", update_switch(store, id))
+        right(
+            tr("May update"),
+            tr("Updates and rolls back Polybius, only for someone who may update too."),
+            update_switch(store, id),
+        )
     } else {
         view! {}
     };
     let monitors = if may_grant_monitor {
         right(
-            "May monitor the server",
-            "Lets it watch the server's resources. It has no tool for that yet.",
+            tr("May monitor the server"),
+            tr("Lets it watch the server's resources. It has no tool for that yet."),
             crate::monitor::monitor_control(store, id),
         )
     } else {
         view! {}
     };
     let subagents = right(
-        "Subagents at once",
-        "From 0 to 10, for all its work together. It is told at each turn, and Polybius refuses more; a lower number stops none already running.",
+        tr("Subagents at once"),
+        tr(
+            "From 0 to 10, for all its work together. It is told at each turn, and Polybius refuses more; a lower number stops none already running.",
+        ),
         crate::subagents::limit_stepper(store, id),
     );
     let session = right(
-        "Session limit",
-        "How long each of its sessions may run. Near it, a session at work is told to round things up; at it, to finish, and it is closed 10 minutes later.",
+        tr("Session limit"),
+        tr(
+            "How long each of its sessions may run. Near it, a session at work is told to round things up; at it, to finish, and it is closed 10 minutes later.",
+        ),
         crate::session_limit::limit_menu(store, id),
     );
     let gpu = if may_give_server {
         right(
-            "Graphics cards",
-            "Lets its commands run on the server's graphics cards (CUDA, Vulkan, wgpu). They are shared with whatever else runs on the server.",
+            tr("Graphics cards"),
+            tr(
+                "Lets its commands run on the server's graphics cards (CUDA, Vulkan, wgpu). They are shared with whatever else runs on the server.",
+            ),
             crate::agent_access::gpu_switch(store, id),
         )
     } else {
@@ -401,19 +427,19 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
     let reading_rights = match reading {
         Some(read) => view! {
             (right(
-                "Read the server",
-                "Lists folders, reads text files and runs programs that only read, on the whole server beyond its container, as the server's user. Never a file of secrets, and secret-looking values are hidden. For an admin's requests.",
+                tr("Read the server"),
+                tr("Lists folders, reads text files and runs programs that only read, on the whole server beyond its container, as the server's user. Never a file of secrets, and secret-looking values are hidden. For an admin's requests."),
                 read.read_switch(),
             ))
             (right(
-                "Read terminals without asking",
-                "Its terminal tool then reads an admin's terminal at once, with no card, secret-looking values hidden. For an admin's requests.",
+                tr("Read terminals without asking"),
+                tr("Its terminal tool then reads an admin's terminal at once, with no card, secret-looking values hidden. For an admin's requests."),
                 read.terminals_switch(),
             ))
             (if read.anyone_matters() {
                 right(
-                    "Anyone may ask it to read the server",
-                    "Lets it read the server and the terminals for anyone's requests, not only an admin's.",
+                    tr("Anyone may ask it to read the server"),
+                    tr("Lets it read the server and the terminals for anyone's requests, not only an admin's."),
                     read.anyone_switch(),
                 )
             } else {
@@ -425,15 +451,17 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
     let reads = match reading {
         Some(read) => view! {
             div {
-                span(class="label") { "Server reads" }
+                span(class="label") { (tr("Server reads")) }
                 (read.calls())
             }
         },
         None => view! {},
     };
     let wake = right(
-        "Tell it when someone comes back online",
-        "After 10 minutes or more offline, once an hour at most for each person. It is told in its direct conversation with them, for it alone, and answers there only if it has something for them.",
+        tr("Tell it when someone comes back online"),
+        tr(
+            "After 10 minutes or more offline, once an hour at most for each person. It is told in its direct conversation with them, for it alone, and answers there only if it has something for them.",
+        ),
         crate::wake::wake_switch(store, id),
     );
     let looks = crate::looks::section(store, id);
@@ -442,7 +470,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
         let section = crate::agent_access::folders_section(store, id);
         view! {
             div {
-                span(class="label") { "Server folders" }
+                span(class="label") { (tr("Server folders")) }
                 (section)
             }
         }
@@ -459,10 +487,10 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
                         if let Some(input) = picker.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) { input.click(); }
                     }) {
                         (icon("camera-add", "h-[18px] w-[18px]"))
-                        (if uploading.get() { "Uploading…" } else if has_picture.get() { "Change the picture" } else { "Add a picture" })
+                        (if uploading.get() { tr("Uploading…") } else if has_picture.get() { tr("Change the picture") } else { tr("Add a picture") })
                     }
                     (if has_picture.get() {
-                        view! { button(r#type="button", class="btn btn-danger", on:click=remove_picture) { "Remove" } }
+                        view! { button(r#type="button", class="btn btn-danger", on:click=remove_picture) { (tr("Remove")) } }
                     } else {
                         view! {}
                     })
@@ -470,28 +498,28 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
             }
             form(class="flex items-end gap-1", on:submit=save) {
                 label(class="block min-w-0 flex-1") {
-                    span(class="label") { "Name" }
+                    span(class="label") { (tr("Name")) }
                     input(class="field", maxlength="64", bind:value=name)
                 }
                 (if changed() {
-                    view! { button(r#type="submit", class="btn btn-primary h-11") { "Save" } }
+                    view! { button(r#type="submit", class="btn btn-primary h-11") { (tr("Save")) } }
                 } else {
                     view! {}
                 })
             }
             form(class="block", on:submit=save_bio) {
                 label(class="block") {
-                    span(class="label") { "Bio" }
-                    textarea(class="field", rows="3", maxlength="300", placeholder="A few words about it", aria-invalid=move || bio_problem.get().is_some().to_string(), bind:value=bio)
+                    span(class="label") { (tr("Bio")) }
+                    textarea(class="field", rows="3", maxlength="300", placeholder=tr("A few words about it"), aria-invalid=move || bio_problem.get().is_some().to_string(), bind:value=bio)
                 }
                 (match bio_problem.get() {
                     Some(problem) => view! { p(class="hint text-record", aria-live="polite") { (problem) } },
-                    None => view! { p(class="hint") { "Shown on its profile, to everyone here." } },
+                    None => view! { p(class="hint") { (tr("Shown on its profile, to everyone here.")) } },
                 })
                 (if bio_changed() {
                     view! {
                         div(class="flex justify-end pt-1/2") {
-                            button(r#type="submit", class="btn btn-primary", disabled=move || bio_problem.get().is_some()) { "Save the bio" }
+                            button(r#type="submit", class="btn btn-primary", disabled=move || bio_problem.get().is_some()) { (tr("Save the bio")) }
                         }
                     }
                 } else {
@@ -499,30 +527,30 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
                 })
             }
             div {
-                span(class="label") { "Username" }
+                span(class="label") { (tr("Username")) }
                 p(class="text-sm") { (handle.get_clone()) }
-                p(class="hint") { "How people mention it. The server's configuration sets it." }
+                p(class="hint") { (tr("How people mention it. The server's configuration sets it.")) }
             }
             div {
-                span(class="label mb-0") { "Work" }
+                span(class="label mb-0") { (tr("Work")) }
                 (work_row(store, id, work))
             }
             div {
-                span(class="label mb-0") { "Rights" }
+                span(class="label mb-0") { (tr("Rights")) }
                 ul(class="divide-y divide-border text-sm") { (updates) (monitors) (subagents) (session) (gpu) (reading_rights) (wake) }
             }
             div {
-                span(class="label") { "Scheduled looks" }
+                span(class="label") { (tr("Scheduled looks")) }
                 (looks)
             }
             div {
-                span(class="label") { "Archived channels" }
+                span(class="label") { (tr("Archived channels")) }
                 (archived)
             }
             (folders)
             (reads)
             button(r#type="button", class="btn btn-small btn-glass", on:click=open_settings) {
-                (icon("settings", "h-4 w-4")) "Model, effort and sign-in"
+                (icon("settings", "h-4 w-4")) (tr("Model, effort and sign-in"))
             }
         }
     }
@@ -555,7 +583,7 @@ pub fn members_card(store: Store) -> View {
     });
     let content = view! {
         (if members.with(Vec::is_empty) {
-            view! { p(class="hint") { "No one else is in the workspace yet. Invite someone in the Workspace card." } }
+            view! { p(class="hint") { (tr("No one else is in the workspace yet. Invite someone in the Workspace card.")) } }
         } else {
             view! {}
         })
@@ -564,8 +592,10 @@ pub fn members_card(store: Store) -> View {
         }
     };
     card(
-        "People",
-        "Only the heads see this. People change their own name and picture. A head runs the workspace; a crown makes someone a lead of that channel, who runs it.",
+        tr("People"),
+        tr(
+            "Only the heads see this. People change their own name and picture. A head runs the workspace; a crown makes someone a lead of that channel, who runs it.",
+        ),
         content,
     )
 }
@@ -620,7 +650,10 @@ fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, 
     });
     let remove = move |channel: &ChannelName| {
         let person = who.with_untracked(|(name, _)| name.clone());
-        let question = format!("Remove {person} from #{}? They will need someone in it to invite them back.", channel.name);
+        let question = trf(
+            "Remove {person} from #{channel}? They will need someone in it to invite them back.",
+            &[("person", &person), ("channel", &channel.name)],
+        );
         if !web_sys::window().and_then(|w| w.confirm_with_message(&question).ok()).unwrap_or(false) {
             return;
         }
@@ -631,9 +664,10 @@ fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, 
             }
         });
     };
-    let count = move || channels.with(|c| c.as_ref().map(|c| in_channels(c.len())).unwrap_or_else(|| "Channels".to_owned()));
+    let count =
+        move || channels.with(|c| c.as_ref().map(|c| in_channels(c.len())).unwrap_or_else(|| tr("Channels").to_owned()));
     let chips = move || {
-        let Some(list) = channels.get_clone() else { return view! { p(class="hint mt-0") { "Looking…" } } };
+        let Some(list) = channels.get_clone() else { return view! { p(class="hint mt-0") { (tr("Looking…")) } } };
         let person = who.with_untracked(|(name, _)| name.clone());
         let chips = list
             .into_iter()
@@ -652,9 +686,9 @@ fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, 
                 let channel_id = channel.id;
                 let crown = {
                     let label = if leads {
-                        format!("{person} leads {}: no longer", channel.name)
+                        trf("{person} leads {channel}: no longer", &[("person", &person), ("channel", &channel.name)])
                     } else {
-                        format!("Make {person} a lead of {}", channel.name)
+                        trf("Make {person} a lead of {channel}", &[("person", &person), ("channel", &channel.name)])
                     };
                     let title = label.clone();
                     view! {
@@ -668,7 +702,7 @@ fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, 
                         ) { (icon(if leads { "bold/crown-minimalistic" } else { "crown-minimalistic" }, "h-3.5 w-3.5")) }
                     }
                 };
-                let label = format!("Remove {person} from #{}", channel.name);
+                let label = trf("Remove {person} from #{channel}", &[("person", &person), ("channel", &channel.name)]);
                 let title = label.clone();
                 let action = view! {
                     button(r#type="button", class="btn btn-icon btn-danger h-5 w-5", title=title, aria-label=label, on:click=move |_| remove(&channel)) {
@@ -695,24 +729,27 @@ fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, 
         }
         let on = head.get();
         let person = who.with_untracked(|(name, _)| name.clone());
-        let label =
-            if on { format!("{person} is a head: no longer") } else { format!("Make {person} a head of the workspace") };
+        let label = if on {
+            trf("{person} is a head: no longer", &[("person", &person)])
+        } else {
+            trf("Make {person} a head of the workspace", &[("person", &person)])
+        };
         let title = label.clone();
         view! {
             button(r#type="button", class="btn btn-small btn-glass shrink-0", title=title, aria-label=label, on:click=move |_| set_head(store, id, !on)) {
-                (if on { "Remove head" } else { "Make head" })
+                (if on { tr("Remove head") } else { tr("Make head") })
             }
         }
     };
     let updates = if may_grant_update {
-        right("May update", "Updates and rolls back Polybius.", update_switch(store, id))
+        right(tr("May update"), tr("Updates and rolls back Polybius."), update_switch(store, id))
     } else {
         view! {}
     };
     let monitors = if may_grant_monitor {
         right(
-            "May monitor the server",
-            "Sees the server's resources live: its processors, memory, disks, network and processes.",
+            tr("May monitor the server"),
+            tr("Sees the server's resources live: its processors, memory, disks, network and processes."),
             crate::monitor::monitor_control(store, id),
         )
     } else {
@@ -779,14 +816,14 @@ pub fn admins_card(store: Store) -> View {
     };
     let row = move |id: Id, admin: bool| {
         let (name, handle) = store.user(id).map(|u| (u.display_name, format!("@{}", u.username))).unwrap_or_default();
-        let you = if id == me { " (you)" } else { "" };
+        let name_shown = if id == me { trf("{name} (you)", &[("name", &name)]) } else { name.clone() };
         let action = if admin && admins.with(Vec::len) <= 1 {
             view! {}
         } else {
             let (word, label) = if admin {
-                ("Remove", format!("{name} is an admin: no longer"))
+                (tr("Remove"), trf("{name} is an admin: no longer", &[("name", &name)]))
             } else {
-                ("Make an admin", format!("Make {name} an admin"))
+                (tr("Make an admin"), trf("Make {name} an admin", &[("name", &name)]))
             };
             let title = label.clone();
             view! {
@@ -801,7 +838,7 @@ pub fn admins_card(store: Store) -> View {
                 span(class="flex min-w-0 items-center gap-1") {
                     (avatar(store, id, "h-8 w-8 text-[11px]"))
                     span(class="min-w-0 leading-tight") {
-                        span(class="block truncate font-medium") { (name) (you) }
+                        span(class="block truncate font-medium") { (name_shown) }
                         span(class="block truncate text-xs text-faint") { (handle) }
                     }
                 }
@@ -812,12 +849,16 @@ pub fn admins_card(store: Store) -> View {
     let question = move || {
         asking.get().map(|(id, admin)| {
             let name = store.user(id).map(|u| u.display_name).unwrap_or_default();
-            if admin { format!("Make {name} an admin?") } else { format!("{name} will no longer be an admin.") }
+            if admin {
+                trf("Make {name} an admin?", &[("name", &name)])
+            } else {
+                trf("{name} will no longer be an admin.", &[("name", &name)])
+            }
         })
     };
     let content = view! {
         div {
-            span(class="label") { "Admins" }
+            span(class="label") { (tr("Admins")) }
             ul(class="divide-y divide-border text-sm") {
                 Keyed(list=admins, view=move |id| row(id, true), key=|id| *id)
             }
@@ -827,7 +868,7 @@ pub fn admins_card(store: Store) -> View {
         } else {
             view! {
                 div {
-                    span(class="label") { "Everyone else" }
+                    span(class="label") { (tr("Everyone else")) }
                     ul(class="divide-y divide-border text-sm") {
                         Keyed(list=others, view=move |id| row(id, false), key=|id| *id)
                     }
@@ -837,28 +878,36 @@ pub fn admins_card(store: Store) -> View {
         (match question() {
             Some(question) => view! {
                 form(class="space-y-1 rounded bg-[var(--hover)] p-1", on:submit=confirm) {
-                    p(class="text-sm") { (question) " The other admins are told." }
+                    p(class="text-sm") { (question) " " (tr("The other admins are told.")) }
                     label(class="block") {
-                        span(class="label") { "Type your password to confirm" }
+                        span(class="label") { (tr("Type your password to confirm")) }
                         input(class="field", r#type="password", autocomplete="current-password", bind:value=password)
                     }
                     div(class="flex justify-end gap-1") {
-                        button(r#type="button", class="btn", on:click=move |_| asking.set(None)) { "Cancel" }
-                        button(r#type="submit", class="btn btn-primary", disabled=move || password.with(String::is_empty)) { "Confirm" }
+                        button(r#type="button", class="btn", on:click=move |_| asking.set(None)) { (tr("Cancel")) }
+                        button(r#type="submit", class="btn btn-primary", disabled=move || password.with(String::is_empty)) { (tr("Confirm")) }
                     }
                 }
             },
             None => view! {},
         })
         p(class="hint") {
-            "On the server, whoever holds it does the same: " span(class="font-mono") { "polybius admin" }
-            " lists the admins, " span(class="font-mono") { "polybius admin grant USERNAME" } " makes one, and "
-            span(class="font-mono") { "polybius admin revoke USERNAME" } " takes it back. There is always one at least."
+            (with_code(
+                tr("On the server, whoever holds it does the same: {list} lists the admins, {grant} makes one, and {revoke} \
+                    takes it back. There is always one at least."),
+                &[
+                    ("list", "polybius admin".to_owned()),
+                    ("grant", "polybius admin grant USERNAME".to_owned()),
+                    ("revoke", "polybius admin revoke USERNAME".to_owned()),
+                ],
+            ))
         }
     };
     card(
-        "Admins",
-        "Only the admins see this. An admin reaches the server itself: its terminal, updates, backups, build folders and address. It is no role, and shows nowhere.",
+        tr("Admins"),
+        tr(
+            "Only the admins see this. An admin reaches the server itself: its terminal, updates, backups, build folders and address. It is no role, and shows nowhere.",
+        ),
         content,
     )
 }
