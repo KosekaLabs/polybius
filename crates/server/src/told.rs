@@ -1,15 +1,24 @@
 //! What Polybius tells an agent on its own. Two things live here: the way it tells the agent something for it alone,
 //! in a place and for a person (someone came back online, see `wake`; someone downloaded a file it sent, see
-//! `downloads`), without a message there; and the log of everything it so tells it (those, the notices of people's
-//! messages, its scheduled looks, the notes of a restart or of its session's limit, the reminders that come with each
-//! turn), which the agent looks up with its `notices` tool, so a notice it missed or forgot is never lost to it.
+//! `downloads`; someone started writing, see `writing`), without a message there; and the log of everything it so
+//! tells it (those, the notices of people's messages, its scheduled looks, the notes of a restart or of its session's
+//! limit, the reminders that come with each turn), which the agent looks up with its `notices` tool, so a notice it
+//! missed or forgot is never lost to it.
+//!
+//! Telling it something for it alone goes into the turn of its session at work in that place, if one is (as a note of
+//! Polybius's, which it answers only quiet if there is nothing to say); otherwise, once no other work is under way
+//! there (or not at all, when it would come too late), as a piece of work of its own, unseen by the place's members,
+//! with the person's rights, which gives way to whatever they ask meanwhile. These notices are how Polybius works:
+//! they have no setting.
 //!
 //! The principle (the Blueprint's "Agents: notices and tools"): whatever Polybius puts into an agent's context on its
 //! own, the agent can also ask for itself with a tool call.
 
+use std::time::Duration;
+
 use polybius_protocol::{Channel, Id, Message, User};
 
-use crate::{AppState, ended::Ending, jobs::Job, jobs::Place, work::Done};
+use crate::{AppState, agents::Agent, ended::Ending, jobs::Job, jobs::Place, work::Done};
 
 /// How many notices are kept for each agent (the oldest go first).
 pub const KEPT: i64 = 200;
@@ -17,7 +26,95 @@ pub const KEPT: i64 = 200;
 const LONGEST: usize = 8_000;
 
 /// How often the work of telling the agent something looks whether something else was asked of it in that place.
-const GIVE_WAY_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+const GIVE_WAY_EVERY: Duration = Duration::from_millis(500);
+/// How often telling the agent something looks whether other work in the place ended.
+const LOOK_EVERY: Duration = Duration::from_secs(2);
+
+/// How a notice for the agent alone reached it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivered {
+    /// Into the turn of its session at work there.
+    Joined,
+    /// As a piece of work of its own.
+    Ran,
+    /// Not at all: other work was under way there for longer than it could wait.
+    Skipped,
+}
+
+/// The agent working in the workspace (the one configured), with its configuration, if it can work (Claude Code,
+/// contained, signed in); else nothing, and why is logged (`what`: what it would be told).
+pub async fn working_agent(state: &AppState, what: &str) -> Option<(Agent, User)> {
+    let config = crate::agents::configured_in(&state.db).await?;
+    let found = crate::auth::user_where(&state.db, "username = ?1 AND is_agent = 1", config.username.as_str()).await;
+    let Ok(Some((agent, _))) = found else { return None };
+    if let Some(problem) = crate::work::unable(state, &config).await {
+        tracing::info!("{} is not told {what}: {problem}", agent.username);
+        return None;
+    }
+    Some((config, agent))
+}
+
+/// Tells `agent` something for it alone (`words`, given whether it comes into a turn under way) in `channel` (the
+/// thread `thread_root` in it), for `person`, at the time `at`: into the turn of its session at work there, if one is;
+/// otherwise as `tell_in` does with `run`, once no other work is under way there, waiting `wait` at most for it (not at
+/// all if it is zero).
+#[allow(clippy::too_many_arguments)]
+pub async fn deliver<R>(
+    state: &AppState,
+    agent: &User,
+    person: &User,
+    channel: &Channel,
+    thread_root: Option<Id>,
+    at: i64,
+    words: &(dyn Fn(bool) -> String + Sync),
+    wait: Duration,
+    run: R,
+) -> Result<Delivered, String>
+where
+    R: AsyncFnOnce(&Channel, &Message, &Job, &str) -> Result<Done, String>,
+{
+    let place = (channel.id, thread_root);
+    let until = std::time::Instant::now() + wait;
+    loop {
+        if crate::resident::at_work(place) && crate::work::tell_session(place, &words(true)).await {
+            return Ok(Delivered::Joined);
+        }
+        if !crate::jobs::snapshot().iter().any(|job| (job.channel_id, job.thread_root) == place) {
+            break;
+        }
+        if std::time::Instant::now() >= until {
+            return Ok(Delivered::Skipped);
+        }
+        tokio::time::sleep(LOOK_EVERY).await;
+    }
+    tell_in(state, agent, person, channel, thread_root, at, &words(false), run).await.map(|()| Delivered::Ran)
+}
+
+/// `deliver`, with the agent's own work doing it (`config`: its configuration), and how it went logged (`what`: what
+/// it is told).
+#[allow(clippy::too_many_arguments)]
+pub async fn deliver_as_work(
+    state: &AppState,
+    config: &Agent,
+    agent: &User,
+    person: &User,
+    channel: &Channel,
+    thread_root: Option<Id>,
+    at: i64,
+    words: &(dyn Fn(bool) -> String + Sync),
+    wait: Duration,
+    what: &str,
+) {
+    let run = async |c: &Channel, m: &Message, job: &Job, w: &str| {
+        crate::work::work(state, config, agent, c, m, job, crate::work::Asked::Told(w)).await
+    };
+    match deliver(state, agent, person, channel, thread_root, at, words, wait, run).await {
+        Ok(Delivered::Joined) => tracing::info!("{} is told in its session {what}", agent.username),
+        Ok(Delivered::Ran) => tracing::info!("{} was told {what}", agent.username),
+        Ok(Delivered::Skipped) => tracing::info!("{} is not told {what}: other work is under way there", agent.username),
+        Err(problem) => tracing::warn!("{} could not be told {what}: {problem}", agent.username),
+    }
+}
 
 /// A notice as kept.
 #[derive(Debug, Clone, PartialEq)]

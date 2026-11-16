@@ -2,8 +2,8 @@
 //! that goes on from one time to the next (one continuing session), with the rights of the workspace's admin, who set
 //! it up (`agents::look_in`). The admin sets them in the settings, for each agent: whether it looks at all, and how
 //! often at each channel. They are kept in the settings (`agent_looks_{agent}`); at the first start with none kept,
-//! `POLYBIUS_AGENT_SCHEDULE` (entries `CHANNEL:MINUTES`, separated by commas) gives them their first value, and is
-//! ignored from then on. A change applies at once. When each look starts is kept in the settings too, so the rhythm
+//! `POLYBIUS_AGENT_SCHEDULE` (entries `CHANNEL:MINUTES`, or `CHANNEL` for every 30 minutes, separated by commas) gives
+//! them their first value, and is ignored from then on. A change applies at once. When each look starts is kept in the settings too, so the rhythm
 //! goes on across restarts and changes: the next look comes one interval after the last one started, or soon when that
 //! is past.
 
@@ -17,7 +17,9 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use polybius_protocol::{AgentLooks, Channel, Id, MAX_LOOK_MINUTES, MIN_LOOK_MINUTES, ScheduledLook, User};
+use polybius_protocol::{
+    AgentLooks, Channel, DEFAULT_LOOK_MINUTES, Id, MAX_LOOK_MINUTES, MIN_LOOK_MINUTES, ScheduledLook, User,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
@@ -53,14 +55,13 @@ impl Plan {
         self.looks.iter().find(|l| self.on && l.channel == channel).map(|l| l.minutes)
     }
 
-    /// The looks `POLYBIUS_AGENT_SCHEDULE` sets (`spec`), at the channels of those names that exist; on if it names any.
+    /// The looks `POLYBIUS_AGENT_SCHEDULE` sets (`spec`), at the channels of those names that exist (every
+    /// `DEFAULT_LOOK_MINUTES` where an entry gives no minutes); on if it names any.
     fn from_env(spec: &str, channels: &[Channel]) -> Self {
         let mut looks: Vec<Look> = Vec::new();
+        let default = DEFAULT_LOOK_MINUTES.to_string();
         for entry in spec.split(',').map(str::trim).filter(|e| !e.is_empty()) {
-            let Some((name, minutes)) = entry.split_once(':') else {
-                tracing::warn!("The agent's schedule entry {entry} is not CHANNEL:MINUTES");
-                continue;
-            };
+            let (name, minutes) = entry.split_once(':').unwrap_or((entry, default.as_str()));
             let Some(minutes) =
                 minutes.trim().parse::<i64>().ok().filter(|m| (MIN_LOOK_MINUTES..=MAX_LOOK_MINUTES).contains(m))
             else {
@@ -345,6 +346,8 @@ mod tests {
         assert_eq!(plan, Plan { on: true, looks: vec![Look { channel: 3, minutes: 30 }, Look { channel: 4, minutes: 120 }] });
         assert_eq!(plan.every(3), Some(30));
         assert_eq!(plan.every(5), None);
+        // A channel alone: every 30 minutes.
+        assert_eq!(Plan::from_env("engine", &channels).looks, [Look { channel: 4, minutes: 30 }]);
         // Nothing valid: none, and off.
         assert_eq!(Plan::from_env("nowhere:30", &channels), Plan::default());
         // Off, nothing runs.

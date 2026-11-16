@@ -524,6 +524,8 @@ pub struct ScheduledLook {
 
 /// The shortest and the longest time between two scheduled looks at a channel, in minutes (5 minutes, a week).
 pub const MIN_LOOK_MINUTES: i64 = 5;
+/// How often a look added in the settings, or named without minutes in `POLYBIUS_AGENT_SCHEDULE`, comes at first.
+pub const DEFAULT_LOOK_MINUTES: i64 = 30;
 pub const MAX_LOOK_MINUTES: i64 = 7 * 24 * 60;
 
 /// How many subagents an agent may run at once, for all its work together (`GET` and `PUT /api/agents/{id}/subagents`,
@@ -552,24 +554,8 @@ pub const SESSION_HOURS: [u32; 6] = [1, 2, 3, 6, 12, 24];
 pub const DEFAULT_SESSION_HOURS: u32 = 3;
 pub const MAX_SESSION_HOURS: u32 = 24;
 
-/// Whether an agent is told when someone comes back online (`GET` and `PUT /api/agents/{id}/wake`, those who manage the
-/// agents; on until turned off): a person back after `WAKE_AWAY_MINUTES` or more offline, at most once an hour each, in
-/// its direct conversation with them, for the agent alone.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentWake {
-    pub on: bool,
-}
-
-/// How long a person must have been offline for their return to be told to the agents, in minutes.
-pub const WAKE_AWAY_MINUTES: i64 = 10;
-
-/// Whether an agent is told when someone downloads a file it sent (`GET` and `PUT /api/agents/{id}/downloads`, those
-/// who manage the agents; on until turned off): once per person and file, at their first download, where the file was
-/// sent (or in its direct conversation with them, if they are not there), for the agent alone.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentDownloads {
-    pub on: bool,
-}
+/// How long a person must have been offline for their return to be told to the agent, in minutes.
+pub const WAKE_AWAY_MINUTES: i64 = 5;
 
 /// Whether an agent's commands may use the server's graphics cards (`GET` and `PUT /api/agents/{id}/gpu`, the admins
 /// only; off until an admin turns it on): its container then has the cards' devices, and runs CUDA, Vulkan or wgpu
