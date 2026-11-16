@@ -43,6 +43,7 @@ mod server;
 mod server_read;
 mod session_limit;
 mod settings;
+mod sidebar_width;
 mod store;
 mod subagents;
 mod terminal;

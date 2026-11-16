@@ -40,11 +40,13 @@
 			;(() => {
 				let theme = "mono",
 					mode = "system",
-					top = "auto"
+					top = "auto",
+					sidebar = null
 				try {
 					theme = localStorage.getItem("polybius-theme") || theme
 					mode = localStorage.getItem("polybius-mode") || mode
 					top = localStorage.getItem("polybius-status-bar") || top
+					sidebar = localStorage.getItem("polybius-sidebar-width")
 				} catch {}
 				// The default theme had another name before it was "mono".
 				if (theme === "koseka") theme = "mono"
@@ -57,6 +59,11 @@
 				document.documentElement.dataset.statusBar = under ? "under" : "auto"
 				const bar = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]')
 				if (bar) bar.content = dark || under ? "black-translucent" : "default"
+				// The sidebar's width chosen on this device, on a computer (sidebar_width.rs; themes.css keeps it within
+				// bounds), so the panes stand where they will stay from the first paint.
+				const width = Number.parseFloat(sidebar)
+				if (Number.isFinite(width) && width > 0)
+					document.documentElement.style.setProperty("--sidebar-chosen", `${Math.round(width)}px`)
 			})()
 			// The app fills the part of the screen that can be seen, above a phone's keyboard (styles.css, .app-root; the
 			// dialogs' frame and the notices follow it).
