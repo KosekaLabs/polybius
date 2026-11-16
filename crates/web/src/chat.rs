@@ -9,7 +9,7 @@ use std::{
 };
 
 use gloo_timers::callback::Timeout;
-use polybius_protocol::{Activity, ChannelKind, EditMessage, Id, Message, ReadMark, access::Act};
+use polybius_protocol::{Activity, Channel, ChannelKind, EditMessage, Id, Message, ReadMark, access::Act};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::spawn_local;
@@ -243,13 +243,28 @@ fn no_channel(store: Store) -> View {
     }
 }
 
+/// The channels the sidebar lists, as its CHANNELS title counts them: the channels among the places the person is
+/// in (those they see; their direct conversations are under Parties), in the workspace's order.
+fn listed_channels(places: &[Channel]) -> Vec<Id> {
+    places.iter().filter(|c| c.kind == ChannelKind::Channel).map(|c| c.id).collect()
+}
+
+/// How many entries a section of the sidebar lists, beside its title (CHANNELS 7): the title's own type, at a regular
+/// weight, so the number reads quieter than the word; none while the section is empty, where a line says so.
+pub fn section_count(count: impl Fn() -> usize + 'static) -> View {
+    view! {
+        (move || match count() {
+            0 => view! {},
+            n => view! { span(class="section-count") { (n.to_string()) } },
+        })
+    }
+}
+
 #[component]
 pub fn Sidebar() -> View {
     let store = use_context::<Store>();
     let me = store.me_id();
-    let channels = create_selector(move || {
-        store.channels.with(|cs| cs.iter().filter(|c| c.kind == ChannelKind::Channel).map(|c| c.id).collect::<Vec<_>>())
-    });
+    let channels = create_selector(move || store.channels.with(|cs| listed_channels(cs)));
     let space_name = create_selector(move || store.space.with(|s| s.name.clone()));
     let profile = create_selector(move || store.me.with(|m| m.as_ref().map(|u| (u.display_name.clone(), u.username.clone()))));
     // (Cross-faded, unless the sidebar slides away over it on a phone.)
@@ -288,7 +303,7 @@ pub fn Sidebar() -> View {
         }
         nav(class="under-bars from-top to-bottom absolute inset-0 overflow-y-auto overscroll-contain px-1", data-scroll-edges="fade") {
             div(class="side-heading") {
-                span(class="section-label") { "Channels" }
+                span(class="section-label") { "Channels" (section_count(move || channels.with(Vec::len))) }
                 // Making a channel is a head's.
                 (if store.may(Act::CreateChannel) {
                     view! {
@@ -1421,6 +1436,24 @@ mod tests {
         assert_eq!(header_faces(&members, &[4, 5]), [4, 5, 2], "its leads first, as they joined");
         assert_eq!(header_faces(&[5], &[5]), [5]);
         assert!(header_faces(&[], &[5]).is_empty());
+    }
+
+    fn place(id: Id, kind: &str, members: &[Id]) -> Channel {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "kind": kind, "name": format!("place-{id}"), "topic": "", "members": members,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_channels_title_counts_the_channels_the_person_sees() {
+        // What the server sends a person: the channels they are in, and their direct conversations.
+        let places =
+            [place(7, "channel", &[1, 2]), place(8, "direct", &[1, 2]), place(9, "channel", &[1]), place(10, "direct", &[1])];
+        assert_eq!(listed_channels(&places), [7, 9]);
+        // Someone in only the first of the two channels is sent only it, and sees one.
+        assert_eq!(listed_channels(&places[..2]).len(), 1);
+        assert!(listed_channels(&[place(8, "direct", &[1, 2])]).is_empty());
     }
 
     #[test]

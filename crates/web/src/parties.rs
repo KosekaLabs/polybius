@@ -498,21 +498,26 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
     }
 }
 
+/// The parties the sidebar lists, as its PARTIES title counts them: everyone in the workspace but oneself (whose own
+/// element sits apart, at the sidebar's bottom), the agents first, then people by name.
+fn listed_parties(users: &[polybius_protocol::User], me: Id) -> Vec<Id> {
+    let mut list: Vec<(bool, String, Id)> =
+        users.iter().filter(|u| u.id != me).map(|u| (!u.is_agent, u.display_name.to_lowercase(), u.id)).collect();
+    list.sort();
+    list.into_iter().map(|(_, _, id)| id).collect()
+}
+
 /// The sidebar's parties, everyone but oneself: the agents first, then the people by name; and a + to start a
 /// conversation from a search.
 pub fn parties_section(store: Store) -> View {
     let now = clock();
     let parties = create_selector(move || {
         let me = store.me_id();
-        let mut list: Vec<(bool, String, Id)> = store
-            .users
-            .with(|us| us.iter().filter(|u| u.id != me).map(|u| (!u.is_agent, u.display_name.to_lowercase(), u.id)).collect());
-        list.sort();
-        list.into_iter().map(|(_, _, id)| id).collect::<Vec<_>>()
+        store.users.with(|us| listed_parties(us, me))
     });
     view! {
         div(class="side-heading pt-2") {
-            span(class="section-label") { "Parties" }
+            span(class="section-label") { "Parties" (crate::chat::section_count(move || parties.with(Vec::len))) }
             button(
                 r#type="button",
                 class="btn btn-icon side-add",
@@ -614,6 +619,26 @@ mod tests {
     use super::*;
 
     const MINUTE: f64 = 60_000.0;
+
+    fn party(id: Id, name: &str, agent: bool) -> polybius_protocol::User {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "username": name.to_lowercase(), "display_name": name, "is_agent": agent,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_parties_title_counts_everyone_listed_but_oneself() {
+        let users = [party(1, "Cy", false), party(2, "Ada", false), party(3, "Eve", true), party(4, "bo", false)];
+        // Seen by Cy: the agent first, then people by name; Cy's own element is apart, at the sidebar's bottom.
+        assert_eq!(listed_parties(&users, 1), [3, 2, 4]);
+        assert_eq!(listed_parties(&users, 1).len(), 3);
+        // Someone joining counts at once; alone in a workspace, no one is listed.
+        let mut more = users.to_vec();
+        more.push(party(5, "Di", false));
+        assert_eq!(listed_parties(&more, 1).len(), 4);
+        assert!(listed_parties(&users[..1], 1).is_empty());
+    }
 
     /// A moment some minutes before `now`.
     #[allow(clippy::cast_possible_truncation)]
