@@ -948,29 +948,44 @@ fn conversation_header(store: Store) -> View {
                             Some(user) => crate::parties::face(store, user, "h-9 w-9 text-xs"),
                             None => channel_face(id, channel_icon.0, channel_icon.1, "h-9 w-9", "h-[18px] w-[18px]"),
                         };
-                        // A direct conversation's other party, person or agent alike: their role beside their name, their handle and
-                        // whether they are here.
-                        let party = other.filter(|u| *u != store.me_id()).and_then(|u| store.user(u));
-                        let profile_of = party.as_ref().map(|u| u.id);
-                        let tag = match &party {
-                            Some(u) => crate::parties::role_tag(polybius_protocol::access::workspace_role(u)),
-                            None => view! {},
-                        };
-                        let subtitle = match (kind, party) {
-                            (ChannelKind::Direct, Some(u)) => {
-                                let now = crate::parties::clock();
-                                let party = u.id;
-                                let presence = move || {
-                                    let at = now.get();
-                                    let offset = crate::parties::offset_at(at);
-                                    store.statuses.with(|all| crate::parties::presence_words(all.get(&party), at, offset))
-                                };
-                                let handle = format!("@{} · ", u.username);
-                                view! { p(class="truncate text-xs text-muted") { (handle) (presence()) } }
+                        // A direct conversation's other party, person or agent alike, shows as their entry in the sidebar does
+                        // (`parties::party_lines`): their name, their role and tags, then what they are doing, else their handle
+                        // and whether they are here.
+                        let profile_of = other.filter(|u| *u != store.me_id()).filter(|u| store.user(*u).is_some());
+                        let lines = match profile_of {
+                            Some(user) => {
+                                crate::parties::party_lines(store, user, crate::parties::clock(), crate::parties::Lines::Header)
                             }
-                            (ChannelKind::Direct, None) => view! { p(class="truncate text-xs text-muted") { "Notes to yourself" } },
-                            _ if topic.is_empty() => view! {},
-                            _ => view! { p(class="truncate text-xs text-muted") { (topic) } },
+                            None => {
+                                let subtitle = match kind {
+                                    ChannelKind::Direct => view! { p(class="truncate text-xs text-muted") { "Notes to yourself" } },
+                                    _ if topic.is_empty() => view! {},
+                                    _ => view! { p(class="truncate text-xs text-muted") { (topic) } },
+                                };
+                                let heading = title.clone();
+                                view! {
+                                    span(class="flex min-w-0 items-center gap-1/2") {
+                                        h1(class="truncate text-[15px] font-semibold leading-tight tracking-tight") { (heading) }
+                                    }
+                                    (subtitle)
+                                }
+                            }
+                        };
+                        // Their profile, from a button at the header's end too, as from their entry's.
+                        let profile_button = match profile_of {
+                            Some(user) => {
+                                let label = format!("{title}'s profile");
+                                view! {
+                                    button(
+                                        r#type="button",
+                                        class="btn btn-icon btn-glass h-10 w-10",
+                                        aria-label=label,
+                                        title="Profile",
+                                        on:click=move |_| store.dialog.set(Some(Dialog::Profile(user))),
+                                    ) { (icon("user-circle", "h-5 w-5")) }
+                                }
+                            }
+                            None => view! {},
                         };
                         let people = header_faces(&members, &leads);
                         // (Its number counts all of its people, those pictured included.)
@@ -987,14 +1002,9 @@ fn conversation_header(store: Store) -> View {
                                     Some(user) => store.dialog.set(Some(Dialog::Profile(user))),
                                     None => store.dialog.set(Some(Dialog::Channel(id))),
                                 },
-                            ) {
-                                span(class="flex min-w-0 items-center gap-1/2") {
-                                    h1(class="truncate text-[15px] font-semibold leading-tight tracking-tight") { (title) }
-                                    (tag)
-                                }
-                                (subtitle)
-                            }
+                            ) { (lines) }
                             (pane_switch(store, has_folder, has_code))
+                            (profile_button)
                             (if kind == ChannelKind::Channel {
                                 view! {
                                     button(
