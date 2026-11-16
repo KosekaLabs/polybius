@@ -19,6 +19,7 @@ use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, closure::Closure};
 
 use crate::{
+    i18n::tr,
     keep::{self, Winner},
     parties::role_tag_in,
     store::{Draft, DraftFile, DraftKey, Store},
@@ -374,7 +375,7 @@ fn bubble(store: Store, channel_id: Id, thread_root: Option<Id>, user_id: Id) ->
         })
     });
     let recording = create_selector(move || current.with(|d| d.as_ref().is_some_and(|d| d.recording)));
-    let name = create_selector(move || store.user(user_id).map_or_else(|| "Someone".to_owned(), |u| u.display_name));
+    let name = create_selector(move || store.user(user_id).map_or_else(|| tr("Someone").to_owned(), |u| u.display_name));
     let picture = avatar(store, user_id, "h-9 w-9 text-xs");
     let tag = role_tag_in(store, user_id, store.current.get_untracked());
     view! {
@@ -387,9 +388,9 @@ fn bubble(store: Store, channel_id: Id, thread_root: Option<Id>, user_id: Id) ->
                         (tag)
                     }
                     (if recording.get() {
-                        view! { span(class="flex items-center gap-1/2 text-xs text-faint") { span(class="dot recording") "Recording…" } }
+                        view! { span(class="flex items-center gap-1/2 text-xs text-faint") { span(class="dot recording") (tr("Recording…")) } }
                     } else {
-                        view! { span(class="text-xs text-faint") { "Writing…" } }
+                        view! { span(class="text-xs text-faint") { (tr("Writing…")) } }
                     })
                 }
                 div(class="msg-blocks") {
