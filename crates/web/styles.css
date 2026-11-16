@@ -47,9 +47,11 @@
 	/* An iPhone's status bar lying over the app in a light mode (index.html): iOS draws it in white, which would not
 	   read over a light theme, so the top of the screen darkens softly behind it, down to the end of its inset. A light
 	   mode asks for the bar above the app instead, where the page has no inset at the top and this is nothing: it is
-	   only for a bar iOS keeps over the app all the same (the dark mode's, until the app opens again). */
+	   only for a bar iOS keeps over the app all the same (the dark mode's, until the app opens again). Not when the
+	   device asks for the bar over the app in every mode (Settings, Appearance, "Top of the screen": a test of what iOS
+	   really draws there), whose clock shows as iOS draws it. */
 	@media (display-mode: standalone) {
-		:root[data-mode="light"] body::after {
+		:root[data-mode="light"]:not([data-status-bar="under"]) body::after {
 			content: "";
 			position: fixed;
 			top: 0;

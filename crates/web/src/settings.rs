@@ -1,7 +1,7 @@
 //! The settings: one's profile (picture, name, username, GitHub account), Polybius's updates (for the admin and those
-//! the admin lets update), password, the appearance on this device (theme and mode), one's devices (`devices.rs`), the
-//! space itself (for admins: its name, invites, its agents and members, its archived channels, its backups, its build
-//! folders (`builds.rs`) and its address), and signing out. Polybius never asks for an email address.
+//! the admin lets update), password, the appearance on this device (theme, mode, top of the screen), one's devices
+//! (`devices.rs`), the space itself (for admins: its name, invites, its agents and members, its archived channels, its
+//! backups, its build folders (`builds.rs`) and its address), and signing out. Polybius never asks for an email address.
 
 use polybius_protocol::{
     Address, AgentCode, AgentSetup, AgentSignIn, Backup, Backups, ChangePassword, EditAddress, EditAgent, EditBackups,
@@ -12,7 +12,8 @@ use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::{
-    api, appearance,
+    api,
+    appearance::{self, ScreenTop},
     store::Store,
     ui::{avatar, icon},
 };
@@ -520,6 +521,11 @@ fn appearance_card() -> View {
         mode.set(m);
         appearance::change(theme.get_untracked(), m);
     };
+    let top = create_signal(appearance::screen_top());
+    let pick_top = move |t: ScreenTop| {
+        top.set(t);
+        appearance::set_screen_top(t);
+    };
     let content = view! {
         div {
             span(class="label") { "Theme" }
@@ -554,6 +560,22 @@ fn appearance_card() -> View {
                 "",
                 "Mode",
             ))
+        }
+        // For the app on an iPhone's home screen (index.html): shown everywhere, since a page cannot tell for sure
+        // where it will be opened from.
+        div {
+            span(class="label") { "Top of the screen" }
+            (crate::ui::choice(
+                vec![(ScreenTop::Automatic, "Automatic".to_owned()), (ScreenTop::Under, "Always under the app".to_owned())],
+                move || Some(top.get()),
+                pick_top,
+                "",
+                "Top of the screen",
+                "Top of the screen",
+            ))
+            p(class="hint") {
+                "For the app on an iPhone's home screen, on this device. Automatic: the app goes under the status bar in a dark mode only. Always under the app: in a light mode too, to see how iOS draws the clock there. Close the app and open it again for a change to apply."
+            }
         }
     };
     card("Appearance", "", content)
