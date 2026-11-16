@@ -200,7 +200,7 @@ pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
             }
             messages
         };
-        crate::files::delete_for(&state.db, &state.files, &messages).await?;
+        crate::files::delete_for(&state.db, &state.layout.files(), &messages).await?;
         crate::comments::forget(&state.db, &messages).await?;
         let conn = state.db.conn().await;
         conn.execute("BEGIN", ()).await?;
@@ -251,12 +251,12 @@ pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
             tracing::error!("The repository of the deleted channel {id} could not be removed: {e}");
         }
         let _ = tokio::fs::remove_file(crate::chat::picture_path(state, id)).await;
-        let _ = tokio::fs::remove_dir_all(state.folders.join(id.to_string())).await;
+        let _ = tokio::fs::remove_dir_all(state.layout.folders().join(id.to_string())).await;
         channel
     };
     crate::order::take_out(&state.db, id).await;
     crate::work::forget_copies(state, &channel).await;
-    crate::channel_data::forget(&state.data, &channel).await;
+    crate::channel_data::forget(&state.layout, &channel).await;
     tell_gone(state, &channel, me.id);
     tracing::info!("{} deleted the channel {id} ({})", me.username, channel.name);
     Ok(channel)

@@ -170,7 +170,7 @@ pub async fn store_from(
     source: std::fs::File,
     limit: usize,
 ) -> Result<Attachment, String> {
-    let temporary = TempFile { path: state.files.join(temporary_name("attach")), kept: false };
+    let temporary = TempFile { path: state.layout.files().join(temporary_name("attach")), kept: false };
     let path = temporary.path.clone();
     let copied = tokio::task::spawn_blocking(move || -> std::io::Result<(u64, Vec<u8>)> {
         use std::io::{Read, Write};
@@ -207,7 +207,7 @@ pub async fn store_from(
         .map_err(|e| format!("The file could not be kept ({e})."))?;
         conn.last_insert_rowid()
     };
-    if let Err(e) = temporary.persist(&file_path(&state.files, id)).await {
+    if let Err(e) = temporary.persist(&file_path(&state.layout.files(), id)).await {
         tracing::error!("Could not store the agent's file {id}: {e}");
         let _ = state.db.conn().await.execute("DELETE FROM attachments WHERE id = ?1", [id]).await;
         return Err("The file could not be kept.".into());
@@ -404,7 +404,7 @@ pub async fn upload(
 ) -> ApiResult<(StatusCode, Json<Attachment>)> {
     let name = clean_name(&query.name);
     let declared = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(essence).unwrap_or_default();
-    let (stored, temporary) = store_body(body, &state.files.join(temporary_name("upload")), MAX_UPLOAD).await?;
+    let (stored, temporary) = store_body(body, &state.layout.files().join(temporary_name("upload")), MAX_UPLOAD).await?;
     if stored == 0 {
         return Err(ApiError::BadRequest("The file is empty.".into()));
     }
@@ -436,7 +436,7 @@ pub async fn upload(
         }
     };
     let id = inserted?;
-    if let Err(e) = temporary.persist(&file_path(&state.files, id)).await {
+    if let Err(e) = temporary.persist(&file_path(&state.layout.files(), id)).await {
         tracing::error!("Could not store the upload {id}: {e}");
         state.db.conn().await.execute("DELETE FROM attachments WHERE id = ?1", [id]).await?;
         return Err(ApiError::Internal);
@@ -489,8 +489,11 @@ pub async fn serve(
         None if in_draft_for(&state, uploader, id, me.id).await? => {}
         None => return Err(not_found()),
     }
-    let mut response =
-        ServeFile::new(file_path(&state.files, id)).oneshot(request).await.map_err(|_| ApiError::Internal)?.map(Body::new);
+    let mut response = ServeFile::new(file_path(&state.layout.files(), id))
+        .oneshot(request)
+        .await
+        .map_err(|_| ApiError::Internal)?
+        .map(Body::new);
     let headers = response.headers_mut();
     // Images and recordings of an allowed type show in the page; anything else downloads as plain bytes.
     let essence = essence(&attachment.mime);

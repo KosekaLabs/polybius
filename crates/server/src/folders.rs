@@ -409,11 +409,7 @@ pub async fn flush_all_drafts(state: &AppState) {
     if state.git.available().is_err() {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(&state.git.root) else { return };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(id) = name.strip_suffix(".git").and_then(|n| n.parse::<Id>().ok()) else { continue };
-        let repo = entry.path();
+    for (id, repo) in state.git.repositories() {
         if all_drafts(&repo).await.is_empty() {
             continue;
         }
@@ -870,7 +866,7 @@ pub async fn bring_in_folders(state: &AppState) {
     if state.git.available().is_err() {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(&state.folders) else { return };
+    let Ok(entries) = std::fs::read_dir(state.layout.folders()) else { return };
     let ids: Vec<Id> =
         entries.flatten().filter(|e| e.path().is_dir()).filter_map(|e| e.file_name().to_str()?.parse().ok()).collect();
     for id in ids {
@@ -896,7 +892,7 @@ fn repository_path(relative: &str) -> Option<String> {
 }
 
 async fn bring_in(state: &AppState, id: Id) -> ApiResult<()> {
-    let folder = state.folders.join(id.to_string());
+    let folder = state.layout.folders().join(id.to_string());
     if crate::chat::channel_by_id(&state.db, id).await?.is_none() {
         return Ok(());
     }
@@ -958,7 +954,7 @@ async fn bring_in(state: &AppState, id: Id) -> ApiResult<()> {
         }
         tracing::info!("The folder of conversation {id} is now in its repository ({} files).", files.len());
     }
-    let aside = state.folders.join(".migrated");
+    let aside = state.layout.folders().join(".migrated");
     std::fs::create_dir_all(&aside).map_err(|e| internal("make the folder of migrated folders", &e))?;
     std::fs::rename(&folder, aside.join(id.to_string())).map_err(|e| internal("set a migrated folder aside", &e))
 }

@@ -4,7 +4,7 @@
 //! commit, or commits by no party of the conversation, is said as from whoever made it (a commit from the web, a
 //! merge, a resolution, the agent's work). The agents read them as text.
 
-use std::path::{Path as FsPath, PathBuf};
+use std::path::Path as FsPath;
 
 use polybius_protocol::{CommitSummary, Id, Push, RefUpdate, User};
 
@@ -210,11 +210,6 @@ pub fn describe(push: &Push) -> String {
         lines.push(format!("And {} more branches and tags.", push.more));
     }
     lines.join("\n")
-}
-
-/// Where the hosted repositories live, for `main.rs` to make at start.
-pub fn root_in(data: &FsPath) -> PathBuf {
-    data.join("repositories")
 }
 
 #[cfg(test)]

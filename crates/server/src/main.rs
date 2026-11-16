@@ -29,6 +29,7 @@ mod folders;
 mod inbox;
 mod instructions;
 mod jobs;
+mod layout;
 mod live;
 mod looks;
 mod monitor;
@@ -66,29 +67,23 @@ use polybius_protocol::Health;
 use tower_http::{compression::CompressionLayer, services::ServeDir, trace::TraceLayer};
 use tracing_subscriber::EnvFilter;
 
-use crate::{db::Db, live::Live};
+use crate::{db::Db, layout::Layout, live::Live};
 
 /// Where the server listens unless `POLYBIUS_ADDR` says otherwise.
 pub(crate) const DEFAULT_ADDR: &str = "127.0.0.1:3500";
 /// The web client's build (`trunk build` in `crates/web`), unless `POLYBIUS_WEB` says otherwise.
 const DEFAULT_WEB: &str = "crates/web/dist";
-/// The data folder (the database, the attachments, the project folders), unless `POLYBIUS_DATA` says otherwise.
-const DEFAULT_DATA: &str = "data";
 
 /// What every request shares.
 #[derive(Clone)]
 pub struct AppState {
     pub db: Db,
+    /// Where everything the workspace keeps is on disk (see `layout`).
+    pub layout: Layout,
     /// The workspace's folder (`POLYBIUS_DATA`): its database at the top, everything else in folders beside it.
     pub data: PathBuf,
     pub live: Live,
-    /// Where attachments are kept, each named by its id.
-    pub files: PathBuf,
-    /// Where the conversations' project folders are kept, each named by its channel's id.
-    pub folders: PathBuf,
-    /// Where profile pictures are kept, each named by its owner's id.
-    pub avatars: PathBuf,
-    /// Git, and the hosted repositories (`repositories/` in the data folder).
+    /// Git, and the hosted repositories.
     pub git: std::sync::Arc<repos::Git>,
     /// The key that signs notifications to people's devices (none if it could not be made: notifications are off).
     pub push: Option<std::sync::Arc<push::Keys>>,
@@ -343,46 +338,42 @@ pub(crate) fn web_folder() -> PathBuf {
     PathBuf::from(env::var("POLYBIUS_WEB").unwrap_or_else(|_| DEFAULT_WEB.to_string()))
 }
 
-/// The workspace's folder: the one given, else `POLYBIUS_DATA`, else `data`.
-pub fn data_folder(given: Option<PathBuf>) -> PathBuf {
-    given.unwrap_or_else(|| PathBuf::from(env::var("POLYBIUS_DATA").unwrap_or_else(|_| DEFAULT_DATA.to_string())))
-}
-
-/// Held while a process uses a workspace (an exclusive lock on `.lock` in its folder): never two at once, the server
-/// and a command alike.
+/// Held while a process uses a workspace (an exclusive lock on its lock file): never two at once, the server and a
+/// command alike.
 pub struct WorkspaceLock(#[allow(dead_code)] std::fs::File);
 
 /// Takes the workspace's lock, or says who holds it.
-pub fn lock_workspace(data: &std::path::Path) -> Result<WorkspaceLock> {
+pub fn lock_workspace(layout: &Layout) -> Result<WorkspaceLock> {
     use std::os::fd::AsRawFd;
     let file = std::fs::File::options()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(data.join(".lock"))
+        .open(layout.lock())
         .context("Could not open the workspace's lock.")?;
     // SAFETY: flock only reads the descriptor, which `file` keeps open for as long as the lock is held.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        mabe::bail!("Another Polybius is using the workspace in {} (the server, or a command): stop it first.", data.display());
+        mabe::bail!(
+            "Another Polybius is using the workspace in {} (the server, or a command): stop it first.",
+            layout.root().display()
+        );
     }
     Ok(WorkspaceLock(file))
 }
 
-/// Opens the workspace in `data`: its folders made, its database migrated, git found. What the server and the command
-/// line share; the caller holds the workspace's lock.
-pub async fn open_workspace(data: PathBuf) -> Result<AppState> {
+/// Opens the workspace laid out as `layout` says: its folders made, its database migrated, git found. What the server
+/// and the command line share; the caller holds the workspace's lock.
+pub async fn open_workspace(layout: Layout) -> Result<AppState> {
     address::own_address()?;
     // Absolute, so the paths handed to other programs (the transcription command) work wherever they run.
-    let data = std::fs::canonicalize(&data).context(format!("Could not resolve the data folder {}.", data.display()))?;
-    let files = data.join("files");
-    let folders = data.join("folders");
-    let avatars = data.join("avatars");
+    let layout = layout.resolved().context(format!("Could not resolve the data folder {}.", layout.root().display()))?;
+    let (files, folders, avatars) = (layout.files(), layout.folders(), layout.avatars());
     for dir in [&files, &folders, &avatars] {
         std::fs::create_dir_all(dir).context(format!("Could not create the data folder {}.", dir.display()))?;
     }
     // The data folder ignores itself, so a workspace's data can never be committed by mistake when it lives inside a
     // checkout of the repository (the default, `data`, does).
-    let ignore = data.join(".gitignore");
+    let ignore = layout.ignore_file();
     if !ignore.exists() {
         std::fs::write(&ignore, "# Polybius's data: never committed.\n*\n")
             .context("Could not write the data folder's .gitignore.")?;
@@ -397,31 +388,30 @@ pub async fn open_workspace(data: PathBuf) -> Result<AppState> {
         }
     }
     remove_leftovers(&folders);
-    let db_path = data.join("polybius.db").to_string_lossy().into_owned();
+    let db_path = layout.database().to_string_lossy().into_owned();
     let db = Db::open(&db_path).await?;
     // The address people open, with the port chosen (the origin checked against keeps the port the server started
     // with; a page from another port passes as the server's own host).
     let url = address::url_in(&db).await.context("Could not read the workspace's address.")?;
-    let push = match push::load_or_create(&data) {
+    let push = match push::load_or_create(&layout) {
         Ok(keys) => Some(std::sync::Arc::new(keys)),
         Err(e) => {
             tracing::error!("Notifications are off: {e}");
             None
         }
     };
-    let git = repos::Git::start(
-        PathBuf::from(env::var("POLYBIUS_GIT").unwrap_or_else(|_| "git".to_string())),
-        announce::root_in(&data),
-    )
-    .await;
+    let git =
+        repos::Git::start(PathBuf::from(env::var("POLYBIUS_GIT").unwrap_or_else(|_| "git".to_string())), layout.clone()).await;
+    // Where each channel's repository is, known from the start.
+    if let Err(e) = repos::place_all(&db, &git).await {
+        tracing::error!("Could not tell where the channels' repositories are: {e:?}");
+    }
     let state = AppState {
         db,
-        data: data.clone(),
+        data: layout.root().to_path_buf(),
+        layout,
         git: std::sync::Arc::new(git),
         live: Live::new(),
-        files,
-        folders,
-        avatars,
         push,
         secure_cookies: url.starts_with("https://"),
         public_origin: origin_of(&url),
@@ -440,15 +430,16 @@ pub async fn open_workspace(data: PathBuf) -> Result<AppState> {
     Ok(state)
 }
 
-/// Runs the server on the workspace in `data`: the API, the web client, the agents, the day's backups, and the
-/// command line's socket. It keeps serving when the port changes: the new port's listener comes in, and the old one
-/// stops taking connections (those open finish).
-pub async fn serve(data: PathBuf) -> Result<()> {
-    std::fs::create_dir_all(&data).context(format!("Could not create the data folder {}.", data.display()))?;
-    let _lock = lock_workspace(&data)?;
+/// Runs the server on the workspace laid out as `layout` says: the API, the web client, the agents, the day's backups,
+/// and the command line's socket. It keeps serving when the port changes: the new port's listener comes in, and the
+/// old one stops taking connections (those open finish).
+pub async fn serve(layout: Layout) -> Result<()> {
+    let data = layout.root();
+    std::fs::create_dir_all(data).context(format!("Could not create the data folder {}.", data.display()))?;
+    let _lock = lock_workspace(&layout)?;
     // (A version just installed that already failed to start is rolled back here, before it opens the workspace.)
-    deploy::recover(&data);
-    let state = open_workspace(data.clone()).await?;
+    deploy::recover(data);
+    let state = open_workspace(layout.clone()).await?;
     // The invite printed at the last start is withdrawn, and a new one printed while there is no account (those made
     // with `polybius invite` stay).
     auth::forget_startup_invite(&state.db).await.context("Could not withdraw the earlier invite.")?;
@@ -484,7 +475,7 @@ pub async fn serve(data: PathBuf) -> Result<()> {
     deploy::started(&state);
     // What was asked of the agent and not answered when the server stopped runs again.
     pending::resume(&state);
-    tracing::info!("Polybius serving the web client from {}, data in {}", web.display(), state.data.display());
+    tracing::info!("Polybius serving the web client from {}, data in {}", web.display(), state.layout.root().display());
     let (stop, stopped) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         stop_signal().await;

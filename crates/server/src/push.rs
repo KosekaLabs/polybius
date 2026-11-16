@@ -48,9 +48,9 @@ pub struct Keys {
     public: String,
 }
 
-/// Loads the server's push key from the data folder, or makes it the first time.
-pub fn load_or_create(data: &Path) -> Result<Keys> {
-    let path = data.join("push.key");
+/// Loads the server's push key from where the workspace keeps it, or makes it the first time.
+pub fn load_or_create(layout: &crate::layout::Layout) -> Result<Keys> {
+    let path = layout.push_key();
     let signing = match std::fs::read(&path) {
         Ok(bytes) => SigningKey::from_slice(&bytes).ok().context("The push key in the data folder is damaged.")?,
         Err(_) => {
@@ -424,8 +424,8 @@ mod tests {
         use p256::ecdsa::signature::Verifier;
         let dir = std::env::temp_dir().join(format!("polybius-push-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let keys = load_or_create(&dir).unwrap();
-        let again = load_or_create(&dir).unwrap();
+        let keys = load_or_create(&crate::layout::Layout::legacy(&dir)).unwrap();
+        let again = load_or_create(&crate::layout::Layout::legacy(&dir)).unwrap();
         assert_eq!(keys.public, again.public);
         let header = authorization(&keys, "https://fcm.googleapis.com", "mailto:polybius@localhost");
         let token = header.strip_prefix("vapid t=").unwrap().split(", k=").next().unwrap();

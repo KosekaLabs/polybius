@@ -469,7 +469,7 @@ pub async fn edit_channel(
 
 /// Where a channel's picture lives, beside the profile pictures.
 pub(crate) fn picture_path(state: &AppState, id: Id) -> std::path::PathBuf {
-    state.avatars.join(format!("channel-{id}"))
+    state.layout.avatars().join(format!("channel-{id}"))
 }
 
 /// Removes a channel's picture, if it has one (its icon, or its hash, shows again).
@@ -1174,7 +1174,7 @@ pub async fn delete_message(
                 doomed.push(row.get(0)?);
             }
         }
-        crate::files::delete_for(&state.db, &state.files, &doomed).await?;
+        crate::files::delete_for(&state.db, &state.layout.files(), &doomed).await?;
         crate::comments::forget(&state.db, &doomed).await?;
         {
             let conn = state.db.conn().await;
