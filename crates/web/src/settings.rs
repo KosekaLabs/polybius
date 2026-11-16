@@ -499,7 +499,7 @@ fn password(store: Store) -> View {
                     input(class="field", r#type="password", autocomplete="new-password", bind:value=again)
                 }
             }
-            div(class="flex items-center justify-between gap-1") {
+            div(class="setting-row") {
                 p(class="hint mt-0") { "At least 10 characters. Your other devices will be signed out." }
                 button(r#type="submit", class="btn btn-primary", disabled=move || !ready()) { "Change it" }
             }
@@ -702,7 +702,7 @@ fn space_card(store: Store) -> View {
             p(class="hint") { "The branch a new channel's repository starts on. Each repository keeps its own main branch: an imported project keeps the one it had." }
         }
         div(class="space-y-1/2") {
-            div(class="flex flex-wrap items-center justify-between gap-1") {
+            div(class="setting-row") {
                 span(class="label mb-0") { "The agent reads only the channels of the person asking" }
                 (crate::ui::switch(move || store.space.with(|s| s.agent_reads_own_channels), reads_own, "The agent reads only the channels of the person asking"))
             }

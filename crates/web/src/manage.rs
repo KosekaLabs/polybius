@@ -158,8 +158,8 @@ fn work_row(store: Store, id: Id, work: Work) -> View {
         }
     };
     view! {
-        div(class="flex flex-wrap items-center justify-between gap-x-1 gap-y-1/2 py-1/2 text-sm") {
-            span(class="min-w-0 flex-1") {
+        div(class="setting-row py-1/2 text-sm") {
+            span {
                 span(class="block") { (state()) }
                 span(class="block text-xs text-faint", aria-live="polite") {
                     (result.get_clone().unwrap_or_else(|| "Stop ends its turns and their subagents, in every conversation.".to_owned()))
@@ -223,8 +223,8 @@ fn stop_all_row(store: Store, work: Work) -> View {
     };
     let stopping = move || sending.get() || (at_work.with(Vec::is_empty) && ending.get());
     view! {
-        div(class="flex flex-wrap items-center justify-between gap-x-1 gap-y-1/2 text-sm") {
-            span(class="min-w-0 flex-1 text-muted", aria-live="polite") {
+        div(class="setting-row text-sm") {
+            span(class="text-muted", aria-live="polite") {
                 (result.get_clone().unwrap_or_else(|| "Stops every agent's work, in every conversation.".to_owned()))
             }
             button(
@@ -243,8 +243,8 @@ fn stop_all_row(store: Store, work: Work) -> View {
 /// A right a party may have, with what it allows and its switch. Each right is a row of the same list.
 fn right(name: &'static str, what: &'static str, switch: View) -> View {
     view! {
-        li(class="flex flex-wrap items-center justify-between gap-x-1 gap-y-1/2 py-1/2") {
-            span(class="min-w-0 flex-1") {
+        li(class="setting-row py-1/2") {
+            span {
                 span(class="block") { (name) }
                 span(class="block text-xs text-faint") { (what) }
             }

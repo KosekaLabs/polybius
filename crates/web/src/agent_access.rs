@@ -127,13 +127,14 @@ pub fn folders_section(store: Store, agent: Id) -> View {
                         save(list, false);
                     }
                 };
-                let look = Look { name: "How it has this folder", icon: None, placeholder: "A channel you are not in", class: "" };
+                let look = Look { name: "How it has this folder", icon: None, placeholder: "A channel you are not in", class: "min-w-0" };
                 let chosen = menu(choices.clone(), move || Some(access), pick, look);
                 let named = format!("Take {shown} away");
                 let (tip, label) = (shown.clone(), named.clone());
                 view! {
-                    li(class="flex flex-wrap items-center gap-x-1 gap-y-1/2 py-1/2") {
-                        span(class="min-w-0 flex-1 truncate font-mono text-[13px]", title=tip) { (shown) }
+                    li(class="setting-row py-1/2") {
+                        // (Whole, wrapping where it must: a path's end is what tells folders apart.)
+                        span(class="break-all font-mono text-[13px]", title=tip) { (shown) }
                         div(class="flex items-center gap-1/2") {
                             (chosen)
                             button(r#type="button", class="btn btn-icon btn-small btn-danger shrink-0", aria-label=label, title=named, on:click=remove) {

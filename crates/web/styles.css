@@ -746,6 +746,27 @@
 		font-weight: 500;
 	}
 
+	/* A setting's row: its words (what it is, and a line on what it does) first, then its control (a switch, a choice,
+	   a menu, a button), beside them while both fit, else under them at its own width, so that on a phone the words
+	   never squeeze to a word a line beside a wide control. */
+	.setting-row {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		justify-content: space-between;
+		gap: var(--space-1-2) var(--space);
+	}
+
+	.setting-row > :first-child {
+		flex: 1 1 12rem;
+		min-width: 0;
+	}
+
+	.setting-row > :not(:first-child) {
+		min-width: 0;
+		max-width: 100%;
+	}
+
 	.hint {
 		margin-top: var(--space);
 		padding-left: var(--space-1-3);
