@@ -8,13 +8,14 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     api,
+    i18n::{plural, tr},
     menu::{Choice, Look, menu},
     store::Store,
 };
 
 /// A number of hours, in words.
 fn hours_in_words(hours: u32) -> String {
-    if hours == 1 { "1 hour".to_owned() } else { format!("{hours} hours") }
+    plural(hours, "{n} hour", "{n} hours")
 }
 
 /// The choices: each number of hours offered, then no limit.
@@ -22,7 +23,7 @@ fn choices() -> Vec<Choice<Option<u32>>> {
     SESSION_HOURS
         .iter()
         .map(|hours| Choice::new(Some(*hours), hours_in_words(*hours)))
-        .chain(std::iter::once(Choice::new(None, "Unlimited")))
+        .chain(std::iter::once(Choice::new(None, tr("Unlimited"))))
         .collect()
 }
 
@@ -58,7 +59,7 @@ pub fn limit_menu(store: Store, agent: Id) -> View {
             }
         });
     };
-    let look = Look { name: "Session limit", icon: Some("hourglass-line"), placeholder: "…", class: "" };
+    let look = Look { name: tr("Session limit"), icon: Some("hourglass-line"), placeholder: "…", class: "" };
     menu(choices(), move || limit.get().map(|l| l.hours), set, look)
 }
 

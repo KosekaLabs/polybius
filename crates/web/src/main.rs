@@ -20,6 +20,7 @@ mod devices;
 mod drafts;
 mod edit;
 mod highlight;
+mod i18n;
 mod icons;
 mod keep;
 mod live;
@@ -58,6 +59,8 @@ mod welcome;
 fn main() {
     // First, so that a bug anywhere after shows rather than silently stopping the page.
     crash::show_on_panic();
+    // Before anything shows: the words are made in the language chosen.
+    i18n::start();
     appearance::register_service_worker();
     sycamore::render(app::App);
 }

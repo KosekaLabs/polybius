@@ -73,9 +73,9 @@ fn show(words: &str) {
     let (Some(notice), Some(said), Some(title), Some(detail), Some(reload)) = (
         make("div", "crash glass", ""),
         make("div", "crash-words", ""),
-        make("p", "crash-title", "Polybius hit a bug and stopped responding."),
+        make("p", "crash-title", crate::i18n::tr("Polybius hit a bug and stopped responding.")),
         make("p", "crash-detail", &shortened(words, SHOWN_CHARS)),
-        make("a", "btn btn-small btn-primary shrink-0", "Reload"),
+        make("a", "btn btn-small btn-primary shrink-0", crate::i18n::tr("Reload")),
     ) else {
         return;
     };

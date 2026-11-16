@@ -637,6 +637,8 @@ impl Store {
     /// Takes in a freshly loaded workspace. At the start it opens the conversation remembered on this device (or the
     /// first one joined); after a reconnection it keeps what is open and only refreshes it.
     fn take(&self, workspace: Workspace, initial: bool) {
+        // First, so that the workspace's views are made in the language the person chose (on any device).
+        crate::i18n::adopt(workspace.language.as_deref(), initial);
         let me = workspace.me.id;
         crate::keep::set_me(me);
         self.me.set(Some(workspace.me));
@@ -684,6 +686,10 @@ impl Store {
             if let Some((_, Some(thread))) = notified {
                 self.open_thread(thread);
             }
+        }
+        // Reloaded for a new language, chosen in the settings: back to them.
+        if crate::i18n::reopen_settings() {
+            self.screen.set(Screen::Settings);
         }
     }
 

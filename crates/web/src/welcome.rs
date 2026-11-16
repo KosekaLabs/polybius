@@ -5,7 +5,7 @@ use polybius_protocol::{SignIn, SignUp, User};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::{api, store::Store};
+use crate::{api, i18n::tr, store::Store};
 
 /// The invite in the address (`?invite=...`), if any.
 fn invite_in_url() -> Option<String> {
@@ -63,7 +63,7 @@ pub fn Welcome() -> View {
                     let form = SignIn { username: username.get_clone(), password: password.get_clone() };
                     api::post::<User>("/api/session", &form).await.map_err(|e| {
                         if e.status == 401 {
-                            api::ApiError { status: 401, message: "The username or the password is wrong.".into() }
+                            api::ApiError { status: 401, message: tr("The username or the password is wrong.").into() }
                         } else {
                             e
                         }
@@ -86,9 +86,9 @@ pub fn Welcome() -> View {
                         Err(_) if busy.is_alive() => {
                             busy.set(false);
                             problem.set(Some(
-                                "You are signed in, but this browser did not keep the session. Open Polybius at its \
-                                 HTTPS address and sign in there."
-                                    .into(),
+                                tr("You are signed in, but this browser did not keep the session. Open Polybius at its \
+                                    HTTPS address and sign in there.")
+                                .into(),
                             ));
                         }
                         Err(_) => {}
@@ -111,29 +111,29 @@ pub fn Welcome() -> View {
                 div(class="space-y-1") {
                     span(class="glass-chip grid h-12 w-12 place-items-center rounded-full") { img(src="/icons/icon.svg", alt="", class="h-6 w-6") }
                     h1(class="text-2xl font-semibold tracking-tight") {
-                        (if signing_up.get() { "Join the workspace" } else { "Sign in to Polybius" })
+                        (if signing_up.get() { tr("Join the workspace") } else { tr("Sign in to Polybius") })
                     }
                     (if signing_up.get() {
-                        view! { p(class="text-sm text-muted") { "You were invited. Choose how you'll appear and sign in." } }
+                        view! { p(class="text-sm text-muted") { (tr("You were invited. Choose how you'll appear and sign in.")) } }
                     } else {
                         view! {}
                     })
                 }
                 div(class="space-y-2") {
                     (if signing_up.get() {
-                        field("Your name", "text", display_name, "name")
+                        field(tr("Your name"), "text", display_name, "name")
                     } else {
                         view! {}
                     })
-                    (field("Username", "text", username, "username"))
+                    (field(tr("Username"), "text", username, "username"))
                     (field(
-                        "Password",
+                        tr("Password"),
                         "password",
                         password,
                         if signing_up.get_untracked() { "new-password" } else { "current-password" },
                     ))
                     (if signing_up.get() {
-                        view! { p(class="hint") { "At least 10 characters." } }
+                        view! { p(class="hint") { (tr("At least 10 characters.")) } }
                     } else {
                         view! {}
                     })
@@ -147,7 +147,7 @@ pub fn Welcome() -> View {
                     class="btn btn-primary h-11 w-full",
                     disabled=move || busy.get(),
                 ) {
-                    (if busy.get() { "One moment…" } else if signing_up.get() { "Create my account" } else { "Sign in" })
+                    (if busy.get() { tr("One moment…") } else if signing_up.get() { tr("Create my account") } else { tr("Sign in") })
                 }
                 (if has_invite {
                     view! {
@@ -156,7 +156,7 @@ pub fn Welcome() -> View {
                             class="btn w-full",
                             on:click=move |_| { problem.set(None); signing_up.set(!signing_up.get()) },
                         ) {
-                            (if signing_up.get() { "I already have an account" } else { "Use my invite instead" })
+                            (if signing_up.get() { tr("I already have an account") } else { tr("Use my invite instead") })
                         }
                     }
                 } else {

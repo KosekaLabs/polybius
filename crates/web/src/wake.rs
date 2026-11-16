@@ -6,7 +6,7 @@ use polybius_protocol::{AgentWake, Id};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::{api, store::Store};
+use crate::{api, i18n::trf, store::Store};
 
 /// The agent `agent`'s "Tell it when someone comes back online" switch.
 pub fn wake_switch(store: Store, agent: Id) -> View {
@@ -40,7 +40,10 @@ pub fn wake_switch(store: Store, agent: Id) -> View {
         });
     };
     let label = create_selector(move || {
-        store.user(agent).map(|u| format!("Tell {} when someone comes back online", u.display_name)).unwrap_or_default()
+        store
+            .user(agent)
+            .map(|u| trf("Tell {name} when someone comes back online", &[("name", &u.display_name)]))
+            .unwrap_or_default()
     });
     crate::ui::switch(move || wake.with(|w| w.is_some_and(|w| w.on)), set, move || label.get_clone())
 }

@@ -18,30 +18,48 @@ fn options(pairs: &[(&str, &str)]) -> JsValue {
     object.into()
 }
 
-/// The time of day: `14:05` (or `2:05 PM`, as the person's language writes it).
+/// The time of day: `14:05` (or `2:05 PM`, as the language shown writes it, `crate::i18n::locale`).
 pub fn clock(at: Timestamp) -> String {
-    date(at).to_locale_time_string_with_options("default", &options(&[("hour", "numeric"), ("minute", "2-digit")])).into()
+    let locale = crate::i18n::locale();
+    date(at).to_locale_time_string_with_options(&locale, &options(&[("hour", "numeric"), ("minute", "2-digit")])).into()
 }
 
-/// The day, for the dividers between days: `Today`, `Yesterday`, or `Monday 9 November`.
-pub fn day(at: Timestamp) -> String {
+/// Which day a moment fell on, for the person: today, yesterday, or another day in words (`Monday 9 November`, the
+/// year added when it is not this one's), so that a sentence can say each its own way.
+pub enum Day {
+    Today,
+    Yesterday,
+    On(String),
+}
+
+/// The day a moment fell on, for the person.
+pub fn day_of(at: Timestamp) -> Day {
     let then = date(at);
     let today = Date::new_0();
     let same_day = |a: &Date, b: &Date| {
         a.get_full_year() == b.get_full_year() && a.get_month() == b.get_month() && a.get_date() == b.get_date()
     };
     if same_day(&then, &today) {
-        return "Today".into();
+        return Day::Today;
     }
     let yesterday = Date::new(&JsValue::from_f64(today.get_time() - 86_400_000.0));
     if same_day(&then, &yesterday) {
-        return "Yesterday".into();
+        return Day::Yesterday;
     }
     let mut parts = vec![("weekday", "long"), ("day", "numeric"), ("month", "long")];
     if then.get_full_year() != today.get_full_year() {
         parts.push(("year", "numeric"));
     }
-    then.to_locale_date_string("default", &options(&parts)).into()
+    Day::On(then.to_locale_date_string(&crate::i18n::locale(), &options(&parts)).into())
+}
+
+/// The day, for the dividers between days: `Today`, `Yesterday`, or `Monday 9 November`.
+pub fn day(at: Timestamp) -> String {
+    match day_of(at) {
+        Day::Today => crate::i18n::tr("Today").to_owned(),
+        Day::Yesterday => crate::i18n::tr("Yesterday").to_owned(),
+        Day::On(day) => day,
+    }
 }
 
 /// Whether two moments fall on the same day, for the person.

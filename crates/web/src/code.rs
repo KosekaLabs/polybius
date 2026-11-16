@@ -69,8 +69,10 @@ pub(crate) fn size_text(bytes: i64) -> String {
 
 /// When something happened: the time today, else the day and the time.
 pub(crate) fn when(at: i64) -> String {
-    let day = time::day(at);
-    if day == "Today" { time::clock(at) } else { format!("{day}, {}", time::clock(at)) }
+    match time::day_of(at) {
+        time::Day::Today => time::clock(at),
+        _ => format!("{}, {}", time::day(at), time::clock(at)),
+    }
 }
 
 pub(crate) fn blob_url(channel: Id, rev: &str, path: &str) -> String {
