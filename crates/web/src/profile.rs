@@ -20,8 +20,9 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     api,
+    i18n::{plural, pluralf, tr, trf},
     menu::{Choice, Look, menu},
-    parties::{face, role_tag},
+    parties::{device_word, face, role_tag},
     store::Store,
     ui::icon,
 };
@@ -31,10 +32,69 @@ pub const DAY_MS: i64 = 86_400_000;
 /// How many weeks the calendar shows, the current one last.
 pub const WEEKS: i64 = 53;
 
+#[cfg(test)]
 const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-const MONTH_NAMES: [&str; 12] =
-    ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+
+/// A day of the week in short (`Mon`), in the language shown: 0 for Monday, 6 for Sunday.
+pub fn weekday_short(weekday: usize) -> &'static str {
+    match weekday {
+        0 => tr("Mon"),
+        1 => tr("Tue"),
+        2 => tr("Wed"),
+        3 => tr("Thu"),
+        4 => tr("Fri"),
+        5 => tr("Sat"),
+        _ => tr("Sun"),
+    }
+}
+
+/// A month in short (`Nov`), in the language shown: 1 for January.
+pub fn month_short(month: usize) -> &'static str {
+    match month {
+        1 => tr("Jan"),
+        2 => tr("Feb"),
+        3 => tr("Mar"),
+        4 => tr("Apr"),
+        5 => tr("May"),
+        6 => tr("Jun"),
+        7 => tr("Jul"),
+        8 => tr("Aug"),
+        9 => tr("Sep"),
+        10 => tr("Oct"),
+        11 => tr("Nov"),
+        _ => tr("Dec"),
+    }
+}
+
+/// A month's name (`November`), in the language shown, as it reads inside a sentence (French writes it lowercase):
+/// 1 for January.
+pub fn month_name(month: usize) -> &'static str {
+    match month {
+        1 => tr("January"),
+        2 => tr("February"),
+        3 => tr("March"),
+        4 => tr("April"),
+        5 => tr("May"),
+        6 => tr("June"),
+        7 => tr("July"),
+        8 => tr("August"),
+        9 => tr("September"),
+        10 => tr("October"),
+        11 => tr("November"),
+        _ => tr("December"),
+    }
+}
+
+/// Words that open a label, with a capital (`novembre 2026` is `Novembre 2026` on its own).
+fn capitalized(words: &str) -> String {
+    let mut letters = words.chars();
+    letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
+}
+
+/// A month and its year, opening a label: `November 2026`.
+fn month_and_year(month: usize, year: i64) -> String {
+    capitalized(&trf("{month} {year}", &[("month", &month_name(month)), ("year", &year)]))
+}
 
 /// The day a moment falls on where the person is: days since 1 January 1970 there. `offset` is the time zone's offset
 /// then, in minutes behind UTC (as browsers give it: -60 for an hour ahead).
@@ -65,32 +125,33 @@ pub fn civil(day: i64) -> (i64, usize, i64) {
     (yoe + era * 400 + i64::from(m <= 2), usize::try_from(m).unwrap_or(1), d)
 }
 
-/// A day in words: `Tue 12 Nov`, with its year when it is not this year's (`today`'s).
+/// A day in words: `Tue 12 Nov`, with its year when it is not this year's (`today`'s), in the language shown.
 pub fn day_words(day: i64, today: i64) -> String {
     let (year, month, date) = civil(day);
-    let mut words = format!("{} {date} {}", WEEKDAYS[weekday(day)], MONTHS[month - 1]);
-    if year != civil(today).0 {
-        words.push_str(&format!(" {year}"));
+    let (weekday, month) = (weekday_short(weekday(day)), month_short(month));
+    if year == civil(today).0 {
+        trf("{weekday} {day} {month}", &[("weekday", &weekday), ("day", &date), ("month", &month)])
+    } else {
+        trf("{weekday} {day} {month} {year}", &[("weekday", &weekday), ("day", &date), ("month", &month), ("year", &year)])
     }
-    words
 }
 
-/// A date in a few words: `15 Nov`, with its year when it is not this year's.
+/// A date in a few words: `15 Nov`, with its year when it is not this year's, in the language shown.
 pub fn date_words(day: i64, today: i64) -> String {
     let (year, month, date) = civil(day);
+    let month = month_short(month);
     if year == civil(today).0 {
-        format!("{date} {}", MONTHS[month - 1])
+        trf("{day} {month}", &[("day", &date), ("month", &month)])
     } else {
-        format!("{date} {} {year}", MONTHS[month - 1])
+        trf("{day} {month} {year}", &[("day", &date), ("month", &month), ("year", &year)])
     }
 }
 
 /// A number of commits in words.
 pub fn commits_words(count: u32) -> String {
     match count {
-        0 => "No commits".to_owned(),
-        1 => "1 commit".to_owned(),
-        n => format!("{n} commits"),
+        0 => tr("No commits").to_owned(),
+        n => plural(n, "{n} commit", "{n} commits"),
     }
 }
 
@@ -112,7 +173,7 @@ impl Calendar {
         for column in 0..WEEKS {
             let (_, month, _) = civil(first + column * 7);
             if last_month != Some(month) {
-                months.push((column, MONTHS[month - 1]));
+                months.push((column, month_short(month)));
                 last_month = Some(month);
             }
         }
@@ -174,22 +235,27 @@ impl Period {
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::All => "All time",
-            Self::Year => "Year",
-            Self::Quarter => "Quarter",
-            Self::Month => "Month",
-            Self::Week => "Week",
+            Self::All => tr("All time"),
+            Self::Year => tr("Year"),
+            Self::Quarter => tr("Quarter"),
+            Self::Month => tr("Month"),
+            Self::Week => tr("Week"),
         }
     }
 
-    /// Its name in "previous …" and "next …".
-    fn noun(self) -> &'static str {
-        match self {
-            Self::All => "period",
-            Self::Year => "year",
-            Self::Quarter => "quarter",
-            Self::Month => "month",
-            Self::Week => "week",
+    /// What its arrows say: the period before this one, or after it.
+    fn arrow_words(self, earlier: bool) -> &'static str {
+        match (self, earlier) {
+            (Self::All, true) => tr("Previous period"),
+            (Self::All, false) => tr("Next period"),
+            (Self::Year, true) => tr("Previous year"),
+            (Self::Year, false) => tr("Next year"),
+            (Self::Quarter, true) => tr("Previous quarter"),
+            (Self::Quarter, false) => tr("Next quarter"),
+            (Self::Month, true) => tr("Previous month"),
+            (Self::Month, false) => tr("Next month"),
+            (Self::Week, true) => tr("Previous week"),
+            (Self::Week, false) => tr("Next week"),
         }
     }
 }
@@ -234,22 +300,46 @@ pub fn period_days(period: Period, back: i64, today: i64, first: Option<i64>) ->
     }
 }
 
-/// A period in words: `9–15 Nov 2026`, `30 Nov – 6 Dec 2026`, `November 2026`, `Q4 2026`, `2026`, `All time`.
+/// A period in words: `9–15 Nov 2026`, `30 Nov – 6 Dec 2026`, `November 2026`, `Q4 2026`, `2026`, `All time`, in the
+/// language shown.
 pub fn period_words(period: Period, start: i64, end: i64) -> String {
     let (year, month, date) = civil(start);
     match period {
-        Period::All => "All time".to_owned(),
+        Period::All => tr("All time").to_owned(),
         Period::Year => year.to_string(),
-        Period::Quarter => format!("Q{} {year}", (month - 1) / 3 + 1),
-        Period::Month => format!("{} {year}", MONTH_NAMES[month - 1]),
+        Period::Quarter => trf("Q{quarter} {year}", &[("quarter", &((month - 1) / 3 + 1)), ("year", &year)]),
+        Period::Month => month_and_year(month, year),
         Period::Week => {
             let (last_year, last_month, last_date) = civil(end - 1);
+            let (first_month, last_month_words) = (month_short(month), month_short(last_month));
             if (year, month) == (last_year, last_month) {
-                format!("{date}–{last_date} {} {year}", MONTHS[month - 1])
+                trf(
+                    "{first}–{last} {month} {year}",
+                    &[("first", &date), ("last", &last_date), ("month", &first_month), ("year", &year)],
+                )
             } else if year == last_year {
-                format!("{date} {} – {last_date} {} {year}", MONTHS[month - 1], MONTHS[last_month - 1])
+                trf(
+                    "{first} {month} – {last} {last_month} {year}",
+                    &[
+                        ("first", &date),
+                        ("month", &first_month),
+                        ("last", &last_date),
+                        ("last_month", &last_month_words),
+                        ("year", &year),
+                    ],
+                )
             } else {
-                format!("{date} {} {year} – {last_date} {} {last_year}", MONTHS[month - 1], MONTHS[last_month - 1])
+                trf(
+                    "{first} {month} {year} – {last} {last_month} {last_year}",
+                    &[
+                        ("first", &date),
+                        ("month", &first_month),
+                        ("year", &year),
+                        ("last", &last_date),
+                        ("last_month", &last_month_words),
+                        ("last_year", &last_year),
+                    ],
+                )
             }
         }
     }
@@ -274,7 +364,7 @@ pub fn bars(period: Period, start: i64, end: i64, today: i64) -> Vec<Bar> {
             for day in start..end {
                 let (_, _, date) = civil(day);
                 let name = match period {
-                    Period::Week => WEEKDAYS[weekday(day)].to_owned(),
+                    Period::Week => weekday_short(weekday(day)).to_owned(),
                     _ if matches!(date, 1 | 8 | 15 | 22 | 29) => date.to_string(),
                     _ => String::new(),
                 };
@@ -289,15 +379,23 @@ pub fn bars(period: Period, start: i64, end: i64, today: i64) -> Vec<Bar> {
                 // (Each month named at its first week.)
                 let opens = (day..next).find(|d| civil(*d).2 == 1).map(|d| civil(d).1);
                 let name = match opens {
-                    Some(month) => MONTHS[month - 1].to_owned(),
-                    None if day == start => MONTHS[month - 1].to_owned(),
+                    Some(month) => month_short(month).to_owned(),
+                    None if day == start => month_short(month).to_owned(),
                     None => String::new(),
                 };
                 let (_, last_month, last_date) = civil(next - 1);
                 let label = if last_month == month {
-                    format!("{date}–{last_date} {}", MONTHS[month - 1])
+                    trf("{first}–{last} {month}", &[("first", &date), ("last", &last_date), ("month", &month_short(month))])
                 } else {
-                    format!("{date} {} – {last_date} {}", MONTHS[month - 1], MONTHS[last_month - 1])
+                    trf(
+                        "{first} {month} – {last} {last_month}",
+                        &[
+                            ("first", &date),
+                            ("month", &month_short(month)),
+                            ("last", &last_date),
+                            ("last_month", &month_short(last_month)),
+                        ],
+                    )
                 };
                 bars.push(Bar { start: day, end: next, name, label });
                 day = next;
@@ -311,8 +409,9 @@ pub fn bars(period: Period, start: i64, end: i64, today: i64) -> Vec<Bar> {
                     break;
                 }
                 let next = month_start(year, month, 1);
-                let name = MONTH_NAMES[month - 1].chars().next().map(String::from).unwrap_or_default();
-                let label = format!("{} {year}", MONTH_NAMES[month - 1]);
+                // (Its initial, a capital whatever the language writes.)
+                let name = capitalized(month_name(month)).chars().next().map(String::from).unwrap_or_default();
+                let label = month_and_year(month, year);
                 bars.push(Bar { start: first.max(start), end: next.min(end), name, label });
                 (year, month, _) = civil(next);
             }
@@ -350,13 +449,13 @@ pub fn days_counted(start: i64, end: i64, today: i64, since_day: Option<i64>) ->
     u64::try_from((end.min(today + 1) - from).max(1)).unwrap_or(1)
 }
 
-/// A length of time in words: `45 min`, `1 h`, `12 h 30 min` (to the minute, below).
+/// A length of time in words: `45 min`, `1 h`, `12 h 30 min` (to the minute, below), in the language shown.
 pub fn duration_words(seconds: u64) -> String {
     let minutes = seconds / 60;
     match (minutes / 60, minutes % 60) {
-        (0, m) => format!("{m} min"),
-        (h, 0) => format!("{h} h"),
-        (h, m) => format!("{h} h {m} min"),
+        (0, m) => trf("{n} min", &[("n", &m)]),
+        (h, 0) => trf("{n} h", &[("n", &h)]),
+        (h, m) => trf("{hours} h {minutes} min", &[("hours", &h), ("minutes", &m)]),
     }
 }
 
@@ -489,7 +588,7 @@ pub fn party_profile(store: Store, id: Id) -> View {
         Some(data) => calendar_section(&data, shown_tip, frame),
         None => match problem.get_clone() {
             Some(problem) => view! { p(class="text-sm text-record") { (problem) } },
-            None => view! { p(class="text-sm text-faint") { "Loading…" } },
+            None => view! { p(class="text-sm text-faint") { (tr("Loading…")) } },
         },
     };
     // Time connected has its own filter (a period), so it is built once, apart from the projects' figures.
@@ -541,8 +640,11 @@ pub fn party_profile(store: Store, id: Id) -> View {
 pub(crate) fn runs(user: &User, space: &str, channels: &[Channel]) -> String {
     let mut said = Vec::new();
     if access::workspace_role(user) == Role::Head {
-        let space = if space.trim().is_empty() { "the workspace" } else { space.trim() };
-        said.push(format!("{} of {space}", Role::Head.name()));
+        said.push(if space.trim().is_empty() {
+            tr("Head of the workspace").to_owned()
+        } else {
+            trf("Head of {workspace}", &[("workspace", &space.trim())])
+        });
     }
     let led: Vec<String> = channels
         .iter()
@@ -550,7 +652,7 @@ pub(crate) fn runs(user: &User, space: &str, channels: &[Channel]) -> String {
         .map(|c| format!("#{}", c.shown_name()))
         .collect();
     if !led.is_empty() {
-        said.push(format!("{} of {}", Role::Lead.name(), led.join(", ")));
+        said.push(trf("Lead of {channels}", &[("channels", &led.join(", "))]));
     }
     said.join(" · ")
 }
@@ -566,7 +668,7 @@ fn header(store: Store, id: Id) -> View {
     });
     view! {
         (match who.get_clone() {
-            None => view! { p(class="text-sm text-muted") { "This party is gone." } },
+            None => view! { p(class="text-sm text-muted") { (tr("This party is gone.")) } },
             Some(user) => {
                 let github = match user.github_login.clone() {
                     Some(login) => {
@@ -622,9 +724,10 @@ fn filter(project: Signal<Option<Id>>, profile: Signal<Option<PartyProfile>>) ->
         (match projects.get_clone() {
             None => view! {},
             Some(list) => {
-                let mut choices = vec![Choice::new(None, "All projects")];
+                let mut choices = vec![Choice::new(None, tr("All projects"))];
                 choices.extend(list.into_iter().map(|(id, name)| Choice::new(Some(id), name)));
-                let look = Look { name: "Project", icon: Some("folder-with-files"), placeholder: "All projects", class: "max-w-full" };
+                let look =
+                    Look { name: tr("Project"), icon: Some("folder-with-files"), placeholder: tr("All projects"), class: "max-w-full" };
                 menu(choices, move || Some(project.get()), move |chosen| project.set(chosen), look)
             }
         })
@@ -654,17 +757,20 @@ fn calendar_section(data: &PartyProfile, shown_tip: Signal<Option<Tip>>, frame: 
         .filter_map(|d| days.get(&d).map(|c| (*c, d)))
         .max_by_key(|(count, day)| (*count, -*day));
     let summary = match busiest {
-        Some((count, day)) if total > 0 => {
-            format!("{} in the last year, the most on {} ({count})", commits_words(total), day_words(day, today))
-        }
-        _ => "No commits in the last year".to_owned(),
+        Some((count, day)) if total > 0 => pluralf(
+            total,
+            "{n} commit in the last year, the most on {day} ({count})",
+            "{n} commits in the last year, the most on {day} ({count})",
+            &[("day", &day_words(day, today)), ("count", &count)],
+        ),
+        _ => tr("No commits in the last year").to_owned(),
     };
     let cells: Vec<View> = calendar
         .days()
         .map(|(day, column, row)| {
             let count = days.get(&day).copied().unwrap_or(0);
             let style = format!("grid-column:{};grid-row:{}", column + 2, row + 2);
-            let text = tip(&commits_words(count), &format!("on {}", day_words(day, today)));
+            let text = tip(&commits_words(count), &trf("on {day}", &[("day", &day_words(day, today))]));
             view! { span(class="heat-cell", style=style, data-level=heat_level(count, scale).to_string(), data-day=day.to_string(), data-tip=text) }
         })
         .collect();
@@ -676,9 +782,10 @@ fn calendar_section(data: &PartyProfile, shown_tip: Signal<Option<Tip>>, frame: 
             view! { span(class="heat-label", style=style, aria-hidden="true") { (*name) } }
         })
         .collect();
-    let weekdays: Vec<View> = [(0, "Mon"), (2, "Wed"), (4, "Fri")]
+    let weekdays: Vec<View> = [0, 2, 4]
         .into_iter()
-        .map(|(row, name)| {
+        .map(|row| {
+            let name = weekday_short(row);
             let style = format!("grid-column:1;grid-row:{}", row + 2);
             view! { span(class="heat-label pr-1/2", style=style, aria-hidden="true") { (name) } }
         })
@@ -726,11 +833,15 @@ fn calendar_section(data: &PartyProfile, shown_tip: Signal<Option<Tip>>, frame: 
         }
     });
     let label = summary.clone();
-    let title = section_title("Contributions", summary);
+    let title = section_title(tr("Contributions"), summary);
     // What the selected day holds, said to a screen reader as the arrows move.
     let said = move || {
         selected.get().map_or_else(String::new, |day| {
-            format!("{} on {}", commits_words(days.get(&day).copied().unwrap_or(0)), day_words(day, today))
+            let (count, day) = (days.get(&day).copied().unwrap_or(0), day_words(day, today));
+            match count {
+                0 => trf("No commits on {day}", &[("day", &day)]),
+                n => pluralf(n, "{n} commit on {day}", "{n} commits on {day}", &[("day", &day)]),
+            }
         })
     };
     view! {
@@ -754,7 +865,7 @@ fn calendar_section(data: &PartyProfile, shown_tip: Signal<Option<Tip>>, frame: 
             }
             span(class="sr-only", aria-live="polite") { (said) }
             div(class="flex items-center justify-end gap-1/3 text-xs text-faint", aria-hidden="true") {
-                "Less" (legend) "More"
+                (tr("Less")) (legend) (tr("More"))
             }
         }
     }
@@ -805,7 +916,7 @@ fn time_section(id: Id, agent: bool, since: Signal<Option<Timestamp>>) -> View {
             }
         });
     });
-    let title = if agent { "Time at work" } else { "Time connected" };
+    let title = if agent { tr("Time at work") } else { tr("Time connected") };
     // (A menu on a phone, where five periods do not fit side by side.)
     let picker = crate::ui::choice(
         Period::ALL.iter().map(|p| (*p, p.name().to_owned())).collect(),
@@ -815,8 +926,8 @@ fn time_section(id: Id, agent: bool, since: Signal<Option<Timestamp>>) -> View {
             period.set(chosen);
         },
         "glass-chip",
-        "Period",
-        "Period",
+        tr("Period"),
+        tr("Period"),
     );
     // Where the period stands, and how far the arrows go: never past now, nor before their first time.
     let today = today();
@@ -825,8 +936,8 @@ fn time_section(id: Id, agent: bool, since: Signal<Option<Timestamp>>) -> View {
     let may_go_back = move || period.get() != Period::All && first_day().is_some_and(|first| days().0 > first);
     let may_go_on = move || period.get() != Period::All && back.get() > 0;
     let arrow = move |earlier: bool| {
-        let (glyph, word) = if earlier { ("alt-arrow-left", "Previous") } else { ("alt-arrow-right", "Next") };
-        let label = move || format!("{word} {}", period.get().noun());
+        let glyph = if earlier { "alt-arrow-left" } else { "alt-arrow-right" };
+        let label = move || period.get().arrow_words(earlier);
         let allowed = move || if earlier { may_go_back() } else { may_go_on() };
         view! {
             button(
@@ -847,7 +958,7 @@ fn time_section(id: Id, agent: bool, since: Signal<Option<Timestamp>>) -> View {
         let Some(time) = data.get_clone() else {
             return match problem.get_clone() {
                 Some(problem) => view! { p(class="text-sm text-record") { (problem) } },
-                None => view! { p(class="text-sm text-faint") { "Loading…" } },
+                None => view! { p(class="text-sm text-faint") { (tr("Loading…")) } },
             };
         };
         untrack(|| time_figures(&time, period.get_untracked(), days(), today, agent))
@@ -875,7 +986,7 @@ fn time_figures(time: &TimeConnected, period: Period, (start, end): (i64, i64), 
     // (With nothing recorded yet, the empty period says so.)
     let recorded = match since_day {
         Some(day) if start < day && period != Period::All => {
-            Some(format!("Recording began on {}: nothing before it is counted.", date_words(day, today)))
+            Some(trf("Recording began on {day}: nothing before it is counted.", &[("day", &date_words(day, today))]))
         }
         _ => None,
     };
@@ -888,10 +999,10 @@ fn time_figures(time: &TimeConnected, period: Period, (start, end): (i64, i64), 
     let total: u64 = seconds.iter().sum();
     if total == 0 {
         let empty = match (agent, time.first) {
-            (true, None) => "No time at work recorded yet.",
-            (false, None) => "No time connected recorded yet.",
-            (true, Some(_)) => "No time at work in this period.",
-            (false, Some(_)) => "No time connected in this period.",
+            (true, None) => tr("No time at work recorded yet."),
+            (false, None) => tr("No time connected recorded yet."),
+            (true, Some(_)) => tr("No time at work in this period."),
+            (false, Some(_)) => tr("No time connected in this period."),
         };
         return view! {
             (recorded)
@@ -913,11 +1024,11 @@ fn time_figures(time: &TimeConnected, period: Period, (start, end): (i64, i64), 
         (recorded)
         div(class="flex flex-wrap gap-x-4 gap-y-1") {
             div {
-                p(class="text-xs text-muted") { "Total" }
+                p(class="text-xs text-muted") { (tr("Total")) }
                 p(class="text-xl font-semibold tracking-tight") { (total_words) }
             }
             div {
-                p(class="text-xs text-muted") { "Daily average" }
+                p(class="text-xs text-muted") { (tr("Daily average")) }
                 p(class="text-xl font-semibold tracking-tight") { (average_words) }
             }
         }
@@ -955,7 +1066,7 @@ fn bars_chart(bars: &[Bar], seconds: &[u64], average: Option<u64>, today: i64) -
         .zip(seconds)
         .map(|(bar, seconds)| {
             let text = tip(&duration_words(*seconds), &bar.label);
-            let label = format!("{}: {}", bar.label, duration_words(*seconds));
+            let label = trf("{when}: {time}", &[("when", &bar.label), ("time", &duration_words(*seconds))]);
             let style = format!("height:{}%", height(*seconds));
             let class = if many { "chart-bar thin" } else { "chart-bar" };
             // (Many bars are pointed at, not each a stop of the keyboard.)
@@ -985,7 +1096,7 @@ fn bars_chart(bars: &[Bar], seconds: &[u64], average: Option<u64>, today: i64) -
             let style = format!("bottom:{}%", height(average));
             view! {
                 div(class="chart-average", style=style, aria-hidden="true") {
-                    span(class="chart-tick") { "avg" }
+                    span(class="chart-tick") { (tr("avg")) }
                 }
             }
         }
@@ -1013,10 +1124,14 @@ fn hours_chart(hours: [u64; 24]) -> View {
         .map(|(hour, seconds)| {
             #[allow(clippy::cast_precision_loss)]
             let (share, height) = (*seconds as f64 / total.max(1) as f64 * 100.0, *seconds as f64 / most as f64 * 100.0);
-            let share = if *seconds > 0 && share < 1.0 { "<1 %".to_owned() } else { format!("{share:.0} %") };
+            let share = if *seconds > 0 && share < 1.0 {
+                tr("<1 %").to_owned()
+            } else {
+                trf("{share} %", &[("share", &format!("{share:.0}"))])
+            };
             let span = format!("{hour:02}:00–{:02}:00", (hour + 1) % 24);
-            let text = tip(&share, &format!("{span}, of their time"));
-            let label = format!("{span}: {share}");
+            let text = tip(&share, &trf("{hours}, of their time", &[("hours", &span)]));
+            let label = trf("{when}: {time}", &[("when", &span), ("time", &share)]);
             let style = format!("height:{height}%");
             view! {
                 div(class="chart-slot", data-tip=text, aria-label=label, role="img") {
@@ -1028,7 +1143,7 @@ fn hours_chart(hours: [u64; 24]) -> View {
     let marks: Vec<View> = ["00", "06", "12", "18"].into_iter().map(|mark| view! { span { (mark) } }).collect();
     view! {
         div(class="space-y-1/2") {
-            p(class="text-xs text-muted") { "Hours of the day" }
+            p(class="text-xs text-muted") { (tr("Hours of the day")) }
             div(class="hours-chart") { (columns) }
             div(class="hours-axis", aria-hidden="true") { (marks) }
         }
@@ -1042,7 +1157,11 @@ fn devices_split(time: &TimeConnected) -> View {
     let Some(shares) = percentages(&seconds) else { return view! {} };
     let kinds: Vec<(Device, u64)> =
         Device::ALL.into_iter().zip(shares).zip(seconds).filter(|(_, s)| *s > 0).map(|(share, _)| share).collect();
-    let label = kinds.iter().map(|(kind, share)| format!("{} {share} %", kind.label())).collect::<Vec<_>>().join(", ");
+    let label = kinds
+        .iter()
+        .map(|(kind, share)| trf("{device} {share} %", &[("device", &device_word(*kind)), ("share", share)]))
+        .collect::<Vec<_>>()
+        .join(", ");
     let parts: Vec<View> = kinds
         .iter()
         .map(|(kind, share)| {
@@ -1053,8 +1172,8 @@ fn devices_split(time: &TimeConnected) -> View {
     let keys: Vec<View> = kinds
         .iter()
         .map(|(kind, share)| {
-            let (class, label) = (format!("split-key {}", kind.as_str()), kind.label());
-            let share = format!("{share} %");
+            let (class, label) = (format!("split-key {}", kind.as_str()), device_word(*kind));
+            let share = trf("{share} %", &[("share", share)]);
             view! {
                 span(class="inline-flex items-center gap-1/3") {
                     span(class=class)
@@ -1066,7 +1185,7 @@ fn devices_split(time: &TimeConnected) -> View {
         .collect();
     view! {
         div(class="space-y-1/2") {
-            p(class="text-xs text-muted") { "Devices" }
+            p(class="text-xs text-muted") { (tr("Devices")) }
             div(class="split-bar", role="img", aria-label=label) { (parts) }
             div(class="flex flex-wrap justify-between gap-x-2 gap-y-1/3 text-xs", aria-hidden="true") { (keys) }
         }
@@ -1077,27 +1196,29 @@ fn devices_split(time: &TimeConnected) -> View {
 fn footer(store: Store, data: &PartyProfile, since: Option<Timestamp>, agent: bool) -> View {
     let since = since.map(|at| date_words(local_day(at, offset_at(at)), today()));
     let commits = if agent {
-        "Commits count those it committed, on each project's main branch."
+        tr("Commits count those it committed, on each project's main branch.")
     } else {
-        "Commits count those they wrote or asked for (Asked-by), on each project's main branch."
+        tr("Commits count those they wrote or asked for (Asked-by), on each project's main branch.")
     };
     let time = match (agent, since) {
-        (true, Some(since)) => format!("Time at work is the time its turns ran, recorded since {since}."),
-        (true, None) => "Time at work is the time its turns run.".to_owned(),
-        (false, Some(since)) => format!(
-            "Time connected is the time a Polybius page of theirs was open and in front of them, used or not, on a phone, a laptop or a desktop, recorded since {since}."
+        (true, Some(since)) => trf("Time at work is the time its turns ran, recorded since {day}.", &[("day", &since)]),
+        (true, None) => tr("Time at work is the time its turns run.").to_owned(),
+        (false, Some(since)) => trf(
+            "Time connected is the time a Polybius page of theirs was open and in front of them, used or not, on a phone, \
+             a laptop or a desktop, recorded since {day}.",
+            &[("day", &since)],
         ),
-        (false, None) => "Time connected is the time a Polybius page of theirs is open and in front of them.".to_owned(),
+        (false, None) => tr("Time connected is the time a Polybius page of theirs is open and in front of them.").to_owned(),
     };
     let scope = if store.may(access::Act::ReachEveryChannel) {
-        "As a head, you see all of their projects and conversations."
+        tr("As a head, you see all of their projects and conversations.")
     } else if store.me_id() == data.party {
-        "Others see only what they share with you."
+        tr("Others see only what they share with you.")
     } else {
-        "Only the projects and conversations you share with them count."
+        tr("Only the projects and conversations you share with them count.")
     };
-    let time = format!("{time} The project chosen filters only the commits.");
-    view! { p(class="hint border-t border-border pt-1") { (commits) " " (time) " " (scope) } }
+    let filters = tr("The project chosen filters only the commits.");
+    view! { p(class="hint border-t border-border pt-1") { (commits) " " (time) " " (filters) " " (scope) } }
 }
 
 #[cfg(test)]
