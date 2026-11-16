@@ -125,6 +125,7 @@
 	"The server can't be reached right now": "Le serveur est injoignable pour le moment",
 	"The server cannot be reached. Check the connection and try again.": "Le serveur est injoignable. Vérifiez la connexion et réessayez.",
 	"The server now": "Le serveur en ce moment",
+	"The server's resources": "Les ressources du serveur",
 	"The terminal could not be loaded. Reload the page and try again.": "Le terminal n’a pas pu être chargé. Rechargez la page et réessayez.",
 	"The username or the password is wrong.": "Le nom d’utilisateur ou le mot de passe est incorrect.",
 	"There is nothing to run in this block.": "Ce bloc ne contient rien à exécuter.",
