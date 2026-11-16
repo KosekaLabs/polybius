@@ -5,7 +5,8 @@
 //! session's own task posts each answer as its turn ends and brings the changes in.
 //!
 //! Sessions work side by side, each in copies of its own: a clone of every channel its person may change, made from
-//! the channel's main branch when it starts and removed when it closes, at the copies' usual place in its container;
+//! the channel's main branch when it starts and removed when it closes, where its container shows the copies (see
+//! `super::view`);
 //! the shared copies of the others, read only. A session holds a slot while a turn or its background tasks run, and
 //! gives it back once idle: a few at work at once at most (the work on the shared copies takes one too). Their builds
 //! take turns in the build slot, and share each copy's build cache.
@@ -420,7 +421,8 @@ async fn read_in(
     }
     // (The message asked about is always read, even if a request before it read it already.)
     let since = session.map(|s| s.seen.min(message.id - 1));
-    let mut inbox = crate::inbox::Inbox::of_place(&state.layout, at);
+    let shown = super::view::home(&state.layout, &me.username).join("inbox");
+    let mut inbox = crate::inbox::Inbox::of_place(&state.layout, at, &shown);
     let (conversation, seen) = crate::agents::transcript_since(state, me.id, channel, message, since, Some(&mut inbox)).await?;
     // What it read before and was edited since comes first.
     let edited = match (session, since) {
@@ -480,11 +482,11 @@ async fn start(
     let copies = session_copies(state, me, asker, &own).await?;
     // Each copy's build cache.
     for copy in copies.iter().filter(|c| c.writable) {
-        real_folders(state.layout.root(), &state.layout.target(copy.shown.file_name().unwrap_or_default()))?;
+        real_folders(state.layout.root(), &state.layout.target(&copy.name))?;
     }
     // (The session works for one person: a message from anyone else starts another session.)
     let author = super::author_for(asker, me, false);
-    let Setup { copies, identity, permissions, desk, tools, system, mounts, masks, gpu, sessions, .. } =
+    let Setup { copies, identity, permissions, desk, tools, system, view, gpu, .. } =
         set_up_with(state, agent, me, channel, asker, author, job, copies, true).await?;
     // Its inbox is its own, outside the agent's folder, and given to it read only.
     crate::inbox::empty_place(&state.layout, at)?;
@@ -498,21 +500,7 @@ async fn start(
         Some(session) => (session.id.clone(), true),
         None => (crate::jobs::new_session_id(), false),
     };
-    let mut command = contained(
-        &bwrap,
-        &claude,
-        &state.layout,
-        &copies,
-        &identity,
-        &mounts,
-        &masks,
-        &gpu,
-        &sessions,
-        desk.as_ref(),
-        tools.as_ref(),
-        at,
-        true,
-    );
+    let mut command = contained(&bwrap, &claude, &view, &identity, &gpu, desk.as_ref(), tools.as_ref(), at, true);
     command
         .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
         // (It echoes each message as it takes it: the session waits for none once all are echoed.)
@@ -570,6 +558,7 @@ async fn start(
         return Err("its session did not begin".into());
     }
     crate::jobs::keep(&state.db, at, &id, seen, seen_at).await;
+    super::view::noticed(state).await;
     Ok(Sent::In)
 }
 

@@ -443,6 +443,10 @@ pub async fn serve(layout: Layout) -> Result<()> {
     let addr = address::listen_address(&state.db).await.context("Could not read the workspace's port.")?;
     let web = state.layout.web();
     agents::ensure(&state).await;
+    // What the agent kept from before its container showed a fixed view comes where the view shows it, before any of
+    // its work starts (see `work::view`).
+    let worked = work::view::settle(&state.layout);
+    work::view::settle_notice(&state.db, worked).await;
     approvals::expire_left(&state).await;
     backups::schedule(state.clone());
     builds::start(&state);

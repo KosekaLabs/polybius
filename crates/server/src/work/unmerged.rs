@@ -187,7 +187,8 @@ pub(crate) async fn told(state: &AppState, asker: &User, place: Place) -> Option
             continue;
         }
         let here = if unmerged.place == Some(place) { "; from this conversation" } else { "" };
-        let repo = state.git.path_of(unmerged.channel);
+        // (Its repository as the agent's container shows it.)
+        let repo = super::view::repository(&super::view::name(channel));
         let line = |why: String| format!("- #{}: {} in {} ({why}{here})", channel.name, unmerged.branch, repo.display());
         let why = match unmerged.why.as_str() {
             "clashing" if unmerged.files.is_empty() => format!("it clashed with {main}"),
