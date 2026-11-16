@@ -61,10 +61,10 @@ pub fn workspace_icon(store: Store, size: &'static str, mark: &'static str) -> V
         (match version.get() {
             Some(version) => {
                 let src = format!("/api/space/icon?v={version}");
-                view! { img(class=format!("flex-none rounded-full object-cover {size}"), src=src, alt="", draggable="false") }
+                view! { img(class=format!("face-picture rounded-full {size}"), src=src, alt="", draggable="false") }
             }
             None => view! {
-                span(class=format!("grid flex-none place-items-center rounded-full glass-chip {size}")) {
+                span(class=format!("face-picture grid place-items-center rounded-full glass-chip {size}")) {
                     img(src="/icons/icon.svg", alt="", class=mark)
                 }
             },
@@ -90,7 +90,7 @@ pub fn channel_face(
     match picture {
         Some(version) => {
             let src = format!("/api/channels/{channel_id}/picture?v={version}");
-            view! { img(class=format!("flex-none rounded-full object-cover {size}"), src=src, alt="", loading="lazy", draggable="false") }
+            view! { img(class=format!("face-picture rounded-full {size}"), src=src, alt="", loading="lazy", draggable="false") }
         }
         None => channel_badge(icon_name, size, icon_size),
     }

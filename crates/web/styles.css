@@ -1391,12 +1391,22 @@
 	 * People and channels.
 	 * ------------------------------------------------------------------------------------------------------------- */
 
+	/* A picture is always a circle, at its size: never squeezed by what sits beside it in a row (flex), nor narrowed by
+	   a narrow box (the base's `max-width: 100%` on images), and a picture that is not square is cropped to it. */
+	.avatar,
+	.channel-badge,
+	.face-picture {
+		flex: none;
+		max-width: none;
+		aspect-ratio: 1 / 1;
+		object-fit: cover;
+	}
+
 	.avatar {
 		display: grid;
 		place-items: center;
 		overflow: hidden;
 		border-radius: 9999px;
-		object-fit: cover;
 		color: var(--avatar-text);
 		font-weight: 600;
 		line-height: 1;
