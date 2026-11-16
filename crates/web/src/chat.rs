@@ -949,7 +949,8 @@ fn conversation_header(store: Store) -> View {
                             Some(user) => crate::parties::face(store, user, "h-9 w-9 text-xs"),
                             None => channel_face(id, channel_icon.0, channel_icon.1, "h-9 w-9", "h-[18px] w-[18px]"),
                         };
-                        // A direct conversation's other party: their role beside their name, and whether they are here.
+                        // A direct conversation's other party, person or agent alike: their role beside their name, their handle and
+                        // whether they are here.
                         let party = other.filter(|u| *u != store.me_id()).and_then(|u| store.user(u));
                         let profile_of = party.as_ref().map(|u| u.id);
                         let tag = match &party {
@@ -957,9 +958,6 @@ fn conversation_header(store: Store) -> View {
                             None => view! {},
                         };
                         let subtitle = match (kind, party) {
-                            (ChannelKind::Direct, Some(u)) if u.is_agent => {
-                                view! { p(class="truncate text-xs text-muted") { "Answers every message here" } }
-                            }
                             (ChannelKind::Direct, Some(u)) => {
                                 let now = crate::parties::clock();
                                 let party = u.id;
