@@ -35,6 +35,7 @@ mod pulls;
 mod reads;
 mod resolve;
 mod review;
+mod server;
 mod session_limit;
 mod settings;
 mod store;

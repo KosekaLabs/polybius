@@ -248,7 +248,6 @@ fn no_channel(store: Store) -> View {
 #[component]
 pub fn Sidebar() -> View {
     let store = use_context::<Store>();
-    let terminals = use_context::<crate::terminal::Terminals>();
     let me = store.me_id();
     let channels = create_selector(move || {
         store.channels.with(|cs| cs.iter().filter(|c| c.kind == ChannelKind::Channel).map(|c| c.id).collect::<Vec<_>>())
@@ -274,37 +273,11 @@ pub fn Sidebar() -> View {
         // it sits in the top corner as one's own picture sits in the bottom one (`.pane-head`, `.side-foot`).
         div(class="pane-bar top pane-head flex items-center gap-1 px-1 pb-1", data-size-var="--bar-top") {
             (crate::ui::workspace_icon(store, "ml-1/2 h-9 w-9", "h-5 w-5"))
-            div(class="min-w-0 flex-1") {
-                p(class="truncate text-[15px] font-semibold tracking-tight") { (space_name.get_clone()) }
-                p(class="flex items-center gap-1/2 text-xs text-faint") {
-                    (if store.online.get() {
-                        view! { span(class="dot live h-1.5 w-1.5") span { "Connected" } }
-                    } else {
-                        view! { span(class="dot h-1.5 w-1.5 opacity-60") span { "Reconnecting…" } }
-                    })
-                }
-            }
-            // The admin's terminals on the server, when the server has them on: just before the button that puts the
-            // sidebar away.
-            (if store.terminal.get() {
-                view! {
-                    button(
-                        r#type="button",
-                        class="btn btn-icon",
-                        aria-label="Terminal",
-                        title="Terminal",
-                        aria-pressed=move || terminals.shown.get().to_string(),
-                        on:click=move |_| {
-                            store.sidebar_open.set(false);
-                            terminals.toggle();
-                        },
-                    ) { (icon("programming", "h-[18px] w-[18px]")) }
-                }
-            } else {
-                view! {}
-            })
-            // The server's resources, for those who may watch the server: right of the terminal's button.
-            (crate::monitor::header_button(store))
+            // The workspace's name, its title, centred on its picture, cut short when long.
+            h2(class="min-w-0 flex-1 truncate text-lg font-semibold leading-tight tracking-tight") { (space_name.get_clone()) }
+            // The server (its view, for whoever may watch it or has terminals on it), with whether the page's connection
+            // to it is up; just before the button that puts the sidebar away.
+            (crate::server::header_button(store))
             // Puts the sidebar away, on a phone as on a computer (where it stays retracted until brought back, from the
             // main pane's header), on the line of the controls below it.
             button(

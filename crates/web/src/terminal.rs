@@ -1,13 +1,14 @@
-//! The admin's terminals on the server (`POLYBIUS_TERMINAL=1`; the workspace says whether the person has them): a panel
-//! docked at the bottom of the app, beside the sidebar (a sheet over everything on a phone), with the open terminals as
-//! tabs, each an xterm.js terminal on its own live connection, which the server first replays what it kept to. They are
-//! the app's, not a conversation's: hiding the panel or opening another conversation keeps them all, and a dropped
-//! connection comes back by itself. xterm.js (MIT, in `public/vendor/xterm/`) is loaded the first time a terminal
-//! opens, and takes the theme's colours (again whenever the theme or the mode changes) and the code font.
+//! The admin's terminals on the server (`POLYBIUS_TERMINAL=1`; the workspace says whether the person has them): the
+//! lower part of the Server view (`server.rs`; its second part on a phone), with the open terminals as tabs, each an
+//! xterm.js terminal on its own live connection, which the server first replays what it kept to. They are the app's,
+//! not a conversation's: the view stays in the page while another shows, so opening a conversation keeps them all, and
+//! a dropped connection comes back by itself (at once when the page's own connection does). xterm.js (MIT, in
+//! `public/vendor/xterm/`) is loaded the first time a terminal opens, and takes the theme's colours (again whenever the
+//! theme or the mode changes) and the code font.
 //!
 //! Also the buttons of code blocks (markdown.rs draws them): Copy, for everyone; Run, for the admin with a terminal,
-//! which types the block into the terminal in front (a new one if none is open), opens the panel on it and puts the
-//! keyboard there (for a password); and its chevron, to choose the terminal.
+//! which types the block into the terminal in front (a new one if none is open), opens the Server view on it and puts
+//! the keyboard there (for a password); and its chevron, to choose the terminal.
 
 use std::{cell::RefCell, collections::HashMap};
 
@@ -17,15 +18,16 @@ use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure, prelude::wasm_bindgen};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
-use crate::{api, store::Store, ui::icon};
+use crate::{
+    api,
+    server::Part,
+    store::{Screen, Store},
+    ui::icon,
+};
 
 /// Where xterm.js and its fit addon are, as copied from their npm packages.
 const XTERM_CSS: &str = "/vendor/xterm/xterm.css";
 const XTERM_SCRIPTS: [&str; 2] = ["/vendor/xterm/xterm.js", "/vendor/xterm/addon-fit.js"];
-/// The panel's height on a desktop, as last dragged (kept on this device).
-const HEIGHT_KEY: &str = "polybius-terminal-height";
-const DEFAULT_HEIGHT: f64 = 320.0;
-const MIN_HEIGHT: f64 = 160.0;
 
 #[wasm_bindgen]
 extern "C" {
@@ -73,7 +75,7 @@ fn fit_addon() -> Option<FitAddon> {
     js_sys::Reflect::construct(&class, &js_sys::Array::new()).ok().map(JsCast::unchecked_into)
 }
 
-/// A terminal shown in the panel: on the server (`ended` once its shell exited), until it is closed here.
+/// A terminal shown in the view: on the server (`ended` once its shell exited), until it is closed here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Tab {
     id: Id,
@@ -123,16 +125,12 @@ thread_local! {
     static LIVE: RefCell<HashMap<Id, Live>> = RefCell::new(HashMap::new());
     /// xterm.js loading (or loaded).
     static XTERM: RefCell<Option<js_sys::Promise>> = const { RefCell::new(None) };
-    /// What watches the panel's size and the theme, while the panel is there.
+    /// What watches the terminals' size and the theme, while their pane is there.
     static OBSERVERS: RefCell<Vec<Observer>> = const { RefCell::new(Vec::new()) };
 }
 
 fn document() -> Option<web_sys::Document> {
     web_sys::window()?.document()
-}
-
-fn storage() -> Option<web_sys::Storage> {
-    web_sys::window()?.local_storage().ok().flatten()
 }
 
 /// Loads xterm.js and its fit addon (their scripts and style sheet), once; a failed load is tried again next time.
@@ -290,7 +288,7 @@ fn arrange(front: Option<Id>) {
     });
 }
 
-/// Fits the terminal in front to the panel.
+/// Fits the terminal in front to its pane.
 fn fit(front: Option<Id>) {
     LIVE.with_borrow(|live| {
         if let Some(l) = front.and_then(|id| live.get(&id)) {
@@ -314,52 +312,65 @@ fn drop_live(id: Id) {
 #[derive(Clone, Copy)]
 pub struct Terminals {
     store: Store,
-    /// Whether the panel shows.
-    pub shown: Signal<bool>,
+    /// The part of the Server view in front on a phone, where its stats and its terminals take turns (a computer shows
+    /// both).
+    pub part: Signal<Part>,
     /// The terminals, in the order they were opened.
     tabs: Signal<Vec<Tab>>,
     /// The one in front.
     active: Signal<Option<Id>>,
     menu: Signal<Option<Menu>>,
-    /// The panel's height on a desktop, in pixels.
-    height: Signal<f64>,
-    /// Where the terminals are drawn, while the panel is there.
+    /// Where the terminals are drawn, while their pane is there.
     screens: Signal<Option<web_sys::HtmlElement>>,
+    /// Whether the view has had a terminal in it in this page (else the first time it shows them, one opens).
+    had_one: Signal<bool>,
 }
 
 impl Terminals {
     pub fn new(store: Store) -> Self {
-        let height = storage()
-            .and_then(|s| s.get_item(HEIGHT_KEY).ok().flatten())
-            .and_then(|h| h.parse::<f64>().ok())
-            .filter(|h| h.is_finite())
-            .unwrap_or(DEFAULT_HEIGHT);
         Self {
             store,
-            shown: create_signal(false),
+            part: create_signal(Part::Stats),
             tabs: create_signal(Vec::new()),
             active: create_signal(None),
             menu: create_signal(None),
-            height: create_signal(height),
             screens: create_signal(None),
+            had_one: create_signal(false),
         }
     }
 
-    /// Shows the panel, or hides it (the terminals go on).
-    pub fn toggle(self) {
-        if self.shown.get_untracked() {
-            self.shown.set(false);
+    /// Whether the terminals are in view: the Server view shows, with its terminals (a computer always shows them; a
+    /// phone, when they are the part in front).
+    fn in_view(self) -> bool {
+        self.store.screen.get_untracked() == Screen::Server
+            && (self.part.get_untracked() == Part::Terminal || !crate::store::narrow())
+    }
+
+    /// Opens the Server view on the terminals (their part in front on a phone), from wherever the person is.
+    pub fn reveal(self) {
+        self.part.set(Part::Terminal);
+        crate::server::open(self.store);
+    }
+
+    /// The terminals came into view: their list comes in line with the server's, and the one in front is drawn,
+    /// connected and fitted (the keyboard stays where it is). The first time in the page, with none open, one opens.
+    pub fn came_into_view(self) {
+        // (Not while the server cannot be reached: they reconnect by themselves once it can.)
+        if !self.store.online.get_untracked() {
             return;
         }
-        self.shown.set(true);
         spawn_local(async move {
             self.refresh().await;
-            let front = self.front();
-            match front {
-                Some(id) => self.activate(id),
-                None => {
-                    self.open_new().await;
+            match self.front() {
+                Some(id) => {
+                    self.had_one.set(true);
+                    self.activate(id, false);
                 }
+                None if !self.had_one.get_untracked() && self.in_view() => {
+                    self.had_one.set(true);
+                    self.open_new(false).await;
+                }
+                None => {}
             }
         });
     }
@@ -398,14 +409,14 @@ impl Terminals {
         }
     }
 
-    /// Opens a terminal on the server, in front.
-    async fn open_new(self) -> Option<Id> {
+    /// Opens a terminal on the server, in front (with the keyboard in it if `focus`).
+    async fn open_new(self, focus: bool) -> Option<Id> {
         match api::post::<TerminalSession>("/api/terminal/sessions", &()).await {
             Ok(session) => {
                 let id = session.id;
+                self.had_one.set(true);
                 self.tabs.update(|tabs| tabs.push(Tab { id, name: session.name, ended: false }));
-                self.shown.set(true);
-                self.activate(id);
+                self.activate(id, focus);
                 Some(id)
             }
             Err(e) => {
@@ -415,8 +426,8 @@ impl Terminals {
         }
     }
 
-    /// Puts a terminal in front: drawn (and connected) if it is not yet, fitted, and the keyboard in it.
-    fn activate(self, id: Id) {
+    /// Puts a terminal in front: drawn (and connected) if it is not yet, fitted, and the keyboard in it if `focus`.
+    fn activate(self, id: Id, focus: bool) {
         self.active.set(Some(id));
         arrange(Some(id));
         spawn_local(async move {
@@ -424,18 +435,48 @@ impl Terminals {
                 return;
             }
             arrange(Some(id));
-            // Once the panel is laid out.
+            // Once the view is laid out.
             TimeoutFuture::new(30).await;
             fit(Some(id));
-            LIVE.with_borrow(|live| {
-                if let Some(l) = live.get(&id) {
-                    let _ = l.terminal.focus();
+            if focus {
+                // Once the view shows (a cross-fade switches to it once the browser has pictured the page): the keyboard
+                // cannot go into a view still hidden.
+                for _ in 0..20 {
+                    if self.store.screen.get_untracked() == Screen::Server {
+                        break;
+                    }
+                    TimeoutFuture::new(50).await;
                 }
-            });
+                LIVE.with_borrow(|live| {
+                    if let Some(l) = live.get(&id) {
+                        let _ = l.terminal.focus();
+                    }
+                });
+            }
         });
     }
 
-    /// Draws a terminal in the panel and connects it, unless it is already.
+    /// Connects again, at once, every terminal drawn whose connection is down (the page's own connection came back:
+    /// so has the server, most likely), rather than wait for its next try.
+    pub fn reconnect(self) {
+        let down: Vec<Id> = LIVE.with_borrow(|live| {
+            live.iter()
+                .filter(|(_, l)| {
+                    l.socket.as_ref().is_none_or(|s| {
+                        s.ready_state() != web_sys::WebSocket::OPEN && s.ready_state() != web_sys::WebSocket::CONNECTING
+                    })
+                })
+                .map(|(id, _)| *id)
+                .collect()
+        });
+        for id in down {
+            if self.tabs.with_untracked(|tabs| tabs.iter().any(|t| t.id == id && !t.ended)) {
+                self.connect(id, 0);
+            }
+        }
+    }
+
+    /// Draws a terminal in its pane and connects it, unless it is already.
     async fn draw(self, id: Id) -> bool {
         if LIVE.with_borrow(|live| live.contains_key(&id)) {
             return true;
@@ -444,7 +485,7 @@ impl Terminals {
             self.store.notice.set(Some("The terminal could not be loaded. Reload the page and try again.".into()));
             return false;
         }
-        // (Drawn meanwhile, or closed, or the panel gone.)
+        // (Drawn meanwhile, or closed, or the pane gone.)
         if LIVE.with_borrow(|live| live.contains_key(&id)) {
             return true;
         }
@@ -606,7 +647,7 @@ impl Terminals {
         self.tabs.update(|tabs| tabs.retain(|t| t.id != id));
         if self.active.get_untracked() == Some(id) {
             match neighbour {
-                Some(next) => self.activate(next),
+                Some(next) => self.activate(next, true),
                 None => self.active.set(None),
             }
         }
@@ -621,8 +662,8 @@ impl Terminals {
         }
     }
 
-    /// Runs a code block's commands in a terminal, and opens the panel on it. The block (if given) then says where it
-    /// ran.
+    /// Runs a code block's commands in a terminal, and opens the Server view on it. The block (if given) then says
+    /// where it ran.
     pub fn run(self, command: String, target: Target, block: Option<web_sys::Element>) {
         if command.trim().is_empty() {
             self.store.notice.set(Some("There is nothing to run in this block.".into()));
@@ -634,22 +675,14 @@ impl Terminals {
                 Target::In(id) => Some(id),
                 Target::Front => match self.front() {
                     Some(id) => Some(id),
-                    None => self.open_new().await,
+                    None => self.open_new(true).await,
                 },
-                Target::New => self.open_new().await,
+                Target::New => self.open_new(true).await,
             };
             let Some(id) = id else { return };
-            self.shown.set(true);
-            self.store.sidebar_open.set(false);
-            if self.active.get_untracked() != Some(id) || !LIVE.with_borrow(|live| live.contains_key(&id)) {
-                self.activate(id);
-            } else {
-                LIVE.with_borrow(|live| {
-                    if let Some(l) = live.get(&id) {
-                        let _ = l.terminal.focus();
-                    }
-                });
-            }
+            self.reveal();
+            // In front (drawn and connected if it is not yet), with the keyboard in it once the view shows.
+            self.activate(id, true);
             match api::post::<TerminalSession>(&format!("/api/terminal/sessions/{id}/run"), &RunCommand { command }).await {
                 Ok(session) => {
                     if let Some(block) = block {
@@ -671,9 +704,8 @@ impl Terminals {
             self.store.notice.set(Some("That terminal was closed.".into()));
             return;
         }
-        self.shown.set(true);
-        self.store.sidebar_open.set(false);
-        self.activate(id);
+        self.reveal();
+        self.activate(id, true);
     }
 }
 
@@ -845,7 +877,7 @@ fn tab(terminals: Terminals, id: Id) -> View {
                 class="terminal-tab-name",
                 role="tab",
                 aria-selected=move || front.get().to_string(),
-                on:click=move |_| terminals.activate(id),
+                on:click=move |_| terminals.activate(id, true),
             ) {
                 (icon("programming", "h-4 w-4"))
                 span { (shown.with(|(name, _)| name.clone())) }
@@ -862,13 +894,10 @@ fn tab(terminals: Terminals, id: Id) -> View {
     }
 }
 
-/// Watches the panel's size (to fit the terminal in front) and the theme (to recolour every terminal).
+/// Watches the pane's size (to fit the terminal in front: the view resized, or the line between the stats and the
+/// terminals dragged) and the theme (to recolour every terminal).
 fn observe(terminals: Terminals, screens: &web_sys::HtmlElement) {
-    let resized = Closure::<dyn FnMut(JsValue)>::new(move |_| {
-        if terminals.shown.get_untracked() {
-            fit(terminals.active.get_untracked());
-        }
-    });
+    let resized = Closure::<dyn FnMut(JsValue)>::new(move |_| fit(terminals.active.get_untracked()));
     if let Ok(observer) = web_sys::ResizeObserver::new(resized.as_ref().unchecked_ref()) {
         observer.observe(screens);
         OBSERVERS.with_borrow_mut(|o| o.push((observer.into(), resized)));
@@ -902,12 +931,12 @@ fn stop_observing() {
     }
 }
 
-/// The panel of terminals, for the admin: docked at the bottom on a desktop (its top edge dragged to resize it), a
-/// sheet over everything on a phone. It stays in the page while hidden, so the terminals go on.
+/// The terminals' pane, for the admin: the lower part of the Server view (its second part on a phone), its tabs above
+/// the terminal in front. It stays in the page while another view shows, so the terminals go on.
 #[component]
-pub fn TerminalPanel() -> View {
+pub fn TerminalPane() -> View {
     let terminals = use_context::<Terminals>();
-    let panel = create_node_ref();
+    let store = terminals.store;
     let screens = create_node_ref();
     on_mount(move || {
         let Some(element) = screens.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) else { return };
@@ -921,76 +950,36 @@ pub fn TerminalPanel() -> View {
             drop_live(id);
         }
         terminals.screens.set(None);
-        // The rest once the panel is gone (unless another took its place meanwhile).
+        // The rest once the pane is gone (unless another took its place meanwhile).
         spawn_local(async move {
             if terminals.screens.with_untracked(Option::is_none) {
                 terminals.tabs.set(Vec::new());
                 terminals.active.set(None);
-                terminals.shown.set(false);
                 terminals.menu.set(None);
             }
         });
     });
-    // The panel's height, for the layout (the conversation and the thread end above it).
+    // In view again (the view opened, or on a phone, the terminals' part chosen): the list comes in line with the
+    // server's, and the terminal in front fits what may have changed meanwhile.
+    let shows = create_selector(move || store.screen.get() == Screen::Server);
+    let part = create_selector(move || terminals.part.get());
     create_effect(move || {
-        let height = terminals.height.get();
-        if let Some(root) =
-            document().and_then(|d| d.document_element()).and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
-        {
-            let _ = root.style().set_property("--terminal-height", &format!("{height:.0}px"));
+        part.track();
+        if shows.get() {
+            untrack(|| terminals.came_into_view());
         }
     });
-    // Shown again: the terminal in front fits what may have changed meanwhile.
+    // The page's own connection came back: so most likely has the server, and the terminals reconnect at once.
+    let online = create_selector(move || store.online.get());
     create_effect(move || {
-        if terminals.shown.get() {
-            let front = terminals.active.get_untracked();
-            spawn_local(async move {
-                TimeoutFuture::new(30).await;
-                fit(front);
-            });
+        if online.get() {
+            untrack(|| terminals.reconnect());
         }
     });
-    let dragging = create_signal(false);
-    let on_grab = move |e: web_sys::PointerEvent| {
-        if let Some(grip) = e.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) {
-            let _ = grip.set_pointer_capture(e.pointer_id());
-        }
-        e.prevent_default();
-        dragging.set(true);
-    };
-    let on_drag = move |e: web_sys::PointerEvent| {
-        if !dragging.get_untracked() {
-            return;
-        }
-        let Some(element) = panel.try_get().and_then(|n| n.dyn_into::<web_sys::Element>().ok()) else { return };
-        let bottom = element.get_bounding_client_rect().bottom();
-        let most = web_sys::window().and_then(|w| w.inner_height().ok()).and_then(|h| h.as_f64()).unwrap_or(800.0) * 0.8;
-        terminals.height.set((bottom - f64::from(e.client_y())).clamp(MIN_HEIGHT, most.max(MIN_HEIGHT)));
-    };
-    let on_drop = move |_: web_sys::PointerEvent| {
-        if dragging.get_untracked() {
-            dragging.set(false);
-            if let Some(s) = storage() {
-                let _ = s.set_item(HEIGHT_KEY, &format!("{:.0}", terminals.height.get_untracked()));
-            }
-        }
-    };
     let ids = create_selector(move || terminals.tabs.with(|tabs| tabs.iter().map(|t| t.id).collect::<Vec<_>>()));
 
     view! {
-        section(
-            r#ref=panel,
-            class=move || if terminals.shown.get() { "terminal-panel glass pane" } else { "terminal-panel glass pane hidden" },
-            aria-label="Terminals",
-        ) {
-            div(
-                class="terminal-grip",
-                aria-hidden="true",
-                on:pointerdown=on_grab,
-                on:pointermove=on_drag,
-                on:pointerup=on_drop,
-                on:pointercancel=on_drop,
-            )
+        section(class="server-terminal glass pane", aria-label="Terminals") {
             div(class="terminal-bar") {
                 div(class="terminal-tabs", role="tablist") {
                     Keyed(list=ids, view=move |id| tab(terminals, id), key=|id| *id)
@@ -1001,17 +990,9 @@ pub fn TerminalPanel() -> View {
                     aria-label="New terminal",
                     title="New terminal",
                     on:click=move |_| spawn_local(async move {
-                        terminals.open_new().await;
+                        terminals.open_new(true).await;
                     }),
                 ) { (icon("add-circle", "h-[18px] w-[18px]")) }
-                div(class="flex-1")
-                button(
-                    r#type="button",
-                    class="btn btn-icon btn-small",
-                    aria-label="Hide the terminal",
-                    title="Hide",
-                    on:click=move |_| terminals.shown.set(false),
-                ) { (icon("alt-arrow-down", "h-[18px] w-[18px]")) }
             }
             div(class="terminal-body") {
                 div(r#ref=screens, class="terminal-screens")
@@ -1020,7 +1001,7 @@ pub fn TerminalPanel() -> View {
                         div(class="terminal-empty") {
                             p { "No terminal is open." }
                             button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| spawn_local(async move {
-                                terminals.open_new().await;
+                                terminals.open_new(true).await;
                             })) { (icon("add-circle", "h-4 w-4")) "New terminal" }
                         }
                     }
@@ -1029,6 +1010,11 @@ pub fn TerminalPanel() -> View {
                 })
             }
         }
-        (run_menu(terminals))
     }
+}
+
+/// A code block's menu of terminals, over everything (code blocks are in the conversations, not in the Server view).
+#[component]
+pub fn RunMenu() -> View {
+    run_menu(use_context::<Terminals>())
 }

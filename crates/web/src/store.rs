@@ -46,6 +46,8 @@ pub enum Phase {
 pub enum Screen {
     Chat,
     Settings,
+    /// The server: its resources live, and the admin's terminals (`server.rs`).
+    Server,
 }
 
 /// A dialog open over the app (drawn at the root: a pane of glass is the frame of anything fixed inside it).
@@ -287,6 +289,8 @@ pub struct Store {
     pub unread: ReadSignal<HashSet<Id>>,
     /// Whether the live connection is up.
     pub online: Signal<bool>,
+    /// When the live connection was last known to be up (its opening, or its end): none until it first opens.
+    pub last_contact: Signal<Option<f64>>,
     /// A problem to show the person, until they dismiss it.
     pub notice: Signal<Option<String>>,
     /// The sidebar, on a phone: shown over the conversation, or hidden.
@@ -408,6 +412,7 @@ impl Store {
             standing,
             unread: create_memo(move || standing.with(crate::reads::Standing::unread)),
             online: create_signal(false),
+            last_contact: create_signal(None),
             notice: create_signal(None),
             sidebar_open: create_signal(false),
             sidebar_retracted: create_signal(
