@@ -1,0 +1,203 @@
+//! What Polybius tells an agent on its own. Two things live here: the way it tells the agent something for it alone,
+//! in a place and for a person (someone came back online, see `wake`; someone downloaded a file it sent, see
+//! `downloads`), without a message there; and the log of everything it so tells it (those, the notices of people's
+//! messages, its scheduled looks, the notes of a restart or of its session's limit, the reminders that come with each
+//! turn), which the agent looks up with its `notices` tool, so a notice it missed or forgot is never lost to it.
+//!
+//! The principle (the Blueprint's "Agents: notices and tools"): whatever Polybius puts into an agent's context on its
+//! own, the agent can also ask for itself with a tool call.
+
+use polybius_protocol::{Channel, Id, Message, User};
+
+use crate::{AppState, ended::Ending, jobs::Job, jobs::Place, work::Done};
+
+/// How many notices are kept for each agent (the oldest go first).
+pub const KEPT: i64 = 200;
+/// The most of a notice's words kept, in characters (its reminders can be long): the rest is cut, and said so.
+const LONGEST: usize = 8_000;
+
+/// How often the work of telling the agent something looks whether something else was asked of it in that place.
+const GIVE_WAY_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// A notice as kept.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Logged {
+    /// Its number, in the order they were given.
+    pub id: Id,
+    /// Whom the work it came with was for.
+    pub asker: Id,
+    pub place: Place,
+    /// What kind it is: `message`, `look`, `told`, `note`, `restart`.
+    pub kind: String,
+    pub words: String,
+    pub at: i64,
+}
+
+/// Keeps a notice given to `agent` in `place`, for the work of `asker`, as the newest of its log (its oldest beyond
+/// `KEPT` go). Nothing fails for the caller: a notice that cannot be kept is only logged.
+pub async fn log(state: &AppState, agent: Id, asker: Id, (channel_id, thread_root): Place, kind: &str, words: &str) {
+    let words = if words.chars().count() > LONGEST {
+        format!("{}… (cut here)", words.chars().take(LONGEST).collect::<String>())
+    } else {
+        words.to_owned()
+    };
+    let conn = state.db.conn().await;
+    let kept = conn
+        .execute(
+            "INSERT INTO agent_notices (agent_id, asker_id, channel_id, thread_root, kind, words, at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            (agent, asker, channel_id, thread_root, kind, words.as_str(), crate::db::now()),
+        )
+        .await;
+    let pruned = match kept {
+        Ok(_) => {
+            conn.execute(
+                "DELETE FROM agent_notices WHERE agent_id = ?1 AND id <= (SELECT id FROM agent_notices WHERE agent_id = ?1
+                 ORDER BY id DESC LIMIT 1 OFFSET ?2)",
+                (agent, KEPT),
+            )
+            .await
+        }
+        Err(e) => Err(e),
+    };
+    if let Err(e) = pruned {
+        tracing::warn!("A notice to agent {agent} could not be kept: {e}");
+    }
+}
+
+/// The newest `limit` notices given to `agent` (after the notice `after`, and from the time `from`, when given),
+/// oldest first.
+pub async fn logged(state: &AppState, agent: Id, after: Option<Id>, from: Option<i64>, limit: i64) -> Vec<Logged> {
+    let conn = state.db.conn().await;
+    let rows = conn
+        .query(
+            "SELECT id, asker_id, channel_id, thread_root, kind, words, at FROM agent_notices
+             WHERE agent_id = ?1 AND id > ?2 AND at >= ?3 ORDER BY id DESC LIMIT ?4",
+            (agent, after.unwrap_or(0), from.unwrap_or(0), limit),
+        )
+        .await;
+    let mut found = Vec::new();
+    let Ok(mut rows) = rows else { return found };
+    while let Ok(Some(row)) = rows.next().await {
+        let read = || -> turso::Result<Logged> {
+            Ok(Logged {
+                id: row.get(0)?,
+                asker: row.get(1)?,
+                place: (row.get(2)?, row.get(3)?),
+                kind: row.get(4)?,
+                words: row.get(5)?,
+                at: row.get(6)?,
+            })
+        };
+        match read() {
+            Ok(logged) => found.push(logged),
+            Err(e) => tracing::warn!("A notice to agent {agent} could not be read: {e}"),
+        }
+    }
+    found.reverse();
+    found
+}
+
+/// Whether other work is under way in `place` than the agent being told something there (`ours`): something someone
+/// asked of it there since.
+pub fn asked_meanwhile(jobs: &[polybius_protocol::AgentJob], place: Place, ours: u64) -> bool {
+    jobs.iter().any(|job| job.id != ours && (job.channel_id, job.thread_root) == place)
+}
+
+/// Tells `agent` something for it alone (`words`) in `channel` (the thread `thread_root` in it, if given), for
+/// `person` (with their rights: it may write to them there, and reads only what they may read), at the time `at`, with
+/// `run` doing the work, given that conversation, what asks (theirs, as far as whom it works for goes: it reads nothing
+/// of it), the work (unseen: the place's members see nothing of it) and the words. Posts its answer there unless it is
+/// quiet; Polybius's own word only where its changes went, if it changed something. What someone asks of the agent
+/// there meanwhile goes first: this gives way (stopped, as from the settings), so their message never waits on it.
+#[allow(clippy::too_many_arguments)]
+pub async fn tell_in<R>(
+    state: &AppState,
+    agent: &User,
+    person: &User,
+    channel: &Channel,
+    thread_root: Option<Id>,
+    at: i64,
+    words: &str,
+    run: R,
+) -> Result<(), String>
+where
+    R: AsyncFnOnce(&Channel, &Message, &Job, &str) -> Result<Done, String>,
+{
+    let asks = Message {
+        id: 0,
+        channel_id: channel.id,
+        author_id: person.id,
+        thread_root,
+        body: String::new(),
+        created_at: at,
+        edited_at: None,
+        reply_count: 0,
+        attachments: Vec::new(),
+        push: None,
+        pull: None,
+        anchor: None,
+        permission: None,
+        by_polybius: false,
+    };
+    let place = (channel.id, thread_root);
+    let job = Job::unseen(state, place, agent.id, person.id);
+    let done = {
+        let mut run = std::pin::pin!(run(channel, &asks, &job, words));
+        loop {
+            tokio::select! {
+                done = &mut run => break done,
+                () = tokio::time::sleep(GIVE_WAY_EVERY) => {
+                    if asked_meanwhile(&crate::jobs::snapshot(), place, job.id()) {
+                        job.stop("Polybius");
+                    }
+                }
+            }
+        }
+    };
+    drop(job);
+    let done = done?;
+    // (A run a restart cut short does not run again, and says nothing unless it left changes.)
+    let answer = if crate::agents::quiet(&done.answer) || done.resumes { String::new() } else { done.answer };
+    let notice = match (done.changes.is_empty(), done.resumes) {
+        (true, _) => None,
+        (false, true) => Some(format!("A restart of Polybius cut {}'s work short.", agent.display_name)),
+        (false, false) => done.notice,
+    };
+    let ending = Ending::of(answer, done.sent_here, notice, &done.changes);
+    crate::ended::post(state, channel, agent, thread_root, None, ending).await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn notices_are_kept_newest_last_and_pruned() {
+        let (state, data, users) = crate::agent_tools::tests::workspace("told-log").await;
+        let (bo, agent) = (users[1].id, users[3].id);
+        log(&state, agent, bo, (3, None), "message", "Bo wrote to you.").await;
+        log(&state, agent, bo, (3, Some(1)), "told", &"x".repeat(LONGEST + 5)).await;
+        log(&state, users[2].id, bo, (3, None), "message", "Not the agent's.").await;
+        let got = logged(&state, agent, None, None, 10).await;
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[0].kind.as_str(), got[0].words.as_str(), got[0].place), ("message", "Bo wrote to you.", (3, None)));
+        assert!(got[1].words.ends_with("… (cut here)") && got[1].words.chars().count() == LONGEST + 12);
+        assert_eq!(got[1].place, (3, Some(1)));
+        // After a notice, or the newest few.
+        assert_eq!(logged(&state, agent, Some(got[0].id), None, 10).await.len(), 1);
+        assert_eq!(logged(&state, agent, None, None, 1).await[0].id, got[1].id);
+        assert!(logged(&state, agent, None, Some(crate::db::now() + 60_000), 10).await.is_empty());
+        // Only the newest are kept.
+        for n in 0..KEPT {
+            log(&state, agent, bo, (3, None), "message", &format!("Notice {n}.")).await;
+        }
+        let got = logged(&state, agent, None, None, KEPT + 10).await;
+        assert_eq!(got.len() as i64, KEPT);
+        assert_eq!(got.last().unwrap().words, format!("Notice {}.", KEPT - 1));
+        assert_eq!(got[0].words, "Notice 0.");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+}

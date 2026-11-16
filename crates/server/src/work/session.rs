@@ -47,6 +47,8 @@ type Slot = tokio::sync::SemaphorePermit<'static>;
 struct Handle {
     /// The agent it is a session of (whose limit it has).
     agent: Id,
+    /// The workspace it works in (where what it is told of Polybius's own is kept, see `told`).
+    state: AppState,
     /// What its task is told: the jobs of the messages sent in, for it to carry.
     notes: mpsc::UnboundedSender<Note>,
     /// It has its workspace tools: people's messages go in as notices, which it reads with them (see `notices`).
@@ -104,7 +106,7 @@ enum Ask {
     /// A person's request: its message, and where its answer goes (the line of a pull request's changes it commented
     /// on, if any).
     Request { message: Id, anchor: Option<LineAnchor> },
-    /// Polybius's note that a restart waits for the session.
+    /// Polybius's own note: a restart waits for the session, its limit comes, someone downloaded a file it sent.
     Note,
     /// Polybius's last call before a restart.
     LastCall,
@@ -416,6 +418,9 @@ async fn read_in(
         false => None,
     };
     let ask = ask_for(state, asker, me, at, message, again, notice.is_some()).await;
+    // (What Polybius tells it is kept, for its `notices` tool: the notice and what to do, not the conversation.)
+    let told = notice.as_ref().map_or_else(|| ask.clone(), |notice| format!("{notice}\n\n{ask}"));
+    crate::told::log(state, me.id, asker.id, at, "message", &told).await;
     if let Some(notice) = notice {
         return Ok((notified(&notice, &ask), message.id, seen_at));
     }
@@ -522,7 +527,7 @@ async fn start(
     let (finished, done) = watch::channel(false);
     let asks = VecDeque::from([Ask::Request { message: message.id, anchor: message.anchor.clone() }]);
     let shared = Shared { slot: None, pending: 1, running: false, background: false, asks, taken: 0 };
-    let handle = Arc::new(Handle { agent: me.id, notes, notices, shared: Mutex::new(shared), done });
+    let handle = Arc::new(Handle { agent: me.id, state: state.clone(), notes, notices, shared: Mutex::new(shared), done });
     // (Its limit is the admin's setting for the agent.)
     let limits = resident::Limits { limit: crate::session_limit::limit(state, me.id).await, ..resident::LIMITS };
     resident::spawn_with(at, asker.id, command, state.layout.clone(), events, limits)
@@ -655,6 +660,11 @@ async fn tell(at: Place, text: &str, ask: Ask) -> bool {
         return false;
     }
     let handle = handle(at);
+    // (Kept, for its `notices` tool.)
+    if let (Some(handle), Some(asker)) = (&handle, resident::asker(at)) {
+        let kind = if matches!(ask, Ask::LastCall) { "restart" } else { "note" };
+        crate::told::log(&handle.state, handle.agent, asker, at, kind, text).await;
+    }
     if let Some(handle) = &handle {
         let mut shared = handle.shared();
         shared.pending += 1;
@@ -979,6 +989,10 @@ impl Task {
         } else {
             (text, None)
         };
+        // (A turn that answers no one's request, only a note of Polybius's or begun by itself, and says only quiet,
+        // posts nothing.)
+        let quiet = answered.requests.is_empty() && !answered.last_call && crate::agents::quiet(&answer);
+        let answer = if quiet { String::new() } else { answer };
         self.post(answered.anchor.clone(), Ending::of(answer, sent_here, notice, &changes)).await;
         self.forget(&answered, answered.last_call).await;
         if (pending > 0 || background)

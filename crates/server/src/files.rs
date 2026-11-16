@@ -1,8 +1,9 @@
 //! Attachments: files, images and voice messages sent with messages. A file is uploaded first (`POST /api/uploads`,
 //! the raw bytes as the body), kept on disk under the data folder's `files/`, named by its id, and posted with its
 //! message. It is served at `GET /api/files/{id}` to whoever may read that message (with byte ranges, which audio
-//! players need). Only images and recordings of known types are shown in the page; anything else is served as plain
-//! bytes to download, under a sandbox policy, so no uploaded file ever runs as a page on our origin.
+//! players need; `?download=1` to download it). Only images and recordings of known types are shown in the page;
+//! anything else is served as plain bytes to download, under a sandbox policy, so no uploaded file ever runs as a page
+//! on our origin. Who fetches a file an agent sent, and how, is kept for it (see `downloads`).
 
 use std::path::{Path as FsPath, PathBuf};
 
@@ -358,15 +359,17 @@ pub async fn delete_for(db: &Db, files: &FsPath, message_ids: &[Id]) -> ApiResul
             ids.push(row.get::<Id>(0)?);
         }
         drop(rows);
-        // (Where people stopped in its voice messages goes with them.)
-        conn.execute(
-            format!(
-                "DELETE FROM voice_positions WHERE attachment_id IN \
-                 (SELECT id FROM attachments WHERE message_id IN ({placeholders}))"
-            ),
-            turso::params_from_iter(message_ids.to_vec()),
-        )
-        .await?;
+        // (Where people stopped in its voice messages goes with them, and who fetched them.)
+        for table in ["voice_positions", "file_fetches"] {
+            conn.execute(
+                format!(
+                    "DELETE FROM {table} WHERE attachment_id IN \
+                     (SELECT id FROM attachments WHERE message_id IN ({placeholders}))"
+                ),
+                turso::params_from_iter(message_ids.to_vec()),
+            )
+            .await?;
+        }
         conn.execute(
             format!("DELETE FROM attachments WHERE message_id IN ({placeholders})"),
             turso::params_from_iter(message_ids.to_vec()),
@@ -489,25 +492,36 @@ pub async fn serve(
         None if in_draft_for(&state, uploader, id, me.id).await? => {}
         None => return Err(not_found()),
     }
-    let mut response = ServeFile::new(file_path(&state.layout.files(), id))
-        .oneshot(request)
-        .await
-        .map_err(|_| ApiError::Internal)?
-        .map(Body::new);
-    let headers = response.headers_mut();
-    // Images and recordings of an allowed type show in the page; anything else downloads as plain bytes.
+    // Images and recordings of an allowed type show in the page; anything else downloads as plain bytes. Asked for as
+    // a download (`?download=1`), any file downloads.
     let essence = essence(&attachment.mime);
     let shown = match attachment.kind {
         AttachmentKind::Image => IMAGE_TYPES.contains(&essence.as_str()),
         AttachmentKind::Voice => VOICE_TYPES.contains(&essence.as_str()),
         AttachmentKind::File => false,
     };
+    let fetch = crate::downloads::Fetch::of(request.uri().query(), shown);
+    let counted = crate::downloads::counts(request.headers().get(header::RANGE).and_then(|v| v.to_str().ok()));
+    let mut response = ServeFile::new(file_path(&state.layout.files(), id))
+        .oneshot(request)
+        .await
+        .map_err(|_| ApiError::Internal)?
+        .map(Body::new);
+    // Who fetched a sent file, and how, is kept for the agent that sent it (see `downloads`).
+    let served = response.status().is_success() || response.status() == StatusCode::NOT_MODIFIED;
+    if let Some(message_id) = message
+        && served
+        && counted
+    {
+        crate::downloads::fetched(&state, &me, &attachment, uploader, message_id, fetch);
+    }
+    let headers = response.headers_mut();
     let content_type = if shown { essence.as_str() } else { "application/octet-stream" };
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_str(content_type).unwrap_or(HeaderValue::from_static("application/octet-stream")),
     );
-    headers.insert(header::CONTENT_DISPOSITION, disposition(shown, &attachment.name));
+    headers.insert(header::CONTENT_DISPOSITION, disposition(fetch == crate::downloads::Fetch::View, &attachment.name));
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(SANDBOX));
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));

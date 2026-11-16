@@ -2,8 +2,11 @@
 //! conversations (`read`), and writing in them as people do, through a draft its members see live (`draft`, `attach`,
 //! `send`, see `drafting`), or at once (`post`), to answer, to pass a message on ("tell Sam I liked the demo") or to
 //! tell someone what needs them. It also sees what the others are writing (`drafts`), updates Polybius (`update`), and
-//! asks to read one of the server's terminals (`terminal`). Everyone in the workspace, person or agent, is a party, and
-//! each has a role: a head, a member or an agent (and in a channel, a lead).
+//! asks to read one of the server's terminals (`terminal`). It looks up for itself whatever Polybius tells it on its
+//! own (see `lookups`): who read a message (`seen`), who downloaded a file it sent (`downloads`), who is here
+//! (`presence`), where its session stands (`session`), its branches not merged yet (`unmerged`), and what Polybius told
+//! it lately (`notices`). Everyone in the workspace, person or agent, is a party, and each has a role: a head, a member
+//! or an agent (and in a channel, a lead).
 //!
 //! They reach Claude Code as an MCP server, which is this very program (`polybius mcp-workspace SOCKET`, bound read
 //! only into the container), beside the approvals relay: each call goes over a socket the server opens for that piece
@@ -45,6 +48,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use crate::{AppState, db::now, jobs::Place};
 
 mod drafting;
+mod lookups;
 mod terminal_read;
 
 pub use drafting::{Folders, unsent};
@@ -296,7 +300,11 @@ pub fn told(asker: &User, here: Option<&str>) -> String {
          sparingly, and never to reach what {asker} may not see or change. Whoever answers elsewhere is answered in \
          that conversation, not here. `update` updates Polybius (it builds what Polybius follows in its update source, \
          then restarts into it) when both you and {asker} may update: it starts in the background, and Polybius \
-         restarts only once your work ends, so after calling it, say that it started and end your turn at once.{terminal}"
+         restarts only once your work ends, so after calling it, say that it started and end your turn at once. \
+         Whatever Polybius tells you on its own, you can also look up: `seen` says who has read up to a message, \
+         `downloads` who viewed or downloaded a file you sent, `presence` whether a party is online, idle or offline, \
+         `session` how long your session has left and how many subagents run, `unmerged` your work not on a main branch \
+         yet, and `notices` what Polybius told you lately (a notice you missed, say).{terminal}"
     )
 }
 
@@ -369,6 +377,12 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "send" => drafting::send(state, caller, calls, arguments).await,
         "drafts" => drafting::drafts(state, caller, arguments).await,
         "update" => update(state, caller).await,
+        "seen" => lookups::seen(state, caller, arguments).await,
+        "downloads" => lookups::downloads(state, caller, arguments).await,
+        "presence" => lookups::presence(state, caller, arguments).await,
+        "session" => lookups::session(state, caller).await,
+        "unmerged" => lookups::unmerged(state, caller).await,
+        "notices" => lookups::notices(state, caller, arguments).await,
         "terminal" => terminal_read::terminal(state, caller, calls, arguments, &crate::terminal::shared()).await,
         tool if crate::server_read::TOOLS.contains(&tool) => crate::server_read::call(state, caller, tool, arguments).await,
         _ => Err(format!("There is no tool called {tool}.")),
@@ -848,6 +862,21 @@ fn message(m: &Message, users: &[User], inbox: Option<&crate::inbox::Inbox>) -> 
     if m.push.is_some() {
         shown["kind"] = json!("commit notice");
     }
+    // A card asking for approval: what it asks, and how it was decided (what it came to, for held commits).
+    if let Some(card) = &m.permission {
+        let mut shown_card =
+            json!({ "asks": card.action, "about": card.summary.chars().take(500).collect::<String>(), "state": card.state });
+        if let Some(by) = &card.decided_by {
+            shown_card["decided_by"] = json!(by);
+        }
+        if let Some(at) = card.decided_at {
+            shown_card["decided_at"] = json!(time(at, false));
+        }
+        if let Some(outcome) = card.authorship.as_ref().and_then(|held| held.outcome.as_ref()) {
+            shown_card["outcome"] = json!(outcome);
+        }
+        shown["card"] = shown_card;
+    }
     if m.by_polybius {
         shown["author"] = json!("Polybius");
         shown["username"] = Value::Null;
@@ -1022,6 +1051,74 @@ fn workspace_listing() -> Value {
                 or check on it). Its notice says how it goes.",
             "inputSchema": { "type": "object", "properties": {} },
         },
+        {
+            "name": "seen",
+            "description": "Who has read a message, in a conversation you may read (as with `read`): each of its parties \
+                whose read mark there is at or past it, with when their mark last moved, and those who have not read it \
+                yet (its author left out). Works in direct conversations, channels and threads.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "message": { "type": "integer", "description": "The message's id." } },
+                "required": ["message"],
+            },
+        },
+        {
+            "name": "downloads",
+            "description": "For a file you sent (or each file of a message you sent): who viewed it (shown in the \
+                conversation, opened in a tab, played or previewed) and who downloaded it, each with the first and \
+                latest time and how many times, and the people there who have not downloaded it. Only your own files, \
+                where the person you work for can see them. What a downloads notice tells you of.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "message": { "type": "integer", "description": "A message you sent with files: all of them." },
+                    "file": { "type": ["integer", "string"], "description": "One file: its id, or its name (in \
+                        `message` if given, else the newest you sent with that name)." },
+                },
+            },
+        },
+        {
+            "name": "presence",
+            "description": "Whether a party is here, as everyone sees it in the sidebar (never where they are): \
+                online (active in the last five minutes), idle (connected, not active since: since when) or offline \
+                (when they were last online), the devices they are on, what they are doing (writing, and whether to you; \
+                recording; an agent thinking or using tools) and an agent's subagents. Without `party`, everyone.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "party": { "type": "string", "description": "A party, as @username." } },
+            },
+        },
+        {
+            "name": "session",
+            "description": "Where your session stands: whether it stays between messages or is a piece of work run \
+                once, when it started, its limit (the admin's setting), when it ends and the time left (you are told \
+                twenty minutes before to round things up), your subagents running (here, in all, and the most you may \
+                run), your background tasks, and an update or restart under way.",
+            "inputSchema": { "type": "object", "properties": {} },
+        },
+        {
+            "name": "unmerged",
+            "description": "Your earlier work that is not on a main branch yet but on branches of its own (it clashed, \
+                was unfinished, or waits for a head for its authorship), in the channels you may change for the person \
+                you work for: each branch, its repository and why, whether it came from here, and whether to leave it \
+                (a head decides those). What you are told of as each turn begins.",
+            "inputSchema": { "type": "object", "properties": {} },
+        },
+        {
+            "name": "notices",
+            "description": "What Polybius told you on its own lately, oldest first: the notices of people's messages, \
+                your scheduled looks, what it told you for you alone (someone back online, a download), the notes of a \
+                restart or of your session's limit, and the reminders that came with them. Each with its number, time, \
+                place, kind and words. Only those of work asked by the person you work for (all, for a head).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "since": { "type": ["integer", "string"], "description": "Only those after this notice's number, \
+                        or from this time (UTC, as `2026-11-16 22:50`)." },
+                    "limit": { "type": "integer", "description": "How many, the newest: 20 if not given, at most 100." },
+                },
+            },
+        },
     ] })
 }
 
@@ -1161,12 +1258,32 @@ pub(crate) mod tests {
     fn the_tools_are_listed() {
         let listed = listing(false);
         let names: Vec<&str> = listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["parties", "channels", "read", "post", "draft", "attach", "send", "drafts", "terminal", "update"]);
+        assert_eq!(
+            names,
+            [
+                "parties",
+                "channels",
+                "read",
+                "post",
+                "draft",
+                "attach",
+                "send",
+                "drafts",
+                "terminal",
+                "update",
+                "seen",
+                "downloads",
+                "presence",
+                "session",
+                "unmerged",
+                "notices"
+            ]
+        );
         // The tools that read the server, only when offered.
         let with = listing(true);
         let names: Vec<&str> = with["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names[10..], ["server_list", "server_read", "server_run"]);
-        assert_eq!(with["tools"][12]["inputSchema"]["required"], json!(["command"]));
+        assert_eq!(names[16..], ["server_list", "server_read", "server_run"]);
+        assert_eq!(with["tools"][18]["inputSchema"]["required"], json!(["command"]));
         assert_eq!(server(true).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server"]));
         assert_eq!(server(false).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER]));
         assert_eq!(listed["tools"][5]["inputSchema"]["required"], json!(["to", "path"]));

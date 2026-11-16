@@ -280,6 +280,14 @@ pub fn in_background(place: Place) -> bool {
     find(place).is_some_and(|session| session.state().background)
 }
 
+/// How long a place's live session has lived, its limit (none for no limit), and whether it is in its last minutes
+/// (told to round things up, or to finish).
+pub fn life(place: Place) -> Option<(Duration, Option<Duration>, bool)> {
+    let session = find(place)?;
+    let state = *session.state();
+    Some((Instant::now().saturating_duration_since(state.spawned), session.limits().limit, state.warned))
+}
+
 /// Whom a place's live session works for.
 pub fn asker(place: Place) -> Option<Id> {
     find(place).map(|session| session.asker)

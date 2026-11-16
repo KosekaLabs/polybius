@@ -22,6 +22,7 @@ mod contributions;
 mod db;
 mod deploy;
 mod devices;
+mod downloads;
 mod drafts;
 mod edits;
 mod ended;
@@ -53,6 +54,7 @@ mod session_limit;
 mod space;
 mod subagents;
 mod terminal;
+mod told;
 mod updates;
 mod voice;
 mod wake;
@@ -307,6 +309,7 @@ fn api() -> Router<AppState> {
         .route("/agents/{id}/folders", get(agent_access::view_folders).put(agent_access::edit_folders))
         .route("/agents/{id}/gpu", get(agent_access::view_gpu).put(agent_access::edit_gpu))
         .route("/agents/{id}/wake", get(wake::view).put(wake::edit))
+        .route("/agents/{id}/downloads", get(downloads::view).put(downloads::edit))
         .route("/agents/{id}/server", get(server_read::view).put(server_read::edit))
         .route("/pulls/{id}/merge", post(pulls::merge))
         .route("/pulls/{id}/comments", get(comments::list))
