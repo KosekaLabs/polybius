@@ -1,12 +1,14 @@
-//! The Updates section of the settings (the admin, and those the admin lets update): the version running, whether an
+//! The Updates section of the settings (the admins, and those an admin lets update): the version running, whether an
 //! update is out (its new commits) or a newer version, the last check and a check now, an update (followed step by
 //! step, through the server's restart) and a rollback, the last notice; then where updates come from (the source, the
-//! admin's to change), what is followed there (a version branch, `dev` or a tag), where updates are announced, and for
-//! the admin, who else may update. When Polybius cannot replace its own files (a package manager installed it), it
+//! admins' to change), what is followed there (a version branch, `dev` or a tag), where updates are announced, and for
+//! the admins, who else may update. When Polybius cannot replace its own files (a package manager installed it), it
 //! only says an update is out, and how to get it.
 
 use gloo_timers::future::TimeoutFuture;
-use polybius_protocol::{Announce, ChannelKind, EditUpdates, Id, UpdateCommit, UpdateGrant, UpdateState, Updates, User};
+use polybius_protocol::{
+    Announce, ChannelKind, EditUpdates, Id, UpdateCommit, UpdateGrant, UpdateState, Updates, User, access::Act,
+};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -45,7 +47,7 @@ fn when(at: i64) -> String {
     format!("{} {}", crate::time::day(at), crate::time::clock(at))
 }
 
-/// Lets a party update, or no longer (the admin only), and keeps the page's copy of them current.
+/// Lets a party update, or no longer (an admin only), and keeps the page's copy of them current.
 fn grant(store: Store, id: Id, on: bool) {
     spawn_local(async move {
         match api::put::<User>(&format!("/api/updates/grants/{id}"), &UpdateGrant { may_update: on }).await {
@@ -55,7 +57,7 @@ fn grant(store: Store, id: Id, on: bool) {
     });
 }
 
-/// A party's "May update" switch (the admin only), saved at once. The Updates section and the Agents and Members cards
+/// A party's "May update" switch (an admin only), saved at once. The Updates section and the Agents and Members cards
 /// show the same switch, so each follows the others.
 pub(crate) fn update_switch(store: Store, id: Id) -> View {
     let on = create_selector(move || store.user(id).is_some_and(|u| u.may_update));
@@ -63,14 +65,15 @@ pub(crate) fn update_switch(store: Store, id: Id) -> View {
     crate::ui::switch(move || on.get(), move |may| grant(store, id, may), move || label.get_clone())
 }
 
-/// Who else may update (the admin only): each party but the admin, with its switch.
+/// Who else may update (the admins only): each party but the admins, who always may, with its switch.
 fn updaters(store: Store) -> View {
     // (Rebuilt only when what the list shows changes: not when someone's picture, bio or right does, which the
     // switches follow by themselves.)
     let parties = create_selector(move || {
+        let admins = store.admins.get_clone();
         store.users.with(|all| {
             all.iter()
-                .filter(|u| !u.is_admin)
+                .filter(|u| !admins.contains(&u.id))
                 .map(|u| (u.id, u.display_name.clone(), u.username.clone(), u.is_agent))
                 .collect::<Vec<_>>()
         })
@@ -150,14 +153,14 @@ fn follow_choices(names: &[String]) -> Vec<Choice<String>> {
     choices
 }
 
-/// The Updates section (the admin, and those the admin lets update).
+/// The Updates section (the admins, and those an admin lets update).
 pub fn updates_card(store: Store) -> View {
     let info = create_signal(None::<Updates>);
     // The server did not answer while an update was followed: it is restarting.
     let away = create_signal(false);
     // Whether the section follows a check or an update (asks about it until it is done).
     let following = create_signal(false);
-    // The source as typed (the admin's), and as the server last said it.
+    // The source as typed (an admin's), and as the server last said it.
     let source_text = create_signal(String::new());
     let source_saved = create_signal(String::new());
     let show = move |updates: Updates| {
@@ -259,7 +262,7 @@ pub fn updates_card(store: Store) -> View {
             }
         });
     };
-    let is_admin = store.me.with_untracked(|m| m.as_ref().is_some_and(|u| u.is_admin));
+    let (may_source, may_grant) = (store.may_untracked(Act::ChangeUpdateSource), store.may_untracked(Act::GrantUpdate));
     let busy =
         move || following.get() || info.with(|i| i.as_ref().is_some_and(|i| matches!(i.state, UpdateState::Running { .. })));
     let checking = move || info.with(|i| i.as_ref().is_some_and(|i| i.checking));
@@ -479,7 +482,7 @@ pub fn updates_card(store: Store) -> View {
         None => view! {},
     };
 
-    // Where updates come from: the source (the admin changes it), and what is followed there.
+    // Where updates come from: the source (an admin changes it), and what is followed there.
     let save_source = move |e: web_sys::SubmitEvent| {
         e.prevent_default();
         let typed = source_text.get_clone();
@@ -489,7 +492,7 @@ pub fn updates_card(store: Store) -> View {
         choose(EditUpdates { source: Some(typed), ..EditUpdates::default() });
     };
     let source_changed = move || source_text.with(|typed| source_saved.with(|saved| typed.trim() != saved.trim()));
-    let source = if is_admin {
+    let source = if may_source {
         view! {
             form(class="space-y-1/2", on:submit=save_source) {
                 label(class="block") {
@@ -511,7 +514,7 @@ pub fn updates_card(store: Store) -> View {
             div {
                 span(class="label") { "Source" }
                 p(class="break-all pl-1/3 font-mono text-sm") { (source_saved.get_clone()) }
-                p(class="hint") { "Only the admin changes where Polybius updates from." }
+                p(class="hint") { "Only an admin changes where Polybius updates from." }
             }
         }
     };
@@ -573,7 +576,7 @@ pub fn updates_card(store: Store) -> View {
             }
         }
     };
-    let grants = if is_admin {
+    let grants = if may_grant {
         updaters(store)
     } else {
         view! {}

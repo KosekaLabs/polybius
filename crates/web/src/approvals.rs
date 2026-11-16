@@ -1,25 +1,35 @@
 //! What the agent asks to be allowed to do as it works, the new versions of the workspace's instructions it proposes,
-//! its requests to read one of the admin's terminals, and its commits attributed to someone else, which Polybius holds
-//! for the admin: their cards in the conversation, where whoever may decide approves or denies them, and which then say
-//! who did.
+//! its requests to read one of the server's terminals, and its commits attributed to someone else, which Polybius holds
+//! for the heads: their cards in the conversation, where whoever may decide approves or denies them (`access`), and
+//! which then say who did.
 
-use polybius_protocol::{Decide, HeldCommits, Id, PermissionRequest, TerminalRead};
+use polybius_protocol::{Decide, HeldCommits, Id, PermissionRequest, TerminalRead, access::Act};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::{api, store::Store, ui::icon};
 
 /// A request's card (it looks like a pull request's): what the agent wants to do, Approve and Deny for whoever may
-/// decide (anyone in the conversation or the admin, or the admin only, as the admin chose; a proposal or a terminal's
-/// read, the admin always), then what was decided. `author`: the agent who asks (the card's message's author).
+/// decide (anyone in the conversation or a head, or the heads only, as the heads chose; a proposal or held commits, the
+/// heads always; a terminal's read, an admin), then what was decided. `author`: the agent who asks (the card's
+/// message's author).
 pub fn card(store: Store, request: PermissionRequest, author: Id) -> View {
     let id = request.id;
     let me = store.me.with_untracked(Clone::clone);
-    // (A proposal for the workspace's instructions, shown as its diff, and a terminal's read: for the admin alone.)
-    let proposal = request.deciders == "admin" && request.terminal.is_none();
-    let admins_only = request.deciders == "admin" || request.deciders == "admins";
+    // (A proposal for the workspace's instructions, shown as its diff: its cards from before heads say `admin`.)
+    let proposal = request.terminal.is_none()
+        && request.authorship.is_none()
+        && (request.deciders == "admin" || request.tool == "AGENTS.md");
+    let heads_only = request.deciders != "members";
     let pending = request.state == "pending";
-    let may_decide = pending && me.as_ref().is_some_and(|u| !u.is_agent && (!admins_only || u.is_admin));
+    let may = if request.terminal.is_some() {
+        store.may_untracked(Act::UseTerminal)
+    } else if heads_only {
+        store.may_untracked(Act::DecideForHeads)
+    } else {
+        true
+    };
+    let may_decide = pending && may && me.as_ref().is_some_and(|u| !u.is_agent);
     let busy = create_signal(false);
     let decide = move |allow: bool| {
         busy.set(true);
@@ -71,8 +81,8 @@ pub fn card(store: Store, request: PermissionRequest, author: Id) -> View {
         ("allowed", by) => format!("Approved by {}.", by.unwrap_or("someone")),
         ("denied", by) => format!("Denied by {}.", by.unwrap_or("someone")),
         ("expired", _) => "Nobody answered in time, so it was not allowed.".to_owned(),
-        _ if admins_only => "Only the admin can approve or deny this.".to_owned(),
-        _ => "Anyone in this conversation, or the admin, can approve or deny this.".to_owned(),
+        _ if heads_only => "Only a head can approve or deny this.".to_owned(),
+        _ => "Anyone in this conversation, or a head, can approve or deny this.".to_owned(),
     };
     // A plan reads as the text it is; a proposal, as its diff; anything else, exactly as it would run.
     let what = if request.summary.is_empty() {
@@ -118,9 +128,9 @@ fn grouped(n: u32) -> String {
     out
 }
 
-/// A request to read one of the admin's terminals: the agent asking to read the admin's terminal (yours, to the admin),
-/// why, which terminal and how many of its last lines, and while it waits a warning that a terminal may show secrets;
-/// Approve and Deny for the admin alone, then what was decided, and when.
+/// A request to read one of the server's terminals: the agent asking to read a terminal, why, which terminal and how
+/// many of its last lines, and while it waits a warning that a terminal may show secrets; Approve and Deny for an admin
+/// alone, then what was decided, and when.
 fn terminal_card(
     store: Store,
     request: &PermissionRequest,
@@ -133,9 +143,7 @@ fn terminal_card(
         .users
         .with_untracked(|users| users.iter().find(|u| u.id == author).map(|u| u.display_name.clone()))
         .unwrap_or_else(|| "The agent".to_owned());
-    let admin = store.me.with_untracked(|me| me.as_ref().is_some_and(|u| u.is_admin && !u.is_agent));
-    let whose = if admin { "your" } else { "the admin's" };
-    let title = format!("{agent} asks to read {whose} terminal");
+    let title = format!("{agent} asks to read a terminal on the server");
     let lines = if read.lines == 1 { "Last line".to_owned() } else { format!("Last {} lines", grouped(read.lines)) };
     let when = request.decided_at.map(|at| format!(" {}", crate::reads::when(at))).unwrap_or_default();
     let by = request.decided_by.clone().unwrap_or_else(|| "someone".to_owned());
@@ -144,7 +152,7 @@ fn terminal_card(
         "allowed" => format!("Approved by {by}{when}, for one read-only snapshot."),
         "denied" => format!("Denied by {by}{when}: nothing was read."),
         "expired" => format!("Expired{when} without an answer: nothing was read."),
-        _ => "Only the admin can approve or deny this.".to_owned(),
+        _ => "Only an admin can approve or deny this.".to_owned(),
     };
     let warning = if pending {
         let warned = format!(
@@ -182,7 +190,7 @@ fn terminal_card(
 /// Commits the agent made that are attributed to someone else than whom it worked for (or itself), which Polybius holds
 /// on a branch of their own: whom they are attributed to, where and for whom, each commit (short hash, subject, author,
 /// and committer when it is not the agent), and while it waits a warning of what approving does; Approve and Deny for
-/// the admin alone, then what was decided, when, and where they went.
+/// a head, then what was decided, when, and where they went.
 fn held_card(store: Store, request: &PermissionRequest, held: HeldCommits, author: Id, state_tag: View, buttons: View) -> View {
     let agent = store
         .users
@@ -205,7 +213,7 @@ fn held_card(store: Store, request: &PermissionRequest, held: HeldCommits, autho
             format!("Denied by {by}{when}: {stay} on the branch {branch}, not brought in.")
         }
         "outdated" => format!("The branch {branch} changed since, so nothing came in."),
-        _ => "Only the admin can approve or deny this.".to_owned(),
+        _ => "Only a head can approve or deny this.".to_owned(),
     };
     let warning = if request.state == "pending" {
         let warned = if n == 1 {

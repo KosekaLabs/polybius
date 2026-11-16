@@ -1,18 +1,21 @@
 //! Channels as projects: creating one (its display name, its icon, the people invited from the start), and its
-//! settings, a dialog over the whole app: its display name, picture or icon and topic, who manages it, its people
-//! (inviting, removing, leaving), its files, its data folder and its repository. Whoever manages it changes them (the
-//! admin, and the members the admin lets); the others see them. The admin never leaves a channel, nor is removed from one: the admin
-//! archives or deletes it instead (`archive.rs`). A channel keeps its slug, its fixed name, whatever its display name
-//! becomes. A direct conversation opens from its party in the sidebar, or from the parties' + (`parties.rs`).
+//! settings, a dialog over the whole app: its display name, picture or icon and topic, who leads it, its people
+//! (inviting, removing, leaving), its files, its data folder and its repository. Its leads and the workspace's heads
+//! change them (`access`); the others see them. A channel keeps one lead at least, who leaves only once someone else
+//! leads it (or archives it, `archive.rs`), and only a head takes a head out. A channel keeps its slug, its fixed name,
+//! whatever its display name becomes. A direct conversation opens from its party in the sidebar, or from the parties'
+//! + (`parties.rs`).
 
-use polybius_protocol::{AddMember, Channel, ChannelKind, EditChannel, Event, Id, NewChannel, channel_display_name};
+use polybius_protocol::{
+    AddMember, Channel, ChannelKind, EditChannel, Event, Id, NewChannel, Role, access::Act, channel_display_name,
+};
 use sycamore::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     api,
-    parties::{face, role_tag_of},
+    parties::{face, role_tag_in, role_tag_of},
     settings::{picked_file, square_picture},
     store::{Dialog, Pane, Store},
     ui::{channel_badge, channel_face, dialog, icon},
@@ -189,7 +192,7 @@ fn new_channel(store: Store) -> View {
     view! {
         form(class="space-y-2", on:submit=create) {
             p(class="text-sm text-muted") {
-                "A channel is a project: only the people in it see it, its messages and its files. The admin, and those the admin lets manage it, invite others."
+                "A channel is a project: only the people in it see it, its messages and its files. You lead it: its leads, and the heads, invite others."
             }
             (identity_fields(
                 name,
@@ -259,11 +262,11 @@ fn picture_buttons(store: Store, id: Id, has_picture: ReadSignal<bool>) -> View 
     }
 }
 
-/// Lets a member manage the channel, or no longer (the admin only).
-fn set_manager(store: Store, id: Id, user_id: Id, manages: bool) {
+/// Makes someone in the channel one of its leads, or no longer (its leads and the heads).
+fn set_lead(store: Store, id: Id, user_id: Id, leads: bool) {
     spawn_local(async move {
-        let path = format!("/api/channels/{id}/managers/{user_id}");
-        let done = if manages { api::put::<Channel>(&path, &()).await } else { api::delete::<Channel>(&path).await };
+        let path = format!("/api/channels/{id}/leads/{user_id}");
+        let done = if leads { api::put::<Channel>(&path, &()).await } else { api::delete::<Channel>(&path).await };
         match done {
             Ok(channel) => store.apply(Event::ChannelUpdated(channel)),
             Err(e) => store.fail(e),
@@ -271,35 +274,30 @@ fn set_manager(store: Store, id: Id, user_id: Id, manages: bool) {
     });
 }
 
-/// Who manages the channel, besides the admin (the admin only): each person in it, with an On and Off switch.
-fn managers_section(store: Store, id: Id) -> View {
+/// Who leads the channel (its leads and the heads see it): each person in it, with a Lead switch. It keeps one lead at
+/// least, so the last one's switch is refused.
+fn leads_section(store: Store, id: Id) -> View {
+    let me = store.me_id();
     let people = create_selector(move || {
         let Some(channel) = store.channel(id) else { return Vec::new() };
-        store.users.with(|all| {
-            all.iter().filter(|u| channel.members.contains(&u.id) && !u.is_agent && !u.is_admin).map(|u| u.id).collect()
-        })
+        store.users.with(|all| all.iter().filter(|u| channel.members.contains(&u.id) && !u.is_agent).map(|u| u.id).collect())
     });
     view! {
         div {
-            span(class="label") { "Who manages it" }
-            p(class="hint mt-0 mb-1") { "Besides you, those you let change its name, picture, icon and topic, and invite and remove people." }
-            (if people.with(Vec::is_empty) {
-                view! { p(class="px-1 py-1 text-sm text-faint") { "No one else is in this channel yet." } }
-            } else {
-                view! {}
-            })
+            span(class="label") { "Who leads it" }
+            p(class="hint mt-0 mb-1") { "Its leads change its name, picture, icon and topic, invite and remove people, choose its other leads and archive it. The heads may too. It keeps one lead at least." }
             ul(class="divide-y divide-border text-sm") {
                 Keyed(
                     list=people,
                     view=move |user| {
                         let on = create_selector(move || store.channel(id).is_some_and(|c| c.leads.contains(&user)));
                         let name = store.user(user).map(|u| u.display_name).unwrap_or_default();
-                        let label = format!("{name} manages the channel");
-                        let switch = crate::ui::switch(move || on.get(), move |manages| set_manager(store, id, user, manages), label);
+                        let label = format!("{name} leads the channel");
+                        let switch = crate::ui::switch(move || on.get(), move |leads| set_lead(store, id, user, leads), label);
                         view! {
                             li(class="flex items-center gap-1 py-1/2") {
                                 (face(store, user, "h-8 w-8 text-[11px]"))
-                                span(class="min-w-0 flex-1 truncate") { (name) }
+                                span(class="min-w-0 flex-1 truncate") { (name) (if user == me { " (you)" } else { "" }) }
                                 (switch)
                             }
                         }
@@ -311,7 +309,7 @@ fn managers_section(store: Store, id: Id) -> View {
     }
 }
 
-/// Where the channel sits among the channels, for everyone (the admin only): a place up or down, from the keyboard as
+/// Where the channel sits among the channels, for everyone (a head only): a place up or down, from the keyboard as
 /// well, as dragging it in the sidebar does (`public/ui/reorder.js`).
 fn place_in_list(store: Store, id: Id) -> View {
     let place = create_selector(move || {
@@ -351,8 +349,8 @@ fn place_in_list(store: Store, id: Id) -> View {
     }
 }
 
-/// A channel's settings: its display name, picture or icon and topic, who manages it, its folder, its people, and for
-/// the admin its place among the channels. Whoever manages it changes them; the others see them.
+/// A channel's settings: its display name, picture or icon and topic, who leads it, its folder, its people, and for a
+/// head its place among the channels. Its leads and the heads change them; the others see them.
 fn channel_settings(store: Store, id: Id) -> View {
     let Some(channel) = store.channel(id).filter(|c| c.kind == ChannelKind::Channel) else {
         return view! { p(class="text-sm text-muted") { "This channel is gone." } };
@@ -371,12 +369,20 @@ fn channel_settings(store: Store, id: Id) -> View {
         saved.with(|s| s.as_ref().is_some_and(|(n, t, _)| name.with(|x| x != n) || topic.with(|x| x != t))) || icon_changed()
     };
     let members = create_selector(move || store.channel(id).map(|c| c.members).unwrap_or_default());
-    let managers = create_selector(move || store.channel(id).map(|c| c.leads).unwrap_or_default());
+    let leads = create_selector(move || store.channel(id).map(|c| c.leads).unwrap_or_default());
     let me = store.me_id();
-    let is_admin = store.is_admin();
-    // Whoever manages it changes it, and who is in it; its creator may remove people too.
-    let may_manage = store.me.with_untracked(|m| m.as_ref().is_some_and(|m| channel.manageable_by(m)));
-    let may_remove = may_manage || channel.created_by == me;
+    // Its leads and the heads change it, and who is in it and leads it (`access`, as the server decides).
+    let (may_manage, may_remove, may_lead, may_order, may_archive, may_delete) = untrack(|| {
+        (
+            store.may_in(Act::EditChannel, id),
+            store.may_in(Act::ManageChannelMembers, id),
+            store.may_in(Act::GrantLead, id),
+            store.may(Act::OrderChannels),
+            store.may_in(Act::ArchiveChannel, id),
+            store.may(Act::DeleteChannel),
+        )
+    });
+    let i_am_head = untrack(|| store.role_of(me, None) == Some(Role::Head));
     let creator = channel.created_by;
     let slug = channel.name.clone();
 
@@ -448,7 +454,7 @@ fn channel_settings(store: Store, id: Id) -> View {
     view! {
         div(class="space-y-2") {
             (if may_manage { view! {} } else {
-                view! { p(class="hint mt-0") { "Only the admin, and those the admin lets manage this channel, change it and invite people into it." } }
+                view! { p(class="hint mt-0") { "Only its leads, and the workspace's heads, change it and invite people into it." } }
             })
             form(class="space-y-2", on:submit=save) {
                 (identity)
@@ -465,7 +471,7 @@ fn channel_settings(store: Store, id: Id) -> View {
                     view! {}
                 })
             }
-            (if is_admin { managers_section(store, id) } else { view! {} })
+            (if may_lead { leads_section(store, id) } else { view! {} })
             div(class="flex items-center gap-1 rounded bg-[var(--hover)] p-1 pl-2") {
                 span(class="channel-badge h-9 w-9") { (icon("folder-with-files", "h-[18px] w-[18px]")) }
                 div(class="min-w-0 flex-1") {
@@ -521,19 +527,13 @@ fn channel_settings(store: Store, id: Id) -> View {
                         list=members,
                         view=move |user| {
                             let (display, username) = store.user(user).map_or((String::new(), String::new()), |u| (u.display_name, u.username));
-                            let note = move || {
-                                let manages = managers.with(|m| m.contains(&user));
-                                match (user == creator, manages) {
-                                    (true, true) => " · created it · manages it",
-                                    (true, false) => " · created it",
-                                    (false, true) => " · manages it",
-                                    (false, false) => "",
-                                }
-                            };
+                            let note = if user == creator { " · created it" } else { "" };
                             let picture = face(store, user, "h-8 w-8 text-[11px]");
-                            let tag = role_tag_of(store, user);
-                            // (The admin never leaves, nor is removed.)
-                            let stays = store.user(user).is_some_and(|u| u.is_admin);
+                            let tag = role_tag_in(store, user, Some(id));
+                            // (Its last lead stays until someone else leads it; only a head takes a head out.)
+                            let last_lead = move || leads.with(|l| l.as_slice() == [user]);
+                            let head = store.role_of(user, None) == Some(Role::Head);
+                            let stays = move || last_lead() || (user != me && head && !i_am_head);
                             view! {
                                 div(class="menu-item") {
                                     (picture)
@@ -544,7 +544,7 @@ fn channel_settings(store: Store, id: Id) -> View {
                                         }
                                         span(class="block truncate text-xs text-faint") { "@" (username) (note) }
                                     }
-                                    (if stays {
+                                    (if stays() {
                                         view! {}
                                     } else if user == me {
                                         view! { button(r#type="button", class="btn btn-small btn-danger", on:click=move |_| remove(user)) { "Leave" } }
@@ -564,8 +564,8 @@ fn channel_settings(store: Store, id: Id) -> View {
                     )
                 }
             }
-            (if is_admin { place_in_list(store, id) } else { view! {} })
-            (if is_admin { crate::archive::channel_actions(store, id) } else { view! {} })
+            (if may_order { place_in_list(store, id) } else { view! {} })
+            (if may_archive { crate::archive::channel_actions(store, id, may_delete) } else { view! {} })
         }
     }
 }
@@ -586,7 +586,7 @@ pub fn Dialogs() -> View {
                 Dialog::NewChannel => dialog(close, "New channel", false, new_channel(store)),
                 Dialog::NewDirect => dialog(close, "New conversation", false, crate::parties::new_conversation(store)),
                 Dialog::Channel(id) => {
-                    let manages = store.channel(id).is_some_and(|c| store.me.with(|me| me.as_ref().is_some_and(|me| c.manageable_by(me))));
+                    let manages = store.may_in(Act::EditChannel, id);
                     dialog(close, if manages { "Channel settings" } else { "Channel" }, false, channel_settings(store, id))
                 }
                 Dialog::EntryIcon(id) => dialog(close, "Icon", false, crate::notes::entry_icon(store, id)),

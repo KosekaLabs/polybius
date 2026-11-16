@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 
-use polybius_protocol::{Device, Id, PartyProfile, TimeConnected, Timestamp};
+use polybius_protocol::{Channel, ChannelKind, Device, Id, PartyProfile, Role, TimeConnected, Timestamp, User, access};
 use sycamore::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -536,9 +536,34 @@ pub fn party_profile(store: Store, id: Id) -> View {
     }
 }
 
-/// Who they are: their picture, name, role and handle, their GitHub account if they linked one, and their bio.
+/// What they run, as the one looking may know it: "Head of Koseka · Lead of #Design, #Plans", the workspace by its
+/// name and the channels by theirs, only those the one looking is in (`channels`). Empty when they run nothing.
+pub(crate) fn runs(user: &User, space: &str, channels: &[Channel]) -> String {
+    let mut said = Vec::new();
+    if access::workspace_role(user) == Role::Head {
+        let space = if space.trim().is_empty() { "the workspace" } else { space.trim() };
+        said.push(format!("{} of {space}", Role::Head.name()));
+    }
+    let led: Vec<String> = channels
+        .iter()
+        .filter(|c| c.kind == ChannelKind::Channel && access::role_in(user, Some(c)) == Role::Lead)
+        .map(|c| format!("#{}", c.shown_name()))
+        .collect();
+    if !led.is_empty() {
+        said.push(format!("{} of {}", Role::Lead.name(), led.join(", ")));
+    }
+    said.join(" · ")
+}
+
+/// Who they are: their picture, name, role and handle, what they run, their GitHub account if they linked one, and
+/// their bio.
 fn header(store: Store, id: Id) -> View {
     let who = create_selector(move || store.user(id));
+    let running = create_selector(move || {
+        let space = store.space.with(|s| s.name.clone());
+        let channels = store.channels.get_clone();
+        store.user(id).map(|user| runs(&user, &space, &channels)).unwrap_or_default()
+    });
     view! {
         (match who.get_clone() {
             None => view! { p(class="text-sm text-muted") { "This party is gone." } },
@@ -573,6 +598,11 @@ fn header(store: Store, id: Id) -> View {
                                 (tag)
                             }
                             p(class="truncate text-sm text-muted") { (handle) }
+                            (if running.with(String::is_empty) {
+                                view! {}
+                            } else {
+                                view! { p(class="text-sm text-muted") { (running.get_clone()) } }
+                            })
                             (github)
                         }
                     }
@@ -1059,8 +1089,8 @@ fn footer(store: Store, data: &PartyProfile, since: Option<Timestamp>, agent: bo
         ),
         (false, None) => "Time connected is the time a Polybius page of theirs is open and in front of them.".to_owned(),
     };
-    let scope = if store.is_admin() {
-        "As the admin, you see all of their projects and conversations."
+    let scope = if store.may(access::Act::ReachEveryChannel) {
+        "As a head, you see all of their projects and conversations."
     } else if store.me_id() == data.party {
         "Others see only what they share with you."
     } else {
@@ -1073,6 +1103,46 @@ fn footer(store: Store, data: &PartyProfile, since: Option<Timestamp>, agent: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_profile_says_what_they_run_as_far_as_one_shares_it() {
+        let user = |id: Id, role: Role| User {
+            id,
+            username: format!("u{id}"),
+            display_name: format!("U{id}"),
+            role,
+            is_agent: role == Role::Agent,
+            avatar: None,
+            may_update: false,
+            github_login: None,
+            github_id: None,
+            bio: String::new(),
+        };
+        let channel = |id: Id, name: &str, members: &[Id], leads: &[Id]| Channel {
+            id,
+            kind: ChannelKind::Channel,
+            name: name.to_lowercase(),
+            display_name: name.to_owned(),
+            topic: String::new(),
+            members: members.to_vec(),
+            last_message_id: None,
+            icon: None,
+            has_folder: false,
+            created_by: 1,
+            repository: None,
+            leads: leads.to_vec(),
+            picture: None,
+            archived_at: None,
+        };
+        // (Only the channels the one looking is in are given.)
+        let mine =
+            [channel(1, "Design", &[1, 2], &[1, 2]), channel(2, "Plans", &[1, 2], &[2]), channel(3, "Ops", &[1, 3], &[1])];
+        assert_eq!(runs(&user(1, Role::Head), "Koseka", &mine), "Head of Koseka · Lead of #Design, #Ops");
+        assert_eq!(runs(&user(2, Role::Member), "Koseka", &mine), "Lead of #Design, #Plans");
+        assert_eq!(runs(&user(3, Role::Member), "Koseka", &mine), "");
+        assert_eq!(runs(&user(4, Role::Head), "", &[]), "Head of the workspace");
+        assert_eq!(runs(&user(5, Role::Agent), "Koseka", &mine), "");
+    }
 
     /// 15 November 2026, a Sunday.
     const NOV_15: i64 = 20_772;

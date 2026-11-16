@@ -1,7 +1,8 @@
-//! Archiving and deleting channels, the admin's alone. In a channel's settings: Archive (it keeps everything, but
-//! everyone is taken out of it and no one sees it listed) and Delete (for good, its name typed to confirm). In the
-//! settings, the Archived channels card: each one is brought back, with only the admin in it and whom the admin
-//! chooses to invite back of those who were in it (none by default), or deleted. The server checks all of it.
+//! Archiving and deleting channels. In a channel's settings: Archive, for its leads and the heads (it keeps everything,
+//! but everyone is taken out of it and no one sees it listed), and Delete, for the heads (for good, its name typed to
+//! confirm). In the settings, the heads' Archived channels card: each one is brought back, with only the head who
+//! brings it back in it, as its lead, and whom they choose to invite back of those who were in it (none by default),
+//! or deleted. The server checks all of it.
 
 use polybius_protocol::{ArchivedChannel, Channel, DeleteChannel, Event, Id, Unarchive};
 use sycamore::prelude::*;
@@ -89,15 +90,15 @@ fn delete_confirmation(
     }
 }
 
-/// Archive and Delete, at the end of a channel's settings (the admin only).
-pub fn channel_actions(store: Store, id: Id) -> View {
+/// Archive (its leads and the heads) and Delete (the heads, `may_delete`), at the end of a channel's settings.
+pub fn channel_actions(store: Store, id: Id, may_delete: bool) -> View {
     let deleting = create_signal(false);
     let busy = create_signal(false);
     let name = move || store.channel(id).map(|c| c.shown_name().to_owned()).unwrap_or_default();
     let archive = move |_| {
         let name = name();
         let question = format!(
-            "Archive {name}? Everyone is taken out of it, you included, and no one sees it listed. It keeps its messages, files and repository, and Settings → Archived channels brings it back."
+            "Archive {name}? Everyone is taken out of it, you included, and no one sees it listed. It keeps its messages, files and repository, and a head brings it back from Settings → Archived channels."
         );
         if busy.get() || !web_sys::window().and_then(|w| w.confirm_with_message(&question).ok()).unwrap_or(false) {
             return;
@@ -107,7 +108,9 @@ pub fn channel_actions(store: Store, id: Id) -> View {
             match api::post::<()>(&format!("/api/channels/{id}/archive"), &()).await {
                 Ok(()) => {
                     store.apply(Event::ChannelLeft { channel_id: id });
-                    store.notice.set(Some(format!("{name} is archived. Settings → Archived channels brings it back.")));
+                    store
+                        .notice
+                        .set(Some(format!("{name} is archived. A head brings it back from Settings → Archived channels.")));
                 }
                 Err(e) => store.fail(e),
             }
@@ -118,24 +121,30 @@ pub fn channel_actions(store: Store, id: Id) -> View {
     };
     view! {
         div(class="space-y-1") {
-            span(class="label mb-0") { "Archive or delete" }
+            span(class="label mb-0") { (if may_delete { "Archive or delete" } else { "Archive" }) }
             div(class="flex items-center gap-1 rounded bg-[var(--hover)] p-1 pl-2") {
                 span(class="channel-badge h-9 w-9") { (icon("archive-down-minimalistic", "h-[18px] w-[18px]")) }
                 div(class="min-w-0 flex-1") {
                     p(class="text-sm font-medium") { "Archive" }
-                    p(class="text-xs text-muted") { "It keeps everything, but everyone is taken out of it and no one sees it listed, until you bring it back." }
+                    p(class="text-xs text-muted") { "It keeps everything, but everyone is taken out of it and no one sees it listed, until a head brings it back." }
                 }
                 button(r#type="button", class="btn btn-small btn-glass", disabled=move || busy.get(), on:click=archive) { "Archive" }
             }
-            div(class="flex items-center gap-1 rounded bg-[var(--hover)] p-1 pl-2") {
-                span(class="channel-badge h-9 w-9") { (icon("trash-bin-minimalistic", "h-[18px] w-[18px]")) }
-                div(class="min-w-0 flex-1") {
-                    p(class="text-sm font-medium") { "Delete" }
-                    p(class="text-xs text-muted") { "For good: its messages, files and repository go." }
+            (if may_delete {
+                view! {
+                    div(class="flex items-center gap-1 rounded bg-[var(--hover)] p-1 pl-2") {
+                        span(class="channel-badge h-9 w-9") { (icon("trash-bin-minimalistic", "h-[18px] w-[18px]")) }
+                        div(class="min-w-0 flex-1") {
+                            p(class="text-sm font-medium") { "Delete" }
+                            p(class="text-xs text-muted") { "For good: its messages, files and repository go." }
+                        }
+                        button(r#type="button", class="btn btn-small btn-danger", aria-expanded=move || deleting.get().to_string(), on:click=move |_| deleting.set(!deleting.get())) { "Delete…" }
+                    }
                 }
-                button(r#type="button", class="btn btn-small btn-danger", aria-expanded=move || deleting.get().to_string(), on:click=move |_| deleting.set(!deleting.get())) { "Delete…" }
-            }
-            (if deleting.get() {
+            } else {
+                view! {}
+            })
+            (if deleting.get() && may_delete {
                 let done = move || store.notice.set(Some("The channel is deleted.".into()));
                 untrack(|| delete_confirmation(store, id, name(), move || deleting.set(false), done))
             } else {
@@ -153,7 +162,7 @@ enum Step {
     Deleting,
 }
 
-/// Bringing an archived channel back: the people who were in it (the admin aside), none chosen at first, and one
+/// Bringing an archived channel back: the people who were in it (the head bringing it back aside), none chosen at first, and one
 /// choice for all of them.
 fn bring_back(
     store: Store,
@@ -316,7 +325,7 @@ fn archived_row(store: Store, entry: ArchivedChannel, archived: Signal<Option<Ve
     }
 }
 
-/// The archived channels (the admin only), the latest archived first, each brought back or deleted from here.
+/// The archived channels (the heads only), the latest archived first, each brought back or deleted from here.
 pub fn archived_card(store: Store) -> View {
     let archived = create_signal(None::<Vec<ArchivedChannel>>);
     let load = move || {
@@ -350,7 +359,7 @@ pub fn archived_card(store: Store) -> View {
     };
     card(
         "Archived channels",
-        "Only the admin sees this. An archived channel keeps its messages, files and repository; brought back, only you are in it at first.",
+        "Only the heads see this. An archived channel keeps its messages, files and repository; brought back, only you are in it at first, as its lead.",
         content,
     )
 }

@@ -1,11 +1,13 @@
-//! The settings: one's profile (picture, name, username, GitHub account), Polybius's updates (for the admin and those
-//! the admin lets update), password, the appearance on this device (theme, mode, top of the screen), one's devices
-//! (`devices.rs`), the space itself (for admins: its name, invites, its agents and members, its archived channels, its
-//! backups, its build folders (`builds.rs`) and its address), and signing out. Polybius never asks for an email address.
+//! The settings: one's profile (picture, name, username, GitHub account), Polybius's updates (for the admins and those
+//! an admin lets update), password, the appearance on this device (theme, mode, top of the screen), one's devices
+//! (`devices.rs`), the workspace (for its heads: its name, invites, its agents and people, its archived channels, the
+//! agent), the server (for its admins: who is an admin, its backups, its build folders (`builds.rs`) and its address),
+//! and signing out. Each card shows to whoever may use it, by the rules the server checks (`access`). Polybius never
+//! asks for an email address.
 
 use polybius_protocol::{
     Address, AgentCode, AgentSetup, AgentSignIn, Backup, Backups, ChangePassword, EditAddress, EditAgent, EditBackups,
-    EditProfile, EditSpace, Invite, LinkGithub, Mode, Space, Theme, User,
+    EditProfile, EditSpace, Invite, LinkGithub, Mode, Space, Theme, User, access::Act,
 };
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
@@ -581,7 +583,7 @@ fn appearance_card() -> View {
     card("Appearance", "", content)
 }
 
-/// The workspace's icon, in its card (the admin): added, changed or removed. A picture is made square, as a profile
+/// The workspace's icon, in its card (the heads): added, changed or removed. A picture is made square, as a profile
 /// picture is.
 fn space_icon(store: Store) -> View {
     let has_icon = create_selector(move || store.space.with(|s| s.icon.is_some()));
@@ -755,10 +757,10 @@ fn space_card(store: Store) -> View {
             p(class="hint") { "A link creates one account and expires after seven days. Newcomers join the workspace's first channel." }
         }
     };
-    card("Workspace", "Only the admin sees this.", content)
+    card("Workspace", "Only the heads see this.", content)
 }
 
-/// The workspace's backups (admins): where they go, how many are kept, the last ones, and one made now.
+/// The server's backups (admins): where they go, how many are kept, the last ones, and one made now.
 fn backups_card(store: Store) -> View {
     let info = create_signal(None::<Backups>);
     let folder = create_signal(String::new());
@@ -883,8 +885,8 @@ fn backups_card(store: Store) -> View {
     card("Backups", "", content)
 }
 
-/// The agent (admins): the model it answers with and how hard it thinks, chosen among the backend's, and whether it can
-/// work in the workspace.
+/// The agent (heads; signing it in, admins): the model it answers with and how hard it thinks, chosen among the
+/// backend's, and whether it can work in the workspace.
 fn agent_card(store: Store) -> View {
     let info = create_signal(None::<AgentSetup>);
     let model_text = create_signal(String::new());
@@ -1091,10 +1093,10 @@ fn agent_card(store: Store) -> View {
                     |id| EditAgent { approvals: Some(id), ..EditAgent::default() },
                     "Approvals",
                 );
-                let hint = if setup.approvals == "admins" {
-                    "What it asks to do appears in the conversation, and only the admin can approve it."
+                let hint = if setup.approvals == "heads" {
+                    "What it asks to do appears in the conversation, and only a head can approve it."
                 } else {
-                    "What it asks to do appears in the conversation, for anyone there (or the admin) to approve."
+                    "What it asks to do appears in the conversation, for anyone there (or a head) to approve."
                 };
                 view! {
                     div {
@@ -1104,7 +1106,10 @@ fn agent_card(store: Store) -> View {
                     }
                 }
             };
-            let account = if setup.can_sign_in {
+            // (Its Claude account is the server's: an admin signs it in or out.)
+            let account = if !store.may_untracked(Act::SignInAgent) {
+                view! {}
+            } else if setup.can_sign_in {
                 view! {
                     div(class="space-y-1") {
                         (if page.with(Option::is_none) {
@@ -1230,11 +1235,10 @@ pub fn Settings() -> View {
     };
     // Built once here, where nothing is tracked: a card read inside the view would be rebuilt whenever what it read
     // changed (the profile, the space), losing what is being typed in it.
-    let is_admin = store.me.with_untracked(|m| m.as_ref().is_some_and(|u| u.is_admin));
-    // (Those the admin lets update see the updates too, without the workspace's other settings: high up, right under
-    // one's profile.)
-    let may_update = store.me.with_untracked(|m| m.as_ref().is_some_and(|u| u.is_admin || u.may_update));
-    let updates = if may_update {
+    let may = move |act| store.may_untracked(act);
+    // (Those an admin lets update see the updates too, without the server's other settings: high up, right under one's
+    // profile.)
+    let updates = if may(Act::Update) {
         let card = crate::updates::updates_card(store);
         view! { div(id=crate::updates::UPDATES, class="scroll-mt-[calc(var(--header-height,64px)+var(--space))]") { (card) } }
     } else {
@@ -1245,22 +1249,27 @@ pub fn Settings() -> View {
     let devices = crate::devices::devices_card(store);
     let notifications = notifications_card(store);
     let password_card = password(store);
-    let space = if is_admin {
-        let agents = crate::manage::agents_card(store);
-        let members = crate::manage::members_card(store);
-        let archived = crate::archive::archived_card(store);
-        view! {
-            (space_card(store))
-            (agents)
-            (members)
-            (archived)
-            div(id=crate::manage::AGENT_SETTINGS, class="scroll-mt-[calc(var(--header-height,64px)+var(--space))]") { (agent_card(store)) }
-            (backups_card(store))
-            (crate::builds::builds_card(store))
-            (address_card(store))
+    // The workspace's, for its heads; the server's, for its admins.
+    let shown = |on: bool, card: &dyn Fn() -> View| {
+        if on {
+            card()
+        } else {
+            view! {}
         }
-    } else {
-        view! {}
+    };
+    let space = view! {
+        (shown(may(Act::EditWorkspace), &|| space_card(store)))
+        (shown(may(Act::ManageAgent), &|| crate::manage::agents_card(store)))
+        (shown(may(Act::SeeParties), &|| crate::manage::members_card(store)))
+        (shown(may(Act::SeeArchived), &|| crate::archive::archived_card(store)))
+        (shown(may(Act::ManageAgent), &|| {
+            let card = agent_card(store);
+            view! { div(id=crate::manage::AGENT_SETTINGS, class="scroll-mt-[calc(var(--header-height,64px)+var(--space))]") { (card) } }
+        }))
+        (shown(may(Act::GrantAdmin), &|| crate::manage::admins_card(store)))
+        (shown(may(Act::SetBackups), &|| backups_card(store)))
+        (shown(may(Act::CleanBuilds), &|| crate::builds::builds_card(store)))
+        (shown(may(Act::SetAddress), &|| address_card(store)))
     };
     // One's handle, as it reads in a message: kept current when the username changes.
     let handle = move || store.me.with(|m| m.as_ref().map(|u| format!("@{}", u.username)).unwrap_or_default());

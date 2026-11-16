@@ -9,7 +9,7 @@ use std::{
 };
 
 use gloo_timers::callback::Timeout;
-use polybius_protocol::{Activity, ChannelKind, EditMessage, Id, Message, ReadMark};
+use polybius_protocol::{Activity, ChannelKind, EditMessage, Id, Message, ReadMark, access::Act};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::spawn_local;
@@ -93,7 +93,7 @@ pub(crate) fn held_press() -> bool {
 /// The event the lists one drags to reorder send once an entry is dropped in a new place (`public/ui/reorder.js`).
 const REORDER_EVENT: &str = "polybius-reorder";
 
-/// Takes in the new order of a list an entry was dragged in (the admin's channels, the only one): one listener for the
+/// Takes in the new order of a list an entry was dragged in (the channels, by a head: the only one): one listener for the
 /// page. The order shows at once and goes to the server, which tells everyone.
 pub fn listen_for_reorder(store: Store) {
     let Some(window) = web_sys::window() else { return };
@@ -106,7 +106,7 @@ pub fn listen_for_reorder(store: Store) {
             return;
         };
         let ids: Vec<Id> = ids.iter().filter_map(|id| id.as_f64()).map(|id| id as Id).collect();
-        if list.as_deref() == Some("channels") && store.is_admin() {
+        if list.as_deref() == Some("channels") && store.may_untracked(Act::OrderChannels) {
             store.reorder_channels(ids);
         }
     });
@@ -146,13 +146,11 @@ pub(crate) fn hold_to_open(store: Store, dialog: Dialog) -> impl Fn(web_sys::Poi
 /// A channel in the sidebar: a pill with its picture or badge, its name, and under it what people are doing there now,
 /// else its topic; a ring around the picture when something new was posted, and a stop over it while a voice message
 /// from the channel plays. For whoever manages it, a gear on hover at the pill's end opens its settings (a long press
-/// does on a touch screen). The admin moves it to another place by holding it and dragging (`public/ui/reorder.js`,
+/// does on a touch screen). A head moves it to another place by holding it and dragging (`public/ui/reorder.js`,
 /// which also opens its settings when a finger holds it and lifts without moving).
 fn sidebar_row(store: Store, id: Id) -> View {
     let shown = create_selector(move || store.channel(id).map(|c| (store.title(&c), c.picture, c.icon.clone())));
-    let manages = create_selector(move || {
-        store.channel(id).is_some_and(|c| store.me.with(|me| me.as_ref().is_some_and(|me| c.manageable_by(me))))
-    });
+    let manages = create_selector(move || store.may_in(Act::EditChannel, id));
     let held = hold_to_open(store, Dialog::Channel(id));
     let line = create_selector(move || {
         let me = store.me_id();
@@ -175,8 +173,8 @@ fn sidebar_row(store: Store, id: Id) -> View {
     };
     // While a voice message from here plays, a stop over the picture (a button of its own, apart from the row).
     let stop_voice = crate::player::stop_over_picture(store, move || Some(id));
-    // (The admin's long press is the dragging's: see `reorder.js`.)
-    let admin = move || store.me.with_untracked(|me| me.as_ref().is_some_and(|me| me.is_admin));
+    // (The long press of whoever sets the order is the dragging's: see `reorder.js`.)
+    let admin = move || store.may_untracked(Act::OrderChannels);
     view! {
         div(class=move || if manages.get() { "side-entry manageable" } else { "side-entry" }, data-reorder-id=id.to_string()) {
         (stop_voice)
@@ -228,10 +226,10 @@ fn sidebar_row(store: Store, id: Id) -> View {
     }
 }
 
-/// The channels' section with no channel in it, as everyone starts (no one joins a channel by themselves: the admin
-/// makes them, and adds people to them): a short line, and for the admin a button that makes the first one.
+/// The channels' section with no channel in it, as everyone starts (no one joins a channel by themselves: the heads
+/// make them, and add people to them): a short line, and for a head a button that makes the first one.
 fn no_channel(store: Store) -> View {
-    if store.is_admin() {
+    if store.may(Act::CreateChannel) {
         view! {
             div(class="space-y-1 px-1 pt-1/2 pb-1") {
                 p(class="text-xs text-faint") { "No channel yet. A channel is a project: its people, its messages and its files." }
@@ -241,7 +239,7 @@ fn no_channel(store: Store) -> View {
             }
         }
     } else {
-        view! { p(class="px-1 pt-1/2 pb-1 text-xs text-faint") { "No channel yet. The admin adds you to the ones you work in." } }
+        view! { p(class="px-1 pt-1/2 pb-1 text-xs text-faint") { "No channel yet. A head adds you to the ones you work in." } }
     }
 }
 
@@ -291,8 +289,8 @@ pub fn Sidebar() -> View {
         nav(class="under-bars from-top to-bottom absolute inset-0 overflow-y-auto overscroll-contain px-1", data-scroll-edges="fade") {
             div(class="side-heading") {
                 span(class="section-label") { "Channels" }
-                // Making a channel is an admin's.
-                (if store.is_admin() {
+                // Making a channel is a head's.
+                (if store.may(Act::CreateChannel) {
                     view! {
                         button(
                             r#type="button",
@@ -306,13 +304,13 @@ pub fn Sidebar() -> View {
                     view! {}
                 })
             }
-            // The admin drags a channel to another place, for everyone, and the entries slide to an order heard
+            // A head drags a channel to another place, for everyone, and the entries slide to an order heard
             // (`public/ui/reorder.js`). While one is dragged, a finger moves it: the list neither scrolls nor lets the
             // sidebar's swipe see the touch.
             div(
                 class="space-y-1/5",
                 data-reorder="channels",
-                data-reorder-drag=move || store.is_admin().then_some(""),
+                data-reorder-drag=move || store.may(Act::OrderChannels).then_some(""),
                 on:touchmove=move |e: web_sys::TouchEvent| {
                     let dragging = e
                         .current_target()
@@ -416,6 +414,7 @@ fn message_view(
     let Editing(editing, draft) = editing;
     let id = initial.id;
     let author = initial.author_id;
+    let channel_id = initial.channel_id;
     let current = create_selector(move || find_message(store, id, in_thread));
     let text = create_selector(move || current.with(|m| m.as_ref().map(|m| (m.body.clone(), m.edited_at.is_some()))));
     let replies = create_selector(move || current.with(|m| m.as_ref().map_or(0, |m| m.reply_count)));
@@ -439,15 +438,15 @@ fn message_view(
             store.held.set(None);
         }
     };
-    let is_admin = store.me.with_untracked(|me| me.as_ref().is_some_and(|u| u.is_admin));
-    // A push is the channel's record of its code: only an admin removes it.
+    let moderates = untrack(|| store.may_in(Act::Moderate, channel_id));
+    // A push is the channel's record of its code: only its leads, or a head, remove it.
     // A pull request's card holds its discussion: it is closed, never deleted.
     let may_delete = if initial.pull.is_some() {
         false
     } else if initial.push.is_some() || by_polybius {
-        is_admin
+        moderates
     } else {
-        mine || is_admin
+        mine || moderates
     };
     let at = initial.created_at;
     let usernames: Vec<String> = store.users.with_untracked(|users| users.iter().map(|u| u.username.clone()).collect());
@@ -710,7 +709,7 @@ fn message_view(
                 // (The name and its role sit together as in the sidebar; the time keeps to the name's baseline.)
                 span(class="inline-flex min-w-0 items-center gap-1/2") {
                     span(class="text-sm font-semibold text-text") { (name.get_clone()) }
-                    (crate::parties::role_tag_of(store, author))
+                    (crate::parties::role_tag_in(store, author, Some(channel_id)))
                 }
                 span(class="text-xs text-faint") { (time::clock(at)) }
             }
@@ -911,12 +910,11 @@ fn pane_switch(store: Store, has_folder: bool, has_code: bool) -> View {
 /// How many of a channel's people its header shows pictures of; their number says how many it has.
 const HEADER_FACES: usize = 3;
 
-/// The people whose pictures a channel's header shows, from the left: the admin first (they make every channel), then
-/// the others in the order they joined it (the server's order for `members`), three at most.
-fn header_faces(members: &[Id], admin: Option<Id>) -> Vec<Id> {
-    let admin = admin.filter(|a| members.contains(a));
-    let mut faces: Vec<Id> = admin.into_iter().collect();
-    faces.extend(members.iter().copied().filter(|m| Some(*m) != admin));
+/// The people whose pictures a channel's header shows, from the left: its leads first (who run it), then the others,
+/// each in the order they joined it (the server's order for `members`), three at most.
+fn header_faces(members: &[Id], leads: &[Id]) -> Vec<Id> {
+    let mut faces: Vec<Id> = members.iter().copied().filter(|m| leads.contains(m)).collect();
+    faces.extend(members.iter().copied().filter(|m| !leads.contains(m)));
     faces.truncate(HEADER_FACES);
     faces
 }
@@ -936,6 +934,7 @@ fn conversation_header(store: Store) -> View {
                 (c.has_folder, code),
                 c.members.clone(),
                 other,
+                c.leads.clone(),
             )
         })
     });
@@ -944,7 +943,7 @@ fn conversation_header(store: Store) -> View {
             div(class="mx-auto flex h-[var(--entry-height)] w-full max-w-[60rem] items-center gap-1 pl-1/3") {
                 (crate::app::menu_button(store))
                 (match shown.get_clone() {
-                    Some((id, kind, title, topic, channel_icon, (has_folder, has_code), members, other)) => {
+                    Some((id, kind, title, topic, channel_icon, (has_folder, has_code), members, other, leads)) => {
                         let lead = match other {
                             Some(user) => crate::parties::face(store, user, "h-9 w-9 text-xs"),
                             None => channel_face(id, channel_icon.0, channel_icon.1, "h-9 w-9", "h-[18px] w-[18px]"),
@@ -973,8 +972,7 @@ fn conversation_header(store: Store) -> View {
                             _ if topic.is_empty() => view! {},
                             _ => view! { p(class="truncate text-xs text-muted") { (topic) } },
                         };
-                        let admin = store.users.with(|all| all.iter().find(|u| u.is_admin).map(|u| u.id));
-                        let people = header_faces(&members, admin);
+                        let people = header_faces(&members, &leads);
                         // (Its number counts all of its people, those pictured included.)
                         let count = members.len();
                         view! {
@@ -1313,13 +1311,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_channels_header_shows_the_admin_then_who_joined_first() {
-        // Joined in this order: Bo, Claude, the admin (5), Cy, Di.
+    fn a_channels_header_shows_its_leads_then_who_joined_first() {
+        // Joined in this order: Bo, Claude, Ada (5), Cy, Di.
         let members = [2, 4, 5, 3, 6];
-        assert_eq!(header_faces(&members, Some(5)), [5, 2, 4]);
-        assert_eq!(header_faces(&members[..2], Some(5)), [2, 4], "an admin not in it is not shown");
-        assert_eq!(header_faces(&members, None), [2, 4, 5]);
-        assert_eq!(header_faces(&[5], Some(5)), [5]);
-        assert!(header_faces(&[], Some(5)).is_empty());
+        assert_eq!(header_faces(&members, &[5]), [5, 2, 4]);
+        assert_eq!(header_faces(&members[..2], &[5]), [2, 4], "a lead no longer in it is not shown");
+        assert_eq!(header_faces(&members, &[]), [2, 4, 5]);
+        assert_eq!(header_faces(&members, &[4, 5]), [4, 5, 2], "its leads first, as they joined");
+        assert_eq!(header_faces(&[5], &[5]), [5]);
+        assert!(header_faces(&[], &[5]).is_empty());
     }
 }

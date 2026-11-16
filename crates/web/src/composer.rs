@@ -228,13 +228,7 @@ struct Party {
 
 impl Party {
     fn of(user: &User) -> Self {
-        let role = if user.is_agent {
-            "agent"
-        } else if user.is_admin {
-            "admin"
-        } else {
-            "member"
-        };
+        let role = polybius_protocol::access::workspace_role(user).label();
         Self {
             username: user.username.clone(),
             name: user.display_name.clone(),

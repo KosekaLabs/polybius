@@ -1,6 +1,7 @@
-//! The parties: everyone in the workspace, person or agent, each with a role (`admin`, `agent` or `member`) shown in a
-//! small tag. The sidebar lists everyone but oneself (one's own element, at its bottom, opens one's notes to self),
-//! each opening one's direct conversation with them (as does the + beside them, from a search). Beside each name, their
+//! The parties: everyone in the workspace, person or agent, each with a role in it (`head`, `member` or `agent`) shown in
+//! a small tag (in a channel, `lead` for its leads; admin is no role, and shows nowhere). The sidebar lists everyone but
+//! oneself (one's own element, at its bottom, opens one's notes to self), each opening one's direct conversation with
+//! them (as does the + beside them, from a search). Beside each name, their
 //! tag; then for a person who is here, a tag for each kind of device they are on, in the order phone, laptop, desktop
 //! (the kind's icon, after their number from two on: two phones show "2" and a phone), quieter while they are idle; for
 //! an agent while subagents of its run, a tag of their number and a robot. Everyone's presence follows one rule, people
@@ -9,8 +10,8 @@
 //! where): writing, recording or attaching a file, an agent thinking or using tools; else `Online`, `Idle for 12 min`
 //! or `Last online 3 h ago`. Of someone writing, the server says only to whom, as one may know it:
 //! to oneself ("Writing…"), to an agent ("Grinding…"), or anything else ("Chatting…"). Each entry opens its party's
-//! profile (`profile.rs`) from a button shown on hover at its end, or from a long press on a touch screen. (The admin
-//! stops an agent's work in the settings, Agents: `manage.rs`.) In a conversation, what people do there shows above
+//! profile (`profile.rs`) from a button shown on hover at its end, or from a long press on a touch screen. (A head stops
+//! an agent's work in the settings, Agents: `manage.rs`.) In a conversation, what people do there shows above
 //! one's editable bubble, unless their live draft shows it; an agent's work never does.
 
 use gloo_timers::callback::Interval;
@@ -31,9 +32,16 @@ pub fn role_tag(role: Role) -> View {
     view! { span(class="role-tag") { (role.label()) } }
 }
 
-/// A party's role tag, as their profile says now (nothing for someone unknown).
+/// A party's role tag in the workspace (head, member or agent), as it is now (nothing for someone unknown): beside
+/// their name in the sidebar, on one's own element, in a direct conversation.
 pub fn role_tag_of(store: Store, user_id: Id) -> View {
-    let role = create_selector(move || store.user(user_id).map(|u| polybius_protocol::access::workspace_role(&u)));
+    role_tag_in(store, user_id, None)
+}
+
+/// A party's role tag in the channel `channel` (`lead` when they lead it, else their role in the workspace), or in the
+/// workspace for none (`access::role_in`), as it is now.
+pub fn role_tag_in(store: Store, user_id: Id, channel: Option<Id>) -> View {
+    let role = create_selector(move || store.role_of(user_id, channel));
     view! {
         (match role.get() {
             Some(role) => role_tag(role),
@@ -460,7 +468,7 @@ pub fn parties_section(store: Store) -> View {
         div(class="space-y-1/5") {
             Keyed(list=parties, view=move |id| party_row(store, id, now), key=|id| *id)
             (if parties.with(Vec::is_empty) {
-                view! { p(class="px-1 py-1 text-xs text-faint") { "No one else yet: the admin invites people in." } }
+                view! { p(class="px-1 py-1 text-xs text-faint") { "No one else yet: a head invites people in." } }
             } else {
                 view! {}
             })
