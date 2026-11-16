@@ -2,7 +2,8 @@
 //! was, half-way through an update, and the page then silently takes no more clicks. Instead, a notice says so over
 //! everything and offers to reload (what is being written is kept on the device, `keep.rs`), and the panic's words go
 //! to the browser's console, with a short form of them on the notice, for whoever fixes it. Made with the page's own
-//! calls, never with the app's (which may be what broke), and never panicking itself.
+//! calls, never with the app's (which may be what broke), and never panicking itself. What breaks the app other than a
+//! panic (its stack exhausted, a trap) shows the same notice, from `public/ui/crash.js`.
 
 use std::cell::Cell;
 
@@ -57,6 +58,10 @@ fn show(words: &str) {
     let Some(window) = web_sys::window() else { return };
     let Some(document) = window.document() else { return };
     let Some(body) = document.body() else { return };
+    // (Shown already, by `public/ui/crash.js`, which catches what breaks the app other than a panic.)
+    if document.query_selector(".crash").ok().flatten().is_some() {
+        return;
+    }
     let make = |tag: &str, class: &str, text: &str| {
         let element = document.create_element(tag).ok()?;
         element.set_class_name(class);
