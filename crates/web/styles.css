@@ -388,6 +388,16 @@
 			width: min(320px, calc(100vw - var(--space-2)));
 		}
 
+		/* The panes standing a space from the screen's bottom round their bottom corners with the screen's
+		   (themes.css, --radius-foot): the sidebar, the thread, Files' panes. (A terminal's, with the Server view; a
+		   dialog's, with its frame.) */
+		.sidebar-pane,
+		.thread-pane,
+		.panes-row > .pane {
+			border-bottom-right-radius: var(--radius-foot);
+			border-bottom-left-radius: var(--radius-foot);
+		}
+
 		.sidebar-pane.closed {
 			transform: translateX(calc(-100% - var(--space-2)));
 			box-shadow: none;
@@ -441,6 +451,14 @@
 	.dialog-frame {
 		padding: calc(var(--space) + env(safe-area-inset-top, 0px)) calc(var(--space) + env(safe-area-inset-right, 0px))
 			calc(var(--space) + var(--safe-bottom)) calc(var(--space) + env(safe-area-inset-left, 0px));
+	}
+
+	/* On a phone, a dialog rises from the window's bottom, its bottom corners rounded with the screen's. */
+	@media (max-width: 639px) {
+		.dialog-frame > .pane {
+			border-bottom-right-radius: var(--radius-foot);
+			border-bottom-left-radius: var(--radius-foot);
+		}
 	}
 
 	/* The veil behind an overlay. */
@@ -519,7 +537,7 @@
 	}
 
 	/* On a phone, a view that scrolls down to the window's bottom without a message box (the settings, the server's
-	   stats) passes under a blur there too, short, over the home indicator. */
+	   stats) passes under a blur there too, short, over the home indicator (and as tall as a bar of buttons more). */
 	.menu-blur.edge-blur {
 		bottom: 0;
 		z-index: 20;
@@ -533,16 +551,16 @@
 		}
 	}
 
-	/* The composer: its box's buttons centred on the edge axis (themes.css), level with the centre of one's own
-	   picture at the sidebar's bottom, in a conversation and in a thread, on a phone too (its home indicator
-	   included, and with the keyboard up). The box grows upwards from there, its buttons staying on that line. A
-	   conversation reaches the window's bottom; a thread's pane stands a space above it, over the home indicator. */
+	/* The composer: its box's buttons centred on the foot axis (themes.css), level with the centre of one's own
+	   picture at the sidebar's bottom, in a conversation and in a thread, on a phone too (over its home indicator, or
+	   above a bar of buttons, and with the keyboard up). The box grows upwards from there, its buttons staying on that
+	   line. A conversation reaches the window's bottom; a thread's pane stands a space above it. */
 	.composer-zone {
-		padding-bottom: calc(var(--edge-axis) + var(--safe-bottom) - var(--prompt-line) / 2);
+		padding-bottom: calc(var(--foot-axis) + var(--safe-bottom) - var(--prompt-line) / 2);
 	}
 
 	.thread-pane .composer-zone {
-		padding-bottom: calc(var(--edge-axis) - var(--space) - var(--prompt-line) / 2);
+		padding-bottom: calc(var(--foot-axis) - var(--space) - var(--prompt-line) / 2);
 	}
 
 	/* The layers blur.js builds. A field holds stacked blur layers and a tint; a band is a field placed over the top or
@@ -990,10 +1008,11 @@
 		padding-right: calc(2.25rem + var(--space));
 	}
 
-	/* The sidebar's bottom bar: one's own element in it, its centre on the edge axis (themes.css), where the message
-	 * box's buttons are centred too. (The pane already stands a space above the window's bottom.) */
+	/* The sidebar's bottom bar: one's own element in it, its centre on the foot axis (themes.css), where the message
+	 * box's buttons are centred too. (The pane already stands a space above the window's bottom, over a phone's home
+	 * indicator: the element's lowest point keeps --home-clear above the screen's edge.) */
 	.side-foot {
-		padding-bottom: calc(var(--edge-axis) - var(--space) - var(--entry-height) / 2);
+		padding-bottom: calc(var(--foot-axis) - var(--space) - var(--entry-height) / 2);
 	}
 
 	/* A pane's top bar (the sidebar's, the thread's): one line as tall as an entry, centred on the edge axis
@@ -3921,6 +3940,12 @@
 		.server-view.both .server-terminal {
 			grid-area: 1 / 1;
 			min-height: 0;
+		}
+
+		/* (A terminal stands a space from the screen's bottom, its corners rounded with the screen's: themes.css.) */
+		.server-terminal {
+			border-bottom-right-radius: var(--radius-foot);
+			border-bottom-left-radius: var(--radius-foot);
 		}
 
 		.server-view.both[data-part="terminal"] .server-stats,

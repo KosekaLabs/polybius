@@ -75,16 +75,32 @@
 	--scroll-edge-clear: 2px;
 	--scroll-blur: 12px;
 
-	/* The phone's home indicator, unless the keyboard covers it. */
-	--safe-bottom: env(safe-area-inset-bottom, 0px);
+	/* What a phone has at the window's bottom, from its inset there. A home indicator (an iPhone's inset is 34px, an
+	   iPad's 20px) or a gesture bar, an inset under 40px, is a thin line, which native apps' floating bars come close
+	   to: --home-bar is that inset (the product by 1000 makes the step at 40px), and nothing is kept for it
+	   (--safe-bottom is 0): the panes stand a space from the screen's bottom, as from its other edges, and what sits
+	   lowest in them keeps --home-clear above the screen's edge, clear of the line. A taller inset is a bar of buttons
+	   (some Android phones), which nothing may pass under: --safe-bottom keeps all of it. With the keyboard up,
+	   neither (index.html marks the root). */
+	--home-bar: min(env(safe-area-inset-bottom, 0px), max(0px, calc((40px - env(safe-area-inset-bottom, 0px)) * 1000)));
+	--safe-bottom: calc(env(safe-area-inset-bottom, 0px) - var(--home-bar));
+	--home-clear: min(var(--home-bar), 20px);
+	/* The bottom corners of a pane standing a space from a phone's rounded screen corners (the sidebar, the thread,
+	   Files' panes, the terminals, a dialog; styles.css): a space rounder where a home indicator says the screen's
+	   corners are round, so the gap around the corner stays near a space, as along the edges. (iPhones' screen corners
+	   are 39 to 62px round: at 38px the gap at the corner is from 4 to 14px, a space beside a 47px corner.) */
+	--radius-foot: calc(var(--radius) + min(var(--home-bar), var(--space)));
 
 	/* A sidebar entry's height (a channel, a party, one's own element at its bottom). */
 	--entry-height: 3rem;
 	/* The two lines the window's ends are laid out on, this far in from its top and its bottom (and their safe
 	   areas): the sidebar's gap from the window and its bar's padding, a space each, then half an entry. At the top,
-	   the workspace's picture, the conversation's header and the thread's are centred on it; at the bottom, one's own
-	   picture and the message box's buttons. All are placed from it, so they stay in line as spacing changes. */
+	   the workspace's picture, the conversation's header and the thread's are centred on it; at the bottom (the foot
+	   axis), one's own picture and the message box's buttons. All are placed from it, so they stay in line as spacing
+	   changes. At the bottom, it stands higher should the lowest entry come nearer a home indicator than --home-clear
+	   (with a space of 10px, the sidebar's gap and its bar's padding give that clearance: 20px, the axis unmoved). */
 	--edge-axis: calc(var(--space-2) + var(--entry-height) / 2);
+	--foot-axis: max(var(--edge-axis), calc(var(--home-clear) + var(--entry-height) / 2));
 	/* The message box's line: one line of its text and 6px above and below it. Its buttons are centred in it
 	   (prompt.css reads it). */
 	--prompt-line: calc(1.5em + 12px);
@@ -121,6 +137,7 @@
 }
 
 :root.keyboard {
+	--home-bar: 0px;
 	--safe-bottom: 0px;
 }
 
