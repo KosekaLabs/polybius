@@ -3628,7 +3628,8 @@
 	}
 
 	/* The cards, in their own scrolling area: it reaches a gap past the area on every side, so their shadows show and
-	   its fading edges fall in the gaps (inside, nothing passes under their glass but the app's wash). */
+	   its fading edges fall in the gaps. A glass page (`.glass-page`): the cards scroll and redraw every two seconds,
+	   and all that lies behind them is the app's wash, so their glass has no blur of its own. */
 	.server-details {
 		position: relative;
 		flex: 1 1 0%;
