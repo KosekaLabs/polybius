@@ -27,6 +27,12 @@ pub fn file_url(attachment: &Attachment) -> String {
     format!("/api/files/{}", attachment.id)
 }
 
+/// The address that downloads a file: the server keeps who downloaded the files an agent sent (and tells it), apart
+/// from those only shown in place.
+pub fn download_url(attachment: &Attachment) -> String {
+    format!("/api/files/{}?download=1", attachment.id)
+}
+
 pub fn size_text(bytes: i64) -> String {
     #[allow(clippy::cast_precision_loss)]
     let b = bytes as f64;
@@ -141,13 +147,14 @@ pub fn icon_name(attachment: &Attachment) -> &'static str {
 }
 
 /// A file as a chip, the way the message box shows it: its miniature (a picture's) or its icon, then its type. It
-/// opens the file (a picture in a tab of its own, another file downloads); its name and size show in its preview, on a
-/// hover or a tap (`listen_for_chips`). The text around it flows as it would around a word.
+/// opens the file (a picture in a tab of its own, another file downloads, through the address that says so); its name
+/// and size show in its preview, on a hover or a tap (`listen_for_chips`). The text around it flows as it would around
+/// a word.
 pub fn chip_html(attachment: &Attachment) -> String {
     use crate::markdown::escape;
-    let url = file_url(attachment);
-    let name = escape(&attachment.name);
     let picture = is_picture(attachment);
+    let url = if picture { file_url(attachment) } else { download_url(attachment) };
+    let name = escape(&attachment.name);
     let face = if picture {
         format!(r#"<img src="{url}" alt="" loading="lazy" draggable="false">"#)
     } else {
