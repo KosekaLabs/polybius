@@ -19,6 +19,13 @@
 //! says why the agent asks and for whom it works, and warns that a terminal may show secrets. It is posted where the
 //! agent works if the admin is in that conversation, else in the admin's own conversation with the agent, and waits 10
 //! minutes. Approved, the agent is given one read-only snapshot of those lines, for that request alone.
+//!
+//! A fourth kind is not the agent's to ask: commits it made that are attributed to someone else than whom it worked
+//! for (or itself), which Polybius holds on a branch of their own as it brings the work in (see `work::authorship`).
+//! Their card is Polybius's (shown with its mark, in its words), names the commits (short hash, subject, author) and
+//! who asked, and is posted where the work was asked, with a copy in the admin's own conversation with the agent when
+//! the admin is not in that conversation. Only the admin decides it, whatever the setting or the mode, and it waits
+//! until the admin does: approved, the commits come in as they would have; denied, they stay on their branch.
 
 use std::{
     collections::HashMap,
@@ -352,7 +359,16 @@ async fn ask(state: &AppState, place: &Place, asked: &Mutex<Vec<Id>>, tool: &str
         let fence = fence(&short);
         format!("\n{fence}\n{short}\n{fence}\n")
     };
-    let card = Card { kind: PERMISSION, tool, action: &action, summary: &summary, deciders, shown, proposal: None };
+    let card = Card {
+        kind: PERMISSION,
+        tool,
+        action: &action,
+        summary: &summary,
+        deciders,
+        shown,
+        proposal: None,
+        by_polybius: false,
+    };
     let id = match post(state, place, &card).await {
         Ok(id) => id,
         Err(e) => {
@@ -456,6 +472,7 @@ fn fence(text: &str) -> String {
 const PERMISSION: &str = "permission";
 const PROPOSAL: &str = "instructions";
 const TERMINAL: &str = "terminal";
+const AUTHORSHIP: &str = "authorship";
 
 /// Who decides a proposal, as its cards say: the admin, always.
 const THE_ADMIN: &str = "admin";
@@ -463,9 +480,12 @@ const THE_ADMIN: &str = "admin";
 /// One decision at a time on the proposals, from the check of the file to the record of what was done.
 static PROPOSALS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// One decision at a time on held commits, from the check of their branch to the record of what was done.
+static HELD_COMMITS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// A request's card as it is posted: its kind, the tool, the action in words, exactly what (the summary), who decides,
-/// what the card's text shows of it, and for a proposal the file it replaces (none if there is none) and the whole new
-/// version, kept as shown.
+/// what the card's text shows of it, for a proposal the file it replaces (none if there is none) and the whole new
+/// version, kept as shown, and whether it is Polybius's own (held commits), not the agent's.
 struct Card<'a> {
     kind: &'a str,
     tool: &'a str,
@@ -474,6 +494,7 @@ struct Card<'a> {
     deciders: &'a str,
     shown: String,
     proposal: Option<(Option<&'a str>, &'a str)>,
+    by_polybius: bool,
 }
 
 /// Posts a request's card where the agent answers (and, when only the admin decides and is not in that conversation,
@@ -550,6 +571,7 @@ pub async fn propose(
         deciders: THE_ADMIN,
         shown,
         proposal: Some((base, content)),
+        by_polybius: false,
     };
     let id = post(state, place, &card).await?;
     expire_later(state.clone(), id, now());
@@ -613,6 +635,7 @@ pub async fn ask_terminal(
         deciders: THE_ADMIN,
         shown: String::new(),
         proposal: None,
+        by_polybius: false,
     };
     let id = match post_terminal(state, place, ask, &card).await {
         Ok(id) => id,
@@ -709,6 +732,69 @@ async fn post_terminal(state: &AppState, place: &Place, ask: &TerminalAsk, card:
     record(state, &direct, None, agent, &body, None, card).await
 }
 
+/// Posts the card of commits held for their authorship (see `work::authorship`; `action`: its title, `summary`: what
+/// is kept of them, `text`: what it says of them), as Polybius's, for the admin alone to decide: where the work was asked
+/// (`place`), mentioning the admin if they are in that conversation, and if not, a copy in the admin's own
+/// conversation with the agent too. It waits until the admin decides. Answers its id.
+pub async fn hold_commits(state: &AppState, place: &Place, action: &str, summary: &str, text: &str) -> ApiResult<Id> {
+    let users = crate::auth::all_users(&state.db).await?;
+    let channel = crate::chat::channel_by_id(&state.db, place.channel.id).await?.unwrap_or_else(|| place.channel.clone());
+    let admins: Vec<&User> = users.iter().filter(|u| u.is_admin && !u.is_agent).collect();
+    let admins_here: Vec<&User> = admins.iter().copied().filter(|a| channel.members.contains(&a.id)).collect();
+    let card = Card {
+        kind: AUTHORSHIP,
+        tool: "git",
+        action,
+        summary,
+        deciders: THE_ADMIN,
+        shown: String::new(),
+        proposal: None,
+        by_polybius: true,
+    };
+    let body = if admins_here.is_empty() {
+        format!("{text}\nOnly the admin can approve or deny it, in Polybius.")
+    } else {
+        let who = admins_here.iter().map(|a| format!("@{}", a.username)).collect::<Vec<_>>().join(", ");
+        format!("{who}: {text}\nOnly the admin can approve or deny it, in Polybius.")
+    };
+    let id = record(state, &channel, place.thread_root, &place.agent, &body, None, &card).await?;
+    if admins_here.is_empty() {
+        let body = format!("{text}\nApprove or deny it here.");
+        for admin in admins {
+            let direct = {
+                let _gate = state.writes.lock().await;
+                crate::chat::direct_between(state, admin.id, place.agent.id).await
+            };
+            match direct {
+                Ok((direct, _)) => {
+                    if let Err(e) = record(state, &direct, None, &place.agent, &body, Some(id), &card).await {
+                        tracing::error!("Could not ask admin {} about the agent's held commits: {e}", admin.id);
+                    }
+                }
+                Err(e) => tracing::error!("Could not open admin {}'s conversation with the agent: {e}", admin.id),
+            }
+        }
+    }
+    Ok(id)
+}
+
+/// The cards of held commits (their first card each), with their state and what is kept of them, oldest first.
+pub(crate) async fn held_commits_cards(db: &Db) -> ApiResult<Vec<(Id, String, String)>> {
+    let conn = db.conn().await;
+    let mut rows = conn
+        .query(
+            "SELECT request_id, state, summary FROM agent_requests WHERE kind = ?1 AND message_id = request_id
+             ORDER BY request_id",
+            [AUTHORSHIP],
+        )
+        .await?;
+    let mut cards = Vec::new();
+    while let Some(row) = rows.next().await? {
+        cards.push((row.get(0)?, row.get(1)?, row.get(2)?));
+    }
+    Ok(cards)
+}
+
 /// A proposal nobody decides expires once its week is up (counted from when it was made: the server may have
 /// restarted since).
 fn expire_later(state: AppState, id: Id, made: i64) {
@@ -747,9 +833,10 @@ async fn record(
         };
         let conn = state.db.conn().await;
         let created = now();
+        let polybius = card.by_polybius.then_some(crate::chat::BY_POLYBIUS);
         conn.execute(
-            "INSERT INTO messages (channel_id, author_id, thread_root, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            (channel.id, agent.id, thread_root, body.as_str(), created),
+            "INSERT INTO messages (channel_id, author_id, thread_root, body, created_at, push) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            (channel.id, agent.id, thread_root, body.as_str(), created, polybius),
         )
         .await?;
         let message_id = conn.last_insert_rowid();
@@ -775,7 +862,12 @@ async fn record(
         None => None,
     };
     state.live.send(crate::chat::audience(channel), Event::MessagePosted { message: message.clone(), root });
-    crate::push::notify(state, channel, &message, agent);
+    if card.by_polybius {
+        let polybius = User { display_name: "Polybius".to_owned(), ..agent.clone() };
+        crate::push::notify(state, channel, &message, &polybius);
+    } else {
+        crate::push::notify(state, channel, &message, agent);
+    }
     Ok(message_id)
 }
 
@@ -783,6 +875,11 @@ async fn record(
 /// and says it at the end of each of its cards' texts (what transcripts and notifications read). Answers whether this
 /// was it: the first decision wins.
 async fn settle(db: &Db, id: Id, outcome: &str, by: Option<&User>) -> ApiResult<bool> {
+    settle_saying(db, id, outcome, by, None).await
+}
+
+/// `settle`, with what the cards' texts say of it (`said`), if not the usual words.
+async fn settle_saying(db: &Db, id: Id, outcome: &str, by: Option<&User>, said: Option<String>) -> ApiResult<bool> {
     let conn = db.conn().await;
     let changed = conn
         .execute(
@@ -794,11 +891,12 @@ async fn settle(db: &Db, id: Id, outcome: &str, by: Option<&User>) -> ApiResult<
         return Ok(false);
     }
     let name = by.map_or("Someone", |u| u.display_name.as_str());
-    let said = match outcome {
-        "allowed" => format!("\n\nApproved by {name}."),
-        "denied" => format!("\n\nDenied by {name}."),
-        "outdated" => format!("\n\nOutdated: {} changed since, so nothing was written.", crate::work::INSTRUCTIONS),
-        _ => "\n\nExpired: nobody answered in time.".to_owned(),
+    let said = match (said, outcome) {
+        (Some(said), _) => format!("\n\n{said}"),
+        (None, "allowed") => format!("\n\nApproved by {name}."),
+        (None, "denied") => format!("\n\nDenied by {name}."),
+        (None, "outdated") => format!("\n\nOutdated: {} changed since, so nothing was written.", crate::work::INSTRUCTIONS),
+        (None, _) => "\n\nExpired: nobody answered in time.".to_owned(),
     };
     conn.execute(
         "UPDATE messages SET body = body || ?1 WHERE id IN (SELECT message_id FROM agent_requests WHERE request_id = ?2)",
@@ -868,16 +966,20 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
         let message_id: Id = row.get(0)?;
         let summary: String = row.get(4)?;
         let kind: String = row.get(9)?;
-        // (A terminal's read keeps which terminal, how much and why, together: the card shows each.)
-        let (summary, terminal) = if kind == TERMINAL {
+        // (A terminal's read keeps which terminal, how much and why, together: the card shows each. Held commits keep
+        // what the card shows of them, and what Polybius needs to bring them in.)
+        let (summary, terminal, authorship) = if kind == TERMINAL {
             let kept: Value = serde_json::from_str(&summary).unwrap_or_default();
             let read = TerminalRead {
                 session: kept["session"].as_str().unwrap_or_default().to_owned(),
                 lines: kept["lines"].as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0),
             };
-            (kept["reason"].as_str().unwrap_or_default().to_owned(), Some(read))
+            (kept["reason"].as_str().unwrap_or_default().to_owned(), Some(read), None)
+        } else if kind == AUTHORSHIP {
+            let held = serde_json::from_str::<crate::work::authorship::Held>(&summary).ok();
+            (String::new(), None, held.map(|held| held.shown()))
         } else {
-            (summary, None)
+            (summary, None, None)
         };
         let request = PermissionRequest {
             id: row.get(1)?,
@@ -889,6 +991,7 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
             decided_by: row.get(7)?,
             decided_at: row.get(8)?,
             terminal,
+            authorship,
         };
         if let Some(message) = messages.iter_mut().find(|m| m.id == message_id) {
             message.permission = Some(request);
@@ -898,15 +1001,16 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
 }
 
 /// Requests left waiting when the server stopped are expired: nothing is waiting for their answer any more. Proposals
-/// still wait for the admin, until their week is up.
+/// still wait for the admin, until their week is up, and held commits until the admin decides.
 pub async fn expire_left(state: &AppState) {
     let expired = state
         .db
         .conn()
         .await
         .execute(
-            "UPDATE agent_requests SET state = 'expired', decided_at = ?1 WHERE state = 'pending' AND kind <> ?2",
-            (now(), PROPOSAL),
+            "UPDATE agent_requests SET state = 'expired', decided_at = ?1
+             WHERE state = 'pending' AND kind <> ?2 AND kind <> ?3",
+            (now(), PROPOSAL, AUTHORSHIP),
         )
         .await;
     if let Err(e) = expired {
@@ -936,7 +1040,7 @@ pub async fn expire_left(state: &AppState) {
 
 /// `POST /api/agent/requests/{id}`: someone who may decide approves or denies what the agent asked. In members mode,
 /// the conversation's members (in a direct conversation, its person) and the admin may; in admin mode, and for a
-/// proposal for the workspace's instructions always, only the admin.
+/// proposal for the workspace's instructions, a terminal's read or held commits always, only the admin.
 pub async fn decide(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -969,6 +1073,9 @@ pub async fn decide(
         }
         if kind == PROPOSAL {
             return decide_proposal(&state, id, &me, form.allow).await;
+        }
+        if kind == AUTHORSHIP {
+            return decide_held_commits(&state, id, &me, form.allow).await;
         }
         let outcome = if form.allow { "allowed" } else { "denied" };
         if !settle(&state.db, id, outcome, Some(&me)).await? {
@@ -1063,6 +1170,65 @@ async fn decide_proposal(state: &AppState, id: Id, me: &User, allow: bool) -> Ap
         // (Polybius's word, as a notice of its own, not the agent's.)
         let body = format!("{} updated, approved by {}.", crate::work::INSTRUCTIONS, me.display_name);
         crate::ended::notice(state, &channel, &agent, thread_root, &body).await;
+    }
+    let card = crate::chat::message_by_id(&state.db, id).await?;
+    card.and_then(|m| m.permission).map(Json).ok_or(ApiError::Internal)
+}
+
+/// The admin (`me`, checked already) decides commits held for their authorship (see `work::authorship`). Approved,
+/// they come in as they would have (onto the main branch, or a branch of their own if they clash), unless their branch
+/// changed since (then nothing comes in); denied, they stay on their branch, flagged. The card says which, and where
+/// they went.
+async fn decide_held_commits(state: &AppState, id: Id, me: &User, allow: bool) -> ApiResult<Json<PermissionRequest>> {
+    use crate::work::authorship::{self, Approved};
+    let _one = HELD_COMMITS.lock().await;
+    let (summary, state_now) = {
+        let conn = state.db.conn().await;
+        let mut rows =
+            conn.query("SELECT summary, state FROM agent_requests WHERE message_id = ?1 AND request_id = ?1", [id]).await?;
+        let Some(row) = rows.next().await? else { return Err(ApiError::Internal) };
+        (row.get::<String>(0)?, row.get::<String>(1)?)
+    };
+    let mut held: authorship::Held = serde_json::from_str(&summary).map_err(|_| ApiError::Internal)?;
+    let branch = held.branch.clone();
+    let outdated = || ApiError::Conflict(format!("The branch {branch} changed since it was held: nothing came in."));
+    match state_now.as_str() {
+        "pending" => {}
+        "outdated" => return Err(outdated()),
+        _ => return Err(decided_already(&state.db, id).await),
+    }
+    let (outcome, said) = if allow {
+        match authorship::approve(state, &held).await {
+            Ok(Approved::Landed(went)) => {
+                let said = format!("Approved by {}. {went}", me.display_name);
+                held.outcome = Some(went);
+                ("allowed", said)
+            }
+            Ok(Approved::Outdated) => ("outdated", format!("Outdated: the branch {branch} changed since, so nothing came in.")),
+            Err(problem) => {
+                tracing::error!("The agent's held commits on {branch} could not come in: {problem}");
+                return Err(ApiError::Conflict(format!("They could not come in: {problem}. Try again.")));
+            }
+        }
+    } else {
+        authorship::deny(state, &held).await;
+        let stay = if held.commits.len() + held.others == 1 { "it stays" } else { "they stay" };
+        ("denied", format!("Denied by {}: {stay} on the branch {branch}, not brought in.", me.display_name))
+    };
+    if outcome == "allowed"
+        && let Ok(kept) = serde_json::to_string(&held)
+    {
+        let conn = state.db.conn().await;
+        conn.execute("UPDATE agent_requests SET summary = ?1 WHERE request_id = ?2", (kept.as_str(), id)).await?;
+    }
+    let by = (outcome != "outdated").then_some(me);
+    if !settle_saying(&state.db, id, outcome, by, Some(said)).await? {
+        return Err(decided_already(&state.db, id).await);
+    }
+    tracing::info!("{} {outcome} the agent's held commits {id} (branch {branch})", me.username);
+    retell(state, id).await;
+    if outcome == "outdated" {
+        return Err(outdated());
     }
     let card = crate::chat::message_by_id(&state.db, id).await?;
     card.and_then(|m| m.permission).map(Json).ok_or(ApiError::Internal)

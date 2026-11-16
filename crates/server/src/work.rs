@@ -4,12 +4,13 @@
 //! its own copy of every channel's repository (`agent/work/<repository>/`, on the main branch), where it reads and
 //! changes files, runs commands, builds and tests. What it commits then comes into the channels' repositories (onto
 //! their main branch, merged if that moved meanwhile, else onto a branch of their own), told in each channel like any
-//! push, and its answer is posted where it was asked. What was said there reaches it as a notice (who wrote, where, how
-//! many messages and when), which it reads with its workspace tools (see `notices`). Only the copies of channels the
-//! person who asked is in can be changed (an admin's request reaches every channel); the others are read only. Which
-//! it reads is the admin's choice (`space::agent_reads_own`): only the channels of the person asking (the admin's
-//! requests read all), whose copies and repositories alone it is given (the others' copies in its folder hidden), or
-//! every channel, whoever asks.
+//! push, and its answer is posted where it was asked. Only commits authored by whom it worked for, or by itself, come
+//! in so; any other waits on a branch of its own for the admin (see `authorship`); and a channel's history only ever
+//! grows. What was said there reaches it as a notice (who wrote, where, how many messages and when), which it reads
+//! with its workspace tools (see `notices`). Only the copies of channels the person who asked is in can be changed (an
+//! admin's request reaches every channel); the others are read only. Which it reads is the admin's choice
+//! (`space::agent_reads_own`): only the channels of the person asking (the admin's requests read all), whose copies and
+//! repositories alone it is given (the others' copies in its folder hidden), or every channel, whoever asks.
 //!
 //! It runs contained, by bubblewrap: besides the above it sees the system's programs, the Rust toolchain and Node read only,
 //! its own folder (`agent/`: its Claude Code sign-in, its memory, its caches, the copies), the data folders of the
@@ -45,6 +46,7 @@ use crate::{
     repos::{Identity, is_object_id},
 };
 
+pub(crate) mod authorship;
 mod session;
 mod unmerged;
 
@@ -688,6 +690,9 @@ struct Copy {
     /// asked, named in the copy's git settings (see `sign`). None when no person asked (a scheduled look): the agent's
     /// commits are its own then.
     author: Option<Identity>,
+    /// That person's account: whose name, besides the agent's, the commits brought in from it may carry (see
+    /// `authorship`).
+    asked_for: Option<User>,
     /// The place the work in it was asked in, if known: a branch its commits go onto is kept with it (see `unmerged`).
     place: Option<crate::jobs::Place>,
 }
@@ -731,15 +736,27 @@ fn instructions(
         })
         .collect();
     let asker_name = &asker.display_name;
-    // Who its commits are by: whoever asked, with the agent as the committer (see `sign`), or the agent alone.
+    // Who its commits are by: whoever asked, with the agent as the committer (see `sign`), or the agent alone; and
+    // that Polybius holds anything else for the admin (see `authorship`).
     let authored = match author {
         Some(author) => format!(
-            "Git is set so that your commits there are authored by {}, who asked, with you as the committer; what you \
+            "Your commits are authored by the person you work for, or by you for what you do on your own initiative: \
+             git is set so that your commits there are authored by {}, who asked, with you as the committer; what you \
              commit on your own initiative, commit in your own name (`--author=\"{} <{}>\"`). ",
             author.name, own.name, own.address
         ),
-        None => String::new(),
+        None => format!(
+            "Your commits are your own: git is set so that they are authored by you ({} <{}>), as no person asked. ",
+            own.name, own.address
+        ),
     };
+    let authored = format!(
+        "{authored}Never set another author or committer, and never change who a commit is by. Attributing commits to \
+         anyone else, re-attributing them or rewriting history is the admin's decision: if someone asks you for it, say \
+         so. Polybius checks every commit it brings in: one attributed to anyone else waits on a branch of its own, on a \
+         card, until the admin approves or denies it (so when the admin asks you for such commits, make them, and say \
+         they wait for that card). It only ever adds to a channel's history, never rewrites it. "
+    );
     let commit = format!(
         "When you change something, commit it in its copy, on its main branch, with a clear message that follows the \
          repository's own conventions, as its {INSTRUCTIONS} says, ending with the line `Asked-by: {asker_name}` \
@@ -965,7 +982,17 @@ async fn shared_as_it_is(state: &AppState, channel: Channel) -> Result<Option<Co
     let refs = state.git.refs(&repo).await.map_err(|e| e.to_string())?;
     let Some((_, base)) = refs.get(&head).cloned() else { return Ok(None) };
     let main = head.strip_prefix("refs/heads/").unwrap_or(&head).to_owned();
-    Ok(Some(Copy { channel, shown: path.clone(), path, main, base, writable: false, author: None, place: None }))
+    Ok(Some(Copy {
+        channel,
+        shown: path.clone(),
+        path,
+        main,
+        base,
+        writable: false,
+        author: None,
+        asked_for: None,
+        place: None,
+    }))
 }
 
 /// `prepare`, with the copy in the folder `work` (a resident session's own copies, say).
@@ -993,14 +1020,22 @@ async fn prepare_in(
         let Some((_, base)) = refs.get(&head).cloned() else { return Ok(None) };
         (head.strip_prefix("refs/heads/").unwrap_or(&head).to_owned(), base)
     };
-    let copy = Copy { channel, path: path.clone(), shown, main, base, writable, author: None, place: None };
+    let mut copy =
+        Copy { channel, path: path.clone(), shown, main, base, writable, author: None, asked_for: None, place: None };
     let mut sound = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
         && std::fs::symlink_metadata(path.join(".git")).is_ok_and(|m| m.is_dir());
-    // What the last piece of work committed or left there, if it did not come in, is kept on a branch first; if it
-    // cannot be, the copy is set aside as it is, and a new one made.
-    if sound
-        && changed(state, &copy, &repo).await.unwrap_or(false)
-        && let Err(problem) = bring_in(state, &copy, me, None, Landing::Branch("kept")).await
+    // What the last piece of work committed or left there, if it did not come in, is kept on a branch first (for
+    // whom that work was, as its set-up noted it); if it cannot be, the copy is set aside as it is, and a new one made.
+    let earlier = if sound && changed(state, &copy, &repo).await.unwrap_or(false) {
+        let asker = asked_for_earlier(state, &copy.path).await;
+        copy.author = asker.as_ref().map(|asker| Identity::of(asker, &state.public_origin));
+        copy.asked_for = asker.clone();
+        Some(asker)
+    } else {
+        None
+    };
+    if let Some(asker) = earlier
+        && let Err(problem) = bring_in(state, &copy, me, asker.as_ref(), Landing::Branch("kept")).await
     {
         // (A session's own copy goes beside the sessions' folders, so closing the session never removes it.)
         let kept = format!("{}-kept-{}", copy_name(&copy.channel), crate::db::now());
@@ -1020,6 +1055,7 @@ async fn prepare_in(
         );
         sound = false;
     }
+    (copy.author, copy.asked_for) = (None, None);
     if !sound || reset(state, &copy, &repo, &copy.base).await.is_err() {
         real_folders(&state.data, work)?;
         // (Removed inside a container: a link in it is never followed.)
@@ -1060,6 +1096,28 @@ async fn sign(state: &AppState, copy: &Copy) -> Result<(), String> {
     copy_git(state, &copy.path, None, &["config", "author.name", &author.name], &[]).await?;
     copy_git(state, &copy.path, None, &["config", "author.email", &author.address], &[]).await?;
     Ok(())
+}
+
+/// Where the settings note for whom the work in a copy is (`path`): the person who asked, by id, so that what it left
+/// there and did not come in is brought in later as theirs (see `prepare_in`). Nothing is noted for no one.
+fn asked_for_key(state: &AppState, path: &FsPath) -> String {
+    let inside = path.strip_prefix(&state.data).unwrap_or(path);
+    format!("agent_copy_for:{}", inside.display())
+}
+
+/// Notes for whom the work in a copy is (none: no person, a scheduled look say).
+async fn note_asked_for(state: &AppState, copy: &Copy) {
+    let id = copy.asked_for.as_ref().map(|u| u.id.to_string());
+    if let Err(e) = crate::db::set_setting(&state.db, &asked_for_key(state, &copy.path), id.as_deref()).await {
+        tracing::warn!("Could not note for whom the agent's copy {} works: {e}", copy.path.display());
+    }
+}
+
+/// For whom the last piece of work in a copy was, as noted (none: no person, or not known).
+async fn asked_for_earlier(state: &AppState, path: &FsPath) -> Option<User> {
+    let noted = crate::db::setting(&state.db, &asked_for_key(state, path)).await.ok().flatten()?;
+    let id = noted.parse::<Id>().ok()?;
+    crate::auth::user_by_id(&state.db, id).await.ok().flatten()
 }
 
 /// Whom the agent's commits are by, for work `asker` asked (`standing`: on its own schedule, in the admin's name):
@@ -1576,13 +1634,16 @@ async fn set_up_with(
     ready_tools(&state.data)?;
     let identity = Identity::of(me, &state.public_origin);
     // What it commits in the copies it may change is by whoever asked (if anyone did), the agent the committer.
+    let asked_for = author.cloned();
     let author = author.map(|author| Identity::of(author, &state.public_origin));
     for copy in copies.iter_mut().filter(|c| c.writable) {
         copy.author = author.clone();
+        copy.asked_for = asked_for.clone();
         copy.place = Some(job.place());
         if let Err(problem) = sign(state, copy).await {
             tracing::warn!("The agent's copy of channel {} does not name who asked: {problem}", copy.channel.id);
         }
+        note_asked_for(state, copy).await;
     }
     let place = place_in_words(channel);
     let permissions = crate::agents::permissions_in(&state.db).await;
@@ -2005,6 +2066,9 @@ async fn bring_in(
     bring_in_as(state, copy, me, asker, landing, true).await.map(|brought| brought.said)
 }
 
+/// Who asked, as said when no one is known (work kept from an earlier request).
+const SOMEONE_EARLIER: &str = "someone, earlier";
+
 /// What came of bringing a copy's work in.
 struct Brought {
     /// Where it went, in words, if anywhere.
@@ -2027,7 +2091,7 @@ async fn bring_in_as(
 ) -> Result<Brought, String> {
     let (channel, main, base) = (&copy.channel, copy.main.as_str(), copy.base.as_str());
     let identity = Identity::of(me, &state.public_origin);
-    let asked_by = asker.map_or_else(|| "someone, earlier".to_owned(), |a| a.display_name.clone());
+    let asked_by = asker.map_or_else(|| SOMEONE_EARLIER.to_owned(), |a| a.display_name.clone());
     if leftovers && !copy_git(state, &copy.path, None, &["status", "--porcelain"], &[]).await?.is_empty() {
         let message = format!("chore: what {} left uncommitted\n\nAsked-by: {asked_by}\n", me.display_name);
         // By whoever the work was for, as the agent's own commits there are, the agent the committer.
@@ -2088,9 +2152,12 @@ async fn bring_in_as(
     };
     let _ = state.git.run(&repo, &["update-ref", "-d", incoming], None, 1024).await;
     if let Ok(landed) = &result {
-        // The agent tells the channel, so it joins it if it is not in it yet.
+        // The agent tells the channel, so it joins it if it is not in it yet. (Commits held for their authorship are
+        // not told as pushed: their notices would show them as from whom they name, before the admin decides.)
         let channel = crate::chat::add_member(state, channel.clone(), me.id).await.unwrap_or_else(|_| channel.clone());
-        crate::announce::said_in_channel(state, me, channel.id, &channel.name, &repo, &before).await;
+        if !landed.held {
+            crate::announce::said_in_channel(state, me, channel.id, &channel.name, &repo, &before).await;
+        }
         // Work on a branch of its own is said in the channel too, for everyone there to see that it is not merged (by
         // Polybius, as a notice of its own).
         if let Some(notice) = &landed.notice {
@@ -2112,13 +2179,39 @@ struct Landed {
     onto_main: bool,
     /// What the channel is told when they went onto a branch of their own instead.
     notice: Option<String>,
+    /// They are held on a branch of their own for their authorship, until the admin decides (see `authorship`).
+    held: bool,
 }
 
-/// Moves the channel's refs to take the agent's commits (`tip`, fetched), as `landing` says. When the main branch moved
-/// meanwhile, they are merged with it, the conflicts in append-only logs resolved by keeping both sides (see
-/// `conflicts::merge_keeping_logs`); only another conflict puts them on a branch of their own. Answers where they went.
+/// Moves the channel's refs to take the agent's commits (`tip`, fetched), as `landing` says, once their authorship is
+/// checked: the commits that would come in must be authored by whom the work was for or by the agent, and committed by
+/// the agent, else they are held on a branch of their own until the admin decides (see `authorship`). Answers where
+/// they went.
 #[allow(clippy::too_many_arguments)]
 async fn land(
+    state: &AppState,
+    repo: &FsPath,
+    copy: &Copy,
+    me: &User,
+    asked_by: &str,
+    identity: &Identity,
+    now: &str,
+    tip: &str,
+    landing: Landing,
+) -> Result<Landed, String> {
+    if let Some(hold) = authorship::check(state, repo, copy, me, tip).await? {
+        return authorship::hold(state, repo, copy, me, asked_by, identity, tip, landing, hold).await;
+    }
+    land_checked(state, repo, copy, me, asked_by, identity, now, tip, landing).await
+}
+
+/// `land`, the commits' authorship checked (or approved by the admin). Only ever moves the main branch forward: to
+/// the commits when they build on it (a fast-forward, checked against where it was), or to a merge of both when it moved
+/// meanwhile, the conflicts in append-only logs resolved by keeping both sides (see `conflicts::merge_keeping_logs`);
+/// only another conflict, or commits that do not build on where the work started (a rewritten history), puts them on a
+/// branch of their own, made new. Nothing here forces a branch or rewrites what a channel's history holds.
+#[allow(clippy::too_many_arguments)]
+async fn land_checked(
     state: &AppState,
     repo: &FsPath,
     copy: &Copy,
@@ -2180,6 +2273,7 @@ async fn land(
             notice: Some(format!(
                 "**Not on {main}:** {a}'s {said} (asked by {asked_by}) {there}: it is not on {main}. {reminded}"
             )),
+            held: false,
         })
     };
     // Onto the main branch only what builds on where the work started; anything else (a rewritten history, another
@@ -2202,6 +2296,7 @@ async fn land(
                 said: format!("{}'s {said} went onto {main} in {place}.", me.display_name),
                 onto_main: true,
                 notice: None,
+                held: false,
             })
         }
         Landing::Main => {
@@ -2249,6 +2344,7 @@ async fn land(
                 ),
                 onto_main: true,
                 notice: None,
+                held: false,
             })
         }
     }
@@ -2350,6 +2446,11 @@ pub(crate) mod tests {
 
     /// Git in a test's own working tree, as a tester.
     fn git_in(dir: &FsPath, args: &[&str]) -> String {
+        git_with(dir, args, &[])
+    }
+
+    /// `git_in`, with `env` (who git writes as, say).
+    fn git_with(dir: &FsPath, args: &[&str], env: &[(String, String)]) -> String {
         let out = std::process::Command::new("git")
             .args(["-c", "user.name=Tester", "-c", "user.email=tester@example.com", "-c", "core.hooksPath=/dev/null"])
             .args(["-c", "commit.gpgsign=false", "-c", "init.defaultBranch=dev"])
@@ -2357,6 +2458,7 @@ pub(crate) mod tests {
             .current_dir(dir)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            .envs(env.iter().map(|(k, v)| (k, v)))
             .output()
             .unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
@@ -2365,14 +2467,27 @@ pub(crate) mod tests {
 
     /// Writes files in a working tree and commits them on the branch it is on.
     fn commit(tree: &FsPath, files: &[(&str, &str)], message: &str) -> String {
+        commit_as(tree, files, message, &[])
+    }
+
+    /// `commit`, as `by` says (who git writes as).
+    fn commit_as(tree: &FsPath, files: &[(&str, &str)], message: &str, by: &[(String, String)]) -> String {
         for (path, text) in files {
             let path = tree.join(path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
         }
         git_in(tree, &["add", "--all"]);
-        git_in(tree, &["commit", "--quiet", "-m", message]);
+        git_with(tree, &["commit", "--quiet", "--allow-empty", "-m", message], by);
         git_in(tree, &["rev-parse", "HEAD"])
+    }
+
+    /// Who git writes as when the agent (3) commits, as the author `author` (none: itself), with the agent the
+    /// committer.
+    async fn agent_as(state: &AppState, author: Option<&Identity>) -> Vec<(String, String)> {
+        let me = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
+        let agent = Identity::of(&me, &state.public_origin);
+        agent.making(author.unwrap_or(&agent))
     }
 
     /// A workspace to land the agent's work in: its admin (1, Ada), a member (2, Bo) and the agent (3, Claude).
@@ -2418,13 +2533,19 @@ pub(crate) mod tests {
         (channel, repo, tree, base)
     }
 
-    /// The agent's commits, made from `base`, each with its files, fetched into the repository; the working tree back
-    /// on dev. Answers the last.
-    fn agent_commits(tree: &FsPath, repo: &FsPath, base: &str, commits: &[(&[(&str, &str)], &str)]) -> String {
+    /// The agent's commits, made from `base` as `by` says (who git writes as, see `agent_as`), each with its files,
+    /// fetched into the repository; the working tree back on dev. Answers the last.
+    fn agent_commits(
+        tree: &FsPath,
+        repo: &FsPath,
+        by: &[(String, String)],
+        base: &str,
+        commits: &[(&[(&str, &str)], &str)],
+    ) -> String {
         git_in(tree, &["checkout", "--quiet", "-B", "agent", base]);
         let mut tip = base.to_owned();
         for (files, message) in commits {
-            tip = commit(tree, files, message);
+            tip = commit_as(tree, files, message, by);
         }
         git_in(tree, &["push", "--quiet", "--force", &repo.to_string_lossy(), "agent:refs/polybius/agent-incoming"]);
         git_in(tree, &["checkout", "--quiet", "dev"]);
@@ -2459,6 +2580,7 @@ pub(crate) mod tests {
             base: base.into(),
             writable: true,
             author: None,
+            asked_for: None,
             place: Some(place),
         };
         let identity = Identity::of(&me, &state.public_origin);
@@ -2483,7 +2605,8 @@ pub(crate) mod tests {
 
         // Nothing moved on dev: its branch moves forward to the agent's commits.
         let (channel, repo, tree, base) = channel_with(&state, "forward", &start).await;
-        let tip = agent_commits(&tree, &repo, &base, &[(&[("a.rs", "fn a() { 1 }\n")], "fix: a")]);
+        let tip =
+            agent_commits(&tree, &repo, &agent_as(&state, None).await, &base, &[(&[("a.rs", "fn a() { 1 }\n")], "fix: a")]);
         let done = landed(&state, &channel, &repo, &base, &base, &tip, Landing::Main, place).await;
         assert!(done.onto_main && done.notice.is_none());
         assert_eq!(done.said, "Claude's 1 commit went onto dev in #forward.");
@@ -2491,7 +2614,13 @@ pub(crate) mod tests {
 
         // Dev moved elsewhere: a merge, named for what it brings.
         let (channel, repo, tree, base) = channel_with(&state, "clean", &start).await;
-        let tip = agent_commits(&tree, &repo, &base, &[(&[("a.rs", "fn a() { 1 }\n")], "fix(server): the answer is one")]);
+        let tip = agent_commits(
+            &tree,
+            &repo,
+            &agent_as(&state, None).await,
+            &base,
+            &[(&[("a.rs", "fn a() { 1 }\n")], "fix(server): the answer is one")],
+        );
         let now = dev_moves(&tree, &repo, &[("b.md", "b, better\n")], "docs: b");
         let done = landed(&state, &channel, &repo, &base, &now, &tip, Landing::Main, place).await;
         assert!(done.onto_main && done.notice.is_none());
@@ -2510,7 +2639,13 @@ pub(crate) mod tests {
         let theirs = format!("{LOG}\n## Two, on dev\n\n- dev's entry\n- and a second line\n");
         let first: &[(&str, &str)] = &[("Log.md", &ours), ("notes/DevLog.md", &ours), ("a.rs", "fn a() { 2 }\n")];
         let second: &[(&str, &str)] = &[("b.md", "b from the agent\n")];
-        let tip = agent_commits(&tree, &repo, &base, &[(first, "feat: two"), (second, "docs: b by the agent")]);
+        let tip = agent_commits(
+            &tree,
+            &repo,
+            &agent_as(&state, None).await,
+            &base,
+            &[(first, "feat: two"), (second, "docs: b by the agent")],
+        );
         let now = dev_moves(&tree, &repo, &[("Log.md", &theirs), ("notes/DevLog.md", &theirs)], "docs: two on dev");
         let done = landed(&state, &channel, &repo, &base, &now, &tip, Landing::Main, place).await;
         assert!(done.onto_main && done.notice.is_none(), "{}", done.said);
@@ -2547,7 +2682,13 @@ pub(crate) mod tests {
         let start = [("Log.md", LOG), ("a.rs", "fn a() {}\n")];
         let (channel, repo, tree, base) = channel_with(&state, "polybius", &start).await;
         let ours = format!("{LOG}\n## Two\n\n- the agent's\n");
-        let tip = agent_commits(&tree, &repo, &base, &[(&[("Log.md", &ours), ("a.rs", "fn a() { 1 }\n")], "fix: a is one")]);
+        let tip = agent_commits(
+            &tree,
+            &repo,
+            &agent_as(&state, None).await,
+            &base,
+            &[(&[("Log.md", &ours), ("a.rs", "fn a() { 1 }\n")], "fix: a is one")],
+        );
         let theirs = format!("{LOG}\n## Two\n\n- dev's\n");
         let now = dev_moves(&tree, &repo, &[("Log.md", &theirs), ("a.rs", "fn a() { 2 }\n")], "fix: a is two");
         let done = landed(&state, &channel, &repo, &base, &now, &tip, Landing::Main, here).await;
@@ -2581,7 +2722,7 @@ pub(crate) mod tests {
         assert!(notice.contains(&format!("on the branch {branch}: it is not on dev.")), "{notice}");
 
         // Work a restart cut short, elsewhere: on a branch of its own too.
-        let unfinished = agent_commits(&tree, &repo, &now, &[(&[("b.md", "half\n")], "wip: b")]);
+        let unfinished = agent_commits(&tree, &repo, &agent_as(&state, None).await, &now, &[(&[("b.md", "half\n")], "wip: b")]);
         let done = landed(&state, &channel, &repo, &now, &now, &unfinished, Landing::Branch("stopped"), elsewhere).await;
         assert!(
             !done.onto_main && done.said.contains("Claude's 1 commit in #polybius was left unfinished, so it is on"),
@@ -2646,6 +2787,236 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(rows, 0);
         drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// Lands the agent's commits (`tip`) as `landing` says, from `base`, while dev is at `now`, for work asked at
+    /// `place` by `asked_for` (none: a scheduled look, in the admin's name), its authorship checked as bringing them in
+    /// does.
+    #[allow(clippy::too_many_arguments)]
+    async fn landed_for(
+        state: &AppState,
+        channel: &Channel,
+        repo: &FsPath,
+        base: &str,
+        now: &str,
+        tip: &str,
+        landing: Landing,
+        place: crate::jobs::Place,
+        asked_for: Option<&User>,
+    ) -> Landed {
+        let me = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
+        let copy = Copy {
+            channel: channel.clone(),
+            path: repo.to_path_buf(),
+            shown: repo.to_path_buf(),
+            main: "dev".into(),
+            base: base.into(),
+            writable: true,
+            author: asked_for.map(|u| Identity::of(u, &state.public_origin)),
+            asked_for: asked_for.cloned(),
+            place: Some(place),
+        };
+        let identity = Identity::of(&me, &state.public_origin);
+        let asked_by = asked_for.map_or("Ada", |u| u.display_name.as_str());
+        land(state, repo, &copy, &me, asked_by, &identity, now, tip, landing).await.unwrap()
+    }
+
+    /// The newest card of held commits, by its id.
+    async fn newest_held_card(state: &AppState) -> Option<Id> {
+        let cards = crate::approvals::held_commits_cards(&state.db).await.unwrap();
+        cards.last().map(|(id, _, _)| *id)
+    }
+
+    #[tokio::test]
+    async fn the_agents_commits_come_in_only_as_whom_it_worked_for_or_itself() {
+        use axum::{
+            Json,
+            extract::{Path, State},
+        };
+        let (state, data) = landing_workspace("guard").await;
+        let (channel, repo, tree, base) = channel_with(&state, "guard", &[("a.rs", "fn a() {}\n")]).await;
+        let joined = "INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, 2, 0)";
+        state.db.conn().await.execute(joined, [channel.id]).await.unwrap();
+        let channel = crate::chat::channel_by_id(&state.db, channel.id).await.unwrap().unwrap();
+        let users = crate::auth::all_users(&state.db).await.unwrap();
+        let (ada, bo, claude) = (users[0].clone(), users[1].clone(), users[2].clone());
+        let place = (channel.id, None);
+        let named = |u: &User| Identity::of(u, &state.public_origin);
+        let dev = || async { state.git.branch(&repo, "dev").await.unwrap() };
+        let decide_as = |who: &User, id: Id, allow: bool| {
+            let me = crate::auth::CurrentUser(who.clone());
+            crate::approvals::decide(State(state.clone()), me, Path(id), Json(polybius_protocol::Decide { allow }))
+        };
+        let card_of = |id: Id| {
+            let db = state.db.clone();
+            async move { crate::chat::message_by_id(&db, id).await.unwrap().unwrap() }
+        };
+
+        // Authored by whom it worked for (Bo), then by itself: both come in.
+        let (as_bo, own) = (agent_as(&state, Some(&named(&bo))).await, agent_as(&state, None).await);
+        let tip = agent_commits(&tree, &repo, &as_bo, &base, &[(&[("a.rs", "fn a() { 1 }\n")], "fix: a, for Bo")]);
+        let done = landed_for(&state, &channel, &repo, &base, &base, &tip, Landing::Main, place, Some(&bo)).await;
+        assert!(done.onto_main && !done.held, "{}", done.said);
+        let now = tip;
+        let tip = agent_commits(&tree, &repo, &own, &now, &[(&[("b.md", "b\n")], "docs: b, on its own")]);
+        let done = landed_for(&state, &channel, &repo, &now, &now, &tip, Landing::Main, place, Some(&bo)).await;
+        assert!(done.onto_main && !done.held, "{}", done.said);
+        let now = tip;
+        assert!(newest_held_card(&state).await.is_none());
+
+        // Authored as Ada while it worked for Bo: held on a branch of its own, dev as it was, and a card for the admin.
+        let as_ada = agent_as(&state, Some(&named(&ada))).await;
+        let forged = agent_commits(&tree, &repo, &as_ada, &now, &[(&[("c.md", "c\n")], "feat: c, said to be Ada's")]);
+        let done = landed_for(&state, &channel, &repo, &now, &now, &forged, Landing::Main, place, Some(&bo)).await;
+        assert!(!done.onto_main && done.held);
+        assert_eq!(dev().await, now);
+        let held = unmerged::held(&state, channel.id).await;
+        assert_eq!(held.len(), 1);
+        let branch = held[0].branch.clone();
+        assert!(branch.starts_with("claude/authorship-"), "{branch}");
+        assert_eq!((held[0].why.as_str(), held[0].files.clone()), ("authorship", vec![forged.clone()]));
+        assert_eq!(state.git.branch(&repo, &branch).await.unwrap(), forged);
+        let as_written = format!("Ada ({})", named(&ada).address);
+        assert_eq!(
+            done.said,
+            format!(
+                "**Not on dev:** Claude's 1 commit in #guard is attributed to {as_written}, so it is on the branch \
+                 {branch} until the admin approves or denies it: it is not on dev."
+            )
+        );
+        assert_eq!(
+            done.notice.unwrap(),
+            format!(
+                "**Not on dev:** Claude's 1 commit (asked by Bo) is attributed to {as_written}, so it is on the branch \
+                 {branch} until the admin approves or denies it: it is not on dev."
+            )
+        );
+        // The card is Polybius's, where the work was asked, for the admin, naming the commit and who asked.
+        let id = newest_held_card(&state).await.unwrap();
+        let card = card_of(id).await;
+        assert!(card.by_polybius && card.channel_id == channel.id);
+        let short = &forged[..7];
+        assert_eq!(
+            card.body,
+            format!(
+                "@ada: Claude made 1 commit attributed to {as_written} in #guard (asked by Bo): approve to bring it in, or \
+                 deny.\n- `{short}` feat: c, said to be Ada's, by {as_written}\nIt waits on the branch {branch}.\nOnly the \
+                 admin can approve or deny it, in Polybius."
+            )
+        );
+        let request = card.permission.unwrap();
+        let shown = request.authorship.unwrap();
+        assert_eq!((request.deciders.as_str(), request.state.as_str()), ("admin", "pending"));
+        assert_eq!((shown.channel.as_str(), shown.asked_by.as_deref()), ("#guard", Some("Bo")));
+        assert_eq!((shown.commits[0].id.as_str(), shown.commits[0].author.as_str()), (short, as_written.as_str()));
+        // What was built on it meanwhile is held too, without another card.
+        let built = agent_commits(&tree, &repo, &own, &forged, &[(&[("g.md", "g\n")], "docs: g, on top")]);
+        let done = landed_for(&state, &channel, &repo, &now, &now, &built, Landing::Branch("stopped"), place, Some(&bo)).await;
+        assert!(done.held && done.said.contains("which wait for the admin's decision already"), "{}", done.said);
+        assert_eq!(newest_held_card(&state).await, Some(id));
+        let on_top = unmerged::held(&state, channel.id).await.into_iter().find(|u| u.branch != branch).unwrap().branch;
+        // A restart leaves it waiting; neither Bo, who asked, nor the agent decides it.
+        crate::approvals::expire_left(&state).await;
+        assert!(matches!(decide_as(&bo, id, true).await, Err(crate::error::ApiError::Forbidden(_))));
+        assert!(matches!(decide_as(&claude, id, true).await, Err(crate::error::ApiError::Forbidden(_))));
+        // The admin approves it: it comes in, its branch goes, and the card says where it went.
+        let decided = decide_as(&ada, id, true).await.unwrap().0;
+        assert_eq!((decided.state.as_str(), decided.decided_by.as_deref()), ("allowed", Some("Ada")));
+        let went = "Claude's 1 commit went onto dev in #guard.";
+        assert_eq!(decided.authorship.unwrap().outcome.as_deref(), Some(went));
+        assert_eq!(dev().await, forged);
+        assert!(state.git.branch(&repo, &branch).await.is_err());
+        assert!(card_of(id).await.body.ends_with(&format!("\n\nApproved by Ada. {went}")));
+        // What was built on it is let go: the agent is told to merge it, as its other branches.
+        assert!(unmerged::held(&state, channel.id).await.is_empty());
+        let told = unmerged::told(&state, &bo, place).await.unwrap();
+        assert!(
+            told.contains(&format!(
+                "{on_top} in {} (held for the authorship of commits the admin approved since",
+                repo.display()
+            )),
+            "{told}"
+        );
+        let now = forged;
+
+        // Bo's name with an address that is not his: held, then denied, it stays out.
+        let fake = Identity { name: "Bo".into(), address: "bo@elsewhere.example".into() };
+        let forged =
+            agent_commits(&tree, &repo, &agent_as(&state, Some(&fake)).await, &now, &[(&[("d.md", "d\n")], "feat: d")]);
+        let done = landed_for(&state, &channel, &repo, &now, &now, &forged, Landing::Main, place, Some(&bo)).await;
+        assert!(done.held && done.said.contains("attributed to Bo (bo@elsewhere.example)"), "{}", done.said);
+        let id = newest_held_card(&state).await.unwrap();
+        let branch = unmerged::held(&state, channel.id).await[0].branch.clone();
+        assert_eq!(decide_as(&ada, id, false).await.unwrap().0.state, "denied");
+        assert_eq!(dev().await, now);
+        assert_eq!(state.git.branch(&repo, &branch).await.unwrap(), forged);
+        let held = unmerged::held(&state, channel.id).await;
+        assert_eq!((held.len(), held[0].why.as_str()), (1, "authorship-denied"));
+        assert!(
+            card_of(id).await.body.ends_with(&format!("\n\nDenied by Ada: it stays on the branch {branch}, not brought in."))
+        );
+        let told = unmerged::told(&state, &ada, place).await.unwrap();
+        assert!(
+            told.contains(&format!("- #guard: {branch} in {} (the admin denied them; from this conversation)", repo.display())),
+            "{told}"
+        );
+        assert!(told.contains("Leave them: never merge them yourself") && told.contains("Merge each"), "{told}");
+        assert!(!told.contains(&format!("{branch} in {} (held for", repo.display())), "{told}");
+        // Work built on them is held too, but not put to the admin again.
+        let built = agent_commits(&tree, &repo, &own, &forged, &[(&[("e.md", "e\n")], "feat: e")]);
+        let done = landed_for(&state, &channel, &repo, &now, &now, &built, Landing::Branch("stopped"), place, Some(&bo)).await;
+        assert!(
+            done.held && done.said.contains("include 1 attributed to Bo (bo@elsewhere.example), which the admin denied"),
+            "{}",
+            done.said
+        );
+        assert_eq!(newest_held_card(&state).await, Some(id));
+        assert_eq!(dev().await, now);
+
+        // A scheduled look, which no one asked for, authors only as the agent: Bo's name on its commit is held.
+        let looked = agent_commits(&tree, &repo, &as_bo, &now, &[(&[("f.md", "f\n")], "docs: f")]);
+        let done = landed_for(&state, &channel, &repo, &now, &now, &looked, Landing::Main, place, None).await;
+        assert!(done.held && done.notice.as_deref().is_some_and(|n| n.contains("(on its own)")), "{:?}", done.notice);
+        let id = newest_held_card(&state).await.unwrap();
+        assert!(card_of(id).await.body.contains("in #guard (on its own): approve to bring it in, or deny."));
+        assert_eq!(dev().await, now);
+
+        // The channel's history only grows: work that does not build on dev goes onto a branch of its own.
+        let rewritten = agent_commits(&tree, &repo, &own, &base, &[(&[("a.rs", "fn a() { 9 }\n")], "fix: a, again")]);
+        let done = landed_for(&state, &channel, &repo, &now, &now, &rewritten, Landing::Main, place, Some(&bo)).await;
+        assert!(!done.onto_main && !done.held && done.said.contains("did not build on dev"), "{}", done.said);
+        assert_eq!(dev().await, now);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn for_whom_a_copy_works_is_noted_so_work_kept_from_it_is_theirs() {
+        let (state, data) = landing_workspace("noted").await;
+        let (channel, repo, _, base) = channel_with(&state, "noted", &[("a.rs", "fn a() {}\n")]).await;
+        let bo = crate::auth::user_by_id(&state.db, 2).await.unwrap().unwrap();
+        let path = super::folder(&state.data).join("work").join("noted");
+        let mut copy = Copy {
+            channel,
+            path: path.clone(),
+            shown: path.clone(),
+            main: "dev".into(),
+            base,
+            writable: true,
+            author: Some(Identity::of(&bo, &state.public_origin)),
+            asked_for: Some(bo.clone()),
+            place: None,
+        };
+        assert!(asked_for_earlier(&state, &path).await.is_none());
+        note_asked_for(&state, &copy).await;
+        assert_eq!(asked_for_earlier(&state, &path).await.map(|u| u.id), Some(bo.id));
+        assert_eq!(asked_for_key(&state, &path), "agent_copy_for:agent/work/noted");
+        // A scheduled look's work is no one's: nothing is noted.
+        (copy.author, copy.asked_for) = (None, None);
+        note_asked_for(&state, &copy).await;
+        assert!(asked_for_earlier(&state, &path).await.is_none());
+        drop((state, repo));
         let _ = std::fs::remove_dir_all(&data);
     }
 
@@ -2800,6 +3171,7 @@ pub(crate) mod tests {
             base: String::new(),
             writable: true,
             author: None,
+            asked_for: None,
             place: None,
         };
         let hidden = hidden_copies(&state, std::slice::from_ref(&copy)).await;
@@ -2830,6 +3202,7 @@ pub(crate) mod tests {
             base: String::new(),
             writable: true,
             author: None,
+            asked_for: None,
             place: None,
         };
         let agent = Agent {
@@ -2863,6 +3236,36 @@ pub(crate) mod tests {
             for gone in ["Phased Versioning", "Conventional Commits", "on dev", "no main or master"] {
                 assert!(!words.contains(gone), "{mode}: {gone}");
             }
+        }
+        // Whom its commits are by: whoever asked or itself, never anyone else, which the admin alone decides.
+        let host = own.address.clone();
+        assert!(
+            bypass
+                .contains(&format!("Your commits are your own: git is set so that they are authored by you (Claude <{host}>)"))
+        );
+        let ada = Identity::of(&asker, "https://host.example");
+        let for_ada = instructions(
+            &agent,
+            "#engine",
+            &asker,
+            &own,
+            Some(&ada),
+            std::slice::from_ref(&copy),
+            &data,
+            "",
+            "auto",
+            None,
+            None,
+        );
+        assert!(for_ada.contains(
+            "Your commits are authored by the person you work for, or by you for what you do on your own initiative"
+        ));
+        assert!(for_ada.contains("authored by Ada, who asked, with you as the committer"), "{for_ada}");
+        for words in [&bypass, &for_ada] {
+            assert!(words.contains("Never set another author or committer"), "{words}");
+            assert!(words.contains("re-attributing them or rewriting history is the admin's decision"), "{words}");
+            assert!(words.contains("waits on a branch of its own, on a card, until the admin approves or denies it"));
+            assert!(words.contains("It only ever adds to a channel's history, never rewrites it."));
         }
         drop(state);
         let _ = std::fs::remove_dir_all(&data);

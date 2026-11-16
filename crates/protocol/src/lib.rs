@@ -905,11 +905,12 @@ pub struct Message {
 }
 
 /// Something the agent asks to be allowed to do as it works (a command, a change to a file, carrying out its plan),
-/// a new version of the workspace's instructions it proposes, or a read of one of the admin's terminals, answered in
-/// the conversation (`POST /api/agent/requests/{id}`). `deciders` says who may answer: `members` (the conversation's
-/// members, and the admin), `admins` (the admin only, as the admin chose) or `admin` (a proposal or a terminal's read:
-/// the admin, always); `state` is `pending`, `allowed`, `denied`, `expired` or, for a proposal whose file changed
-/// since, `outdated`.
+/// a new version of the workspace's instructions it proposes, a read of one of the admin's terminals, or commits it
+/// made that are attributed to someone else, answered in the conversation (`POST /api/agent/requests/{id}`).
+/// `deciders` says who may answer: `members` (the conversation's members, and the admin), `admins` (the admin only, as
+/// the admin chose) or `admin` (a proposal, a terminal's read or held commits: the admin, always); `state` is
+/// `pending`, `allowed`, `denied`, `expired` or, for a proposal whose file changed since (or held commits whose branch
+/// changed since), `outdated`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionRequest {
     pub id: Id,
@@ -929,6 +930,41 @@ pub struct PermissionRequest {
     /// A request to read one of the admin's terminals: which one, and how much of it.
     #[serde(default)]
     pub terminal: Option<TerminalRead>,
+    /// Commits the agent made that are attributed to someone else than whom it worked for (or itself), held on a
+    /// branch of their own until the admin approves them (they come in then) or denies them.
+    #[serde(default)]
+    pub authorship: Option<HeldCommits>,
+}
+
+/// The agent's commits held for their authorship: where (the channel, as `#name`, and the branch they wait on), who
+/// asked for the work (none: the agent did it on its own, a scheduled look say), whom they are attributed to, the
+/// commits so attributed (the first few), how many more there are, how many other commits of the same work wait with
+/// them, and once approved, where they went.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldCommits {
+    pub channel: String,
+    pub branch: String,
+    pub asked_by: Option<String>,
+    pub attributed_to: Vec<String>,
+    pub commits: Vec<HeldCommit>,
+    #[serde(default)]
+    pub more: u32,
+    #[serde(default)]
+    pub others: u32,
+    /// Once approved, where they went, in Polybius's words.
+    #[serde(default)]
+    pub outcome: Option<String>,
+}
+
+/// One held commit: its short hash, its subject, its author (`Name (address)`), and its committer when that is not
+/// the agent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldCommit {
+    pub id: String,
+    pub subject: String,
+    pub author: String,
+    #[serde(default)]
+    pub committer: Option<String>,
 }
 
 /// What the agent asks to read of one of the admin's terminals: the terminal, by its name (`Terminal 2`), and how many
