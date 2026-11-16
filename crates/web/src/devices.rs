@@ -318,7 +318,9 @@ fn own_row(store: Store, devices: Signal<Option<Vec<KnownDevice>>>, device: &Kno
             ) { (icon("trash-bin-minimalistic", "h-4 w-4")) }
         }
     };
-    let line = move || current.with(|d| d.as_ref().map(|d| device_line(d, now)).unwrap_or_default());
+    // (Made from a copy: a view made inside a signal's `with` makes its own reactive parts while the signal is held,
+    // which panics, and with it the whole page stopped.)
+    let line = move || current.get_clone().map(|d| device_line(&d, now)).unwrap_or_default();
     view! {
         li(class="flex flex-wrap items-center gap-x-1 gap-y-1/2 py-1") {
             span(class="device-kind", title=move || kind.get().label()) { (move || icon(device_icon(kind.get()), "h-5 w-5")) }
