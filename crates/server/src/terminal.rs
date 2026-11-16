@@ -11,8 +11,17 @@
 //! At most 8 are open at once. Each keeps the last 256 KiB of what it printed, replayed to whoever opens it, then
 //! streams live to every viewer (`GET /api/terminal/sessions/{id}/ws`: binary frames carry the terminal's bytes both
 //! ways; text frames are JSON for the rest, `{"resize":{"cols":…,"rows":…}}` from a viewer, the last one winning, and
-//! `{"ended":true}` from the server). A shell that exits ends its terminal; closing one hangs up its shell, then kills
-//! it after a moment. They end with the server (a restart, an update).
+//! `{"ended":true}` from the server). Closing one (`DELETE`) hangs up its shell, then kills it after a moment, and it
+//! is gone.
+//!
+//! A shell that ends otherwise (it exits, or the server stops: a restart, an update) ends its terminal, which is kept
+//! as it last was, read only, until an admin deletes it (`DELETE` again): listed as ended (never ready), replayed to
+//! whoever opens it, then said ended, and readable by the agent's `terminal` tool as an open one is. At most 16 ended
+//! ones are kept apart from the 8 open, the oldest ended going first. Each terminal is kept on disk too, in the
+//! workspace's `terminals/` folder (`Layout::terminals`, the server user's alone, never in a backup): its scrollback
+//! (`<id>.bytes`) and what is known of it (`<id>.json`: its number, when it ended, when it was last used), written
+//! when its shell ends, every minute while it prints, and as the server stops; at the next start, every terminal found
+//! there is kept as ended. Deleting a terminal deletes its files.
 //!
 //! Running a command (a code block's Run, `POST …/run`) types it into the terminal and presses Enter: pasted whole
 //! (bracketed paste) when the shell asked for that, so a block of several lines runs as one and a password prompt on
@@ -31,9 +40,9 @@
 //! anything else the server starts. Opening, closing and running are logged; what a command said never is.
 //!
 //! The one way the agent sees a terminal is by asking, each time: its `terminal` tool (see `agent_tools`) puts a card
-//! to an admin naming the terminal and how many of its last lines, and only if an admin approves it is the agent
-//! given one snapshot of them (`Terminals::snapshot`), as plain text (`plain_lines`), read only: never a live stream,
-//! never a keystroke. Terminals off, or none open, it is not even asked.
+//! to an admin naming the terminal (open or ended) and how many of its last lines, and only if an admin approves it is
+//! the agent given one snapshot of them (`Terminals::snapshot`), as plain text (`plain_lines`), read only: never a
+//! live stream, never a keystroke. Terminals off, or none kept, it is not even asked.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -43,8 +52,8 @@ use std::{
     path::{Path as FsPath, PathBuf},
     process::Stdio,
     sync::{
-        Arc, LazyLock, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicI64, Ordering},
+        Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicBool, AtomicI64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -79,6 +88,10 @@ use crate::{
 
 /// How many terminals may be open at once.
 const MAX_TERMINALS: usize = 8;
+/// How many ended terminals are kept, apart from those open (the oldest ended goes first).
+const MAX_ENDED: usize = 16;
+/// How often the open terminals that printed since are written to disk (so a server stopped outright loses little).
+const SAVE_EVERY: Duration = Duration::from_secs(60);
 /// How much of what a terminal printed it keeps, to replay to a viewer.
 const SCROLLBACK: usize = 256 * 1024;
 /// The longest command a Run takes.
@@ -560,6 +573,10 @@ struct Terminal {
     /// When the admin last used it (opened it, typed or ran something in it, or opened its view): the terminal the
     /// agent reads when it names none.
     used: AtomicI64,
+    /// Whether an admin closed it: once its shell ends, it is gone, not kept.
+    closing: AtomicBool,
+    /// How far it was written to disk: how many bytes it had printed, and when it was last used, then.
+    saved: Mutex<Option<(u64, i64)>>,
 }
 
 impl Terminal {
@@ -569,7 +586,18 @@ impl Terminal {
 
     /// What the list says of it: its name, whether a command would run there now, and where its shell is.
     fn summary(&self) -> TerminalSession {
-        TerminalSession { id: self.id, name: self.name(), ready: self.ready(), folder: self.folder() }
+        TerminalSession {
+            id: self.id,
+            name: self.name(),
+            ready: self.ready(),
+            folder: self.folder(),
+            ended: false,
+            ended_at: None,
+        }
+    }
+
+    fn closing(&self) -> bool {
+        self.closing.load(Ordering::Relaxed)
     }
 
     /// Whether a command would run there now: its shell at its prompt, nothing typed there but spaces, and no program
@@ -738,11 +766,170 @@ async fn write_input(master: Arc<AsyncFd<OwnedFd>>, mut input: mpsc::Receiver<Ve
     }
 }
 
-/// The open terminals.
+/// A terminal whose shell ended (it exited, or the server stopped), kept as it last was, read only, until an admin
+/// deletes it.
+struct Ended {
+    id: Id,
+    number: usize,
+    /// What it printed last, from a line on (as a viewer is shown it).
+    bytes: Vec<u8>,
+    ended_at: i64,
+    /// When the admin last used it, while it was open (viewing it since does not count).
+    used: i64,
+    /// Whether it is written to disk.
+    saved: AtomicBool,
+}
+
+impl Ended {
+    /// `terminal` as it is now, ended at `at`.
+    fn of(terminal: &Terminal, at: i64) -> Self {
+        Self {
+            id: terminal.id,
+            number: terminal.number,
+            bytes: lock(&terminal.screen).scrollback.contents(),
+            ended_at: at,
+            used: terminal.used.load(Ordering::Relaxed),
+            saved: AtomicBool::new(false),
+        }
+    }
+
+    fn name(&self) -> String {
+        format!("Terminal {}", self.number)
+    }
+
+    /// What the list says of it: its name, ended (never ready), and when.
+    fn summary(&self) -> TerminalSession {
+        TerminalSession {
+            id: self.id,
+            name: self.name(),
+            ready: false,
+            folder: None,
+            ended: true,
+            ended_at: Some(self.ended_at),
+        }
+    }
+
+    /// What is written of it on disk, beside its scrollback.
+    fn on_disk(&self) -> Saved {
+        Saved { id: self.id, number: self.number, ended_at: Some(self.ended_at), saved_at: now(), used: self.used }
+    }
+}
+
+/// A terminal kept: open, or ended.
+enum Kept {
+    Open(Arc<Terminal>),
+    Ended(Arc<Ended>),
+}
+
+/// What is known of a terminal kept on disk (`<id>.json`, beside its scrollback in `<id>.bytes`).
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Saved {
+    id: Id,
+    number: usize,
+    /// When it ended, if it had when it was written (else it was open, and ended with the server that wrote it, at
+    /// the latest when it wrote it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ended_at: Option<i64>,
+    saved_at: i64,
+    used: i64,
+}
+
+/// The files a terminal is kept in, in `folder`: what is known of it, and its scrollback.
+fn files(folder: &FsPath, id: Id) -> (PathBuf, PathBuf) {
+    (folder.join(format!("{id}.json")), folder.join(format!("{id}.bytes")))
+}
+
+/// Makes the folder terminals are kept in, if need be, the server user's alone.
+fn private_folder(folder: &FsPath) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(folder)?;
+    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))
+}
+
+/// Writes `bytes` to `path` whole, readable by the server's user alone: into a file beside it, then renamed over it.
+fn write_private(path: &FsPath, bytes: &[u8]) -> io::Result<()> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let mut part = path.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    let _ = std::fs::remove_file(&part);
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&part)?;
+    file.write_all(bytes)?;
+    file.sync_data()?;
+    std::fs::rename(&part, path)
+}
+
+/// Writes a terminal into `folder`: its scrollback first, then what is known of it, so a terminal found there is whole.
+fn write_terminal(folder: &FsPath, saved: &Saved, bytes: &[u8]) -> io::Result<()> {
+    private_folder(folder)?;
+    let (about, scrollback) = files(folder, saved.id);
+    write_private(&scrollback, bytes)?;
+    write_private(&about, &serde_json::to_vec(saved).map_err(io::Error::other)?)
+}
+
+/// The terminals kept in `folder`, in the order they opened, each with its scrollback. What is there and is no whole
+/// terminal's (a file half-written, a scrollback alone, what cannot be read) is removed.
+fn read_terminals(folder: &FsPath) -> Vec<(Saved, Vec<u8>)> {
+    let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
+    let mut found = Vec::new();
+    let mut scrollbacks = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".part") {
+            let _ = std::fs::remove_file(&path);
+        } else if let Some(id) = name.strip_suffix(".bytes").and_then(|n| n.parse::<Id>().ok()) {
+            scrollbacks.push(id);
+        } else if let Some(id) = name.strip_suffix(".json").and_then(|n| n.parse::<Id>().ok()) {
+            let (_, scrollback) = files(folder, id);
+            let saved = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Saved>(&b).ok()).filter(|s| s.id == id);
+            match (saved, std::fs::read(&scrollback)) {
+                (Some(saved), Ok(bytes)) => found.push((saved, bytes)),
+                _ => {
+                    tracing::warn!("A kept terminal could not be read ({}): removed.", path.display());
+                    let _ = std::fs::remove_file(&path);
+                    let _ = std::fs::remove_file(&scrollback);
+                }
+            }
+        }
+    }
+    for id in scrollbacks {
+        if !found.iter().any(|(saved, _)| saved.id == id) {
+            let _ = std::fs::remove_file(files(folder, id).1);
+        }
+    }
+    found.sort_by_key(|(saved, _)| saved.id);
+    found
+}
+
+/// Drops the oldest ended terminals beyond `MAX_ENDED` (by when they ended): answers their ids.
+fn trim(ended: &mut BTreeMap<Id, Arc<Ended>>) -> Vec<Id> {
+    let mut dropped = Vec::new();
+    while ended.len() > MAX_ENDED {
+        let Some(oldest) = ended.values().min_by_key(|e| (e.ended_at, e.id)).map(|e| e.id) else { break };
+        ended.remove(&oldest);
+        dropped.push(oldest);
+    }
+    dropped
+}
+
+/// The smallest terminal number neither an open terminal nor an ended one has (so no two kept share a name).
+fn free_number(open: &BTreeMap<Id, Arc<Terminal>>, ended: &BTreeMap<Id, Arc<Ended>>) -> usize {
+    let taken = |n: usize| open.values().any(|t| t.number == n) || ended.values().any(|e| e.number == n);
+    (1..).find(|n| !taken(*n)).unwrap_or(1)
+}
+
+/// The terminals: those open, and those ended and kept.
 pub struct Terminals {
     enabled: bool,
     shell: Shell,
     open: Mutex<BTreeMap<Id, Arc<Terminal>>>,
+    /// The terminals whose shell ended, kept until an admin deletes them. (When both are locked, `open` is first.)
+    ended: Mutex<BTreeMap<Id, Arc<Ended>>>,
+    /// Where they are kept on disk, once the server says (none: nothing is written).
+    folder: OnceLock<PathBuf>,
+    /// Held while a terminal's files are written or removed, one at a time (before either list is locked).
+    disk: Mutex<()>,
     next: AtomicI64,
     /// Says that one opened, or closed or ended (`forward` tells the admin).
     changes: broadcast::Sender<()>,
@@ -752,20 +939,53 @@ impl Terminals {
     fn new(enabled: bool, shell: Shell) -> Self {
         // Ids count from the time, so a terminal's id is never one from before a restart (a page still showing that one
         // would take the new one for it).
-        Self { enabled, shell, open: Mutex::default(), next: AtomicI64::new(now()), changes: broadcast::channel(16).0 }
+        Self {
+            enabled,
+            shell,
+            open: Mutex::default(),
+            ended: Mutex::default(),
+            folder: OnceLock::new(),
+            disk: Mutex::default(),
+            next: AtomicI64::new(now()),
+            changes: broadcast::channel(16).0,
+        }
     }
 
-    /// Says that the open terminals changed (no one listening is not an error).
+    /// Says that the terminals changed (no one listening is not an error).
     fn changed(&self) {
         let _ = self.changes.send(());
     }
 
-    fn get(&self, id: Id) -> ApiResult<Arc<Terminal>> {
-        lock(&self.open).get(&id).cloned().ok_or_else(|| ApiError::NotFound("This terminal is not open.".into()))
+    /// The terminal `id`: open (unless an admin is closing it), or ended and kept.
+    fn find(&self, id: Id) -> Option<Kept> {
+        let open = lock(&self.open);
+        if let Some(terminal) = open.get(&id).filter(|t| !t.closing()) {
+            return Some(Kept::Open(Arc::clone(terminal)));
+        }
+        lock(&self.ended).get(&id).map(|e| Kept::Ended(Arc::clone(e)))
     }
 
+    /// The open terminal `id`.
+    fn get(&self, id: Id) -> ApiResult<Arc<Terminal>> {
+        match self.find(id) {
+            Some(Kept::Open(terminal)) => Ok(terminal),
+            Some(Kept::Ended(_)) => Err(ended()),
+            None => Err(ApiError::NotFound("This terminal is not open.".into())),
+        }
+    }
+
+    /// Every terminal kept, open or ended, in the order they opened.
     fn list(&self) -> Vec<TerminalSession> {
-        lock(&self.open).values().map(|t| t.summary()).collect()
+        let open = lock(&self.open);
+        let ended = lock(&self.ended);
+        let mut all: Vec<TerminalSession> = open
+            .values()
+            .filter(|t| !t.closing())
+            .map(|t| t.summary())
+            .chain(ended.values().filter(|e| !open.contains_key(&e.id)).map(|e| e.summary()))
+            .collect();
+        all.sort_by_key(|t| t.id);
+        all
     }
 
     /// Opens a terminal, for `by` (named in the log).
@@ -774,7 +994,7 @@ impl Terminals {
         if open.len() >= MAX_TERMINALS {
             return Err(ApiError::Conflict(format!("At most {MAX_TERMINALS} terminals are open at once: close one first.")));
         }
-        let number = (1..=MAX_TERMINALS).find(|n| !open.values().any(|t| t.number == *n)).unwrap_or(open.len() + 1);
+        let number = free_number(&open, &lock(&self.ended));
         let (master, child) = spawn(&self.shell, 80, 24).map_err(|e| {
             tracing::error!("Could not start a terminal's shell ({}): {e}", self.shell.program.display());
             ApiError::Internal
@@ -797,6 +1017,8 @@ impl Terminals {
             started: Instant::now(),
             home: std::fs::canonicalize(&self.shell.home).unwrap_or_else(|_| self.shell.home.clone()),
             used: AtomicI64::new(now()),
+            closing: AtomicBool::new(false),
+            saved: Mutex::new(None),
         });
         open.insert(terminal.id, Arc::clone(&terminal));
         drop(open);
@@ -806,20 +1028,212 @@ impl Terminals {
         tokio::spawn(supervise(Arc::clone(self), Arc::clone(&terminal), child));
         Ok(terminal)
     }
+
+    /// Its shell ended: the terminal is kept as it last was, ended, and written to disk, unless an admin closed it
+    /// (then it is gone, files and all); the oldest ended beyond `MAX_ENDED` go. Answers whether it is kept.
+    fn retire(&self, terminal: &Terminal) -> bool {
+        let (kept, dropped) = {
+            let mut open = lock(&self.open);
+            let mut ended = lock(&self.ended);
+            open.remove(&terminal.id);
+            // (Whether an admin closed it is read with the list held, as closing sets it: one or the other is first.)
+            let kept = (!terminal.closing()).then(|| Arc::new(Ended::of(terminal, now())));
+            if let Some(kept) = &kept {
+                ended.insert(kept.id, Arc::clone(kept));
+            }
+            (kept, trim(&mut ended))
+        };
+        match &kept {
+            Some(kept) => self.write_ended(kept),
+            None => self.unsave(terminal.id),
+        }
+        for id in dropped {
+            self.unsave(id);
+        }
+        kept.is_some()
+    }
+
+    /// Closes the terminal `id` for good: an open one is hung up, and gone once its shell ends; an ended one is gone
+    /// now, files and all. Answers its name, and whether it was open; none if there is no such terminal.
+    fn close(&self, id: Id) -> Option<(String, bool)> {
+        let open = lock(&self.open);
+        if let Some(terminal) = open.get(&id).filter(|t| !t.closing()).map(Arc::clone) {
+            terminal.closing.store(true, Ordering::Relaxed);
+            drop(open);
+            terminal.hang_up();
+            self.changed();
+            return Some((terminal.name(), true));
+        }
+        let gone = lock(&self.ended).remove(&id);
+        drop(open);
+        let gone = gone?;
+        self.unsave(id);
+        self.changed();
+        Some((gone.name(), false))
+    }
+
+    /// Keeps the terminals on disk in `folder` from now on, and takes those found there as ended: their shells ended
+    /// with the server that wrote them (an open one then, when it last wrote it at the latest).
+    pub fn keep_in(&self, folder: PathBuf) {
+        if self.folder.set(folder.clone()).is_err() {
+            return;
+        }
+        if let Err(e) = private_folder(&folder) {
+            tracing::error!("Could not make the terminals' folder {}: {e}", folder.display());
+        }
+        let found = {
+            let _disk = lock(&self.disk);
+            read_terminals(&folder)
+        };
+        let dropped = {
+            let open = lock(&self.open);
+            let mut ended = lock(&self.ended);
+            for (saved, mut bytes) in found {
+                if open.contains_key(&saved.id) || ended.contains_key(&saved.id) {
+                    continue;
+                }
+                let taken = |n: usize| open.values().any(|t| t.number == n) || ended.values().any(|e| e.number == n);
+                let number = if saved.number > 0 && !taken(saved.number) { saved.number } else { free_number(&open, &ended) };
+                bytes.drain(..bytes.len().saturating_sub(SCROLLBACK));
+                self.next.fetch_max(saved.id + 1, Ordering::Relaxed);
+                let terminal = Ended {
+                    id: saved.id,
+                    number,
+                    bytes,
+                    ended_at: saved.ended_at.unwrap_or(saved.saved_at),
+                    used: saved.used,
+                    // (Renumbered: written again with its new name.)
+                    saved: AtomicBool::new(number == saved.number),
+                };
+                ended.insert(saved.id, Arc::new(terminal));
+            }
+            trim(&mut ended)
+        };
+        for id in dropped {
+            self.unsave(id);
+        }
+        let kept = lock(&self.ended).len();
+        if kept > 0 {
+            tracing::info!("{kept} ended terminals kept from before, read only until an admin deletes them.");
+        }
+        self.save();
+    }
+
+    /// Writes to disk each terminal not written as it is now: those open that printed or were used since they last
+    /// were, and those ended not yet written.
+    pub fn save(&self) {
+        if self.folder.get().is_none() {
+            return;
+        }
+        let open: Vec<Arc<Terminal>> = lock(&self.open).values().filter(|t| !t.closing()).cloned().collect();
+        for terminal in open {
+            let used = terminal.used.load(Ordering::Relaxed);
+            let (now_at, bytes) = {
+                let screen = lock(&terminal.screen);
+                let at = (screen.line.printed, used);
+                if *lock(&terminal.saved) == Some(at) {
+                    continue;
+                }
+                (at, screen.scrollback.contents())
+            };
+            let saved = Saved { id: terminal.id, number: terminal.number, ended_at: None, saved_at: now(), used };
+            if self.write(&saved, &bytes) {
+                *lock(&terminal.saved) = Some(now_at);
+            }
+        }
+        let ended: Vec<Arc<Ended>> = lock(&self.ended).values().filter(|e| !e.saved.load(Ordering::Relaxed)).cloned().collect();
+        for terminal in ended {
+            self.write_ended(&terminal);
+        }
+    }
+
+    fn write_ended(&self, terminal: &Ended) {
+        if self.write(&terminal.on_disk(), &terminal.bytes) {
+            terminal.saved.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Writes a terminal to disk, unless it is no longer kept (closed or deleted meanwhile: never written back).
+    /// Answers whether it was written.
+    fn write(&self, saved: &Saved, bytes: &[u8]) -> bool {
+        let Some(folder) = self.folder.get() else { return false };
+        let _disk = lock(&self.disk);
+        if self.find(saved.id).is_none() {
+            return false;
+        }
+        match write_terminal(folder, saved, bytes) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::error!("Could not keep Terminal {} on disk (terminal {}): {e}", saved.number, saved.id);
+                false
+            }
+        }
+    }
+
+    /// Removes a terminal's files, if it has any.
+    fn unsave(&self, id: Id) {
+        let Some(folder) = self.folder.get() else { return };
+        let _disk = lock(&self.disk);
+        let (about, scrollback) = files(folder, id);
+        // (What is known of it first: a scrollback alone is no terminal.)
+        for path in [about, scrollback] {
+            if let Err(e) = std::fs::remove_file(&path)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                tracing::error!("Could not remove {}: {e}", path.display());
+            }
+        }
+    }
+}
+
+/// Writes the server's terminals to disk as it stops, so that the next start keeps them, ended (see `Terminals::save`).
+pub fn save() {
+    let terminals = shared();
+    if terminals.enabled {
+        terminals.save();
+    }
 }
 
 /// Why the agent's terminal cannot be found.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Unpicked {
-    /// No terminal is open.
-    NoneOpen,
-    /// None is called that: the names of those open.
+    /// No terminal is kept: none is open, none ended and kept.
+    NoneKept,
+    /// None is called that: the names of those kept (an ended one's says so).
     NoSuch(Vec<String>),
+}
+
+/// The terminal the agent reads: its id, its name, and when it ended, if it did.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Picked {
+    pub id: Id,
+    pub name: String,
+    pub ended_at: Option<i64>,
+}
+
+/// A terminal as the agent picks it.
+struct Row {
+    id: Id,
+    number: usize,
+    used: i64,
+    ended_at: Option<i64>,
+}
+
+impl Row {
+    fn name(&self) -> String {
+        format!("Terminal {}", self.number)
+    }
+
+    /// Its name, saying whether it ended.
+    fn shown(&self) -> String {
+        if self.ended_at.is_some() { format!("{} (ended)", self.name()) } else { self.name() }
+    }
 }
 
 /// A read-only snapshot of a terminal's last lines, for the agent: the terminal's name, its text (see `plain_lines`),
 /// how many lines it holds, whether older text was left out to keep it within `READ_TEXT_MAX`, whether a full-screen
-/// program (an editor, a pager, `top`) is open in it now (its screen is not in the text), and when it was taken.
+/// program (an editor, a pager, `top`) is open in it now, or was when it ended (its screen is not in the text), when it
+/// was taken, and when the terminal ended, if it did.
 #[derive(Debug)]
 pub struct Snapshot {
     pub name: String,
@@ -828,6 +1242,7 @@ pub struct Snapshot {
     pub cut: bool,
     pub full_screen: bool,
     pub at: i64,
+    pub ended_at: Option<i64>,
 }
 
 impl Terminals {
@@ -836,33 +1251,59 @@ impl Terminals {
         self.enabled
     }
 
-    /// The open terminal the agent names (`named`): by its id, its name (`Terminal 2`, in any case) or its number
-    /// (`2`); naming none, the one the admin used last. Answers its id and name.
-    pub fn pick(&self, named: Option<&str>) -> Result<(Id, String), Unpicked> {
+    /// Every terminal kept, open or ended, in the order they opened, as the agent picks them.
+    fn rows(&self) -> Vec<Row> {
         let open = lock(&self.open);
-        let live: Vec<&Arc<Terminal>> = open.values().filter(|t| !t.ended()).collect();
-        if live.is_empty() {
-            return Err(Unpicked::NoneOpen);
+        let ended = lock(&self.ended);
+        let mut rows: Vec<Row> = open
+            .values()
+            .filter(|t| !t.closing())
+            .map(|t| Row { id: t.id, number: t.number, used: t.used.load(Ordering::Relaxed), ended_at: None })
+            .chain(ended.values().filter(|e| !open.contains_key(&e.id)).map(|e| Row {
+                id: e.id,
+                number: e.number,
+                used: e.used,
+                ended_at: Some(e.ended_at),
+            }))
+            .collect();
+        rows.sort_by_key(|r| r.id);
+        rows
+    }
+
+    /// The terminal the agent names (`named`), open or ended: by its id, its name (`Terminal 2`, in any case, maybe
+    /// followed by `(ended)` as the agent was told it) or its number (`2`); naming none, the one the admin used last.
+    pub fn pick(&self, named: Option<&str>) -> Result<Picked, Unpicked> {
+        let rows = self.rows();
+        if rows.is_empty() {
+            return Err(Unpicked::NoneKept);
         }
         let named = named.map(str::trim).filter(|n| !n.is_empty());
         let found = match named {
-            None => live.iter().max_by_key(|t| (t.used.load(Ordering::Relaxed), t.id)).copied(),
+            None => rows.iter().max_by_key(|r| (r.used, r.id)),
             Some(named) => {
+                let named = named.strip_suffix("(ended)").map_or(named, str::trim_end);
                 let number = named.parse::<i64>().ok();
-                live.iter()
-                    .find(|t| Some(t.id) == number)
-                    .or_else(|| live.iter().find(|t| t.name().eq_ignore_ascii_case(named)))
-                    .or_else(|| live.iter().find(|t| number.is_some_and(|n| usize::try_from(n).ok() == Some(t.number))))
-                    .copied()
+                rows.iter()
+                    .find(|r| Some(r.id) == number)
+                    .or_else(|| rows.iter().find(|r| r.name().eq_ignore_ascii_case(named)))
+                    .or_else(|| rows.iter().find(|r| number.is_some_and(|n| usize::try_from(n).ok() == Some(r.number))))
             }
         };
-        found.map(|t| (t.id, t.name())).ok_or_else(|| Unpicked::NoSuch(live.iter().map(|t| t.name()).collect()))
+        found
+            .map(|r| Picked { id: r.id, name: r.name(), ended_at: r.ended_at })
+            .ok_or_else(|| Unpicked::NoSuch(rows.iter().map(Row::shown).collect()))
     }
 
-    /// The last `lines` lines of the terminal `id` as they are now, as plain text: none if it is no longer open.
+    /// The last `lines` lines of the terminal `id` as they are now (an ended one's, as it ended), as plain text: none
+    /// if it is no longer kept.
     pub fn snapshot(&self, id: Id, lines: usize) -> Option<Snapshot> {
-        let terminal = self.get(id).ok().filter(|t| !t.ended())?;
-        let bytes = lock(&terminal.screen).scrollback.contents();
+        let (name, bytes, ended_at) = match self.find(id)? {
+            Kept::Open(terminal) => {
+                let bytes = lock(&terminal.screen).scrollback.contents();
+                (terminal.name(), bytes, terminal.ended().then(now))
+            }
+            Kept::Ended(terminal) => (terminal.name(), terminal.bytes.clone(), Some(terminal.ended_at)),
+        };
         let (mut all, full_screen) = plain_lines(&bytes);
         all.drain(..all.len().saturating_sub(lines.clamp(1, READ_MAX)));
         // Within its size: the end, from a line on (or the end of one line, if one alone is longer).
@@ -876,7 +1317,7 @@ impl Terminals {
             *line = line.chars().skip(line.chars().count() - READ_TEXT_MAX).collect();
             cut = true;
         }
-        Some(Snapshot { name: terminal.name(), lines: all.len(), text: all.join("\n"), cut, full_screen, at: now() })
+        Some(Snapshot { name, lines: all.len(), text: all.join("\n"), cut, full_screen, at: now(), ended_at })
     }
 }
 
@@ -1098,17 +1539,25 @@ impl Terminals {
         terminal.id
     }
 
-    /// Closes a terminal, and waits until it is forgotten.
+    /// Closes a terminal for good (as an admin does), and waits until it is gone.
     pub(crate) async fn close_for_tests(&self, id: Id) {
-        let Ok(terminal) = self.get(id) else { return };
-        terminal.hang_up();
-        while self.get(id).is_ok() {
+        self.close(id);
+        while self.find(id).is_some() || lock(&self.open).contains_key(&id) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Waits until the terminal `id` ended and is kept.
+    pub(crate) async fn ended_for_tests(&self, id: Id) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !matches!(self.find(id), Some(Kept::Ended(_))) {
+            assert!(Instant::now() < deadline, "timed out waiting for terminal {id} to end");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 }
 
-/// Waits for a terminal's shell to exit, then ends the terminal and forgets it.
+/// Waits for a terminal's shell to exit, then ends the terminal: kept, read only, unless an admin closed it.
 async fn supervise(terminals: Arc<Terminals>, terminal: Arc<Terminal>, mut child: tokio::process::Child) {
     let mut reader = tokio::spawn(read_output(Arc::clone(&terminal)));
     let status = child.wait().await;
@@ -1117,17 +1566,35 @@ async fn supervise(terminals: Arc<Terminals>, terminal: Arc<Terminal>, mut child
         reader.abort();
     }
     terminal.end();
-    lock(&terminals.open).remove(&terminal.id);
+    let retiring = (Arc::clone(&terminals), Arc::clone(&terminal));
+    let kept = tokio::task::spawn_blocking(move || retiring.0.retire(&retiring.1)).await.unwrap_or(false);
     terminals.changed();
+    let kept = if kept { ", kept until an admin deletes it" } else { "" };
     match status {
-        Ok(status) => tracing::info!("{} ended (terminal {}, {status}).", terminal.name(), terminal.id),
-        Err(e) => tracing::warn!("{} ended (terminal {}): {e}", terminal.name(), terminal.id),
+        Ok(status) => tracing::info!("{} ended (terminal {}, {status}){kept}.", terminal.name(), terminal.id),
+        Err(e) => tracing::warn!("{} ended (terminal {}): {e}{kept}.", terminal.name(), terminal.id),
     }
 }
 
-/// Tells the admin, live, each time the terminals change, so all their devices show the same ones (when they are on).
+/// Keeps the terminals on disk (those from before the start come back ended), writes those open that printed every
+/// minute, and tells the admin, live, each time the terminals change, so all their devices show the same ones (when
+/// they are on).
 pub fn start(state: &AppState) {
-    forward(shared(), state.clone());
+    let terminals = shared();
+    if terminals.enabled {
+        terminals.keep_in(state.layout.terminals());
+        let saving = Arc::clone(&terminals);
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(SAVE_EVERY);
+            every.tick().await;
+            loop {
+                every.tick().await;
+                let terminals = Arc::clone(&saving);
+                let _ = tokio::task::spawn_blocking(move || terminals.save()).await;
+            }
+        });
+    }
+    forward(terminals, state.clone());
 }
 
 /// Tells the admins each change of `terminals`, as `Event::TerminalsChanged` (several close together, once).
@@ -1172,7 +1639,7 @@ fn admin_only(access: &Access) -> ApiResult<()> {
     access.require(Act::UseTerminal)
 }
 
-/// `GET /api/terminal/sessions`: the terminals open.
+/// `GET /api/terminal/sessions`: the terminals, open or ended.
 async fn list(Extension(terminals): Extension<Arc<Terminals>>, access: Access) -> ApiResult<Json<Vec<TerminalSession>>> {
     admin_only(&access)?;
     Ok(Json(terminals.list()))
@@ -1189,13 +1656,15 @@ async fn create(
     Ok((StatusCode::CREATED, Json(terminal.summary())))
 }
 
-/// `DELETE /api/terminal/sessions/{id}`: closes a terminal.
+/// `DELETE /api/terminal/sessions/{id}`: closes a terminal, or deletes an ended one: gone for the admins and the agent.
 async fn close(Extension(terminals): Extension<Arc<Terminals>>, access: Access, Path(id): Path<Id>) -> ApiResult<StatusCode> {
     admin_only(&access)?;
     let me = &access.me;
-    let terminal = terminals.get(id)?;
-    tracing::info!("{} closed by @{} (terminal {id}).", terminal.name(), me.username);
-    terminal.hang_up();
+    match terminals.close(id) {
+        Some((name, true)) => tracing::info!("{name} closed by @{} (terminal {id}).", me.username),
+        Some((name, false)) => tracing::info!("{name}, ended, deleted by @{} (terminal {id}).", me.username),
+        None => return Err(ApiError::NotFound("This terminal is no longer there.".into())),
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1253,17 +1722,23 @@ async fn attach(
     if !from_polybius(&headers, &state.public_origin) {
         return ApiError::Forbidden("This request did not come from Polybius itself.".into()).into_response();
     }
-    let terminal = match terminals.get(id) {
-        Ok(terminal) => terminal,
-        Err(gone) => return gone.into_response(),
+    let kept = match terminals.find(id) {
+        Some(kept) => kept,
+        None => return ApiError::NotFound("This terminal is no longer there.".into()).into_response(),
     };
     let upgrade = match upgrade {
         Ok(upgrade) => upgrade,
         Err(refused) => return refused.into_response(),
     };
-    let session = crate::auth::session_hash(&headers).unwrap_or_default();
-    terminal.touch();
-    upgrade.on_upgrade(move |socket| view(socket, terminal, state.db, session))
+    match kept {
+        Kept::Open(terminal) => {
+            let session = crate::auth::session_hash(&headers).unwrap_or_default();
+            terminal.touch();
+            upgrade.on_upgrade(move |socket| view(socket, terminal, state.db, session))
+        }
+        // (Read, not used: the terminal the agent reads by default stays the one last worked in.)
+        Kept::Ended(terminal) => upgrade.on_upgrade(move |socket| show_ended(socket, terminal.bytes.clone())),
+    }
 }
 
 /// Whether the session (by its token's hash) is still open, and its person still an admin.
@@ -1289,16 +1764,23 @@ struct Size {
 
 const ENDED_NOTICE: &str = r#"{"ended":true}"#;
 
-/// Shows a terminal to one viewer: what it kept, then what it prints, and takes what the viewer types.
-async fn view(socket: WebSocket, terminal: Arc<Terminal>, db: Db, session: String) {
-    let (mut outgoing, mut incoming) = socket.split();
-    let (replay, ended, mut output) = terminal.watch();
-    if !replay.is_empty() && outgoing.send(WsMessage::Binary(replay.into())).await.is_err() {
+/// Shows an ended terminal to one viewer: what it printed last (`replay`), then that it ended.
+async fn show_ended(mut socket: WebSocket, replay: Vec<u8>) {
+    if !replay.is_empty() && socket.send(WsMessage::Binary(replay.into())).await.is_err() {
         return;
     }
+    let _ = socket.send(WsMessage::Text(ENDED_NOTICE.into())).await;
+    let _ = socket.close().await;
+}
+
+/// Shows a terminal to one viewer: what it kept, then what it prints, and takes what the viewer types.
+async fn view(socket: WebSocket, terminal: Arc<Terminal>, db: Db, session: String) {
+    let (replay, ended, mut output) = terminal.watch();
     if ended {
-        let _ = outgoing.send(WsMessage::Text(ENDED_NOTICE.into())).await;
-        let _ = outgoing.close().await;
+        return show_ended(socket, replay).await;
+    }
+    let (mut outgoing, mut incoming) = socket.split();
+    if !replay.is_empty() && outgoing.send(WsMessage::Binary(replay.into())).await.is_err() {
         return;
     }
     let mut check = tokio::time::interval(CHECK_EVERY);
@@ -1389,23 +1871,37 @@ mod tests {
                 Output::Ended => panic!("the terminal ended"),
             }
         }
-        // A shell that exits ends its terminal, and it is forgotten.
+        // A shell that exits ends its terminal, which is kept, ended, read only: listed so, never ready.
         terminal.run("exit").await.unwrap();
         until("the end", || terminal.ended()).await;
-        until("the terminal forgotten", || terminals.get(terminal.id).is_err()).await;
+        terminals.ended_for_tests(terminal.id).await;
         assert!(matches!(output.recv().await, Ok(Output::Ended | Output::Bytes(_))));
-        assert_eq!(terminals.list().iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Terminal 2"]);
-        // Closing one hangs it up; the next takes the first name free.
+        assert!(matches!(terminals.get(terminal.id), Err(ApiError::Conflict(_))));
+        let listed = terminals.list();
+        let shown: Vec<_> = listed.iter().map(|t| (t.name.as_str(), t.ended, t.ready)).collect();
+        assert_eq!(shown, [("Terminal 1", true, false), ("Terminal 2", false, listed[1].ready)]);
+        assert!(listed[0].ended_at.is_some() && listed[1].ended_at.is_none());
+        // Shown to a viewer as it last was, then said ended.
+        let (replay, ended, _) = terminal.watch();
+        assert!(String::from_utf8_lossy(&replay).contains("typed-42") && ended);
+        // A terminal hung up (its shell ended otherwise) is kept too; the next takes the first name no kept one has.
         let second = terminals.get(terminal.id + 1).unwrap();
         second.hang_up();
-        until("the hang-up", || second.ended()).await;
+        terminals.ended_for_tests(second.id).await;
         let mut many: Vec<_> = (0..MAX_TERMINALS).map(|_| terminals.open("ada").unwrap()).collect();
-        assert_eq!(many[0].name(), "Terminal 1");
+        assert_eq!(many[0].name(), "Terminal 3");
+        // Ended ones count apart from the open ones.
         assert!(matches!(terminals.open("ada"), Err(ApiError::Conflict(_))));
         for terminal in many.drain(..) {
-            terminal.hang_up();
-            until("every hang-up", || terminal.ended()).await;
+            terminals.close_for_tests(terminal.id).await;
         }
+        // Deleted, an ended one is gone, and its name free again.
+        assert_eq!(terminals.close(terminal.id), Some(("Terminal 1".to_owned(), false)));
+        assert!(terminals.find(terminal.id).is_none() && terminals.close(terminal.id).is_none());
+        let again = terminals.open("ada").unwrap();
+        assert_eq!(again.name(), "Terminal 1");
+        terminals.close_for_tests(again.id).await;
+        assert_eq!(terminals.list().iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Terminal 2"]);
     }
 
     #[tokio::test]
@@ -1660,17 +2156,17 @@ mod tests {
     #[tokio::test]
     async fn the_agent_picks_a_terminal_and_reads_its_end() {
         let terminals = Terminals::for_tests(true);
-        assert_eq!(terminals.pick(None), Err(Unpicked::NoneOpen));
+        assert_eq!(terminals.pick(None), Err(Unpicked::NoneKept));
         let first = terminals.open_running("printf '\\033[1mone-%s\\033[0m\\n' $((0 + 1))", "one-1").await;
         let second = terminals.open_running("i=0; while [ $i -lt 30 ]; do i=$((i + 1)); echo line-$i; done", "line-30").await;
         // Naming none: the one used last. By name (any case), number or id.
-        assert_eq!(terminals.pick(None), Ok((second, "Terminal 2".to_owned())));
+        assert_eq!(terminals.pick(None), Ok(Picked { id: second, name: "Terminal 2".to_owned(), ended_at: None }));
         tokio::time::sleep(Duration::from_millis(5)).await;
         terminals.get(first).unwrap().type_in(b"echo again-$((1 + 1))\r".to_vec());
-        assert_eq!(terminals.pick(None).unwrap().0, first);
-        assert_eq!(terminals.pick(Some("terminal 2")).unwrap().0, second);
-        assert_eq!(terminals.pick(Some("2")).unwrap().0, second);
-        assert_eq!(terminals.pick(Some(&first.to_string())).unwrap().0, first);
+        assert_eq!(terminals.pick(None).unwrap().id, first);
+        assert_eq!(terminals.pick(Some("terminal 2")).unwrap().id, second);
+        assert_eq!(terminals.pick(Some("2")).unwrap().id, second);
+        assert_eq!(terminals.pick(Some(&first.to_string())).unwrap().id, first);
         assert_eq!(
             terminals.pick(Some("Terminal 7")),
             Err(Unpicked::NoSuch(vec!["Terminal 1".to_owned(), "Terminal 2".to_owned()]))
@@ -1688,15 +2184,178 @@ mod tests {
         assert_eq!(snapshot.name, "Terminal 1");
         assert!(snapshot.text.lines().any(|l| l == "one-1"), "{:?}", snapshot.text);
         assert!(!snapshot.text.contains(['\x1b', '\r']) && !snapshot.cut && !snapshot.full_screen);
+        assert_eq!(snapshot.ended_at, None);
         let end = terminals.snapshot(second, 3).unwrap();
         assert_eq!(end.lines, 3);
         assert!(end.text.contains("line-30") && !end.text.contains("line-27"), "{:?}", end.text);
         // Closed, there is nothing to read.
         terminals.close_for_tests(first).await;
         assert!(terminals.snapshot(first, 10).is_none());
-        assert_eq!(terminals.pick(None).unwrap().0, second);
+        assert_eq!(terminals.pick(None).unwrap().id, second);
         terminals.close_for_tests(second).await;
-        assert_eq!(terminals.pick(Some("2")), Err(Unpicked::NoneOpen));
+        assert_eq!(terminals.pick(Some("2")), Err(Unpicked::NoneKept));
+    }
+
+    #[tokio::test]
+    async fn the_agent_reads_an_ended_terminal_and_picks_the_last_used_open_or_ended() {
+        let terminals = Terminals::for_tests(true);
+        let open = terminals.open_running("echo open-$((1 + 1))", "open-2").await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        // Used last, then its shell exits: kept, and still the one read when none is named.
+        let gone = terminals.open_running("echo gone-$((2 + 2)); exit", "gone-4").await;
+        terminals.ended_for_tests(gone).await;
+        let picked = terminals.pick(None).unwrap();
+        assert_eq!((picked.id, picked.name.as_str()), (gone, "Terminal 2"));
+        let ended_at = picked.ended_at.unwrap();
+        // Named, as it was told (with "(ended)"), or not.
+        assert_eq!(terminals.pick(Some("Terminal 2 (ended)")).unwrap().id, gone);
+        assert_eq!(terminals.pick(Some("terminal 2")).unwrap().id, gone);
+        assert_eq!(
+            terminals.pick(Some("Terminal 9")),
+            Err(Unpicked::NoSuch(vec!["Terminal 1".to_owned(), "Terminal 2 (ended)".to_owned()]))
+        );
+        // Read as an open one is, saying when it ended.
+        let snapshot = terminals.snapshot(gone, 200).unwrap();
+        assert!(snapshot.text.lines().any(|l| l == "gone-4"), "{:?}", snapshot.text);
+        assert_eq!((snapshot.name.as_str(), snapshot.ended_at), ("Terminal 2", Some(ended_at)));
+        // Used since, the open one is read again by default.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        terminals.get(open).unwrap().type_in(b"echo back\r".to_vec());
+        assert_eq!(terminals.pick(None).unwrap().id, open);
+        // Deleted, it is gone for the agent too.
+        terminals.close_for_tests(gone).await;
+        assert!(terminals.snapshot(gone, 10).is_none());
+        assert!(matches!(terminals.pick(Some("Terminal 2")), Err(Unpicked::NoSuch(_))));
+        terminals.close_for_tests(open).await;
+    }
+
+    /// An ended terminal, as kept: number `n`, ended at `at`.
+    fn ended_terminal(id: Id, n: usize, at: i64) -> Arc<Ended> {
+        Arc::new(Ended {
+            id,
+            number: n,
+            bytes: format!("output of {n}\r\n").into_bytes(),
+            ended_at: at,
+            used: at,
+            saved: AtomicBool::new(false),
+        })
+    }
+
+    #[test]
+    fn at_most_so_many_ended_terminals_are_kept_the_oldest_ended_going_first() {
+        let mut ended = BTreeMap::new();
+        // (Ended in another order than they opened.)
+        for n in 1..=MAX_ENDED + 3 {
+            let id = Id::try_from(n).unwrap();
+            ended.insert(id, ended_terminal(id, n, if n == 1 { 10_000 } else { 100 + id }));
+            let dropped = trim(&mut ended);
+            assert!(ended.len() <= MAX_ENDED);
+            if n <= MAX_ENDED {
+                assert!(dropped.is_empty());
+            }
+        }
+        // Opened first, but ended last: kept. The three that ended first went.
+        assert_eq!(ended.len(), MAX_ENDED);
+        assert!(ended.contains_key(&1) && !ended.contains_key(&2) && !ended.contains_key(&4) && ended.contains_key(&5));
+    }
+
+    /// A folder of its own for a test.
+    fn folder(name: &str) -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("polybius-terminals-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        folder
+    }
+
+    fn mode(path: &FsPath) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[tokio::test]
+    async fn terminals_are_kept_on_disk_and_come_back_ended_after_a_restart() {
+        let kept = folder("restart");
+        let terminals = Terminals::for_tests(true);
+        terminals.keep_in(kept.clone());
+        let open = terminals.open_running("echo still-$((3 + 4))", "still-7").await;
+        // (Its prompt printed too.)
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Its shell exits: written at once, ended, the server user's alone.
+        let gone = terminals.open_running("echo bye-$((4 + 4)); exit", "bye-8").await;
+        terminals.ended_for_tests(gone).await;
+        let (about, scrollback) = files(&kept, gone);
+        assert!(String::from_utf8_lossy(&std::fs::read(&scrollback).unwrap()).contains("bye-8"));
+        let saved: Saved = serde_json::from_slice(&std::fs::read(&about).unwrap()).unwrap();
+        assert_eq!((saved.id, saved.number), (gone, 2));
+        assert!(saved.ended_at.is_some());
+        assert_eq!((mode(&kept), mode(&about), mode(&scrollback)), (0o700, 0o600, 0o600));
+        // The open one is written as the server stops (and only if it changed since).
+        assert!(!files(&kept, open).0.exists());
+        terminals.save();
+        let saved: Saved = serde_json::from_slice(&std::fs::read(files(&kept, open).0).unwrap()).unwrap();
+        assert_eq!((saved.number, saved.ended_at), (1, None));
+        let written = std::fs::metadata(files(&kept, open).1).unwrap().modified().unwrap();
+        terminals.save();
+        assert_eq!(std::fs::metadata(files(&kept, open).1).unwrap().modified().unwrap(), written);
+
+        // The server restarts (its shells end with it): what was written there comes back, ended, as it was.
+        let after = folder("restart-after");
+        std::fs::create_dir_all(&after).unwrap();
+        for entry in std::fs::read_dir(&kept).unwrap().flatten() {
+            std::fs::copy(entry.path(), after.join(entry.file_name())).unwrap();
+        }
+        std::fs::write(after.join("77.json.part"), b"{").unwrap();
+        std::fs::write(after.join("78.bytes"), b"a scrollback alone").unwrap();
+        let restarted = Terminals::for_tests(true);
+        restarted.keep_in(after.clone());
+        let listed = restarted.list();
+        let shown: Vec<_> = listed.iter().map(|t| (t.id, t.name.as_str(), t.ended, t.ready)).collect();
+        assert_eq!(shown, [(open, "Terminal 1", true, false), (gone, "Terminal 2", true, false)]);
+        assert_eq!(listed[0].ended_at, Some(saved.saved_at));
+        assert!(!after.join("77.json.part").exists() && !after.join("78.bytes").exists());
+        // Readable as before, by the agent too; the one used last is the one it reads by default.
+        assert!(restarted.snapshot(open, 50).unwrap().text.lines().any(|l| l == "still-7"));
+        assert!(restarted.snapshot(gone, 50).unwrap().text.lines().any(|l| l == "bye-8"));
+        assert_eq!(restarted.pick(None).unwrap().id, gone);
+        // A new one takes a new id and a name none kept has.
+        let new = restarted.open("ada").unwrap();
+        assert!(new.id > gone && new.name() == "Terminal 3");
+        restarted.close_for_tests(new.id).await;
+        // Deleted, its files go too.
+        assert_eq!(restarted.close(open), Some(("Terminal 1".to_owned(), false)));
+        assert!(!files(&after, open).0.exists() && !files(&after, open).1.exists());
+        assert!(files(&after, gone).0.exists());
+
+        terminals.close_for_tests(open).await;
+        terminals.close_for_tests(gone).await;
+        assert!(std::fs::read_dir(&kept).unwrap().next().is_none(), "every file of a deleted terminal goes");
+        let _ = std::fs::remove_dir_all(&kept);
+        let _ = std::fs::remove_dir_all(&after);
+    }
+
+    #[test]
+    fn a_restart_keeps_at_most_so_many_ended_terminals() {
+        let kept = folder("cap");
+        let before = Terminals::for_tests(true);
+        before.keep_in(kept.clone());
+        let count = MAX_ENDED + 2;
+        {
+            let mut ended = lock(&before.ended);
+            for n in 1..=count {
+                let id = Id::try_from(n).unwrap();
+                ended.insert(id, ended_terminal(id, n, 1_000 + id));
+            }
+        }
+        before.save();
+        assert_eq!(std::fs::read_dir(&kept).unwrap().count(), count * 2);
+        let after = Terminals::for_tests(true);
+        after.keep_in(kept.clone());
+        let names: Vec<String> = after.list().into_iter().map(|t| t.name).collect();
+        assert_eq!(names.len(), MAX_ENDED);
+        assert_eq!((names[0].as_str(), names[MAX_ENDED - 1].as_str()), ("Terminal 3", "Terminal 18"));
+        // The two that ended first went, files and all.
+        assert_eq!(std::fs::read_dir(&kept).unwrap().count(), MAX_ENDED * 2);
+        assert!(!files(&kept, 1).0.exists() && !files(&kept, 2).1.exists() && files(&kept, 3).0.exists());
+        let _ = std::fs::remove_dir_all(&kept);
     }
 
     #[test]
@@ -1768,8 +2427,54 @@ mod tests {
         until("told it opened", || count(&mut heard.drain()) >= 1).await;
         terminal.hang_up();
         until("told it ended", || count(&mut heard.drain()) >= 2).await;
-        until("the terminal forgotten", || terminals.get(terminal.id).is_err()).await;
+        until("the terminal ended", || terminals.get(terminal.id).is_err()).await;
+        // And as an ended one is deleted.
+        assert!(terminals.close(terminal.id).is_some());
+        until("told it was deleted", || count(&mut heard.drain()) >= 3).await;
         let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[tokio::test]
+    async fn an_ended_terminal_is_listed_shown_and_deleted_over_the_routes() {
+        let (state, data) = workspace("ended-routes").await;
+        let on = Terminals::for_tests(true);
+        let id = on.open_running("echo kept-$((5 + 5)); exit", "kept-10").await;
+        on.ended_for_tests(id).await;
+        let app_on = app(&state, &on);
+        // Listed, ended, never ready.
+        let (status, body) = call(&app_on, "GET", "/api/terminal/sessions", Some("ada"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let listed: Vec<TerminalSession> = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            listed.iter().map(|t| (t.id, t.name.as_str(), t.ended, t.ready)).collect::<Vec<_>>(),
+            [(id, "Terminal 1", true, false)]
+        );
+        assert!(listed[0].ended_at.is_some());
+        // Nothing runs in it.
+        let run = format!("/api/terminal/sessions/{id}/run");
+        let command = Some(r#"{"command":"echo no"}"#);
+        assert_eq!(call(&app_on, "POST", &run, Some("ada"), command).await.0, StatusCode::CONFLICT);
+        // Shown live as it last was, then said ended, to the admin alone.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(axum::serve(listener, app(&state, &on)).into_future());
+        let ws = format!("/api/terminal/sessions/{id}/ws");
+        let own = format!("http://{address}");
+        assert!(handshake(address, &ws, "bo", &own).await.0.starts_with("HTTP/1.1 403"));
+        let (head, mut stream) = handshake(address, &ws, "ada", &own).await;
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        let shown = read_frames(&mut stream, ENDED_NOTICE).await;
+        assert!(shown.contains("kept-10"), "{shown}");
+        // Deleted by the admin alone: gone for everyone.
+        let close = format!("/api/terminal/sessions/{id}");
+        assert_eq!(call(&app_on, "DELETE", &close, Some("bo"), None).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app_on, "DELETE", &close, Some("ada"), None).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(call(&app_on, "GET", "/api/terminal/sessions", Some("ada"), None).await.1, "[]");
+        assert_eq!(call(&app_on, "DELETE", &close, Some("ada"), None).await.0, StatusCode::NOT_FOUND);
+        assert!(handshake(address, &ws, "ada", &own).await.0.starts_with("HTTP/1.1 404"));
+        server.abort();
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     /// The terminal's routes as the server has them: under `/api`, behind the same-origin check.

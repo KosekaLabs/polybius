@@ -27,8 +27,8 @@
 //!   agent's work to end.
 //! - It reads one of the server's terminals (`terminal`, see `terminal_read`) only by asking, each time: a card names the
 //!   terminal and how many of its last lines, with the agent's reason, for an admin alone to decide (whoever asked the
-//!   agent's work), and only an approval gives it one read-only snapshot of them. Terminals off, or none open, it is not
-//!   even asked.
+//!   agent's work), and only an approval gives it one read-only snapshot of them (an ended terminal's too, as it last
+//!   was, until an admin deletes it). Terminals off, or none kept, it is not even asked.
 //! - It reads the server beyond its container (`server_list`, `server_read`, `server_run`, see `server_read`) only if
 //!   an admin lets it, and only for an admin's requests unless an admin lets it for anyone's: listed only then, and
 //!   checked at each call all the same.
@@ -1024,17 +1024,18 @@ fn workspace_listing() -> Value {
                 and only they decide, whoever you work for. The call waits for their answer (10 minutes at most). \
                 Approved, it gives one read-only snapshot of those lines as plain text, with the terminal's name and \
                 the time; denied or unanswered, a refusal: then go on without it, and do not ask again unless an \
-                admin asks you to. Only when terminals are on and one is open (else it says so without \
-                asking). When an admin lets you read terminals without asking, the snapshot comes at once, with no card \
-                and its secret-looking values hidden. Ask only when the request needs what a terminal shows, say exactly \
-                why, and never pass on a secret you read.",
+                admin asks you to. Only when terminals are on and one is open or kept: a terminal whose shell \
+                ended (it exited, or Polybius restarted) stays readable as it last was, and says when it ended, until \
+                an admin deletes it (else it says so without asking). When an admin lets you read terminals without \
+                asking, the snapshot comes at once, with no card and its secret-looking values hidden. Ask only \
+                when the request needs what a terminal shows, say exactly why, and never pass on a secret you read.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "reason": { "type": "string", "description": "Why you need to read it, in a sentence: the admin \
                         asked reads it on the card." },
                     "session": { "type": "string", "description": "Which terminal: its name (`Terminal 2`), its \
-                        number (`2`) or its id. Not given: the one used last." },
+                        number (`2`) or its id, open or ended. Not given: the one used last." },
                     "lines": { "type": "integer", "description": "How many of its last lines: 200 if not given, at \
                         most 2000." },
                 },

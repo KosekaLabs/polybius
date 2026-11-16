@@ -4,9 +4,11 @@
 //! not a conversation's: the view stays in the page while another shows, so opening a conversation keeps them all, and
 //! a dropped connection comes back by itself (at once when the page's own connection does). They are the server's, so
 //! every device of the admin's shows the same ones: the list is read again whenever the server says one opened, closed
-//! or ended (`Event::TerminalsChanged`), and when the page shows again. xterm.js (MIT, in
-//! `public/vendor/xterm/`) is loaded the first time a terminal opens, and takes the theme's colours (again whenever the
-//! theme or the mode changes) and the code font.
+//! or ended (`Event::TerminalsChanged`), and when the page shows again. A terminal whose shell ended stays a tab,
+//! marked ended, read only: the server keeps what it showed last (across its restarts too) and replays it to any device
+//! that opens it, until an admin closes the tab, which deletes it on the server, for every device and the agent.
+//! xterm.js (MIT, in `public/vendor/xterm/`) is loaded the first time a terminal opens, and takes the theme's colours
+//! (again whenever the theme or the mode changes) and the code font.
 //!
 //! Also the buttons of code blocks (markdown.rs draws them): Copy, for everyone; Run, for the admin with a terminal,
 //! which asks the server, then and there, which terminals are ready for a command (open, at their shell's prompt,
@@ -16,7 +18,10 @@
 //! connected, and the server for its shell to be ready at its prompt; if meanwhile something was typed there and not
 //! run, or a program started in it, the server runs the block in a new terminal instead, which comes in front.
 
-use std::{cell::RefCell, collections::HashMap};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+};
 
 use gloo_timers::future::TimeoutFuture;
 use polybius_protocol::{Id, RunCommand, TerminalSession};
@@ -83,7 +88,7 @@ fn fit_addon() -> Option<FitAddon> {
     js_sys::Reflect::construct(&class, &js_sys::Array::new()).ok().map(JsCast::unchecked_into)
 }
 
-/// A terminal shown in the view: on the server (`ended` once its shell exited), until it is closed here.
+/// A terminal shown in the view: on the server (`ended` once its shell ended: kept, read only), until it is closed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Tab {
     id: Id,
@@ -150,6 +155,8 @@ struct Live {
     socket: Option<web_sys::WebSocket>,
     /// Counts the connections, so that only the current one's end reconnects.
     connection: u32,
+    /// Whether it says it ended, under what it showed (once a connection replayed that).
+    ended_shown: bool,
     /// What xterm.js and the socket call, kept alive as long as they are (never read).
     #[allow(dead_code)]
     listeners: Vec<Closure<dyn FnMut(JsValue)>>,
@@ -166,6 +173,8 @@ thread_local! {
     static XTERM: RefCell<Option<js_sys::Promise>> = const { RefCell::new(None) };
     /// What watches the terminals' size and the theme, while their pane is there.
     static OBSERVERS: RefCell<Vec<Observer>> = const { RefCell::new(Vec::new()) };
+    /// The terminals closed in this page: never brought back by a list the server gave before it heard of it.
+    static CLOSED: RefCell<HashSet<Id>> = RefCell::new(HashSet::new());
 }
 
 fn document() -> Option<web_sys::Document> {
@@ -423,7 +432,7 @@ impl Terminals {
         }
         spawn_local(async move {
             self.refresh().await;
-            match self.front() {
+            match self.shown() {
                 Some(id) => {
                     self.had_one.set(true);
                     self.activate(id, false);
@@ -437,6 +446,19 @@ impl Terminals {
         });
     }
 
+    /// The terminal the view shows in front: the one in front if it is still there (open or ended), else the first one
+    /// open, else the last one that ended. None only when there is no terminal at all.
+    fn shown(self) -> Option<Id> {
+        let active = self.active.get_untracked();
+        self.tabs.with_untracked(|tabs| {
+            tabs.iter()
+                .find(|t| Some(t.id) == active)
+                .or_else(|| tabs.iter().find(|t| !t.ended))
+                .or_else(|| tabs.last())
+                .map(|t| t.id)
+        })
+    }
+
     /// The terminal a Run goes to: the one in front, else the first one open.
     fn front(self) -> Option<Id> {
         let active = self.active.get_untracked();
@@ -445,39 +467,41 @@ impl Terminals {
         })
     }
 
-    /// Brings the list in line with the server's: the terminals opened elsewhere come in; those gone are ended, or left
-    /// out if they were never drawn here (closed on another device before this one showed them).
+    /// Brings the list in line with the server's: the terminals opened elsewhere come in, those that ended are marked
+    /// so, and those the server no longer has (an admin closed them, here or on another device) go.
     async fn refresh(self) {
         self.fetch().await;
     }
 
-    /// Brings the list in line with the server's (see `refresh`), and answers it as the server gave it: each terminal
-    /// open, whether it is ready for a command now, and where its shell is. None if the server could not be asked (the
-    /// page says why).
+    /// Brings the list in line with the server's (see `refresh`), and answers it as the server gave it: each terminal,
+    /// open or ended, whether it is ready for a command now, and where its shell is. None if the server could not be
+    /// asked (the page says why).
     async fn fetch(self) -> Option<Vec<TerminalSession>> {
+        // (One opened here while the server answered is not in its answer, and stays.)
+        let known: Vec<Id> = self.tabs.with_untracked(|tabs| tabs.iter().map(|t| t.id).collect());
         match api::get::<Vec<TerminalSession>>("/api/terminal/sessions").await {
-            Ok(open) => {
-                let mut gone = Vec::new();
-                let active = self.active.get_untracked();
-                let unseen = |id: Id| Some(id) != active && !LIVE.with_borrow(|live| live.contains_key(&id));
+            Ok(kept) => {
+                for id in known.into_iter().filter(|id| !kept.iter().any(|s| s.id == *id)) {
+                    self.remove(id, false);
+                }
+                let mut ended = Vec::new();
                 self.tabs.update(|tabs| {
-                    tabs.retain(|t| t.ended || open.iter().any(|s| s.id == t.id) || !unseen(t.id));
-                    for tab in tabs.iter_mut().filter(|t| !t.ended) {
-                        if !open.iter().any(|s| s.id == tab.id) {
-                            tab.ended = true;
-                            gone.push(tab.id);
-                        }
-                    }
-                    for session in &open {
-                        if !tabs.iter().any(|t| t.id == session.id) {
-                            tabs.push(Tab { id: session.id, name: session.name.clone(), ended: false });
+                    for session in &kept {
+                        match tabs.iter_mut().find(|t| t.id == session.id) {
+                            Some(tab) if session.ended && !tab.ended => {
+                                tab.ended = true;
+                                ended.push(tab.id);
+                            }
+                            Some(_) => {}
+                            None if CLOSED.with_borrow(|closed| closed.contains(&session.id)) => {}
+                            None => tabs.push(Tab { id: session.id, name: session.name.clone(), ended: session.ended }),
                         }
                     }
                 });
-                for id in gone {
+                for id in ended {
                     write_ended(id);
                 }
-                Some(open)
+                Some(kept)
             }
             Err(e) => {
                 self.store.fail(e);
@@ -539,8 +563,12 @@ impl Terminals {
     }
 
     /// Connects again, at once, every terminal drawn whose connection is down (the page's own connection came back:
-    /// so has the server, most likely), rather than wait for its next try.
+    /// so has the server, most likely), rather than wait for its next try; and reads the list again (a restart of the
+    /// server ended every shell: their tabs say so).
     pub fn reconnect(self) {
+        if self.tabs.with_untracked(|tabs| !tabs.is_empty()) {
+            spawn_local(self.refresh());
+        }
         let down: Vec<Id> = LIVE.with_borrow(|live| {
             live.iter()
                 .filter(|(_, l)| {
@@ -571,8 +599,8 @@ impl Terminals {
         if LIVE.with_borrow(|live| live.contains_key(&id)) {
             return true;
         }
-        let ended = self.tabs.with_untracked(|tabs| tabs.iter().find(|t| t.id == id).map(|t| t.ended));
-        let (Some(ended), Some(screens), Some(document)) = (ended, self.screens.get_clone_untracked(), document()) else {
+        let listed = self.tabs.with_untracked(|tabs| tabs.iter().any(|t| t.id == id));
+        let (true, Some(screens), Some(document)) = (listed, self.screens.get_clone_untracked(), document()) else {
             return false;
         };
         let Some(host) = document.create_element("div").ok().and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok()) else {
@@ -617,21 +645,20 @@ impl Terminals {
                     host,
                     socket: None,
                     connection: 0,
+                    ended_shown: false,
                     listeners: vec![typed, binary, resized],
                     socket_listeners: Vec::new(),
                 },
             );
         });
-        if ended {
-            write_ended(id);
-        } else {
-            self.connect(id, 0);
-        }
+        // Ended or not: the server replays what it kept (an ended one's, then that it ended).
+        self.connect(id, 0);
         true
     }
 
-    /// Connects a terminal drawn in the page: what the server kept is replayed into it, then it is live. A connection
-    /// that drops comes back, waiting longer each time (up to 15 seconds), unless the terminal is gone.
+    /// Connects a terminal drawn in the page: what the server kept is replayed into it, then it is live (an ended one's
+    /// connection says it ended, and closes). A connection that drops comes back, waiting longer each time (up to 15
+    /// seconds), unless the terminal ended or is gone.
     fn connect(self, id: Id, attempt: u32) {
         let Some(socket) = socket_url(id).and_then(|url| web_sys::WebSocket::new(&url).ok()) else { return };
         socket.set_binary_type(web_sys::BinaryType::Arraybuffer);
@@ -645,9 +672,10 @@ impl Terminals {
             return;
         };
         let opened = Closure::<dyn FnMut(JsValue)>::new(move |_| {
-            LIVE.with_borrow(|live| {
-                if let Some(l) = live.get(&id) {
+            LIVE.with_borrow_mut(|live| {
+                if let Some(l) = live.get_mut(&id) {
                     let _ = l.terminal.reset();
+                    l.ended_shown = false;
                 }
             });
             let size = LIVE.with_borrow(|live| live.get(&id).map(|l| (l.terminal.cols(), l.terminal.rows())));
@@ -666,6 +694,7 @@ impl Terminals {
                 });
             } else if data.as_string().is_some_and(|text| text.contains("\"ended\"")) {
                 self.ended(id);
+                write_ended(id);
             }
         });
         let closed = Closure::<dyn FnMut(JsValue)>::new(move |_| {
@@ -679,9 +708,10 @@ impl Terminals {
                 if !LIVE.with_borrow(|live| live.get(&id).is_some_and(|l| l.connection == connection)) {
                     return;
                 }
-                // Gone from the server (its shell ended, or the server restarted): ended; else back.
+                // Gone from the server (an admin closed it): gone here too; else back (an ended one, kept across a
+                // restart of the server, replayed again, then said ended).
                 match api::get::<Vec<TerminalSession>>("/api/terminal/sessions").await {
-                    Ok(open) if !open.iter().any(|s| s.id == id) => self.ended(id),
+                    Ok(kept) if !kept.iter().any(|s| s.id == id) => self.remove(id, false),
                     Err(e) if e.status == 401 || e.status == 403 || e.status == 404 => {
                         self.ended(id);
                         self.store.fail(e);
@@ -704,7 +734,7 @@ impl Terminals {
         });
     }
 
-    /// Marks a terminal ended (its shell exited, or the server forgot it).
+    /// Marks a terminal ended (its shell exited, or the server stopped): it stays, read only, until it is closed.
     fn ended(self, id: Id) {
         let mut newly = false;
         self.tabs.update(|tabs| {
@@ -718,9 +748,28 @@ impl Terminals {
         }
     }
 
-    /// Closes a terminal: on the server if it is still open, and here.
+    /// Closes a terminal for good: here, and on the server (an open one's shell hung up, an ended one deleted), so it
+    /// goes from every device, and from what the agent may read.
     fn close(self, id: Id) {
-        let ended = self.tabs.with_untracked(|tabs| tabs.iter().find(|t| t.id == id).is_none_or(|t| t.ended));
+        CLOSED.with_borrow_mut(|closed| closed.insert(id));
+        self.remove(id, true);
+        spawn_local(async move {
+            match api::delete::<()>(&format!("/api/terminal/sessions/{id}")).await {
+                Ok(()) => {}
+                Err(e) if e.status == 404 => {}
+                // (Still on the server: it comes back.)
+                Err(e) => {
+                    CLOSED.with_borrow_mut(|closed| closed.remove(&id));
+                    self.store.fail(e);
+                    self.refresh().await;
+                }
+            }
+        });
+    }
+
+    /// Takes a terminal out of the view (closed here, or gone from the server): its drawing and connection gone, its
+    /// tab too, and the tab beside it in front if it was (with the keyboard in it if `focus`).
+    fn remove(self, id: Id, focus: bool) {
         drop_live(id);
         let neighbour = self.tabs.with_untracked(|tabs| {
             let at = tabs.iter().position(|t| t.id == id)?;
@@ -729,18 +778,9 @@ impl Terminals {
         self.tabs.update(|tabs| tabs.retain(|t| t.id != id));
         if self.active.get_untracked() == Some(id) {
             match neighbour {
-                Some(next) => self.activate(next, true),
+                Some(next) => self.activate(next, focus),
                 None => self.active.set(None),
             }
-        }
-        if !ended {
-            spawn_local(async move {
-                if let Err(e) = api::delete::<()>(&format!("/api/terminal/sessions/{id}")).await
-                    && e.status != 404
-                {
-                    self.store.fail(e);
-                }
-            });
         }
     }
 
@@ -832,10 +872,11 @@ fn elsewhere_words(busy: &str, new: &str) -> String {
     trf("{busy} had something typed or running, so it ran in a new one, {new}.", &[("busy", &busy), ("new", &new)])
 }
 
-/// Says in a terminal that it ended.
+/// Says in a terminal drawn here that it ended, under what it showed, once.
 fn write_ended(id: Id) {
-    LIVE.with_borrow(|live| {
-        if let Some(l) = live.get(&id) {
+    LIVE.with_borrow_mut(|live| {
+        if let Some(l) = live.get_mut(&id).filter(|l| !l.ended_shown) {
+            l.ended_shown = true;
             let ended = tr("This terminal has ended.");
             let _ = l.terminal.write_text(&format!("\r\n\x1b[2m{ended}\x1b[22m\r\n"));
         }
@@ -963,6 +1004,7 @@ fn tab(terminals: Terminals, id: Id) -> View {
         terminals.tabs.with(|tabs| tabs.iter().find(|t| t.id == id).map(|t| (t.name.clone(), t.ended)).unwrap_or_default())
     });
     let front = create_selector(move || terminals.active.get() == Some(id));
+    let ended = create_selector(move || shown.with(|(_, ended)| *ended));
     view! {
         div(class=move || if front.get() { "terminal-tab active" } else { "terminal-tab" }) {
             button(
@@ -976,11 +1018,12 @@ fn tab(terminals: Terminals, id: Id) -> View {
                 span { (shown.with(|(name, _)| name.clone())) }
                 (if shown.with(|(_, ended)| *ended) { view! { span(class="text-faint") { (tr("ended")) } } } else { view! {} })
             }
+            // (An ended one's is deleted: what it showed goes from every device, and from what the agent may read.)
             button(
                 r#type="button",
                 class="terminal-tab-close",
-                aria-label=tr("Close the terminal"),
-                title=tr("Close"),
+                aria-label=move || if ended.get() { tr("Delete the terminal") } else { tr("Close the terminal") },
+                title=move || if ended.get() { tr("Delete") } else { tr("Close") },
                 on:click=move |_| terminals.close(id),
             ) { (icon("close-circle", "h-4 w-4")) }
         }
@@ -1117,7 +1160,14 @@ mod tests {
     use super::*;
 
     fn session(id: Id, ready: bool, folder: Option<&str>) -> TerminalSession {
-        TerminalSession { id, name: format!("Terminal {id}"), ready, folder: folder.map(str::to_owned) }
+        TerminalSession {
+            id,
+            name: format!("Terminal {id}"),
+            ready,
+            folder: folder.map(str::to_owned),
+            ended: false,
+            ended_at: None,
+        }
     }
 
     #[test]
@@ -1134,6 +1184,13 @@ mod tests {
         // None ready, or none open: no menu (a new terminal at once).
         assert!(run_offers(&[session(1, false, None), session(2, false, Some("~"))], Some(1)).is_none());
         assert!(run_offers(&[], None).is_none());
+        // An ended one is never offered (the server never says it is ready), even in front.
+        let gone = TerminalSession { ended: true, ended_at: Some(1), ..session(5, false, None) };
+        assert!(run_offers(std::slice::from_ref(&gone), Some(5)).is_none());
+        assert_eq!(
+            run_offers(&[gone, session(6, true, None)], Some(5)).unwrap().0.iter().map(|t| t.id).collect::<Vec<_>>(),
+            [6]
+        );
     }
 
     #[test]

@@ -181,6 +181,8 @@ fn terminal_card(
     };
     let reason = request.summary.clone();
     let session = read.session;
+    // (An ended terminal's: what it showed last, kept until an admin deletes it.)
+    let ended = if read.ended { view! { span(class="text-faint") { (tr("ended")) } } } else { view! {} };
     view! {
         div(class="pull-card") {
             div(class="flex flex-wrap items-center gap-1") {
@@ -189,7 +191,7 @@ fn terminal_card(
             }
             p(class="whitespace-pre-wrap break-words text-sm text-text") { (reason) }
             div(class="flex flex-wrap gap-1/2") {
-                span(class="request-fact") { (icon("programming", "h-3.5 w-3.5")) (session) }
+                span(class="request-fact") { (icon("programming", "h-3.5 w-3.5")) (session) (ended) }
                 span(class="request-fact") { (icon("list", "h-3.5 w-3.5")) (lines) }
             }
             (warning)
