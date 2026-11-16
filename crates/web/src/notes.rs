@@ -17,6 +17,7 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::{
     api,
+    i18n::{plural, tr, trf},
     markdown::{self, NoteContext},
     store::{CodeView, Store},
 };
@@ -421,9 +422,9 @@ pub fn Folder() -> View {
     let new_file = move |kind: EntryKind| {
         let Some(channel_id) = current.get() else { return };
         let (question, ext) = match kind {
-            EntryKind::Drawing => ("Name of the new canvas", ".excalidraw"),
-            EntryKind::Page => ("Name of the new page", ".html"),
-            _ => ("Name of the new note", ".md"),
+            EntryKind::Drawing => (tr("Name of the new canvas"), ".excalidraw"),
+            EntryKind::Page => (tr("Name of the new page"), ".html"),
+            _ => (tr("Name of the new note"), ".md"),
         };
         let Some(name) = prompt(question, "") else { return };
         let name = name.trim_end_matches(ext).to_owned();
@@ -448,7 +449,7 @@ pub fn Folder() -> View {
     };
     let new_folder = move || {
         let Some(channel_id) = current.get() else { return };
-        let Some(name) = prompt("Name of the new folder", "") else { return };
+        let Some(name) = prompt(tr("Name of the new folder"), "") else { return };
         let path = joined(&target_folder(), &name);
         spawn_local(async move {
             match api::post::<()>(&format!("/api/channels/{channel_id}/folders"), &NewFolder { path: path.clone() }).await {
@@ -493,10 +494,10 @@ pub fn Folder() -> View {
     let rename = move |path: String| {
         let Some(channel_id) = current.get() else { return };
         if busy_with(&path) {
-            store.notice.set(Some("The note open is still saving. Try again in a moment.".into()));
+            store.notice.set(Some(tr("The note open is still saving. Try again in a moment.").into()));
             return;
         }
-        let Some(name) = prompt("New name", name_of(&path)) else { return };
+        let Some(name) = prompt(tr("New name"), name_of(&path)) else { return };
         let to = joined(parent_of(&path), &name);
         spawn_local(async move {
             let form = MoveEntry { from: path.clone(), to: to.clone() };
@@ -521,10 +522,10 @@ pub fn Folder() -> View {
     let delete = move |path: String| {
         let Some(channel_id) = current.get() else { return };
         if busy_with(&path) {
-            store.notice.set(Some("The note open is still saving. Try again in a moment.".into()));
+            store.notice.set(Some(tr("The note open is still saving. Try again in a moment.").into()));
             return;
         }
-        if !confirm(&format!("Delete {path}? This cannot be undone.")) {
+        if !confirm(&trf("Delete {path}? This cannot be undone.", &[("path", &path)])) {
             return;
         }
         spawn_local(async move {
@@ -624,7 +625,7 @@ pub fn Folder() -> View {
             }
         };
         let (rename_path, delete_path, icon_path) = (path.clone(), path.clone(), path.clone());
-        let named = format!("Actions on {name}");
+        let named = trf("Actions on {name}", &[("name", &name)]);
         // On a touch screen nothing hovers: the row's actions open below it from its ⋯ button.
         let menu_open = {
             let path = path.clone();
@@ -643,9 +644,9 @@ pub fn Folder() -> View {
                 let (rename_path, delete_path, icon_path) = (rename_path.clone(), delete_path.clone(), icon_path.clone());
                 view! {
                     div(class="row-actions") {
-                        button(r#type="button", class="btn btn-small", on:click=move |_| { menu_for.set(None); choose_icon(icon_path.clone()); }) { (crate::ui::icon("palette", "h-4 w-4")) "Icon" }
-                        button(r#type="button", class="btn btn-small", on:click=move |_| { menu_for.set(None); rename(rename_path.clone()); }) { (crate::ui::icon("pen", "h-4 w-4")) "Rename" }
-                        button(r#type="button", class="btn btn-small btn-danger", on:click=move |_| { menu_for.set(None); delete(delete_path.clone()); }) { (crate::ui::icon("trash-bin-minimalistic", "h-4 w-4")) "Delete" }
+                        button(r#type="button", class="btn btn-small", on:click=move |_| { menu_for.set(None); choose_icon(icon_path.clone()); }) { (crate::ui::icon("palette", "h-4 w-4")) (tr("Icon")) }
+                        button(r#type="button", class="btn btn-small", on:click=move |_| { menu_for.set(None); rename(rename_path.clone()); }) { (crate::ui::icon("pen", "h-4 w-4")) (tr("Rename")) }
+                        button(r#type="button", class="btn btn-small btn-danger", on:click=move |_| { menu_for.set(None); delete(delete_path.clone()); }) { (crate::ui::icon("trash-bin-minimalistic", "h-4 w-4")) (tr("Delete")) }
                     }
                 }
             }
@@ -656,9 +657,9 @@ pub fn Folder() -> View {
                     button(r#type="button", class="flex min-w-0 flex-1 items-center gap-1/2 py-1/3 text-left text-sm", style=indent, aria-expanded=expanded, on:click=click) {
                         (chevron) (glyph) span(class=label_class) { (label) }
                     }
-                    button(r#type="button", class="btn btn-icon btn-small row-hover h-6 w-6", aria-label="Change the icon", title="Change the icon", on:click=move |_| choose_icon(icon_path.clone())) { (crate::ui::icon("palette", "h-3.5 w-3.5")) }
-                    button(r#type="button", class="btn btn-icon btn-small row-hover h-6 w-6", aria-label="Rename", title="Rename", on:click=move |_| rename(rename_path.clone())) { (crate::ui::icon("pen", "h-3.5 w-3.5")) }
-                    button(r#type="button", class="btn btn-icon btn-small btn-danger row-hover h-6 w-6", aria-label="Delete", title="Delete", on:click=move |_| delete(delete_path.clone())) { (crate::ui::icon("trash-bin-minimalistic", "h-3.5 w-3.5")) }
+                    button(r#type="button", class="btn btn-icon btn-small row-hover h-6 w-6", aria-label=tr("Change the icon"), title=tr("Change the icon"), on:click=move |_| choose_icon(icon_path.clone())) { (crate::ui::icon("palette", "h-3.5 w-3.5")) }
+                    button(r#type="button", class="btn btn-icon btn-small row-hover h-6 w-6", aria-label=tr("Rename"), title=tr("Rename"), on:click=move |_| rename(rename_path.clone())) { (crate::ui::icon("pen", "h-3.5 w-3.5")) }
+                    button(r#type="button", class="btn btn-icon btn-small btn-danger row-hover h-6 w-6", aria-label=tr("Delete"), title=tr("Delete"), on:click=move |_| delete(delete_path.clone())) { (crate::ui::icon("trash-bin-minimalistic", "h-3.5 w-3.5")) }
                     button(r#type="button", class="btn btn-icon btn-small row-more h-7 w-7", aria-label=named, aria-expanded=move || menu_open.get().to_string(), on:click=toggle_menu) { (crate::ui::icon("menu-dots", "h-4 w-4")) }
                 }
                 (strip)
@@ -676,9 +677,8 @@ pub fn Folder() -> View {
     };
     let pressed = |on: bool| if on { "btn btn-icon btn-small bg-[var(--hover)] text-text" } else { "btn btn-icon btn-small" };
     let others_name = move || match (show_all.get(), others.get()) {
-        (true, _) => "Show only the documents".to_owned(),
-        (false, 1) => "Show 1 other file".to_owned(),
-        (false, n) => format!("Show {n} other files"),
+        (true, _) => tr("Show only the documents").to_owned(),
+        (false, n) => plural(n, "Show {n} other file", "Show {n} other files"),
     };
     let upload = move || {
         if let Some(input) = picker.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) {
@@ -695,11 +695,11 @@ pub fn Folder() -> View {
             }) {
                 // The files scroll under the tools, through their blur.
                 div(class="pane-bar top flex items-center gap-1/5 px-1 pt-1 pb-1/3", data-size-var="--bar-top") {
-                    (tool("New note", "document-add", Box::new(move || new_file(EntryKind::Note))))
-                    (tool("New canvas", "palette-2", Box::new(move || new_file(EntryKind::Drawing))))
-                    (tool("New page", "window-frame", Box::new(move || new_file(EntryKind::Page))))
-                    (tool("Upload files", "upload-minimalistic", Box::new(upload)))
-                    (tool("New folder", "add-folder", Box::new(new_folder)))
+                    (tool(tr("New note"), "document-add", Box::new(move || new_file(EntryKind::Note))))
+                    (tool(tr("New canvas"), "palette-2", Box::new(move || new_file(EntryKind::Drawing))))
+                    (tool(tr("New page"), "window-frame", Box::new(move || new_file(EntryKind::Page))))
+                    (tool(tr("Upload files"), "upload-minimalistic", Box::new(upload)))
+                    (tool(tr("New folder"), "add-folder", Box::new(new_folder)))
                     input(r#ref=picker, r#type="file", multiple=true, class="hidden", on:change=on_upload)
                     span(class="flex-1")
                     button(
@@ -715,8 +715,8 @@ pub fn Folder() -> View {
                     button(
                         r#type="button",
                         class=move || pressed(store.files_repo.get()),
-                        title="History and branches",
-                        aria-label="History and branches",
+                        title=tr("History and branches"),
+                        aria-label=tr("History and branches"),
                         aria-pressed=move || store.files_repo.get().to_string(),
                         on:click=move |_| {
                             store.code.set(CodeView::History);
@@ -772,7 +772,7 @@ pub fn entry_icon(store: Store, channel_id: Id) -> View {
     let shown_path = path.clone();
     let use_it = send.clone();
     let remove = if had {
-        view! { button(r#type="button", class="btn btn-small", disabled=move || busy.get(), on:click=move |_| send(None)) { "No icon" } }
+        view! { button(r#type="button", class="btn btn-small", disabled=move || busy.get(), on:click=move |_| send(None)) { (tr("No icon")) } }
     } else {
         view! {}
     };
@@ -783,7 +783,7 @@ pub fn entry_icon(store: Store, channel_id: Id) -> View {
             div(class="flex justify-end gap-1") {
                 (remove)
                 button(r#type="button", class="btn btn-small btn-primary", disabled=move || busy.get() || chosen.with(Option::is_none), on:click=move |_| use_it(chosen.get_clone())) {
-                    "Use this icon"
+                    (tr("Use this icon"))
                 }
             }
         }
@@ -799,7 +799,7 @@ fn viewer(store: Store) -> View {
             return untrack(|| crate::code::repository(store));
         }
         let (Some(channel_id), Some(path)) = open.get_clone() else {
-            return view! { div(class="m-auto p-3 text-center text-sm text-muted") { "Pick a note, a canvas or a page, or make one." } };
+            return view! { div(class="m-auto p-3 text-center text-sm text-muted") { (tr("Pick a note, a canvas or a page, or make one.")) } };
         };
         untrack(move || {
             if path.to_lowercase().ends_with(".md") {
@@ -829,7 +829,7 @@ fn file_view(store: Store, channel_id: Id, path: String) -> View {
     let download = format!("{url}&download=true");
     let name = name_of(&path).to_owned();
     let alt = name.clone();
-    let save = view! { a(href=download, download="", class="btn btn-glass w-fit") { (crate::ui::icon("download-minimalistic", "h-[18px] w-[18px]")) "Download" } };
+    let save = view! { a(href=download, download="", class="btn btn-glass w-fit") { (crate::ui::icon("download-minimalistic", "h-[18px] w-[18px]")) (tr("Download")) } };
     let body = if is_image(&path) {
         view! {
             img(src=url, alt=alt, class="max-w-full rounded shadow-[var(--glass-lift)]")
@@ -839,19 +839,19 @@ fn file_view(store: Store, channel_id: Id, path: String) -> View {
         // Shown by the browser's own viewer, in a tab of its own.
         view! {
             div(class="flex flex-wrap gap-1") {
-                a(href=url, target="_blank", rel="noopener", class="btn btn-primary w-fit") { (crate::ui::icon("eye", "h-[18px] w-[18px]")) "Open" }
+                a(href=url, target="_blank", rel="noopener", class="btn btn-primary w-fit") { (crate::ui::icon("eye", "h-[18px] w-[18px]")) (tr("Open")) }
                 (save)
             }
         }
     } else {
         view! {
-            p(class="text-sm text-muted") { "Polybius does not show this kind of file." }
+            p(class="text-sm text-muted") { (tr("Polybius does not show this kind of file.")) }
             div(class="flex flex-wrap gap-1") { (save) }
         }
     };
     view! {
         div(class="space-y-2 overflow-y-auto p-2") {
-            button(r#type="button", class="btn btn-small md:hidden", on:click=move |_| store.open_path.set(None)) { (crate::ui::icon("alt-arrow-left", "h-4 w-4")) "Files" }
+            button(r#type="button", class="btn btn-small md:hidden", on:click=move |_| store.open_path.set(None)) { (crate::ui::icon("alt-arrow-left", "h-4 w-4")) (tr("Files")) }
             h2(class="text-lg font-semibold tracking-tight") { (name) }
             (body)
         }
@@ -1066,12 +1066,12 @@ impl TextFile {
     fn status(&self) -> View {
         let (conflict, dirty) = (self.conflict, self.dirty);
         view! {
-            span(class="text-xs text-faint") { (if conflict.get() { "Not saved" } else if dirty.get() { "Saving…" } else { "" }) }
+            span(class="text-xs text-faint") { (if conflict.get() { tr("Not saved") } else if dirty.get() { tr("Saving…") } else { "" }) }
         }
     }
 
-    /// The warning of a conflict, with the person's two choices (`what`: "note", "page").
-    fn conflict_banner(&self, store: Store, what: &'static str) -> View {
+    /// The warning of a conflict (`warning`, which says what the file is), with the person's two choices.
+    fn conflict_banner(&self, store: Store, warning: &'static str) -> View {
         let file = self.clone();
         let conflict = self.conflict;
         view! {
@@ -1079,9 +1079,9 @@ impl TextFile {
                 let (mine, theirs) = (file.clone(), file.clone());
                 view! {
                     div(class="mx-1 mt-1 flex flex-wrap items-center gap-1 rounded bg-[var(--hover)] py-1 pr-1 pl-2 text-sm text-text") {
-                        span(class="flex-1") { (format!("Someone else changed this {what} since you opened it. Your changes are not saved yet.")) }
-                        button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| theirs.take_theirs(store)) { "Take theirs" }
-                        button(r#type="button", class="btn btn-small btn-primary", on:click=move |_| mine.keep_mine(store)) { "Keep mine" }
+                        span(class="flex-1") { (warning) }
+                        button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| theirs.take_theirs(store)) { (tr("Take theirs")) }
+                        button(r#type="button", class="btn btn-small btn-primary", on:click=move |_| mine.keep_mine(store)) { (tr("Keep mine")) }
                     }
                 }
             } else {
@@ -1106,27 +1106,30 @@ fn note_view(store: Store, channel_id: Id, path: String) -> View {
         }
     };
     let (typing, done) = (file.clone(), file.clone());
-    let (status, warning) = (file.status(), file.conflict_banner(store, "note"));
+    let (status, warning) = (
+        file.status(),
+        file.conflict_banner(store, tr("Someone else changed this note since you opened it. Your changes are not saved yet.")),
+    );
 
     // The note scrolls under its header (and the warning of a conflict, which is part of it), through its blur.
     view! {
         header(class="pane-bar top pb-1", data-size-var="--bar-top") {
             div(class="flex items-center gap-1 px-2 pt-1") {
-                button(r#type="button", class="btn btn-small md:hidden", on:click=move |_| store.open_path.set(None)) { (crate::ui::icon("alt-arrow-left", "h-4 w-4")) "Files" }
+                button(r#type="button", class="btn btn-small md:hidden", on:click=move |_| store.open_path.set(None)) { (crate::ui::icon("alt-arrow-left", "h-4 w-4")) (tr("Files")) }
                 h2(class="min-w-0 flex-1 truncate text-base font-semibold") { (title) }
                 (status)
                 (if editing.get() {
                     let done = done.clone();
-                    view! { button(r#type="button", class="btn btn-small btn-primary", on:click=move |_| { done.save_now(store); editing.set(false); }) { "Done" } }
+                    view! { button(r#type="button", class="btn btn-small btn-primary", on:click=move |_| { done.save_now(store); editing.set(false); }) { (tr("Done")) } }
                 } else {
-                    view! { button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| editing.set(true)) { (crate::ui::icon("pen", "h-4 w-4")) "Edit" } }
+                    view! { button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| editing.set(true)) { (crate::ui::icon("pen", "h-4 w-4")) (tr("Edit")) } }
                 })
             }
             (warning)
         }
         div(class="pane-blur upper", data-blur="to top", aria-hidden="true")
         (if !loaded.get() {
-            view! { p(class="under-bars from-top px-2 pb-2 text-sm text-faint") { "Loading…" } }
+            view! { p(class="under-bars from-top px-2 pb-2 text-sm text-faint") { (tr("Loading…")) } }
         } else if editing.get() {
             let typing = typing.clone();
             view! {
@@ -1171,20 +1174,23 @@ fn page_view(store: Store, channel_id: Id, path: String) -> View {
     let title = shown_name(name_of(&path)).to_owned();
     let frame_title = title.clone();
     let typing = file.clone();
-    let (status, warning) = (file.status(), file.conflict_banner(store, "page"));
+    let (status, warning) = (
+        file.status(),
+        file.conflict_banner(store, tr("Someone else changed this page since you opened it. Your changes are not saved yet.")),
+    );
     let switch = crate::ui::segmented(
-        vec![crate::ui::Segment::new(false, "Page"), crate::ui::Segment::new(true, "Code")],
+        vec![crate::ui::Segment::new(false, tr("Page")), crate::ui::Segment::new(true, tr("Code"))],
         move || Some(code.get()),
         move |c| code.set(c),
         "glass-chip shrink-0",
-        "Show",
+        tr("Show"),
     );
 
     // The page fills the pane below its header; the code scrolls under the header, through its blur.
     view! {
         header(class="pane-bar top pb-1", data-size-var="--bar-top") {
             div(class="flex items-center gap-1 px-2 pt-1") {
-                button(r#type="button", class="btn btn-small md:hidden", on:click=move |_| store.open_path.set(None)) { (crate::ui::icon("alt-arrow-left", "h-4 w-4")) "Files" }
+                button(r#type="button", class="btn btn-small md:hidden", on:click=move |_| store.open_path.set(None)) { (crate::ui::icon("alt-arrow-left", "h-4 w-4")) (tr("Files")) }
                 h2(class="min-w-0 flex-1 truncate text-base font-semibold") { (title) }
                 (status)
                 (switch)
@@ -1192,7 +1198,7 @@ fn page_view(store: Store, channel_id: Id, path: String) -> View {
             (warning)
         }
         div(class=move || if code.get() { "pane-blur upper" } else { "hidden" }, data-blur="to top", aria-hidden="true")
-        (if loaded.get() { view! {} } else { view! { p(class="under-bars from-top px-2 pb-2 text-sm text-faint") { "Loading…" } } })
+        (if loaded.get() { view! {} } else { view! { p(class="under-bars from-top px-2 pb-2 text-sm text-faint") { (tr("Loading…")) } } })
         iframe(
             r#ref=frame,
             class=move || if code.get() || !loaded.get() { "hidden" } else { "absolute left-0 w-full" },
@@ -1209,7 +1215,7 @@ fn page_view(store: Store, channel_id: Id, path: String) -> View {
             } else {
                 "hidden"
             },
-            aria-label="The page's code",
+            aria-label=tr("The page's code"),
             "spellcheck"="false",
             autocapitalize="off",
             autocomplete="off",
@@ -1288,7 +1294,7 @@ type Mounted = Option<(JsValue, web_sys::Element, Closure<dyn FnMut(String)>)>;
 /// that would overwrite theirs is refused and said.
 fn whiteboard(store: Store, channel_id: Id, path: String) -> View {
     let host = create_node_ref();
-    let status = create_signal("Loading…");
+    let status = create_signal(tr("Loading…"));
     let mounted: Rc<RefCell<Mounted>> = Rc::default();
     let saving: Rc<Saving> = Rc::default();
     let url = format!("/api/channels/{channel_id}/note?path={}", markdown::encode(&path));
@@ -1304,7 +1310,7 @@ fn whiteboard(store: Store, channel_id: Id, path: String) -> View {
                     return;
                 }
                 let Ok(library) = library else {
-                    status.set("The canvas could not load. Reload the page to try again.");
+                    status.set(tr("The canvas could not load. Reload the page to try again."));
                     return;
                 };
                 let note = match api::get::<NoteContent>(&url).await {
@@ -1325,7 +1331,7 @@ fn whiteboard(store: Store, channel_id: Id, path: String) -> View {
                         let saving = Rc::clone(&saving);
                         Rc::new(move || {
                             if saving.blocked.get() && status.is_alive() {
-                                status.set("Not saved: someone else changed this canvas. Reopen it to see their version.");
+                                status.set(tr("Not saved: someone else changed this canvas. Reopen it to see their version."));
                             }
                         })
                     };
@@ -1351,7 +1357,7 @@ fn whiteboard(store: Store, channel_id: Id, path: String) -> View {
                         });
                         *mounted.borrow_mut() = Some((library, element, on_change));
                     }
-                    Err(_) => status.set("This canvas's file is damaged, so it was not opened (nothing was changed)."),
+                    Err(_) => status.set(tr("This canvas's file is damaged, so it was not opened (nothing was changed).")),
                 }
             });
         });
@@ -1411,7 +1417,7 @@ fn whiteboard(store: Store, channel_id: Id, path: String) -> View {
     let title = name_of(&path).trim_end_matches(".excalidraw").to_owned();
     view! {
         header(class="flex items-center gap-1 px-2 pt-1 pb-1") {
-            button(r#type="button", class="btn btn-small md:hidden", on:click=move |_| store.open_path.set(None)) { (crate::ui::icon("alt-arrow-left", "h-4 w-4")) "Files" }
+            button(r#type="button", class="btn btn-small md:hidden", on:click=move |_| store.open_path.set(None)) { (crate::ui::icon("alt-arrow-left", "h-4 w-4")) (tr("Files")) }
             h2(class="min-w-0 flex-1 truncate text-base font-semibold") { (title) }
             span(class="text-xs text-faint") { (status.get()) }
         }
