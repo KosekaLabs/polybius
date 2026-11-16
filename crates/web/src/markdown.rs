@@ -621,6 +621,7 @@ mod tests {
         // A file to download says so, and its name is escaped.
         let (html, _) = render_message(&mark(4), &[], &files);
         assert!(html.contains(r#"download="&quot;&gt;&lt;b&gt;x.txt""#) && !html.contains("<b>"), "{html}");
+        assert!(html.contains(r#"href="/api/files/4?download=1""#), "{html}");
         // Outside a message, the text is left as it is.
         assert!(render(&format!("a{}", mark(1)), &[], None).contains('\u{FFFC}'));
     }
