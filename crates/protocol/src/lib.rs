@@ -1083,11 +1083,14 @@ pub struct HeldCommit {
 }
 
 /// What the agent asks to read of one of the server's terminals: the terminal, by its name (`Terminal 2`), and how many
-/// of its last lines, given once, read only, if an admin approves.
+/// of its last lines, given once, read only, if an admin approves; and whether that terminal had ended (what it showed
+/// last, kept until an admin deletes it).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalRead {
     pub session: String,
     pub lines: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ended: bool,
 }
 
 /// What `POST /api/agent/requests/{id}` takes: whether the agent may do what it asked.
@@ -2371,19 +2374,27 @@ pub struct ImportRepository {
     pub token: Option<String>,
 }
 
-/// A terminal on the server, open for the admins (`GET /api/terminal/sessions` lists them; `POLYBIUS_TERMINAL=1`).
+/// A terminal on the server, for the admins (`GET /api/terminal/sessions` lists them; `POLYBIUS_TERMINAL=1`): open, or
+/// ended (its shell exited, or the server stopped) and kept, read only, until an admin deletes it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalSession {
     pub id: Id,
     /// "Terminal 1", "Terminal 2"…
     pub name: String,
     /// Whether a command would run there now, as the server sees it when it answers: its shell at its prompt, nothing
-    /// typed there but spaces, and no program running in front of it (a code block's Run offers only these).
+    /// typed there but spaces, and no program running in front of it (a code block's Run offers only these). Never
+    /// once it ended.
     #[serde(default)]
     pub ready: bool,
     /// Where its shell is (its current folder, `~` for its home), when the server can tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
+    /// Whether its shell ended: it shows what it printed last, read only, until an admin deletes it.
+    #[serde(default)]
+    pub ended: bool,
+    /// When it ended (ms), once it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<i64>,
 }
 
 /// What `POST /api/terminal/sessions/{id}/run` takes: a command, typed into the terminal and run as if Enter was pressed.

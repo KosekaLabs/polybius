@@ -1019,6 +1019,8 @@ async fn restart_with(
     // left unwritten.
     crate::drafts::flush_on(state, &conn).await;
     let _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)", ()).await;
+    // The terminals' shells end with this process: the new one keeps them, ended.
+    crate::terminal::save();
     tracing::info!("Restarting into the version now in place");
     let error = exec();
     drop(conn);

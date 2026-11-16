@@ -1,14 +1,16 @@
 //! `terminal`: the agent reads one of the server's terminals, once, when an admin approves it. The terminals are the
 //! admins' alone (see `crate::terminal`) and stay out of the agent's reach: this tool only asks. Each call names a
-//! terminal (the one used last, if it names none) and how many of its last lines, with the agent's reason, and puts
-//! them on a card for an admin alone to decide (whoever asked, if an admin, else the first admin), whatever the approvals setting or the permission mode, and
-//! whoever asked the agent's work (see `approvals::ask_terminal`; when someone else asked, the card says so, since what
-//! the agent reads may reach them in its answer). The call waits for the answer, 10 minutes at most and no longer than
-//! the work. Approved, it answers one snapshot of those lines, taken then, as plain text as the terminal shows them, for
-//! this request alone: no live stream, no keystroke, nothing kept. Denied, unanswered, or the terminal closed meanwhile,
-//! it answers a refusal. Terminals off, or none open, it refuses without asking. One request waits at a time in a piece
-//! of work, and 20 at most are made in it. Each request and its outcome are logged, never what the terminal showed, and
-//! kept among the agent's latest calls (see `server_read`).
+//! terminal, open or ended (one whose shell ended, kept as it last was until an admin deletes it; the one used last,
+//! if it names none) and how many of its last lines, with the agent's reason, and puts them on a card for an admin
+//! alone to decide (whoever asked, if an admin, else the first admin), whatever the approvals setting or the permission
+//! mode, and whoever asked the agent's work (see `approvals::ask_terminal`; when someone else asked, the card says so,
+//! since what the agent reads may reach them in its answer). The call waits for the answer, 10 minutes at most and no
+//! longer than the work. Approved, it answers one snapshot of those lines, taken then, as plain text as the terminal
+//! shows them, for this request alone: no live stream, no keystroke, nothing kept; an ended terminal's says when it
+//! ended. Denied, unanswered, or the terminal closed or deleted meanwhile, it answers a refusal. Terminals off, or none
+//! kept, it refuses without asking. One request waits at a time in a piece of work, and 20 at most are made in it.
+//! Each request and its outcome are logged, never what the terminal showed, and kept among the agent's latest calls
+//! (see `server_read`).
 //!
 //! When an admin lets the agent read terminals without asking (see `server_read::reads_terminals_for`: for an admin's
 //! requests, or anyone's if an admin lets it), the snapshot is given at once, with no card, its secrets hidden as
@@ -22,7 +24,7 @@ use super::{Caller, Calls, failed, held, time};
 use crate::{
     AppState,
     approvals::{Place, TerminalAnswer, TerminalAsk},
-    terminal::{READ_DEFAULT, READ_MAX, Terminals, Unpicked},
+    terminal::{Picked, READ_DEFAULT, READ_MAX, Snapshot, Terminals, Unpicked},
 };
 
 /// How long a request waits for the admin.
@@ -43,8 +45,9 @@ const MAX_REASON: usize = 500;
 /// What the agent is told of the tool, when terminals are on.
 pub(super) const TOLD: &str = " `terminal` asks an admin to let you read one of the server's terminals, once: \
     say why (`reason`); a card puts it to an admin alone, your call waits for the answer (10 minutes at most), and an \
-    approval gives you one read-only snapshot of its last lines. Ask only when the request needs what a terminal \
-    shows, and never pass on a secret you read there.";
+    approval gives you one read-only snapshot of its last lines. A terminal whose shell ended (it exited, or Polybius \
+    restarted) stays readable, as it last was, until an admin deletes it. Ask only when the request needs what a \
+    terminal shows, and never pass on a secret you read there.";
 
 /// A request waiting for the admin, in a piece of work: forgotten when its call ends, however it ends.
 struct Waiting<'a>(&'a Calls);
@@ -94,18 +97,23 @@ async fn terminal_with(
         Value::Number(n) => Some(n.to_string()),
         _ => return Err("`session` names a terminal: its name (`Terminal 2`), its number or its id.".into()),
     };
-    let (id, name) = terminals.pick(session.as_deref()).map_err(|unpicked| match unpicked {
-        Unpicked::NoneOpen => "No terminal is open on the server now, so there is nothing to read: an admin opens one in \
-                               Polybius. Ask them in words if you need it."
+    let picked = terminals.pick(session.as_deref()).map_err(|unpicked| match unpicked {
+        Unpicked::NoneKept => "No terminal is open or kept on the server now, so there is nothing to read: an admin \
+                               opens one in Polybius. Ask them in words if you need it."
             .to_owned(),
-        Unpicked::NoSuch(open) => {
-            format!("No terminal called \"{}\" is open. Open now: {}.", session.as_deref().unwrap_or_default(), open.join(", "))
+        Unpicked::NoSuch(kept) => {
+            format!(
+                "No terminal is called \"{}\". The server has: {}.",
+                session.as_deref().unwrap_or_default(),
+                kept.join(", ")
+            )
         }
     })?;
-    let shown = format!("{name}, last {lines} lines: {reason}");
+    let (id, name, ended) = (picked.id, picked.name.clone(), picked.ended_at.is_some());
+    let shown = format!("{name}{}, last {lines} lines: {reason}", if ended { " (ended)" } else { "" });
     // Without asking, when an admin lets it, for this asker.
     if crate::server_read::reads_terminals_for(state, &caller.agent, &caller.asker).await {
-        return unasked(state, caller, calls, terminals, (id, &name), lines, &shown).await;
+        return unasked(state, caller, calls, terminals, &picked, lines, &shown).await;
     }
     // One request waits at a time, and a piece of work makes so many.
     let waiting = {
@@ -120,7 +128,7 @@ async fn terminal_with(
         Waiting(calls)
     };
     let place = place(state, caller).await?;
-    let ask = TerminalAsk { id, name: name.clone(), lines, reason };
+    let ask = TerminalAsk { id, name: name.clone(), ended, lines, reason };
     let answer = crate::approvals::ask_terminal(state, &place, &ask, wait, calls.ending()).await;
     drop(waiting);
     let asker = &caller.asker.username;
@@ -128,7 +136,7 @@ async fn terminal_with(
         TerminalAnswer::Approved { request, by } => {
             let Some(snapshot) = terminals.snapshot(id, lines) else {
                 tracing::info!("The agent's request {request} to read {name} was approved by {by}, but it was closed");
-                return Err(format!("{name} was closed before {by} approved, so there is nothing to read."));
+                return Err(format!("{name} was closed or deleted before {by} approved, so there is nothing to read."));
             };
             // (What it showed is never logged: it may hold a secret.)
             tracing::info!(
@@ -146,18 +154,7 @@ async fn terminal_with(
                 "note": "One read-only snapshot, for this request: to read the terminal again, ask again. Never pass \
                          on a secret it shows.",
             });
-            if snapshot.text.is_empty() {
-                answer["note"] = json!("The terminal shows nothing yet.");
-            }
-            if snapshot.cut {
-                answer["cut"] = json!("Older lines were left out: a snapshot holds 64 KB of text at most.");
-            }
-            if snapshot.full_screen {
-                answer["full_screen"] = json!(
-                    "A full-screen program (an editor, a pager, top…) is open in it now: its screen is not in the \
-                     snapshot, only what was printed before it opened."
-                );
-            }
+            say_what_it_is(&mut answer, &snapshot);
             Ok(answer)
         }
         TerminalAnswer::Denied { request, by } => {
@@ -178,18 +175,18 @@ async fn terminal_with(
     }
 }
 
-/// The terminal `picked` (its id and name), read at once, without asking: its last `lines` lines, its secrets hidden,
-/// recorded (`shown`: what is recorded of the call).
+/// The terminal `picked`, read at once, without asking: its last `lines` lines, its secrets hidden, recorded (`shown`:
+/// what is recorded of the call).
 async fn unasked(
     state: &AppState,
     caller: &Caller,
     calls: &Calls,
     terminals: &Arc<Terminals>,
-    picked: (polybius_protocol::Id, &str),
+    picked: &Picked,
     lines: usize,
     shown: &str,
 ) -> Result<Value, String> {
-    let (id, name) = picked;
+    let (id, name) = (picked.id, &picked.name);
     {
         let mut read = held(&calls.terminal_reads);
         if *read >= MAX_UNASKED {
@@ -198,7 +195,7 @@ async fn unasked(
         *read += 1;
     }
     let Some(snapshot) = terminals.snapshot(id, lines) else {
-        return Err(format!("{name} was closed, so there is nothing to read."));
+        return Err(format!("{name} was closed or deleted, so there is nothing to read."));
     };
     let text = crate::server_read::redact(&snapshot.text);
     // (What it showed is never logged: it may hold a secret.)
@@ -217,19 +214,38 @@ async fn unasked(
         "note": "One read-only snapshot, given without asking as an admin lets you: secret-looking values are hidden. \
                  Never pass on a secret it shows.",
     });
+    say_what_it_is(&mut answer, &snapshot);
+    Ok(answer)
+}
+
+/// Adds to a snapshot's answer what the agent should know of it: that the terminal ended, and when (what it showed
+/// last), that it shows nothing, that older lines were left out, that a full-screen program's screen is not in it.
+fn say_what_it_is(answer: &mut Value, snapshot: &Snapshot) {
+    if let Some(at) = snapshot.ended_at {
+        answer["ended"] = json!(time(at, true));
+        answer["ended_note"] = json!(
+            "This terminal has ended (its shell exited, or Polybius stopped or restarted): this is what it showed \
+             last, kept until an admin deletes it. Nothing runs in it any more."
+        );
+    }
     if snapshot.text.is_empty() {
         answer["note"] = json!("The terminal shows nothing yet.");
+        if snapshot.ended_at.is_some() {
+            answer["note"] = json!("The terminal showed nothing before it ended.");
+        }
     }
     if snapshot.cut {
         answer["cut"] = json!("Older lines were left out: a snapshot holds 64 KB of text at most.");
     }
     if snapshot.full_screen {
-        answer["full_screen"] = json!(
+        answer["full_screen"] = json!(if snapshot.ended_at.is_some() {
+            "A full-screen program (an editor, a pager, top…) was open in it when it ended: its screen is not in the \
+             snapshot, only what was printed before it opened."
+        } else {
             "A full-screen program (an editor, a pager, top…) is open in it now: its screen is not in the snapshot, \
              only what was printed before it opened."
-        );
+        });
     }
-    Ok(answer)
 }
 
 /// How many lines a call asks for: `READ_DEFAULT` when it does not say, `READ_MAX` at most.
@@ -346,7 +362,7 @@ mod tests {
         // On, with none open: said, without asking.
         let on = Terminals::for_tests(true);
         let refused = terminal_with(&state, &ada_here, &calls, &reason, &on, quick).await.unwrap_err();
-        assert!(refused.starts_with("No terminal is open on the server now"), "{refused}");
+        assert!(refused.starts_with("No terminal is open or kept on the server now"), "{refused}");
         // Open: the call needs a reason, and a number of lines if it gives one.
         let id = on.open_running("printf 'build \\033[31mfailed\\033[0m: code %s\\n' $((40 + 2))", "code 42").await;
         let refused = terminal_with(&state, &ada_here, &calls, &json!({ "reason": "  " }), &on, quick).await.unwrap_err();
@@ -355,7 +371,7 @@ mod tests {
         assert!(terminal_with(&state, &ada_here, &calls, &zero, &on, quick).await.unwrap_err().contains("`lines`"));
         let nowhere = json!({ "reason": "x", "session": "Terminal 5" });
         let refused = terminal_with(&state, &ada_here, &calls, &nowhere, &on, quick).await.unwrap_err();
-        assert_eq!(refused, "No terminal called \"Terminal 5\" is open. Open now: Terminal 1.");
+        assert_eq!(refused, "No terminal is called \"Terminal 5\". The server has: Terminal 1.");
         assert!(newest(&state).await.is_none(), "nobody was asked");
 
         let ask = |who: &Caller, arguments: Value| {
@@ -378,7 +394,7 @@ mod tests {
             (request.deciders.as_str(), request.summary.as_str(), request.state.as_str(), request.decided_at),
             ("admin", "To see why the build failed.", "pending", None)
         );
-        assert_eq!(request.terminal, Some(TerminalRead { session: "Terminal 1".into(), lines: 2000 }));
+        assert_eq!(request.terminal, Some(TerminalRead { session: "Terminal 1".into(), lines: 2000, ended: false }));
         // Neither Bo, who asked, nor the agent decides it; and one request waits at a time.
         assert!(matches!(decide(&state, bo, card, true).await, Err(ApiError::Forbidden(_))));
         assert!(matches!(decide(&state, claude, card, true).await, Err(ApiError::Forbidden(_))));
@@ -501,6 +517,46 @@ mod tests {
         assert!(recorded.iter().all(|c| !c.arguments.contains("ghp_")));
 
         on.close_for_tests(id).await;
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn an_ended_terminal_is_read_as_an_open_one_until_it_is_deleted() {
+        let _cards = CARDS.lock().await;
+        let (state, data, users) = workspace("terminal-ended").await;
+        let agent = users[3].id;
+        let quick = Duration::from_millis(300);
+        let calls = Arc::new(Calls::default());
+        let ada_here = Caller { place: Some((1, None)), ..caller(&users, 0) };
+        let reason = json!({ "reason": "To see the build." });
+        let on = Terminals::for_tests(true);
+        let id = on.open_running("echo build-$((40 + 2)) failed; exit", "build-42").await;
+        on.ended_for_tests(id).await;
+
+        // With a card: it says the terminal ended (unanswered here).
+        let refused = terminal_with(&state, &ada_here, &calls, &reason, &on, quick).await.unwrap_err();
+        assert!(refused.starts_with("No admin answered in time"), "{refused}");
+        let (card, _, body, _) = newest(&state).await.unwrap();
+        assert!(body.contains("(session \"Terminal 1\", ended, last 200 lines): To see the build."), "{body}");
+        let request = crate::chat::message_by_id(&state.db, card).await.unwrap().unwrap().permission.unwrap();
+        assert_eq!(request.terminal, Some(TerminalRead { session: "Terminal 1".into(), lines: 200, ended: true }));
+
+        // Without asking: its last lines, and when it ended; named as the agent was told it.
+        crate::db::set_setting(&state.db, &format!("agent_terminals_unasked_{agent}"), Some("1")).await.unwrap();
+        let named = json!({ "reason": "To see the build.", "session": "Terminal 1 (ended)" });
+        let got = terminal_with(&state, &ada_here, &calls, &named, &on, quick).await.unwrap();
+        assert!(got["text"].as_str().unwrap().lines().any(|l| l == "build-42 failed"), "{got}");
+        assert!(got["ended"].as_str().unwrap().ends_with(" UTC"), "{got}");
+        assert!(got["ended_note"].as_str().unwrap().contains("has ended"), "{got}");
+        let recorded = crate::server_read::tests::recent_calls(&state, agent).await;
+        assert_eq!(recorded[0].arguments, "Terminal 1 (ended), last 200 lines: To see the build.");
+        assert_eq!(newest(&state).await.unwrap().0, card, "no card was posted");
+
+        // Deleted by an admin: gone for the agent too, and no one is asked.
+        on.close_for_tests(id).await;
+        let refused = terminal_with(&state, &ada_here, &calls, &reason, &on, quick).await.unwrap_err();
+        assert!(refused.starts_with("No terminal is open or kept on the server now"), "{refused}");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

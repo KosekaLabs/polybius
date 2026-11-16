@@ -273,6 +273,15 @@ impl Layout {
         }
     }
 
+    /// Where the admins' terminals are kept while the server is stopped, and those that ended until an admin deletes
+    /// them: each its scrollback and what is known of it (they may show secrets, so the folder is the server user's
+    /// alone, and never in a backup).
+    pub fn terminals(&self) -> PathBuf {
+        match self {
+            Self::Legacy { data } => data.join("terminals"),
+        }
+    }
+
     // The agent.
 
     /// The agent's folder: its home, its copies, its proposals, its own files (each shown where its view says, see
@@ -528,6 +537,7 @@ mod tests {
             (layout.update_log(), at("update.log")),
             (layout.earlier_update_log(), at("deploy.log")),
             (layout.database_copies(), at("backups")),
+            (layout.terminals(), at("terminals")),
             (layout.agent(), at("agent")),
             (layout.agent_home(), at("agent/home")),
             (layout.agent_tmp(), at("agent/tmp")),

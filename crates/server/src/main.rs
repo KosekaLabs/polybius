@@ -529,8 +529,10 @@ pub async fn serve(layout: Layout) -> Result<()> {
         }
     }
     // The messages being written are kept at once, should the connections be slow to close and the system stop the
-    // server outright; and again once they are closed.
+    // server outright; and again once they are closed. So are the terminals, whose shells end with the server: the next
+    // start keeps them, ended.
     drafts::flush(&state).await;
+    terminal::save();
     for task in serving {
         if let Ok(Err(e)) = task.await {
             tracing::error!("The server stopped with an error: {e}");
@@ -539,6 +541,7 @@ pub async fn serve(layout: Layout) -> Result<()> {
     // What is being written is committed before the server goes, and the messages being written are kept.
     folders::flush_all_drafts(&state).await;
     drafts::flush(&state).await;
+    terminal::save();
     cli::forget_socket(&state);
     Ok(())
 }

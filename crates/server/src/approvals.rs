@@ -585,11 +585,12 @@ pub async fn propose(
     Ok(id)
 }
 
-/// A request to read one of the admin's terminals: which one (its id, and its name as the card shows it), how many of
-/// its last lines, and why the agent asks.
+/// A request to read one of the admin's terminals: which one (its id, and its name as the card shows it), whether it
+/// had ended (what it showed last, kept until an admin deletes it), how many of its last lines, and why the agent asks.
 pub struct TerminalAsk {
     pub id: Id,
     pub name: String,
+    pub ended: bool,
     pub lines: usize,
     pub reason: String,
 }
@@ -633,7 +634,11 @@ pub async fn ask_terminal(
     wait: Duration,
     ended: impl std::future::Future<Output = ()>,
 ) -> TerminalAnswer {
-    let summary = json!({ "reason": ask.reason, "session": ask.name, "id": ask.id, "lines": ask.lines }).to_string();
+    let mut summary = json!({ "reason": ask.reason, "session": ask.name, "id": ask.id, "lines": ask.lines });
+    if ask.ended {
+        summary["ended"] = json!(true);
+    }
+    let summary = summary.to_string();
     let card = Card {
         kind: TERMINAL,
         tool: "terminal",
@@ -713,9 +718,10 @@ async fn post_terminal(state: &AppState, place: &Place, ask: &TerminalAsk, card:
     // (The reason is the agent's own text: no mention in it reaches anyone.)
     let reason = cut(&ask.reason, 500).replace('@', "\u{FF20}");
     let what = format!(
-        "{} asks to read a terminal on the server (session \"{}\", {})",
+        "{} asks to read a terminal on the server (session \"{}\", {}{})",
         agent.display_name,
         ask.name.replace('@', "\u{FF20}"),
+        if ask.ended { "ended, " } else { "" },
         last_lines(ask.lines)
     );
     let warning = "Terminal output may hold secrets (passwords, tokens, keys).";
@@ -985,6 +991,7 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
             let read = TerminalRead {
                 session: kept["session"].as_str().unwrap_or_default().to_owned(),
                 lines: kept["lines"].as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0),
+                ended: kept["ended"].as_bool().unwrap_or(false),
             };
             (kept["reason"].as_str().unwrap_or_default().to_owned(), Some(read), None)
         } else if kind == AUTHORSHIP {
