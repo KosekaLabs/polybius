@@ -33,6 +33,7 @@
 //! | `address.rs` | `SetAddress` | admins |
 //! | `access.rs` admins list, grant, revoke; `cli.rs` `admin` | `GrantAdmin` | admins (the command line: the server's holder) |
 //! | `agent_access.rs` folders and graphics card | `GiveAgentServerAccess` | admins |
+//! | `server_read.rs` reading the server: the right and its calls (each read is for an admin, unless an admin lets anyone) | `GiveAgentServerAccess` | admins |
 //! | `agents.rs` `claude_bin`, sign-in, sign-out | `SignInAgent` | admins |
 //! | `channel_data.rs` `view` (the folder's path on the server) | `SeeServerPaths` | admins |
 //! | `monitor.rs` view, live, still watching | `WatchServer` | admins, and those granted it |

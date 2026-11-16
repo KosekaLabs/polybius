@@ -48,6 +48,7 @@ mod reads;
 mod repos;
 mod resident;
 mod screentime;
+mod server_read;
 mod session_limit;
 mod space;
 mod subagents;
@@ -306,6 +307,7 @@ fn api() -> Router<AppState> {
         .route("/agents/{id}/folders", get(agent_access::view_folders).put(agent_access::edit_folders))
         .route("/agents/{id}/gpu", get(agent_access::view_gpu).put(agent_access::edit_gpu))
         .route("/agents/{id}/wake", get(wake::view).put(wake::edit))
+        .route("/agents/{id}/server", get(server_read::view).put(server_read::edit))
         .route("/pulls/{id}/merge", post(pulls::merge))
         .route("/pulls/{id}/comments", get(comments::list))
         .route("/pulls/{id}/conflicts", get(conflicts::list))
@@ -563,7 +565,7 @@ fn main() -> Result<()> {
     // nothing else of the server runs there.
     match args.first().map(String::as_str) {
         Some("mcp-approve") => return approvals::relay(args.get(1)),
-        Some("mcp-workspace") => return agent_tools::relay(args.get(1)),
+        Some("mcp-workspace") => return agent_tools::relay(args.get(1), args.get(2)),
         // The hook Claude Code runs before each subagent, which asks the server whether it may start.
         Some("subagent-gate") => return subagents::gate(args.get(1)),
         _ => {}
