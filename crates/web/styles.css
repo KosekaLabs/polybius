@@ -2472,6 +2472,46 @@
 		animation: rise var(--motion) both;
 	}
 
+	/* What a bug that stops the app shows (crash.rs): over everything, at the top, the one thing that still takes a
+	   click (Reload). */
+	.crash {
+		position: fixed;
+		top: calc(var(--space) + env(safe-area-inset-top, 0px));
+		left: 0;
+		right: 0;
+		z-index: 200;
+		display: flex;
+		align-items: center;
+		gap: var(--space);
+		width: max-content;
+		max-width: min(92vw, 36rem);
+		margin: 0 auto;
+		padding: var(--space-1-2) var(--space-1-2) var(--space-1-2) var(--space-2);
+		border-radius: 9999px;
+		font-size: 0.875rem;
+		pointer-events: auto;
+		animation: spawn var(--spawn) var(--ease) both;
+	}
+
+	.crash-words {
+		min-width: 0;
+		line-height: 1.35;
+	}
+
+	.crash-title {
+		color: rgb(var(--text));
+		font-weight: 500;
+	}
+
+	.crash-detail {
+		overflow: hidden;
+		color: rgb(var(--faint));
+		font-family: var(--font-mono);
+		font-size: 0.6875rem;
+		white-space: nowrap;
+		text-overflow: ellipsis;
+	}
+
 	/* ---------------------------------------------------------------------------------------------------------------
 	 * The repository.
 	 * ------------------------------------------------------------------------------------------------------------- */
