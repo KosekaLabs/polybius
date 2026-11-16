@@ -88,6 +88,12 @@ fn swipe_for_sidebar(store: Store) {
     let on_start = {
         let swipe = swipe.clone();
         Closure::<dyn FnMut(web_sys::Event)>::new(move |e: web_sys::Event| {
+            // A drag whose end never came (the element under its finger was taken off the page meanwhile, and the page
+            // never heard the finger lift) lets go of the sidebar now, which would else stay where it was left and take
+            // no touch.
+            if pane().is_some_and(|p| p.has_attribute("data-dragging")) {
+                release();
+            }
             let several = js_sys::Reflect::get(&e, &JsValue::from_str("touches"))
                 .ok()
                 .and_then(|t| js_sys::Reflect::get(&t, &JsValue::from_str("length")).ok())
@@ -170,12 +176,17 @@ fn swipe_for_sidebar(store: Store) {
             }
         })
     };
-    // A touch the browser takes over (a scroll it starts, a system gesture) puts the sidebar back where it was.
+    // A touch the browser takes over (a scroll it starts, a system gesture), or the page losing the focus or going to
+    // the background, puts the sidebar back where it was.
     let on_cancel = Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
         if swipe.borrow_mut().take().is_some() {
             release();
         }
     });
+    if let Some(window) = web_sys::window() {
+        let _ = window.add_event_listener_with_callback("blur", on_cancel.as_ref().unchecked_ref());
+    }
+    let _ = document.add_event_listener_with_callback("visibilitychange", on_cancel.as_ref().unchecked_ref());
     let passive = web_sys::AddEventListenerOptions::new();
     passive.set_passive(true);
     for (name, listener) in
