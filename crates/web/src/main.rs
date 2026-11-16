@@ -1,6 +1,7 @@
 //! The Polybius web client: a Sycamore app compiled to WebAssembly, installable as a PWA.
 
 mod activity;
+mod agent_access;
 mod api;
 mod app;
 mod appearance;
