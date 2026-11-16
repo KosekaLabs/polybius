@@ -12,7 +12,8 @@
 //! to oneself ("Writing…"), to an agent ("Grinding…"), or anything else ("Chatting…"). Each entry opens its party's
 //! profile (`profile.rs`) from a button shown on hover at its end, or from a long press on a touch screen. (A head stops
 //! an agent's work in the settings, Agents: `manage.rs`.) In a conversation, what people do there shows above
-//! one's editable bubble, unless their live draft shows it; an agent's work never does.
+//! one's editable bubble, unless their live draft shows it; an agent's work never does. A direct conversation's header
+//! shows its other party as their entry does (`party_lines`), and says there what they do, in place of the bubble.
 
 use gloo_timers::callback::Interval;
 use polybius_protocol::{
@@ -175,25 +176,35 @@ fn writing(to: Option<WritingTo>) -> &'static str {
     }
 }
 
-/// The words under a party's name in the sidebar: what they are doing (a person or an agent writing a draft, recording
-/// or attaching a file), else what an agent's own turn is doing, else their presence, the same for a person or an agent.
-pub fn line_under_name(status: Option<&PartyStatus>, now: f64, offset: i64) -> String {
+/// What a party is doing now, wherever it happens (never where), in a word or two: a person or an agent writing a draft
+/// (by to whom, `Writing…`), recording or attaching a file, else what an agent's own turn is doing. None while they do
+/// none of these.
+pub fn doing_words(status: Option<&PartyStatus>) -> Option<String> {
     if let Some(status) = status
         && status.activity == Some(Activity::Typing)
     {
-        return writing(status.writing_to).to_owned();
+        return Some(writing(status.writing_to).to_owned());
     }
     if let Some(activity) = status.and_then(|s| s.activity) {
         let mut words = doing(activity).to_owned();
         if let Some(first) = words.get_mut(..1) {
             first.make_ascii_uppercase();
         }
-        return format!("{words}…");
+        return Some(format!("{words}…"));
     }
-    match agent_state(status) {
-        Some(state) => state.to_owned(),
-        None => presence_words(status, now, offset),
-    }
+    agent_state(status).map(str::to_owned)
+}
+
+/// The words under a party's name in the sidebar: what they are doing (`doing_words`), else their presence, the same
+/// for a person or an agent.
+pub fn line_under_name(status: Option<&PartyStatus>, now: f64, offset: i64) -> String {
+    doing_words(status).unwrap_or_else(|| presence_words(status, now, offset))
+}
+
+/// The words under a party's name in the header of one's direct conversation with them: the sidebar's, but their
+/// presence after their handle (`@ada · Idle for 12 min`); what they are doing alone, as in the sidebar.
+pub fn line_in_header(status: Option<&PartyStatus>, handle: &str, now: f64, offset: i64) -> String {
+    doing_words(status).unwrap_or_else(|| format!("@{handle} · {}", presence_words(status, now, offset)))
 }
 
 /// A kind of device's icon (Solar's Linear style, as the sidebar's): a smartphone, a laptop, a monitor.
@@ -373,6 +384,68 @@ pub fn open_direct(store: Store, user_id: Id) {
     });
 }
 
+/// Where a party's lines show: their entry in the sidebar, or the header of one's direct conversation with them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lines {
+    /// The sidebar's entry: the name in the entry's size, the line under it small and faint.
+    Entry,
+    /// A direct conversation's header: the name its heading, larger and bolder; the line under it small and muted, their
+    /// handle before their presence (`line_in_header`); and what they are doing said to a screen reader as it changes.
+    Header,
+}
+
+/// A party's name and the line under it, the same in their sidebar entry and in the header of one's direct
+/// conversation with them, live: their name with their role right beside it, then for a person who is here the devices
+/// they are on (for an agent, how many of its subagents run, while any do); under them, what they are doing, else their
+/// presence. The place around them (the entry's pill, the header's button) is the caller's.
+pub fn party_lines(store: Store, user_id: Id, now: ReadSignal<f64>, place: Lines) -> View {
+    let name = create_selector(move || store.user(user_id).map(|u| u.display_name).unwrap_or_default());
+    let handle = create_selector(move || store.user(user_id).map(|u| u.username).unwrap_or_default());
+    let agent = store.user(user_id).is_some_and(|u| u.is_agent);
+    let line = create_selector(move || {
+        let at = now.get();
+        let offset = offset_at(at);
+        // (The handle copied out first: nothing else is read while the statuses are.)
+        let handle = handle.get_clone();
+        store.statuses.with(|all| match place {
+            Lines::Entry => line_under_name(all.get(&user_id), at, offset),
+            Lines::Header => line_in_header(all.get(&user_id), &handle, at, offset),
+        })
+    });
+    let tag = role_tag_of(store, user_id);
+    // (Only an agent has subagents; only a person, devices.)
+    let tags = if agent { subagents_tag(store, user_id) } else { device_tags(store, user_id) };
+    match place {
+        Lines::Entry => view! {
+            span(class="flex min-w-0 items-center gap-1/2") {
+                span(class="truncate") { (name.get_clone()) }
+                (tag)
+                (tags)
+            }
+            span(class="side-line") {
+                span(class="truncate") { (line.get_clone()) }
+            }
+        },
+        Lines::Header => {
+            // The header's line changes every minute with the presence: a screen reader is told only what they do.
+            let doing = create_selector(move || store.statuses.with(|all| doing_words(all.get(&user_id))));
+            view! {
+                span(class="flex min-w-0 items-center gap-1/2") {
+                    h1(class="truncate text-[15px] font-semibold leading-tight tracking-tight") { (name.get_clone()) }
+                    (tag)
+                    (tags)
+                }
+                // (Hidden from a screen reader only while it says what they do: the line below says it, as it changes.)
+                p(
+                    class="truncate text-xs text-muted",
+                    aria-hidden=move || if doing.with(Option::is_some) { "true" } else { "false" },
+                ) { (line.get_clone()) }
+                span(class="sr-only", aria-live="polite") { (doing.get_clone().unwrap_or_default()) }
+            }
+        }
+    }
+}
+
 /// A party in the sidebar: their picture (with a dot while they are here), their name with their role right beside it,
 /// then for a person who is here the devices they are on (for an agent, how many of its subagents run, while any do),
 /// and under them what they are doing, else their presence; a ring around the picture when their conversation with one has something new, and a
@@ -380,12 +453,6 @@ pub fn open_direct(store: Store, user_id: Id) {
 fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
     let direct = create_selector(move || direct_with(store, user_id));
     let name = create_selector(move || store.user(user_id).map(|u| u.display_name).unwrap_or_default());
-    let agent = store.user(user_id).is_some_and(|u| u.is_agent);
-    let line = create_selector(move || {
-        let at = now.get();
-        let offset = offset_at(at);
-        store.statuses.with(|all| line_under_name(all.get(&user_id), at, offset))
-    });
     let active = move || direct.get().is_some_and(|id| store.current.get() == Some(id) && store.screen.get() == Screen::Chat);
     let unread =
         move || direct.get().is_some_and(|id| store.unread.with(|u| u.contains(&id)) && store.current.get() != Some(id));
@@ -401,9 +468,7 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
         ring_frame(view! { (face(store, user_id, "h-9 w-9 text-xs")) (crate::player::stop_veil(move || direct.get())) });
     // While a voice message from one's conversation with them plays, a stop over the picture (a button of its own).
     let stop_voice = crate::player::stop_over_picture(store, move || direct.get());
-    let tag = role_tag_of(store, user_id);
-    // (Only an agent has subagents; only a person, devices.)
-    let tags = if agent { subagents_tag(store, user_id) } else { device_tags(store, user_id) };
+    let lines = party_lines(store, user_id, now, Lines::Entry);
     let held = crate::chat::hold_to_open(store, Dialog::Profile(user_id));
     view! {
         div(class="side-entry with-profile") {
@@ -420,16 +485,7 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
                 on:contextmenu=move |e: web_sys::MouseEvent| if crate::chat::held_press() { e.prevent_default() },
             ) {
                 (picture)
-                span(class="min-w-0 flex-1 leading-tight") {
-                    span(class="flex min-w-0 items-center gap-1/2") {
-                        span(class="truncate") { (name.get_clone()) }
-                        (tag)
-                        (tags)
-                    }
-                    span(class="side-line") {
-                        span(class="truncate") { (line.get_clone()) }
-                    }
-                }
+                span(class="min-w-0 flex-1 leading-tight") { (lines) }
             }
             button(
                 r#type="button",
@@ -510,9 +566,20 @@ pub fn new_conversation(store: Store) -> View {
     }
 }
 
+/// Whether what others do in a place shows above its editable bubble: everywhere but in a direct conversation itself,
+/// whose header says it (its other party's line, `line_in_header`). A thread's pane, which covers the header on a
+/// phone, still shows it.
+pub fn shown_above_bubble(kind: ChannelKind, thread_root: Option<Id>) -> bool {
+    kind != ChannelKind::Direct || thread_root.is_some()
+}
+
 /// What others are doing in a place (a conversation, or a thread in it), above its editable bubble: those whose draft
-/// shows there say it themselves, in their own bubble.
+/// shows there say it themselves, in their own bubble. Nothing in a direct conversation itself (`shown_above_bubble`).
 pub fn here(store: Store, channel_id: Id, thread_root: Option<Id>) -> View {
+    let kind = untrack(|| store.channel(channel_id).map(|c| c.kind));
+    if kind.is_some_and(|kind| !shown_above_bubble(kind, thread_root)) {
+        return view! {};
+    }
     let words = create_selector(move || {
         let me = store.me_id();
         let drafting = store.shared_drafts.with(|all| crate::drafts::writers_in(all, channel_id, thread_root, me));
@@ -660,6 +727,46 @@ mod tests {
         // Recording and attaching stay as they are, whatever is said of writing.
         let recording = PartyStatus { activity: Some(Activity::Recording), ..writes(Some(WritingTo::Others)) };
         assert_eq!(line(&recording), "Recording…");
+    }
+
+    #[test]
+    fn lines_in_a_direct_conversations_header() {
+        let now = 1_000.0 * 24.0 * 60.0 * MINUTE;
+        let line = |status: &PartyStatus| line_in_header(Some(status), "ada", now, 0);
+        // What they do, alone, word for word as their entry says it: to the one looking, elsewhere, an agent's own work.
+        let writes = |writing_to| PartyStatus { activity: Some(Activity::Typing), writing_to, ..PartyStatus::default() };
+        assert_eq!(line(&writes(Some(WritingTo::You))), "Writing…");
+        assert_eq!(line(&writes(Some(WritingTo::Others))), "Chatting…");
+        assert_eq!(line(&writes(Some(WritingTo::Agent))), "Grinding…");
+        let recording = PartyStatus { activity: Some(Activity::Recording), ..PartyStatus::default() };
+        assert_eq!(line(&recording), "Recording…");
+        let thinking = PartyStatus { presence: Presence::Online, thinking: true, ..PartyStatus::default() };
+        assert_eq!(line(&thinking), "Thinking…");
+        let tools = PartyStatus { tools: true, ..thinking.clone() };
+        assert_eq!(line(&tools), "Using tools…");
+        for status in [writes(Some(WritingTo::You)), recording, thinking, tools] {
+            assert_eq!(line(&status), line_under_name(Some(&status), now, 0));
+            assert_eq!(doing_words(Some(&status)).as_deref(), Some(line(&status).as_str()));
+        }
+        // Else their handle, then their presence as their entry says it, for a person or an agent.
+        let online = PartyStatus { presence: Presence::Online, subagents: 2, ..PartyStatus::default() };
+        assert_eq!(line(&online), "@ada · Online");
+        let idle = PartyStatus { presence: Presence::Idle, last_active: Some(before(now, 5.0)), ..PartyStatus::default() };
+        assert_eq!(line(&idle), "@ada · Idle for 5 min");
+        let gone = PartyStatus { last_online: Some(before(now, 125.0)), ..PartyStatus::default() };
+        assert_eq!(line(&gone), "@ada · Last online 2 h ago");
+        assert_eq!(line_in_header(None, "ada", now, 0), "@ada · Offline");
+        assert_eq!(doing_words(Some(&online)), None);
+        assert_eq!(doing_words(None), None);
+    }
+
+    #[test]
+    fn what_others_do_shows_above_the_bubble_but_in_a_direct_conversation() {
+        assert!(shown_above_bubble(ChannelKind::Channel, None));
+        assert!(shown_above_bubble(ChannelKind::Channel, Some(7)));
+        // A direct conversation's header says it; its thread's pane, which may cover the header, still does.
+        assert!(!shown_above_bubble(ChannelKind::Direct, None));
+        assert!(shown_above_bubble(ChannelKind::Direct, Some(7)));
     }
 
     fn on(devices: &[(Device, &str)]) -> Vec<OnDevice> {
