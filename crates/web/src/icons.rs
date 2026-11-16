@@ -10,6 +10,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     api,
+    i18n::tr,
     ui::{icon, input_value},
 };
 
@@ -33,8 +34,18 @@ pub async fn manifest() -> Option<Rc<Manifest>> {
     Some(manifest)
 }
 
-/// The styles offered, with their names.
-const STYLES: [(&str, &str); 4] = [("linear", "Linear"), ("bold", "Bold"), ("bold-duotone", "Duotone"), ("broken", "Broken")];
+/// The styles offered.
+const STYLES: [&str; 4] = ["linear", "bold", "bold-duotone", "broken"];
+
+/// A style's name, in the language shown.
+fn style_name(id: &str) -> &'static str {
+    match id {
+        "bold" => tr("Bold"),
+        "bold-duotone" => tr("Duotone"),
+        "broken" => tr("Broken"),
+        _ => tr("Linear"),
+    }
+}
 /// How many icons a search offers at most.
 const OFFERED: usize = 30;
 
@@ -316,7 +327,7 @@ pub fn icon_picker(selected: Signal<Option<String>>, styles: bool, hint: String)
     });
     let pick = move |name: String| selected.set(Some(format!("{}/{name}", style.get_clone_untracked())));
     let style_choice = if styles {
-        let segments = STYLES.iter().map(|(id, label)| crate::ui::Segment::new((*id).to_owned(), *label)).collect();
+        let segments = STYLES.iter().map(|id| crate::ui::Segment::new((*id).to_owned(), style_name(id))).collect();
         let choose = move |id: String| {
             style.set(id.clone());
             let current = selected.get_clone_untracked();
@@ -324,18 +335,18 @@ pub fn icon_picker(selected: Signal<Option<String>>, styles: bool, hint: String)
                 selected.set(Some(format!("{id}/{name}")));
             }
         };
-        crate::ui::segmented(segments, move || Some(style.get_clone()), choose, "", "Style")
+        crate::ui::segmented(segments, move || Some(style.get_clone()), choose, "", tr("Style"))
     } else {
         view! {}
     };
     let results = move || {
         match all.with(|m| m.as_ref().map(Option::is_some)) {
-            None => return view! { p(class="py-2 text-center text-sm text-faint") { "Loading the icons…" } },
+            None => return view! { p(class="py-2 text-center text-sm text-faint") { (tr("Loading the icons…")) } },
             Some(false) => {
                 return view! {
                     div(class="flex flex-col items-center gap-1 py-2 text-sm text-faint") {
-                        p { "The icons could not be loaded." }
-                        button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| load()) { "Try again" }
+                        p { (tr("The icons could not be loaded.")) }
+                        button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| load()) { (tr("Try again")) }
                     }
                 };
             }
@@ -344,9 +355,10 @@ pub fn icon_picker(selected: Signal<Option<String>>, styles: bool, hint: String)
         let (suggested, names) = found.get_clone();
         if names.is_empty() {
             let said = if query.with(|q| q.trim().is_empty()) {
-                "Describe the icon you want: “a rocket”, “money”, “the team”…"
+                // (The icons are found by English words: another language's hint says so.)
+                tr("Describe the icon you want: “a rocket”, “money”, “the team”…")
             } else {
-                "No icon fits that: try other words."
+                tr("No icon fits that: try other words.")
             };
             return view! { p(class="py-2 text-center text-sm text-faint") { (said) } };
         }
@@ -372,7 +384,7 @@ pub fn icon_picker(selected: Signal<Option<String>>, styles: bool, hint: String)
             })
             .collect::<Vec<_>>();
         let heading = if suggested {
-            view! { p(class="label") { "Suggested" } }
+            view! { p(class="label") { (tr("Suggested")) } }
         } else {
             view! {}
         };
@@ -387,8 +399,8 @@ pub fn icon_picker(selected: Signal<Option<String>>, styles: bool, hint: String)
                 span(class="pointer-events-none absolute top-[50%] left-1 -translate-y-1/2 text-faint") { (icon("magnifier", "h-4 w-4")) }
                 input(
                     class="field h-10 pl-4 text-sm",
-                    placeholder="Describe the icon",
-                    aria-label="Describe the icon",
+                    placeholder=tr("Describe the icon"),
+                    aria-label=tr("Describe the icon"),
                     autocomplete="off",
                     on:input=move |e: web_sys::Event| query.set(input_value(&e)),
                 )

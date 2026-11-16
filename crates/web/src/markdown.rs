@@ -382,8 +382,9 @@ pub fn runnable(lang: &str) -> bool {
     matches!(lang, "sh" | "bash" | "shell" | "zsh" | "console" | "terminal" | "shell-session")
 }
 
-/// A button of a code block's actions: what it does (`data-code`), its label and its Solar icon.
+/// A button of a code block's actions: what it does (`data-code`), its label (in the language shown) and its Solar icon.
 fn code_action(action: &str, label: &str, glyph: &str, extra: &str) -> String {
+    let label = escape(label);
     format!(
         "<button type=\"button\" class=\"code-action{extra}\" data-code=\"{action}\" aria-label=\"{label}\" title=\"{label}\">\
          <span class=\"icon\" style=\"--i:url(/icons/solar/linear/{glyph}.svg)\" aria-hidden=\"true\"></span></button>"
@@ -404,9 +405,9 @@ fn code_block(info: Option<&str>, code: &str) -> String {
         .and_then(|i| i.split(|c: char| c.is_whitespace() || c == ',' || c == '{').next())
         .map(str::to_ascii_lowercase)
         .filter(|t| !t.is_empty());
-    let mut actions = code_action("copy", "Copy", "copy", "");
+    let mut actions = code_action("copy", crate::i18n::tr("Copy"), "copy", "");
     if tag.as_deref().is_some_and(runnable) {
-        actions.push_str(&code_action("run", "Run in a terminal", "play", " code-run"));
+        actions.push_str(&code_action("run", crate::i18n::tr("Run in a terminal"), "play", " code-run"));
     }
     let data = tag.map(|t| format!(" data-lang=\"{}\"", escape(&t))).unwrap_or_default();
     // Its spans are the highlighter's own, and every character of the code in them is escaped.

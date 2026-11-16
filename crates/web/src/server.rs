@@ -18,6 +18,7 @@ use sycamore::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::{
+    i18n::{tr, trf},
     monitor::Monitor,
     store::{Screen, Store},
     terminal::{TerminalPane, Terminals},
@@ -61,9 +62,9 @@ fn link(store: Store) -> Link {
 
 fn link_words(link: Link) -> &'static str {
     match link {
-        Link::Up => "Connected",
-        Link::Down => "Server unreachable, reconnecting…",
-        Link::Connecting => "Connecting…",
+        Link::Up => tr("Connected"),
+        Link::Down => tr("Server unreachable, reconnecting…"),
+        Link::Connecting => tr("Connecting…"),
     }
 }
 
@@ -80,11 +81,14 @@ fn link_dot(link: Link) -> &'static str {
 fn last_contact_words(at: f64, now: f64) -> String {
     #[allow(clippy::cast_possible_truncation)]
     let at_ms = at as i64;
-    let since = match crate::parties::minutes_since(now, at_ms) {
-        0 => "just now".to_owned(),
-        minutes => format!("{} ago", crate::parties::short_span(minutes)),
-    };
-    format!("Last contact at {}, {since}.", crate::time::clock(at_ms))
+    let clock = crate::time::clock(at_ms);
+    match crate::parties::minutes_since(now, at_ms) {
+        0 => trf("Last contact at {time}, just now.", &[("time", &clock)]),
+        minutes => {
+            let span = crate::parties::short_span(minutes);
+            trf("Last contact at {time}, {span} ago.", &[("time", &clock), ("span", &span)])
+        }
+    }
 }
 
 fn storage() -> Option<web_sys::Storage> {
@@ -120,7 +124,7 @@ pub fn header_button(store: Store) -> View {
                 button(
                     r#type="button",
                     class="btn btn-icon server-button",
-                    aria-label="Server",
+                    aria-label=tr("Server"),
                     title=move || link_words(state.get()),
                     aria-current=move || if current.get() { "page" } else { "false" },
                     on:click=move |_| open(store),
@@ -152,11 +156,11 @@ fn unreachable(store: Store) -> View {
         div(class="server-unreachable", role="status") {
             div(class="glass pane flex max-w-sm flex-col items-center gap-1 p-2 text-center") {
                 span(class="channel-badge unreachable h-12 w-12") { (icon("server-minimalistic", "h-6 w-6")) }
-                h2(class="text-lg font-semibold tracking-tight") { "The server can't be reached right now" }
+                h2(class="text-lg font-semibold tracking-tight") { (tr("The server can't be reached right now")) }
                 p(class="text-sm text-muted") { (since) }
                 p(class="flex items-center gap-1/2 text-xs text-faint") {
                     span(class="link-dot down static", aria-hidden="true")
-                    "Reconnecting… The stats and the terminals come back by themselves."
+                    (tr("Reconnecting… The stats and the terminals come back by themselves."))
                 }
             }
         }
@@ -265,8 +269,8 @@ fn split(view_ref: NodeRef, height: Signal<Option<f64>>) -> View {
             role="separator",
             tabindex="0",
             aria-orientation="horizontal",
-            aria-label="The line between the stats and the terminals",
-            title="Drag to resize, double-click to fold the cards away",
+            aria-label=tr("The line between the stats and the terminals"),
+            title=tr("Drag to resize, double-click to fold the cards away"),
             aria-valuemin="0",
             aria-valuemax="100",
             aria-valuenow=move || format!("{:.0}", share.get()),
@@ -290,7 +294,7 @@ fn header(store: Store, monitor: Monitor, terminals: Terminals, both: ReadSignal
         if watching.get() {
             untrack(|| crate::monitor::header_line(monitor))
         } else {
-            view! { p(class="truncate text-xs text-muted") { "Your terminals on the server" } }
+            view! { p(class="truncate text-xs text-muted") { (tr("Your terminals on the server")) } }
         }
     };
     let parts = move || {
@@ -298,7 +302,7 @@ fn header(store: Store, monitor: Monitor, terminals: Terminals, both: ReadSignal
             return view! {};
         }
         untrack(|| {
-            let segments = [(Part::Stats, "chart-2", "Stats"), (Part::Terminal, "programming", "Terminal")]
+            let segments = [(Part::Stats, "chart-2", tr("Stats")), (Part::Terminal, "programming", tr("Terminal"))]
                 .into_iter()
                 .map(|(part, glyph, label)| {
                     let content = view! { (icon(glyph, "h-4 w-4")) span(class="hidden sm:inline") { (label) } };
@@ -306,7 +310,7 @@ fn header(store: Store, monitor: Monitor, terminals: Terminals, both: ReadSignal
                 })
                 .collect::<Vec<_>>();
             let show = move |part| crate::ui::cross_fade(move || terminals.part.set(part));
-            segmented(segments, move || Some(terminals.part.get()), show, "glass-chip shrink-0 md:hidden", "Parts")
+            segmented(segments, move || Some(terminals.part.get()), show, "glass-chip shrink-0 md:hidden", tr("Parts"))
         })
     };
     view! {
@@ -315,7 +319,7 @@ fn header(store: Store, monitor: Monitor, terminals: Terminals, both: ReadSignal
                 (crate::app::menu_button(store))
                 (crate::ui::channel_badge(Some("server-minimalistic".to_owned()), "h-9 w-9 flex-none", "h-[18px] w-[18px]"))
                 div(class="min-w-0 flex-1 px-1/3") {
-                    h1(class="truncate text-[15px] font-semibold leading-tight tracking-tight") { "Server" }
+                    h1(class="truncate text-[15px] font-semibold leading-tight tracking-tight") { (tr("Server")) }
                     (subtitle)
                 }
                 (parts)

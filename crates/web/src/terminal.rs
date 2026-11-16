@@ -26,6 +26,7 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::{
     api,
+    i18n::{tr, trf},
     menu::Choice,
     server::Part,
     store::{Screen, Store},
@@ -563,7 +564,7 @@ impl Terminals {
             return true;
         }
         if !load_xterm().await {
-            self.store.notice.set(Some("The terminal could not be loaded. Reload the page and try again.".into()));
+            self.store.notice.set(Some(tr("The terminal could not be loaded. Reload the page and try again.").into()));
             return false;
         }
         // (Drawn meanwhile, or closed, or the pane gone.)
@@ -578,7 +579,7 @@ impl Terminals {
             return false;
         };
         let (Ok(terminal), Some(fit)) = (Terminal::new(&options()), fit_addon()) else {
-            self.store.notice.set(Some("The terminal could not be loaded. Reload the page and try again.".into()));
+            self.store.notice.set(Some(tr("The terminal could not be loaded. Reload the page and try again.").into()));
             return false;
         };
         host.set_class_name("terminal-host");
@@ -747,7 +748,7 @@ impl Terminals {
     /// where it ran.
     pub fn run(self, command: String, target: Target, block: Option<web_sys::Element>) {
         if command.trim().is_empty() {
-            self.store.notice.set(Some("There is nothing to run in this block.".into()));
+            self.store.notice.set(Some(tr("There is nothing to run in this block.").into()));
             return;
         }
         spawn_local(async move {
@@ -769,7 +770,7 @@ impl Terminals {
                         let busy = self.tabs.with_untracked(|tabs| tabs.iter().find(|t| t.id == id).map(|t| t.name.clone()));
                         self.refresh().await;
                         self.activate(session.id, true);
-                        let busy = busy.unwrap_or_else(|| "That terminal".to_owned());
+                        let busy = busy.unwrap_or_else(|| tr("That terminal").to_owned());
                         self.store.notice.set(Some(elsewhere_words(&busy, &session.name)));
                     }
                     if let Some(block) = block {
@@ -778,7 +779,7 @@ impl Terminals {
                 }
                 Err(e) if e.status == 404 || e.status == 409 => {
                     self.ended(id);
-                    self.store.notice.set(Some("That terminal has ended: run it in another.".into()));
+                    self.store.notice.set(Some(tr("That terminal has ended: run it in another.").into()));
                 }
                 Err(e) => self.store.fail(e),
             }
@@ -789,7 +790,7 @@ impl Terminals {
     /// under the button, with a new one; with none ready, runs the block in a new terminal at once.
     fn offer(self, command: String, button: web_sys::Element, block: web_sys::Element) {
         if command.trim().is_empty() {
-            self.store.notice.set(Some("There is nothing to run in this block.".into()));
+            self.store.notice.set(Some(tr("There is nothing to run in this block.").into()));
             return;
         }
         spawn_local(async move {
@@ -804,7 +805,7 @@ impl Terminals {
     /// Shows a terminal, from a code block's "Show".
     fn show(self, id: Id) {
         if self.tabs.with_untracked(|tabs| !tabs.iter().any(|t| t.id == id)) {
-            self.store.notice.set(Some("That terminal was closed.".into()));
+            self.store.notice.set(Some(tr("That terminal was closed.").into()));
             return;
         }
         self.reveal();
@@ -828,14 +829,15 @@ async fn connected(id: Id) {
 
 /// What a Run says when it ran in a new terminal, not the one it was sent to.
 fn elsewhere_words(busy: &str, new: &str) -> String {
-    format!("{busy} had something typed or running, so it ran in a new one, {new}.")
+    trf("{busy} had something typed or running, so it ran in a new one, {new}.", &[("busy", &busy), ("new", &new)])
 }
 
 /// Says in a terminal that it ended.
 fn write_ended(id: Id) {
     LIVE.with_borrow(|live| {
         if let Some(l) = live.get(&id) {
-            let _ = l.terminal.write_text("\r\n\x1b[2mThis terminal has ended.\x1b[22m\r\n");
+            let ended = tr("This terminal has ended.");
+            let _ = l.terminal.write_text(&format!("\r\n\x1b[2m{ended}\x1b[22m\r\n"));
         }
     });
 }
@@ -852,12 +854,12 @@ fn say_where_it_ran(block: &web_sys::Element, session: &TerminalSession) {
             note
         }
     };
-    note.set_text_content(Some(&format!("Ran in {} · ", session.name)));
+    note.set_text_content(Some(&format!("{} · ", trf("Ran in {terminal}", &[("terminal", &session.name)]))));
     if let Ok(show) = document.create_element("button") {
         let _ = show.set_attribute("type", "button");
         let _ = show.set_attribute("data-code", "show");
         let _ = show.set_attribute("data-session", &session.id.to_string());
-        show.set_text_content(Some("Show"));
+        show.set_text_content(Some(tr("Show")));
         let _ = note.append_child(&show);
     }
 }
@@ -867,13 +869,13 @@ fn show_copied(button: web_sys::Element) {
     let Some(glyph) = button.query_selector(".icon").ok().flatten() else { return };
     let before = glyph.get_attribute("style").unwrap_or_default();
     let _ = glyph.set_attribute("style", "--i:url(/icons/solar/linear/check-circle.svg)");
-    let _ = button.set_attribute("aria-label", "Copied");
-    let _ = button.set_attribute("title", "Copied");
+    let _ = button.set_attribute("aria-label", tr("Copied"));
+    let _ = button.set_attribute("title", tr("Copied"));
     spawn_local(async move {
         TimeoutFuture::new(1_500).await;
         let _ = glyph.set_attribute("style", &before);
-        let _ = button.set_attribute("aria-label", "Copy");
-        let _ = button.set_attribute("title", "Copy");
+        let _ = button.set_attribute("aria-label", tr("Copy"));
+        let _ = button.set_attribute("title", tr("Copy"));
     });
 }
 
@@ -900,7 +902,7 @@ pub fn listen_for_code_buttons(store: Store, terminals: Terminals) {
                     if copied {
                         show_copied(shown);
                     } else {
-                        store.notice.set(Some("This browser would not copy it: select it and copy it instead.".into()));
+                        store.notice.set(Some(tr("This browser would not copy it: select it and copy it instead.").into()));
                     }
                 });
             }
@@ -939,11 +941,11 @@ fn run_menu(terminals: Terminals) -> View {
                         }
                     })
                     .collect();
-                choices.push(Choice::new(Target::New, "New terminal").with_icon("add-circle"));
+                choices.push(Choice::new(Target::New, tr("New terminal")).with_icon("add-circle"));
                 let Menu { button, lit, command, block, .. } = menu;
                 crate::menu::anchored(
                     button,
-                    "Run in",
+                    tr("Run in"),
                     choices,
                     lit,
                     move |target| terminals.run(command.clone(), target, Some(block.clone())),
@@ -972,13 +974,13 @@ fn tab(terminals: Terminals, id: Id) -> View {
             ) {
                 (icon("programming", "h-4 w-4"))
                 span { (shown.with(|(name, _)| name.clone())) }
-                (if shown.with(|(_, ended)| *ended) { view! { span(class="text-faint") { "ended" } } } else { view! {} })
+                (if shown.with(|(_, ended)| *ended) { view! { span(class="text-faint") { (tr("ended")) } } } else { view! {} })
             }
             button(
                 r#type="button",
                 class="terminal-tab-close",
-                aria-label="Close the terminal",
-                title="Close",
+                aria-label=tr("Close the terminal"),
+                title=tr("Close"),
                 on:click=move |_| terminals.close(id),
             ) { (icon("close-circle", "h-4 w-4")) }
         }
@@ -1070,7 +1072,7 @@ pub fn TerminalPane() -> View {
     let ids = create_selector(move || terminals.tabs.with(|tabs| tabs.iter().map(|t| t.id).collect::<Vec<_>>()));
 
     view! {
-        section(class="server-terminal glass pane", aria-label="Terminals") {
+        section(class="server-terminal glass pane", aria-label=tr("Terminals")) {
             div(class="terminal-bar") {
                 div(class="terminal-tabs", role="tablist") {
                     Keyed(list=ids, view=move |id| tab(terminals, id), key=|id| *id)
@@ -1078,8 +1080,8 @@ pub fn TerminalPane() -> View {
                 button(
                     r#type="button",
                     class="btn btn-icon btn-small",
-                    aria-label="New terminal",
-                    title="New terminal",
+                    aria-label=tr("New terminal"),
+                    title=tr("New terminal"),
                     on:click=move |_| spawn_local(async move {
                         terminals.open_new(true).await;
                     }),
@@ -1090,10 +1092,10 @@ pub fn TerminalPane() -> View {
                 (if ids.with(Vec::is_empty) {
                     view! {
                         div(class="terminal-empty") {
-                            p { "No terminal is open." }
+                            p { (tr("No terminal is open.")) }
                             button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| spawn_local(async move {
                                 terminals.open_new(true).await;
-                            })) { (icon("add-circle", "h-4 w-4")) "New terminal" }
+                            })) { (icon("add-circle", "h-4 w-4")) (tr("New terminal")) }
                         }
                     }
                 } else {
