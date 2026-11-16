@@ -12,6 +12,7 @@ use wasm_bindgen_futures::spawn_local;
 use crate::{
     api,
     code::{Load, blob_url, is_markdown, join, size_text},
+    i18n::{tr, trf},
     markdown,
     store::{CodeView, EditDraft, EditKey, Store},
     ui::icon,
@@ -94,7 +95,7 @@ impl Committing {
         let fresh = self.fresh.get_untracked() && self.branching.get_untracked();
         let new_branch = fresh.then(|| self.new_branch.get_clone_untracked().trim().to_owned());
         if new_branch.as_deref() == Some("") {
-            self.error.set(Some("Name the new branch.".into()));
+            self.error.set(Some(tr("Name the new branch.").into()));
             return None;
         }
         self.error.set(None);
@@ -126,24 +127,24 @@ fn commit_box(
         if !state.fresh.get() || !state.branching.get() {
             return view! {};
         }
-        let hint = format!("A pull request into {target} opens next, for the channel to review.");
+        let hint = trf("A pull request into {branch} opens next, for the channel to review.", &[("branch", &target)]);
         view! {
             div {
-                input(class="field font-mono text-sm", aria-label="The new branch's name", "spellcheck"="false", autocapitalize="off", autocomplete="off", bind:value=state.new_branch)
+                input(class="field font-mono text-sm", aria-label=tr("The new branch's name"), "spellcheck"="false", autocapitalize="off", autocomplete="off", bind:value=state.new_branch)
                 p(class="hint") { (hint) }
             }
         }
     };
-    let to_branch = format!("To {branch}");
+    let to_branch = trf("To {branch}", &[("branch", &branch)]);
     let places = crate::ui::segmented(
         vec![
             crate::ui::Segment::new(false, view! { (icon("git-branch", "h-4 w-4 shrink-0")) (to_branch) }),
-            crate::ui::Segment::new(true, view! { (icon("git-pull-request", "h-4 w-4 shrink-0")) "To a new branch" }),
+            crate::ui::Segment::new(true, view! { (icon("git-pull-request", "h-4 w-4 shrink-0")) (tr("To a new branch")) }),
         ],
         move || Some(state.fresh.get()),
         move |fresh| state.fresh.set(fresh),
         "glass-chip",
-        "Where the change goes",
+        tr("Where the change goes"),
     );
     let places = view! { div(class=move || if state.branching.get() { "" } else { "hidden" }) { (places) } };
     let error = move || match state.error.get_clone() {
@@ -156,12 +157,12 @@ fn commit_box(
             e.prevent_default();
             on_commit();
         }) {
-            input(class="field", aria-label="What the change is", placeholder=move || placeholder.get_clone(), maxlength="10000", bind:value=state.message)
+            input(class="field", aria-label=tr("What the change is"), placeholder=move || placeholder.get_clone(), maxlength="10000", bind:value=state.message)
             (places)
             (proposal())
             (error())
             div(class="flex items-center justify-end gap-1") {
-                button(r#type="button", class="btn btn-small", on:click=move |_| on_cancel()) { "Cancel" }
+                button(r#type="button", class="btn btn-small", on:click=move |_| on_cancel()) { (tr("Cancel")) }
                 button(r#type="submit", class=button_class, disabled=move || state.busy.with(Option::is_some) || !ready.get()) {
                     (state.busy.get_clone().unwrap_or_else(|| action.to_owned()))
                 }
@@ -187,7 +188,7 @@ fn send(
 ) {
     let from = store.code.get_clone_untracked();
     let Choice { message, new_branch } = choice;
-    state.show_busy(Some("Committing…".into()));
+    state.show_busy(Some(tr("Committing…").into()));
     let form = NewCommit { branch: branch.clone(), base, new_branch: new_branch.clone(), message, changes };
     spawn_local(async move {
         let committed = api::post::<Committed>(&format!("/api/channels/{channel}/repository/commits"), &form).await;
@@ -200,7 +201,7 @@ fn send(
                 done();
                 state.show_busy(None);
                 if !still() {
-                    store.notice.set(Some(format!("Committed to {}.", committed.branch)));
+                    store.notice.set(Some(trf("Committed to {branch}.", &[("branch", &committed.branch)])));
                     return;
                 }
                 if new_branch.is_some() {
@@ -279,7 +280,7 @@ fn line_endings(text: &str) -> Result<bool, &'static str> {
     if crlf == text.matches('\n').count() && crlf == text.matches('\r').count() {
         return Ok(true);
     }
-    Err("This file's lines end in different ways: change it with git, so they stay as they are.")
+    Err(tr("This file's lines end in different ways: change it with git, so they stay as they are."))
 }
 
 /// Where the editor reads a folder of a branch from (it answers the commit the branch is at).
@@ -383,14 +384,16 @@ pub(crate) fn editor(
                         Err(e) => return fail(e.message),
                     };
                     if bytes.len() > MAX_EDIT {
-                        return fail("This file is too large to change here: change it with git.".into());
+                        return fail(tr("This file is too large to change here: change it with git.").into());
                     }
                     if bytes[..bytes.len().min(8000)].contains(&0) {
-                        return fail("This file is not text: replace it by uploading another, or change it with git.".into());
+                        return fail(
+                            tr("This file is not text: replace it by uploading another, or change it with git.").into(),
+                        );
                     }
                     match String::from_utf8(bytes) {
                         Ok(decoded) => read = decoded,
-                        Err(_) => return fail("This file's text is not UTF-8: change it with git.".into()),
+                        Err(_) => return fail(tr("This file's text is not UTF-8: change it with git.").into()),
                     }
                 }
                 let ends_crlf = match line_endings(&read) {
@@ -459,9 +462,9 @@ pub(crate) fn editor(
         target.with(|t| {
             let t = t.trim();
             if t.is_empty() || t.ends_with('/') {
-                Some("Name the file.")
+                Some(tr("Name the file."))
             } else if t.starts_with('/') || t.split('/').any(|n| n.is_empty() || n == "." || n == "..") {
-                Some("A path is names apart by single slashes.")
+                Some(tr("A path is names apart by single slashes."))
             } else {
                 None
             }
@@ -559,10 +562,10 @@ pub(crate) fn editor(
     let title = {
         let shown = match &path {
             Some(path) => file_name(path),
-            None if folder.is_empty() => "A new file".to_owned(),
-            None => format!("A new file in {folder}"),
+            None if folder.is_empty() => tr("A new file").to_owned(),
+            None => trf("A new file in {folder}", &[("folder", &folder)]),
         };
-        let on = format!("on {branch}");
+        let on = trf("on {branch}", &[("branch", &branch)]);
         view! {
             div(class="flex flex-wrap items-center gap-1 px-1/3") {
                 (icon(if new_file { "file-add" } else { "pen" }, "h-5 w-5 opacity-70"))
@@ -578,7 +581,7 @@ pub(crate) fn editor(
         let (discard, forget, fresh_path) = (start.clone(), forget.clone(), initial_path.clone());
         view! {
             div(class="flex flex-wrap items-center gap-1 rounded bg-[var(--hover)] py-1 pr-1 pl-2 text-sm text-text") {
-                span(class="min-w-0 flex-1") { "Your changes not yet committed are back." }
+                span(class="min-w-0 flex-1") { (tr("Your changes not yet committed are back.")) }
                 button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| {
                     // Loading first: the draft is not written back while it is put away.
                     loaded.set(Load::Loading);
@@ -587,7 +590,7 @@ pub(crate) fn editor(
                     state.message.set(String::new());
                     target.set(fresh_path.clone());
                     discard();
-                }) { "Discard them" }
+                }) { (tr("Discard them")) }
             }
         }
     };
@@ -597,17 +600,17 @@ pub(crate) fn editor(
         }
         view! {
             (crate::ui::segmented(
-                vec![crate::ui::Segment::new(false, "Write"), crate::ui::Segment::new(true, "Preview")],
+                vec![crate::ui::Segment::new(false, tr("Write")), crate::ui::Segment::new(true, tr("Preview"))],
                 move || Some(preview.get()),
                 move |shown| preview.set(shown),
                 "glass-chip",
-                "Write or preview",
+                tr("Write or preview"),
             ))
         }
     };
     let preview_rev = branch.clone();
     let body = move || match loaded.get_clone() {
-        Load::Loading => view! { p(class="px-1 py-2 text-sm text-faint") { "Loading…" } },
+        Load::Loading => view! { p(class="px-1 py-2 text-sm text-faint") { (tr("Loading…")) } },
         Load::Failed(message) => view! { p(class="px-1 py-2 text-sm text-muted") { (message) } },
         Load::Ready(()) if preview.get() && markdown_file.get() => {
             let (at, dir) = (base.get_clone().unwrap_or_else(|| preview_rev.clone()), target.with(|t| parent(t.trim())));
@@ -618,7 +621,7 @@ pub(crate) fn editor(
         Load::Ready(()) => view! {
             textarea(
                 class=move || if wraps.get() { "code-editor wrap" } else { "code-editor" },
-                aria-label="The file's text",
+                aria-label=tr("The file's text"),
                 "spellcheck"="false",
                 autocapitalize="off",
                 autocomplete="off",
@@ -632,16 +635,16 @@ pub(crate) fn editor(
     // The path's field is made once (remade, it would lose the caret at each keystroke); only its hint changes.
     let hint = move || match problem.get() {
         Some(problem) if renamed.get() || new_file => view! { p(class="hint") { (problem) } },
-        _ if renamed.get() && !new_file => view! { p(class="hint") { "Committing moves the file here." } },
+        _ if renamed.get() && !new_file => view! { p(class="hint") { (tr("Committing moves the file here.")) } },
         _ => view! {},
     };
-    let box_view = commit_box(branch.clone(), placeholder, "Commit", false, state, ready, on_commit, on_cancel);
+    let box_view = commit_box(branch.clone(), placeholder, tr("Commit"), false, state, ready, on_commit, on_cancel);
     view! {
         div(class="space-y-1 px-1 pb-2 sm:px-1") {
             (title)
             (notice())
             div(class=move || if is_ready.get() { "" } else { "hidden" }) {
-                input(class="field font-mono text-sm", aria-label="The file's path", placeholder="folder/name.md", "spellcheck"="false", autocapitalize="off", autocomplete="off", bind:value=target)
+                input(class="field font-mono text-sm", aria-label=tr("The file's path"), placeholder=tr("folder/name.md"), "spellcheck"="false", autocapitalize="off", autocomplete="off", bind:value=target)
                 (hint())
             }
             (toggle())
@@ -702,7 +705,7 @@ pub(crate) fn uploads(
             .map(|(index, item)| {
                 #[allow(clippy::cast_possible_truncation)]
                 let size = size_text(item.size as i64);
-                let note = if item.replaces { "replaces the one here" } else { "" };
+                let note = if item.replaces { tr("replaces the one here") } else { "" };
                 let name = item.name.clone();
                 view! {
                     li(class="flex items-center gap-1 py-1/3 pl-1/3") {
@@ -710,7 +713,7 @@ pub(crate) fn uploads(
                         span(class="min-w-0 flex-1 truncate text-sm text-text") { (name) }
                         span(class="shrink-0 text-xs text-faint") { (note) }
                         span(class="shrink-0 text-xs tabular-nums text-faint") { (size) }
-                        button(r#type="button", class="btn btn-icon btn-small", aria-label="Leave it out", title="Leave it out", disabled=move || state.busy.with(Option::is_some), on:click=move |_| picked.update(|p| { if index < p.len() { p.remove(index); } })) {
+                        button(r#type="button", class="btn btn-icon btn-small", aria-label=tr("Leave it out"), title=tr("Leave it out"), disabled=move || state.busy.with(Option::is_some), on:click=move |_| picked.update(|p| { if index < p.len() { p.remove(index); } })) {
                             (icon("close-circle", "h-4 w-4"))
                         }
                     }
@@ -723,7 +726,7 @@ pub(crate) fn uploads(
         move || {
             let files = picked.get_clone_untracked();
             if let Some(big) = files.iter().find(|f| f.size > MAX_UPLOAD) {
-                state.error.set(Some(format!("{} is larger than 32 MB: add it with git.", big.name)));
+                state.error.set(Some(trf("{name} is larger than 32 MB: add it with git.", &[("name", &big.name)])));
                 return;
             }
             // Everything read now: the uploads finish (and are committed) even if the person looks elsewhere meanwhile.
@@ -733,7 +736,7 @@ pub(crate) fn uploads(
                 let total = files.len();
                 let mut changes = Vec::with_capacity(total);
                 for (index, item) in files.iter().enumerate() {
-                    state.show_busy(Some(format!("Uploading {} of {total}…", index + 1)));
+                    state.show_busy(Some(trf("Uploading {n} of {total}…", &[("n", &(index + 1)), ("total", &total)])));
                     let url = format!("/api/channels/{channel}/repository/blobs");
                     match api::send_blob::<UploadedBlob>("POST", &url, &item.file).await {
                         Ok(blob) => changes.push(FileEdit::Write {
@@ -743,7 +746,10 @@ pub(crate) fn uploads(
                             new: false,
                         }),
                         Err(e) => {
-                            let problem = format!("{} could not be uploaded: {}", item.name, e.message);
+                            let problem = trf(
+                                "{name} could not be uploaded: {problem}",
+                                &[("name", &item.name), ("problem", &e.message)],
+                            );
                             if state.error.is_alive() {
                                 state.show_busy(None);
                                 state.error.set(Some(problem));
@@ -764,11 +770,15 @@ pub(crate) fn uploads(
             });
         }
     };
-    let title = format!("Upload to {}", if folder.is_empty() { "the top folder".to_owned() } else { folder.clone() });
+    let title = if folder.is_empty() {
+        tr("Upload to the top folder").to_owned()
+    } else {
+        trf("Upload to {folder}", &[("folder", &folder)])
+    };
     let box_view = commit_box(
         branch,
         placeholder,
-        "Commit",
+        tr("Commit"),
         false,
         state,
         ready,
@@ -824,9 +834,17 @@ pub(crate) fn deletion(
             send(store, channel, info, branch.clone(), tip.get_clone_untracked(), changes, state, choice, next, || {});
         }
     };
-    let question = format!("Delete {name} from {branch}? Its history keeps it.");
-    let box_view =
-        commit_box(branch, *placeholder, "Delete", true, state, *ready, Rc::new(commit), Rc::new(move || asking.set(false)));
+    let question = trf("Delete {name} from {branch}? Its history keeps it.", &[("name", &name), ("branch", &branch)]);
+    let box_view = commit_box(
+        branch,
+        *placeholder,
+        tr("Delete"),
+        true,
+        state,
+        *ready,
+        Rc::new(commit),
+        Rc::new(move || asking.set(false)),
+    );
     view! {
         section(class="merge-box") {
             p(class="flex items-center gap-1 text-sm font-medium text-text") { (icon("trash-bin-minimalistic", "h-4 w-4")) (question) }
