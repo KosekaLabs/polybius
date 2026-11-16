@@ -874,22 +874,38 @@ pub struct Message {
 }
 
 /// Something the agent asks to be allowed to do as it works (a command, a change to a file, carrying out its plan),
-/// or a new version of the workspace's instructions it proposes, answered in the conversation (`POST
-/// /api/agent/requests/{id}`). `deciders` says who may answer: `members` (the conversation's members, and the admin),
-/// `admins` (the admin only, as the admin chose) or `admin` (a proposal: the admin, always); `state` is `pending`,
-/// `allowed`, `denied`, `expired` or, for a proposal whose file changed since, `outdated`.
+/// a new version of the workspace's instructions it proposes, or a read of one of the admin's terminals, answered in
+/// the conversation (`POST /api/agent/requests/{id}`). `deciders` says who may answer: `members` (the conversation's
+/// members, and the admin), `admins` (the admin only, as the admin chose) or `admin` (a proposal or a terminal's read:
+/// the admin, always); `state` is `pending`, `allowed`, `denied`, `expired` or, for a proposal whose file changed
+/// since, `outdated`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionRequest {
     pub id: Id,
     /// Claude Code's name for the tool (`Bash`, `Edit`…), and what it does, in words (`Run a command`).
     pub tool: String,
     pub action: String,
-    /// What exactly: the command, the file, the plan, or the tool's input, short; for a proposal, its diff.
+    /// What exactly: the command, the file, the plan, or the tool's input, short; for a proposal, its diff; for a
+    /// terminal's read, why the agent asks.
     pub summary: String,
     pub deciders: String,
     pub state: String,
     /// Who answered it, by name.
     pub decided_by: Option<String>,
+    /// When it was answered, or expired (none while it waits).
+    #[serde(default)]
+    pub decided_at: Option<Timestamp>,
+    /// A request to read one of the admin's terminals: which one, and how much of it.
+    #[serde(default)]
+    pub terminal: Option<TerminalRead>,
+}
+
+/// What the agent asks to read of one of the admin's terminals: the terminal, by its name (`Terminal 2`), and how many
+/// of its last lines, given once, read only, if the admin approves.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalRead {
+    pub session: String,
+    pub lines: u32,
 }
 
 /// What `POST /api/agent/requests/{id}` takes: whether the agent may do what it asked.

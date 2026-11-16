@@ -1,9 +1,9 @@
 //! The agent's own tools in the workspace: who is in it (`parties`), its channels (`channels`), reading its
 //! conversations (`read`), and writing in them as people do, through a draft its members see live (`draft`, `attach`,
 //! `send`, see `drafting`), or at once (`post`), to answer, to pass a message on ("tell Sam I liked the demo") or to
-//! tell someone what needs them. It also sees what the others are writing (`drafts`), and updates Polybius (`update`).
-//! Everyone in the workspace, person or agent, is a party, and each has a role: the admin (exactly one), an agent, or a
-//! member.
+//! tell someone what needs them. It also sees what the others are writing (`drafts`), updates Polybius (`update`), and
+//! asks to read one of the admin's terminals (`terminal`). Everyone in the workspace, person or agent, is a party, and
+//! each has a role: the admin (exactly one), an agent, or a member.
 //!
 //! They reach Claude Code as an MCP server, which is this very program (`polybius mcp-workspace SOCKET`, bound read
 //! only into the container), beside the approvals relay: each call goes over a socket the server opens for that piece
@@ -22,6 +22,10 @@
 //!   admin let), so no one gets through it an update they could not start themselves, and not while its own background
 //!   tasks run (the restart would wait for them). The update starts in the background; the restart waits for the
 //!   agent's work to end.
+//! - It reads one of the admin's terminals (`terminal`, see `terminal_read`) only by asking, each time: a card names the
+//!   terminal and how many of its last lines, with the agent's reason, for the admin alone to decide (whoever asked the
+//!   agent's work), and only an approval gives it one read-only snapshot of them. Terminals off, or none open, it is not
+//!   even asked.
 
 use std::{
     collections::{HashSet, VecDeque},
@@ -38,8 +42,10 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use crate::{AppState, auth::role, db::now, jobs::Place};
 
 mod drafting;
+mod terminal_read;
 
 pub use drafting::{Folders, unsent};
+pub use terminal_read::LONGEST_WAIT;
 
 /// The tools' MCP server, as Claude Code names it: its tools are `mcp__polybius-workspace__parties` and so on.
 /// (Claude Code keeps the name `workspace` for one of its own, and leaves out a server called that.)
@@ -89,6 +95,11 @@ pub struct Calls {
     wrote: Mutex<Vec<Place>>,
     /// The places where it has a draft it wrote in this piece of work, and types, until its turn ends.
     typing: Mutex<HashSet<Place>>,
+    /// Its requests to read a terminal: how many it made, and whether one is waiting for the admin.
+    terminal_asks: Mutex<(usize, bool)>,
+    /// Whether the piece of work ended, and the way a request still waiting is told.
+    over: std::sync::atomic::AtomicBool,
+    ended: tokio::sync::Notify,
 }
 
 fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -123,6 +134,21 @@ impl Calls {
     /// posted again). What it wrote is forgotten, for the next turn.
     pub fn wrote_in(&self, at: Place) -> bool {
         std::mem::take(&mut *held(&self.wrote)).contains(&at)
+    }
+
+    /// The piece of work ended: what still waits for a person stops waiting.
+    pub fn end(&self) {
+        self.over.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.ended.notify_waiters();
+    }
+
+    /// Done when the piece of work ends.
+    async fn ending(&self) {
+        let told = self.ended.notified();
+        if self.over.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        told.await;
     }
 
     /// A turn of `agent`'s ended: it no longer types where it left a draft (the draft stays, to finish or send later).
@@ -197,6 +223,7 @@ impl Drop for Tools {
     fn drop(&mut self) {
         self.listening.abort();
         let _ = std::fs::remove_file(&self.socket);
+        self.calls.end();
         self.rested();
     }
 }
@@ -226,6 +253,7 @@ pub fn told(asker: &User, here: Option<&str>) -> String {
         ),
         None => "Your answer here is posted for you.".to_owned(),
     };
+    let terminal = if crate::terminal::shared().enabled() { terminal_read::TOLD } else { "" };
     format!(
         "Your workspace tools (`mcp__{SERVER}__…`) let you see and reach the people here. Everyone in the workspace, \
          person or agent, is a party, with a role: the admin (one), an agent, or a member. `parties` and `channels` say \
@@ -241,7 +269,7 @@ pub fn told(asker: &User, here: Option<&str>) -> String {
          sparingly, and never to reach what {asker} may not see or change. Whoever answers elsewhere is answered in \
          that conversation, not here. `update` updates Polybius (it builds what Polybius follows in its update source, \
          then restarts into it) when both you and {asker} may update: it starts in the background, and Polybius \
-         restarts only once your work ends, so after calling it, say that it started and end your turn at once."
+         restarts only once your work ends, so after calling it, say that it started and end your turn at once.{terminal}"
     )
 }
 
@@ -314,6 +342,7 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "send" => drafting::send(state, caller, calls, arguments).await,
         "drafts" => drafting::drafts(state, caller, arguments).await,
         "update" => update(state, caller).await,
+        "terminal" => terminal_read::terminal(state, caller, calls, arguments, &crate::terminal::shared()).await,
         _ => Err(format!("There is no tool called {tool}.")),
     }
 }
@@ -917,6 +946,29 @@ fn listing() -> Value {
             },
         },
         {
+            "name": "terminal",
+            "description": "Asks the admin to let you read one of their terminals on the server, once: a card shows them \
+                the terminal, how many of its last lines and your reason (and warns that a terminal may show secrets), \
+                and only they decide, whoever you work for. The call waits for their answer (10 minutes at most). \
+                Approved, it gives one read-only snapshot of those lines as plain text, with the terminal's name and \
+                the time; denied or unanswered, a refusal: then go on without it, and do not ask again unless the \
+                admin asks you to. Only when the admin turned terminals on and one is open (else it says so without \
+                asking). Ask only when the request needs what a terminal shows, say exactly why, and never pass on a \
+                secret you read.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "reason": { "type": "string", "description": "Why you need to read it, in a sentence: the admin \
+                        reads it on the card." },
+                    "session": { "type": "string", "description": "Which terminal: its name (`Terminal 2`), its \
+                        number (`2`) or its id. Not given: the one the admin used last." },
+                    "lines": { "type": "integer", "description": "How many of its last lines: 200 if not given, at \
+                        most 2000." },
+                },
+                "required": ["reason"],
+            },
+        },
+        {
             "name": "update",
             "description": "Updates Polybius: builds what it follows in its update source (a version branch, dev or a \
                 tag, as set in Settings, Updates), then restarts into the new version. Only when you may update and so \
@@ -1063,7 +1115,7 @@ pub(crate) mod tests {
     fn the_tools_are_listed() {
         let listed = listing();
         let names: Vec<&str> = listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["parties", "channels", "read", "post", "draft", "attach", "send", "drafts", "update"]);
+        assert_eq!(names, ["parties", "channels", "read", "post", "draft", "attach", "send", "drafts", "terminal", "update"]);
         assert_eq!(listed["tools"][5]["inputSchema"]["required"], json!(["to", "path"]));
         assert_eq!(listed["tools"][6]["inputSchema"]["required"], json!(["to"]));
         assert_eq!(listed["tools"][3]["inputSchema"]["required"], json!(["to", "text"]));
