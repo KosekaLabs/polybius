@@ -478,6 +478,32 @@ const MIGRATIONS: &[&str] = &[
         FROM users WHERE may_deploy = 1 AND is_admin = 0;
     DROP INDEX one_admin;
     ",
+    // 32: what Polybius keeps for its agents to look up (see `downloads` and `told`). Who fetched each file an agent
+    // sent, by kind (`view`: shown in place, or opened in a tab; `download`: downloaded), with the first and latest
+    // time and how many times; and the notices Polybius gave each agent on its own, newest kept (where, for whom, what
+    // kind, its words).
+    "
+    CREATE TABLE file_fetches (
+        attachment_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        first_at INTEGER NOT NULL,
+        last_at INTEGER NOT NULL,
+        times INTEGER NOT NULL,
+        PRIMARY KEY (attachment_id, user_id, kind)
+    );
+    CREATE TABLE agent_notices (
+        id INTEGER PRIMARY KEY,
+        agent_id INTEGER NOT NULL,
+        asker_id INTEGER NOT NULL,
+        channel_id INTEGER NOT NULL,
+        thread_root INTEGER,
+        kind TEXT NOT NULL,
+        words TEXT NOT NULL,
+        at INTEGER NOT NULL
+    );
+    CREATE INDEX agent_notices_by_agent ON agent_notices(agent_id, id);
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:

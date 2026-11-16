@@ -1,0 +1,691 @@
+//! The tools the agent looks things up with, so that whatever Polybius tells it on its own it can also ask for itself
+//! (the Blueprint's "Agents: notices and tools"): who has read a message (`seen`), who viewed or downloaded a file it
+//! sent (`downloads`), whether a party is here (`presence`), where its session stands (`session`), its work on branches
+//! not merged yet (`unmerged`), and what Polybius told it lately (`notices`). Each answers only what the person it
+//! works for may see, as `read` does.
+
+use polybius_protocol::{Activity, Attachment, Channel, ChannelKind, Id, Message, Presence, User, WritingTo, access};
+use serde_json::{Value, json};
+
+use super::{Caller, Target, failed, id_in, target, time};
+use crate::{AppState, db::now};
+
+/// How many notices `notices` gives when not told, and at most.
+const NOTICES_DEFAULT: i64 = 20;
+const NOTICES_MAX: i64 = 100;
+
+/// Whether the agent may look into `channel` for whom it works, as `read` may read it: its direct conversation with a
+/// party (for that party, or a head), a channel it is in (for a member, or a head), an archived channel the heads let
+/// it read. With how the tools name it.
+pub(super) async fn place_for(state: &AppState, caller: &Caller, channel: &Channel) -> Result<String, String> {
+    let (asker, agent) = (&caller.asker, &caller.agent);
+    let head = crate::access::reaches_every_channel(asker);
+    let name = || async { super::place_name(state, channel, agent.id).await.unwrap_or_else(|| format!("#{}", channel.id)) };
+    match channel.kind {
+        ChannelKind::Direct => {
+            let Some(other) = channel.members.iter().find(|m| **m != agent.id).filter(|_| channel.members.contains(&agent.id))
+            else {
+                return Err("That conversation is not yours: you look only into your own.".into());
+            };
+            if *other != asker.id && !head {
+                return Err(format!(
+                    "Only that party and the workspace's heads see your conversation with them, and {} asked this work: \
+                     you cannot look into it for them.",
+                    asker.display_name
+                ));
+            }
+            Ok(name().await)
+        }
+        ChannelKind::Channel if channel.archived_at.is_some() => {
+            let archived = crate::archive::readable_archived(state, agent.id, asker).await;
+            if archived.iter().any(|c| c.id == channel.id) {
+                Ok(format!("#{} (archived)", channel.name))
+            } else {
+                Err(format!("#{} is archived, and not yours to read for {}.", channel.name, asker.display_name))
+            }
+        }
+        ChannelKind::Channel => {
+            if !channel.members.contains(&agent.id) {
+                return Err(format!("You are not in #{}: you look only into the channels you are in.", channel.name));
+            }
+            if !channel.members.contains(&asker.id) && !head {
+                return Err(format!(
+                    "{} is not in #{}, and asked this work: you cannot look into it for them.",
+                    asker.display_name, channel.name
+                ));
+            }
+            Ok(name().await)
+        }
+    }
+}
+
+/// A message and its conversation, if the agent may look into it for whom it works.
+async fn message_for(state: &AppState, caller: &Caller, id: Id) -> Result<(Message, Channel, String), String> {
+    let missing = || format!("There is no message {id}.");
+    let message = crate::chat::message_by_id(&state.db, id).await.map_err(failed)?.ok_or_else(missing)?;
+    let channel = crate::chat::channel_by_id(&state.db, message.channel_id).await.map_err(failed)?.ok_or_else(missing)?;
+    let said = place_for(state, caller, &channel).await?;
+    Ok((message, channel, said))
+}
+
+/// A party as the lookups name them.
+fn named(user: &User) -> Value {
+    json!({ "name": user.display_name, "username": user.username, "role": access::workspace_role(user).id() })
+}
+
+/// `seen`: who among a conversation's parties has read up to a message (their read mark in its place is at or past
+/// it; for a thread's first message, their mark in the thread too), with when their mark last moved, and who has not.
+/// Its author is left out.
+pub(super) async fn seen(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Value, String> {
+    let id = id_in(arguments, "message")?.ok_or("Give the message's id, as `message`.")?;
+    let (message, channel, said) = message_for(state, caller, id).await?;
+    let marks = crate::reads::marks(&state.db, channel.id).await.map_err(failed)?;
+    let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
+    let in_place =
+        |root: Option<Id>| root == message.thread_root || (message.thread_root.is_none() && root == Some(message.id));
+    let (mut read, mut not_read) = (Vec::new(), Vec::new());
+    for user in users.iter().filter(|u| channel.members.contains(&u.id) && u.id != message.author_id) {
+        let mark = marks
+            .iter()
+            .filter(|m| m.user_id == user.id && in_place(m.thread_root) && m.message_id >= message.id)
+            .min_by_key(|m| m.at);
+        match mark {
+            Some(mark) => {
+                let mut shown = named(user);
+                shown["up_to"] = json!(mark.message_id);
+                shown["at"] = json!(time(mark.at, false));
+                read.push(shown);
+            }
+            None => not_read.push(named(user)),
+        }
+    }
+    let author = users.iter().find(|u| u.id == message.author_id);
+    Ok(json!({
+        "message": message.id,
+        "in": said,
+        "thread": message.thread_root,
+        "author": author.map(|a| a.display_name.as_str()),
+        "read": read,
+        "not_read": not_read,
+        "note": "`at` is when their read mark last moved there: they had read the message by then.",
+    }))
+}
+
+/// The files `downloads` is asked about: a file (by its id, or by its name: in the message, if given, else the newest
+/// the agent sent with that name), or the files of a message; each with its message. Only the agent's own.
+async fn files_asked(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Vec<(Attachment, Id, Id)>, String> {
+    let message = id_in(arguments, "message")?;
+    let agent = caller.agent.id;
+    let not_yours = "You did not send that file: you look up only the files you sent.";
+    let by_id = async |id: Id| -> Result<(Attachment, Id, Id), String> {
+        let missing = || format!("There is no file {id} in a message.");
+        let (file, uploader, sent) =
+            crate::files::attachment_by_id(&state.db, id).await.map_err(failed)?.ok_or_else(missing)?;
+        let sent = sent.ok_or_else(missing)?;
+        if uploader != agent {
+            return Err(not_yours.into());
+        }
+        Ok((file, uploader, sent))
+    };
+    match (&arguments["file"], message) {
+        (Value::Number(n), message) => {
+            let found = by_id(n.as_i64().ok_or("`file` is a file's id, or its name.")?).await?;
+            if message.is_some_and(|m| m != found.2) {
+                return Err("That file was not sent with that message.".into());
+            }
+            Ok(vec![found])
+        }
+        (Value::String(name), message) if !name.trim().is_empty() => {
+            let name = name.trim();
+            let found: Option<Id> = {
+                let conn = state.db.conn().await;
+                let mut rows = conn
+                    .query(
+                        "SELECT id FROM attachments WHERE uploader_id = ?1 AND name = ?2 AND message_id IS NOT NULL
+                         AND (?3 = 0 OR message_id = ?3) ORDER BY id DESC LIMIT 1",
+                        (agent, name, message.unwrap_or(0)),
+                    )
+                    .await
+                    .map_err(|e| failed(e.into()))?;
+                match rows.next().await.map_err(|e| failed(e.into()))? {
+                    Some(row) => Some(row.get(0).map_err(|e| failed(e.into()))?),
+                    None => None,
+                }
+            };
+            let id = found.ok_or_else(|| match message {
+                Some(m) => format!("You sent no file called {name} with message {m}."),
+                None => format!("You sent no file called {name}."),
+            })?;
+            Ok(vec![by_id(id).await?])
+        }
+        (Value::Null, Some(message)) => {
+            let sent = crate::chat::message_by_id(&state.db, message)
+                .await
+                .map_err(failed)?
+                .ok_or_else(|| format!("There is no message {message}."))?;
+            if sent.author_id != agent {
+                return Err("You did not send that message: you look up only the files you sent.".into());
+            }
+            if sent.attachments.is_empty() {
+                return Err(format!("Message {message} has no file."));
+            }
+            Ok(sent.attachments.into_iter().map(|file| (file, agent, message)).collect())
+        }
+        (Value::Null | Value::String(_), None) => Err("Give `message` (one you sent with files) or `file`.".into()),
+        _ => Err("`file` is a file's id, or its name.".into()),
+    }
+}
+
+/// `downloads`: for a file the agent sent (or each file of a message it sent), who viewed it (shown in place, opened,
+/// played, previewed) and who downloaded it, each with their first and latest time and how many times, and the people
+/// of its conversation who have not downloaded it.
+pub(super) async fn downloads(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Value, String> {
+    let files = files_asked(state, caller, arguments).await?;
+    let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
+    let mut listed = Vec::new();
+    for (file, _, message) in files {
+        let (_, channel, said) = message_for(state, caller, message).await?;
+        let fetches = crate::downloads::fetches(&state.db, file.id).await.map_err(failed)?;
+        let shown = |kind: crate::downloads::Fetch| -> Vec<Value> {
+            fetches
+                .iter()
+                .filter(|f| f.kind == kind)
+                .filter_map(|f| {
+                    let mut shown = named(users.iter().find(|u| u.id == f.user)?);
+                    shown["first"] = json!(time(f.first_at, false));
+                    shown["latest"] = json!(time(f.last_at, false));
+                    shown["times"] = json!(f.times);
+                    Some(shown)
+                })
+                .collect()
+        };
+        let downloaded: Vec<Id> =
+            fetches.iter().filter(|f| f.kind == crate::downloads::Fetch::Download).map(|f| f.user).collect();
+        let not_downloaded: Vec<Value> = users
+            .iter()
+            .filter(|u| channel.members.contains(&u.id) && !u.is_agent && !downloaded.contains(&u.id))
+            .map(named)
+            .collect();
+        listed.push(json!({
+            "file": file.id,
+            "name": file.name,
+            "message": message,
+            "in": said,
+            "viewed": shown(crate::downloads::Fetch::View),
+            "downloaded": shown(crate::downloads::Fetch::Download),
+            "not_downloaded": not_downloaded,
+        }));
+    }
+    Ok(json!({
+        "files": listed,
+        "note": "Viewed: shown in the conversation, opened in a tab, played or previewed. Downloaded: saved as a file. \
+                 Kept from when Polybius began keeping it; agents' fetches are not kept.",
+    }))
+}
+
+/// What a party is doing, in words, as the agent sees it (`writing_to` said from its side).
+fn doing(status: &polybius_protocol::PartyStatus) -> Option<String> {
+    let words = match status.activity {
+        Some(Activity::Typing) => match status.writing_to {
+            Some(WritingTo::You) => "writing to you",
+            Some(WritingTo::Agent) => "writing to an agent",
+            _ => "writing",
+        },
+        Some(Activity::Recording) => "recording a voice message",
+        Some(Activity::Attaching) => "attaching a file",
+        None if status.tools => "using tools",
+        None if status.thinking => "thinking",
+        None => return None,
+    };
+    Some(words.to_owned())
+}
+
+/// `presence`: whether a party (or everyone, if none is given) is here: online, idle or offline, when they were last
+/// online, since when they are idle, which devices they are on, what they are doing (never where), and for an agent,
+/// whether it is thinking and how many subagents it runs. Everyone sees as much in the sidebar.
+pub(super) async fn presence(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Value, String> {
+    let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
+    let chosen: Vec<User> = match arguments["party"].as_str().map(str::trim).filter(|p| !p.is_empty()) {
+        Some(party) => match target(state, party).await? {
+            Target::Party(user) => vec![user],
+            Target::Channel(_) => return Err("Give a party, as @username.".into()),
+        },
+        None => users.into_iter().filter(|u| u.id != caller.agent.id).collect(),
+    };
+    let now = now();
+    let listed: Vec<Value> = chosen
+        .iter()
+        .map(|user| {
+            let status = state.live.track(|tracker| tracker.status(user.id, caller.agent.id, now));
+            let mut shown = named(user);
+            shown["presence"] = json!(match status.presence {
+                Presence::Online => "online",
+                Presence::Idle => "idle",
+                Presence::Offline => "offline",
+            });
+            if let Some(at) = status.last_online.filter(|_| status.presence != Presence::Online) {
+                shown["last_online"] = json!(time(at, false));
+            }
+            if let Some(at) = status.last_active {
+                shown["idle_since"] = json!(time(at, false));
+            }
+            if let Some(doing) = doing(&status) {
+                shown["doing"] = json!(doing);
+            }
+            if !status.on.is_empty() {
+                let devices: Vec<Value> =
+                    status.on.iter().map(|d| json!({ "kind": d.kind.label().to_lowercase(), "name": d.name })).collect();
+                shown["devices"] = json!(devices);
+            }
+            if user.is_agent {
+                shown["subagents"] = json!(status.subagents);
+            }
+            shown
+        })
+        .collect();
+    Ok(json!({
+        "parties": listed,
+        "note": "Online: active in the last five minutes; idle: connected, not active since; offline: no page open.",
+    }))
+}
+
+/// A length of time in words, to the minute: `2 hours 10 minutes`, `45 minutes`, `less than a minute`.
+fn span(ms: i64) -> String {
+    let minutes = ms.max(0) / 60_000;
+    let plural = |n: i64, one: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") };
+    match (minutes / 60, minutes % 60) {
+        (0, 0) => "less than a minute".to_owned(),
+        (0, m) => plural(m, "minute"),
+        (h, 0) => plural(h, "hour"),
+        (h, m) => format!("{} {}", plural(h, "hour"), plural(m, "minute")),
+    }
+}
+
+/// `session`: where the agent's session (or piece of work run once) stands: since when it runs, its limit and the time
+/// left (it is told twenty minutes before to round things up, and has ten minutes of grace at it), its subagents (here,
+/// in all, and the most it may run), its background tasks, and an update under way.
+pub(super) async fn session(state: &AppState, caller: &Caller) -> Result<Value, String> {
+    let agent = caller.agent.id;
+    let place = caller.place;
+    let now = now();
+    let setting = crate::session_limit::limit(state, agent).await;
+    let as_ms = |d: std::time::Duration| i64::try_from(d.as_millis()).unwrap_or(i64::MAX);
+    let (kind, started, limit, rounding_up) = match place.and_then(crate::resident::life) {
+        Some((age, limit, warned)) => ("a session that stays between messages", Some(now - as_ms(age)), limit, warned),
+        None => {
+            let job = place.and_then(|p| {
+                crate::jobs::snapshot().into_iter().find(|j| j.user_id == agent && (j.channel_id, j.thread_root) == p)
+            });
+            ("a piece of work run once", job.map(|j| j.started_at), setting, false)
+        }
+    };
+    let mut answer = json!({ "kind": kind, "limit": crate::session_limit::in_words(limit) });
+    if let Some(started) = started {
+        answer["started"] = json!(time(started, false));
+        if let Some(limit) = limit {
+            let ends = started.saturating_add(as_ms(limit));
+            answer["ends_at"] = json!(time(ends, false));
+            answer["left"] = json!(span(ends - now));
+            answer["rounding_up"] = json!(rounding_up || ends - now <= as_ms(crate::resident::LIMITS.last_call));
+        }
+    }
+    answer["at_its_limit"] = json!(format!(
+        "Told {} before it to round things up, then {} more to finish once it comes.",
+        span(as_ms(crate::resident::LIMITS.last_call)),
+        span(as_ms(crate::resident::LIMITS.overtime))
+    ));
+    answer["subagents"] = json!({
+        "here": place.map_or(0, crate::subagents::at_work_in),
+        "in_all": crate::subagents::at_work(),
+        "at_most": crate::subagents::limit(state, agent).await,
+    });
+    answer["background_tasks"] = json!(place.is_some_and(crate::resident::in_background));
+    if let polybius_protocol::UpdateState::Running { step, .. } = crate::deploy::phase() {
+        answer["update"] = json!(format!("Under way: {step}. Polybius restarts once your work ends."));
+    } else if crate::work::paused() {
+        answer["update"] = json!("A restart is coming: nothing new starts until it is done.");
+    }
+    Ok(answer)
+}
+
+/// `unmerged`: the agent's work on branches of their own, not on their channel's main branch yet, in the channels it
+/// may change for whom it works (every channel, for a head): what it is told of as each turn begins.
+pub(super) async fn unmerged(state: &AppState, caller: &Caller) -> Result<Value, String> {
+    let listed: Vec<Value> = crate::work::unmerged::listed(state, &caller.asker, caller.place)
+        .await
+        .into_iter()
+        .map(|found| {
+            json!({
+                "channel": found.channel,
+                "branch": found.branch,
+                "repository": found.repository,
+                "why": found.why,
+                "from_here": found.here,
+                "leave_it": found.held,
+            })
+        })
+        .collect();
+    let note = if listed.is_empty() {
+        "None: all your work is on the main branches."
+    } else {
+        "Merge each into the main branch in its copy (`git fetch <repository> <branch>`, then `git merge FETCH_HEAD`), \
+         except those to leave: they wait for a head."
+    };
+    Ok(json!({ "branches": listed, "note": note }))
+}
+
+/// A time a tool is given, in UTC, as the tools show them (`2026-11-16 22:51`, seconds optional): in milliseconds.
+fn parse_time(given: &str) -> Option<i64> {
+    let given = given.trim().trim_end_matches("UTC").trim();
+    let (date, clock) = given.split_once([' ', 'T']).unwrap_or((given, "00:00"));
+    let mut date = date.split('-').map(str::parse::<i64>);
+    let (year, month, day) = (date.next()?.ok()?, date.next()?.ok()?, date.next()?.ok()?);
+    let mut clock = clock.split(':').map(str::parse::<i64>);
+    let (hour, minute) = (clock.next()?.ok()?, clock.next().unwrap_or(Ok(0)).ok()?);
+    let second = clock.next().unwrap_or(Ok(0)).ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    // Days from 1970-01-01 to a civil date (Howard Hinnant's algorithm, as `db::utc` reads them back).
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let yoe = year - era * 400;
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(((days * 86_400) + hour * 3600 + minute * 60 + second) * 1000)
+}
+
+/// `notices`: what Polybius told the agent on its own lately (people's messages' notices, its scheduled looks, what it
+/// was told for it alone, the notes of a restart or of its session's limit, and the reminders that came with them),
+/// oldest first: the newest `limit`, after a notice (`since` its number) or from a time (`since` a time, in UTC). Only
+/// those of work asked by whom it works for now, where they can still see (all of them, for a head).
+pub(super) async fn notices(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Value, String> {
+    let limit = arguments["limit"].as_i64().unwrap_or(NOTICES_DEFAULT).clamp(1, NOTICES_MAX);
+    let (after, from) = match &arguments["since"] {
+        Value::Null => (None, None),
+        Value::Number(n) => (Some(n.as_i64().ok_or("`since` is a notice's number, or a time.")?), None),
+        Value::String(s) if s.trim().is_empty() => (None, None),
+        Value::String(s) => match s.trim().parse::<Id>() {
+            Ok(number) => (Some(number), None),
+            Err(_) => {
+                (None, Some(parse_time(s).ok_or("`since` is a notice's number, or a time such as 2026-11-16 22:50 (UTC).")?))
+            }
+        },
+        _ => return Err("`since` is a notice's number, or a time.".into()),
+    };
+    let head = crate::access::reaches_every_channel(&caller.asker);
+    let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
+    // (Every one kept that is asked for, a few hundred at most: then those it may show, the newest of them.)
+    let kept = crate::told::logged(state, caller.agent.id, after, from, crate::told::KEPT).await;
+    let mut places: std::collections::HashMap<Id, Option<String>> = std::collections::HashMap::new();
+    let mut listed = Vec::new();
+    for logged in kept.iter().filter(|l| head || l.asker == caller.asker.id) {
+        let said = match places.get(&logged.place.0) {
+            Some(said) => said.clone(),
+            None => {
+                let channel = crate::chat::channel_by_id(&state.db, logged.place.0).await.ok().flatten();
+                let said = match channel {
+                    Some(channel) => place_for(state, caller, &channel).await.ok(),
+                    None => None,
+                };
+                places.insert(logged.place.0, said.clone());
+                said
+            }
+        };
+        let Some(said) = said else { continue };
+        let asked = users.iter().find(|u| u.id == logged.asker).map(|u| u.display_name.clone());
+        listed.push(json!({
+            "number": logged.id,
+            "time": time(logged.at, false),
+            "in": said,
+            "thread": logged.place.1,
+            "kind": logged.kind,
+            "for": asked,
+            "words": logged.words,
+        }));
+    }
+    let left_out = listed.len().saturating_sub(limit as usize);
+    listed.drain(..left_out);
+    let note = match (listed.is_empty(), left_out) {
+        (true, _) => "None in that time.".to_owned(),
+        (false, 0) => "Oldest first.".to_owned(),
+        (false, n) => format!("Oldest first: {n} older ones left out (`since` a number gives those after it)."),
+    };
+    Ok(json!({ "notices": listed, "note": note }))
+}
+
+#[cfg(test)]
+mod tests {
+    use polybius_protocol::NewMessage;
+
+    use super::*;
+    use crate::agent_tools::{
+        Calls, call,
+        tests::{caller, workspace},
+    };
+
+    fn say(body: &str, thread_root: Option<Id>, attachments: Vec<Id>) -> NewMessage {
+        NewMessage { body: body.into(), thread_root, attachments, anchor: None }
+    }
+
+    fn names(listed: &Value) -> Vec<&str> {
+        listed.as_array().unwrap().iter().map(|p| p["username"].as_str().unwrap()).collect()
+    }
+
+    #[tokio::test]
+    async fn seen_says_who_read_up_to_a_message_where_the_asker_may_look() {
+        let (state, data, users) = workspace("seen").await;
+        let calls = Calls::default();
+        let (ada, bo, cy) = (caller(&users, 0), caller(&users, 1), caller(&users, 2));
+        let team = crate::chat::channel_by_id(&state.db, 3).await.unwrap().unwrap();
+        // Bo's "Lunch?" (1), Cy's answer in its thread (2): Cy has read the thread, so Bo's message too; the agent not.
+        crate::reads::mark(&state, users[2].id, &team, Some(1), 2).await;
+        let got = call(&state, &bo, &calls, "seen", &json!({ "message": 1 })).await.unwrap();
+        assert_eq!((got["in"].as_str(), got["author"].as_str()), (Some("#team"), Some("Bo")));
+        assert_eq!((names(&got["read"]), names(&got["not_read"])), (vec!["cy"], vec!["claude"]));
+        assert_eq!(got["read"][0]["up_to"], 2);
+        // A reply: read by whoever's thread mark is at or past it.
+        let got = call(&state, &bo, &calls, "seen", &json!({ "message": 2 })).await.unwrap();
+        assert_eq!((names(&got["read"]), names(&got["not_read"])), (vec![] as Vec<&str>, vec!["bo", "claude"]));
+        // A mark in the conversation outside threads does not read a reply; at or past a message there, it does.
+        let (later, _) = crate::chat::post_anchored(&state, 3, &users[1], say("Noon?", None, vec![]), None).await.unwrap();
+        crate::reads::mark(&state, users[3].id, &team, None, later.id).await;
+        let got = call(&state, &cy, &calls, "seen", &json!({ "message": later.id })).await.unwrap();
+        assert_eq!((names(&got["read"]), names(&got["not_read"])), (vec!["claude"], vec!["cy"]));
+        // A head looks anywhere the agent is; a member only where they are; never into others' conversation.
+        assert!(call(&state, &ada, &calls, "seen", &json!({ "message": 1 })).await.is_ok());
+        let (general, _) = crate::chat::post_anchored(&state, 1, &users[0], say("Hi.", None, vec![]), None).await.unwrap();
+        let refused = call(&state, &cy, &calls, "seen", &json!({ "message": general.id })).await.unwrap_err();
+        assert!(refused.contains("Cy is not in #general"), "{refused}");
+        let refused = call(&state, &ada, &calls, "seen", &json!({ "message": 3 })).await.unwrap_err();
+        assert!(refused.contains("not yours"), "{refused}");
+        assert!(call(&state, &bo, &calls, "seen", &json!({})).await.unwrap_err().contains("`message`"));
+        assert!(call(&state, &bo, &calls, "seen", &json!({ "message": 999 })).await.unwrap_err().contains("no message 999"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn downloads_says_who_viewed_and_downloaded_a_file_the_agent_sent() {
+        use crate::downloads::{Fetch, record};
+        let (state, data, users) = workspace("downloads-tool").await;
+        let calls = Calls::default();
+        let (bo, cy) = (caller(&users, 1), caller(&users, 2));
+        // The agent's plot (1) and Bo's own file (2).
+        state
+            .db
+            .conn()
+            .await
+            .execute_batch(
+                "INSERT INTO attachments (uploader_id, name, mime, size, kind, created_at)
+                 VALUES (4, 'plot.png', 'image/png', 3, 'image', 0), (2, 'notes.txt', 'application/octet-stream', 3, 'file', 0);",
+            )
+            .await
+            .unwrap();
+        let (sent, _) = crate::chat::post_anchored(&state, 3, &users[3], say("The plot.", None, vec![1]), None).await.unwrap();
+        let (bos, _) = crate::chat::post_anchored(&state, 3, &users[1], say("Mine.", None, vec![2]), None).await.unwrap();
+        let now = crate::db::now();
+        record(&state.db, 1, users[1].id, Fetch::View, now).await.unwrap();
+        record(&state.db, 1, users[1].id, Fetch::Download, now + 1_000).await.unwrap();
+        record(&state.db, 1, users[2].id, Fetch::View, now + 2_000).await.unwrap();
+        for asked in [json!({ "message": sent.id }), json!({ "file": 1 }), json!({ "file": "plot.png" })] {
+            let got = call(&state, &bo, &calls, "downloads", &asked).await.unwrap();
+            let file = &got["files"][0];
+            assert_eq!(
+                (file["name"].as_str(), file["message"].as_i64(), file["in"].as_str()),
+                (Some("plot.png"), Some(sent.id), Some("#team"))
+            );
+            assert_eq!(names(&file["viewed"]), ["bo", "cy"]);
+            assert_eq!(names(&file["downloaded"]), ["bo"]);
+            assert_eq!(names(&file["not_downloaded"]), ["cy"]);
+            assert_eq!(file["downloaded"][0]["times"], 1);
+        }
+        // Only the agent's own files, as it sent them; and only where the asker may look.
+        for asked in [json!({ "file": 2 }), json!({ "message": bos.id })] {
+            let refused = call(&state, &bo, &calls, "downloads", &asked).await.unwrap_err();
+            assert!(refused.starts_with("You did not send that"), "{refused}");
+        }
+        assert!(
+            call(&state, &bo, &calls, "downloads", &json!({ "file": "nothing.png" }))
+                .await
+                .unwrap_err()
+                .contains("no file called")
+        );
+        assert!(call(&state, &bo, &calls, "downloads", &json!({ "file": 1, "message": bos.id })).await.is_err());
+        assert!(call(&state, &bo, &calls, "downloads", &json!({})).await.is_err());
+        state.db.conn().await.execute("INSERT INTO attachments (uploader_id, name, mime, size, kind, created_at) VALUES (4, 'b.png', 'image/png', 3, 'image', 0)", ()).await.unwrap();
+        let (general, _) =
+            crate::chat::post_anchored(&state, 1, &users[3], say("For Ada.", None, vec![3]), None).await.unwrap();
+        let refused = call(&state, &cy, &calls, "downloads", &json!({ "message": general.id })).await.unwrap_err();
+        assert!(refused.contains("Cy is not in #general"), "{refused}");
+        // A message deleted takes who fetched its files with it.
+        crate::files::delete_for(&state.db, &state.layout.files(), &[sent.id]).await.unwrap();
+        assert!(crate::downloads::fetches(&state.db, 1).await.unwrap().is_empty());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn presence_session_and_unmerged_as_the_agent_is_told_them() {
+        let (state, data, users) = workspace("presence").await;
+        let calls = Calls::default();
+        let bo = caller(&users, 1);
+        // Bo, offline; then on a laptop, online.
+        let got = call(&state, &bo, &calls, "presence", &json!({ "party": "@bo" })).await.unwrap();
+        assert_eq!((got["parties"][0]["presence"].as_str(), got["parties"][0].get("devices")), (Some("offline"), None));
+        let now = crate::db::now();
+        state.live.track(|tracker| tracker.connect(1, users[1].id, polybius_protocol::Device::Laptop, now));
+        let got = call(&state, &bo, &calls, "presence", &json!({ "party": "@bo" })).await.unwrap();
+        assert_eq!(got["parties"][0]["presence"], "online");
+        assert_eq!(got["parties"][0]["devices"], json!([{ "kind": "laptop", "name": "" }]));
+        // Everyone but the agent, without a party; never a channel.
+        let got = call(&state, &bo, &calls, "presence", &json!({})).await.unwrap();
+        assert_eq!(names(&got["parties"]), ["ada", "bo", "cy"]);
+        assert!(call(&state, &bo, &calls, "presence", &json!({ "party": "#team" })).await.is_err());
+        // Its session: run once here, from when its work began, with the admin's limit and its subagents.
+        let got = call(&state, &bo, &calls, "session", &json!({})).await.unwrap();
+        assert_eq!(
+            (got["kind"].as_str(), got["limit"].as_str(), got.get("started")),
+            (Some("a piece of work run once"), Some("3 hours"), None)
+        );
+        let team = crate::chat::channel_by_id(&state.db, 3).await.unwrap().unwrap();
+        let place = (3, None);
+        let job = crate::jobs::Job::begin(&state, &team, place, users[3].id, users[1].id);
+        let working = crate::agent_tools::Caller { place: Some(place), ..bo.clone() };
+        let got = call(&state, &working, &calls, "session", &json!({})).await.unwrap();
+        assert!(got["started"].is_string() && got["ends_at"].is_string(), "{got}");
+        assert!(["3 hours", "2 hours 59 minutes"].contains(&got["left"].as_str().unwrap()), "{got}");
+        assert_eq!((got["rounding_up"].as_bool(), got["subagents"]["here"].as_i64()), (Some(false), Some(0)));
+        drop(job);
+        // Its branches not merged: none here.
+        let got = call(&state, &bo, &calls, "unmerged", &json!({})).await.unwrap();
+        assert_eq!(got["branches"], json!([]));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn notices_are_looked_up_for_whom_the_agent_works() {
+        let (state, data, users) = workspace("notices").await;
+        let calls = Calls::default();
+        let (ada, bo, cy) = (caller(&users, 0), caller(&users, 1), caller(&users, 2));
+        let agent = users[3].id;
+        let (direct, _) = crate::chat::direct_between(&state, agent, users[2].id).await.unwrap();
+        crate::told::log(&state, agent, users[1].id, (3, None), "message", "Bo wrote to you in #team.").await;
+        crate::told::log(&state, agent, users[2].id, (direct.id, None), "told", "Cy came back online.").await;
+        crate::told::log(&state, agent, users[1].id, (3, Some(1)), "note", "Your session reaches its limit.").await;
+        // Bo sees his own, where he can still look; Cy hers; a head all.
+        let got = call(&state, &bo, &calls, "notices", &json!({})).await.unwrap();
+        let words: Vec<&str> = got["notices"].as_array().unwrap().iter().map(|n| n["words"].as_str().unwrap()).collect();
+        assert_eq!(words, ["Bo wrote to you in #team.", "Your session reaches its limit."]);
+        assert_eq!((got["notices"][1]["in"].as_str(), got["notices"][1]["thread"].as_i64()), (Some("#team"), Some(1)));
+        assert_eq!(got["notices"][0]["for"], "Bo");
+        let got = call(&state, &cy, &calls, "notices", &json!({})).await.unwrap();
+        assert_eq!((got["notices"].as_array().unwrap().len(), got["notices"][0]["in"].as_str()), (1, Some("@cy")));
+        let all = call(&state, &ada, &calls, "notices", &json!({})).await.unwrap();
+        assert_eq!(all["notices"].as_array().unwrap().len(), 3);
+        // After a notice, or from a time; the newest few.
+        let first = all["notices"][0]["number"].as_i64().unwrap();
+        let got = call(&state, &ada, &calls, "notices", &json!({ "since": first })).await.unwrap();
+        assert_eq!(got["notices"].as_array().unwrap().len(), 2);
+        let got = call(&state, &ada, &calls, "notices", &json!({ "since": "2999-01-01 00:00" })).await.unwrap();
+        assert_eq!((got["notices"].as_array().unwrap().len(), got["note"].as_str()), (0, Some("None in that time.")));
+        let got = call(&state, &ada, &calls, "notices", &json!({ "limit": 1 })).await.unwrap();
+        assert_eq!(got["notices"][0]["words"], "Your session reaches its limit.");
+        assert!(got["note"].as_str().unwrap().contains("2 older ones left out"));
+        assert!(call(&state, &ada, &calls, "notices", &json!({ "since": "soon" })).await.is_err());
+        // Once Bo is no longer in #team, he no longer sees what was told there.
+        state.db.conn().await.execute("DELETE FROM members WHERE channel_id = 3 AND user_id = 2", ()).await.unwrap();
+        let got = call(&state, &bo, &calls, "notices", &json!({})).await.unwrap();
+        assert_eq!(got["notices"], json!([]));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn read_shows_a_card_and_how_it_was_decided() {
+        let (state, data, users) = workspace("read-card").await;
+        let (asks, _) =
+            crate::chat::post_anchored(&state, 3, &users[3], say("Claude asks to run a command.", None, vec![]), None)
+                .await
+                .unwrap();
+        state
+            .db
+            .conn()
+            .await
+            .execute(
+                "INSERT INTO agent_requests (message_id, request_id, tool, action, summary, deciders, state, decided_by,
+                 created_at, decided_at) VALUES (?1, ?1, 'Bash', 'Run a command', 'cargo test', 'members', 'approved', 2, 0, 60000)",
+                [asks.id],
+            )
+            .await
+            .unwrap();
+        let got = call(&state, &caller(&users, 1), &Calls::default(), "read", &json!({ "from": "#team", "new": false }))
+            .await
+            .unwrap();
+        let card = &got["messages"].as_array().unwrap().last().unwrap()["card"];
+        assert_eq!(
+            card,
+            &json!({ "asks": "Run a command", "about": "cargo test", "state": "approved", "decided_by": "Bo", "decided_at": "1970-01-01 00:01 UTC" })
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn times_and_spans_read_as_the_tools_write_them() {
+        for at in [0, 1_794_867_060_000, 1_794_867_062_000, 951_782_400_000] {
+            let written = crate::db::utc(at);
+            assert_eq!(parse_time(&written), Some(at), "{written}");
+            assert_eq!(parse_time(&format!("{} UTC", &written[..16])), Some(at - at % 60_000));
+        }
+        assert_eq!(parse_time("2026-11-16"), parse_time("2026-11-16 00:00"));
+        assert_eq!(parse_time("2026-11-16T22:51"), parse_time("2026-11-16 22:51"));
+        assert!(parse_time("yesterday").is_none() && parse_time("2026-13-01 00:00").is_none());
+        assert_eq!(span(0), "less than a minute");
+        assert_eq!(span(60_000), "1 minute");
+        assert_eq!(span(2 * 3_600_000 + 10 * 60_000), "2 hours 10 minutes");
+        assert_eq!(span(3_600_000), "1 hour");
+    }
+}

@@ -563,6 +563,14 @@ pub struct AgentWake {
 /// How long a person must have been offline for their return to be told to the agents, in minutes.
 pub const WAKE_AWAY_MINUTES: i64 = 10;
 
+/// Whether an agent is told when someone downloads a file it sent (`GET` and `PUT /api/agents/{id}/downloads`, those
+/// who manage the agents; on until turned off): once per person and file, at their first download, where the file was
+/// sent (or in its direct conversation with them, if they are not there), for the agent alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDownloads {
+    pub on: bool,
+}
+
 /// Whether an agent's commands may use the server's graphics cards (`GET` and `PUT /api/agents/{id}/gpu`, the admins
 /// only; off until an admin turns it on): its container then has the cards' devices, and runs CUDA, Vulkan or wgpu
 /// programs on them. `found` is only said, never taken: whether the server has a card the container could be given.

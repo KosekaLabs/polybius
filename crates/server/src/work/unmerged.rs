@@ -171,43 +171,69 @@ pub(crate) async fn sweep(state: &AppState, channel: Option<Id>) -> Vec<(Unmerge
     left
 }
 
-/// What the agent is told of its branches not on their main branch yet, as a turn begins in `place` for `asker`: those
-/// in the channels it may change for them (every channel, for a head), the ones from this place marked. None if
-/// there are none.
-pub(crate) async fn told(state: &AppState, asker: &User, place: Place) -> Option<String> {
+/// One of the agent's branches not on its main branch yet, as it is told of it (and as its `unmerged` tool lists it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Listed {
+    /// The channel, as `#name`.
+    pub channel: String,
+    pub branch: String,
+    /// Its channel's repository, as the agent's container shows it.
+    pub repository: String,
+    /// Why it is there, in words.
+    pub why: String,
+    /// Its work was asked in the place the agent works in.
+    pub here: bool,
+    /// Its commits wait for a head (held for their authorship, or denied): the agent leaves it.
+    pub held: bool,
+}
+
+/// The agent's branches not on their main branch yet that `asker` may have it merge (in the channels it may change for
+/// them, every channel for a head), those whose work was asked in `place` marked, oldest first.
+pub(crate) async fn listed(state: &AppState, asker: &User, place: Option<Place>) -> Vec<Listed> {
     let left = sweep(state, None).await;
     if left.is_empty() {
-        return None;
+        return Vec::new();
     }
-    let channels = crate::chat::all_channels(&state.db).await.ok()?;
-    let (mut lines, mut held) = (Vec::new(), Vec::new());
+    let Ok(channels) = crate::chat::all_channels(&state.db).await else { return Vec::new() };
+    let mut found = Vec::new();
     for (unmerged, main) in &left {
         let Some(channel) = channels.iter().find(|c| c.id == unmerged.channel) else { continue };
         if !crate::access::reaches_every_channel(asker) && !channel.members.contains(&asker.id) {
             continue;
         }
-        let here = if unmerged.place == Some(place) { "; from this conversation" } else { "" };
-        // (Its repository as the agent's container shows it.)
-        let repo = super::view::repository(&super::view::name(channel));
-        let line = |why: String| format!("- #{}: {} in {} ({why}{here})", channel.name, unmerged.branch, repo.display());
-        let why = match unmerged.why.as_str() {
-            "clashing" if unmerged.files.is_empty() => format!("it clashed with {main}"),
-            "clashing" => format!("it clashed with {main} in {}", unmerged.files.join(", ")),
-            "stopped" => "unfinished: stopped, failed or cut short by a restart".to_owned(),
-            "kept" => "unfinished, from an earlier request".to_owned(),
-            "rewritten" => format!("it does not build on {main}"),
-            "approved" => "held for the authorship of commits a head approved since".to_owned(),
-            super::authorship::HELD => {
-                held.push(line("waiting for a head's decision".to_owned()));
-                continue;
-            }
-            super::authorship::DENIED => {
-                held.push(line("a head denied them".to_owned()));
-                continue;
-            }
-            other => other.to_owned(),
+        let (why, held) = match unmerged.why.as_str() {
+            "clashing" if unmerged.files.is_empty() => (format!("it clashed with {main}"), false),
+            "clashing" => (format!("it clashed with {main} in {}", unmerged.files.join(", ")), false),
+            "stopped" => ("unfinished: stopped, failed or cut short by a restart".to_owned(), false),
+            "kept" => ("unfinished, from an earlier request".to_owned(), false),
+            "rewritten" => (format!("it does not build on {main}"), false),
+            "approved" => ("held for the authorship of commits a head approved since".to_owned(), false),
+            super::authorship::HELD => ("waiting for a head's decision".to_owned(), true),
+            super::authorship::DENIED => ("a head denied them".to_owned(), true),
+            other => (other.to_owned(), false),
         };
-        lines.push(line(why));
+        found.push(Listed {
+            channel: format!("#{}", channel.name),
+            branch: unmerged.branch.clone(),
+            // (Its repository as the agent's container shows it.)
+            repository: super::view::repository(&super::view::name(channel)).display().to_string(),
+            why,
+            here: place.is_some() && unmerged.place == place,
+            held,
+        });
+    }
+    found
+}
+
+/// What the agent is told of its branches not on their main branch yet, as a turn begins in `place` for `asker`: those
+/// in the channels it may change for them (every channel, for a head), the ones from this place marked. None if
+/// there are none.
+pub(crate) async fn told(state: &AppState, asker: &User, place: Place) -> Option<String> {
+    let (mut lines, mut held) = (Vec::new(), Vec::new());
+    for found in listed(state, asker, Some(place)).await {
+        let here = if found.here { "; from this conversation" } else { "" };
+        let line = format!("- {}: {} in {} ({}{here})", found.channel, found.branch, found.repository, found.why);
+        if found.held { held.push(line) } else { lines.push(line) }
     }
     let listed = |mut lines: Vec<String>| {
         let more = lines.len().saturating_sub(TOLD_AT_MOST);

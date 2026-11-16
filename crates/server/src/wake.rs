@@ -28,7 +28,6 @@ use crate::{
     AppState,
     access::Access,
     db::Db,
-    ended::Ending,
     error::{ApiError, ApiResult},
     jobs::Job,
     presence::Back,
@@ -40,9 +39,6 @@ use crate::{
 pub const AWAY: i64 = WAKE_AWAY_MINUTES * 60 * 1000;
 /// An agent is told of each person once in this time at most (an hour).
 pub const ONCE_IN: i64 = 60 * 60 * 1000;
-
-/// How often the work of telling the agent looks whether something else was asked of it in that conversation.
-const GIVE_WAY_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// What the agent's instructions say of it, when it is on for the agent.
 const TOLD: &str = "\n\nWhen someone comes back online after a while away, Polybius tells you so in your direct \
@@ -99,12 +95,6 @@ pub async fn keep_offline(db: &Db, offline: &[(Id, i64)]) {
 /// with no page open, and `ONCE_IN` or more after the last time.
 fn worth_telling(back: &Back, told: Option<i64>) -> bool {
     back.at.saturating_sub(back.offline_since) >= AWAY && told.is_none_or(|told| back.at.saturating_sub(told) >= ONCE_IN)
-}
-
-/// Whether other work is under way in `place` than the agent being told someone came back (`ours`): something they
-/// asked of it there since.
-fn asked_meanwhile(jobs: &[AgentJob], place: crate::jobs::Place, ours: u64) -> bool {
-    jobs.iter().any(|job| job.id != ours && (job.channel_id, job.thread_root) == place)
 }
 
 /// Whether `person` has work of `agent`'s under way (`jobs`), anywhere: then it is busy with them already.
@@ -180,9 +170,7 @@ async fn tell_agents(state: &AppState, back: Back) {
 }
 
 /// Tells `agent` that `person` came back as `back`: in its direct conversation with them (opened if need be), for
-/// them, with `run` doing the work, given that conversation, what asks (theirs, as far as whom it works for goes: it
-/// reads nothing of it), the work (unseen) and the words. Posts its answer there unless it is quiet; Polybius's own
-/// word only where its changes went, if it changed something.
+/// them, as `told::tell_in` does, with `run` doing the work.
 async fn tell<R>(state: &AppState, agent: &User, person: &User, back: &Back, run: R) -> Result<(), String>
 where
     R: AsyncFnOnce(&Channel, &Message, &Job, &str) -> Result<Done, String>,
@@ -195,52 +183,7 @@ where
             crate::chat::direct_between(state, agent.id, person.id).await.map_err(said)?.0
         }
     };
-    let asks = Message {
-        id: 0,
-        channel_id: direct.id,
-        author_id: person.id,
-        thread_root: None,
-        body: String::new(),
-        created_at: back.at,
-        edited_at: None,
-        reply_count: 0,
-        attachments: Vec::new(),
-        push: None,
-        pull: None,
-        anchor: None,
-        permission: None,
-        by_polybius: false,
-    };
-    let place = (direct.id, None);
-    let job = Job::unseen(state, place, agent.id, person.id);
-    let told = words(person, back);
-    let done = {
-        let mut run = std::pin::pin!(run(&direct, &asks, &job, &told));
-        // (What they ask of the agent there meanwhile goes first: this gives way, so it never waits on it. It is stopped
-        // as from the settings, and its session goes on with their message.)
-        loop {
-            tokio::select! {
-                done = &mut run => break done,
-                () = tokio::time::sleep(GIVE_WAY_EVERY) => {
-                    if asked_meanwhile(&crate::jobs::snapshot(), place, job.id()) {
-                        job.stop("Polybius");
-                    }
-                }
-            }
-        }
-    };
-    drop(job);
-    let done = done?;
-    // (A run a restart cut short does not run again, and says nothing unless it left changes.)
-    let answer = if crate::agents::quiet(&done.answer) || done.resumes { String::new() } else { done.answer };
-    let notice = match (done.changes.is_empty(), done.resumes) {
-        (true, _) => None,
-        (false, true) => Some(format!("A restart of Polybius cut {}'s work short.", agent.display_name)),
-        (false, false) => done.notice,
-    };
-    let ending = Ending::of(answer, done.sent_here, notice, &done.changes);
-    crate::ended::post(state, &direct, agent, None, None, ending).await;
-    Ok(())
+    crate::told::tell_in(state, agent, person, &direct, None, back.at, &words(person, back), run).await
 }
 
 /// The agent `id`, for whoever may change the agents' settings: refused to anyone else, not found if it is not an
@@ -315,6 +258,7 @@ mod tests {
         assert!(busy(&[job(4, 2)], 4, 2));
         assert!(!busy(&[job(4, 3), job(5, 2)], 4, 2));
         // Other work in that conversation (theirs, since): it gives way; its own, or elsewhere: not.
+        let asked_meanwhile = crate::told::asked_meanwhile;
         assert!(asked_meanwhile(&[job(4, 2)], (9, None), 2));
         assert!(!asked_meanwhile(&[job(4, 2)], (9, None), 1));
         assert!(!asked_meanwhile(&[job(4, 2)], (9, Some(3)), 2));

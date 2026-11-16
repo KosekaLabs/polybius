@@ -50,7 +50,7 @@ use crate::{
 
 pub(crate) mod authorship;
 mod session;
-mod unmerged;
+pub(crate) mod unmerged;
 pub(crate) mod view;
 
 pub use session::resident_work;
@@ -59,6 +59,13 @@ pub use session::resident_work;
 /// work run once keeps the limit it started with).
 pub fn limit_changed(agent: Id, limit: Option<Duration>) {
     session::limit_changed(agent, limit);
+}
+
+/// Tells the session at work in `at` something of Polybius's own, for the agent alone (someone downloaded a file it
+/// sent, see `downloads`): its turn under way takes it, or it begins one, whose answer, if it is only the word quiet,
+/// posts nothing. Answers whether it was told (not when no session is at work there).
+pub async fn tell_session(at: crate::jobs::Place, text: &str) -> bool {
+    session::note(at, text).await
 }
 
 /// The workspace's instructions for agents, at its root.
@@ -1603,8 +1610,9 @@ async fn set_up_with(
         ));
     }
     system.push_str(&crate::channel_data::told(&data_folders, |c| view::data(&view::name(c))));
-    // That it is told when someone comes back online, when it is.
+    // That it is told when someone comes back online, and when someone downloads a file it sent, when it is.
     system.push_str(crate::wake::instructions(state, me.id).await);
+    system.push_str(crate::downloads::instructions(state, me.id).await);
     // The graphics cards, when the admin lets it use them.
     let gpu = match crate::agent_access::gpu_on(state, me.id).await {
         true => {
@@ -1709,6 +1717,14 @@ pub async fn work(
                 ask_for(state, &asker, me, job.place(), message, matches!(asked, Asked::Again), notice.is_some()).await
             }
         };
+        // What Polybius tells it is kept, for its `notices` tool: the notice and what to do, not the conversation.
+        let kind = match asked {
+            Asked::Message | Asked::Again => "message",
+            Asked::Standing(_) => "look",
+            Asked::Told(_) => "told",
+        };
+        let told = notice.as_ref().map_or_else(|| ask.clone(), |notice| format!("{notice}\n\n{ask}"));
+        crate::told::log(state, me.id, asker.id, job.place(), kind, &told).await;
         // The time it was told or given what was said, and the newest message then. (Given the conversation, a message
         // edited after it read it is read again next time.)
         let mut seen_at = crate::db::now();
