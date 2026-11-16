@@ -418,6 +418,13 @@
 		pointer-events: none;
 	}
 
+	/* Where a dialog floats (ui.rs, `dialog`): a space from the window's edges, and clear of a phone's notch, rounded
+	   corners and home indicator, so a tall one never goes under them. */
+	.dialog-frame {
+		padding: calc(var(--space) + env(safe-area-inset-top, 0px)) calc(var(--space) + env(safe-area-inset-right, 0px))
+			calc(var(--space) + var(--safe-bottom)) calc(var(--space) + env(safe-area-inset-left, 0px));
+	}
+
 	/* The veil behind an overlay. */
 	.backdrop {
 		position: fixed;
