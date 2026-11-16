@@ -23,7 +23,7 @@ use crate::{
     menu::{Choice, Look, menu},
     parties::{face, role_tag},
     store::Store,
-    ui::{Segment, icon},
+    ui::icon,
 };
 
 /// A day, in milliseconds.
@@ -776,14 +776,16 @@ fn time_section(id: Id, agent: bool, since: Signal<Option<Timestamp>>) -> View {
         });
     });
     let title = if agent { "Time at work" } else { "Time connected" };
-    let picker = crate::ui::segmented(
-        Period::ALL.iter().map(|p| Segment::new(*p, p.name())).collect(),
+    // (A menu on a phone, where five periods do not fit side by side.)
+    let picker = crate::ui::choice(
+        Period::ALL.iter().map(|p| (*p, p.name().to_owned())).collect(),
         move || Some(period.get()),
         move |chosen| {
             back.set(0);
             period.set(chosen);
         },
         "glass-chip",
+        "Period",
         "Period",
     );
     // Where the period stands, and how far the arrows go: never past now, nor before their first time.
