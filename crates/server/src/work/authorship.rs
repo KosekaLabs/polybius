@@ -489,6 +489,7 @@ pub(crate) async fn approve(state: &AppState, held: &Held) -> Result<Approved, S
     let before = state.git.refs(&repo).await.map_err(|e| e.to_string())?;
     let copy = Copy {
         channel: channel.clone(),
+        repo: repo.clone(),
         path: repo.clone(),
         shown: repo.clone(),
         main: main.clone(),

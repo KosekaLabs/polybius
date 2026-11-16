@@ -26,8 +26,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::{
     Asked, Copy, Done, Landing, Setup, TURN, ask_for, bring_in_as, bubblewrap, claude_program, contained, in_folder, mcp,
-    notified, place_in_words, prepare, prepare_in, prompt, ready_folders, real_folders, reset, session_work, set_up_with,
-    shared_as_it_is, targets,
+    notified, place_in_words, prepare, prepare_in, prompt, ready_folders, real_folders, reset, set_up_with, shared_as_it_is,
 };
 use crate::{
     AppState,
@@ -421,7 +420,7 @@ async fn read_in(
     }
     // (The message asked about is always read, even if a request before it read it already.)
     let since = session.map(|s| s.seen.min(message.id - 1));
-    let mut inbox = crate::inbox::Inbox::of_place(&state.data, at);
+    let mut inbox = crate::inbox::Inbox::of_place(&state.layout, at);
     let (conversation, seen) = crate::agents::transcript_since(state, me.id, channel, message, since, Some(&mut inbox)).await?;
     // What it read before and was edited since comes first.
     let edited = match (session, since) {
@@ -476,21 +475,21 @@ async fn start(
     let claude = claude_program(bin)?;
     let at = job.place();
     job.step("Getting the repositories ready");
-    ready_folders(&state.data)?;
-    let own = session_work(&state.data, at);
+    ready_folders(&state.layout)?;
+    let own = state.layout.session_copies_of(at);
     let copies = session_copies(state, me, asker, &own).await?;
     // Each copy's build cache.
     for copy in copies.iter().filter(|c| c.writable) {
-        real_folders(&state.data, &targets(&state.data).join(copy.shown.file_name().unwrap_or_default()))?;
+        real_folders(state.layout.root(), &state.layout.target(copy.shown.file_name().unwrap_or_default()))?;
     }
     // (The session works for one person: a message from anyone else starts another session.)
     let author = super::author_for(asker, me, false);
     let Setup { copies, identity, permissions, desk, tools, system, mounts, masks, gpu, sessions, .. } =
         set_up_with(state, agent, me, channel, asker, author, job, copies, true).await?;
     // Its inbox is its own, outside the agent's folder, and given to it read only.
-    crate::inbox::empty_place(&state.data, at)?;
-    let inbox = crate::inbox::place_folder(&state.data, at);
-    real_folders(&state.data, &inbox)?;
+    crate::inbox::empty_place(&state.layout, at)?;
+    let inbox = state.layout.session_inbox(at);
+    real_folders(state.layout.root(), &inbox)?;
     // The place's session goes on if it has one. With its tools, people's messages go in as notices.
     let session = crate::jobs::session(&state.db, at).await;
     let notices = tools.is_some();
@@ -502,7 +501,7 @@ async fn start(
     let mut command = contained(
         &bwrap,
         &claude,
-        &state.data,
+        &state.layout,
         &copies,
         &identity,
         &mounts,
@@ -538,7 +537,7 @@ async fn start(
     let handle = Arc::new(Handle { agent: me.id, notes, notices, shared: Mutex::new(shared), done });
     // (Its limit is the admin's setting for the agent.)
     let limits = resident::Limits { limit: crate::session_limit::limit(state, me.id).await, ..resident::LIMITS };
-    resident::spawn_with(at, asker.id, command, state.data.clone(), events, limits)
+    resident::spawn_with(at, asker.id, command, state.layout.clone(), events, limits)
         .map_err(|e| format!("Claude Code could not be started: {e}"))?;
     handle.shared().slot = slot.take();
     handles().insert(at, handle.clone());
@@ -1089,7 +1088,7 @@ impl Task {
     fn empty_inbox(&self) {
         let lock = place_lock(self.at);
         if let Ok(_sending) = lock.try_lock()
-            && let Err(problem) = crate::inbox::empty_place(&self.state.data, self.at)
+            && let Err(problem) = crate::inbox::empty_place(&self.state.layout, self.at)
         {
             tracing::warn!("{problem}");
         }

@@ -403,7 +403,7 @@ async fn execute(state: &AppState, words: &[String], serving: bool) -> std::resu
             let Some(setup) = crate::agents::setup(state).await.map_err(said)? else {
                 return Ok("No agent: POLYBIUS_AGENT is not set (see the README).".into());
             };
-            let folder = crate::work::folder(&state.data);
+            let folder = state.layout.agent();
             let label = |id: &Option<String>, list: &[polybius_protocol::Choice]| match id {
                 Some(id) => list.iter().find(|c| c.id == *id).map_or_else(|| id.clone(), |c| c.label.clone()),
                 None => "the default".to_owned(),
@@ -661,12 +661,11 @@ async fn agent_sign_in(layout: &Layout) -> Result<()> {
     let data = layout.root();
     std::fs::create_dir_all(data).context(format!("Could not make {}.", data.display()))?;
     let layout = layout.resolved().context(format!("Could not find {}.", data.display()))?;
-    let data = layout.root().to_path_buf();
     // (Its folders are made by the container's setup, which never follows a link the agent left there.)
-    let config = crate::work::config_dir(&data);
+    let config = layout.claude_config();
     println!("Signing {} in to Claude on its own (kept in {}).", agent.name, config.display());
     // (Contained, like everything that reads the agent's folder: its settings are the agent's to change.)
-    let mut command = match crate::work::claude_with_folder(bin, &data, &["auth", "login"]) {
+    let mut command = match crate::work::claude_with_folder(bin, &layout, &["auth", "login"]) {
         Ok(command) => command,
         Err(e) => bail!("{e}"),
     };
@@ -677,7 +676,7 @@ async fn agent_sign_in(layout: &Layout) -> Result<()> {
         .status()
         .await
         .context(format!("Could not start Claude Code ({bin})."))?;
-    if !status.success() || !crate::work::signed_in(bin, &data).await {
+    if !status.success() || !crate::work::signed_in(bin, &layout).await {
         bail!("{} is not signed in.", agent.name);
     }
     println!("{} is signed in: asked in a channel or a direct conversation, it now works in the workspace.", agent.name);

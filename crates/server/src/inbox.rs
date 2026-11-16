@@ -17,22 +17,12 @@ use std::{
 use polybius_protocol::{Attachment, AttachmentKind, Id, Message};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::AppState;
+use crate::{AppState, layout::Layout};
 
 /// The largest file the agent is given.
 const MAX_FILE: i64 = 25 * 1024 * 1024;
 /// The most it is given with one request, the newest messages' files first.
 const MAX_TOTAL: i64 = 200 * 1024 * 1024;
-
-/// The inbox, in the agent's folder.
-pub fn folder(data: &FsPath) -> PathBuf {
-    crate::work::folder(data).join("inbox")
-}
-
-/// A place's own inbox, for its resident session.
-pub fn place_folder(data: &FsPath, place: crate::jobs::Place) -> PathBuf {
-    data.join("agent-inbox").join(format!("{}-{}", place.0, place.1.unwrap_or(0)))
-}
 
 /// The files given to the agent with a request: where it finds each attachment of the conversation it reads, by the
 /// attachment's id (none: too large to be given).
@@ -45,13 +35,13 @@ pub struct Inbox {
 
 impl Inbox {
     /// A place's own inbox, with nothing planned yet.
-    pub fn of_place(data: &FsPath, place: crate::jobs::Place) -> Inbox {
-        Inbox { places: HashMap::new(), own: Some(place_folder(data, place)) }
+    pub fn of_place(layout: &Layout, place: crate::jobs::Place) -> Inbox {
+        Inbox { places: HashMap::new(), own: Some(layout.session_inbox(place)) }
     }
 
     /// Plans where the attachments of `messages` go in this inbox, the newest messages' first while they fit.
-    pub fn replan(&mut self, data: &FsPath, messages: &[Message]) {
-        let root = self.own.clone().unwrap_or_else(|| folder(data));
+    pub fn replan(&mut self, layout: &Layout, messages: &[Message]) {
+        let root = self.own.clone().unwrap_or_else(|| layout.agent_inbox());
         self.places = places_in(&root, messages);
     }
 
@@ -63,14 +53,14 @@ impl Inbox {
             return self.add_to(state, own).await;
         }
         // (An inbox that had to be set aside is said in the log; the work goes on with a new one.)
-        if let Err(problem) = empty(&state.data) {
+        if let Err(problem) = empty(&state.layout) {
             tracing::warn!("{problem}");
         }
         let given: Vec<(Id, &PathBuf)> = self.places.iter().filter_map(|(id, path)| Some((*id, path.as_ref()?))).collect();
         if given.is_empty() {
             return Ok(());
         }
-        let inbox = folder(&state.data);
+        let inbox = state.layout.agent_inbox();
         std::fs::create_dir(&inbox).map_err(|e| format!("could not make the inbox: {e}"))?;
         for (id, path) in given {
             if let Some(parent) = path.parent()
@@ -92,7 +82,7 @@ impl Inbox {
     /// agent can change nothing there (it is given read only), so what is there is the server's own.
     async fn add_to(&self, state: &AppState, own: &FsPath) -> Result<(), String> {
         let given: Vec<(Id, &PathBuf)> = self.places.iter().filter_map(|(id, path)| Some((*id, path.as_ref()?))).collect();
-        crate::work::real_folders(&state.data, own)?;
+        crate::work::real_folders(state.layout.root(), own)?;
         for (id, path) in given {
             if let Some(parent) = path.parent()
                 && let Err(e) = std::fs::create_dir(parent)
@@ -113,8 +103,8 @@ impl Inbox {
 }
 
 /// Empties a place's own inbox. The folder itself stays: its session sees it where it was given.
-pub fn empty_place(data: &FsPath, place: crate::jobs::Place) -> Result<(), String> {
-    let own = place_folder(data, place);
+pub fn empty_place(layout: &Layout, place: crate::jobs::Place) -> Result<(), String> {
+    let own = layout.session_inbox(place);
     let entries = match std::fs::read_dir(&own) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("could not empty {}: {e}", own.display())),
@@ -172,8 +162,8 @@ pub fn given(inbox: Option<&Inbox>, attachment: &Attachment) -> String {
 
 /// Empties the inbox: removes it, and whatever the agent left in its place (a link is removed, never followed; nor
 /// does the removal follow one inside it).
-pub fn empty(data: &FsPath) -> Result<(), String> {
-    let inbox = folder(data);
+pub fn empty(layout: &Layout) -> Result<(), String> {
+    let inbox = layout.agent_inbox();
     let removed = match std::fs::symlink_metadata(&inbox) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => Err(e),
@@ -304,7 +294,7 @@ mod tests {
 
     #[test]
     fn the_newest_files_come_first() {
-        let data = FsPath::new("/data");
+        let data = &Layout::legacy("/data");
         let message = |id: Id, attachments: Vec<Attachment>| Message {
             id,
             channel_id: 1,
@@ -365,18 +355,19 @@ mod tests {
             permission: None,
             by_polybius: false,
         };
-        let mut inbox = Inbox::of_place(&data, (4, Some(9)));
-        inbox.replan(&data, &[message]);
+        let layout = Layout::legacy(&data);
+        let mut inbox = Inbox::of_place(&layout, (4, Some(9)));
+        inbox.replan(&layout, &[message]);
         assert_eq!(inbox.places[&12].as_deref(), Some(data.join("agent-inbox/4-9/3/a.png").as_path()));
         // Emptied, it keeps its folder: its session sees it where it was given.
-        let own = place_folder(&data, (4, Some(9)));
+        let own = layout.session_inbox((4, Some(9)));
         std::fs::create_dir_all(own.join("3")).unwrap();
         std::fs::write(own.join("3/a.png"), "png").unwrap();
         std::fs::write(own.join("loose"), "x").unwrap();
-        empty_place(&data, (4, Some(9))).unwrap();
+        empty_place(&layout, (4, Some(9))).unwrap();
         assert!(own.is_dir());
         assert_eq!(std::fs::read_dir(&own).unwrap().count(), 0);
-        empty_place(&data, (4, Some(10))).unwrap();
+        empty_place(&layout, (4, Some(10))).unwrap();
         std::fs::remove_dir_all(&data).unwrap();
     }
 }

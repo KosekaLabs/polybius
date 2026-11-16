@@ -293,7 +293,7 @@ impl Layout {
     }
 
     /// The build cache the resident sessions share for the copy named `name`.
-    pub fn target(&self, name: &str) -> PathBuf {
+    pub fn target(&self, name: impl AsRef<Path>) -> PathBuf {
         self.targets().join(name)
     }
 

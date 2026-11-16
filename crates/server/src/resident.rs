@@ -20,7 +20,6 @@
 
 use std::{
     collections::HashMap,
-    path::{Path, PathBuf},
     process::Stdio,
     sync::{
         Arc, LazyLock, Mutex,
@@ -37,7 +36,10 @@ use tokio::{
     sync::{Notify, mpsc, watch},
 };
 
-use crate::jobs::{Place, step};
+use crate::{
+    jobs::{Place, step},
+    layout::Layout,
+};
 
 /// How long a session lives and waits.
 #[derive(Debug, Clone, Copy)]
@@ -322,7 +324,7 @@ pub fn spawn_with(
     place: Place,
     asker: Id,
     mut command: Command,
-    data: PathBuf,
+    layout: Layout,
     events: mpsc::UnboundedSender<(Place, Happening)>,
     limits: Limits,
 ) -> std::io::Result<()> {
@@ -367,7 +369,7 @@ pub fn spawn_with(
         });
     }
     live().insert(place, session.clone());
-    tokio::spawn(run(place, child, stdout, session, data, events));
+    tokio::spawn(run(place, child, stdout, session, layout, events));
     Ok(())
 }
 
@@ -538,7 +540,7 @@ pub fn due(state: &State, now: Instant, limits: &Limits) -> Option<Due> {
 }
 
 /// What an event line means. An assistant event may hold several tool uses, so one line may give several steps.
-pub fn parse(line: &str, data: &Path) -> Vec<Happening> {
+pub fn parse(line: &str, layout: &Layout) -> Vec<Happening> {
     // (Anything that is not an event, a warning say, is not part of the stream.)
     let Ok(event) = serde_json::from_str::<Value>(line) else { return Vec::new() };
     match event["type"].as_str() {
@@ -547,7 +549,7 @@ pub fn parse(line: &str, data: &Path) -> Vec<Happening> {
             blocks
                 .iter()
                 .filter(|b| b["type"] == "tool_use")
-                .map(|b| Happening::Step(step(b["name"].as_str().unwrap_or_default(), &b["input"], data)))
+                .map(|b| Happening::Step(step(b["name"].as_str().unwrap_or_default(), &b["input"], layout)))
                 .collect()
         }
         Some("result") => {
@@ -589,13 +591,13 @@ fn tool_calls(line: &str) -> Option<(usize, usize)> {
 
 /// Takes one line of a session's output: its state follows, and what it means goes to `events`. Any line it writes
 /// shows it alive.
-fn take(session: &Session, place: Place, line: &str, data: &Path, events: &mpsc::UnboundedSender<(Place, Happening)>) {
+fn take(session: &Session, place: Place, line: &str, layout: &Layout, events: &mpsc::UnboundedSender<(Place, Happening)>) {
     session.state().last = Instant::now();
     crate::subagents::saw_line(place, line);
     if let Some((began, ended)) = tool_calls(line) {
         let _ = session.tools.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| Some(n.saturating_sub(ended) + began));
     }
-    for happening in parse(line, data) {
+    for happening in parse(line, layout) {
         // (A turn starts and ends with none of its tool uses under way, whatever was missed.)
         if matches!(happening, Happening::Turn | Happening::Result { .. }) {
             session.tools.store(0, Ordering::SeqCst);
@@ -638,7 +640,7 @@ async fn run(
     mut child: Child,
     stdout: ChildStdout,
     session: Arc<Session>,
-    data: PathBuf,
+    layout: Layout,
     events: mpsc::UnboundedSender<(Place, Happening)>,
 ) {
     let limits = session.limits();
@@ -653,7 +655,7 @@ async fn run(
             () = session.stop.notified() => Some(Why::Stopped),
             line = lines.next_line() => {
                 let Ok(Some(line)) = line else { break (None, session.stdin.lock().await.take()) };
-                take(&session, place, &line, &data, &events);
+                take(&session, place, &line, &layout, &events);
                 None
             }
             () = session.check.notified() => look(&session, place, &events),
@@ -684,7 +686,7 @@ async fn run(
     drop(stdin);
     let draining = async {
         while let Ok(Some(line)) = lines.next_line().await {
-            take(&session, place, &line, &data, &events);
+            take(&session, place, &line, &layout, &events);
         }
     };
     if tokio::time::timeout(limits.grace, draining).await.is_err() {
@@ -722,8 +724,8 @@ async fn run(
 pub(crate) mod tests {
     use super::*;
 
-    pub(crate) fn data() -> PathBuf {
-        PathBuf::from("/srv/polybius")
+    pub(crate) fn data() -> Layout {
+        Layout::legacy("/srv/polybius")
     }
 
     fn state(place: Place) -> Option<State> {
@@ -1036,7 +1038,7 @@ done
 "#;
 
     /// A folder of the test's own.
-    pub(crate) fn folder(name: &str) -> PathBuf {
+    pub(crate) fn folder(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("polybius-resident-{}-{name}", std::process::id()))
     }
 

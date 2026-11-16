@@ -759,8 +759,8 @@ async fn given(state: &AppState, caller: &Caller, messages: &[Message]) -> Optio
     if messages.iter().all(|m| m.attachments.iter().all(|a| a.kind == AttachmentKind::Voice)) {
         return None;
     }
-    let mut inbox = crate::inbox::Inbox::of_place(&state.data, place);
-    inbox.replan(&state.data, messages);
+    let mut inbox = crate::inbox::Inbox::of_place(&state.layout, place);
+    inbox.replan(&state.layout, messages);
     match inbox.fill(state).await {
         Ok(()) => Some(inbox),
         Err(problem) => {
@@ -1405,7 +1405,7 @@ pub(crate) mod tests {
             async move { call(&state, &caller, &Calls::default(), "read", &arguments).await }
         };
         let got = read(json!({ "from": "@ada", "new": true })).await.unwrap();
-        let inbox = crate::inbox::place_folder(&data, place).join(looked.id.to_string()).join("plan.png");
+        let inbox = state.layout.session_inbox(place).join(looked.id.to_string()).join("plan.png");
         assert_eq!((got["new"].as_bool(), got["older"].as_bool()), (Some(true), Some(false)));
         let messages = got["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 2);
