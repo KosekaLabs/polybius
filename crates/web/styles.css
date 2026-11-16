@@ -3133,6 +3133,19 @@
 		color: rgb(var(--muted));
 	}
 
+	/* A fact on a request's card (which terminal, how many lines): a pill on a soft fill, shaped like its state. */
+	.request-fact {
+		display: inline-flex;
+		align-items: center;
+		gap: var(--space-1-3);
+		padding: var(--space-1-3) var(--space) var(--space-1-3) var(--space-1-2);
+		border-radius: 9999px;
+		background-color: var(--hover);
+		color: rgb(var(--text));
+		font-size: 0.75rem;
+		font-weight: 500;
+	}
+
 	.merge-box {
 		display: grid;
 		gap: var(--space);
