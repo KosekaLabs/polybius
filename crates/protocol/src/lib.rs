@@ -578,12 +578,16 @@ pub const MAX_AGENT_FOLDERS: usize = 32;
 /// turns it on): list its folders, read its text files and run a fixed set of read-only programs on it, from tools
 /// Polybius serves outside the agent's container, nothing that changes the server and nothing that holds a secret.
 /// It does so only for an admin's requests, unless `anyone` (off until an admin turns it on) lets it for anyone's.
-/// `calls` is only said, never taken: its latest reads, newest first.
+/// `terminals` (off until an admin turns it on) lets it read the admins' terminals without asking: its `terminal` tool
+/// then gives their snapshot at once, with no card, for the same askers. `calls` is only said, never taken: its latest
+/// reads of the server and of terminals, newest first.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentServerRead {
     pub on: bool,
     #[serde(default)]
     pub anyone: bool,
+    #[serde(default)]
+    pub terminals: bool,
     #[serde(default)]
     pub calls: Vec<ServerCall>,
 }

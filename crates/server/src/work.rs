@@ -1557,6 +1557,9 @@ async fn set_up_with(
             if reads_server {
                 told.push_str(crate::server_read::TOLD);
             }
+            if crate::terminal::shared().enabled() && crate::server_read::reads_terminals_for(state, me, asker).await {
+                told.push_str(crate::server_read::TOLD_TERMINALS);
+            }
             Some(told)
         }
         None => None,

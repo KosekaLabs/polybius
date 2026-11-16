@@ -102,6 +102,8 @@ pub struct Calls {
     typing: Mutex<HashSet<Place>>,
     /// Its requests to read a terminal: how many it made, and whether one is waiting for the admin.
     terminal_asks: Mutex<(usize, bool)>,
+    /// How many times it read a terminal without asking (as an admin lets it).
+    terminal_reads: Mutex<usize>,
     /// Whether the piece of work ended, and the way a request still waiting is told.
     over: std::sync::atomic::AtomicBool,
     ended: tokio::sync::Notify,
@@ -994,8 +996,9 @@ fn workspace_listing() -> Value {
                 Approved, it gives one read-only snapshot of those lines as plain text, with the terminal's name and \
                 the time; denied or unanswered, a refusal: then go on without it, and do not ask again unless an \
                 admin asks you to. Only when terminals are on and one is open (else it says so without \
-                asking). Ask only when the request needs what a terminal shows, say exactly why, and never pass on a \
-                secret you read.",
+                asking). When an admin lets you read terminals without asking, the snapshot comes at once, with no card \
+                and its secret-looking values hidden. Ask only when the request needs what a terminal shows, say exactly \
+                why, and never pass on a secret you read.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
