@@ -2156,6 +2156,13 @@ pub struct TerminalSession {
     pub id: Id,
     /// "Terminal 1", "Terminal 2"…
     pub name: String,
+    /// Whether a command would run there now, as the server sees it when it answers: its shell at its prompt, nothing
+    /// typed there but spaces, and no program running in front of it (a code block's Run offers only these).
+    #[serde(default)]
+    pub ready: bool,
+    /// Where its shell is (its current folder, `~` for its home), when the server can tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
 }
 
 /// What `POST /api/terminal/sessions/{id}/run` takes: a command, typed into the terminal and run as if Enter was pressed.

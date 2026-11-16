@@ -22,6 +22,8 @@
 //! (a shell with a line editor asks for bracketed paste exactly while it reads a line) and what is typed into it, and
 //! from who is in front of the terminal (its foreground process group). At a prompt whose line is empty, or only
 //! spaces (deleted first), the command is typed there; else it runs in a new terminal, and the answer names that one.
+//! The list of terminals says the same of each, as it stands when asked (`ready`), and where its shell is (its current
+//! folder): a code block's Run offers only the terminals ready for it.
 //!
 //! Only the admin reaches any of it, with their session's cookie alone (a live connection whose session ends, or whose
 //! person stops being the admin, closes within seconds), and a live connection must come from Polybius's own page (its
@@ -525,6 +527,21 @@ impl Screen {
         };
         (settled, fits)
     }
+
+    /// Whether a command would run here now (`in_front`: no program is in front of the shell): the shell reads a line,
+    /// and nothing but spaces is typed in it. (Settled or not: a Run waits for that itself.)
+    fn ready(&self, in_front: bool, started: Instant) -> bool {
+        !self.ended && matches!(self.standing(in_front, started).1, Fits::Here { .. })
+    }
+}
+
+/// A shell's folder as the terminal list shows it: `~` for its home and what is in it, else the whole path.
+fn shown_folder(folder: &FsPath, home: &FsPath) -> String {
+    match folder.strip_prefix(home) {
+        Ok(rest) if home != FsPath::new("/") && rest.as_os_str().is_empty() => "~".to_owned(),
+        Ok(rest) if home != FsPath::new("/") => format!("~/{}", rest.display()),
+        _ => folder.display().to_string(),
+    }
 }
 
 /// One terminal: a shell in a pseudo-terminal, and what it printed.
@@ -539,6 +556,8 @@ struct Terminal {
     output: broadcast::Sender<Output>,
     screen: Mutex<Screen>,
     started: Instant,
+    /// The shell's home (its links resolved), shown as `~` in its folder.
+    home: PathBuf,
     /// When the admin last used it (opened it, typed or ran something in it, or opened its view): the terminal the
     /// agent reads when it names none.
     used: AtomicI64,
@@ -549,8 +568,22 @@ impl Terminal {
         format!("Terminal {}", self.number)
     }
 
+    /// What the list says of it: its name, whether a command would run there now, and where its shell is.
     fn summary(&self) -> TerminalSession {
-        TerminalSession { id: self.id, name: self.name() }
+        TerminalSession { id: self.id, name: self.name(), ready: self.ready(), folder: self.folder() }
+    }
+
+    /// Whether a command would run there now: its shell at its prompt, nothing typed there but spaces, and no program
+    /// running in front of it.
+    fn ready(&self) -> bool {
+        let in_front = self.shell_in_front();
+        lock(&self.screen).ready(in_front, self.started)
+    }
+
+    /// The shell's current folder, from the system (Linux's `/proc`; none elsewhere, or once it ended).
+    fn folder(&self) -> Option<String> {
+        let folder = std::fs::read_link(format!("/proc/{}/cwd", self.pid)).ok()?;
+        Some(shown_folder(&folder, &self.home))
     }
 
     fn touch(&self) {
@@ -763,6 +796,7 @@ impl Terminals {
             output: broadcast::channel(1024).0,
             screen: Mutex::default(),
             started: Instant::now(),
+            home: std::fs::canonicalize(&self.shell.home).unwrap_or_else(|_| self.shell.home.clone()),
             used: AtomicI64::new(now()),
         });
         open.insert(terminal.id, Arc::clone(&terminal));
@@ -1456,6 +1490,13 @@ mod tests {
         assert_eq!(fits(&screen), Fits::Here { spaces: 0 });
         // A program in front of the shell: not there.
         assert_eq!(screen.standing(false, long_ago).1, Fits::Elsewhere);
+        // Ready, as the list says: the same, settled or not.
+        assert!(screen.ready(true, long_ago) && !screen.ready(false, long_ago));
+        screen.line.typed(b"x");
+        screen.take(b"x");
+        assert!(!screen.ready(true, long_ago));
+        screen.line.typed(&[DELETE]);
+        screen.take(b"\x08 \x08");
         // Enter takes the line; the shell stops reading one while the command runs, then reads the next.
         screen.line.typed(b"\r");
         screen.take(b"\r\n\x1b[?2004l\rrunning\r\n");
@@ -1530,6 +1571,61 @@ mod tests {
         assert!(!printed(&terminal).contains("fifth"));
         terminal.hang_up();
         until("the hang-up", || terminal.ended()).await;
+    }
+
+    #[tokio::test]
+    async fn the_list_says_which_terminals_are_ready_and_where() {
+        if !FsPath::new("/bin/bash").is_file() {
+            return;
+        }
+        let home = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let shell = Shell {
+            program: "/bin/bash".into(),
+            args: vec!["--noprofile".into(), "--norc".into(), "-i".into()],
+            home: home.clone(),
+            user: "polybius".into(),
+        };
+        let terminals = Arc::new(Terminals::new(true, shell));
+        let terminal = terminals.open("ada").unwrap();
+        let listed = |terminals: &Terminals| terminals.list().into_iter().find(|t| t.id == terminal.id).unwrap();
+        // At its first prompt, in its home: ready.
+        until("the first prompt", || listed(&terminals).ready).await;
+        assert_eq!(listed(&terminals).folder.as_deref(), Some("~"));
+        // Half a line typed: not ready; erased again, or spaces alone: ready.
+        terminal.type_in(b"echo half".to_vec());
+        until("its echo", || printed(&terminal).contains("echo half")).await;
+        assert!(!listed(&terminals).ready);
+        terminal.type_in(vec![DELETE; 9]);
+        until("the line erased", || listed(&terminals).ready).await;
+        terminal.type_in(b"  ".to_vec());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(listed(&terminals).ready);
+        // Elsewhere, its folder follows.
+        assert!(terminal.run("cd / && echo moved-$((1 + 1))").await.unwrap());
+        until("the move", || printed(&terminal).contains("moved-2")).await;
+        until("the prompt again", || listed(&terminals).ready).await;
+        assert_eq!(listed(&terminals).folder.as_deref(), Some("/"));
+        // A program running in front of the shell: not ready, until it ends.
+        assert!(terminal.run("sleep 30").await.unwrap());
+        until("the sleep in front", || !terminal.shell_in_front()).await;
+        assert!(!listed(&terminals).ready);
+        terminal.type_in(vec![0x03]);
+        until("the prompt after it", || listed(&terminals).ready).await;
+        terminal.hang_up();
+        until("the hang-up", || terminal.ended()).await;
+        assert!(!terminal.ready());
+    }
+
+    #[test]
+    fn a_folder_shows_from_home() {
+        let home = FsPath::new("/home/ada");
+        assert_eq!(shown_folder(FsPath::new("/home/ada"), home), "~");
+        assert_eq!(shown_folder(FsPath::new("/home/ada/polybius-data/channels"), home), "~/polybius-data/channels");
+        assert_eq!(shown_folder(FsPath::new("/home/adam"), home), "/home/adam");
+        assert_eq!(shown_folder(FsPath::new("/etc"), home), "/etc");
+        // A home at the root is no shortcut.
+        assert_eq!(shown_folder(FsPath::new("/etc"), FsPath::new("/")), "/etc");
+        assert_eq!(shown_folder(FsPath::new("/"), FsPath::new("/")), "/");
     }
 
     #[test]
@@ -1740,10 +1836,12 @@ mod tests {
         let opened: TerminalSession = serde_json::from_str(&body).unwrap();
         assert_eq!(opened.name, "Terminal 1");
         let (status, body) = call(&app_on, "GET", "/api/terminal/sessions", Some("ada"), None).await;
-        assert_eq!(
-            (status, serde_json::from_str::<Vec<TerminalSession>>(&body).unwrap()),
-            (StatusCode::OK, vec![opened.clone()])
-        );
+        assert_eq!(status, StatusCode::OK);
+        let listed: Vec<TerminalSession> = serde_json::from_str(&body).unwrap();
+        assert_eq!(listed.iter().map(|t| (t.id, t.name.as_str())).collect::<Vec<_>>(), [(opened.id, "Terminal 1")]);
+        // Each says whether a command would run there now, and where its shell is.
+        assert!(body.contains("\"ready\":"), "{body}");
+        assert_eq!(listed[0].folder.as_deref(), Some("~"));
         let run = format!("/api/terminal/sessions/{}/run", opened.id);
         let command = r#"{"command":"echo routed-$((20 + 1))"}"#;
         for who in ["bo", "claude"] {
