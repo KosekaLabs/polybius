@@ -75,8 +75,15 @@ pub fn clean_bio(raw: &str) -> ApiResult<String> {
     polybius_protocol::clean_bio(raw).map_err(|problem| ApiError::BadRequest(problem.into()))
 }
 
-/// `PATCH /api/me`: changes the name shown, the username, one's bio, and whether one's drafts show live, each only if
-/// given.
+/// The setting keeping the language a person chose for the interface (`EditProfile::language`), absent for the
+/// browser's: kept with the space's settings, keyed by the person, as nothing else about the interface follows a person
+/// from device to device.
+pub fn language_key(user: Id) -> String {
+    format!("language:{user}")
+}
+
+/// `PATCH /api/me`: changes the name shown, the username, one's bio, whether one's drafts show live, and the language
+/// of one's interface, each only if given.
 pub async fn edit(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -86,6 +93,11 @@ pub async fn edit(
         let display_name = form.display_name.as_deref().map(clean_display_name).transpose()?;
         let username = form.username.as_deref().map(clean_username).transpose()?;
         let bio = form.bio.as_deref().map(clean_bio).transpose()?;
+        let language = form
+            .language
+            .as_deref()
+            .map(|raw| polybius_protocol::clean_language(raw).map_err(|problem| ApiError::BadRequest(problem.into())))
+            .transpose()?;
         let _gate = state.writes.lock().await;
         {
             // One connection for the check and the change, so a sign-up cannot take the name in between.
@@ -108,6 +120,10 @@ pub async fn edit(
         }
         if let Some(shared) = form.live_drafts {
             crate::drafts::share(&state, me.id, shared).await?;
+        }
+        if let Some(language) = &language {
+            let kept = (!language.is_empty()).then_some(language.as_str());
+            crate::db::set_setting(&state.db, &language_key(me.id), kept).await?;
         }
         Ok(Json(updated(&state, me.id).await?))
     })
@@ -346,6 +362,40 @@ mod tests {
         let renamed = Json(EditProfile { display_name: Some("Bo B".into()), ..EditProfile::default() });
         assert_eq!(edit(State(state.clone()), me().await, renamed).await.unwrap().0.bio, "é".repeat(300));
         assert_eq!(edit(State(state.clone()), me().await, with_bio(" ")).await.unwrap().0.bio, "");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn ones_language_follows_one_and_only_one() {
+        let (state, data, users) = crate::deploy::tests::people("language").await;
+        let (ada, bo) = (&users[0], &users[1]);
+        let current = |id: Id| {
+            let state = state.clone();
+            async move { CurrentUser(user_by_id(&state.db, id).await.unwrap().unwrap()) }
+        };
+        let with_language = |code: &str| Json(EditProfile { language: Some(code.into()), ..EditProfile::default() });
+        let language_of = |id: Id| {
+            let state = state.clone();
+            async move { crate::chat::workspace(State(state), current(id).await).await.unwrap().0.language }
+        };
+        assert_eq!(language_of(bo.id).await, None);
+        let _ = edit(State(state.clone()), current(bo.id).await, with_language(" fr ")).await.unwrap();
+        assert_eq!(language_of(bo.id).await.as_deref(), Some("fr"));
+        assert_eq!(language_of(ada.id).await, None);
+        // A language a newer page offers is kept too; a malformed one is refused, and the choice stays.
+        let _ = edit(State(state.clone()), current(bo.id).await, with_language("pt-BR")).await.unwrap();
+        for refused in ["f", "fr_FR", "-fr", "fr-", "12", "fr--x", "a-very-long-language-tag"] {
+            let result = edit(State(state.clone()), current(bo.id).await, with_language(refused)).await;
+            assert!(matches!(result, Err(ApiError::BadRequest(_))), "{refused:?}");
+        }
+        assert_eq!(language_of(bo.id).await.as_deref(), Some("pt-BR"));
+        // Changing something else leaves it; emptied, the browser's language is back.
+        let renamed = Json(EditProfile { display_name: Some("Bo B".into()), ..EditProfile::default() });
+        let _ = edit(State(state.clone()), current(bo.id).await, renamed).await.unwrap();
+        assert_eq!(language_of(bo.id).await.as_deref(), Some("pt-BR"));
+        let _ = edit(State(state.clone()), current(bo.id).await, with_language("")).await.unwrap();
+        assert_eq!(language_of(bo.id).await, None);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

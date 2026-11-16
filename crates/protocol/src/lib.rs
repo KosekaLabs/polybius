@@ -462,6 +462,26 @@ pub struct EditProfile {
     /// The words about oneself on one's profile (`MAX_BIO` characters at most; empty: none).
     #[serde(default)]
     pub bio: Option<String>,
+    /// The language of one's interface, by its code (`fr`, `en`), on every device one uses; empty: the browser's, on
+    /// each device (`clean_language`).
+    #[serde(default)]
+    pub language: Option<String>,
+}
+
+/// A language's code as it is kept (`fr`, `pt-BR`), or what is wrong with it: a language tag of letters, digits and
+/// hyphens, starting with a letter, 2 to 16 characters long; empty for the browser's language. Which languages there
+/// are is the client's to know: a server keeps whatever a newer page may offer.
+pub fn clean_language(raw: &str) -> Result<String, &'static str> {
+    let code = raw.trim();
+    if code.is_empty() {
+        return Ok(String::new());
+    }
+    let well_formed = (2..=16).contains(&code.len())
+        && code.starts_with(|c: char| c.is_ascii_alphabetic())
+        && code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        && !code.ends_with('-')
+        && !code.contains("--");
+    if well_formed { Ok(code.to_owned()) } else { Err("A language is given by its code, such as en or fr.") }
 }
 
 /// What `PUT /api/me/github` takes: the login of one's GitHub account.
@@ -1219,6 +1239,10 @@ pub struct Workspace {
     /// Where the person stands in each of their conversations: what is unread for them.
     #[serde(default)]
     pub read_states: Vec<ReadState>,
+    /// The language the person chose for the interface, on every device they use (`EditProfile::language`); none: the
+    /// browser's, on each device.
+    #[serde(default)]
+    pub language: Option<String>,
 }
 
 /// A grant to watch the server's resources: to whom, and who made it (none when it is older than the record of who did).
