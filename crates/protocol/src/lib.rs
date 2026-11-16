@@ -496,6 +496,16 @@ pub const SESSION_HOURS: [u32; 6] = [1, 2, 3, 6, 12, 24];
 pub const DEFAULT_SESSION_HOURS: u32 = 3;
 pub const MAX_SESSION_HOURS: u32 = 24;
 
+/// Whether an agent's commands may use the server's graphics cards (`GET` and `PUT /api/agents/{id}/gpu`, the admin
+/// only; off until the admin turns it on): its container then has the cards' devices, and runs CUDA, Vulkan or wgpu
+/// programs on them. `found` is only said, never taken: whether the server has a card the container could be given.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentGpu {
+    pub on: bool,
+    #[serde(default)]
+    pub found: bool,
+}
+
 /// The longest bio, in characters, and the most lines it may take.
 pub const MAX_BIO: usize = 300;
 pub const MAX_BIO_LINES: usize = 5;

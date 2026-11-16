@@ -485,7 +485,7 @@ async fn start(
     }
     // (The session works for one person: a message from anyone else starts another session.)
     let author = super::author_for(asker, me, false);
-    let Setup { copies, identity, permissions, desk, tools, system, mounts, masks, sessions, .. } =
+    let Setup { copies, identity, permissions, desk, tools, system, mounts, masks, gpu, sessions, .. } =
         set_up_with(state, agent, me, channel, asker, author, job, copies, true).await?;
     // Its inbox is its own, outside the agent's folder, and given to it read only.
     crate::inbox::empty_place(&state.data, at)?;
@@ -507,6 +507,7 @@ async fn start(
         &identity,
         &mounts,
         &masks,
+        &gpu,
         &sessions,
         desk.as_ref(),
         tools.as_ref(),

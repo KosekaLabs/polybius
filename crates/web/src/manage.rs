@@ -368,6 +368,11 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
         "How long each of its sessions may run. Near it, a session at work is told to round things up; at it, to finish, and it is closed 10 minutes later.",
         crate::session_limit::limit_menu(store, id),
     );
+    let gpu = right(
+        "Graphics cards",
+        "Lets its commands run on the server's graphics cards (CUDA, Vulkan, wgpu). They are shared with whatever else runs on the server.",
+        crate::agent_access::gpu_switch(store, id),
+    );
     let looks = crate::looks::section(store, id);
     let archived = crate::archived_reading::section(store, id);
     view! {
@@ -430,7 +435,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
             }
             div {
                 span(class="label mb-0") { "Rights" }
-                ul(class="divide-y divide-border text-sm") { (updates) (monitors) (subagents) (session) }
+                ul(class="divide-y divide-border text-sm") { (updates) (monitors) (subagents) (session) (gpu) }
             }
             div {
                 span(class="label") { "Scheduled looks" }

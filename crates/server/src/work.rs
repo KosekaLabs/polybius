@@ -1076,7 +1076,8 @@ fn node_folder(user_home: Option<&FsPath>) -> Option<PathBuf> {
 /// The container's command: Claude Code inside bubblewrap, at the workspace's root, seeing only what it needs. The
 /// copies of channels the asker may not change are read only. With a desk, it can ask the conversation too; with its
 /// workspace tools, reach the workspace's people; its place's own inbox (see `inbox`) is there, read only; a resident
-/// session works in its own copies.
+/// session works in its own copies; `gpu` gives it the graphics cards (see `agent_access::gpu_args`), when the admin
+/// lets it.
 #[allow(clippy::too_many_arguments)]
 fn contained(
     bwrap: &FsPath,
@@ -1086,6 +1087,7 @@ fn contained(
     identity: &Identity,
     mounts: &[Mount],
     masks: &[PathBuf],
+    gpu: &[std::ffi::OsString],
     sessions: &FsPath,
     desk: Option<&crate::approvals::Desk>,
     agent_tools: Option<&crate::agent_tools::Tools>,
@@ -1162,6 +1164,8 @@ fn contained(
     }
     command.args(tops_args(top));
     command.args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
+    // The graphics cards, when the admin lets the agent use them (over its own /dev, see `agent_access`).
+    command.args(gpu);
     let cargo_bin = user_home.as_ref().map(|h| h.join(".cargo/bin")).filter(|b| b.is_dir());
     if let Some(cargo_bin) = &cargo_bin {
         command.arg("--ro-bind").arg(cargo_bin.as_os_str()).arg("/opt/cargo/bin");
@@ -1422,7 +1426,7 @@ fn place_in_words(channel: &Channel) -> String {
 }
 
 /// What a piece of work needs before Claude Code starts: the copies, the approvals desk, the workspace tools, the system
-/// prompt, the mounts and the place's sessions.
+/// prompt, the mounts, the graphics cards and the place's sessions.
 struct Setup {
     copies: Vec<Copy>,
     identity: Identity,
@@ -1433,6 +1437,8 @@ struct Setup {
     system: String,
     mounts: Vec<Mount>,
     masks: Vec<PathBuf>,
+    /// What gives its container the graphics cards, when the admin lets the agent use them (else nothing).
+    gpu: Vec<std::ffi::OsString>,
     sessions: PathBuf,
 }
 
@@ -1718,10 +1724,19 @@ async fn set_up_with(
         ));
         mounts.extend(archived.iter().map(|c| Mount { path: state.git.path_of(c.id), writable: false }));
     }
+    // The graphics cards, when the admin lets it use them.
+    let gpu = match crate::agent_access::gpu_on(state, me.id).await {
+        true => {
+            let gpu = crate::agent_access::gpu_args(FsPath::new("/dev"), FsPath::new("/sys"));
+            system.push_str(&crate::agent_access::gpu_told(&gpu, INSTRUCTIONS));
+            gpu
+        }
+        false => Vec::new(),
+    };
     // This place's own sessions, and no other place's: a conversation never reads another's.
     let sessions = place_sessions(&state.data, job.place())?;
     let system = format!("{system}\n\n{}", crate::jobs::CONTINUING);
-    Ok(Setup { copies, identity, place, permissions, desk, tools, system, mounts, masks, sessions })
+    Ok(Setup { copies, identity, place, permissions, desk, tools, system, mounts, masks, gpu, sessions })
 }
 
 /// The agent works on what `message` asks in `channel` (a channel or a direct conversation), carrying on the session of
@@ -1782,7 +1797,7 @@ pub async fn work(
     };
     job.started();
     let author = author_for(&asker, me, matches!(asked, Asked::Standing(_)));
-    let Setup { copies, identity, place, permissions, desk, tools, system, mounts, masks, sessions } =
+    let Setup { copies, identity, place, permissions, desk, tools, system, mounts, masks, gpu, sessions } =
         set_up(state, agent, me, channel, &asker, author, job).await?;
     // It may take as long as the agent's sessions may run (the admin's setting), and is stopped then.
     let limit = crate::session_limit::limit(state, me.id).await;
@@ -1844,6 +1859,7 @@ pub async fn work(
             &identity,
             &mounts,
             &masks,
+            &gpu,
             &sessions,
             desk,
             tools,
@@ -2748,7 +2764,7 @@ pub(crate) mod tests {
         let claude = FsPath::new("/opt/claude/versions/1/claude");
         let sessions = data.join("agent-sessions/1-0");
         let bwrap = FsPath::new("/usr/bin/bwrap");
-        let command = contained(bwrap, claude, &data, &[], &identity, &[], &[], &sessions, None, None, (1, None), false);
+        let command = contained(bwrap, claude, &data, &[], &identity, &[], &[], &[], &sessions, None, None, (1, None), false);
         let got = args(&command);
         let start = ["-n", "10", "/usr/bin/bwrap", "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc"];
         assert_eq!(got[..start.len()], start);
@@ -2757,6 +2773,19 @@ pub(crate) mod tests {
             [&tops[..], &["--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]].concat();
         assert!(got.windows(tops.len()).any(|w| w == tops), "{got:?}");
         assert_eq!(got.iter().filter(|a| *a == "--symlink").count(), 4);
+        // No graphics card unless the admin lets the agent use them; given, their devices go over its own /dev, and
+        // nothing else of it changes.
+        assert!(!got.iter().any(|a| a == "--dev-bind" || a.starts_with("/sys")), "{got:?}");
+        let gpu: Vec<std::ffi::OsString> =
+            ["--dev-bind", "/dev/nvidia0", "/dev/nvidia0", "--ro-bind", "/sys/bus", "/sys/bus"].map(Into::into).to_vec();
+        let with =
+            args(&contained(bwrap, claude, &data, &[], &identity, &[], &[], &gpu, &sessions, None, None, (1, None), false));
+        let dev = with.windows(2).position(|w| w == ["--dev", "/dev"]).unwrap();
+        assert_eq!(
+            with[dev + 4..dev + 10],
+            ["--dev-bind", "/dev/nvidia0", "/dev/nvidia0", "--ro-bind", "/sys/bus", "/sys/bus"]
+        );
+        assert_eq!(with.len(), got.len() + gpu.len(), "only the cards are added");
     }
 
     #[tokio::test]
