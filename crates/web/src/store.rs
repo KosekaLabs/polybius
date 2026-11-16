@@ -498,7 +498,9 @@ impl Store {
                     .filter_map(|id| self.user(*id).map(|u| u.display_name))
                     .collect();
                 if others.is_empty() {
-                    self.me.with(|me| me.as_ref().map(|u| format!("{} (you)", u.display_name)).unwrap_or_default())
+                    self.me.with(|me| {
+                        me.as_ref().map(|u| crate::i18n::trf("{name} (you)", &[("name", &u.display_name)])).unwrap_or_default()
+                    })
                 } else {
                     others.join(", ")
                 }
@@ -592,7 +594,7 @@ impl Store {
     /// which leaving the workspace's screen takes away).
     pub fn fail(&self, error: api::ApiError) {
         if error.status == 401 && self.phase.get_untracked() == Phase::Ready {
-            self.notice.set(Some("Your session ended. Sign in again.".into()));
+            self.notice.set(Some(crate::i18n::tr("Your session ended. Sign in again.").into()));
             let phase = self.phase;
             spawn_local(async move {
                 if phase.get_untracked() == Phase::Ready {

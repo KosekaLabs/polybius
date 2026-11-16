@@ -5,7 +5,7 @@ use polybius_protocol::Id;
 use sycamore::{prelude::*, web::StringAttribute};
 use wasm_bindgen::JsCast;
 
-use crate::store::Store;
+use crate::{i18n::tr, store::Store};
 
 /// The address of a Solar icon: `style/name` (`linear/chat-round`), or a bare name in the linear style.
 pub fn icon_url(name: &str) -> String {
@@ -152,7 +152,7 @@ pub fn dialog(close: impl Fn() + Copy + 'static, title: &'static str, wide: bool
                 // What the dialog holds scrolls under its title, through the title's blur.
                 div(class="pane-bar top flex items-center gap-1 px-2 pt-2 pb-1", data-size-var="--bar-top") {
                     h2(class="flex-1 text-lg font-semibold tracking-tight") { (title) }
-                    button(r#type="button", class="btn btn-icon btn-small", aria-label="Close", on:click=move |_| close()) {
+                    button(r#type="button", class="btn btn-icon btn-small", aria-label=tr("Close"), on:click=move |_| close()) {
                         (icon("close-circle", "h-5 w-5"))
                     }
                 }
@@ -219,7 +219,7 @@ pub fn choice<T: Clone + PartialEq + 'static>(
     let tray =
         segmented_with(segments, chosen.clone(), pick.clone(), format!("segmented hidden sm:inline-flex {class}"), label);
     let choices = options.into_iter().map(|(value, words)| crate::menu::Choice::new(value, words)).collect();
-    let look = crate::menu::Look { name, icon: None, placeholder: "Choose", class: "max-w-full sm:hidden" };
+    let look = crate::menu::Look { name, icon: None, placeholder: tr("Choose"), class: "max-w-full sm:hidden" };
     let list = crate::menu::menu(choices, chosen, pick, look);
     view! { (tray) (list) }
 }
@@ -227,7 +227,7 @@ pub fn choice<T: Clone + PartialEq + 'static>(
 /// An On and Off switch: a segmented control whose pill takes the accent's tint while it is on.
 pub fn switch(on: impl Fn() -> bool + 'static, set: impl Fn(bool) + 'static, label: impl Into<StringAttribute>) -> View {
     let on = create_memo(on);
-    let segments = vec![Segment::new(true, "On"), Segment::new(false, "Off")];
+    let segments = vec![Segment::new(true, tr("On")), Segment::new(false, tr("Off"))];
     let class =
         move || if on.get() { "segmented switch on glass-chip shrink-0" } else { "segmented switch glass-chip shrink-0" };
     segmented_with(segments, move || Some(on.get()), set, class, label)
@@ -367,6 +367,30 @@ pub fn in_sight(node: NodeRef) -> bool {
     let rect = element.get_bounding_client_rect();
     let height = window.inner_height().ok().and_then(|h| h.as_f64()).unwrap_or(0.0);
     rect.height() > 0.0 && rect.bottom() > 0.0 && rect.top() < height
+}
+
+/// A sentence of the interface holding pieces of code (a command, a fixed name), each `{name}` in it shown in the mono
+/// font: `words` is the sentence in the language shown (`tr`), `codes` each name's code. The sentence stays whole, so a
+/// translation may put the code where its language wants it.
+pub fn with_code(words: &str, codes: &[(&str, String)]) -> View {
+    let mut parts: Vec<View> = Vec::new();
+    let mut rest = words;
+    while let Some(start) = rest.find('{') {
+        let after = &rest[start + 1..];
+        let Some((name, code)) = after.find('}').and_then(|end| {
+            let name = &after[..end];
+            codes.iter().find(|(n, _)| *n == name).map(|(_, code)| (name, code.clone()))
+        }) else {
+            parts.push(rest[..=start].to_owned().into());
+            rest = after;
+            continue;
+        };
+        parts.push(rest[..start].to_owned().into());
+        parts.push(view! { span(class="font-mono") { (code) } });
+        rest = &after[name.len() + 1..];
+    }
+    parts.push(rest.to_owned().into());
+    parts.into()
 }
 
 /// Reads the value of an input or text area from its event.
