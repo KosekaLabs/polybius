@@ -158,10 +158,11 @@ fn unreachable(store: Store) -> View {
                 span(class="channel-badge unreachable h-12 w-12") { (icon("server-minimalistic", "h-6 w-6")) }
                 h2(class="text-lg font-semibold tracking-tight") { (tr("The server can't be reached right now")) }
                 p(class="text-sm text-muted") { (since) }
-                p(class="flex items-center gap-1/2 text-xs text-faint") {
+                p(class="flex items-center justify-center gap-1/2 text-xs text-muted") {
                     span(class="link-dot down static", aria-hidden="true")
-                    (tr("Reconnecting… The stats and the terminals come back by themselves."))
+                    (tr("Reconnecting…"))
                 }
+                p(class="text-xs text-faint") { (tr("The stats and the terminals come back by themselves.")) }
             }
         }
     }
