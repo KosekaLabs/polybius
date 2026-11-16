@@ -1,8 +1,8 @@
 //! What the agent asks to be allowed to do as it works, approved in the conversation. Outside bypass, what Claude Code
 //! would ask about as it works (a command its permission mode does not allow, carrying out its plan, one of the few
 //! actions that are hard to undo) comes to Polybius instead of being refused: the request appears as a card where the
-//! agent answers, and the people who may decide approve or deny it there. Who may decide is the admin's choice
-//! (`agent_approvals`): the conversation's members (and the admin), or the admin only.
+//! agent answers, and the people who may decide approve or deny it there. Who may decide is the heads' choice
+//! (`agent_approvals`): the conversation's members (and the heads), or the heads only.
 //!
 //! The way in is Claude Code's permission prompt tool: an MCP server, which is this very program (`polybius
 //! mcp-approve SOCKET`, bound read only into the container), relays each request over a socket the server opens for
@@ -13,19 +13,20 @@
 //! always asks about added (`ASK`); a plan approved lets it change files on its own (accept edits) as it carries it out.
 //!
 //! The agent's proposals for the workspace's instructions come as cards too (see `instructions`), of their own kind:
-//! only the admin decides them, whatever the setting or the permission mode, and they wait a week for the answer. So do
-//! its requests to read one of the admin's terminals (its `terminal` tool, see `agent_tools`), of a third kind: only the
-//! admin decides them, whatever the setting or the mode; each card names the terminal and how many of its last lines,
-//! says why the agent asks and for whom it works, and warns that a terminal may show secrets. It is posted where the
-//! agent works if the admin is in that conversation, else in the admin's own conversation with the agent, and waits 10
-//! minutes. Approved, the agent is given one read-only snapshot of those lines, for that request alone.
+//! only a head decides them, whatever the setting or the permission mode, and they wait a week for the answer. So do
+//! its requests to read one of the server's terminals (its `terminal` tool, see `agent_tools`), of a third kind: only
+//! an admin decides them, whatever the setting or the mode; each card names the terminal and how many of its last
+//! lines, says why the agent asks and for whom it works, and warns that a terminal may show secrets. It is put to the
+//! person who asked if they are an admin, else to the first admin, where the agent works if that admin is in that
+//! conversation, else in their own conversation with the agent, and waits 10 minutes. Approved, the agent is given one
+//! read-only snapshot of those lines, for that request alone.
 //!
 //! A fourth kind is not the agent's to ask: commits it made that are attributed to someone else than whom it worked
 //! for (or itself), which Polybius holds on a branch of their own as it brings the work in (see `work::authorship`).
 //! Their card is Polybius's (shown with its mark, in its words), names the commits (short hash, subject, author) and
-//! who asked, and is posted where the work was asked, with a copy in the admin's own conversation with the agent when
-//! the admin is not in that conversation. Only the admin decides it, whatever the setting or the mode, and it waits
-//! until the admin does: approved, the commits come in as they would have; denied, they stay on their branch.
+//! who asked, and is posted where the work was asked, with a copy in each head's own conversation with the agent when
+//! no head is in that conversation. Only a head decides it, whatever the setting or the mode, and it waits until one
+//! does: approved, the commits come in as they would have; denied, they stay on their branch.
 
 use std::{
     collections::HashMap,
@@ -39,7 +40,10 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use polybius_protocol::{Channel, ChannelKind, Choice, Decide, Event, Id, Message, PermissionRequest, TerminalRead, User};
+use polybius_protocol::{
+    Channel, ChannelKind, Choice, Decide, Event, Id, Message, PermissionRequest, TerminalRead, User,
+    access::{self, Act},
+};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -54,9 +58,9 @@ use crate::{
 };
 
 /// Who approves what the agent asks, as people read it.
-pub const APPROVALS: [(&str, &str); 2] = [("members", "Members"), ("admins", "The admin only")];
+pub const APPROVALS: [(&str, &str); 2] = [("members", "Members"), ("heads", "Heads only")];
 
-/// Who approves when nobody chose: the conversation's members (and the admin).
+/// Who approves when nobody chose: the conversation's members (and the heads).
 pub const DEFAULT_APPROVALS: &str = "members";
 
 /// The permission prompt tool, as Claude Code names it: the `approve` tool of the MCP server `polybius`.
@@ -123,13 +127,15 @@ pub fn choices() -> Vec<Choice> {
     APPROVALS.iter().map(|(id, label)| Choice { id: (*id).into(), label: (*label).into() }).collect()
 }
 
-/// Who approves the agent's requests, as an admin chose it in the settings (`agent_approvals`), or the default.
+/// Who approves the agent's requests, as a head chose it in the settings (`agent_approvals`: `admins` before heads
+/// were, read as `heads`), or the default.
 pub async fn approvals_in(db: &Db) -> &'static str {
     let chosen = crate::db::setting(db, "agent_approvals").await.ok().flatten().unwrap_or_default();
+    let chosen = if chosen == "admins" { "heads".to_owned() } else { chosen };
     APPROVALS.iter().map(|(id, _)| *id).find(|id| *id == chosen).unwrap_or(DEFAULT_APPROVALS)
 }
 
-/// Sets who approves the agent's requests (`members`, `admins`; empty: back to the default). Only Claude Code, which
+/// Sets who approves the agent's requests (`members`, `heads`; empty: back to the default). Only Claude Code, which
 /// works in the workspace, asks.
 pub async fn choose(state: &AppState, typed: &str) -> ApiResult<()> {
     let agent = crate::agents::configured()
@@ -138,12 +144,12 @@ pub async fn choose(state: &AppState, typed: &str) -> ApiResult<()> {
     let chosen = match typed.as_str() {
         "" => Some(""),
         "members" | "member" => Some("members"),
-        "admins" | "admin" | "admins-only" | "admin-only" => Some("admins"),
+        "heads" | "head" | "heads-only" | "admins" | "admin" | "admins-only" | "admin-only" => Some("heads"),
         _ => None,
     };
     let Some(chosen) = chosen.filter(|_| matches!(agent.backend, crate::agents::Backend::ClaudeCode { .. })) else {
         return Err(ApiError::BadRequest(
-            "The agent's requests are approved by members or the admin only (and only Claude Code asks).".into(),
+            "The agent's requests are approved by members or the heads only (and only Claude Code asks).".into(),
         ));
     };
     crate::db::set_setting(&state.db, "agent_approvals", (!chosen.is_empty()).then_some(chosen)).await
@@ -151,7 +157,7 @@ pub async fn choose(state: &AppState, typed: &str) -> ApiResult<()> {
 
 /// Who may approve, in words, for the command line and the instructions.
 pub fn deciders_in_words(approvals: &str) -> &'static str {
-    if approvals == "admins" { "the admin" } else { "anyone in the conversation, or the admin" }
+    if approvals == "heads" { "the workspace's heads" } else { "anyone in the conversation, or a head" }
 }
 
 /// What the agent is told about asking, when what it would ask about comes to the conversation (`approvals`: who
@@ -474,8 +480,11 @@ const PROPOSAL: &str = "instructions";
 const TERMINAL: &str = "terminal";
 const AUTHORSHIP: &str = "authorship";
 
-/// Who decides a proposal, as its cards say: the admin, always.
-const THE_ADMIN: &str = "admin";
+/// Who decides a card, as it says, beside the conversation's members: the workspace's heads (a proposal, held commits,
+/// and every request when the heads chose so); an admin, for a terminal's read. (Cards from before heads say `admin`
+/// for both: their kind tells them apart.)
+const THE_HEADS: &str = "heads";
+const THE_ADMINS: &str = "admin";
 
 /// One decision at a time on the proposals, from the check of the file to the record of what was done.
 static PROPOSALS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -497,53 +506,51 @@ struct Card<'a> {
     by_polybius: bool,
 }
 
-/// Posts a request's card where the agent answers (and, when only the admin decides and is not in that conversation,
-/// in the admin's direct conversation with the agent too), and tells everyone concerned. Answers the request's id (its
+/// Posts a request's card where the agent answers (and, when only the heads decide and none is in that conversation,
+/// in each head's direct conversation with the agent too), and tells everyone concerned. Answers the request's id (its
 /// first card's).
 async fn post(state: &AppState, place: &Place, card: &Card<'_>) -> ApiResult<Id> {
-    let users = crate::auth::all_users(&state.db).await?;
     let channel = crate::chat::channel_by_id(&state.db, place.channel.id).await?.unwrap_or_else(|| place.channel.clone());
-    let admins: Vec<&User> = users.iter().filter(|u| u.is_admin && !u.is_agent).collect();
-    let admins_here: Vec<&User> = admins.iter().copied().filter(|a| channel.members.contains(&a.id)).collect();
-    let admin_only = card.deciders != "members";
+    let heads = crate::access::heads(&state.db).await?;
+    let heads_here: Vec<&User> = heads.iter().filter(|a| channel.members.contains(&a.id)).collect();
+    let heads_only = card.deciders != "members";
     let (wanted, shown) = (lowercase_first(card.action), &card.shown);
-    let body = if admin_only {
-        let who = if admins_here.is_empty() {
-            "The admin".to_owned()
+    let body = if heads_only {
+        let who = if heads_here.is_empty() {
+            "The workspace's heads".to_owned()
         } else {
-            admins_here.iter().map(|a| format!("@{}", a.username)).collect::<Vec<_>>().join(", ")
+            heads_here.iter().map(|a| format!("@{}", a.username)).collect::<Vec<_>>().join(", ")
         };
-        format!("{who}: may I {wanted}?{shown}\nOnly the admin can approve or deny it, in Polybius.")
+        format!("{who}: may I {wanted}?{shown}\nOnly a head can approve or deny it, in Polybius.")
     } else {
         format!(
-            "@{}: may I {wanted}?{shown}\nApprove or deny it in Polybius: anyone in this conversation, or the admin, can.",
+            "@{}: may I {wanted}?{shown}\nApprove or deny it in Polybius: anyone in this conversation, or a head, can.",
             place.asker.username
         )
     };
     let id = record(state, &channel, place.thread_root, &place.agent, &body, None, card).await?;
-    // Only the admin decides, and cannot see the conversation: the admin is asked in their own conversation with the
-    // agent.
-    if admin_only && admins_here.is_empty() {
+    // Only the heads decide, and none can see the conversation: each is asked in their own conversation with the agent.
+    if heads_only && heads_here.is_empty() {
         let from = match channel.kind {
             ChannelKind::Channel => format!("in #{}", channel.name),
             ChannelKind::Direct => "in a direct conversation".to_owned(),
         };
         let body = format!(
-            "{} asked me something {from}, and I need the admin's approval to {wanted}.{shown}\nApprove or deny it here.",
+            "{} asked me something {from}, and I need a head's approval to {wanted}.{shown}\nApprove or deny it here.",
             place.asker.display_name
         );
-        for admin in admins {
+        for head in &heads {
             let direct = {
                 let _gate = state.writes.lock().await;
-                crate::chat::direct_between(state, admin.id, place.agent.id).await
+                crate::chat::direct_between(state, head.id, place.agent.id).await
             };
             match direct {
                 Ok((direct, _)) => {
                     if let Err(e) = record(state, &direct, None, &place.agent, &body, Some(id), card).await {
-                        tracing::error!("Could not ask admin {} about the agent's request: {e}", admin.id);
+                        tracing::error!("Could not ask head {} about the agent's request: {e}", head.id);
                     }
                 }
-                Err(e) => tracing::error!("Could not open admin {}'s conversation with the agent: {e}", admin.id),
+                Err(e) => tracing::error!("Could not open head {}'s conversation with the agent: {e}", head.id),
             }
         }
     }
@@ -551,7 +558,7 @@ async fn post(state: &AppState, place: &Place, card: &Card<'_>) -> ApiResult<Id>
 }
 
 /// Posts a card proposing a new version of the workspace's instructions (`base`: the file as it is, none if there is
-/// none; `content`: the whole new version, kept as the card shows it), for the admin alone to decide. Nobody deciding,
+/// none; `content`: the whole new version, kept as the card shows it), for a head to decide. Nobody deciding,
 /// it expires after a week.
 pub async fn propose(
     state: &AppState,
@@ -568,7 +575,7 @@ pub async fn propose(
         tool: crate::work::INSTRUCTIONS,
         action: &action,
         summary: &diff.text,
-        deciders: THE_ADMIN,
+        deciders: THE_HEADS,
         shown,
         proposal: Some((base, content)),
         by_polybius: false,
@@ -630,9 +637,9 @@ pub async fn ask_terminal(
     let card = Card {
         kind: TERMINAL,
         tool: "terminal",
-        action: "Read the admin's terminal",
+        action: "Read a terminal on the server",
         summary: &summary,
-        deciders: THE_ADMIN,
+        deciders: THE_ADMINS,
         shown: String::new(),
         proposal: None,
         by_polybius: false,
@@ -687,20 +694,26 @@ pub async fn ask_terminal(
     settled().await
 }
 
+/// The admin a terminal's read is put to: whoever asked the agent's work, if they are an admin, else the first admin
+/// (the terminals are the server's, shared by its admins, any of whom may decide).
+pub(crate) async fn admin_to_ask(state: &AppState, asker: &User) -> ApiResult<Option<User>> {
+    let admins = crate::access::admins(&state.db).await?;
+    Ok(admins.iter().find(|a| a.id == asker.id).or(admins.first()).cloned())
+}
+
 /// Posts a terminal read's card: where the agent works if the admin is in that conversation (mentioning them), else in
 /// the admin's own conversation with the agent. Answers its id.
 async fn post_terminal(state: &AppState, place: &Place, ask: &TerminalAsk, card: &Card<'_>) -> ApiResult<Id> {
-    let users = crate::auth::all_users(&state.db).await?;
-    let admin = users
-        .iter()
-        .find(|u| u.is_admin && !u.is_agent)
-        .ok_or_else(|| ApiError::NotFound("This workspace has no admin to ask.".into()))?;
+    let admin = admin_to_ask(state, &place.asker)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("This server has no admin to ask.".into()))?;
+    let admin = &admin;
     let channel = crate::chat::channel_by_id(&state.db, place.channel.id).await?.unwrap_or_else(|| place.channel.clone());
     let (agent, asker) = (&place.agent, &place.asker);
     // (The reason is the agent's own text: no mention in it reaches anyone.)
     let reason = cut(&ask.reason, 500).replace('@', "\u{FF20}");
     let what = format!(
-        "{} asks to read your terminal (session \"{}\", {})",
+        "{} asks to read a terminal on the server (session \"{}\", {})",
         agent.display_name,
         ask.name.replace('@', "\u{FF20}"),
         last_lines(ask.lines)
@@ -714,7 +727,7 @@ async fn post_terminal(state: &AppState, place: &Place, ask: &TerminalAsk, card:
     if channel.members.contains(&admin.id) {
         let whom = if asker.id == admin.id { String::new() } else { format!(", for {}", asker.display_name) };
         let body = format!(
-            "@{}: {what}{whom}: {reason}\n{warning}{reach} Only the admin can approve or deny it, in Polybius.",
+            "@{}: {what}{whom}: {reason}\n{warning}{reach} Only an admin can approve or deny it, in Polybius.",
             admin.username
         );
         return record(state, &channel, place.thread_root, agent, &body, None, card).await;
@@ -733,45 +746,44 @@ async fn post_terminal(state: &AppState, place: &Place, ask: &TerminalAsk, card:
 }
 
 /// Posts the card of commits held for their authorship (see `work::authorship`; `action`: its title, `summary`: what
-/// is kept of them, `text`: what it says of them), as Polybius's, for the admin alone to decide: where the work was asked
-/// (`place`), mentioning the admin if they are in that conversation, and if not, a copy in the admin's own
-/// conversation with the agent too. It waits until the admin decides. Answers its id.
+/// is kept of them, `text`: what it says of them), as Polybius's, for a head to decide: where the work was asked
+/// (`place`), mentioning the heads in that conversation, and if none is, a copy in each head's own conversation with the
+/// agent too. It waits until a head decides. Answers its id.
 pub async fn hold_commits(state: &AppState, place: &Place, action: &str, summary: &str, text: &str) -> ApiResult<Id> {
-    let users = crate::auth::all_users(&state.db).await?;
     let channel = crate::chat::channel_by_id(&state.db, place.channel.id).await?.unwrap_or_else(|| place.channel.clone());
-    let admins: Vec<&User> = users.iter().filter(|u| u.is_admin && !u.is_agent).collect();
-    let admins_here: Vec<&User> = admins.iter().copied().filter(|a| channel.members.contains(&a.id)).collect();
+    let heads = crate::access::heads(&state.db).await?;
+    let heads_here: Vec<&User> = heads.iter().filter(|a| channel.members.contains(&a.id)).collect();
     let card = Card {
         kind: AUTHORSHIP,
         tool: "git",
         action,
         summary,
-        deciders: THE_ADMIN,
+        deciders: THE_HEADS,
         shown: String::new(),
         proposal: None,
         by_polybius: true,
     };
-    let body = if admins_here.is_empty() {
-        format!("{text}\nOnly the admin can approve or deny it, in Polybius.")
+    let body = if heads_here.is_empty() {
+        format!("{text}\nOnly a head can approve or deny it, in Polybius.")
     } else {
-        let who = admins_here.iter().map(|a| format!("@{}", a.username)).collect::<Vec<_>>().join(", ");
-        format!("{who}: {text}\nOnly the admin can approve or deny it, in Polybius.")
+        let who = heads_here.iter().map(|a| format!("@{}", a.username)).collect::<Vec<_>>().join(", ");
+        format!("{who}: {text}\nOnly a head can approve or deny it, in Polybius.")
     };
     let id = record(state, &channel, place.thread_root, &place.agent, &body, None, &card).await?;
-    if admins_here.is_empty() {
+    if heads_here.is_empty() {
         let body = format!("{text}\nApprove or deny it here.");
-        for admin in admins {
+        for head in &heads {
             let direct = {
                 let _gate = state.writes.lock().await;
-                crate::chat::direct_between(state, admin.id, place.agent.id).await
+                crate::chat::direct_between(state, head.id, place.agent.id).await
             };
             match direct {
                 Ok((direct, _)) => {
                     if let Err(e) = record(state, &direct, None, &place.agent, &body, Some(id), &card).await {
-                        tracing::error!("Could not ask admin {} about the agent's held commits: {e}", admin.id);
+                        tracing::error!("Could not ask head {} about the agent's held commits: {e}", head.id);
                     }
                 }
-                Err(e) => tracing::error!("Could not open admin {}'s conversation with the agent: {e}", admin.id),
+                Err(e) => tracing::error!("Could not open head {}'s conversation with the agent: {e}", head.id),
             }
         }
     }
@@ -1001,7 +1013,7 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
 }
 
 /// Requests left waiting when the server stopped are expired: nothing is waiting for their answer any more. Proposals
-/// still wait for the admin, until their week is up, and held commits until the admin decides.
+/// still wait for a head, until their week is up, and held commits until a head decides.
 pub async fn expire_left(state: &AppState) {
     let expired = state
         .db
@@ -1039,8 +1051,9 @@ pub async fn expire_left(state: &AppState) {
 }
 
 /// `POST /api/agent/requests/{id}`: someone who may decide approves or denies what the agent asked. In members mode,
-/// the conversation's members (in a direct conversation, its person) and the admin may; in admin mode, and for a
-/// proposal for the workspace's instructions, a terminal's read or held commits always, only the admin.
+/// the conversation's members (in a direct conversation, its person) and the heads may; in heads mode, and for a
+/// proposal for the workspace's instructions or held commits always, only a head; for a terminal's read, only an
+/// admin.
 pub async fn decide(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -1065,11 +1078,14 @@ pub async fn decide(
         if me.is_agent {
             return Err(ApiError::Forbidden("An agent never decides what an agent may do.".into()));
         }
-        if !member && !me.is_admin {
+        let standing = crate::access::standing(&state.db, &me).await?;
+        if !member && !access::may(&standing, Act::ReachEveryChannel, None) && !(kind == TERMINAL && standing.powers.admin) {
             return Err(not_found());
         }
-        if (deciders != "members" || kind != PERMISSION) && !me.is_admin {
-            return Err(ApiError::Forbidden("Only the admin can approve or deny this.".into()));
+        if kind == TERMINAL {
+            crate::access::require(&standing, Act::UseTerminal)?;
+        } else if deciders != "members" || kind != PERMISSION {
+            crate::access::require(&standing, Act::DecideForHeads)?;
         }
         if kind == PROPOSAL {
             return decide_proposal(&state, id, &me, form.allow).await;
@@ -1420,7 +1436,7 @@ mod tests {
         let card = decide_as(&ada, id, true).await.unwrap().0;
         assert_eq!(
             (card.state.as_str(), card.decided_by.as_deref(), card.deciders.as_str()),
-            ("allowed", Some("Ada"), "admin")
+            ("allowed", Some("Ada"), "heads")
         );
         assert_eq!(card.summary, "@@ -1 +1,2 @@\n Be kind.\n+Be brief.\n");
         assert_eq!(read(), "Be kind.\nBe brief.\n");
@@ -1455,7 +1471,7 @@ mod tests {
     #[test]
     fn asked_or_refused() {
         assert_eq!(arguments(None), ["--permission-prompts", "none"]);
-        assert_eq!(deciders_in_words("admins"), "the admin");
-        assert_eq!(deciders_in_words("members"), "anyone in the conversation, or the admin");
+        assert_eq!(deciders_in_words("heads"), "the workspace's heads");
+        assert_eq!(deciders_in_words("members"), "anyone in the conversation, or a head");
     }
 }

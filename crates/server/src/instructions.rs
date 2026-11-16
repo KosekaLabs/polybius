@@ -1,9 +1,9 @@
 //! The workspace's instructions for agents (`AGENTS.md` at its root), which the agent reads but only proposes to
 //! change. They are read only in its container; to change them, it writes the whole new version in its own folder
 //! (`proposals/AGENTS.md`). When its work ends, Polybius takes that proposal (moved aside, so it is never proposed
-//! twice) and, if it differs from the file, posts a card with the diff in the conversation, for the admin alone to
+//! twice) and, if it differs from the file, posts a card with the diff in the conversation, for a head to
 //! decide, whatever the approvals setting or the permission mode. The proposal is kept in the database as the card
-//! shows it, so what is written is exactly what the admin approved. Approved, the new version is written atomically (a
+//! shows it, so what is written is exactly what the head approved. Approved, the new version is written atomically (a
 //! temporary file, then a rename), and the one before is kept in `instructions-history/` beside the database, out of
 //! the agent's reach. A card nobody decides expires after a week; one whose file changed meanwhile no longer applies.
 
@@ -191,7 +191,7 @@ pub fn diff(old: &str, new: &str) -> Diff {
     Diff { text, added: count(Line::New), removed: count(Line::Gone) }
 }
 
-/// When a piece of work ends: the agent's proposal, if it left one that differs from the file, goes to the admin as a
+/// When a piece of work ends: the agent's proposal, if it left one that differs from the file, goes to the heads as a
 /// card where the work was asked (`channel`, in the thread `thread_root`, by `asker`).
 pub async fn offer(state: &AppState, channel: &Channel, thread_root: Option<Id>, asker: &User, agent: &User) {
     let taken = match crate::work::take_proposal(state, MAX_PROPOSAL).await {
@@ -212,7 +212,7 @@ pub async fn offer(state: &AppState, channel: &Channel, thread_root: Option<Id>,
         Ok(content) => content,
         Err(why) => {
             let body =
-                format!("{} proposed a new {INSTRUCTIONS}, but {why}, so it was not put to the admin.", agent.display_name);
+                format!("{} proposed a new {INSTRUCTIONS}, but {why}, so it was not put to the heads.", agent.display_name);
             crate::ended::notice(state, channel, agent, thread_root, &body).await;
             return;
         }

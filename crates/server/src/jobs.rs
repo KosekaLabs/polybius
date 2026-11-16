@@ -289,12 +289,10 @@ pub async fn list(CurrentUser(me): CurrentUser) -> Json<Vec<AgentJob>> {
     Json(running().iter().filter(|r| r.audience.contains(&me.id)).map(|r| r.job.clone()).collect())
 }
 
-/// `POST /api/agent/stop`: stops the work under way in a place (only the admin may). What it did so far comes in onto a
+/// `POST /api/agent/stop`: stops the work under way in a place (only a head may). What it did so far comes in onto a
 /// branch of its own, and its answer says who stopped it.
 pub async fn stop(CurrentUser(me): CurrentUser, Json(form): Json<StopAgent>) -> ApiResult<()> {
-    if !me.is_admin {
-        return Err(ApiError::Forbidden("Only the admin can stop the agent's work.".into()));
-    }
+    crate::access::require_role(&me, polybius_protocol::access::Act::StopAgentWork)?;
     let list = running();
     let here: Vec<&Running> = list
         .iter()
@@ -359,16 +357,14 @@ fn stop_agent_work(list: &[Running], agent: Id, who: &str) -> u32 {
     u32::try_from(places.len()).unwrap_or(u32::MAX)
 }
 
-/// `GET /api/agents/work`: in how many places each agent has work under way, wherever it is (the admin only, who stops
+/// `GET /api/agents/work`: in how many places each agent has work under way, wherever it is (a head only, who stops
 /// it from the settings).
 pub async fn work(CurrentUser(me): CurrentUser) -> ApiResult<Json<Vec<AgentWork>>> {
-    if !me.is_admin {
-        return Err(ApiError::Forbidden("Only the admin sees where the agents' work stands.".into()));
-    }
+    crate::access::require_role(&me, polybius_protocol::access::Act::StopAgentWork)?;
     Ok(Json(work_of_agents(&running())))
 }
 
-/// `POST /api/agents/{id}/stop`: stops all of an agent's work under way, in every place (only the admin may). Each
+/// `POST /api/agents/{id}/stop`: stops all of an agent's work under way, in every place (only a head may). Each
 /// piece's answer says who stopped it, what it did so far comes in onto a branch of its own, and what it was asked
 /// never runs again after a restart, as with any stop.
 pub async fn stop_agent(
@@ -376,9 +372,7 @@ pub async fn stop_agent(
     CurrentUser(me): CurrentUser,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<StoppedWork>> {
-    if !me.is_admin {
-        return Err(ApiError::Forbidden("Only the admin can stop the agent's work.".into()));
-    }
+    crate::access::require_role(&me, polybius_protocol::access::Act::StopAgentWork)?;
     let agent = crate::auth::user_by_id(&state.db, id)
         .await?
         .filter(|u| u.is_agent)
@@ -657,10 +651,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_the_admin_stops_the_work() {
-        let user = |id: Id, is_admin: bool| -> polybius_protocol::User {
+    async fn only_a_head_stops_the_work() {
+        let user = |id: Id, head: bool| -> polybius_protocol::User {
+            let role = if head { "head" } else { "member" };
             serde_json::from_value(
-                json!({ "id": id, "username": format!("u{id}"), "display_name": format!("U{id}"), "is_admin": is_admin }),
+                json!({ "id": id, "username": format!("u{id}"), "display_name": format!("U{id}"), "role": role }),
             )
             .unwrap()
         };
@@ -690,7 +685,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_admin_stops_all_of_an_agents_work() {
+    async fn a_head_stops_all_of_an_agents_work() {
         // (A list of its own: other tests use the server's.)
         let piece = |agent: Id, channel_id: Id, thread_root: Option<Id>, waiting: bool| {
             let (stop, stopped) = watch::channel(None);
@@ -725,9 +720,9 @@ mod tests {
         // Work being stopped already is not stopped again: nothing new to stop.
         assert_eq!(stop_agent_work(&list, 40, "Bo"), 0);
         assert_eq!(a_stopped.borrow().as_deref(), Some("Ada"));
-        // Only the admin sees where the agents' work stands.
+        // Only a head sees where the agents' work stands.
         let member: polybius_protocol::User =
-            serde_json::from_value(json!({ "id": 41, "username": "u41", "display_name": "U41", "is_admin": false })).unwrap();
+            serde_json::from_value(json!({ "id": 41, "username": "u41", "display_name": "U41", "role": "member" })).unwrap();
         assert!(matches!(work(CurrentUser(member)).await, Err(ApiError::Forbidden(_))));
     }
 

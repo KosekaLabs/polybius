@@ -10,11 +10,11 @@
 //! Anything else does not land, wherever it was going: the commits go onto a branch of their own
 //! (`claude/authorship-…`), kept in the list of the agent's unmerged branches, said where the work was asked and in the
 //! channel, but not told as pushed (a commit's notice would show it as from whom it names). Polybius puts them to the
-//! admin on a card of its own (see `approvals::hold_commits`), which names the commits (short hash, subject, author) and
-//! who asked. Only the admin decides, whatever the agent's permission mode, and the card waits until the admin does.
+//! heads on a card of its own (see `approvals::hold_commits`), which names the commits (short hash, subject, author) and
+//! who asked. Only a head decides, whatever the agent's permission mode, and the card waits until one does.
 //! Approved, they come in as they would have (onto the main branch, merged with it if it moved, or a branch of their own
 //! if they clash or were unfinished); denied, they stay on their branch, flagged, and the agent is told to leave them.
-//! Commits held again while a card holds them already, or after the admin denied them (the agent built on them, or
+//! Commits held again while a card holds them already, or after a head denied them (the agent built on them, or
 //! merged their branch in its copy), go onto a branch of their own without another card.
 //!
 //! The guard is for the agent's work only: people's pushes, imports, merges from the web and pull requests keep their
@@ -31,10 +31,10 @@ use crate::{
     repos::{Identity, Refs, is_object_id},
 };
 
-/// Why a branch holds the agent's commits for their authorship (see `unmerged`): waiting for the admin, or denied.
+/// Why a branch holds the agent's commits for their authorship (see `unmerged`): waiting for a head, or denied.
 pub(crate) const HELD: &str = "authorship";
 pub(crate) const DENIED: &str = "authorship-denied";
-/// A branch held only for commits another card held, which the admin approved since: the agent merges it as any other.
+/// A branch held only for commits another card held, which a head approved since: the agent merges it as any other.
 const RELEASED: &str = "approved";
 
 /// How the commits are read: id, author, committer, subject, one record each.
@@ -338,7 +338,7 @@ async fn cards(state: &AppState, channel: Id) -> Vec<(Id, String, Held)> {
 }
 
 /// Holds the commits a check found (`hold`, in what bringing `tip` in from `copy` would add) on a branch of their own,
-/// and puts them to the admin on a card, unless a card holds them already or the admin denied them. Answers where they
+/// and puts them to the heads on a card, unless a card holds them already or a head denied them. Answers where they
 /// went, in words for the place and for the channel.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn hold(
@@ -398,11 +398,11 @@ pub(super) async fn hold(
     };
     let (they_are, them) = if total == 1 { ("it is", "it") } else { ("they are", "them") };
     let then = if refused {
-        format!(", which the admin denied, so {they_are} on the branch {branch}")
+        format!(", which a head denied, so {they_are} on the branch {branch}")
     } else if again {
-        format!(", which wait for the admin's decision already, so {they_are} on the branch {branch} too")
+        format!(", which wait for a head's decision already, so {they_are} on the branch {branch} too")
     } else {
-        format!(", so {they_are} on the branch {branch} until the admin approves or denies {them}")
+        format!(", so {they_are} on the branch {branch} until a head approves or denies {them}")
     };
     let here = what(format!("in #{}", copy.channel.name));
     let there = what(format!("({})", held.asked_in_words()));
@@ -419,7 +419,7 @@ pub(super) async fn hold(
     let action = format!("Bring in {} attributed to {whom}", count(n));
     let place = card_place(state, copy, me).await;
     match crate::approvals::hold_commits(state, &place, &action, &summary, &held.text(a)).await {
-        Ok(id) => tracing::info!("The agent's commits on {branch} wait for the admin (request {id})"),
+        Ok(id) => tracing::info!("The agent's commits on {branch} wait for a head (request {id})"),
         Err(e) => tracing::error!("The card of the agent's held commits on {branch} could not be posted: {e}"),
     }
     Ok(landed)
@@ -448,7 +448,7 @@ pub(crate) enum Approved {
     Landed(String),
 }
 
-/// The admin approved held commits: they come in as they would have, from where their branch is (which must not have
+/// A head approved held commits: they come in as they would have, from where their branch is (which must not have
 /// moved), and are told in the channel as pushed. Their branch goes (they are on the main branch, or a branch of their
 /// own now); the branches held only for commits that came in so are let go.
 pub(crate) async fn approve(state: &AppState, held: &Held) -> Result<Approved, String> {
@@ -529,7 +529,7 @@ pub(crate) async fn approve(state: &AppState, held: &Held) -> Result<Approved, S
     Ok(Approved::Landed(landed.said))
 }
 
-/// After the admin approved held commits: a branch held only for commits a card held already, with no card of its own,
+/// After a head approved held commits: a branch held only for commits a card held already, with no card of its own,
 /// is let go once none of its commits waits any more (each is on a branch that holds none for its authorship): the
 /// agent merges it then, as its other branches.
 async fn release(state: &AppState, repo: &FsPath, channel: Id) {
@@ -546,7 +546,7 @@ async fn release(state: &AppState, repo: &FsPath, channel: Id) {
     }
 }
 
-/// The admin denied held commits: their branch stays, flagged, and so does any branch held only for some of them, with
+/// A head denied held commits: their branch stays, flagged, and so does any branch held only for some of them, with
 /// no card of its own.
 pub(crate) async fn deny(state: &AppState, held: &Held) {
     unmerged::set_why(state, held.channel, &held.branch, DENIED).await;
@@ -571,7 +571,7 @@ mod tests {
 
     fn user(username: &str, name: &str, github: Option<(&str, i64)>) -> User {
         serde_json::from_value(serde_json::json!({
-            "id": 7, "username": username, "display_name": name, "is_admin": false,
+            "id": 7, "username": username, "display_name": name,
             "github_login": github.map(|g| g.0), "github_id": github.map(|g| g.1),
         }))
         .unwrap()

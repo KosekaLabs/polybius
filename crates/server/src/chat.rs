@@ -9,6 +9,7 @@ use axum::{
 use polybius_protocol::{
     AddMember, Attachment, AttachmentKind, Channel, ChannelKind, EditChannel, EditMessage, Event, Id, LineAnchor, Message,
     NewChannel, NewDirect, NewMessage, Push, Role, Thread, User, Workspace,
+    access::{self, Act, Standing},
 };
 use serde::Deserialize;
 
@@ -288,10 +289,10 @@ pub async fn workspace(State(state): State<AppState>, CurrentUser(me): CurrentUs
     .await?;
     let channel_order = crate::order::order_for(&state.db, me.id).await?;
     let space = crate::space::space(&state.db).await?;
-    let terminal = crate::terminal::offered(&me);
+    let powers = crate::access::powers(&state.db, &me).await?;
+    let terminal = crate::terminal::offered(&Standing::new(&me, powers));
     let monitor_grants = crate::access::monitor_holders(&state.db).await?;
     let monitors = monitor_grants.iter().map(|h| h.user_id).collect();
-    let powers = crate::access::powers(&state.db, &me).await?;
     let now = crate::db::now();
     // (Each party's status as `me` sees it: to whom they write, in their terms.)
     let (statuses, activities) = state
@@ -323,16 +324,14 @@ pub async fn workspace(State(state): State<AppState>, CurrentUser(me): CurrentUs
     }))
 }
 
-/// `POST /api/channels`: an admin makes a channel.
+/// `POST /api/channels`: a head makes a channel, and leads it.
 pub async fn create_channel(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
     Json(form): Json<NewChannel>,
 ) -> ApiResult<(StatusCode, Json<Channel>)> {
     to_completion(async move {
-        if !me.is_admin {
-            return Err(ApiError::Forbidden("Only the admin makes a channel.".into()));
-        }
+        crate::access::require_role(&me, Act::CreateChannel)?;
         let channel = make_channel(&state, &me, &form.display_name, &form.topic, form.icon.as_deref(), form.members).await?;
         Ok((StatusCode::CREATED, Json(channel)))
     })
@@ -427,13 +426,18 @@ async fn channel_to_change(db: &Db, id: Id, me: &User) -> ApiResult<Channel> {
     Ok(channel)
 }
 
-/// The channel `id` for a change only those who manage it make (`Channel::manageable_by`): its name, icon or topic,
-/// who is in it.
-async fn channel_to_manage(db: &Db, id: Id, me: &User, what: &str) -> ApiResult<Channel> {
-    let channel = channel_to_change(db, id, me).await?;
-    if !channel.manageable_by(me) {
-        return Err(ApiError::Forbidden(format!("Only the admin, and those the admin lets manage this channel, {what}.")));
+/// The channel `id` for a change only those who run it make (`act`: its name, icon or topic, who is in it): one of its
+/// leads, or a head, even one not in it. To anyone else not in it, it answers as if it did not exist.
+async fn channel_to_manage(db: &Db, id: Id, me: &User, act: Act) -> ApiResult<Channel> {
+    let standing = Standing::of(me);
+    let channel = channel_by_id(db, id)
+        .await?
+        .filter(|c| c.archived_at.is_none() && (c.members.contains(&me.id) || standing.head()))
+        .ok_or_else(|| ApiError::NotFound("This conversation does not exist.".into()))?;
+    if channel.kind == ChannelKind::Direct {
+        return Err(ApiError::BadRequest("A direct conversation has no name, icon or members to change.".into()));
     }
+    crate::access::require_for(&standing, act, &channel)?;
     Ok(channel)
 }
 
@@ -460,7 +464,7 @@ pub async fn edit_channel(
         let topic = form.topic.as_deref().map(clean_topic);
         let icon = form.icon.as_deref().map(clean_icon).transpose()?;
         let _gate = state.writes.lock().await;
-        channel_to_manage(&state.db, id, &me, "change its name, icon or topic").await?;
+        channel_to_manage(&state.db, id, &me, Act::EditChannel).await?;
         {
             let conn = state.db.conn().await;
             if let Some(name) = &name {
@@ -504,7 +508,7 @@ pub async fn set_picture(
     Path(id): Path<Id>,
     body: axum::body::Body,
 ) -> ApiResult<Json<Channel>> {
-    channel_to_manage(&state.db, id, &me, "change its picture").await?;
+    channel_to_manage(&state.db, id, &me, Act::EditChannel).await?;
     let temporary = crate::profile::received_picture(&state, body, "A channel's picture").await?;
     to_completion(async move {
         let _gate = state.writes.lock().await;
@@ -528,7 +532,7 @@ pub async fn remove_picture(
 ) -> ApiResult<Json<Channel>> {
     to_completion(async move {
         let _gate = state.writes.lock().await;
-        channel_to_manage(&state.db, id, &me, "change its picture").await?;
+        channel_to_manage(&state.db, id, &me, Act::EditChannel).await?;
         drop_picture(&state, id).await?;
         let channel = channel_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?;
         state.live.send(audience(&channel), Event::ChannelUpdated(channel.clone()));
@@ -558,7 +562,7 @@ pub async fn invite_member(
 ) -> ApiResult<Json<Channel>> {
     to_completion(async move {
         let _gate = state.writes.lock().await;
-        let channel = channel_to_manage(&state.db, id, &me, "invite people into it").await?;
+        let channel = channel_to_manage(&state.db, id, &me, Act::ManageChannelMembers).await?;
         if user_by_id(&state.db, form.user_id).await?.is_none() {
             return Err(ApiError::NotFound("This person is not in the workspace.".into()));
         }
@@ -567,7 +571,7 @@ pub async fn invite_member(
     .await
 }
 
-/// `DELETE /api/channels/{id}/members/{user_id}`: someone leaves the channel, or its creator (or whoever runs it)
+/// `DELETE /api/channels/{id}/members/{user_id}`: someone leaves the channel, or whoever runs it (its leads, the heads)
 /// removes them. The last person in a channel cannot leave it (it would be lost to everyone), nor its last lead (who
 /// makes someone else its lead first, or archives it); only a head takes a head out.
 pub async fn remove_member(
@@ -577,12 +581,12 @@ pub async fn remove_member(
 ) -> ApiResult<StatusCode> {
     to_completion(async move {
         let _gate = state.writes.lock().await;
-        let channel = channel_to_change(&state.db, id, &me).await?;
-        if user_id != me.id && channel.created_by != me.id && !channel.manageable_by(&me) {
-            return Err(ApiError::Forbidden(
-                "Only the channel's creator, the admin, and those the admin lets manage it can remove someone.".into(),
-            ));
-        }
+        // Leaving takes being in it; taking someone else out, running it.
+        let channel = if user_id == me.id {
+            channel_to_change(&state.db, id, &me).await?
+        } else {
+            channel_to_manage(&state.db, id, &me, Act::ManageChannelMembers).await?
+        };
         if !channel.members.contains(&user_id) {
             return Err(ApiError::NotFound("This person is not in the channel.".into()));
         }
@@ -1116,12 +1120,17 @@ pub async fn delete_message(
     to_completion(async move {
         let _gate = state.writes.lock().await;
         let (message, channel) = accessible_message(&state.db, id, &me).await?;
-        if message.author_id != me.id && !me.is_admin {
-            return Err(ApiError::Forbidden("Only its author or the admin can delete a message.".into()));
+        let moderates = access::may(&Standing::of(&me), Act::Moderate, Some(&channel));
+        if message.author_id != me.id && !moderates {
+            return Err(ApiError::Forbidden(
+                "Only its author, the channel's leads and the workspace's heads can delete a message.".into(),
+            ));
         }
-        // A push is the channel's record of what happened to its code: only an admin removes it.
-        if message.push.is_some() && !me.is_admin {
-            return Err(ApiError::Forbidden("Only the admin can delete a push from the conversation.".into()));
+        // A push is the channel's record of what happened to its code: only its leads, or a head, remove it.
+        if message.push.is_some() && !moderates {
+            return Err(ApiError::Forbidden(
+                "Only the channel's leads and the workspace's heads can delete a push from the conversation.".into(),
+            ));
         }
         // A pull request's card holds its discussion: it is closed, not deleted.
         if message.pull.is_some() {

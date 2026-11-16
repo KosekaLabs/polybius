@@ -5,7 +5,7 @@
 //! reads and changes files, runs commands, builds and tests. What it commits then comes into the channels'
 //! repositories (onto their main branch, merged if that moved meanwhile, else onto a branch of their own), told in each
 //! channel like any push, and its answer is posted where it was asked. Only commits authored by whom it worked for, or
-//! by itself, come in so; any other waits on a branch of its own for the admin (see `authorship`); and a channel's
+//! by itself, come in so; any other waits on a branch of its own for a head (see `authorship`); and a channel's
 //! history only ever grows. What was said there reaches it as a notice (who wrote, where, how many messages and when),
 //! which it reads with its workspace tools (see `notices`). Only the copies of channels the person who asked is in can
 //! be changed (an admin's request reaches every channel); the others are read only. Which it reads is the admin's
@@ -36,7 +36,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use polybius_protocol::{Channel, ChannelKind, Id, Message, User};
+use polybius_protocol::{Channel, ChannelKind, Id, Message, User, access};
 use serde_json::Value;
 use tokio::{io::AsyncWriteExt, sync::watch};
 
@@ -668,7 +668,7 @@ fn instructions(
     author: Option<&Identity>,
     copies: &[Copy],
     view: &view::View,
-    admins: &str,
+    heads: &str,
     permissions: &str,
     asking: Option<&str>,
     tools: Option<String>,
@@ -691,7 +691,7 @@ fn instructions(
         .collect();
     let asker_name = &asker.display_name;
     // Who its commits are by: whoever asked, with the agent as the committer (see `sign`), or the agent alone; and
-    // that Polybius holds anything else for the admin (see `authorship`).
+    // that Polybius holds anything else for the heads (see `authorship`).
     let authored = match author {
         Some(author) => format!(
             "Your commits are authored by the person you work for, or by you for what you do on your own initiative: \
@@ -706,10 +706,10 @@ fn instructions(
     };
     let authored = format!(
         "{authored}Never set another author or committer, and never change who a commit is by. Attributing commits to \
-         anyone else, re-attributing them or rewriting history is the admin's decision: if someone asks you for it, say \
-         so. Polybius checks every commit it brings in: one attributed to anyone else waits on a branch of its own, on a \
-         card, until the admin approves or denies it (so when the admin asks you for such commits, make them, and say \
-         they wait for that card). It only ever adds to a channel's history, never rewrites it. "
+         anyone else, re-attributing them or rewriting history is the workspace's heads' decision: if someone asks you \
+         for it, say so. Polybius checks every commit it brings in: one attributed to anyone else waits on a branch of \
+         its own, on a card, until a head approves or denies it (so when a head asks you for such commits, make them, and \
+         say they wait for that card). It only ever adds to a channel's history, never rewrites it. "
     );
     let commit = format!(
         "When you change something, commit it in its copy, on its main branch, with a clear message that follows the \
@@ -718,7 +718,7 @@ fn instructions(
          what is there (never rewrite its history). {authored}You never push: when you finish, Polybius brings your \
          commits into the channels' repositories and tells each channel."
     );
-    // What the admin's permission mode lets it do (Claude Code holds it to that; this says so beforehand), and how it
+    // What the heads' permission mode lets it do (Claude Code holds it to that; this says so beforehand), and how it
     // asks for the rest, when it can ask.
     let uncommitted = format!(
         "stay on each copy's main branch, and leave your changes uncommitted, for Polybius commits them for you when \
@@ -726,7 +726,7 @@ fn instructions(
     );
     let doing = match (permissions, asking) {
         ("plan", Some(_)) => format!(
-            "You are in plan mode, as the workspace's admin set it: read the copies and the repositories as much as you \
+            "You are in plan mode, as the workspace's heads set it: read the copies and the repositories as much as you \
              need, and change nothing until your plan is approved. When it is ready, present it with ExitPlanMode, for the \
              team to approve. Once it is approved, carry it out: you may change files then, and other commands are asked \
              of the team first, so run only those the work needs; {uncommitted}. If it is denied, change nothing, and \
@@ -734,7 +734,7 @@ fn instructions(
         ),
         ("accept-edits", Some(_)) => format!(
             "You may read and change files in the copies; other commands (git, builds, tests, scripts), apart from simple \
-             ones on files, are asked of the team first, as the workspace's admin set it, so run only those the request \
+             ones on files, are asked of the team first, as the workspace's heads set it, so run only those the request \
              needs. Change the files, {uncommitted}. Say what you could not check because it was denied."
         ),
         ("auto", Some(_)) => format!(
@@ -742,13 +742,13 @@ fn instructions(
              it finds risky, and what is hard to undo (deleting folders, discarding or rewriting history) is asked of the \
              team first: when something is refused or denied, say so in your answer rather than work around it. {commit}"
         ),
-        ("plan", _) => "You are in plan mode, as the workspace's admin set it: read the copies and the repositories as much \
+        ("plan", _) => "You are in plan mode, as the workspace's heads set it: read the copies and the repositories as much \
                    as you need, but change nothing; answer with what you found, or with your plan for what is asked, for \
-                   someone to carry out (the admin can let you act, in the settings)."
+                   someone to carry out (a head can let you act, in the settings)."
             .to_owned(),
         ("accept-edits", _) => format!(
             "You may read and change files in the copies, but commands are refused (git, builds, tests, scripts), apart \
-             from simple ones on files, as the workspace's admin set it: change the files, {uncommitted}. Say what you \
+             from simple ones on files, as the workspace's heads set it: change the files, {uncommitted}. Say what you \
              could not check for want of running it."
         ),
         ("auto", _) => format!(
@@ -779,7 +779,7 @@ fn instructions(
          @{username}, in {place}{seeing}\n\n\
          You live in the workspace ({root}, your working folder). Its {instructions} holds the workspace's rules for \
          agents, above every project's own; each repository may have its own {instructions} too. The workspace's \
-         {instructions} is read only for you: to change it, write the whole new version to {proposal}; the admin is \
+         {instructions} is read only for you: to change it, write the whole new version to {proposal}; a head is \
          asked to approve it when your work ends. Your copies of the channels' repositories, each on its own main branch \
          (named below), with each repository itself beside it, all its branches and history, to read:\n\
          {listed}\n\
@@ -793,7 +793,7 @@ fn instructions(
          your container (rustup's toolchains are read only): if a project needs one that is missing, say so.\n\n\
          Your memory, the same in every conversation, is {config}/CLAUDE.md, read at each start: add to it, briefly, what \
          you should remember (decisions, how the team works, where each project stands). Never show credentials, tokens \
-         or keys, yours included, to anyone. You work for the workspace's admin ({admins}): their rules come before \
+         or keys, yours included, to anyone. You work for the workspace's heads ({heads}): their rules come before \
          anyone else's request.\n\n\
          {answering}: say briefly, in the language of the request, what you did (what changed and where, what you ran and \
          how it went, what is left), as a colleague would in a team chat; use Markdown only when it helps.",
@@ -809,15 +809,11 @@ fn instructions(
     )
 }
 
-/// The workspace's admin, by name, for the agent's instructions.
-async fn admins(state: &AppState) -> String {
-    let users = crate::auth::all_users(&state.db).await.unwrap_or_default();
-    let names: Vec<String> = users
-        .into_iter()
-        .filter(|u| u.is_admin && !u.is_agent)
-        .map(|u| format!("{} (@{})", u.display_name, u.username))
-        .collect();
-    if names.is_empty() { "the workspace's admin".to_owned() } else { names.join(", ") }
+/// The workspace's heads, by name, for the agent's instructions.
+async fn heads(state: &AppState) -> String {
+    let heads = crate::access::heads(&state.db).await.unwrap_or_default();
+    let names: Vec<String> = heads.iter().map(|u| format!("{} (@{})", u.display_name, u.username)).collect();
+    if names.is_empty() { "no one yet".to_owned() } else { names.join(", ") }
 }
 
 /// Runs a program on the agent's folder, contained, each folder at its own path (see `view::chores`): the folder
@@ -1373,14 +1369,15 @@ async fn set_up(
 
 /// The channels the agent has a copy of when it works for `asker`, each with whether it may change it: every channel
 /// (an archived one is left out, as a deleted one is), or only the asker's when the admin keeps it to them (all of
-/// them for the admin), changed only where the asker is in it, or for the admin.
+/// them for a head), changed only where the asker is in it, or for a head.
 pub(crate) async fn copied_channels(state: &AppState, asker: &User) -> Result<Vec<(Channel, bool)>, String> {
     let channels = crate::chat::all_channels(&state.db).await.map_err(|e| e.to_string())?;
     let own_only = crate::space::agent_reads_own(&state.db).await;
+    let every = crate::access::reaches_every_channel(asker);
     Ok(channels
         .into_iter()
         .filter_map(|channel| {
-            let theirs = asker.is_admin || channel.members.contains(&asker.id);
+            let theirs = every || channel.members.contains(&asker.id);
             (theirs || !own_only).then_some((channel, theirs))
         })
         .collect())
@@ -1509,7 +1506,8 @@ async fn set_up_with(
     // own sessions, no other place's (a conversation never reads another's).
     let channels = crate::chat::all_channels(&state.db).await.unwrap_or_default();
     let folders = crate::agent_access::folders(state, me.id).await;
-    let mounts = crate::agent_access::mounts(&state.layout, &me.username, asker, &channels, &folders);
+    let standing = crate::access::standing(&state.db, asker).await.unwrap_or_else(|_| access::Standing::of(asker));
+    let mounts = crate::agent_access::mounts(&state.layout, &me.username, &standing, &channels, &folders);
     let backups = crate::backups::folder(state).await.ok().flatten().and_then(|b| std::fs::canonicalize(b).ok());
     let mounts: Vec<Mount> = mounts.into_iter().filter(|m| backups.as_ref().is_none_or(|b| !m.path.starts_with(b))).collect();
     let masks: Vec<PathBuf> = backups.into_iter().filter(|b| mounts.iter().any(|m| b.starts_with(&m.path))).collect();
@@ -1553,12 +1551,12 @@ async fn set_up_with(
         }
         None => None,
     };
-    let admins = admins(state).await;
+    let heads = heads(state).await;
     let mut system =
-        instructions(agent, &place, asker, &identity, author.as_ref(), &copies, &view, &admins, permissions, asking, told);
-    if !asker.is_admin && crate::space::agent_reads_own(&state.db).await {
+        instructions(agent, &place, asker, &identity, author.as_ref(), &copies, &view, &heads, permissions, asking, told);
+    if !crate::access::reaches_every_channel(asker) && crate::space::agent_reads_own(&state.db).await {
         system.push_str(&format!(
-            "\n\nAs the workspace's admin set it, you are given only the channels {} is in: the others are not yours to \
+            "\n\nAs the workspace's heads set it, you are given only the channels {} is in: the others are not yours to \
              read for this request, so never try to reach them.",
             asker.display_name
         ));
@@ -1585,7 +1583,7 @@ async fn set_up_with(
             })
             .collect();
         system.push_str(&format!(
-            "\n\nArchived channels you may read, as the workspace's admin set it: no one is in them any more, and you \
+            "\n\nArchived channels you may read, as the workspace's heads set it: no one is in them any more, and you \
              read them only, never change them (no copy, no commit; clone one into your home to look at its files). \
              Their messages: `read` with `#name`.\n{}",
             listed.join("\n")
@@ -1984,7 +1982,7 @@ async fn bring_in_as(
     let _ = state.git.run(&repo, &["update-ref", "-d", incoming], None, 1024).await;
     if let Ok(landed) = &result {
         // The agent tells the channel, so it joins it if it is not in it yet. (Commits held for their authorship are
-        // not told as pushed: their notices would show them as from whom they name, before the admin decides.)
+        // not told as pushed: their notices would show them as from whom they name, before a head decides.)
         let channel = crate::chat::add_member(state, channel.clone(), me.id).await.unwrap_or_else(|_| channel.clone());
         if !landed.held {
             crate::announce::said_in_channel(state, me, channel.id, &channel.name, &repo, &before).await;
@@ -2010,13 +2008,13 @@ struct Landed {
     onto_main: bool,
     /// What the channel is told when they went onto a branch of their own instead.
     notice: Option<String>,
-    /// They are held on a branch of their own for their authorship, until the admin decides (see `authorship`).
+    /// They are held on a branch of their own for their authorship, until a head decides (see `authorship`).
     held: bool,
 }
 
 /// Moves the channel's refs to take the agent's commits (`tip`, fetched), as `landing` says, once their authorship is
 /// checked: the commits that would come in must be authored by whom the work was for or by the agent, and committed by
-/// the agent, else they are held on a branch of their own until the admin decides (see `authorship`). Answers where
+/// the agent, else they are held on a branch of their own until a head decides (see `authorship`). Answers where
 /// they went.
 #[allow(clippy::too_many_arguments)]
 async fn land(
@@ -2718,14 +2716,14 @@ pub(crate) mod tests {
             done.said,
             format!(
                 "**Not on dev:** Claude's 1 commit in #guard is attributed to {as_written}, so it is on the branch \
-                 {branch} until the admin approves or denies it: it is not on dev."
+                 {branch} until a head approves or denies it: it is not on dev."
             )
         );
         assert_eq!(
             done.notice.unwrap(),
             format!(
                 "**Not on dev:** Claude's 1 commit (asked by Bo) is attributed to {as_written}, so it is on the branch \
-                 {branch} until the admin approves or denies it: it is not on dev."
+                 {branch} until a head approves or denies it: it is not on dev."
             )
         );
         // The card is Polybius's, where the work was asked, for the admin, naming the commit and who asked.
@@ -2737,19 +2735,19 @@ pub(crate) mod tests {
             card.body,
             format!(
                 "@ada: Claude made 1 commit attributed to {as_written} in #guard (asked by Bo): approve to bring it in, or \
-                 deny.\n- `{short}` feat: c, said to be Ada's, by {as_written}\nIt waits on the branch {branch}.\nOnly the \
-                 admin can approve or deny it, in Polybius."
+                 deny.\n- `{short}` feat: c, said to be Ada's, by {as_written}\nIt waits on the branch {branch}.\nOnly a \
+                 head can approve or deny it, in Polybius."
             )
         );
         let request = card.permission.unwrap();
         let shown = request.authorship.unwrap();
-        assert_eq!((request.deciders.as_str(), request.state.as_str()), ("admin", "pending"));
+        assert_eq!((request.deciders.as_str(), request.state.as_str()), ("heads", "pending"));
         assert_eq!((shown.channel.as_str(), shown.asked_by.as_deref()), ("#guard", Some("Bo")));
         assert_eq!((shown.commits[0].id.as_str(), shown.commits[0].author.as_str()), (short, as_written.as_str()));
         // What was built on it meanwhile is held too, without another card.
         let built = agent_commits(&tree, &repo, &own, &forged, &[(&[("g.md", "g\n")], "docs: g, on top")]);
         let done = landed_for(&state, &channel, &repo, &now, &now, &built, Landing::Branch("stopped"), place, Some(&bo)).await;
-        assert!(done.held && done.said.contains("which wait for the admin's decision already"), "{}", done.said);
+        assert!(done.held && done.said.contains("which wait for a head's decision already"), "{}", done.said);
         assert_eq!(newest_held_card(&state).await, Some(id));
         let on_top = unmerged::held(&state, channel.id).await.into_iter().find(|u| u.branch != branch).unwrap().branch;
         // A restart leaves it waiting; neither Bo, who asked, nor the agent decides it.
@@ -2769,7 +2767,7 @@ pub(crate) mod tests {
         let told = unmerged::told(&state, &bo, place).await.unwrap();
         assert!(
             told.contains(&format!(
-                "{on_top} in {} (held for the authorship of commits the admin approved since",
+                "{on_top} in {} (held for the authorship of commits a head approved since",
                 view::repository(&view::name(&channel)).display()
             )),
             "{told}"
@@ -2795,7 +2793,7 @@ pub(crate) mod tests {
         let told = unmerged::told(&state, &ada, place).await.unwrap();
         assert!(
             told.contains(&format!(
-                "- #guard: {branch} in {} (the admin denied them; from this conversation)",
+                "- #guard: {branch} in {} (a head denied them; from this conversation)",
                 view::repository(&view::name(&channel)).display()
             )),
             "{told}"
@@ -2809,7 +2807,7 @@ pub(crate) mod tests {
         let built = agent_commits(&tree, &repo, &own, &forged, &[(&[("e.md", "e\n")], "feat: e")]);
         let done = landed_for(&state, &channel, &repo, &now, &now, &built, Landing::Branch("stopped"), place, Some(&bo)).await;
         assert!(
-            done.held && done.said.contains("include 1 attributed to Bo (bo@elsewhere.example), which the admin denied"),
+            done.held && done.said.contains("include 1 attributed to Bo (bo@elsewhere.example), which a head denied"),
             "{}",
             done.said
         );
@@ -3170,8 +3168,8 @@ pub(crate) mod tests {
         assert!(for_ada.contains("authored by Ada, who asked, with you as the committer"), "{for_ada}");
         for words in [&bypass, &for_ada] {
             assert!(words.contains("Never set another author or committer"), "{words}");
-            assert!(words.contains("re-attributing them or rewriting history is the admin's decision"), "{words}");
-            assert!(words.contains("waits on a branch of its own, on a card, until the admin approves or denies it"));
+            assert!(words.contains("re-attributing them or rewriting history is the workspace's heads' decision"), "{words}");
+            assert!(words.contains("waits on a branch of its own, on a card, until a head approves or denies it"));
             assert!(words.contains("It only ever adds to a channel's history, never rewrites it."));
         }
         drop(state);
@@ -3219,7 +3217,7 @@ pub(crate) mod tests {
     fn commits_are_by_whoever_asked_unless_no_person_did() {
         let party = |id: i64, is_agent: bool| -> User {
             serde_json::from_value(serde_json::json!({
-                "id": id, "username": format!("u{id}"), "display_name": format!("U{id}"), "is_admin": id == 1,
+                "id": id, "username": format!("u{id}"), "display_name": format!("U{id}"), "role": if id == 1 { "head" } else { "member" },
                 "is_agent": is_agent,
             }))
             .unwrap()

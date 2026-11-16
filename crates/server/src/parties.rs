@@ -1,12 +1,15 @@
-//! The parties as the admin manages them in the settings: the channels each is in, and the agents' names and pictures.
-//! Each member changes their own name and picture, in their profile; only the admin changes an agent's.
+//! The parties as the heads manage them in the settings: the channels each is in, and the agents' names and pictures.
+//! Each member changes their own name and picture, in their profile; only a head changes an agent's.
 
 use axum::{
     Json,
     body::Body,
     extract::{Path, State},
 };
-use polybius_protocol::{ChannelName, EditParty, Id, PartyChannels, User};
+use polybius_protocol::{
+    ChannelName, EditParty, Id, PartyChannels, User,
+    access::{self, Act},
+};
 
 use crate::{
     AppState,
@@ -15,11 +18,9 @@ use crate::{
     profile,
 };
 
-/// `GET /api/parties`: the channels each party is in, direct conversations aside (the admin only).
+/// `GET /api/parties`: the channels each party is in, direct conversations aside (a head only).
 pub async fn list(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Vec<PartyChannels>>> {
-    if !me.is_admin {
-        return Err(ApiError::Forbidden("Only the admin manages the workspace's parties.".into()));
-    }
+    crate::access::require_role(&me, Act::SeeParties)?;
     let users = crate::auth::all_users(&state.db).await?;
     let channels = crate::chat::all_channels(&state.db).await?;
     let listed = users
@@ -34,7 +35,7 @@ pub async fn list(State(state): State<AppState>, CurrentUser(me): CurrentUser) -
                     name: c.shown_name().to_owned(),
                     icon: c.icon.clone(),
                     picture: c.picture,
-                    manages: polybius_protocol::access::leads(c, user.id),
+                    manages: access::leads(c, user.id),
                 })
                 .collect(),
         })
@@ -42,11 +43,9 @@ pub async fn list(State(state): State<AppState>, CurrentUser(me): CurrentUser) -
     Ok(Json(listed))
 }
 
-/// The agent `id`, if `me` may change its name and picture: only the admin may, and only an agent's.
+/// The agent `id`, if `me` may change its name and picture: only a head may, and only an agent's.
 async fn agent_to_change(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
-    if !me.is_admin {
-        return Err(ApiError::Forbidden("Only the admin changes an agent's name and picture.".into()));
-    }
+    crate::access::require_role(me, Act::ManageAgent)?;
     let party = user_by_id(&state.db, id).await?.ok_or_else(|| ApiError::NotFound("There is no such party.".into()))?;
     if !party.is_agent {
         return Err(ApiError::BadRequest(
@@ -56,7 +55,7 @@ async fn agent_to_change(state: &AppState, me: &User, id: Id) -> ApiResult<User>
     Ok(party)
 }
 
-/// `PATCH /api/parties/{id}`: changes an agent's name shown and its bio, each only if given (the admin only).
+/// `PATCH /api/parties/{id}`: changes an agent's name shown and its bio, each only if given (a head only).
 pub async fn edit(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -94,7 +93,7 @@ pub async fn set_avatar(
     profile::put_avatar(state, id, body).await
 }
 
-/// `DELETE /api/parties/{id}/avatar`: removes an agent's picture (the admin only).
+/// `DELETE /api/parties/{id}/avatar`: removes an agent's picture (a head only).
 pub async fn remove_avatar(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,

@@ -82,15 +82,13 @@ async fn updated(state: &AppState) -> ApiResult<Space> {
     Ok(space)
 }
 
-/// `PATCH /api/space`: the admin renames the space, sets the branch new repositories start on, or what the agent reads.
+/// `PATCH /api/space`: a head renames the space, sets the branch new repositories start on, or what the agent reads.
 pub async fn edit(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
     Json(form): Json<EditSpace>,
 ) -> ApiResult<Json<Space>> {
-    if !me.is_admin {
-        return Err(ApiError::Forbidden("Only the admin can change the workspace.".into()));
-    }
+    admin_only(&me)?;
     to_completion(async move {
         let name = form.name.as_deref().map(|n| clean_name(n, 64, "A workspace's name")).transpose()?;
         let branch = form.default_branch.as_deref().map(str::trim);
@@ -119,12 +117,12 @@ fn icon_path(state: &AppState) -> std::path::PathBuf {
     state.layout.avatars().join("workspace")
 }
 
-/// Only the admin changes the workspace.
+/// Only a head changes the workspace.
 fn admin_only(me: &polybius_protocol::User) -> ApiResult<()> {
-    if me.is_admin { Ok(()) } else { Err(ApiError::Forbidden("Only the admin can change the workspace.".into())) }
+    crate::access::require_role(me, polybius_protocol::access::Act::EditWorkspace)
 }
 
-/// `PUT /api/space/icon`: the admin sets the workspace's icon (the body: a PNG, JPEG, GIF or WebP image, made square
+/// `PUT /api/space/icon`: a head sets the workspace's icon (the body: a PNG, JPEG, GIF or WebP image, made square
 /// by the app).
 pub async fn set_icon(State(state): State<AppState>, CurrentUser(me): CurrentUser, body: Body) -> ApiResult<Json<Space>> {
     admin_only(&me)?;
@@ -141,7 +139,7 @@ pub async fn set_icon(State(state): State<AppState>, CurrentUser(me): CurrentUse
     .await
 }
 
-/// `DELETE /api/space/icon`: the admin removes the workspace's icon (Polybius's own shows again).
+/// `DELETE /api/space/icon`: a head removes the workspace's icon (Polybius's own shows again).
 pub async fn remove_icon(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Space>> {
     admin_only(&me)?;
     to_completion(async move {

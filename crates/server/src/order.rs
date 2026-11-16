@@ -149,9 +149,7 @@ pub async fn take_out(db: &Db, id: Id) {
 /// Moves the channels `moved` (in their new order) into the places they held, as the admin `me`, and tells everyone
 /// their channels in the new order. Answers the admin's channels in order.
 pub async fn reorder(state: &AppState, me: &User, moved: &[Id]) -> ApiResult<Vec<Id>> {
-    if !me.is_admin || me.is_agent {
-        return Err(ApiError::Forbidden("Only the admin sets the channels' order.".into()));
-    }
+    crate::access::require_role(me, polybius_protocol::access::Act::OrderChannels)?;
     {
         let _changing = CHANGING.lock().await;
         let order = order(&state.db).await?;

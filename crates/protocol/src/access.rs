@@ -24,7 +24,7 @@
 //! | Where (`crates/server/src/…`) | Act | Who |
 //! | --- | --- | --- |
 //! | `terminal.rs` (every route, the sessions' live check, `offered`) | `UseTerminal` | admins |
-//! | `agent_tools/terminal_read.rs`, `approvals.rs` (the terminal card) | `UseTerminal` | an admin owning the terminal |
+//! | `agent_tools/terminal_read.rs`, `approvals.rs` (the terminal card: put to whoever asked if an admin, else the first) | `UseTerminal` | admins |
 //! | `updates.rs` `choose` (the source and what is followed) | `ChangeUpdateSource` | admins |
 //! | `updates.rs` `may_update`, view, apply, check, rollback; the agent's `update` tool | `Update` | admins, and those granted it (an agent: it and its asker) |
 //! | `updates.rs` `set_grant`, `cli.rs` `update allow/deny` | `GrantUpdate` | admins (the command line: the server's holder) |

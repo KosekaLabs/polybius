@@ -65,18 +65,16 @@ pub fn in_words(limit: Option<Duration>) -> String {
     }
 }
 
-/// The agent `id`, for the admin: refused to anyone else, not found if it is not an agent.
+/// The agent `id`, for a head: refused to anyone else, not found if it is not an agent.
 async fn agent_for(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
-    if !me.is_admin {
-        return Err(ApiError::Forbidden("Only the admin sees and sets how long an agent's sessions may run.".into()));
-    }
+    crate::access::require_role(me, polybius_protocol::access::Act::ManageAgent)?;
     crate::auth::user_by_id(&state.db, id)
         .await?
         .filter(|u| u.is_agent)
         .ok_or_else(|| ApiError::NotFound("There is no such agent.".into()))
 }
 
-/// `GET /api/agents/{id}/session-limit`: how long each of an agent's sessions may run (the admin only).
+/// `GET /api/agents/{id}/session-limit`: how long each of an agent's sessions may run (a head only).
 pub async fn view(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -136,7 +134,9 @@ mod tests {
     async fn only_the_admin_sets_it_and_it_is_checked() {
         let (state, root, users) = crate::agent_tools::tests::workspace("session-limit").await;
         let (admin, member, agent) = (&users[0], &users[1], &users[3]);
-        assert!(admin.is_admin && !member.is_admin && agent.is_agent);
+        assert!(
+            admin.role == polybius_protocol::Role::Head && member.role == polybius_protocol::Role::Member && agent.is_agent
+        );
         let get = |who: &User, id: Id| view(State(state.clone()), CurrentUser(who.clone()), Path(id));
         assert_eq!(get(admin, agent.id).await.unwrap().0, SessionLimit { hours: Some(3) });
         assert!(matches!(get(member, agent.id).await, Err(ApiError::Forbidden(_))));

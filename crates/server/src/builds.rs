@@ -756,24 +756,25 @@ pub(crate) async fn overview(state: &AppState) -> ApiResult<Builds> {
     })
 }
 
-fn admin_only(me: &User) -> ApiResult<()> {
-    if me.is_admin { Ok(()) } else { Err(ApiError::Forbidden("Only the admin sees and cleans the build folders.".into())) }
+/// `me` is an admin, or `403`.
+async fn admin_only(state: &AppState, me: &User) -> ApiResult<()> {
+    crate::access::require_of(&state.db, me, polybius_protocol::access::Act::CleanBuilds).await
 }
 
-/// `GET /api/builds`: the build folders, what they hold, how they are cleaned and the last clean (the admin only).
+/// `GET /api/builds`: the build folders, what they hold, how they are cleaned and the last clean (admins only).
 pub async fn view(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Builds>> {
-    admin_only(&me)?;
+    admin_only(&state, &me).await?;
     Ok(Json(overview(&state).await?))
 }
 
-/// `PUT /api/builds`: whether Polybius cleans by itself, after how many days unused, and the size limit (the admin
+/// `PUT /api/builds`: whether Polybius cleans by itself, after how many days unused, and the size limit (admins
 /// only).
 pub async fn edit(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
     Json(form): Json<EditBuilds>,
 ) -> ApiResult<Json<Builds>> {
-    admin_only(&me)?;
+    admin_only(&state, &me).await?;
     to_completion(async move {
         let settings = set(&state, &form).await?;
         tracing::info!("{} set the build folders' clean: {settings:?}", me.username);
@@ -782,9 +783,9 @@ pub async fn edit(
     .await
 }
 
-/// `POST /api/builds`: cleans the build folders now (the admin only), then answers as `GET` does.
+/// `POST /api/builds`: cleans the build folders now (admins only), then answers as `GET` does.
 pub async fn clean_now(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Builds>> {
-    admin_only(&me)?;
+    admin_only(&state, &me).await?;
     to_completion(async move {
         tracing::info!("{} cleans the build folders", me.username);
         clean(&state, true, false).await?;
@@ -1082,7 +1083,8 @@ mod tests {
         let _updates = crate::deploy::tests::one_update_at_a_time().await;
         let (state, data, users) = crate::deploy::tests::people("builds").await;
         let (admin, member, agent) = (&users[0], &users[1], &users[3]);
-        assert!(admin.is_admin && !member.is_admin && agent.is_agent);
+        assert!(crate::access::powers(&state.db, admin).await.unwrap().admin && agent.is_agent);
+        assert!(!crate::access::powers(&state.db, member).await.unwrap().admin);
         let old = now() - 60 * DAY;
         target(&state.layout.target("notes"), old, old, old, old);
         for who in [member, agent] {

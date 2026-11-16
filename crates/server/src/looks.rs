@@ -220,11 +220,9 @@ fn until_next_look(last: Option<i64>, now: i64, period: Duration) -> Duration {
     }
 }
 
-/// The agent `id`, for the admin: refused to anyone else, not found if it is not an agent.
+/// The agent `id`, for a head: refused to anyone else, not found if it is not an agent.
 async fn agent_for(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
-    if !me.is_admin {
-        return Err(ApiError::Forbidden("Only the admin sees and sets an agent's scheduled looks.".into()));
-    }
+    crate::access::require_role(me, polybius_protocol::access::Act::ManageAgent)?;
     crate::auth::user_by_id(&state.db, id)
         .await?
         .filter(|u| u.is_agent)
@@ -247,7 +245,7 @@ async fn shown(state: &AppState, agent: Id) -> ApiResult<AgentLooks> {
     Ok(AgentLooks { on: plan.on, looks, works })
 }
 
-/// `GET /api/agents/{id}/looks`: an agent's scheduled looks (the admin only).
+/// `GET /api/agents/{id}/looks`: an agent's scheduled looks (a head only).
 pub async fn view(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,

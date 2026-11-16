@@ -480,7 +480,7 @@ pub async fn unsent(state: &AppState, agent: &User, asker: &User, at: Place, aga
             }
             let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, draft.channel_id).await else { continue };
             let Some(to) = super::address(state, &channel, draft.thread_root, agent.id).await else { continue };
-            let seen = asker.is_admin || channel.members.contains(&asker.id);
+            let seen = crate::access::reaches_every_channel(asker) || channel.members.contains(&asker.id);
             let hidden = if seen { String::new() } else { format!(", which {} cannot see", asker.display_name) };
             elsewhere.push(format!("- {to}{hidden}: {}", told_of(draft, seen)));
         }
@@ -761,7 +761,7 @@ mod tests {
         assert!(call(&state, &cy, &calls, "drafts", &json!({ "from": "#general" })).await.is_err());
         assert!(call(&state, &bo, &calls, "drafts", &json!({ "from": "#design" })).await.is_err());
         let refused = call(&state, &bo, &calls, "drafts", &json!({ "from": "@cy" })).await.unwrap_err();
-        assert!(refused.contains("Only Cy and the admin"), "{refused}");
+        assert!(refused.contains("Only Cy and the workspace's heads"), "{refused}");
         let got = call(&state, &bo, &calls, "drafts", &json!({ "from": "@bo" })).await.unwrap();
         assert_eq!(got["drafts"], json!([]));
         drop(state);

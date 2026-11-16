@@ -330,7 +330,7 @@ async fn repository_since(db: &Db, channel_id: Id) -> ApiResult<Option<i64>> {
     })
 }
 
-/// `PATCH /api/pulls/{id}`: its author (or an admin) retitles it or rewrites its description; any member closes it, or
+/// `PATCH /api/pulls/{id}`: its author (or one of the channel's leads, or a head) retitles it or rewrites its description; any member closes it, or
 /// opens it again (if its branches still bring something, and no other pull request proposes them).
 pub async fn edit(
     State(state): State<AppState>,
@@ -341,9 +341,16 @@ pub async fn edit(
     to_completion(async move {
         let title = form.title.as_deref().map(clean_title).transpose()?;
         let body = form.body.as_deref().map(clean_description).transpose()?;
-        let (pull, _) = accessible_pull(&state, id, &me).await?;
-        if (title.is_some() || body.is_some()) && pull.author_id != me.id && !me.is_admin {
-            return Err(ApiError::Forbidden("Only its author or the admin can rewrite a pull request.".into()));
+        let (pull, channel) = accessible_pull(&state, id, &me).await?;
+        let moderates = polybius_protocol::access::may(
+            &polybius_protocol::access::Standing::of(&me),
+            polybius_protocol::access::Act::Moderate,
+            Some(&channel),
+        );
+        if (title.is_some() || body.is_some()) && pull.author_id != me.id && !moderates {
+            return Err(ApiError::Forbidden(
+                "Only its author, the channel's leads and the workspace's heads can rewrite a pull request.".into(),
+            ));
         }
         // What git says is read first, while nothing else is held.
         let wanted = form.state.filter(|wanted| *wanted != pull.state);
