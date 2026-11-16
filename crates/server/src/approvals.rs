@@ -576,9 +576,20 @@ pub enum TerminalAnswer {
     Unposted,
 }
 
-/// How a terminal's read is put on its card: `last 200 lines`.
+/// How a terminal's read is put on its card: `last 200 lines`, `last 2,000 lines`.
 fn last_lines(lines: usize) -> String {
-    if lines == 1 { "last line".to_owned() } else { format!("last {lines} lines") }
+    if lines == 1 {
+        return "last line".to_owned();
+    }
+    let digits = lines.to_string();
+    let mut grouped = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    format!("last {grouped} lines")
 }
 
 /// Asks the admin, on a card, whether the agent may read the terminal `ask` names, for whom it works in `place`, and

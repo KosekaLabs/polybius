@@ -294,7 +294,7 @@ mod tests {
         assert_eq!(channel, 1);
         assert_eq!(
             body,
-            "@ada: Claude asks to read your terminal (session \"Terminal 1\", last 2000 lines), for Bo: To see why the \
+            "@ada: Claude asks to read your terminal (session \"Terminal 1\", last 2,000 lines), for Bo: To see why the \
              build failed.\nTerminal output may hold secrets (passwords, tokens, keys). What it reads may reach Bo in its \
              answer. Only the admin can approve or deny it, in Polybius."
         );
