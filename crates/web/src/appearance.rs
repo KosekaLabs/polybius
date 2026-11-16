@@ -8,6 +8,59 @@ use wasm_bindgen::{JsCast, closure::Closure};
 
 const THEME_KEY: &str = "polybius-theme";
 const MODE_KEY: &str = "polybius-mode";
+/// Where an iPhone's status bar sits in the home-screen app, on this device (`ScreenTop`): read by index.html too.
+const STATUS_BAR_KEY: &str = "polybius-status-bar";
+
+/// The top of the screen in the app on an iPhone's home screen, as this device asks for it (Settings, Appearance).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScreenTop {
+    /// The status bar lies over the app in a dark mode, and sits above it in a light one, where iOS's white clock would
+    /// not read (index.html).
+    #[default]
+    Automatic,
+    /// The status bar lies over the app in every mode, with nothing darkening behind it in a light one: a way to see
+    /// how iOS really draws its clock over a light app.
+    Under,
+}
+
+impl ScreenTop {
+    /// How it is kept on the device, and set on the root element (`data-status-bar`).
+    fn id(self) -> &'static str {
+        match self {
+            Self::Automatic => "auto",
+            Self::Under => "under",
+        }
+    }
+
+    fn of_id(id: Option<&str>) -> Self {
+        if id == Some("under") { Self::Under } else { Self::Automatic }
+    }
+}
+
+/// The style an iPhone's status bar asks for: over the app (`black-translucent`, drawn in white) or above it
+/// (`default`, dark on light).
+fn bar_style(dark: bool, top: ScreenTop) -> &'static str {
+    if dark || top == ScreenTop::Under { "black-translucent" } else { "default" }
+}
+
+/// The top of the screen this device asks for.
+pub fn screen_top() -> ScreenTop {
+    ScreenTop::of_id(storage().and_then(|s| s.get_item(STATUS_BAR_KEY).ok().flatten()).as_deref())
+}
+
+/// Remembers the top of the screen this device asks for, and applies it as far as a page can: iOS takes the status
+/// bar's style only as the app opens.
+pub fn set_screen_top(top: ScreenTop) {
+    if let Some(s) = storage() {
+        let _ = match top {
+            ScreenTop::Automatic => s.remove_item(STATUS_BAR_KEY),
+            ScreenTop::Under => s.set_item(STATUS_BAR_KEY, top.id()),
+        };
+    }
+    let Some(root) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.document_element()) else { return };
+    let _ = root.set_attribute("data-status-bar", top.id());
+    paint_browser_bar(&root, shows_dark(remembered().1));
+}
 
 /// Runs `change` as a view transition where the browser has them (the page cross-fades into the new theme), else at
 /// once (`transition.rs`).
@@ -78,12 +131,13 @@ pub fn apply(theme: Theme, mode: Mode) {
 
 /// Gives the browser's (and an installed app's) bar the theme's background, read from the `--bg` token; and an iPhone's
 /// status bar its style for the mode, as index.html does as the app opens (over the app in a dark mode, above it in a
-/// light one: see the meta's comment there). iOS may take the new style only when the app opens again.
+/// light one, unless the device asks for it over the app in both: see the meta's comment there). iOS may take the new
+/// style only when the app opens again.
 fn paint_browser_bar(root: &web_sys::Element, dark: bool) {
     let Some(window) = web_sys::window() else { return };
     let Some(document) = window.document() else { return };
     if let Ok(Some(bar)) = document.query_selector("meta[name=apple-mobile-web-app-status-bar-style]") {
-        let _ = bar.set_attribute("content", if dark { "black-translucent" } else { "default" });
+        let _ = bar.set_attribute("content", bar_style(dark, screen_top()));
     }
     let Some(bg) = window
         .get_computed_style(root)
@@ -257,6 +311,30 @@ mod tests {
                 assert!(ratio >= 3.0, "Mono (dark: {dark}): the ring on {ground} is {ratio:.2}");
             }
         }
+    }
+
+    #[test]
+    fn the_top_of_the_screen_as_asked() {
+        // Automatic: over the app in a dark mode only. Under: over it in both.
+        assert_eq!(bar_style(true, ScreenTop::Automatic), "black-translucent");
+        assert_eq!(bar_style(false, ScreenTop::Automatic), "default");
+        assert_eq!(bar_style(false, ScreenTop::Under), "black-translucent");
+        assert_eq!(bar_style(true, ScreenTop::Under), "black-translucent");
+        // Kept under one key, one value; anything else is the default.
+        assert_eq!(ScreenTop::of_id(Some(ScreenTop::Under.id())), ScreenTop::Under);
+        assert_eq!(ScreenTop::of_id(Some("auto")), ScreenTop::Automatic);
+        assert_eq!(ScreenTop::of_id(Some("other")), ScreenTop::Automatic);
+        assert_eq!(ScreenTop::of_id(None), ScreenTop::Automatic);
+        // index.html reads the same key and sets the same attribute before the first paint, with the same rule.
+        let html = include_str!("../index.html");
+        assert!(html.contains(&format!("localStorage.getItem(\"{STATUS_BAR_KEY}\")")), "index.html reads another key");
+        assert!(html.contains("const under = top === \"under\""), "index.html compares another value");
+        assert!(html.contains("dataset.statusBar = under ? \"under\" : \"auto\""));
+        assert!(html.contains("bar.content = dark || under ? \"black-translucent\" : \"default\""));
+        // Asked for under the app, a light mode does not darken the top of the screen.
+        let css = include_str!("../styles.css");
+        assert!(css.contains(":root[data-mode=\"light\"]:not([data-status-bar=\"under\"]) body::after {"));
+        assert!(!css.contains(":root[data-mode=\"light\"] body::after"));
     }
 
     #[test]

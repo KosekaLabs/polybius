@@ -20,9 +20,12 @@
 		     bar above the app instead, dark on light, in the app's background where iOS takes the theme's colour (the
 		     theme-color below, kept by appearance.rs as the theme changes).
 		     iOS reads this as the app opens. Whether it reads the value the script sets, or the one written here, is not
-		     documented: written here is the dark one, which Amon uses; and should a light mode find the bar over the app
-		     all the same (iOS keeping the written value, or the mode changed while the app is open), styles.css darkens
-		     the top of the screen softly behind the bar, so that its white still reads. -->
+		     documented: written here is the dark one; and should a light mode find the bar over the app all the same (iOS
+		     keeping the written value, or the mode changed while the app is open), styles.css darkens the top of the
+		     screen softly behind the bar, so that its white still reads.
+		     A device may ask for the bar over the app in every mode (Settings, Appearance, "Top of the screen": "Always
+		     under the app", kept as polybius-status-bar = under): then nothing darkens behind it, to see how iOS really
+		     draws its clock over a light app. -->
 		<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
 		<!-- The browser's own bar (Android's status bar, an installed app's title bar) in the app's background: set from
 		     the theme's --bg as soon as the styles are in (the script after them), then by appearance.rs. -->
@@ -36,19 +39,24 @@
 		<script>
 			;(() => {
 				let theme = "mono",
-					mode = "system"
+					mode = "system",
+					top = "auto"
 				try {
 					theme = localStorage.getItem("polybius-theme") || theme
 					mode = localStorage.getItem("polybius-mode") || mode
+					top = localStorage.getItem("polybius-status-bar") || top
 				} catch {}
 				// The default theme had another name before it was "mono".
 				if (theme === "koseka") theme = "mono"
 				const dark = mode === "dark" || (mode === "system" && matchMedia("(prefers-color-scheme: dark)").matches)
 				document.documentElement.dataset.theme = theme
 				document.documentElement.dataset.mode = dark ? "dark" : "light"
-				// The status bar over the app in a dark mode, above it in a light one (the meta's comment above).
+				// The status bar over the app in a dark mode, above it in a light one, or over it in both if this device
+				// asks (the meta's comment above).
+				const under = top === "under"
+				document.documentElement.dataset.statusBar = under ? "under" : "auto"
 				const bar = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]')
-				if (bar) bar.content = dark ? "black-translucent" : "default"
+				if (bar) bar.content = dark || under ? "black-translucent" : "default"
 			})()
 			// The app fills the part of the screen that is visible: on a phone whose browser doesn't shrink the page for
 			// the keyboard (iOS), the visual viewport's height, so the composer stays above the keyboard.
