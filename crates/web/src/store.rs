@@ -530,11 +530,18 @@ impl Store {
         self.is_admin() || self.monitors.with(|ids| ids.contains(&me))
     }
 
-    /// Shows a problem. A 401 means the session ended (signed out elsewhere, or expired): back to the sign-in screen.
+    /// Shows a problem. A 401 means the session ended (signed out elsewhere, or expired): back to the sign-in screen,
+    /// once the code that met the problem has finished (it often goes on after saying so, with its own view's state,
+    /// which leaving the workspace's screen takes away).
     pub fn fail(&self, error: api::ApiError) {
         if error.status == 401 && self.phase.get_untracked() == Phase::Ready {
-            self.phase.set(Phase::SignedOut);
             self.notice.set(Some("Your session ended. Sign in again.".into()));
+            let phase = self.phase;
+            spawn_local(async move {
+                if phase.get_untracked() == Phase::Ready {
+                    phase.set(Phase::SignedOut);
+                }
+            });
             return;
         }
         self.notice.set(Some(error.message));

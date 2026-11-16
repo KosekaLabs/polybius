@@ -217,7 +217,8 @@ fn own_row(store: Store, devices: Signal<Option<Vec<KnownDevice>>>, device: &Kno
     // (The name as kept, to go back to.)
     let kept = create_signal(device.name.clone());
     let save = move || {
-        if !renaming.get_untracked() {
+        // (A field losing the focus as its row goes says so after the row's state has gone.)
+        if !renaming.is_alive() || !renaming.get_untracked() {
             return;
         }
         renaming.set(false);
