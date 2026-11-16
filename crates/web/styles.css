@@ -2157,11 +2157,12 @@
 
 	/* A code block's buttons (markdown.rs): Copy, and Run for the admin's terminal (shown only while the root has
 	   `terminal-on`), which offers the terminals ready for it in a menu (menu.rs). Small circles of the theme's glass
-	   over the block's corner, as a message's tools: translucent, blurring and lifting the colour of the code under them,
-	   so they read clearly over any code, in every theme. They show when the block is pointed at or holds the keyboard,
-	   always on a touch screen. Hidden, they blur nothing (an invisible blur over every block would still be redrawn on
-	   every frame of a scroll): the blur comes at once with them, and goes once they have faded. Each fades by itself,
-	   not their row: a row partly faded would hide from their blur what lies behind it. */
+	   over the block's corner, light: the glass's translucent colour, sheen and edge, without a lift, and behind them
+	   a plain blur of the code (no saturation), so the code under them goes soft while they keep the glass's own
+	   lightness. They show when the block is pointed at or holds the keyboard, always on a touch screen.
+	   Hidden, they blur nothing (an invisible blur over every block would still be redrawn on every frame of a
+	   scroll): the blur comes at once with them, and goes once they have faded. Each fades by itself, not their row: a
+	   row partly faded would hide from their blur what lies behind it. */
 	.code-block {
 		position: relative;
 	}
@@ -2184,8 +2185,7 @@
 		background-image: var(--glass-sheen);
 		box-shadow:
 			0 0 0 1px var(--glass-edge),
-			var(--glass-light),
-			var(--glass-lift);
+			var(--glass-light);
 		color: rgb(var(--muted));
 		opacity: 0;
 		-webkit-backdrop-filter: none;
@@ -2201,8 +2201,8 @@
 	.code-block:hover .code-action,
 	.code-block:focus-within .code-action {
 		opacity: 1;
-		-webkit-backdrop-filter: var(--blur);
-		backdrop-filter: var(--blur);
+		-webkit-backdrop-filter: blur(var(--blur-radius));
+		backdrop-filter: blur(var(--blur-radius));
 		transition:
 			opacity var(--motion),
 			color var(--fast) var(--ease),
@@ -2212,8 +2212,8 @@
 	@media (hover: none) {
 		.code-action {
 			opacity: 1;
-			-webkit-backdrop-filter: var(--blur);
-			backdrop-filter: var(--blur);
+			-webkit-backdrop-filter: blur(var(--blur-radius));
+			backdrop-filter: blur(var(--blur-radius));
 		}
 	}
 
