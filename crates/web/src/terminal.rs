@@ -2,7 +2,9 @@
 //! lower part of the Server view (`server.rs`; its second part on a phone), with the open terminals as tabs, each an
 //! xterm.js terminal on its own live connection, which the server first replays what it kept to. They are the app's,
 //! not a conversation's: the view stays in the page while another shows, so opening a conversation keeps them all, and
-//! a dropped connection comes back by itself (at once when the page's own connection does). xterm.js (MIT, in
+//! a dropped connection comes back by itself (at once when the page's own connection does). They are the server's, so
+//! every device of the admin's shows the same ones: the list is read again whenever the server says one opened, closed
+//! or ended (`Event::TerminalsChanged`), and when the page shows again. xterm.js (MIT, in
 //! `public/vendor/xterm/`) is loaded the first time a terminal opens, and takes the theme's colours (again whenever the
 //! theme or the mode changes) and the code font.
 //!
@@ -330,7 +332,7 @@ pub struct Terminals {
 
 impl Terminals {
     pub fn new(store: Store) -> Self {
-        Self {
+        let terminals = Self {
             store,
             part: create_signal(Part::Stats),
             tabs: create_signal(Vec::new()),
@@ -338,7 +340,30 @@ impl Terminals {
             menu: create_signal(None),
             screens: create_signal(None),
             had_one: create_signal(false),
-        }
+        };
+        terminals.follow();
+        terminals
+    }
+
+    /// Keeps the list in line with the server's, as the admin's other devices open and close terminals: when the
+    /// server says they changed, and when the page shows again (what it missed while hidden or asleep).
+    fn follow(self) {
+        let store = self.store;
+        create_effect(move || {
+            if store.terminals_version.get() > 0 && store.terminal.get_untracked() {
+                spawn_local(self.refresh());
+            }
+        });
+        let Some(document) = document() else { return };
+        let shown = document.clone();
+        let on_show = Closure::<dyn FnMut(JsValue)>::new(move |_| {
+            if !shown.hidden() && store.terminal.get_untracked() && store.online.get_untracked() {
+                spawn_local(self.refresh());
+            }
+        });
+        let _ = document.add_event_listener_with_callback("visibilitychange", on_show.as_ref().unchecked_ref());
+        // (For the page's whole life.)
+        on_show.forget();
     }
 
     /// Whether the terminals are in view: the Server view shows, with its terminals (a computer always shows them; a
@@ -385,12 +410,16 @@ impl Terminals {
         })
     }
 
-    /// Brings the list in line with the server's: the terminals opened elsewhere come in, those gone are ended.
+    /// Brings the list in line with the server's: the terminals opened elsewhere come in; those gone are ended, or left
+    /// out if they were never drawn here (closed on another device before this one showed them).
     async fn refresh(self) {
         match api::get::<Vec<TerminalSession>>("/api/terminal/sessions").await {
             Ok(open) => {
                 let mut gone = Vec::new();
+                let active = self.active.get_untracked();
+                let unseen = |id: Id| Some(id) != active && !LIVE.with_borrow(|live| live.contains_key(&id));
                 self.tabs.update(|tabs| {
+                    tabs.retain(|t| t.ended || open.iter().any(|s| s.id == t.id) || !unseen(t.id));
                     for tab in tabs.iter_mut().filter(|t| !t.ended) {
                         if !open.iter().any(|s| s.id == tab.id) {
                             tab.ended = true;
@@ -417,7 +446,12 @@ impl Terminals {
             Ok(session) => {
                 let id = session.id;
                 self.had_one.set(true);
-                self.tabs.update(|tabs| tabs.push(Tab { id, name: session.name, ended: false }));
+                // (Unless the server's word that it opened brought it in first.)
+                self.tabs.update(|tabs| {
+                    if !tabs.iter().any(|t| t.id == id) {
+                        tabs.push(Tab { id, name: session.name, ended: false });
+                    }
+                });
                 self.activate(id, focus);
                 Some(id)
             }

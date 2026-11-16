@@ -6,6 +6,8 @@
 //! Each terminal is the service user's login shell (from the system's accounts, `/bin/bash` failing that), started in
 //! that user's home, in a session of its own, with a clean environment (never the server's own, which holds its
 //! secrets), and it runs as that user directly, outside the agent's container: `sudo` works there as in any terminal.
+//! They are the server's, not a page's: each opening, closing or ending is told live to the admin
+//! (`Event::TerminalsChanged`), so every device of theirs shows the same ones.
 //! At most 8 are open at once. Each keeps the last 256 KiB of what it printed, replayed to whoever opens it, then
 //! streams live to every viewer (`GET /api/terminal/sessions/{id}/ws`: binary frames carry the terminal's bytes both
 //! ways; text frames are JSON for the rest, `{"resize":{"cols":…,"rows":…}}` from a viewer, the last one winning, and
@@ -57,7 +59,7 @@ use axum::{
     routing::{any, delete, get, post},
 };
 use futures_util::{SinkExt, StreamExt};
-use polybius_protocol::{Id, RunCommand, TerminalSession, User};
+use polybius_protocol::{Event, Id, RunCommand, TerminalSession, User};
 use tokio::{
     io::unix::AsyncFd,
     sync::{broadcast, mpsc},
@@ -710,13 +712,20 @@ pub struct Terminals {
     shell: Shell,
     open: Mutex<BTreeMap<Id, Arc<Terminal>>>,
     next: AtomicI64,
+    /// Says that one opened, or closed or ended (`forward` tells the admin).
+    changes: broadcast::Sender<()>,
 }
 
 impl Terminals {
     fn new(enabled: bool, shell: Shell) -> Self {
         // Ids count from the time, so a terminal's id is never one from before a restart (a page still showing that one
         // would take the new one for it).
-        Self { enabled, shell, open: Mutex::default(), next: AtomicI64::new(now()) }
+        Self { enabled, shell, open: Mutex::default(), next: AtomicI64::new(now()), changes: broadcast::channel(16).0 }
+    }
+
+    /// Says that the open terminals changed (no one listening is not an error).
+    fn changed(&self) {
+        let _ = self.changes.send(());
     }
 
     fn get(&self, id: Id) -> ApiResult<Arc<Terminal>> {
@@ -758,6 +767,7 @@ impl Terminals {
         });
         open.insert(terminal.id, Arc::clone(&terminal));
         drop(open);
+        self.changed();
         tracing::info!("{} opened (terminal {}, for @{by}).", terminal.name(), terminal.id);
         tokio::spawn(write_input(master, typed));
         tokio::spawn(supervise(Arc::clone(self), Arc::clone(&terminal), child));
@@ -1075,10 +1085,36 @@ async fn supervise(terminals: Arc<Terminals>, terminal: Arc<Terminal>, mut child
     }
     terminal.end();
     lock(&terminals.open).remove(&terminal.id);
+    terminals.changed();
     match status {
         Ok(status) => tracing::info!("{} ended (terminal {}, {status}).", terminal.name(), terminal.id),
         Err(e) => tracing::warn!("{} ended (terminal {}): {e}", terminal.name(), terminal.id),
     }
+}
+
+/// Tells the admin, live, each time the terminals change, so all their devices show the same ones (when they are on).
+pub fn start(state: &AppState) {
+    forward(shared(), state.clone());
+}
+
+/// Tells the admin each change of `terminals`, as `Event::TerminalsChanged` (several close together, once).
+fn forward(terminals: Arc<Terminals>, state: AppState) {
+    if !terminals.enabled {
+        return;
+    }
+    let mut changes = terminals.changes.subscribe();
+    tokio::spawn(async move {
+        loop {
+            match changes.recv().await {
+                Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+            while changes.try_recv().is_ok() {}
+            if let Ok(Some(admin)) = crate::auth::admin(&state.db).await {
+                state.live.send(Some(vec![admin.id]), Event::TerminalsChanged);
+            }
+        }
+    });
 }
 
 /// The terminal's routes, under `/api`: when terminals are off, all of them answer 404.
@@ -1618,6 +1654,33 @@ mod tests {
             .await
             .unwrap();
         (state, data)
+    }
+
+    #[tokio::test]
+    async fn the_admin_is_told_as_terminals_open_and_end() {
+        let (state, data) = workspace("told").await;
+        let admin = crate::auth::admin(&state.db).await.unwrap().unwrap().id;
+        let mut heard = state.live.listen();
+        let mut told = 0;
+        let mut count = |heard: &mut Vec<(Option<Vec<Id>>, Event)>| {
+            told += heard.drain(..).filter(|(to, e)| *to == Some(vec![admin]) && *e == Event::TerminalsChanged).count();
+            told
+        };
+        // Off: nothing to tell.
+        let off = Arc::new(Terminals::new(false, sh(&std::env::temp_dir())));
+        forward(Arc::clone(&off), state.clone());
+        off.changed();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(count(&mut heard.drain()), 0);
+        // On: the admin hears each opening, and each ending (a shell that exits, or one closed).
+        let terminals = Arc::new(Terminals::new(true, sh(&std::env::temp_dir())));
+        forward(Arc::clone(&terminals), state.clone());
+        let terminal = terminals.open("ada").unwrap();
+        until("told it opened", || count(&mut heard.drain()) >= 1).await;
+        terminal.hang_up();
+        until("told it ended", || count(&mut heard.drain()) >= 2).await;
+        until("the terminal forgotten", || terminals.get(terminal.id).is_err()).await;
+        let _ = std::fs::remove_dir_all(data);
     }
 
     /// The terminal's routes as the server has them: under `/api`, behind the same-origin check.

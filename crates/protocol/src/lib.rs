@@ -1228,6 +1228,8 @@ pub enum Event {
     DevicesChanged {
         user_id: Id,
     },
+    /// A terminal on the server opened, or closed or ended (sent to the admin, whose devices read the list again).
+    TerminalsChanged,
 }
 
 /// A channel's data folder (`GET /api/channels/{id}/data`, its people only): the place for its large, changing files
