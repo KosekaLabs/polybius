@@ -1,15 +1,18 @@
-//! The server's resources, live (the admin, and the parties the admin lets watch the server): a panel docked at the
-//! bottom of the app, where the terminals' panel docks (one of the two at a time: opening one puts the other away), a
-//! sheet over everything on a phone. It opens from the server button in the sidebar's header, right of the terminal's.
+//! The server's resources, live (the admin, and the parties the admin lets watch the server): the upper part of the
+//! Server view (`server.rs`; its first part on a phone).
 //!
-//! While it shows, it holds a live connection to `/api/monitor/live`: the server's one sampler sends what it kept of
-//! the last ten minutes, then a sample every two seconds; hidden, the connection closes, and nothing streams. A dropped
-//! connection comes back by itself; a refused one (the right taken back) says so.
+//! While the view shows, it holds a live connection to `/api/monitor/live`: the server's one sampler sends what it kept
+//! of the last ten minutes, then a sample every two seconds; once another view shows, the connection closes, and
+//! nothing streams. A dropped connection comes back by itself (at once when the page's own connection does); a refused
+//! one (the right taken back) says so.
 //!
-//! The cards stack on a phone and sit side by side on a computer: the processors, the memory, the disks, the network,
-//! each graphics card, the temperatures, the busiest processes, and Polybius itself. The charts use the theme's tokens
-//! only, as the profile's do: thin lines in the accent (a second series in a lighter step of the same ramp, named in a
-//! legend), hairline axes in the border's colour, and tooltips; numbers in tabular figures, with their units.
+//! A row of key numbers stays in view at the top: the processors, the memory, the fullest disk, the network, each
+//! graphics card, the hottest sensor and Polybius itself, each with a ring that fills as it does. Under it, the cards,
+//! in a grid as wide as the view allows (stacked on a phone), scroll in their own area: the processors, the memory, the
+//! disks, the network, each graphics card, the temperatures, the busiest processes, and Polybius itself. The charts use
+//! the theme's tokens only, as the profile's do: thin lines in the accent (a second series in a lighter step of the same
+//! ramp, named in a legend), hairline axes in the border's colour, and tooltips; numbers in tabular figures, with their
+//! units. A wider card draws its chart taller.
 
 use std::{cell::RefCell, rc::Rc};
 
@@ -22,12 +25,11 @@ use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::spawn_local;
 
-use crate::{api, store::Store, terminal::Terminals, ui::icon};
-
-/// The panel's height on a desktop, as last dragged (kept on this device).
-const HEIGHT_KEY: &str = "polybius-monitor-height";
-const DEFAULT_HEIGHT: f64 = 380.0;
-const MIN_HEIGHT: f64 = 160.0;
+use crate::{
+    api,
+    store::{Phase, Screen, Store},
+    ui::icon,
+};
 /// The charts' drawing box: a unit per second of the history across, and their height.
 const BOX_WIDTH: f64 = 600.0;
 const BOX_HEIGHT: f64 = 40.0;
@@ -55,6 +57,16 @@ pub fn bytes(value: u64) -> String {
         format!("{amount:.1} {}", UNITS[unit])
     } else {
         format!("{amount:.0} {}", UNITS[unit])
+    }
+}
+
+/// A part of a whole, both in binary units, the unit said once when they share it: `7.2 of 15.3 GiB`,
+/// `512 MiB of 15.3 GiB`.
+pub fn bytes_of(part: u64, whole: u64) -> String {
+    let (part, whole) = (bytes(part), bytes(whole));
+    match (part.rsplit_once(' '), whole.rsplit_once(' ')) {
+        (Some((amount, unit)), Some((_, whole_unit))) if unit == whole_unit => format!("{amount} of {whole}"),
+        _ => format!("{part} of {whole}"),
     }
 }
 
@@ -182,10 +194,6 @@ thread_local! {
     static SOCKET: RefCell<Option<Socket>> = const { RefCell::new(None) };
 }
 
-fn storage() -> Option<web_sys::Storage> {
-    web_sys::window()?.local_storage().ok().flatten()
-}
-
 fn live_url() -> Option<String> {
     let location = web_sys::window()?.location();
     let scheme = if location.protocol().ok()? == "https:" { "wss" } else { "ws" };
@@ -205,61 +213,53 @@ fn close() {
 /// The server's resources, shared by the whole app (in Sycamore's context).
 #[derive(Clone, Copy)]
 pub struct Monitor {
-    /// Whether the panel shows.
-    pub shown: Signal<bool>,
+    /// Whether they show: the Server view is open, for someone who may watch the server.
+    shown: ReadSignal<bool>,
     status: Signal<Status>,
     machine: Signal<Option<Machine>>,
     history: Signal<Vec<Point>>,
     latest: Signal<Option<Sample>>,
-    /// The panel's height on a desktop, in pixels.
-    height: Signal<f64>,
     /// Counts the connections, so that only the current one's end reconnects; and the attempts since one last spoke.
     connection: Signal<u32>,
     attempts: Signal<u32>,
 }
 
 impl Monitor {
-    pub fn new(terminals: Terminals) -> Self {
-        let height = storage()
-            .and_then(|s| s.get_item(HEIGHT_KEY).ok().flatten())
-            .and_then(|h| h.parse::<f64>().ok())
-            .filter(|h| h.is_finite())
-            .unwrap_or(DEFAULT_HEIGHT);
+    pub fn new(store: Store) -> Self {
+        let shown = create_selector(move || {
+            store.phase.get() == Phase::Ready && store.screen.get() == Screen::Server && store.may_monitor()
+        });
         let monitor = Self {
-            shown: create_signal(false),
+            shown,
             status: create_signal(Status::Connecting),
             machine: create_signal(None),
             history: create_signal(Vec::new()),
             latest: create_signal(None),
-            height: create_signal(height),
             connection: create_signal(0),
             attempts: create_signal(0),
         };
-        // One panel at a time at the bottom: the terminals', shown, puts this one away.
-        create_effect(move || {
-            if terminals.shown.get() {
-                monitor.shown.set(false);
-            }
-        });
-        // Live only while it shows.
+        // Live only while it shows (shown again, it says it is connecting until the server speaks).
         create_effect(move || {
             if monitor.shown.get() {
                 untrack(|| monitor.open());
             } else {
                 close();
+                if monitor.status.with_untracked(|s| *s == Status::Live) {
+                    monitor.status.set(Status::Connecting);
+                }
+            }
+        });
+        // The page's own connection came back while the view shows: so most likely has the server, and the monitor's
+        // connection comes back at once, rather than at its next try.
+        let online = create_selector(move || store.online.get());
+        create_effect(move || {
+            if online.get()
+                && untrack(|| monitor.shown.get() && monitor.status.with(|s| matches!(s, Status::Lost | Status::Connecting)))
+            {
+                untrack(|| monitor.open());
             }
         });
         monitor
-    }
-
-    /// Shows the panel (putting the terminals' away), or hides it.
-    pub fn toggle(self, terminals: Terminals) {
-        if self.shown.get_untracked() {
-            self.shown.set(false);
-        } else {
-            terminals.shown.set(false);
-            self.shown.set(true);
-        }
     }
 
     /// Opens the live connection.
@@ -293,7 +293,7 @@ impl Monitor {
     }
 
     /// The connection dropped (or would not open): asks why, and opens it again after a while, longer each time (up to
-    /// 15 seconds), while the panel shows.
+    /// 15 seconds), while the view shows.
     fn lost(self, connection: u32) {
         if self.connection.get_untracked() != connection || !self.shown.get_untracked() {
             return;
@@ -379,35 +379,214 @@ pub(crate) fn monitor_switch(store: Store, id: Id) -> View {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// The button and the panel.
+// The stats of the Server view.
 
-/// The server button of the sidebar's header (right of the terminal's), for those who may watch the server.
-pub fn header_button(store: Store) -> View {
-    let monitor = use_context::<Monitor>();
-    let terminals = use_context::<Terminals>();
-    let may = create_selector(move || store.may_monitor());
-    view! {
-        (if may.get() {
-            view! {
-                button(
-                    r#type="button",
-                    class="btn btn-icon",
-                    aria-label="Server",
-                    title="Server",
-                    aria-pressed=move || monitor.shown.get().to_string(),
-                    on:click=move |_| {
-                        store.sidebar_open.set(false);
-                        monitor.toggle(terminals);
-                    },
-                ) { (icon("server-minimalistic", "h-[18px] w-[18px]")) }
+/// The machine, in words: `host · system · kernel`.
+fn about(monitor: Monitor) -> ReadSignal<Option<String>> {
+    create_selector(move || {
+        monitor.machine.with(|m| {
+            m.as_ref().map(|m| {
+                [m.host.as_str(), m.system.as_str(), m.kernel.as_str()]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            })
+        })
+    })
+}
+
+/// The line under the Server view's title: whether the stats are live, and the machine.
+pub fn header_line(monitor: Monitor) -> View {
+    let about = about(monitor);
+    let status = create_selector(move || monitor.status.get_clone());
+    let line = move || {
+        let state = match status.get_clone() {
+            Status::Live => Some(("dot live h-1.5 w-1.5", "Live")),
+            Status::Connecting => Some(("dot h-1.5 w-1.5 opacity-60", "Connecting…")),
+            Status::Lost => Some(("dot h-1.5 w-1.5 opacity-60", "Reconnecting…")),
+            Status::Unavailable(_) | Status::Refused(_) => None,
+        };
+        let about = about.get_clone().filter(|a| !a.is_empty());
+        let machine = match (&state, about) {
+            (Some(_), Some(about)) => view! { span(class="min-w-0 truncate") { (format!("· {about}")) } },
+            (None, Some(about)) => view! { span(class="min-w-0 truncate") { (about) } },
+            (_, None) => view! {},
+        };
+        let state = match state {
+            Some((class, words)) => {
+                view! { span(class="flex shrink-0 items-center gap-1/2") { span(class=class) span { (words) } } }
             }
+            None => view! {},
+        };
+        view! { (state) (machine) }
+    };
+    view! { p(class="flex min-w-0 items-center gap-1/2 text-xs text-muted") { (line) } }
+}
+
+/// The stats of the Server view: the row of key numbers, in view at the top, then the cards, which scroll in their own
+/// area (with the tooltip of the mark the pointer is over); or why there are none.
+pub fn stats(monitor: Monitor) -> View {
+    let body = create_node_ref();
+    // The pointer shows the tooltip of the mark it is over (a bar, a meter, a figure), and none between marks.
+    let shown_tip = create_signal(None::<Tip>);
+    let point = move |target: Option<web_sys::EventTarget>| {
+        let found = target.and_then(|t| t.dyn_into::<web_sys::Element>().ok()).zip(body.try_get()).and_then(|(el, frame)| {
+            let frame: web_sys::Element = frame.unchecked_into();
+            tip_of(&el, &frame)
+        });
+        shown_tip.set(found);
+    };
+    let status = create_selector(move || monitor.status.get_clone());
+    let ready = create_selector(move || monitor.latest.with(Option::is_some));
+    let refused = create_selector(move || status.with(|s| matches!(s, Status::Unavailable(_) | Status::Refused(_))));
+    let key_numbers = move || {
+        if ready.get() && !refused.get() {
+            untrack(|| summary(monitor))
         } else {
             view! {}
-        })
+        }
+    };
+    let content = move || match status.get_clone() {
+        Status::Unavailable(reason) | Status::Refused(reason) => view! {
+            div(class="server-note") {
+                span(class="channel-badge h-12 w-12") { (icon("server-minimalistic", "h-6 w-6")) }
+                p { (reason) }
+            }
+        },
+        _ if !ready.get() => view! { div(class="server-note") { p { "Reading the server…" } } },
+        _ => untrack(|| cards(monitor)),
+    };
+    view! {
+        (key_numbers)
+        div(class="server-details") {
+            div(
+                r#ref=body,
+                class="server-details-scroll",
+                data-scroll-edges="fade",
+                on:pointerover=move |e: web_sys::PointerEvent| point(e.target()),
+                on:pointerleave=move |_| shown_tip.set(None),
+                on:scroll=move |_| shown_tip.set(None),
+            ) {
+                (content)
+                (match shown_tip.get_clone() {
+                    Some(Tip { value, label, x, y }) => tip_view(value, label, format!("left:{x}px;top:{y}px")),
+                    None => view! {},
+                })
+            }
+        }
     }
 }
 
-/// A tooltip shown in the panel: its value, its label, and where it points (the middle of its mark's top, in pixels
+/// The row of key numbers, built once the first sample is in; each follows the samples as they come.
+fn summary(monitor: Monitor) -> View {
+    let latest = monitor.latest;
+    let gpus = create_selector(move || latest.with(|s| s.as_ref().map_or(0, |s| s.gpus.len())));
+    let has_sensors = create_selector(move || latest.with(|s| s.as_ref().is_some_and(|s| !s.sensors.is_empty())));
+    let gpu_pill = move |index: usize| {
+        let name = if index == 0 { "Graphics card".to_owned() } else { format!("Graphics card {}", index + 1) };
+        key_number(
+            monitor,
+            "cpu-bolt",
+            name,
+            move |s| s.gpus.get(index).and_then(|g| g.utilisation).map(f64::from),
+            move |s| {
+                let Some(gpu) = s.gpus.get(index) else { return String::new() };
+                let share = gpu.utilisation.map(|u| percent(f64::from(u)));
+                let memory = gpu.memory_used.zip(gpu.memory_total).map(|(used, total)| bytes_of(used, total));
+                [share, memory].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+            },
+        )
+    };
+    view! {
+        div(class="server-summary", role="list", aria-label="The server now") {
+            (key_number(monitor, "cpu", "Processors".to_owned(), |s| Some(f64::from(s.cpu.total)), |s| percent(f64::from(s.cpu.total))))
+            (key_number(
+                monitor,
+                "layers-minimalistic",
+                "Memory".to_owned(),
+                |s| (s.memory.total > 0).then(|| float(s.memory.used) / float(s.memory.total) * 100.0),
+                |s| bytes_of(s.memory.used, s.memory.total),
+            ))
+            (key_number(
+                monitor,
+                "ssd-round",
+                "Fullest disk".to_owned(),
+                |s| fullest(s).map(|(share, _)| share),
+                |s| fullest(s).map(|(share, mount)| format!("{} · {mount}", percent(share))).unwrap_or_else(|| "None".to_owned()),
+            ))
+            (key_number(monitor, "wi-fi-router-minimalistic", "Network".to_owned(), |_| None, |s| {
+                let (received, sent): (u64, u64) =
+                    (s.interfaces.iter().map(|i| i.received).sum(), s.interfaces.iter().map(|i| i.sent).sum());
+                format!("↓ {} · ↑ {}", rate(received), rate(sent))
+            }))
+            Keyed(list=move || (0..gpus.get()).collect::<Vec<_>>(), view=gpu_pill, key=|i| *i)
+            (if has_sensors.get() {
+                key_number(
+                    monitor,
+                    "temperature",
+                    "Hottest sensor".to_owned(),
+                    |s| s.sensors.iter().map(|s| f64::from(s.celsius)).reduce(f64::max),
+                    |s| s.sensors.iter().map(|s| s.celsius).reduce(f32::max).map(|t| format!("{t:.0} °C")).unwrap_or_default(),
+                )
+            } else {
+                view! {}
+            })
+            (key_number(monitor, "widget", "Polybius".to_owned(), |_| None, |s| {
+                format!("{} · {}", percent(f64::from(s.polybius.tree_cpu)), bytes(s.polybius.tree_memory))
+            }))
+        }
+    }
+}
+
+/// The fullest filesystem: how full it is (a share), and where it is mounted.
+fn fullest(sample: &Sample) -> Option<(f64, String)> {
+    sample
+        .filesystems
+        .iter()
+        .filter(|fs| fs.total > 0)
+        .map(|fs| {
+            let used = fs.total.saturating_sub(fs.available).max(fs.used);
+            (float(used) / float(fs.total) * 100.0, fs.mount.clone())
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+}
+
+/// One of the key numbers: its icon in a ring that fills with its share (a share of 100; temperatures in degrees of
+/// 100, so a hot sensor fills it), in the record colour from 90; what it is, and its figure (also its tooltip, whole,
+/// should the pill cut it short).
+fn key_number(
+    monitor: Monitor,
+    glyph: &'static str,
+    name: String,
+    share: impl Fn(&Sample) -> Option<f64> + 'static,
+    figure: impl Fn(&Sample) -> String + 'static,
+) -> View {
+    let latest = monitor.latest;
+    let share = create_selector(move || latest.with(|s| s.as_ref().and_then(&share)));
+    let text = create_selector(move || latest.with(|s| s.as_ref().map(&figure).unwrap_or_default()));
+    let gauge = move || match share.get() {
+        Some(v) if v >= 90.0 => "summary-gauge full",
+        Some(_) => "summary-gauge",
+        None => "summary-gauge plain",
+    };
+    let style = move || share.get().map(|v| format!("--share:{:.1}", v.clamp(0.0, 100.0))).unwrap_or_default();
+    let tip = {
+        let name = name.clone();
+        move || format!("{name}: {}", text.get_clone())
+    };
+    view! {
+        div(class="summary-pill glass", role="listitem", title=tip) {
+            span(class=gauge, style=style, aria-hidden="true") { (icon(glyph, "h-[18px] w-[18px]")) }
+            span(class="min-w-0 flex-1 leading-tight") {
+                span(class="block truncate text-xs text-muted") { (name) }
+                span(class="block truncate text-[13px] font-semibold tabular-nums text-text") { (text.get_clone()) }
+            }
+        }
+    }
+}
+
+/// A tooltip shown over the cards: its value, its label, and where it points (the middle of its mark's top, in pixels
 /// from the top left of what scrolls).
 #[derive(Clone, Debug, PartialEq)]
 struct Tip {
@@ -443,146 +622,12 @@ fn tip_view(value: String, label: String, style: String) -> View {
     }
 }
 
-/// The panel, for those who may watch the server: docked at the bottom on a desktop (its top edge dragged to resize
-/// it), a sheet over everything on a phone. It stays in the page while hidden, its connection closed.
-#[component]
-pub fn MonitorPanel() -> View {
-    let monitor = use_context::<Monitor>();
-    let panel = create_node_ref();
-    let body = create_node_ref();
-    on_cleanup(move || {
-        close();
-        if monitor.shown.is_alive() {
-            monitor.shown.set(false);
-        }
-    });
-    // The panel's height, for the layout (the conversation and the thread end above it).
-    create_effect(move || {
-        let height = monitor.height.get();
-        if let Some(root) = web_sys::window()
-            .and_then(|w| w.document())
-            .and_then(|d| d.document_element())
-            .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
-        {
-            let _ = root.style().set_property("--monitor-height", &format!("{height:.0}px"));
-        }
-    });
-    let dragging = create_signal(false);
-    let on_grab = move |e: web_sys::PointerEvent| {
-        if let Some(grip) = e.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) {
-            let _ = grip.set_pointer_capture(e.pointer_id());
-        }
-        e.prevent_default();
-        dragging.set(true);
-    };
-    let on_drag = move |e: web_sys::PointerEvent| {
-        if !dragging.get_untracked() {
-            return;
-        }
-        let Some(element) = panel.try_get().and_then(|n| n.dyn_into::<web_sys::Element>().ok()) else { return };
-        let bottom = element.get_bounding_client_rect().bottom();
-        let most = web_sys::window().and_then(|w| w.inner_height().ok()).and_then(|h| h.as_f64()).unwrap_or(800.0) * 0.8;
-        monitor.height.set((bottom - f64::from(e.client_y())).clamp(MIN_HEIGHT, most.max(MIN_HEIGHT)));
-    };
-    let on_drop = move |_: web_sys::PointerEvent| {
-        if dragging.get_untracked() {
-            dragging.set(false);
-            if let Some(s) = storage() {
-                let _ = s.set_item(HEIGHT_KEY, &format!("{:.0}", monitor.height.get_untracked()));
-            }
-        }
-    };
-    // The pointer shows the tooltip of the mark it is over (a bar, a meter, a figure), and none between marks.
-    let shown_tip = create_signal(None::<Tip>);
-    let point = move |target: Option<web_sys::EventTarget>| {
-        let found = target.and_then(|t| t.dyn_into::<web_sys::Element>().ok()).zip(body.try_get()).and_then(|(el, frame)| {
-            let frame: web_sys::Element = frame.unchecked_into();
-            tip_of(&el, &frame)
-        });
-        shown_tip.set(found);
-    };
-    let status = create_selector(move || monitor.status.get_clone());
-    let ready = create_selector(move || monitor.latest.with(Option::is_some));
-    let content = move || match status.get_clone() {
-        Status::Unavailable(reason) | Status::Refused(reason) => view! { div(class="terminal-empty") { p { (reason) } } },
-        _ if !ready.get() => view! { div(class="terminal-empty") { p { "Reading the server…" } } },
-        _ => untrack(|| cards(monitor)),
-    };
-
+/// A card of the stats: its icon, its title, its main figure (right), and what it shows. A `wide` one takes two of the
+/// grid's columns where it has three or more.
+fn card(glyph: &'static str, name: View, figure: View, content: View, wide: bool) -> View {
+    let class = if wide { "server-card glass pane wide" } else { "server-card glass pane" };
     view! {
-        section(
-            r#ref=panel,
-            class=move || if monitor.shown.get() { "terminal-panel monitor-panel glass pane" } else { "terminal-panel monitor-panel glass pane hidden" },
-            aria-label="The server",
-        ) {
-            div(
-                class="terminal-grip",
-                aria-hidden="true",
-                on:pointerdown=on_grab,
-                on:pointermove=on_drag,
-                on:pointerup=on_drop,
-                on:pointercancel=on_drop,
-            )
-            div(class="terminal-bar monitor-bar") {
-                (title(monitor, status))
-                button(
-                    r#type="button",
-                    class="btn btn-icon btn-small shrink-0",
-                    aria-label="Hide the server",
-                    title="Hide",
-                    on:click=move |_| monitor.shown.set(false),
-                ) { (icon("alt-arrow-down", "h-[18px] w-[18px]")) }
-            }
-            div(
-                r#ref=body,
-                class="monitor-body",
-                on:pointerover=move |e: web_sys::PointerEvent| point(e.target()),
-                on:pointerleave=move |_| shown_tip.set(None),
-                on:scroll=move |_| shown_tip.set(None),
-            ) {
-                (content)
-                (match shown_tip.get_clone() {
-                    Some(Tip { value, label, x, y }) => tip_view(value, label, format!("left:{x}px;top:{y}px")),
-                    None => view! {},
-                })
-            }
-        }
-    }
-}
-
-/// The panel's title: the machine, and whether it is live.
-fn title(monitor: Monitor, status: ReadSignal<Status>) -> View {
-    let about = create_selector(move || {
-        monitor.machine.with(|m| {
-            m.as_ref().map(|m| {
-                [m.host.as_str(), m.system.as_str(), m.kernel.as_str()]
-                    .into_iter()
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" · ")
-            })
-        })
-    });
-    let state = move || match status.get_clone() {
-        Status::Live => view! { span(class="dot live h-1.5 w-1.5") span { "Live" } },
-        Status::Connecting => view! { span(class="dot h-1.5 w-1.5 opacity-60") span { "Connecting…" } },
-        Status::Lost => view! { span(class="dot h-1.5 w-1.5 opacity-60") span { "Reconnecting…" } },
-        Status::Unavailable(_) | Status::Refused(_) => view! {},
-    };
-    view! {
-        div(class="monitor-title") {
-            (icon("server-minimalistic", "h-[18px] w-[18px] shrink-0"))
-            span(class="font-semibold text-text") { "Server" }
-            span(class="min-w-0 truncate text-faint") { (about.get_clone().unwrap_or_default()) }
-            span(class="flex shrink-0 items-center gap-1/2 text-xs text-faint") { (state) }
-        }
-    }
-}
-
-/// A card of the panel: its icon, its title, its main figure (right), and what it shows.
-fn card(glyph: &'static str, name: View, figure: View, content: View) -> View {
-    view! {
-        section(class="monitor-card") {
+        section(class=class) {
             header(class="monitor-card-head") {
                 (icon(glyph, "h-4 w-4 shrink-0 text-muted"))
                 h3(class="min-w-0 flex-1 truncate") { (name) }
@@ -803,7 +848,7 @@ fn cards(monitor: Monitor) -> View {
     let gpus = create_selector(move || latest.with(|s| s.as_ref().map_or(0, |s| s.gpus.len())));
     let has_sensors = create_selector(move || latest.with(|s| s.as_ref().is_some_and(|s| !s.sensors.is_empty())));
     view! {
-        div(class="monitor-grid") {
+        div(class="server-grid") {
             (processors_card(monitor))
             (memory_card(monitor))
             (disks_card(monitor))
@@ -871,6 +916,7 @@ fn processors_card(monitor: Monitor) -> View {
             (row(view! { "Load (1, 5, 15 min)" }, figure(monitor, |s| format!("{:.2} · {:.2} · {:.2}", s.cpu.load[0], s.cpu.load[1], s.cpu.load[2]))))
             (row(view! { "Up for" }, figure(monitor, |s| uptime(s.uptime))))
         },
+        true,
     )
 }
 
@@ -930,6 +976,7 @@ fn memory_card(monitor: Monitor) -> View {
             (row(view! { "Available" }, figure(monitor, |s| bytes(s.memory.available))))
             (swap)
         },
+        false,
     )
 }
 
@@ -972,6 +1019,7 @@ fn disks_card(monitor: Monitor) -> View {
             (filesystems)
             (chart)
         },
+        false,
     )
 }
 
@@ -1011,6 +1059,7 @@ fn network_card(monitor: Monitor) -> View {
             (chart)
             (interfaces)
         },
+        false,
     )
 }
 
@@ -1079,6 +1128,7 @@ fn gpu_card(monitor: Monitor, index: usize) -> View {
             (chart)
             (details)
         },
+        false,
     )
 }
 
@@ -1095,6 +1145,7 @@ fn sensors_card(monitor: Monitor) -> View {
             s.sensors.iter().map(|s| s.celsius).reduce(f32::max).map(|t| format!("{t:.0} °C")).unwrap_or_default()
         }),
         view! { div { (rows) } },
+        false,
     )
 }
 
@@ -1142,6 +1193,7 @@ fn processes_card(monitor: Monitor) -> View {
                 (move || table(false))
             }
         },
+        true,
     )
 }
 
@@ -1196,6 +1248,7 @@ fn polybius_card(monitor: Monitor) -> View {
             (row(view! { "Data folder" }, figure(monitor, |s| s.polybius.data.map_or_else(|| "Measuring…".to_owned(), bytes))))
             (agent)
         },
+        false,
     )
 }
 
@@ -1212,6 +1265,9 @@ mod tests {
         assert_eq!(bytes(512 * 1024 * 1024), "512 MiB");
         assert_eq!(bytes(16_000_000 * 1024), "15.3 GiB");
         assert_eq!(rate(1_258_291), "1.2 MiB/s");
+        assert_eq!(bytes_of(7_730_941_133, 16_000_000 * 1024), "7.2 of 15.3 GiB");
+        assert_eq!(bytes_of(512 * 1024 * 1024, 16_000_000 * 1024), "512 MiB of 15.3 GiB");
+        assert_eq!(bytes_of(0, 0), "0 of 0 B");
         assert_eq!(percent(37.4), "37 %");
         assert_eq!(percent(0.3), "<1 %");
         assert_eq!(percent(0.0), "0 %");

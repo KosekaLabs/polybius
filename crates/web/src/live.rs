@@ -233,6 +233,7 @@ pub fn connect(store: Store) {
                 && current()
             {
                 store.online.set(true);
+                store.last_contact.set(Some(js_sys::Date::now()));
                 delay = 1_000;
                 store.reload().await;
                 let (mut outgoing, incoming) = socket.split();
@@ -266,6 +267,7 @@ pub fn connect(store: Store) {
                 OUTGOING.with(|slot| *slot.borrow_mut() = None);
                 // Only the current connection speaks for the live state; an older one leaving says nothing.
                 if current() {
+                    store.last_contact.set(Some(js_sys::Date::now()));
                     store.online.set(false);
                 }
             } else if let Err(e) = crate::api::get::<polybius_protocol::User>("/api/session").await

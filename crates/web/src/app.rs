@@ -1,7 +1,7 @@
 //! The app's shell: the welcome screen before signing in; afterwards the sidebar (a floating pane: the space, its
-//! channels and direct conversations, one's profile), the main area (a conversation or its files, or the settings),
-//! the thread in a pane of its own, and the dialogs over everything. The features are described in the project's
-//! `Blueprint.md`.
+//! channels and direct conversations, one's profile), the main area (a conversation or its files, the settings, or the
+//! Server view), the thread in a pane of its own, and the dialogs over everything. The features are described in the
+//! project's `Blueprint.md`.
 
 use sycamore::prelude::*;
 
@@ -40,10 +40,11 @@ fn notice_view(store: Store, text: Option<String>, leaving: ReadSignal<bool>) ->
     }
 }
 
-/// On a phone, a finger swiped from left to right across a conversation brings the sidebar in, and one swiped from right
-/// to left across the sidebar puts it away; the sidebar follows the finger, and once it lifts, goes the rest of the way
-/// (a third of the way, or a quick flick) or back. Not where a swipe means something else: the message box, a field, a
-/// voice message's bar, a code block or a table (which scroll sideways), the terminal; nor in Files, nor under a thread.
+/// On a phone, a finger swiped from left to right across a conversation (or the Server view) brings the sidebar in, and
+/// one swiped from right to left across the sidebar puts it away; the sidebar follows the finger, and once it lifts, goes
+/// the rest of the way (a third of the way, or a quick flick) or back. Not where a swipe means something else: the
+/// message box, a field, a voice message's bar, a code block or a table (which scroll sideways), a chart (whose point
+/// follows the finger), the terminal; nor in Files, nor under a thread.
 fn swipe_for_sidebar(store: Store) {
     use std::{cell::RefCell, rc::Rc};
     use wasm_bindgen::{JsCast, JsValue, closure::Closure};
@@ -103,16 +104,20 @@ fn swipe_for_sidebar(store: Store) {
                 .target()
                 .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
                 .and_then(|el| {
-                    el.closest("input, textarea, select, [contenteditable], .pbx, [role='slider'], pre, table, .terminal-body")
-                        .ok()
-                        .flatten()
+                    el.closest(
+                        "input, textarea, select, [contenteditable], .pbx, [role='slider'], pre, table, .spark, .terminal-body",
+                    )
+                    .ok()
+                    .flatten()
                 })
                 .is_some();
             let open = store.sidebar_open.get_untracked();
-            let in_conversation = store.screen.get_untracked() == Screen::Chat
-                && store.pane.get_untracked() == Pane::Chat
-                && store.thread.with_untracked(Option::is_none)
-                && store.dialog.with_untracked(Option::is_none);
+            let in_conversation = store.dialog.with_untracked(Option::is_none)
+                && match store.screen.get_untracked() {
+                    Screen::Chat => store.pane.get_untracked() == Pane::Chat && store.thread.with_untracked(Option::is_none),
+                    Screen::Server => true,
+                    Screen::Settings => false,
+                };
             let usable = crate::store::narrow() && !several && !elsewhere && (open || in_conversation);
             // The way it travels: the pane's width and the gap it hides into past the window's edge.
             let travel = pane().and_then(|p| {
@@ -280,8 +285,7 @@ pub fn App() -> View {
     provide_context(store);
     let terminals = crate::terminal::Terminals::new(store);
     provide_context(terminals);
-    let monitor = crate::monitor::Monitor::new(terminals);
-    provide_context(monitor);
+    provide_context(crate::monitor::Monitor::new(store));
     // The voice messages' one player, above every view.
     provide_context(crate::player::Player::new(store));
     crate::terminal::listen_for_code_buttons(store, terminals);
@@ -301,6 +305,7 @@ pub fn App() -> View {
         let space = store.space.with(|s| s.name.clone());
         let place = match store.screen.get() {
             Screen::Settings => Some("Settings".to_owned()),
+            Screen::Server => Some("Server".to_owned()),
             Screen::Chat => store.current.get().and_then(|id| store.channel(id)).map(|c| store.title(&c)),
         };
         tab_title(&space, place.as_deref(), store.unread.with(std::collections::HashSet::len))
@@ -326,7 +331,7 @@ pub fn App() -> View {
         crate::ui::linger(move || sidebar_open.get().then_some(()), crate::ui::VEIL_LEAVING_MS);
     let (thread_veil, thread_veil_going) =
         crate::ui::linger(move || thread_open.get().then_some(()), crate::ui::VEIL_LEAVING_MS);
-    // The admin's terminals: their panel, and the Run buttons of code blocks (shown through the root's class).
+    // The admin's terminals: the Run buttons of code blocks (shown through the root's class), and their menu.
     let terminal = create_selector(move || store.terminal.get() && store.phase.get() == Phase::Ready);
     create_effect(move || {
         let on = terminal.get();
@@ -334,11 +339,15 @@ pub fn App() -> View {
             let _ = root.class_list().toggle_with_force("terminal-on", on);
         }
     });
-    let docked = create_selector(move || terminal.get() && terminals.shown.get());
-    // The server's resources, for those who may watch the server: their panel docks where the terminals' does, one at a
-    // time.
-    let monitoring = create_selector(move || store.phase.get() == Phase::Ready && store.may_monitor());
-    let monitor_docked = create_selector(move || monitoring.get() && monitor.shown.get());
+    // The Server view (the server's resources, the admin's terminals), for whoever may watch the server or has terminals
+    // on it: in the page from the start and kept there, as the conversation is, so its terminals go on while another
+    // view shows. Whoever no longer has it is taken back to the conversation.
+    let server_view = create_selector(move || store.phase.get() == Phase::Ready && crate::server::has_view(store));
+    create_effect(move || {
+        if !server_view.get() && store.phase.get() == Phase::Ready && untrack(|| store.screen.get() == Screen::Server) {
+            store.screen.set(Screen::Chat);
+        }
+    });
     // The conversation stays in the page under the settings, as it was left. The settings are made when they first
     // open and kept while they are away for a minute (back at once if they open again), then let go, to be made afresh.
     let settings_made = create_signal(false);
@@ -380,12 +389,7 @@ pub fn App() -> View {
             },
             Phase::SignedOut => view! { Welcome() },
             Phase::Ready => view! {
-                div(class=move || {
-                    let docked = if docked.get() { " terminal-docked" } else { "" };
-                    let monitored = if monitor_docked.get() { " monitor-docked" } else { "" };
-                    let retracted = if retracted.get() { " sidebar-retracted" } else { "" };
-                    format!("app-root{docked}{monitored}{retracted}")
-                }) {
+                div(class=move || if retracted.get() { "app-root sidebar-retracted" } else { "app-root" }) {
                     // On a phone the sidebar slides in over the conversation, over a blur; from md up it stays.
                     (if sidebar_veil.get().is_some() {
                         view! {
@@ -411,6 +415,9 @@ pub fn App() -> View {
                         div(class=move || crate::ui::layer_class(screen.get() == Screen::Settings), "inert"=move || crate::ui::inert(screen.get() != Screen::Settings)) {
                             (move || if settings_made.get() { untrack(|| view! { Settings() }) } else { view! {} })
                         }
+                        div(class=move || crate::ui::layer_class(screen.get() == Screen::Server), "inert"=move || crate::ui::inert(screen.get() != Screen::Server)) {
+                            (move || if server_view.get() { untrack(|| view! { crate::server::ServerView() }) } else { view! {} })
+                        }
                     }
                     // On a phone or a narrow window the thread covers the conversation, over a blur too.
                     (if thread_veil.get().is_some() {
@@ -424,8 +431,7 @@ pub fn App() -> View {
                         view! {}
                     })
                     ThreadPanel()
-                    (if terminal.get() { view! { crate::terminal::TerminalPanel() } } else { view! {} })
-                    (if monitoring.get() { view! { crate::monitor::MonitorPanel() } } else { view! {} })
+                    (if terminal.get() { view! { crate::terminal::RunMenu() } } else { view! {} })
                     Dialogs()
                 }
             },
