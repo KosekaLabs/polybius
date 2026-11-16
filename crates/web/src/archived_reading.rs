@@ -8,6 +8,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     api,
+    i18n::{tr, trf},
     store::Store,
     ui::{Segment, channel_face, icon, segmented},
 };
@@ -56,11 +57,11 @@ pub fn section(store: Store, agent: Id) -> View {
         }
     };
     let segments = vec![
-        Segment::new(ArchivedReading::None, "None"),
-        Segment::new(ArchivedReading::All, "All"),
-        Segment::new(ArchivedReading::Only, "Only these"),
+        Segment::new(ArchivedReading::None, tr("None")),
+        Segment::new(ArchivedReading::All, tr("All")),
+        Segment::new(ArchivedReading::Only, tr("Only these")),
     ];
-    let choice = segmented(segments, move || reads.get(), pick, "glass-chip", "Archived channels it reads");
+    let choice = segmented(segments, move || reads.get(), pick, "glass-chip", tr("Archived channels it reads"));
     let toggle = move |channel: Id| {
         if let Some(mut changed) = access.get_clone_untracked() {
             if changed.channels.contains(&channel) {
@@ -76,9 +77,9 @@ pub fn section(store: Store, agent: Id) -> View {
         if reads.get() != Some(ArchivedReading::Only) {
             return view! {};
         }
-        let Some(list) = archived.get_clone() else { return view! { p(class="hint mt-0") { "Loading…" } } };
+        let Some(list) = archived.get_clone() else { return view! { p(class="hint mt-0") { (tr("Loading…")) } } };
         if list.is_empty() {
-            return view! { p(class="hint mt-0") { "No channel is archived." } };
+            return view! { p(class="hint mt-0") { (tr("No channel is archived.")) } };
         }
         let rows = list
             .into_iter()
@@ -88,7 +89,7 @@ pub fn section(store: Store, agent: Id) -> View {
                 let name = channel.shown_name().to_owned();
                 let chosen = create_selector(move || access.with(|a| a.as_ref().is_some_and(|a| a.channels.contains(&id))));
                 let face = channel_face(id, channel.picture, channel.icon.clone(), "h-4 w-4", "h-3 w-3");
-                let label = format!("Reads {name}");
+                let label = trf("Reads {name}", &[("name", &name)]);
                 view! {
                     li {
                         button(
@@ -112,9 +113,9 @@ pub fn section(store: Store, agent: Id) -> View {
         div(class="space-y-1") {
             div(class="setting-row text-sm") {
                 span {
-                    span(class="block") { "Archived channels it reads" }
+                    span(class="block") { (tr("Archived channels it reads")) }
                     span(class="block text-xs text-faint") {
-                        "Their repositories, read only, and their messages: never a copy, never a change. When it reads only the channels of the person asking, only your requests get them."
+                        (tr("Their repositories, read only, and their messages: never a copy, never a change. When it reads only the channels of the person asking, only your requests get them."))
                     }
                 }
                 (choice)

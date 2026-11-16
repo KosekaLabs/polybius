@@ -14,6 +14,7 @@ use wasm_bindgen_futures::spawn_local;
 use crate::{
     api,
     attachments::size_text,
+    i18n::{pluralf, tr, trf},
     markdown,
     store::{Pane, Store},
     ui::icon,
@@ -23,9 +24,8 @@ use crate::{
 fn held(folder: &DataFolder) -> String {
     let size = size_text(i64::try_from(folder.size).unwrap_or(i64::MAX));
     match folder.files {
-        0 => "Nothing in it yet.".to_owned(),
-        1 => format!("{size} in 1 file."),
-        n => format!("{size} in {n} files."),
+        0 => tr("Nothing in it yet.").to_owned(),
+        n => pluralf(n, "{size} in {n} file.", "{size} in {n} files.", &[("size", &size)]),
     }
 }
 
@@ -148,15 +148,15 @@ pub fn settings_row(store: Store, channel_id: Id) -> View {
         div(class="flex items-center gap-1 rounded bg-[var(--hover)] p-1 pl-2") {
             span(class="channel-badge h-9 w-9") { (icon("database", "h-[18px] w-[18px]")) }
             div(class="min-w-0 flex-1") {
-                p(class="text-sm font-medium") { "Data" }
-                p(class="text-xs text-muted") { "Large files kept outside git: runs, models, logs, datasets. " (line) }
+                p(class="text-sm font-medium") { (tr("Data")) }
+                p(class="text-xs text-muted") { (tr("Large files kept outside git: runs, models, logs, datasets.")) " " (line) }
                 (if path.with(String::is_empty) {
                     view! {}
                 } else {
                     view! { p(class="truncate font-mono text-xs text-faint", title=path.get_clone()) { (path.get_clone()) } }
                 })
             }
-            button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| { store.pane.set(Pane::Folder); store.dialog.set(None); }) { "Open" }
+            button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| { store.pane.set(Pane::Folder); store.dialog.set(None); }) { (tr("Open")) }
         }
     }
 }
@@ -218,7 +218,7 @@ pub fn section(store: Store, channel_id: Id) -> View {
         if !open.get() || count == 0 {
             return view! {};
         }
-        view! { p(class="px-1 py-1/3 text-xs text-faint") { (format!("And {count} more, not listed.")) } }
+        view! { p(class="px-1 py-1/3 text-xs text-faint") { (trf("And {count} more, not listed.", &[("count", &count)])) } }
     };
     let row = move |(path, depth, entry): (String, usize, DataEntry)| {
         let indent = format!("padding-left: {}rem", 1.65 + depth as f64 * 0.9);
@@ -258,7 +258,10 @@ pub fn section(store: Store, channel_id: Id) -> View {
         } else {
             let url = format!("/api/channels/{channel_id}/data/file?path={}", markdown::encode(&path));
             let size = size_text(i64::try_from(entry.size).unwrap_or(i64::MAX));
-            let tip = format!("Download {name} · {size} · {}", crate::code::when(entry.modified));
+            let tip = trf(
+                "Download {name} · {size} · {when}",
+                &[("name", &name), ("size", &size), ("when", &crate::code::when(entry.modified))],
+            );
             let file_name = name.clone();
             view! {
                 div(class="row-pill h-8 gap-0 p-0 pr-1") {
@@ -277,10 +280,10 @@ pub fn section(store: Store, channel_id: Id) -> View {
             view! {
                 div(class="space-y-1/5 pt-1") {
                     div(class="row-pill h-8 gap-0 p-0 pr-1") {
-                        button(r#type="button", class="flex min-w-0 flex-1 items-center gap-1/2 py-1/3 pl-[0.75rem] text-left text-sm", aria-expanded=move || open.get().to_string(), title="Large files kept outside git, read only", on:click=toggle) {
+                        button(r#type="button", class="flex min-w-0 flex-1 items-center gap-1/2 py-1/3 pl-[0.75rem] text-left text-sm", aria-expanded=move || open.get().to_string(), title=tr("Large files kept outside git, read only"), on:click=toggle) {
                             span(class=move || if open.get() { "folder-chevron open" } else { "folder-chevron" }, aria-hidden="true") { (icon("alt-arrow-right", "h-3 w-3")) }
                             (icon("database", "h-4 w-4 shrink-0 opacity-80"))
-                            span(class="min-w-0 flex-1 truncate font-medium") { "Data" }
+                            span(class="min-w-0 flex-1 truncate font-medium") { (tr("Data")) }
                             span(class="shrink-0 pl-1/2 text-xs text-faint tabular-nums") { (size) }
                         }
                     }

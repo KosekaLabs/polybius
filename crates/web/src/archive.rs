@@ -11,26 +11,27 @@ use wasm_bindgen_futures::spawn_local;
 use crate::{
     api,
     channels::person_pill,
-    settings::card,
+    i18n::{plural, tr, trf},
+    settings::{around, card},
     store::Store,
     ui::{channel_badge, icon},
 };
 
-/// When a channel was archived, as it follows "archived": `today`, `yesterday`, `on Monday 9 November`.
+/// When a channel was archived, in a few words of their own: `archived today`, `archived yesterday`, `archived on
+/// Monday 9 November`.
 fn archived_when(at: i64) -> String {
     match crate::time::day_of(at) {
-        crate::time::Day::Today => crate::i18n::tr("today").to_owned(),
-        crate::time::Day::Yesterday => crate::i18n::tr("yesterday").to_owned(),
-        crate::time::Day::On(day) => crate::i18n::trf("on {day}", &[("day", &day)]),
+        crate::time::Day::Today => tr("archived today").to_owned(),
+        crate::time::Day::Yesterday => tr("archived yesterday").to_owned(),
+        crate::time::Day::On(day) => trf("archived on {day}", &[("day", &day)]),
     }
 }
 
 /// How many people were in an archived channel, in words.
 fn people_in_words(count: usize) -> String {
     match count {
-        0 => "no one was in it".to_owned(),
-        1 => "1 person was in it".to_owned(),
-        n => format!("{n} people were in it"),
+        0 => tr("no one was in it").to_owned(),
+        n => plural(n, "{n} person was in it", "{n} people were in it"),
     }
 }
 
@@ -69,21 +70,23 @@ fn delete_confirmation(
         });
     };
     let placeholder = name.clone();
+    let (before, after) =
+        around(tr("This deletes {name} for good: its messages, files, drafts and repository, for everyone."), "name");
     view! {
         form(class="space-y-1 rounded bg-[var(--hover)] p-1", on:submit=delete) {
             p(class="text-sm") {
-                "This deletes " span(class="font-medium") { (name) } " for good: its messages, files, drafts and repository, for everyone."
+                (before) span(class="font-medium") { (name) } (after)
             }
-            p(class="hint mt-0") { "Backups made before today still hold it." }
+            p(class="hint mt-0") { (tr("Backups made before today still hold it.")) }
             label(class="block") {
-                span(class="label") { "Type its name to confirm" }
+                span(class="label") { (tr("Type its name to confirm")) }
                 input(class="field", placeholder=placeholder, autocomplete="off", bind:value=typed)
             }
             div(class="flex justify-end gap-1") {
-                button(r#type="button", class="btn", on:click=move |_| cancel()) { "Cancel" }
+                button(r#type="button", class="btn", on:click=move |_| cancel()) { (tr("Cancel")) }
                 button(r#type="submit", class="btn btn-danger", disabled=move || busy.get() || !matches.get()) {
                     (icon("trash-bin-minimalistic", "h-[18px] w-[18px]"))
-                    (if busy.get() { "Deleting…" } else { "Delete for good" })
+                    (if busy.get() { tr("Deleting…") } else { tr("Delete for good") })
                 }
             }
         }
@@ -97,8 +100,9 @@ pub fn channel_actions(store: Store, id: Id, may_delete: bool) -> View {
     let name = move || store.channel(id).map(|c| c.shown_name().to_owned()).unwrap_or_default();
     let archive = move |_| {
         let name = name();
-        let question = format!(
-            "Archive {name}? Everyone is taken out of it, you included, and no one sees it listed. It keeps its messages, files and repository, and a head brings it back from Settings → Archived channels."
+        let question = trf(
+            "Archive {name}? Everyone is taken out of it, you included, and no one sees it listed. It keeps its messages, files and repository, and a head brings it back from Settings → Archived channels.",
+            &[("name", &name)],
         );
         if busy.get() || !web_sys::window().and_then(|w| w.confirm_with_message(&question).ok()).unwrap_or(false) {
             return;
@@ -108,9 +112,10 @@ pub fn channel_actions(store: Store, id: Id, may_delete: bool) -> View {
             match api::post::<()>(&format!("/api/channels/{id}/archive"), &()).await {
                 Ok(()) => {
                     store.apply(Event::ChannelLeft { channel_id: id });
-                    store
-                        .notice
-                        .set(Some(format!("{name} is archived. A head brings it back from Settings → Archived channels.")));
+                    store.notice.set(Some(trf(
+                        "{name} is archived. A head brings it back from Settings → Archived channels.",
+                        &[("name", &name)],
+                    )));
                 }
                 Err(e) => store.fail(e),
             }
@@ -121,31 +126,31 @@ pub fn channel_actions(store: Store, id: Id, may_delete: bool) -> View {
     };
     view! {
         div(class="space-y-1") {
-            span(class="label mb-0") { (if may_delete { "Archive or delete" } else { "Archive" }) }
+            span(class="label mb-0") { (if may_delete { tr("Archive or delete") } else { tr("Archive") }) }
             div(class="flex items-center gap-1 rounded bg-[var(--hover)] p-1 pl-2") {
                 span(class="channel-badge h-9 w-9") { (icon("archive-down-minimalistic", "h-[18px] w-[18px]")) }
                 div(class="min-w-0 flex-1") {
-                    p(class="text-sm font-medium") { "Archive" }
-                    p(class="text-xs text-muted") { "It keeps everything, but everyone is taken out of it and no one sees it listed, until a head brings it back." }
+                    p(class="text-sm font-medium") { (tr("Archive")) }
+                    p(class="text-xs text-muted") { (tr("It keeps everything, but everyone is taken out of it and no one sees it listed, until a head brings it back.")) }
                 }
-                button(r#type="button", class="btn btn-small btn-glass", disabled=move || busy.get(), on:click=archive) { "Archive" }
+                button(r#type="button", class="btn btn-small btn-glass", disabled=move || busy.get(), on:click=archive) { (tr("Archive")) }
             }
             (if may_delete {
                 view! {
                     div(class="flex items-center gap-1 rounded bg-[var(--hover)] p-1 pl-2") {
                         span(class="channel-badge h-9 w-9") { (icon("trash-bin-minimalistic", "h-[18px] w-[18px]")) }
                         div(class="min-w-0 flex-1") {
-                            p(class="text-sm font-medium") { "Delete" }
-                            p(class="text-xs text-muted") { "For good: its messages, files and repository go." }
+                            p(class="text-sm font-medium") { (tr("Delete")) }
+                            p(class="text-xs text-muted") { (tr("For good: its messages, files and repository go.")) }
                         }
-                        button(r#type="button", class="btn btn-small btn-danger", aria-expanded=move || deleting.get().to_string(), on:click=move |_| deleting.set(!deleting.get())) { "Delete…" }
+                        button(r#type="button", class="btn btn-small btn-danger", aria-expanded=move || deleting.get().to_string(), on:click=move |_| deleting.set(!deleting.get())) { (tr("Delete…")) }
                     }
                 }
             } else {
                 view! {}
             })
             (if deleting.get() && may_delete {
-                let done = move || store.notice.set(Some("The channel is deleted.".into()));
+                let done = move || store.notice.set(Some(tr("The channel is deleted.").into()));
                 untrack(|| delete_confirmation(store, id, name(), move || deleting.set(false), done))
             } else {
                 view! {}
@@ -214,7 +219,7 @@ fn bring_back(
                     if archived.is_alive() {
                         archived.update(|list| list.iter_mut().for_each(|l| l.retain(|a| a.channel.id != id)));
                     }
-                    store.notice.set(Some(format!("{name} is back, in your sidebar.")));
+                    store.notice.set(Some(trf("{name} is back, in your sidebar.", &[("name", &name)])));
                 }
                 Err(e) => {
                     if busy.is_alive() {
@@ -226,7 +231,7 @@ fn bring_back(
         });
     };
     let choices = if former.is_empty() {
-        view! { p(class="hint mt-0") { "No one else was in it." } }
+        view! { p(class="hint mt-0") { (tr("No one else was in it.")) } }
     } else {
         view! {
             div(class="space-y-1/5") {
@@ -237,7 +242,7 @@ fn bring_back(
                     on:click=move |_| toggle_all(),
                 ) {
                     span(class="channel-badge h-8 w-8") { (icon("users-group-rounded", "h-4 w-4")) }
-                    span(class="min-w-0 flex-1 truncate font-medium") { "All of them" }
+                    span(class="min-w-0 flex-1 truncate font-medium") { (tr("All of them")) }
                     span(class=move || if all.get() { "text-accent" } else { "text-transparent" }) { (icon("check-circle", "h-5 w-5")) }
                 }
                 (pills)
@@ -246,16 +251,15 @@ fn bring_back(
     };
     view! {
         div(class="space-y-1 rounded bg-[var(--hover)] p-1") {
-            p(class="text-sm") { "It comes back with only you in it. Invite back whom you want of those who were in it:" }
+            p(class="text-sm") { (tr("It comes back with only you in it. Invite back whom you want of those who were in it:")) }
             (choices)
             div(class="flex justify-end gap-1") {
-                button(r#type="button", class="btn", on:click=move |_| step.set(Step::Closed)) { "Cancel" }
+                button(r#type="button", class="btn", on:click=move |_| step.set(Step::Closed)) { (tr("Cancel")) }
                 button(r#type="button", class="btn btn-primary", disabled=move || busy.get(), on:click=submit) {
                     (move || match (busy.get(), chosen.with(Vec::len)) {
-                        (true, _) => "Bringing it back…".to_owned(),
-                        (false, 0) => "Bring it back".to_owned(),
-                        (false, 1) => "Bring it back, with 1 person".to_owned(),
-                        (false, n) => format!("Bring it back, with {n} people"),
+                        (true, _) => tr("Bringing it back…").to_owned(),
+                        (false, 0) => tr("Bring it back").to_owned(),
+                        (false, n) => plural(n, "Bring it back, with {n} person", "Bring it back, with {n} people"),
                     })
                 }
             }
@@ -269,13 +273,13 @@ fn archived_row(store: Store, entry: ArchivedChannel, archived: Signal<Option<Ve
     let id = entry.channel.id;
     let name = entry.channel.shown_name().to_owned();
     let about = format!(
-        "#{} · archived {} · {}",
+        "#{} · {} · {}",
         entry.channel.name,
         archived_when(entry.channel.archived_at.unwrap_or_default()),
         people_in_words(entry.former_members.len())
     );
     let open = move |wanted: Step| step.set(if step.get_untracked() == wanted { Step::Closed } else { wanted });
-    let delete_label = format!("Delete {name}");
+    let delete_label = trf("Delete {name}", &[("name", &name)]);
     let delete_title = delete_label.clone();
     let shown = name.clone();
     // (An archived channel's picture is shown to no one: no one is in it.)
@@ -294,7 +298,7 @@ fn archived_row(store: Store, entry: ArchivedChannel, archived: Signal<Option<Ve
                     aria-expanded=move || (step.get() == Step::BringingBack).to_string(),
                     on:click=move |_| open(Step::BringingBack),
                 ) {
-                    (icon("archive-up-minimalistic", "h-4 w-4")) "Bring back"
+                    (icon("archive-up-minimalistic", "h-4 w-4")) (tr("Bring back"))
                 }
                 button(
                     r#type="button",
@@ -316,7 +320,7 @@ fn archived_row(store: Store, entry: ArchivedChannel, archived: Signal<Option<Ve
                         if archived.is_alive() {
                             archived.update(|list| list.iter_mut().for_each(|l| l.retain(|a| a.channel.id != id)));
                         }
-                        store.notice.set(Some("The channel is deleted.".into()));
+                        store.notice.set(Some(tr("The channel is deleted.").into()));
                     };
                     untrack(|| delete_confirmation(store, id, name, move || step.set(Step::Closed), done))
                 }
@@ -345,8 +349,8 @@ pub fn archived_card(store: Store) -> View {
     let entries = create_selector(move || archived.get_clone().unwrap_or_default());
     let content = view! {
         (match archived.with(|a| a.as_ref().map(Vec::is_empty)) {
-            None => view! { p(class="hint") { "Looking…" } },
-            Some(true) => view! { p(class="hint") { "No channel is archived. Archive one from its settings: it keeps everything, out of everyone's sight." } },
+            None => view! { p(class="hint") { (tr("Looking…")) } },
+            Some(true) => view! { p(class="hint") { (tr("No channel is archived. Archive one from its settings: it keeps everything, out of everyone's sight.")) } },
             Some(false) => view! {},
         })
         ul(class="divide-y divide-border") {
@@ -358,8 +362,10 @@ pub fn archived_card(store: Store) -> View {
         }
     };
     card(
-        "Archived channels",
-        "Only the heads see this. An archived channel keeps its messages, files and repository; brought back, only you are in it at first, as its lead.",
+        tr("Archived channels"),
+        tr(
+            "Only the heads see this. An archived channel keeps its messages, files and repository; brought back, only you are in it at first, as its lead.",
+        ),
         content,
     )
 }
