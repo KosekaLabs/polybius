@@ -2,6 +2,7 @@
 //! WebSocket, and the web client's build. The notes, whiteboards, voice and agents grow from here (see the project's
 //! `Blueprint.md`).
 
+mod access;
 mod address;
 mod agent_access;
 mod agent_tools;
@@ -227,6 +228,9 @@ fn api() -> Router<AppState> {
         .route("/invites", post(auth::invite))
         .route("/parties", get(parties::list))
         .route("/parties/{id}", patch(parties::edit))
+        .route("/parties/{id}/head", put(access::edit_head))
+        .route("/admins", get(access::list_admins))
+        .route("/admins/{id}", put(access::edit_admin))
         .route("/parties/{id}/profile", get(profiles::profile))
         .route("/parties/{id}/time", get(profiles::time))
         .route("/parties/{id}/devices", get(devices::list))
@@ -251,7 +255,9 @@ fn api() -> Router<AppState> {
         .route("/channels/{id}/unarchive", post(archive::unarchive_channel))
         .route("/channels/{id}/members", post(chat::invite_member))
         .route("/channels/{id}/members/{user_id}", delete(chat::remove_member))
-        .route("/channels/{id}/managers/{user_id}", put(chat::grant_manager).delete(chat::revoke_manager))
+        .route("/channels/{id}/leads/{user_id}", put(access::grant_lead).delete(access::revoke_lead))
+        // (Where the release before let someone manage a channel: its pages still ask there.)
+        .route("/channels/{id}/managers/{user_id}", put(access::grant_lead).delete(access::revoke_lead))
         .route(
             "/channels/{id}/picture",
             get(chat::picture)
@@ -383,6 +389,8 @@ pub async fn open_workspace(layout: Layout) -> Result<AppState> {
     remove_leftovers(&folders);
     let db_path = layout.database().to_string_lossy().into_owned();
     let db = Db::open(&db_path).await?;
+    // What always holds of roles and powers: a head, a lead in each channel.
+    access::settle(&db).await.context("Could not settle the workspace's roles.")?;
     // The address people open, with the port chosen (the origin checked against keeps the port the server started
     // with; a page from another port passes as the server's own host).
     let url = address::url_in(&db).await.context("Could not read the workspace's address.")?;

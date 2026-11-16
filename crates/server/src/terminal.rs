@@ -1131,7 +1131,7 @@ pub fn start(state: &AppState) {
     forward(shared(), state.clone());
 }
 
-/// Tells the admin each change of `terminals`, as `Event::TerminalsChanged` (several close together, once).
+/// Tells the admins each change of `terminals`, as `Event::TerminalsChanged` (several close together, once).
 fn forward(terminals: Arc<Terminals>, state: AppState) {
     if !terminals.enabled {
         return;
@@ -1144,8 +1144,8 @@ fn forward(terminals: Arc<Terminals>, state: AppState) {
                 Err(broadcast::error::RecvError::Closed) => break,
             }
             while changes.try_recv().is_ok() {}
-            if let Ok(Some(admin)) = crate::auth::admin(&state.db).await {
-                state.live.send(Some(vec![admin.id]), Event::TerminalsChanged);
+            if let Ok(admins) = crate::access::admins(&state.db).await {
+                state.live.send(Some(admins.iter().map(|a| a.id).collect()), Event::TerminalsChanged);
             }
         }
     });
@@ -1271,14 +1271,11 @@ async fn attach(
     upgrade.on_upgrade(move |socket| view(socket, terminal, state.db, session))
 }
 
-/// Whether the session (by its token's hash) is still open, and its person still the admin.
+/// Whether the session (by its token's hash) is still open, and its person still an admin.
 async fn still_admin(db: &Db, session: &str) -> bool {
-    let conn = db.conn().await;
-    let query = "SELECT is_admin, is_agent FROM users
-                 WHERE id = (SELECT user_id FROM sessions WHERE token_hash = ?1 AND expires_at > ?2)";
-    let Ok(mut rows) = conn.query(query, (session, now())).await else { return false };
-    match rows.next().await {
-        Ok(Some(row)) => row.get::<bool>(0).unwrap_or(false) && !row.get::<bool>(1).unwrap_or(true),
+    let condition = format!("id = (SELECT user_id FROM sessions WHERE token_hash = ?1 AND expires_at > {})", now());
+    match crate::auth::user_where(db, &condition, session).await {
+        Ok(Some((user, _))) => crate::access::powers(db, &user).await.is_ok_and(|p| p.admin),
         _ => false,
     }
 }
@@ -1739,8 +1736,9 @@ mod tests {
             .conn()
             .await
             .execute_batch(&format!(
-                "INSERT INTO users (username, display_name, password_hash, is_admin, is_agent, created_at)
-                 VALUES ('ada', 'Ada', '!', 1, 0, 0), ('bo', 'Bo', '!', 0, 0, 0), ('claude', 'Claude', '!', 0, 1, 0);
+                "INSERT INTO users (username, display_name, password_hash, role, is_agent, created_at)
+                 VALUES ('ada', 'Ada', '!', 'head', 0, 0), ('bo', 'Bo', '!', 'member', 0, 0), ('claude', 'Claude', '!', 'agent', 1, 0);
+                 INSERT INTO grants (user_id, power, granted_at) SELECT id, 'admin', 0 FROM users WHERE role = 'head';
                  INSERT INTO sessions (token_hash, user_id, created_at, expires_at)
                  VALUES ('{}', 1, 0, {far}), ('{}', 2, 0, {far}), ('{}', 3, 0, {far});",
                 crate::auth::token_hash("tok-ada"),
@@ -1755,7 +1753,7 @@ mod tests {
     #[tokio::test]
     async fn the_admin_is_told_as_terminals_open_and_end() {
         let (state, data) = workspace("told").await;
-        let admin = crate::auth::admin(&state.db).await.unwrap().unwrap().id;
+        let admin = crate::access::admins(&state.db).await.unwrap()[0].id;
         let mut heard = state.live.listen();
         let mut told = 0;
         let mut count = |heard: &mut Vec<(Option<Vec<Id>>, Event)>| {

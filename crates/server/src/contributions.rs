@@ -216,6 +216,7 @@ mod tests {
             id: 1,
             username: username.into(),
             display_name: name.into(),
+            role: if agent { polybius_protocol::Role::Agent } else { polybius_protocol::Role::Member },
             is_admin: false,
             is_agent: agent,
             avatar: None,

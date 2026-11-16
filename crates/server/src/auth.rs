@@ -15,7 +15,7 @@ use axum::{
 };
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use polybius_protocol::{Event, Id, Invite, SignIn, SignUp, User};
+use polybius_protocol::{Event, Id, Invite, Role, Session, SignIn, SignUp, User, access::Act};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -149,29 +149,41 @@ async fn open_session(db: &Db, user_id: Id, secure: bool) -> ApiResult<Cookie<'s
     Ok(session_cookie(token, secure))
 }
 
-/// The columns `user_from` reads, in order.
-pub const USER_COLUMNS: &str =
-    "id, username, display_name, is_admin, is_agent, avatar, may_deploy, github_login, github_id, bio";
+/// The columns `user_from` reads, in order (from `users`, unaliased: whether they hold admin and may update are their
+/// grants, `access.rs`).
+pub const USER_COLUMNS: &str = "id, username, display_name, role, is_agent, avatar,
+    (SELECT COUNT(*) FROM grants g WHERE g.user_id = users.id AND g.power = 'admin'),
+    (SELECT COUNT(*) FROM grants g WHERE g.user_id = users.id AND g.power = 'update'),
+    github_login, github_id, bio";
 
 /// How many columns `USER_COLUMNS` names.
-const USER_COLUMN_COUNT: usize = 10;
+const USER_COLUMN_COUNT: usize = 11;
 
-/// A user from a row that starts with `USER_COLUMNS`. The admin always may update Polybius (the right is kept in
-/// `may_deploy`, its name from when updates were called deploys).
+/// A user from a row that starts with `USER_COLUMNS`. An admin always may update Polybius; an agent is never an admin,
+/// whatever was kept.
 pub fn user_from(row: &turso::Row) -> turso::Result<User> {
-    let is_admin: bool = row.get(3)?;
-    let granted: bool = row.get(6)?;
+    let is_agent: bool = row.get(4)?;
+    let role = if is_agent {
+        Role::Agent
+    } else if row.get::<String>(3)? == Role::Head.id() {
+        Role::Head
+    } else {
+        Role::Member
+    };
+    let is_admin = !is_agent && row.get::<i64>(6)? > 0;
+    let granted = row.get::<i64>(7)? > 0;
     Ok(User {
         id: row.get(0)?,
         username: row.get(1)?,
         display_name: row.get(2)?,
+        role,
         is_admin,
-        is_agent: row.get(4)?,
+        is_agent,
         avatar: row.get(5)?,
         may_update: is_admin || granted,
-        github_login: row.get(7)?,
-        github_id: row.get(8)?,
-        bio: row.get(9)?,
+        github_login: row.get(8)?,
+        github_id: row.get(9)?,
+        bio: row.get(10)?,
     })
 }
 
@@ -232,9 +244,9 @@ where
     }
 }
 
-/// `GET /api/session`: who is signed in.
-pub async fn me(CurrentUser(user): CurrentUser) -> Json<User> {
-    Json(user)
+/// `GET /api/session`: who is signed in, and the powers they hold.
+pub async fn me(access: crate::access::Access) -> Json<Session> {
+    Json(Session { me: access.me, powers: access.standing.powers })
 }
 
 /// `POST /api/session`: signs in.
@@ -265,8 +277,9 @@ pub async fn sign_out(State(state): State<AppState>, jar: CookieJar) -> ApiResul
     Ok(jar.remove(Cookie::build(SESSION_COOKIE).path("/")))
 }
 
-/// `POST /api/users`: creates an account with an invite, and signs it in. The first account is the space's admin. An
-/// account joins no channel (the admin adds people to channels), and gets a direct conversation with the agent.
+/// `POST /api/users`: creates an account with an invite, and signs it in. The first account is the workspace's head and
+/// an admin. An account joins no channel (heads and leads add people to channels), and gets a direct conversation with
+/// the agent.
 pub async fn sign_up(
     State(state): State<AppState>,
     jar: CookieJar,
@@ -301,8 +314,8 @@ pub async fn sign_up(
 
 /// Makes the account `username` with the invite whose token hashes to `invite_hash`, and spends the invite, in one
 /// transaction (the invite and the username are checked again, under the database's lock). The first account is the
-/// workspace's admin, and the invites the server printed at its starts are then spent. No account joins a channel by
-/// itself, the first one included: the admin makes the channels and adds people to them.
+/// workspace's head and an admin, and the invites the server printed at its starts are then spent. No account joins a
+/// channel by itself, the first one included: heads make the channels and add people to them.
 async fn create_account(
     db: &Db,
     username: &str,
@@ -330,16 +343,22 @@ async fn create_account(
 
     conn.execute("BEGIN", ()).await?;
     let created_user = async {
+        let role = if first { Role::Head } else { Role::Member };
         conn.execute(
-            "INSERT INTO users (username, display_name, password_hash, is_admin, created_at)
+            "INSERT INTO users (username, display_name, password_hash, role, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            (username, display_name, password_hash, first, created),
+            (username, display_name, password_hash, role.id(), created),
         )
         .await?;
         let id = conn.last_insert_rowid();
         conn.execute("UPDATE invites SET used_by = ?1 WHERE token_hash = ?2", (id, invite_hash)).await?;
         if first {
-            // The admin exists: the invites the server printed at its starts are spent.
+            conn.execute(
+                "INSERT INTO grants (user_id, power, granted_by, granted_at) VALUES (?1, 'admin', NULL, ?2)",
+                (id, created),
+            )
+            .await?;
+            // The first head exists: the invites the server printed at its starts are spent.
             conn.execute("DELETE FROM invites WHERE created_by IS NULL AND used_by IS NULL", ()).await?;
         }
         Ok::<_, turso::Error>(id)
@@ -359,6 +378,7 @@ async fn create_account(
         id,
         username: username.to_owned(),
         display_name: display_name.to_owned(),
+        role: if first { Role::Head } else { Role::Member },
         is_admin: first,
         is_agent: false,
         avatar: None,
@@ -410,11 +430,9 @@ pub async fn create_invite(db: &Db, created_by: Option<Id>) -> ApiResult<Invite>
     Ok(Invite { token, expires_at })
 }
 
-/// `POST /api/invites`: an admin invites someone.
+/// `POST /api/invites`: a head invites someone.
 pub async fn invite(State(state): State<AppState>, CurrentUser(user): CurrentUser) -> ApiResult<Json<Invite>> {
-    if !user.is_admin {
-        return Err(ApiError::Forbidden("Only the admin can invite people.".into()));
-    }
+    crate::access::require(&polybius_protocol::access::Standing::of(&user), Act::Invite)?;
     Ok(Json(create_invite(&state.db, Some(user.id)).await?))
 }
 
@@ -423,62 +441,6 @@ pub async fn is_empty(db: &Db) -> ApiResult<bool> {
     let conn = db.conn().await;
     let mut rows = conn.query("SELECT COUNT(*) FROM users WHERE is_agent = 0", ()).await?;
     Ok(rows.next().await?.map(|r| r.get::<i64>(0)).transpose()?.unwrap_or(0) == 0)
-}
-
-/// The workspace's admin, if it has one yet. There is only ever one (the database holds to it).
-pub async fn admin(db: &Db) -> ApiResult<Option<User>> {
-    Ok(user_where(db, "is_admin = ?1 AND is_agent = 0", 1).await?.map(|(user, _)| user))
-}
-
-/// A party's role: everyone in the workspace, person or agent, is a party, and is the admin (exactly one), an agent, or
-/// a member.
-pub fn role(user: &User) -> &'static str {
-    if user.is_agent {
-        "agent"
-    } else if user.is_admin {
-        "admin"
-    } else {
-        "member"
-    }
-}
-
-/// Makes the person `username` the workspace's admin in place of the one before, in one transaction, so there is
-/// always strictly one. Answers the admin before (if any) and the new one.
-pub async fn transfer_admin(db: &Db, username: &str) -> ApiResult<(Option<User>, User)> {
-    let username = username.trim().trim_start_matches('@');
-    let Some((to, _)) = user_where(db, "username = ?1 AND is_agent = 0", username).await? else {
-        return Err(ApiError::NotFound(format!("No one in the workspace is called @{username}.")));
-    };
-    let before = admin(db).await?;
-    if to.is_admin {
-        return Err(ApiError::BadRequest(format!("@{username} is the admin already.")));
-    }
-    {
-        let conn = db.conn().await;
-        conn.execute("BEGIN", ()).await?;
-        let moved = async {
-            conn.execute("UPDATE users SET is_admin = 0 WHERE is_admin = 1", ()).await?;
-            conn.execute("UPDATE users SET is_admin = 1 WHERE id = ?1 AND is_agent = 0", [to.id]).await
-        }
-        .await;
-        match moved {
-            Ok(1) => conn.execute("COMMIT", ()).await?,
-            Ok(_) => {
-                let _ = conn.execute("ROLLBACK", ()).await;
-                return Err(ApiError::NotFound(format!("@{username} left the workspace.")));
-            }
-            Err(e) => {
-                let _ = conn.execute("ROLLBACK", ()).await;
-                return Err(e.into());
-            }
-        };
-    }
-    let before = match before {
-        Some(before) => user_by_id(db, before.id).await?,
-        None => None,
-    };
-    let to = user_by_id(db, to.id).await?.ok_or(ApiError::Internal)?;
-    Ok((before, to))
 }
 
 #[cfg(test)]
@@ -504,50 +466,6 @@ mod tests {
             .await
     }
 
-    #[tokio::test]
-    async fn there_is_only_ever_one_admin() {
-        let (db, folder) = database("one-admin").await;
-        add(&db, "ada", true, false).await.unwrap();
-        add(&db, "bo", false, false).await.unwrap();
-        add(&db, "claude", false, true).await.unwrap();
-        // A second admin, a person or an agent, is refused by the database itself.
-        assert!(add(&db, "cy", true, false).await.is_err());
-        assert!(add(&db, "bot", true, true).await.is_err());
-        assert!(db.conn().await.execute("UPDATE users SET is_admin = 1 WHERE username = 'bo'", ()).await.is_err());
-        assert_eq!(admin(&db).await.unwrap().map(|u| u.username), Some("ada".into()));
-
-        // The role moves whole, in one go.
-        let (before, now) = transfer_admin(&db, "@bo").await.unwrap();
-        assert_eq!(before.map(|u| (u.username, u.is_admin)), Some(("ada".into(), false)));
-        assert_eq!((now.username.as_str(), now.is_admin), ("bo", true));
-        let admins: Vec<String> =
-            all_users(&db).await.unwrap().into_iter().filter(|u| u.is_admin).map(|u| u.username).collect();
-        assert_eq!(admins, ["bo"]);
-        // Never to an agent, to no one, or to the admin already.
-        assert!(matches!(transfer_admin(&db, "claude").await, Err(ApiError::NotFound(_))));
-        assert!(matches!(transfer_admin(&db, "nobody").await, Err(ApiError::NotFound(_))));
-        assert!(matches!(transfer_admin(&db, "bo").await, Err(ApiError::BadRequest(_))));
-        assert_eq!(admin(&db).await.unwrap().map(|u| u.username), Some("bo".into()));
-
-        drop(db);
-        std::fs::remove_dir_all(&folder).unwrap();
-
-        // A workspace from before with two admins, and an agent marked so, keeps the first of them.
-        let (_, folder) = database("one-admin-before").await;
-        let path = folder.join("older.db").to_string_lossy().into_owned();
-        let db = Db::open_before(&path, 14).await.unwrap();
-        for (username, agent) in [("ada", false), ("claude", true), ("bo", false)] {
-            add(&db, username, true, agent).await.unwrap();
-        }
-        drop(db);
-        let db = Db::open(&path).await.unwrap();
-        let admins: Vec<String> =
-            all_users(&db).await.unwrap().into_iter().filter(|u| u.is_admin).map(|u| u.username).collect();
-        assert_eq!(admins, ["ada"]);
-        drop(db);
-        std::fs::remove_dir_all(&folder).unwrap();
-    }
-
     /// What a query counting rows answers.
     async fn count(db: &Db, sql: &str) -> i64 {
         let conn = db.conn().await;
@@ -561,7 +479,8 @@ mod tests {
         // The first account is the admin's, with no channel made for it; the other invite the server printed is spent.
         let printed = [create_invite(&db, None).await.unwrap(), create_invite(&db, None).await.unwrap()];
         let ada = create_account(&db, "ada", "Ada", "!", &token_hash(&printed[0].token)).await.unwrap();
-        assert!(ada.is_admin && ada.may_update);
+        assert!(ada.role == Role::Head && ada.is_admin && ada.may_update);
+        assert_eq!(user_by_id(&db, ada.id).await.unwrap().as_ref(), Some(&ada));
         assert_eq!(count(&db, "SELECT COUNT(*) FROM channels").await, 0);
         assert_eq!(count(&db, "SELECT COUNT(*) FROM members").await, 0);
         let spent = create_account(&db, "bob", "Bob", "!", &token_hash(&printed[1].token)).await;
@@ -579,7 +498,8 @@ mod tests {
             .unwrap();
         let invite = create_invite(&db, Some(ada.id)).await.unwrap();
         let bo = create_account(&db, "bo", "Bo", "!", &token_hash(&invite.token)).await.unwrap();
-        assert!(!bo.is_admin && !bo.may_update);
+        assert!(bo.role == Role::Member && !bo.is_admin && !bo.may_update);
+        assert_eq!(user_by_id(&db, bo.id).await.unwrap().as_ref(), Some(&bo));
         assert_eq!(count(&db, &format!("SELECT COUNT(*) FROM members WHERE user_id = {}", bo.id)).await, 0);
         assert_eq!(count(&db, "SELECT COUNT(*) FROM members").await, 1);
         // An invite makes one account, and a username is one person's.

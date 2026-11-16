@@ -292,7 +292,7 @@ fn managers_section(store: Store, id: Id) -> View {
                 Keyed(
                     list=people,
                     view=move |user| {
-                        let on = create_selector(move || store.channel(id).is_some_and(|c| c.managers.contains(&user)));
+                        let on = create_selector(move || store.channel(id).is_some_and(|c| c.leads.contains(&user)));
                         let name = store.user(user).map(|u| u.display_name).unwrap_or_default();
                         let label = format!("{name} manages the channel");
                         let switch = crate::ui::switch(move || on.get(), move |manages| set_manager(store, id, user, manages), label);
@@ -371,7 +371,7 @@ fn channel_settings(store: Store, id: Id) -> View {
         saved.with(|s| s.as_ref().is_some_and(|(n, t, _)| name.with(|x| x != n) || topic.with(|x| x != t))) || icon_changed()
     };
     let members = create_selector(move || store.channel(id).map(|c| c.members).unwrap_or_default());
-    let managers = create_selector(move || store.channel(id).map(|c| c.managers).unwrap_or_default());
+    let managers = create_selector(move || store.channel(id).map(|c| c.leads).unwrap_or_default());
     let me = store.me_id();
     let is_admin = store.is_admin();
     // Whoever manages it changes it, and who is in it; its creator may remove people too.

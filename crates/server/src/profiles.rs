@@ -245,7 +245,7 @@ mod tests {
                 name: format!("c{id}"),
                 remote: None,
             }),
-            managers: Vec::new(),
+            leads: Vec::new(),
             picture: None,
             archived_at: None,
         }
@@ -344,6 +344,7 @@ mod tests {
             id,
             username: String::new(),
             display_name: String::new(),
+            role: if is_admin { polybius_protocol::Role::Head } else { polybius_protocol::Role::Member },
             is_admin,
             is_agent: false,
             avatar: None,

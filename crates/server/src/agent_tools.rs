@@ -35,11 +35,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use polybius_protocol::{Activity, AttachmentKind, Channel, ChannelKind, Id, Message, NewMessage, PlaceActivity, User};
+use polybius_protocol::{Activity, AttachmentKind, Channel, ChannelKind, Id, Message, NewMessage, PlaceActivity, User, access};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-use crate::{AppState, auth::role, db::now, jobs::Place};
+use crate::{AppState, db::now, jobs::Place};
 
 mod drafting;
 mod terminal_read;
@@ -352,9 +352,14 @@ fn failed(e: crate::error::ApiError) -> String {
     format!("Polybius could not do it ({e}).")
 }
 
-/// A party as the tools show it.
+/// A party as the tools show it, with their role in the workspace (`head`, `member` or `agent`).
 fn party(user: &User) -> Value {
-    json!({ "name": user.display_name, "username": user.username, "role": role(user) })
+    json!({ "name": user.display_name, "username": user.username, "role": access::workspace_role(user).id() })
+}
+
+/// A member of a channel as the tools show them, with their role in it (`lead` first, then as in the workspace).
+fn member(user: &User, channel: &Channel) -> Value {
+    json!({ "name": user.display_name, "username": user.username, "role": access::role_in(user, Some(channel)).id() })
 }
 
 /// Whether a channel has a repository the agent works in.
@@ -389,7 +394,7 @@ async fn parties(state: &AppState, caller: &Caller) -> Result<Value, String> {
             let mut shown = party(user);
             shown["channels"] = Value::Array(theirs);
             shown["may_update"] = Value::Bool(crate::updates::may_update(user));
-            if role(user) == "admin" {
+            if crate::access::reaches_every_channel(user) {
                 shown["may_change_every_channel"] = Value::Bool(true);
             }
             shown
@@ -406,7 +411,7 @@ async fn channels(state: &AppState, caller: &Caller) -> Result<Value, String> {
     let mut listed: Vec<Value> = channels
         .iter()
         .map(|c| {
-            let members: Vec<Value> = users.iter().filter(|u| c.members.contains(&u.id)).map(party).collect();
+            let members: Vec<Value> = users.iter().filter(|u| c.members.contains(&u.id)).map(|u| member(u, c)).collect();
             json!({
                 "id": c.id,
                 "name": format!("#{}", c.name),
@@ -795,7 +800,7 @@ fn message(m: &Message, users: &[User], inbox: Option<&crate::inbox::Inbox>) -> 
         "id": m.id,
         "author": author.map_or("Someone", |u| u.display_name.as_str()),
         "username": author.map(|u| u.username.as_str()),
-        "role": author.map(role),
+        "role": author.map(|a| access::workspace_role(a).id()),
         "time": time(m.created_at, false),
         "text": polybius_protocol::marks::replace(&m.body, |id| {
             m.attachments.iter().find(|a| a.id == id).map(|a| format!("[attached: {}]", crate::inbox::given(inbox, a)))
@@ -1056,9 +1061,10 @@ pub(crate) mod tests {
             .conn()
             .await
             .execute_batch(
-                "INSERT INTO users (username, display_name, password_hash, is_admin, is_agent, created_at)
-                 VALUES ('ada', 'Ada', '!', 1, 0, 0), ('bo', 'Bo', '!', 0, 0, 0), ('cy', 'Cy', '!', 0, 0, 0),
-                        ('claude', 'Claude', '!', 0, 1, 0);
+                "INSERT INTO users (username, display_name, password_hash, role, is_agent, created_at)
+                 VALUES ('ada', 'Ada', '!', 'head', 0, 0), ('bo', 'Bo', '!', 'member', 0, 0), ('cy', 'Cy', '!', 'member', 0, 0),
+                        ('claude', 'Claude', '!', 'agent', 1, 0);
+                 INSERT INTO grants (user_id, power, granted_at) SELECT id, 'admin', 0 FROM users WHERE role = 'head';
                  INSERT INTO channels (kind, name, created_by, created_at)
                  VALUES ('channel', 'general', 1, 0), ('channel', 'design', 3, 0), ('channel', 'team', 2, 0),
                         ('direct', '', 2, 0);
@@ -1151,12 +1157,12 @@ pub(crate) mod tests {
         // Not let: not even for the admin.
         let refused = update(&ada).await;
         assert!(refused.starts_with("You may not update Polybius"), "{refused}");
-        crate::updates::grant(&state, users[3].id, true).await.unwrap();
+        crate::updates::grant(&state, users[3].id, true, None).await.unwrap();
         // Let, for someone who may not: no.
         let refused = update(&bo).await;
         assert!(refused.starts_with("Bo may not update Polybius"), "{refused}");
         // For the admin, and for Bo once let: it starts (and stops here at the source, which is not there).
-        crate::updates::grant(&state, users[1].id, true).await.unwrap();
+        crate::updates::grant(&state, users[1].id, true, None).await.unwrap();
         for who in [&ada, &bo] {
             let started = update(who).await;
             assert!(started.starts_with(stops_at_the_source), "{started}");
@@ -1179,7 +1185,7 @@ pub(crate) mod tests {
         crate::resident::close(place).await;
         let _ = std::fs::remove_dir_all(folder("update"));
         // Taken back from the agent: no more, for anyone.
-        crate::updates::grant(&state, users[3].id, false).await.unwrap();
+        crate::updates::grant(&state, users[3].id, false, None).await.unwrap();
         assert!(update(&ada).await.starts_with("You may not update Polybius"));
         assert!(told(&users[0], None).contains("`update` updates Polybius"));
         drop(state);
@@ -1220,7 +1226,7 @@ pub(crate) mod tests {
         let got = call(&state, &caller(&users, 1), &calls, "parties", &json!({})).await.unwrap();
         let parties = got["parties"].as_array().unwrap();
         let roles: Vec<&str> = parties.iter().map(|p| p["role"].as_str().unwrap()).collect();
-        assert_eq!(roles, ["admin", "member", "member", "agent"]);
+        assert_eq!(roles, ["head", "member", "member", "agent"]);
         assert_eq!(parties[0]["may_change_every_channel"], true);
         assert!(parties[1].get("may_change_every_channel").is_none());
         let bo: Vec<&str> = parties[1]["channels"].as_array().unwrap().iter().map(|c| c["channel"].as_str().unwrap()).collect();

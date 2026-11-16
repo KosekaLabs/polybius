@@ -31,7 +31,7 @@ pub const AGENT_SETTINGS: &str = "agent-settings";
 
 /// The parties listed under `role`, in the order they joined. Never the admin, who is in neither list.
 pub(crate) fn listed(users: &[User], role: Role) -> Vec<Id> {
-    users.iter().filter(|u| !u.is_admin && u.role() == role).map(|u| u.id).collect()
+    users.iter().filter(|u| !u.is_admin && polybius_protocol::access::workspace_role(u) == role).map(|u| u.id).collect()
 }
 
 /// How many channels a party is in, in words.
@@ -636,6 +636,13 @@ mod tests {
             id,
             username: format!("p{id}"),
             display_name: format!("P{id}"),
+            role: if is_admin {
+                Role::Head
+            } else if is_agent {
+                Role::Agent
+            } else {
+                Role::Member
+            },
             is_admin,
             is_agent,
             avatar: None,
@@ -651,7 +658,7 @@ mod tests {
         let users = [party(1, true, false), party(2, false, false), party(3, false, true), party(4, false, false)];
         assert_eq!(listed(&users, Role::Member), [2, 4]);
         assert_eq!(listed(&users, Role::Agent), [3]);
-        assert!(listed(&users, Role::Admin).is_empty());
+        assert!(listed(&users, Role::Head).is_empty());
         assert!(listed(&[party(1, true, false)], Role::Member).is_empty());
     }
 

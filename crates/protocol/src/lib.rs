@@ -2,8 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod access;
 pub mod marks;
 pub mod monitor;
+
+pub use access::{Powers, Role};
 
 /// What `GET /api/health` answers: the server is up, and which build it runs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,7 +109,13 @@ pub struct User {
     pub username: String,
     /// The name shown beside messages.
     pub display_name: String,
-    /// Admins invite people.
+    /// Their role in the workspace: a head, a member or an agent (`access::workspace_role` reads it). A channel's
+    /// leads are the channel's to say (`Channel::leads`).
+    #[serde(default)]
+    pub role: Role,
+    /// (Deprecated: whether they are an admin, for the pages of the release before roles. Powers are now told to each
+    /// person alone, `Workspace::powers`.)
+    #[serde(default)]
     pub is_admin: bool,
     /// An agent (Claude), not a person: it answers when mentioned, and in direct messages.
     #[serde(default)]
@@ -114,7 +123,7 @@ pub struct User {
     /// The version of their profile picture (shown from `GET /api/users/{id}/avatar?v={version}`), or none.
     #[serde(default)]
     pub avatar: Option<i64>,
-    /// Whether they may update Polybius (and roll it back): the admin always, anyone else once the admin lets them.
+    /// Whether they may update Polybius (and roll it back): an admin always, anyone else once an admin lets them.
     #[serde(default, alias = "may_deploy")]
     pub may_update: bool,
     /// The GitHub account they linked, by its login, if they did: their commits, and those made at their request,
@@ -129,37 +138,13 @@ pub struct User {
     pub bio: String,
 }
 
-impl User {
-    /// Their role in the workspace.
-    pub fn role(&self) -> Role {
-        if self.is_agent {
-            Role::Agent
-        } else if self.is_admin {
-            Role::Admin
-        } else {
-            Role::Member
-        }
-    }
-}
-
-/// What a party (a person or an agent in the workspace) is: its one admin, an agent, or a member.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Role {
-    Admin,
-    Agent,
-    Member,
-}
-
-impl Role {
-    /// The word shown beside a party's name.
-    pub fn label(self) -> &'static str {
-        match self {
-            Role::Admin => "admin",
-            Role::Agent => "agent",
-            Role::Member => "member",
-        }
-    }
+/// What `GET /api/session` answers: who is signed in, and the powers they hold.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Session {
+    #[serde(flatten)]
+    pub me: User,
+    #[serde(default)]
+    pub powers: Powers,
 }
 
 /// Whether a party is here, by one rule for people and agents alike. A party is connected while a Polybius page of theirs
@@ -724,9 +709,10 @@ pub struct Channel {
     /// Its repository (code beside the conversation), if a member added one.
     #[serde(default)]
     pub repository: Option<Repository>,
-    /// The members the admin lets manage it (the admin always may).
-    #[serde(default)]
-    pub managers: Vec<Id>,
+    /// Its leads, who run it (its name, icon, topic and picture, who is in it, who leads it with them, archiving it,
+    /// what is written in it): always one at least, each in it. The workspace's heads may do all of that too.
+    #[serde(default, alias = "managers")]
+    pub leads: Vec<Id>,
     /// The version of its picture (shown from `GET /api/channels/{id}/picture?v={version}`), if one was uploaded: it
     /// shows in place of its icon.
     #[serde(default)]
@@ -743,12 +729,10 @@ impl Channel {
         if self.display_name.is_empty() { &self.name } else { &self.display_name }
     }
 
-    /// Whether `user` manages it (its display name, icon and topic, who is in it): the admin, and the members of it the
-    /// admin lets. Never an agent, and a direct conversation has nothing to manage.
+    /// Whether `user` runs it (its display name, icon and topic, who is in it): one of its leads, or a head
+    /// (`access::may`). Never an agent, and a direct conversation has nothing to run.
     pub fn manageable_by(&self, user: &User) -> bool {
-        self.kind == ChannelKind::Channel
-            && !user.is_agent
-            && (user.is_admin || (self.members.contains(&user.id) && self.managers.contains(&user.id)))
+        self.kind == ChannelKind::Channel && access::may(&access::Standing::of(user), access::Act::EditChannel, Some(self))
     }
 }
 
@@ -1109,9 +1093,17 @@ pub struct Workspace {
     /// Whether the person has a terminal on the server: the admin, when the server has them on (`POLYBIUS_TERMINAL=1`).
     #[serde(default)]
     pub terminal: bool,
-    /// The parties the admin lets watch the server's resources (the admin always may, and is not listed).
+    /// The parties granted to watch the server's resources (the admins always may, and are not listed).
     #[serde(default)]
     pub monitors: Vec<Id>,
+    /// Those grants, each with who made it (an admin, or a head passing it on), so those who grant it see which they
+    /// may take back.
+    #[serde(default)]
+    pub monitor_grants: Vec<MonitorHolder>,
+    /// The powers the person holds over the server (none of them a role): admin, may update, may watch the server, may
+    /// let others watch it.
+    #[serde(default)]
+    pub powers: Powers,
     /// Every party's status, as it is now.
     #[serde(default)]
     pub statuses: Vec<PartyStatus>,
@@ -1135,6 +1127,28 @@ pub struct Workspace {
     /// Where the person stands in each of their conversations: what is unread for them.
     #[serde(default)]
     pub read_states: Vec<ReadState>,
+}
+
+/// A grant to watch the server's resources: to whom, and who made it (none when it is older than the record of who did).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorHolder {
+    pub user_id: Id,
+    #[serde(default)]
+    pub granted_by: Option<Id>,
+}
+
+/// What `PUT /api/admins/{user_id}` takes (an admin): whether that person is an admin, and the password of the one
+/// deciding, typed again.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AdminGrant {
+    pub admin: bool,
+    pub password: String,
+}
+
+/// What `PUT /api/parties/{user_id}/head` takes (a head): whether that person is a head of the workspace.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct HeadGrant {
+    pub head: bool,
 }
 
 /// What `GET /api/version` answers: the commit the server was built from, `dev` when an update did not build it.
@@ -1232,8 +1246,13 @@ pub enum Event {
     },
     /// The channels' order changed, or a channel joined it (sent to each person with their own channels in it).
     ChannelOrder(ChannelOrder),
-    /// The admin let someone watch the server's resources, or no longer: those who may now (the admin always may).
-    MonitorGrants(Vec<Id>),
+    /// Someone was let watch the server's resources, or no longer: the grants now (the admins always may).
+    MonitorHolders(Vec<MonitorHolder>),
+    /// The powers of the one told changed (sent to them alone): they were made an admin, or let update or watch the
+    /// server, or no longer.
+    PowersChanged(Powers),
+    /// Someone was made an admin, or no longer: the admins now (sent to the admins, and to whoever is no longer one).
+    AdminsChanged(Vec<Id>),
     /// A person's devices changed: one was added, renamed, given another kind or forgotten, opened or closed, or shows
     /// another theme (sent to everyone, who read the list again if they show it).
     DevicesChanged {

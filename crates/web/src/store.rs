@@ -986,7 +986,8 @@ impl Store {
             Event::ArchivedChanged => self.archived_version.update(|v| *v += 1),
             Event::TerminalsChanged => self.terminals_version.update(|v| *v = v.wrapping_add(1)),
             Event::UpdateAvailable { available } => self.update_available.set(available),
-            Event::MonitorGrants(ids) => self.monitors.set(ids),
+            Event::MonitorHolders(holders) => self.monitors.set(holders.iter().map(|h| h.user_id).collect()),
+            Event::PowersChanged(_) | Event::AdminsChanged(_) => {}
             Event::ChannelOrder(ChannelOrder { order }) => {
                 // While the admin's own changes are on their way, the server's word waits for the last of them (an
                 // order from before them would show a moment, then go).
@@ -1092,7 +1093,7 @@ mod tests {
             has_folder: false,
             created_by: 1,
             repository: None,
-            managers: Vec::new(),
+            leads: Vec::new(),
             picture: None,
             archived_at: None,
         }

@@ -953,7 +953,7 @@ fn conversation_header(store: Store) -> View {
                         let party = other.filter(|u| *u != store.me_id()).and_then(|u| store.user(u));
                         let profile_of = party.as_ref().map(|u| u.id);
                         let tag = match &party {
-                            Some(u) => crate::parties::role_tag(u.role()),
+                            Some(u) => crate::parties::role_tag(polybius_protocol::access::workspace_role(u)),
                             None => view! {},
                         };
                         let subtitle = match (kind, party) {

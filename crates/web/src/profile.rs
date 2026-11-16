@@ -562,7 +562,7 @@ fn header(store: Store, id: Id) -> View {
                     view! { p(class="whitespace-pre-line break-words text-sm") { (bio) } }
                 };
                 let picture = face(store, id, "h-16 w-16 text-xl");
-                let tag = role_tag(user.role());
+                let tag = role_tag(polybius_protocol::access::workspace_role(&user));
                 let (name, handle) = (user.display_name, format!("@{}", user.username));
                 view! {
                     div(class="flex items-center gap-2") {

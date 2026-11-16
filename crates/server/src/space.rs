@@ -210,8 +210,8 @@ mod tests {
         {
             let conn = db.conn().await;
             conn.execute(
-                "INSERT INTO users (username, display_name, password_hash, is_admin, is_agent, created_at)
-                 VALUES ('ada', 'Ada', '!', 1, 0, 0)",
+                "INSERT INTO users (username, display_name, password_hash, role, is_agent, created_at)
+                 VALUES ('ada', 'Ada', '!', 'head', 0, 0)",
                 (),
             )
             .await

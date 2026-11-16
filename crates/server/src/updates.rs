@@ -877,9 +877,9 @@ pub async fn described(state: &AppState) -> ApiResult<String> {
     let granted: Vec<String> =
         users.iter().filter(|u| u.may_update && !u.is_admin).map(|u| format!("@{}", u.username)).collect();
     lines.push(if granted.is_empty() {
-        "Only the admin updates (`polybius update allow USERNAME` lets someone).".to_owned()
+        "Only the admins update (`polybius update allow USERNAME` lets someone).".to_owned()
     } else {
-        format!("The admin updates, and so may {}.", granted.join(", "))
+        format!("The admins update, and so may {}.", granted.join(", "))
     });
     lines.push(format!("The log: {}", state.layout.update_log().display()));
     Ok(lines.join("\n"))
@@ -898,20 +898,20 @@ fn updaters_only(me: &User) -> ApiResult<()> {
     }
 }
 
-/// Lets a party (a member or an agent) update Polybius, or no longer: the admin's to decide, and the admin always may.
-/// Answers the party as it is now, and tells everyone.
-pub async fn grant(state: &AppState, user_id: Id, on: bool) -> ApiResult<User> {
+/// Lets a party (a member or an agent) update Polybius, or no longer, as the admin `by` decides (none: the server's
+/// command line); an admin always may. Answers the party as it is now, and tells everyone.
+pub async fn grant(state: &AppState, user_id: Id, on: bool, by: Option<Id>) -> ApiResult<User> {
     let user = crate::auth::user_by_id(&state.db, user_id)
         .await?
         .ok_or_else(|| ApiError::NotFound("There is no such party.".into()))?;
-    if user.is_admin {
-        return Err(ApiError::BadRequest("The admin always may update.".into()));
+    if crate::access::powers(&state.db, &user).await?.admin {
+        return Err(ApiError::BadRequest("An admin always may update.".into()));
     }
-    // (Kept where the right was first kept, when updates were called deploys.)
-    state.db.conn().await.execute("UPDATE users SET may_deploy = ?1 WHERE id = ?2", (on, user_id)).await?;
+    crate::access::set_grant(&state.db, user_id, crate::access::UPDATE, on, by).await?;
     let user = crate::auth::user_by_id(&state.db, user_id).await?.ok_or(ApiError::Internal)?;
     tracing::info!("@{} {} update Polybius", user.username, if on { "may now" } else { "may no longer" });
     state.live.send_all(Event::UserUpdated(user.clone()));
+    crate::access::tell_powers(state).await;
     if on && last().is_some_and(|c| c.something()) {
         state.live.send(Some(vec![user.id]), Event::UpdateAvailable { available: true });
     }
@@ -928,7 +928,7 @@ pub async fn set_grant(
     if !me.is_admin {
         return Err(ApiError::Forbidden("Only the admin decides who may update Polybius.".into()));
     }
-    to_completion(async move { Ok(Json(grant(&state, id, form.may_update).await?)) }).await
+    to_completion(async move { Ok(Json(grant(&state, id, form.may_update, Some(me.id)).await?)) }).await
 }
 
 /// `GET /api/updates`: the updates (those who may update); a check starts when the last one is not recent, or checked
@@ -1268,10 +1268,10 @@ mod tests {
         assert!(matches!(refused, Err(ApiError::Forbidden(_))));
         assert!(!as_now(&state, cy).await.0.may_update);
         // The agent too; the admin always may; no one else.
-        grant(&state, claude.id, true).await.unwrap();
+        grant(&state, claude.id, true, None).await.unwrap();
         assert!(as_now(&state, claude).await.0.may_update);
-        assert!(matches!(grant(&state, ada.id, false).await, Err(ApiError::BadRequest(_))));
-        assert!(matches!(grant(&state, 99, true).await, Err(ApiError::NotFound(_))));
+        assert!(matches!(grant(&state, ada.id, false, None).await, Err(ApiError::BadRequest(_))));
+        assert!(matches!(grant(&state, 99, true, None).await, Err(ApiError::NotFound(_))));
         // Taken back.
         let Json(taken) =
             set_grant(State(state.clone()), as_now(&state, ada).await, UrlPath(bo.id), form(false)).await.unwrap();
@@ -1288,7 +1288,7 @@ mod tests {
         let (ada, bo, cy) = (&users[0], &users[1], &users[2]);
         // A source that is not there: an update stops at it.
         set(&state, Some(&data.join("nowhere.git").to_string_lossy()), None).await;
-        grant(&state, bo.id, true).await.unwrap();
+        grant(&state, bo.id, true, None).await.unwrap();
         let forbidden = |r: &ApiResult<Json<Updates>>| matches!(r, Err(ApiError::Forbidden(_)));
         let edit_as = |who: &User, form: EditUpdates| {
             let state = state.clone();
@@ -1331,10 +1331,10 @@ mod tests {
         assert!(forbidden(&rollback(State(state.clone()), as_now(&state, cy).await).await));
         assert!(forbidden(&edit_as(cy, EditUpdates { follows: Some("v1".into()), ..EditUpdates::default() }).await));
         // Who may update is said in the updates' words.
-        assert!(described(&state).await.unwrap().contains("The admin updates, and so may @bo."));
-        grant(&state, bo.id, false).await.unwrap();
+        assert!(described(&state).await.unwrap().contains("The admins update, and so may @bo."));
+        grant(&state, bo.id, false, None).await.unwrap();
         assert!(forbidden(&update_now(State(state.clone()), as_now(&state, bo).await).await));
-        assert!(described(&state).await.unwrap().contains("Only the admin updates"));
+        assert!(described(&state).await.unwrap().contains("Only the admins update"));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
