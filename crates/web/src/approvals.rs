@@ -7,7 +7,12 @@ use polybius_protocol::{Decide, HeldCommits, Id, PermissionRequest, TerminalRead
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::{api, store::Store, ui::icon};
+use crate::{
+    api,
+    i18n::{Language, plural, pluralf, tr, trf},
+    store::Store,
+    ui::icon,
+};
 
 /// A request's card (it looks like a pull request's): what the agent wants to do, Approve and Deny for whoever may
 /// decide (anyone in the conversation or a head, or the heads only, as the heads chose; a proposal or held commits, the
@@ -45,20 +50,20 @@ pub fn card(store: Store, request: PermissionRequest, author: Id) -> View {
         });
     };
     let (class, state_icon, state) = match request.state.as_str() {
-        "allowed" => ("pull-state merged", "check-circle", "Approved"),
-        "denied" => ("pull-state closed", "close-circle", "Denied"),
-        "expired" => ("pull-state closed", "clock-circle", "Expired"),
-        "outdated" => ("pull-state closed", "clock-circle", "Outdated"),
-        _ => ("pull-state open", "shield-keyhole-minimalistic", "Waiting"),
+        "allowed" => ("pull-state merged", "check-circle", tr("Approved")),
+        "denied" => ("pull-state closed", "close-circle", tr("Denied")),
+        "expired" => ("pull-state closed", "clock-circle", tr("Expired")),
+        "outdated" => ("pull-state closed", "clock-circle", tr("Outdated")),
+        _ => ("pull-state open", "shield-keyhole-minimalistic", tr("Waiting")),
     };
     let buttons = if may_decide {
         view! {
             div(class="flex flex-wrap gap-1/2") {
                 button(r#type="button", class="btn btn-small btn-primary", disabled=move || busy.get(), on:click=move |_| decide(true)) {
-                    (icon("check-circle", "h-4 w-4")) "Approve"
+                    (icon("check-circle", "h-4 w-4")) (tr("Approve"))
                 }
                 button(r#type="button", class="btn btn-small btn-glass", disabled=move || busy.get(), on:click=move |_| decide(false)) {
-                    (icon("close-circle", "h-4 w-4")) "Deny"
+                    (icon("close-circle", "h-4 w-4")) (tr("Deny"))
                 }
             }
         }
@@ -73,16 +78,17 @@ pub fn card(store: Store, request: PermissionRequest, author: Id) -> View {
         return held_card(store, &request, held, author, state_tag, buttons);
     }
     let file = &request.tool;
-    let said = match (request.state.as_str(), request.decided_by.as_deref()) {
-        ("allowed", by) if proposal => format!("Approved by {}: {file} is updated.", by.unwrap_or("someone")),
-        ("denied", by) if proposal => format!("Denied by {}: {file} stays as it was.", by.unwrap_or("someone")),
-        ("expired", _) if proposal => format!("Nobody answered in time: {file} stays as it was."),
-        ("outdated", _) => format!("{file} changed since this was proposed, so nothing was written."),
-        ("allowed", by) => format!("Approved by {}.", by.unwrap_or("someone")),
-        ("denied", by) => format!("Denied by {}.", by.unwrap_or("someone")),
-        ("expired", _) => "Nobody answered in time, so it was not allowed.".to_owned(),
-        _ if heads_only => "Only a head can approve or deny this.".to_owned(),
-        _ => "Anyone in this conversation, or a head, can approve or deny this.".to_owned(),
+    let by = request.decided_by.as_deref().unwrap_or(tr("someone"));
+    let said = match request.state.as_str() {
+        "allowed" if proposal => trf("Approved by {name}: {file} is updated.", &[("name", &by), ("file", file)]),
+        "denied" if proposal => trf("Denied by {name}: {file} stays as it was.", &[("name", &by), ("file", file)]),
+        "expired" if proposal => trf("Nobody answered in time: {file} stays as it was.", &[("file", file)]),
+        "outdated" => trf("{file} changed since this was proposed, so nothing was written.", &[("file", file)]),
+        "allowed" => trf("Approved by {name}.", &[("name", &by)]),
+        "denied" => trf("Denied by {name}.", &[("name", &by)]),
+        "expired" => tr("Nobody answered in time, so it was not allowed.").to_owned(),
+        _ if heads_only => tr("Only a head can approve or deny this.").to_owned(),
+        _ => tr("Anyone in this conversation, or a head, can approve or deny this.").to_owned(),
     };
     // A plan reads as the text it is; a proposal, as its diff; anything else, exactly as it would run.
     let what = if request.summary.is_empty() {
@@ -115,13 +121,17 @@ pub fn card(store: Store, request: PermissionRequest, author: Id) -> View {
     }
 }
 
-/// A number as a sentence writes it: `2,000`.
+/// A number as a sentence writes it in the language shown: `2,000` (`2 000` in French, with a narrow no-break space).
 fn grouped(n: u32) -> String {
+    let separator = match crate::i18n::current() {
+        Language::English => ',',
+        Language::French => '\u{202f}',
+    };
     let digits = n.to_string();
     let mut out = String::new();
     for (i, digit) in digits.chars().enumerate() {
         if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
+            out.push(separator);
         }
         out.push(digit);
     }
@@ -142,22 +152,24 @@ fn terminal_card(
     let agent = store
         .users
         .with_untracked(|users| users.iter().find(|u| u.id == author).map(|u| u.display_name.clone()))
-        .unwrap_or_else(|| "The agent".to_owned());
-    let title = format!("{agent} asks to read a terminal on the server");
-    let lines = if read.lines == 1 { "Last line".to_owned() } else { format!("Last {} lines", grouped(read.lines)) };
+        .unwrap_or_else(|| tr("The agent").to_owned());
+    let title = trf("{name} asks to read a terminal on the server", &[("name", &agent)]);
+    let lines = pluralf(read.lines, "Last line", "Last {count} lines", &[("count", &grouped(read.lines))]);
+    // (`when` opens with its space: ` at 14:05`, or nothing.)
     let when = request.decided_at.map(|at| format!(" {}", crate::reads::when(at))).unwrap_or_default();
-    let by = request.decided_by.clone().unwrap_or_else(|| "someone".to_owned());
+    let by = request.decided_by.clone().unwrap_or_else(|| tr("someone").to_owned());
     let pending = request.state == "pending";
     let said = match request.state.as_str() {
-        "allowed" => format!("Approved by {by}{when}, for one read-only snapshot."),
-        "denied" => format!("Denied by {by}{when}: nothing was read."),
-        "expired" => format!("Expired{when} without an answer: nothing was read."),
-        _ => "Only an admin can approve or deny this.".to_owned(),
+        "allowed" => trf("Approved by {name}{when}, for one read-only snapshot.", &[("name", &by), ("when", &when)]),
+        "denied" => trf("Denied by {name}{when}: nothing was read.", &[("name", &by), ("when", &when)]),
+        "expired" => trf("Expired{when} without an answer: nothing was read.", &[("when", &when)]),
+        _ => tr("Only an admin can approve or deny this.").to_owned(),
     };
     let warning = if pending {
-        let warned = format!(
-            "Terminal output may hold secrets (passwords, tokens, keys). Approved, {agent} is given one read-only \
-             snapshot of these lines, nothing more."
+        let warned = trf(
+            "Terminal output may hold secrets (passwords, tokens, keys). Approved, {name} is given one read-only \
+             snapshot of these lines, nothing more.",
+            &[("name", &agent)],
         );
         view! {
             p(class="flex items-start gap-1/2 text-xs text-muted") {
@@ -195,31 +207,44 @@ fn held_card(store: Store, request: &PermissionRequest, held: HeldCommits, autho
     let agent = store
         .users
         .with_untracked(|users| users.iter().find(|u| u.id == author).map(|u| u.display_name.clone()))
-        .unwrap_or_else(|| "The agent".to_owned());
+        .unwrap_or_else(|| tr("The agent").to_owned());
     let n = held.commits.len() + held.more as usize;
-    let count = if n == 1 { "1 commit".to_owned() } else { format!("{n} commits") };
-    let title = format!("{agent} made {count} attributed to {}", names_in_words(&held.attributed_to));
-    let them = if n == 1 { "it" } else { "them" };
+    let names = names_in_words(&held.attributed_to);
+    let title = pluralf(
+        n,
+        "{agent} made {n} commit attributed to {names}",
+        "{agent} made {n} commits attributed to {names}",
+        &[("agent", &agent), ("names", &names)],
+    );
+    // (`when` opens with its space: ` at 14:05`, or nothing.)
     let when = request.decided_at.map(|at| format!(" {}", crate::reads::when(at))).unwrap_or_default();
-    let by = request.decided_by.clone().unwrap_or_else(|| "someone".to_owned());
+    let by = request.decided_by.clone().unwrap_or_else(|| tr("someone").to_owned());
     let branch = held.branch.clone();
     let said = match request.state.as_str() {
-        "allowed" => match &held.outcome {
-            Some(went) => format!("Approved by {by}{when}. {went}"),
-            None => format!("Approved by {by}{when}."),
-        },
-        "denied" => {
-            let stay = if n + held.others as usize == 1 { "it stays" } else { "they stay" };
-            format!("Denied by {by}{when}: {stay} on the branch {branch}, not brought in.")
+        "allowed" => {
+            let approved = trf("Approved by {name}{when}.", &[("name", &by), ("when", &when)]);
+            // (Where they went is the server's sentence, in its words.)
+            match &held.outcome {
+                Some(went) => format!("{approved} {went}"),
+                None => approved,
+            }
         }
-        "outdated" => format!("The branch {branch} changed since, so nothing came in."),
-        _ => "Only a head can approve or deny this.".to_owned(),
+        "denied" => {
+            let values: [(&str, &dyn std::fmt::Display); 3] = [("name", &by), ("when", &when), ("branch", &branch)];
+            if n + held.others as usize == 1 {
+                trf("Denied by {name}{when}: it stays on the branch {branch}, not brought in.", &values)
+            } else {
+                trf("Denied by {name}{when}: they stay on the branch {branch}, not brought in.", &values)
+            }
+        }
+        "outdated" => trf("The branch {branch} changed since, so nothing came in.", &[("branch", &branch)]),
+        _ => tr("Only a head can approve or deny this.").to_owned(),
     };
     let warning = if request.state == "pending" {
         let warned = if n == 1 {
-            "Approved, it comes in as it is, under the name it carries.".to_owned()
+            tr("Approved, it comes in as it is, under the name it carries.")
         } else {
-            "Approved, they come in as they are, under the names they carry.".to_owned()
+            tr("Approved, they come in as they are, under the names they carry.")
         };
         view! {
             p(class="flex items-start gap-1/2 text-xs text-muted") {
@@ -229,15 +254,18 @@ fn held_card(store: Store, request: &PermissionRequest, held: HeldCommits, autho
     } else {
         view! {}
     };
-    let asked = held.asked_by.clone().map_or_else(|| "On its own".to_owned(), |who| format!("Asked by {who}"));
+    let asked =
+        held.asked_by.clone().map_or_else(|| tr("On its own").to_owned(), |who| trf("Asked by {name}", &[("name", &who)]));
     let commits: Vec<View> = held
         .commits
         .iter()
         .map(|commit| {
             let (id, subject) = (commit.id.clone(), commit.subject.clone());
             let by = match &commit.committer {
-                Some(committer) => format!("by {}, committed by {committer}", commit.author),
-                None => format!("by {}", commit.author),
+                Some(committer) => {
+                    trf("by {author}, committed by {committer}", &[("author", &commit.author), ("committer", committer)])
+                }
+                None => trf("by {author}", &[("author", &commit.author)]),
             };
             view! {
                 li(class="flex min-w-0 flex-wrap items-baseline gap-x-1 gap-y-0") {
@@ -250,13 +278,25 @@ fn held_card(store: Store, request: &PermissionRequest, held: HeldCommits, autho
         .collect();
     let more = match held.more {
         0 => view! {},
-        more => view! { li(class="text-xs text-muted") { (format!("and {more} more")) } },
+        more => view! { li(class="text-xs text-muted") { (trf("and {count} more", &[("count", &more)])) } },
     };
     let others = match held.others {
         0 => view! {},
-        1 => view! { p(class="text-xs text-muted") { (format!("1 more commit of the same work waits with {them}.")) } },
         others => {
-            view! { p(class="text-xs text-muted") { (format!("{others} more commits of the same work wait with {them}.")) } }
+            let said = if n == 1 {
+                plural(
+                    others,
+                    "{n} more commit of the same work waits with it.",
+                    "{n} more commits of the same work wait with it.",
+                )
+            } else {
+                plural(
+                    others,
+                    "{n} more commit of the same work waits with them.",
+                    "{n} more commits of the same work wait with them.",
+                )
+            };
+            view! { p(class="text-xs text-muted") { (said) } }
         }
     };
     let channel = held.channel.clone();
@@ -283,10 +323,10 @@ fn held_card(store: Store, request: &PermissionRequest, held: HeldCommits, autho
 /// People, in words: `A`, `A and B`, `A, B and C`, `A, B, C and 2 more`.
 fn names_in_words(names: &[String]) -> String {
     match names {
-        [] => "someone else".to_owned(),
+        [] => tr("someone else").to_owned(),
         [one] => one.clone(),
-        [first @ .., last] if names.len() <= 4 => format!("{} and {last}", first.join(", ")),
-        _ => format!("{} and {} more", names[..3].join(", "), names.len() - 3),
+        [first @ .., last] if names.len() <= 4 => trf("{names} and {last}", &[("names", &first.join(", ")), ("last", last)]),
+        _ => trf("{names} and {count} more", &[("names", &names[..3].join(", ")), ("count", &(names.len() - 3))]),
     }
 }
 
@@ -307,5 +347,16 @@ mod tests {
         assert_eq!(super::grouped(200), "200");
         assert_eq!(super::grouped(2000), "2,000");
         assert_eq!(super::grouped(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn sentences_that_say_when_are_whole() {
+        // `when` opens with its space, so each sentence reads with it or without it.
+        let said = super::trf("Approved by {name}{when}.", &[("name", &"Ada"), ("when", &" at 14:05")]);
+        assert_eq!(said, "Approved by Ada at 14:05.");
+        assert_eq!(
+            super::trf("Expired{when} without an answer: nothing was read.", &[("when", &"")]),
+            "Expired without an answer: nothing was read."
+        );
     }
 }

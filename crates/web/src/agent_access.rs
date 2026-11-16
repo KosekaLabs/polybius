@@ -9,6 +9,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     api,
+    i18n::{tr, trf},
     menu::{Choice, Look, menu},
     store::Store,
     ui::icon,
@@ -45,10 +46,11 @@ impl Access {
 /// The ways to have a folder: read only, written to for the admin, or for each channel's people (`channels`: their ids
 /// and names).
 fn access_choices(channels: &[(Id, String)]) -> Vec<Choice<Access>> {
-    let mut choices = vec![Choice::new(Access::ReadOnly, "Read only"), Choice::new(Access::Admin, "Read and write for you")];
-    choices.extend(
-        channels.iter().map(|(id, name)| Choice::new(Access::Channel(*id), format!("Read and write for the people of {name}"))),
-    );
+    let mut choices =
+        vec![Choice::new(Access::ReadOnly, tr("Read only")), Choice::new(Access::Admin, tr("Read and write for you"))];
+    choices.extend(channels.iter().map(|(id, name)| {
+        Choice::new(Access::Channel(*id), trf("Read and write for the people of {name}", &[("name", name)]))
+    }));
     choices
 }
 
@@ -103,9 +105,9 @@ pub fn folders_section(store: Store, agent: Id) -> View {
         })
     });
     let rows = move || {
-        let Some(list) = folders.get_clone() else { return view! { p(class="hint mt-0") { "Loading…" } } };
+        let Some(list) = folders.get_clone() else { return view! { p(class="hint mt-0") { (tr("Loading…")) } } };
         if list.is_empty() {
-            return view! { p(class="hint mt-0") { "None yet." } };
+            return view! { p(class="hint mt-0") { (tr("None yet.")) } };
         }
         let choices = access_choices(&channels.get_clone());
         let rows = list
@@ -127,9 +129,14 @@ pub fn folders_section(store: Store, agent: Id) -> View {
                         save(list, false);
                     }
                 };
-                let look = Look { name: "How it has this folder", icon: None, placeholder: "A channel you are not in", class: "min-w-0" };
+                let look = Look {
+                    name: tr("How it has this folder"),
+                    icon: None,
+                    placeholder: tr("A channel you are not in"),
+                    class: "min-w-0",
+                };
                 let chosen = menu(choices.clone(), move || Some(access), pick, look);
-                let named = format!("Take {shown} away");
+                let named = trf("Take {path} away", &[("path", &shown)]);
                 let (tip, label) = (shown.clone(), named.clone());
                 view! {
                     li(class="setting-row py-1/2") {
@@ -150,13 +157,13 @@ pub fn folders_section(store: Store, agent: Id) -> View {
     view! {
         div(class="space-y-1") {
             p(class="text-xs text-faint") {
-                "Folders of the server it sees in its container, at their own paths. What it writes there is written for real, outside any repository. Never the server's root, its home or its hidden folders, nor the workspace's own folder."
+                (tr("Folders of the server it sees in its container, at their own paths. What it writes there is written for real, outside any repository. Never the server's root, its home or its hidden folders, nor the workspace's own folder."))
             }
             (rows)
             form(class="flex items-center gap-1", on:submit=add) {
-                input(class="field min-w-0 flex-1 font-mono text-[13px]", placeholder="/srv/datasets", aria-label="A folder of the server", autocomplete="off", bind:value=adding)
+                input(class="field min-w-0 flex-1 font-mono text-[13px]", placeholder="/srv/datasets", aria-label=tr("A folder of the server"), autocomplete="off", bind:value=adding)
                 button(r#type="submit", class="btn btn-glass shrink-0", disabled=move || adding.with(|a| a.trim().is_empty())) {
-                    (icon("add-folder", "h-[18px] w-[18px]")) "Add"
+                    (icon("add-folder", "h-[18px] w-[18px]")) (tr("Add"))
                 }
             }
         }
@@ -195,13 +202,13 @@ pub fn gpu_switch(store: Store, agent: Id) -> View {
         });
     };
     let label = create_selector(move || {
-        store.user(agent).map(|u| format!("{} may use the graphics cards", u.display_name)).unwrap_or_default()
+        store.user(agent).map(|u| trf("{name} may use the graphics cards", &[("name", &u.display_name)])).unwrap_or_default()
     });
     let none_found = create_selector(move || gpu.with(|g| g.is_some_and(|g| !g.found)));
     let switch = crate::ui::switch(move || gpu.with(|g| g.is_some_and(|g| g.on)), set, move || label.get_clone());
     view! {
         div(class="flex items-center gap-1") {
-            (if none_found.get() { view! { span(class="text-xs text-faint") { "None found" } } } else { view! {} })
+            (if none_found.get() { view! { span(class="text-xs text-faint") { (tr("None found")) } } } else { view! {} })
             (switch)
         }
     }
