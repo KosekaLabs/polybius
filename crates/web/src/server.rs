@@ -366,7 +366,7 @@ pub fn ServerView() -> View {
                 // The cards pass under the header (and the key numbers) and down to the window's bottom, over blur
                 // gradients like a conversation's and the settings'.
                 view! {
-                    section(class="server-stats", aria-label="The server's resources") {
+                    section(class="server-stats", aria-label=tr("The server's resources")) {
                         div(class="menu-blur upper server-blur", data-blur="to top", aria-hidden="true")
                         (content)
                         div(class="menu-blur edge-blur", data-blur="to bottom", aria-hidden="true")
@@ -400,7 +400,7 @@ pub fn ServerView() -> View {
     };
 
     view! {
-        section(r#ref=view_ref, class=class, style=style, data-part=part, aria-label="Server") {
+        section(r#ref=view_ref, class=class, style=style, data-part=part, aria-label=tr("Server")) {
             (header(store, monitor, terminals, both, watching))
             div(class="server-body", "inert"=move || crate::ui::inert(state.get() == Link::Down)) {
                 (stats)
