@@ -27,6 +27,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     api,
+    i18n::{decimal, plural, tr, trf},
     store::{Phase, Screen, Store},
     ui::icon,
 };
@@ -41,33 +42,50 @@ const TIP_SEPARATOR: char = '\u{1f}';
 // ---------------------------------------------------------------------------------------------------------------------
 // Words and numbers.
 
-/// A size in binary units: `512 B`, `7.2 GiB`, `512 MiB`.
-pub fn bytes(value: u64) -> String {
-    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+/// A size's number, written in the language shown, and its binary unit (0 for bytes, 1 for KiB, … 5 for PiB).
+fn size_parts(value: u64) -> (String, usize) {
     #[allow(clippy::cast_precision_loss)]
     let mut amount = value as f64;
     let mut unit = 0;
-    while amount >= 1024.0 && unit < UNITS.len() - 1 {
+    while amount >= 1024.0 && unit < 5 {
         amount /= 1024.0;
         unit += 1;
     }
-    if unit == 0 {
-        format!("{value} B")
+    let number = if unit == 0 {
+        value.to_string()
     } else if amount < 100.0 {
-        format!("{amount:.1} {}", UNITS[unit])
+        decimal(amount, 1)
     } else {
-        format!("{amount:.0} {}", UNITS[unit])
+        decimal(amount, 0)
+    };
+    (number, unit)
+}
+
+/// A number with its binary unit, as the language writes them (`7.2 GiB`; `7,2 Gio` in French).
+fn with_unit(number: &str, unit: usize) -> String {
+    let values: &[(&str, &dyn std::fmt::Display)] = &[("n", &number)];
+    match unit {
+        0 => trf("{n} B", values),
+        1 => trf("{n} KiB", values),
+        2 => trf("{n} MiB", values),
+        3 => trf("{n} GiB", values),
+        4 => trf("{n} TiB", values),
+        _ => trf("{n} PiB", values),
     }
+}
+
+/// A size in binary units: `512 B`, `7.2 GiB`, `512 MiB`.
+pub fn bytes(value: u64) -> String {
+    let (number, unit) = size_parts(value);
+    with_unit(&number, unit)
 }
 
 /// A part of a whole, both in binary units, the unit said once when they share it: `7.2 of 15.3 GiB`,
 /// `512 MiB of 15.3 GiB`.
 pub fn bytes_of(part: u64, whole: u64) -> String {
-    let (part, whole) = (bytes(part), bytes(whole));
-    match (part.rsplit_once(' '), whole.rsplit_once(' ')) {
-        (Some((amount, unit)), Some((_, whole_unit))) if unit == whole_unit => format!("{amount} of {whole}"),
-        _ => format!("{part} of {whole}"),
-    }
+    let ((part_number, part_unit), whole_words) = (size_parts(part), bytes(whole));
+    let part_words = if part_unit == size_parts(whole).1 { part_number } else { with_unit(&part_number, part_unit) };
+    trf("{part} of {whole}", &[("part", &part_words), ("whole", &whole_words)])
 }
 
 /// A rate: `1.2 MiB/s`.
@@ -84,11 +102,11 @@ pub fn percent(value: f64) -> String {
 pub fn uptime(seconds: u64) -> String {
     let (days, hours, minutes) = (seconds / 86_400, seconds % 86_400 / 3600, seconds % 3600 / 60);
     if days > 0 {
-        format!("{days} d {hours} h")
+        trf("{days} d {hours} h", &[("days", &days), ("hours", &hours)])
     } else if hours > 0 {
-        format!("{hours} h {minutes} min")
+        trf("{hours} h {minutes} min", &[("hours", &hours), ("minutes", &minutes)])
     } else {
-        format!("{minutes} min")
+        trf("{minutes} min", &[("minutes", &minutes)])
     }
 }
 
@@ -96,11 +114,11 @@ pub fn uptime(seconds: u64) -> String {
 pub fn ago(at: i64, now: i64) -> String {
     let seconds = (now - at).max(0) / 1000;
     if seconds < 2 {
-        "Now".to_owned()
+        tr("Now").to_owned()
     } else if seconds < 120 {
-        format!("{seconds} s ago")
+        trf("{seconds} s ago", &[("seconds", &seconds)])
     } else {
-        format!("{} min ago", seconds / 60)
+        trf("{minutes} min ago", &[("minutes", &(seconds / 60))])
     }
 }
 
@@ -374,7 +392,7 @@ fn grant(store: Store, id: Id, on: bool) {
 fn monitor_switch(store: Store, id: Id) -> View {
     let on = create_selector(move || store.monitors.with(|ids| ids.contains(&id)));
     let label = create_selector(move || {
-        store.user(id).map(|u| format!("{} may monitor the server", u.display_name)).unwrap_or_default()
+        store.user(id).map(|u| trf("{name} may monitor the server", &[("name", &u.display_name)])).unwrap_or_default()
     });
     crate::ui::switch(move || on.get(), move |may| grant(store, id, may), move || label.get_clone())
 }
@@ -400,10 +418,10 @@ pub(crate) fn monitor_control(store: Store, id: Id) -> View {
     });
     view! {
         (match shown.get() {
-            0 => view! { span(class="text-xs text-faint") { "Always, as an admin" } },
+            0 => view! { span(class="text-xs text-faint") { (tr("Always, as an admin")) } },
             1 => monitor_switch(store, id),
-            2 => view! { span(class="text-xs text-faint") { "Given by an admin" } },
-            _ => view! { span(class="text-xs text-faint") { "On, given by someone else" } },
+            2 => view! { span(class="text-xs text-faint") { (tr("Given by an admin")) } },
+            _ => view! { span(class="text-xs text-faint") { (tr("On, given by someone else")) } },
         })
     }
 }
@@ -432,9 +450,9 @@ pub fn header_line(monitor: Monitor) -> View {
     let status = create_selector(move || monitor.status.get_clone());
     let line = move || {
         let state = match status.get_clone() {
-            Status::Live => Some(("dot live h-1.5 w-1.5", "Live")),
-            Status::Connecting => Some(("dot h-1.5 w-1.5 opacity-60", "Connecting…")),
-            Status::Lost => Some(("dot h-1.5 w-1.5 opacity-60", "Reconnecting…")),
+            Status::Live => Some(("dot live h-1.5 w-1.5", tr("Live"))),
+            Status::Connecting => Some(("dot h-1.5 w-1.5 opacity-60", tr("Connecting…"))),
+            Status::Lost => Some(("dot h-1.5 w-1.5 opacity-60", tr("Reconnecting…"))),
             Status::Unavailable(_) | Status::Refused(_) => None,
         };
         let about = about.get_clone().filter(|a| !a.is_empty());
@@ -484,7 +502,7 @@ pub fn stats(monitor: Monitor) -> View {
                 p { (reason) }
             }
         },
-        _ if !ready.get() => view! { div(class="server-note") { p { "Reading the server…" } } },
+        _ if !ready.get() => view! { div(class="server-note") { p { (tr("Reading the server…")) } } },
         _ => untrack(|| cards(monitor)),
     };
     view! {
@@ -514,7 +532,7 @@ fn summary(monitor: Monitor) -> View {
     let gpus = create_selector(move || latest.with(|s| s.as_ref().map_or(0, |s| s.gpus.len())));
     let has_sensors = create_selector(move || latest.with(|s| s.as_ref().is_some_and(|s| !s.sensors.is_empty())));
     let gpu_pill = move |index: usize| {
-        let name = if index == 0 { "Graphics card".to_owned() } else { format!("Graphics card {}", index + 1) };
+        let name = if index == 0 { tr("Graphics card").to_owned() } else { trf("Graphics card {n}", &[("n", &(index + 1))]) };
         key_number(
             monitor,
             "cpu-bolt",
@@ -529,23 +547,23 @@ fn summary(monitor: Monitor) -> View {
         )
     };
     view! {
-        div(class="server-summary", role="list", aria-label="The server now", data-size-var="--summary-height") {
-            (key_number(monitor, "cpu", "Processors".to_owned(), |s| Some(f64::from(s.cpu.total)), |s| percent(f64::from(s.cpu.total))))
+        div(class="server-summary", role="list", aria-label=tr("The server now"), data-size-var="--summary-height") {
+            (key_number(monitor, "cpu", tr("Processors").to_owned(), |s| Some(f64::from(s.cpu.total)), |s| percent(f64::from(s.cpu.total))))
             (key_number(
                 monitor,
                 "layers-minimalistic",
-                "Memory".to_owned(),
+                tr("Memory").to_owned(),
                 |s| (s.memory.total > 0).then(|| float(s.memory.used) / float(s.memory.total) * 100.0),
                 |s| bytes_of(s.memory.used, s.memory.total),
             ))
             (key_number(
                 monitor,
                 "ssd-round",
-                "Fullest disk".to_owned(),
+                tr("Fullest disk").to_owned(),
                 |s| fullest(s).map(|(share, _)| share),
-                |s| fullest(s).map(|(share, mount)| format!("{} · {mount}", percent(share))).unwrap_or_else(|| "None".to_owned()),
+                |s| fullest(s).map(|(share, mount)| format!("{} · {mount}", percent(share))).unwrap_or_else(|| tr("None").to_owned()),
             ))
-            (key_number(monitor, "wi-fi-router-minimalistic", "Network".to_owned(), |_| None, |s| {
+            (key_number(monitor, "wi-fi-router-minimalistic", tr("Network").to_owned(), |_| None, |s| {
                 let (received, sent): (u64, u64) =
                     (s.interfaces.iter().map(|i| i.received).sum(), s.interfaces.iter().map(|i| i.sent).sum());
                 format!("↓ {} · ↑ {}", rate(received), rate(sent))
@@ -555,7 +573,7 @@ fn summary(monitor: Monitor) -> View {
                 key_number(
                     monitor,
                     "temperature",
-                    "Hottest sensor".to_owned(),
+                    tr("Hottest sensor").to_owned(),
                     |s| s.sensors.iter().map(|s| f64::from(s.celsius)).reduce(f64::max),
                     |s| s.sensors.iter().map(|s| s.celsius).reduce(f32::max).map(|t| format!("{t:.0} °C")).unwrap_or_default(),
                 )
@@ -603,7 +621,7 @@ fn key_number(
     let style = move || share.get().map(|v| format!("--share:{:.1}", v.clamp(0.0, 100.0))).unwrap_or_default();
     let tip = {
         let name = name.clone();
-        move || format!("{name}: {}", text.get_clone())
+        move || trf("{name}: {value}", &[("name", &name), ("value", &text.get_clone())])
     };
     view! {
         div(class="summary-pill glass", role="listitem", title=tip) {
@@ -684,7 +702,7 @@ fn meter(used: u64, total: u64, label: String) -> View {
     let class = if share >= 90.0 { "meter-fill full" } else { "meter-fill" };
     let style = format!("width:{:.1}%", share.clamp(0.0, 100.0));
     let text = tip(&percent(share), &label);
-    let aria = format!("{label}: {}", percent(share));
+    let aria = trf("{name}: {value}", &[("name", &label), ("value", &percent(share))]);
     view! {
         div(class="meter", role="img", aria-label=aria, data-tip=text) {
             span(class=class, style=style)
@@ -832,7 +850,7 @@ fn chart(monitor: Monitor, series: Vec<Series>, scale: Scale, format: fn(f64) ->
             let latest = monitor.history.with(|points| points.last().cloned());
             let now = latest
                 .map(|p| series.iter().map(|s| format!("{} {}", s.name, format((s.value)(&p)))).collect::<Vec<_>>().join(", "));
-            format!("{label}, the last ten minutes: {}", now.unwrap_or_default())
+            trf("{chart}, the last ten minutes: {values}", &[("chart", &label), ("values", &now.unwrap_or_default())])
         }
     };
     view! {
@@ -853,7 +871,7 @@ fn chart(monitor: Monitor, series: Vec<Series>, scale: Scale, format: fn(f64) ->
                 div(class="chart-grid", style="top:100%") { span(class="chart-tick") { "0" } }
                 (crosshair)
             }
-            div(class="spark-axis", aria-hidden="true") { span { "10 min ago" } span { "Now" } }
+            div(class="spark-axis", aria-hidden="true") { span { (tr("10 min ago")) } span { (tr("Now")) } }
         }
     }
 }
@@ -901,7 +919,7 @@ fn processors_card(monitor: Monitor) -> View {
     let about = create_selector(move || {
         monitor.machine.with(|m| {
             m.as_ref().map(|m| {
-                let cores = if m.cores == 1 { "1 core".to_owned() } else { format!("{} cores", m.cores) };
+                let cores = plural(m.cores, "{n} core", "{n} cores");
                 if m.processor.is_empty() { cores } else { format!("{} · {cores}", m.processor) }
             })
         })
@@ -914,8 +932,9 @@ fn processors_card(monitor: Monitor) -> View {
             .map(|(i, share)| {
                 let share = f64::from(share);
                 let style = format!("height:{:.1}%", share.clamp(0.0, 100.0));
-                let text = tip(&percent(share), &format!("Core {i}"));
-                let aria = format!("Core {i}: {}", percent(share));
+                let core = trf("Core {n}", &[("n", &i)]);
+                let text = tip(&percent(share), &core);
+                let aria = trf("{name}: {value}", &[("name", &core), ("value", &percent(share))]);
                 view! {
                     div(class="chart-slot", data-tip=text, aria-label=aria, role="img") {
                         span(class="chart-bar thin", style=style)
@@ -927,24 +946,27 @@ fn processors_card(monitor: Monitor) -> View {
     };
     let chart = chart(
         monitor,
-        vec![Series::new("Processors", false, |p| f64::from(p.cpu))],
+        vec![Series::new(tr("Processors"), false, |p| f64::from(p.cpu))],
         Scale::Fixed(100.0),
         format_percent,
-        "Processors",
+        tr("Processors"),
     );
     card(
         "cpu",
-        view! { "Processors" },
+        view! { (tr("Processors")) },
         figure(monitor, |s| percent(f64::from(s.cpu.total))),
         view! {
             p(class="monitor-note") { (about.get_clone().unwrap_or_default()) }
             (chart)
             div(class="space-y-1/3") {
-                p(class="text-xs text-muted") { "Each core" }
+                p(class="text-xs text-muted") { (tr("Each core")) }
                 (cores)
             }
-            (row(view! { "Load (1, 5, 15 min)" }, figure(monitor, |s| format!("{:.2} · {:.2} · {:.2}", s.cpu.load[0], s.cpu.load[1], s.cpu.load[2]))))
-            (row(view! { "Up for" }, figure(monitor, |s| uptime(s.uptime))))
+            (row(view! { (tr("Load (1, 5, 15 min)")) }, figure(monitor, |s| {
+                let load = |i: usize| decimal(f64::from(s.cpu.load[i]), 2);
+                format!("{} · {} · {}", load(0), load(1), load(2))
+            })))
+            (row(view! { (tr("Up for")) }, figure(monitor, |s| uptime(s.uptime))))
         },
         true,
     )
@@ -963,47 +985,51 @@ fn memory_card(monitor: Monitor) -> View {
                 return view! {};
             }
             let style = format!("flex-grow:{value}");
-            let text = tip(&bytes(value), &format!("{name}, {}", percent(float(value) / float(total) * 100.0)));
+            let share = percent(float(value) / float(total) * 100.0);
+            let text = tip(&bytes(value), &trf("{part}, {share}", &[("part", &name), ("share", &share)]));
             view! { span(class=class, style=style, data-tip=text) }
         };
-        let aria = format!("Used {}, cached {}, free {}", bytes(used), bytes(cached), bytes(free));
+        let aria = trf(
+            "Used {used}, cached {cached}, free {free}",
+            &[("used", &bytes(used)), ("cached", &bytes(cached)), ("free", &bytes(free))],
+        );
         view! {
             div(class="split-bar", role="img", aria-label=aria) {
-                (part(used, "split-part", "Used"))
-                (part(cached, "split-part second", "Cached"))
-                (part(free, "split-part empty", "Free"))
+                (part(used, "split-part", tr("Used")))
+                (part(cached, "split-part second", tr("Cached")))
+                (part(free, "split-part empty", tr("Free")))
             }
             div(class="monitor-legend", aria-hidden="true") {
-                span(class="inline-flex items-center gap-1/3") { span(class="split-key") span { "Used" } span(class="monitor-number") { (bytes(used)) } }
-                span(class="inline-flex items-center gap-1/3") { span(class="split-key second") span { "Cached" } span(class="monitor-number") { (bytes(cached)) } }
-                span(class="inline-flex items-center gap-1/3") { span(class="split-key empty") span { "Free" } span(class="monitor-number") { (bytes(free)) } }
+                span(class="inline-flex items-center gap-1/3") { span(class="split-key") span { (tr("Used")) } span(class="monitor-number") { (bytes(used)) } }
+                span(class="inline-flex items-center gap-1/3") { span(class="split-key second") span { (tr("Cached")) } span(class="monitor-number") { (bytes(cached)) } }
+                span(class="inline-flex items-center gap-1/3") { span(class="split-key empty") span { (tr("Free")) } span(class="monitor-number") { (bytes(free)) } }
             }
         }
     };
     let swap = move || {
         let Some(memory) = latest.with(|s| s.as_ref().map(|s| s.memory.clone())) else { return view! {} };
         if memory.swap_total == 0 {
-            return row(view! { "Swap" }, view! { "None" });
+            return row(view! { (tr("Swap")) }, view! { (tr("None")) });
         }
-        let line = row(view! { "Swap" }, view! { (format!("{} of {}", bytes(memory.swap_used), bytes(memory.swap_total))) });
-        let bar = meter(memory.swap_used, memory.swap_total, "Swap used".to_owned());
+        let line = row(view! { (tr("Swap")) }, view! { (bytes_of(memory.swap_used, memory.swap_total)) });
+        let bar = meter(memory.swap_used, memory.swap_total, tr("Swap used").to_owned());
         view! { div(class="space-y-1/3") { (line) (bar) } }
     };
     let chart = chart(
         monitor,
-        vec![Series::new("Used", false, |p| float(p.memory))],
+        vec![Series::new(tr("Used"), false, |p| float(p.memory))],
         Scale::Total(Rc::new(|s: &Sample| float(s.memory.total))),
         format_bytes,
-        "Memory used",
+        tr("Memory used"),
     );
     card(
         "layers-minimalistic",
-        view! { "Memory" },
-        figure(monitor, |s| format!("{} of {}", bytes(s.memory.used), bytes(s.memory.total))),
+        view! { (tr("Memory")) },
+        figure(monitor, |s| bytes_of(s.memory.used, s.memory.total)),
         view! {
             div(class="space-y-1/3") { (split) }
             (chart)
-            (row(view! { "Available" }, figure(monitor, |s| bytes(s.memory.available))))
+            (row(view! { (tr("Available")) }, figure(monitor, |s| bytes(s.memory.available))))
             (swap)
         },
         false,
@@ -1015,14 +1041,15 @@ fn disks_card(monitor: Monitor) -> View {
     let filesystems = move || {
         let list = latest.with(|s| s.as_ref().map(|s| s.filesystems.clone()).unwrap_or_default());
         if list.is_empty() {
-            return view! { p(class="monitor-note") { "No filesystem on a disk." } };
+            return view! { p(class="monitor-note") { (tr("No filesystem on a disk.")) } };
         }
         let rows: Vec<View> = list
             .into_iter()
             .map(|fs| {
-                let label = format!("{} used ({}, {})", fs.mount, fs.device, fs.kind);
+                let label =
+                    trf("{mount} used ({device}, {kind})", &[("mount", &fs.mount), ("device", &fs.device), ("kind", &fs.kind)]);
                 let used = fs.total.saturating_sub(fs.available).max(fs.used);
-                let figure = format!("{} of {}", bytes(fs.used), bytes(fs.total));
+                let figure = bytes_of(fs.used, fs.total);
                 let mount = fs.mount.clone();
                 let line = row(view! { span(class="font-mono text-xs text-text") { (mount) } }, view! { (figure) });
                 let bar = meter(used, fs.total, label);
@@ -1033,14 +1060,14 @@ fn disks_card(monitor: Monitor) -> View {
     };
     let chart = chart(
         monitor,
-        vec![Series::new("Read", false, |p| float(p.read)), Series::new("Written", true, |p| float(p.written))],
+        vec![Series::new(tr("Read"), false, |p| float(p.read)), Series::new(tr("Written"), true, |p| float(p.written))],
         Scale::Rates,
         format_rate,
-        "Disks",
+        tr("Disks"),
     );
     card(
         "ssd-round",
-        view! { "Disks" },
+        view! { (tr("Disks")) },
         figure(monitor, |s| {
             let (read, written): (u64, u64) = (s.disks.iter().map(|d| d.read).sum(), s.disks.iter().map(|d| d.written).sum());
             format!("{} · {}", rate(read), rate(written))
@@ -1058,13 +1085,13 @@ fn network_card(monitor: Monitor) -> View {
     let interfaces = move || {
         let list = latest.with(|s| s.as_ref().map(|s| s.interfaces.clone()).unwrap_or_default());
         if list.is_empty() {
-            return view! { p(class="monitor-note") { "No network interface in use." } };
+            return view! { p(class="monitor-note") { (tr("No network interface in use.")) } };
         }
         let rows: Vec<View> = list
             .into_iter()
             .map(|i| {
                 let name = i.name.clone();
-                let figures = format!("{} in · {} out", rate(i.received), rate(i.sent));
+                let figures = trf("{in} in · {out} out", &[("in", &rate(i.received)), ("out", &rate(i.sent))]);
                 row(view! { span(class="font-mono text-xs text-text") { (name) } }, view! { (figures) })
             })
             .collect();
@@ -1072,14 +1099,14 @@ fn network_card(monitor: Monitor) -> View {
     };
     let chart = chart(
         monitor,
-        vec![Series::new("Received", false, |p| float(p.received)), Series::new("Sent", true, |p| float(p.sent))],
+        vec![Series::new(tr("Received"), false, |p| float(p.received)), Series::new(tr("Sent"), true, |p| float(p.sent))],
         Scale::Rates,
         format_rate,
-        "Network",
+        tr("Network"),
     );
     card(
         "wi-fi-router-minimalistic",
-        view! { "Network" },
+        view! { (tr("Network")) },
         figure(monitor, |s| {
             let (received, sent): (u64, u64) =
                 (s.interfaces.iter().map(|i| i.received).sum(), s.interfaces.iter().map(|i| i.sent).sum());
@@ -1103,22 +1130,25 @@ fn gpu_card(monitor: Monitor, index: usize) -> View {
         let Some(gpu) = gpu.get_clone() else { return view! {} };
         let memory = match (gpu.memory_used, gpu.memory_total) {
             (Some(used), Some(total)) => {
-                let line = row(view! { "Memory" }, view! { (format!("{} of {}", bytes(used), bytes(total))) });
-                let bar = meter(used, total, "Memory used".to_owned());
+                let line = row(view! { (tr("Memory")) }, view! { (bytes_of(used, total)) });
+                let bar = meter(used, total, tr("Memory used").to_owned());
                 view! { div(class="space-y-1/3") { (line) (bar) } }
             }
-            (Some(used), None) => row(view! { "Memory" }, view! { (bytes(used)) }),
+            (Some(used), None) => row(view! { (tr("Memory")) }, view! { (bytes(used)) }),
             _ => view! {},
         };
         let temperature =
-            gpu.temperature.map_or_else(|| view! {}, |t| row(view! { "Temperature" }, view! { (format!("{t:.0} °C")) }));
+            gpu.temperature.map_or_else(|| view! {}, |t| row(view! { (tr("Temperature")) }, view! { (format!("{t:.0} °C")) }));
         let power = match (gpu.power, gpu.power_limit) {
-            (Some(power), Some(limit)) => row(view! { "Power" }, view! { (format!("{power:.0} W of {limit:.0} W")) }),
-            (Some(power), None) => row(view! { "Power" }, view! { (format!("{power:.0} W")) }),
+            (Some(power), Some(limit)) => row(
+                view! { (tr("Power")) },
+                view! { (trf("{power} W of {limit} W", &[("power", &format!("{power:.0}")), ("limit", &format!("{limit:.0}"))])) },
+            ),
+            (Some(power), None) => row(view! { (tr("Power")) }, view! { (format!("{power:.0} W")) }),
             _ => view! {},
         };
         let processes = if gpu.processes.is_empty() {
-            view! { p(class="monitor-note") { "No process on it." } }
+            view! { p(class="monitor-note") { (tr("No process on it.")) } }
         } else {
             let rows: Vec<View> = gpu
                 .processes
@@ -1136,7 +1166,7 @@ fn gpu_card(monitor: Monitor, index: usize) -> View {
                 .collect();
             view! {
                 table(class="monitor-table") {
-                    thead { tr { th { "Process" } th { "User" } th(class="text-right") { "Memory" } } }
+                    thead { tr { th { (tr("Process")) } th { (tr("User")) } th(class="text-right") { (tr("Memory")) } } }
                     tbody { (rows) }
                 }
             }
@@ -1145,10 +1175,10 @@ fn gpu_card(monitor: Monitor, index: usize) -> View {
     };
     let chart = chart(
         monitor,
-        vec![Series::new("Use", false, move |p| p.gpus.get(index).map_or(0.0, |g| f64::from(g.utilisation)))],
+        vec![Series::new(tr("Use"), false, move |p| p.gpus.get(index).map_or(0.0, |g| f64::from(g.utilisation)))],
         Scale::Fixed(100.0),
         format_percent,
-        "Graphics card",
+        tr("Graphics card"),
     );
     card(
         "cpu-bolt",
@@ -1170,7 +1200,7 @@ fn sensors_card(monitor: Monitor) -> View {
     };
     card(
         "temperature",
-        view! { "Temperatures" },
+        view! { (tr("Temperatures")) },
         figure(monitor, |s| {
             s.sensors.iter().map(|s| s.celsius).reduce(f32::max).map(|t| format!("{t:.0} °C")).unwrap_or_default()
         }),
@@ -1185,13 +1215,13 @@ fn processes_card(monitor: Monitor) -> View {
         let list = latest
             .with(|s| s.as_ref().map(|s| if by_cpu { s.by_cpu.clone() } else { s.by_memory.clone() }).unwrap_or_default());
         if list.is_empty() {
-            return view! { p(class="monitor-note") { "Nothing is busy." } };
+            return view! { p(class="monitor-note") { (tr("Nothing is busy.")) } };
         }
         let rows: Vec<View> = list
             .into_iter()
             .map(|p| {
                 let figure = if by_cpu { percent(f64::from(p.cpu)) } else { bytes(p.memory) };
-                let pid = format!("Process {}", p.pid);
+                let pid = trf("Process {pid}", &[("pid", &p.pid)]);
                 view! {
                     tr(title=pid) {
                         td(class="truncate font-mono text-text") { (p.name) }
@@ -1201,25 +1231,25 @@ fn processes_card(monitor: Monitor) -> View {
                 }
             })
             .collect();
-        let head = if by_cpu { "Processor" } else { "Memory" };
+        let head = if by_cpu { tr("Processor") } else { tr("Memory") };
         view! {
             table(class="monitor-table") {
-                thead { tr { th { "Process" } th { "User" } th(class="text-right") { (head) } } }
+                thead { tr { th { (tr("Process")) } th { (tr("User")) } th(class="text-right") { (head) } } }
                 tbody { (rows) }
             }
         }
     };
     card(
         "list",
-        view! { "Processes" },
+        view! { (tr("Processes")) },
         view! {},
         view! {
             div(class="space-y-1/3") {
-                p(class="text-xs text-muted") { "By processor (100 % is one core)" }
+                p(class="text-xs text-muted") { (tr("By processor (100 % is one core)")) }
                 (move || table(true))
             }
             div(class="space-y-1/3") {
-                p(class="text-xs text-muted") { "By memory" }
+                p(class="text-xs text-muted") { (tr("By memory")) }
                 (move || table(false))
             }
         },
@@ -1232,26 +1262,26 @@ fn polybius_card(monitor: Monitor) -> View {
     let agent = move || {
         let Some(agent) = latest.with(|s| s.as_ref().and_then(|s| s.polybius.agent.clone())) else { return view! {} };
         let work = match (agent.work, agent.waiting) {
-            (0, _) => "None".to_owned(),
-            (n, 0) => format!("{n} under way"),
-            (n, waiting) => format!("{n} under way, {waiting} waiting"),
+            (0, _) => tr("None").to_owned(),
+            (n, 0) => trf("{n} under way", &[("n", &n)]),
+            (n, waiting) => trf("{n} under way, {waiting} waiting", &[("n", &n), ("waiting", &waiting)]),
         };
         let sessions = match (agent.sessions, agent.sessions_at_work) {
-            (0, _) => "None".to_owned(),
+            (0, _) => tr("None").to_owned(),
             (n, 0) => n.to_string(),
-            (n, busy) => format!("{n}, {busy} in a turn"),
+            (n, busy) => trf("{n}, {busy} in a turn", &[("n", &n), ("busy", &busy)]),
         };
         let slot = match agent.building {
-            Some(true) => "A build holds it",
-            Some(false) => "Free",
-            None => "Unknown",
+            Some(true) => tr("A build holds it"),
+            Some(false) => tr("Free"),
+            None => tr("Unknown"),
         };
         let subagents = agent.subagents.to_string();
         let rows = vec![
-            row(view! { "The agent's work" }, view! { (work) }),
-            row(view! { "Sessions" }, view! { (sessions) }),
-            row(view! { "Subagents" }, view! { (subagents) }),
-            row(view! { "Build slot" }, view! { (slot) }),
+            row(view! { (tr("The agent's work")) }, view! { (work) }),
+            row(view! { (tr("Sessions")) }, view! { (sessions) }),
+            row(view! { (tr("Subagents")) }, view! { (subagents) }),
+            row(view! { (tr("Build slot")) }, view! { (slot) }),
         ];
         View::from(rows)
     };
@@ -1260,22 +1290,22 @@ fn polybius_card(monitor: Monitor) -> View {
         vec![Series::new("Polybius", false, |p| f64::from(p.polybius))],
         Scale::Shares,
         format_percent,
-        "Polybius and what it runs",
+        tr("Polybius and what it runs"),
     );
     card(
         "widget",
         view! { "Polybius" },
         figure(monitor, |s| percent(f64::from(s.polybius.tree_cpu))),
         view! {
-            p(class="monitor-note") { "With what it runs: the agent's sessions, their builds and commands." }
+            p(class="monitor-note") { (tr("With what it runs: the agent's sessions, their builds and commands.")) }
             (chart)
-            (row(view! { "Itself" }, figure(monitor, |s| format!("{} · {}", percent(f64::from(s.polybius.cpu)), bytes(s.polybius.memory)))))
-            (row(view! { "With what it runs" }, figure(monitor, |s| {
-                let children = match s.polybius.children { 1 => "1 process".to_owned(), n => format!("{n} processes") };
+            (row(view! { (tr("Itself")) }, figure(monitor, |s| format!("{} · {}", percent(f64::from(s.polybius.cpu)), bytes(s.polybius.memory)))))
+            (row(view! { (tr("With what it runs")) }, figure(monitor, |s| {
+                let children = plural(s.polybius.children, "{n} process", "{n} processes");
                 format!("{} · {} · {children}", percent(f64::from(s.polybius.tree_cpu)), bytes(s.polybius.tree_memory))
             })))
-            (row(view! { "Database" }, figure(monitor, |s| bytes(s.polybius.database))))
-            (row(view! { "Data folder" }, figure(monitor, |s| s.polybius.data.map_or_else(|| "Measuring…".to_owned(), bytes))))
+            (row(view! { (tr("Database")) }, figure(monitor, |s| bytes(s.polybius.database))))
+            (row(view! { (tr("Data folder")) }, figure(monitor, |s| s.polybius.data.map_or_else(|| tr("Measuring…").to_owned(), bytes))))
             (agent)
         },
         false,

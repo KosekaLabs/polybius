@@ -158,7 +158,6 @@ pub fn pluralf<N: TryInto<u64> + Display + Copy>(
 
 /// A number with `places` decimals, written with the language's decimal mark: `1.5` in English, `1,5` in French (for
 /// sizes, rates, temperatures; counts need no decimals).
-#[allow(dead_code)] // (Until the first size or rate is translated, in the areas that follow.)
 pub fn decimal(value: f64, places: usize) -> String {
     let written = format!("{value:.places$}");
     match current().decimal_mark() {
