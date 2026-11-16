@@ -24,13 +24,24 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     api,
+    i18n::{plural, tr, trf},
     store::{Dialog, Screen, Store},
     ui::{avatar, icon, input_value, ring_frame},
 };
 
+/// A role's word in its tag, small and quiet beside a name (`head`, `lead`, `member`, `agent`), in the language shown.
+pub fn role_word(role: Role) -> &'static str {
+    match role {
+        Role::Head => tr("head"),
+        Role::Lead => tr("lead"),
+        Role::Member => tr("member"),
+        Role::Agent => tr("agent"),
+    }
+}
+
 /// A role, small and quiet beside a name.
 pub fn role_tag(role: Role) -> View {
-    view! { span(class="role-tag") { (role.label()) } }
+    view! { span(class="role-tag") { (role_word(role)) } }
 }
 
 /// A party's role tag in the workspace (head, member or agent), as it is now (nothing for someone unknown): beside
@@ -88,13 +99,13 @@ pub(crate) fn minutes_since(now: f64, then: i64) -> i64 {
     minutes.max(0)
 }
 
-/// A length of time, in a few words: `12 min`, `2 h`, `1 day`, `3 days` (whole ones, rounded down).
+/// A length of time, in a few words: `12 min`, `2 h`, `1 day`, `3 days` (whole ones, rounded down), in the language
+/// shown.
 pub(crate) fn short_span(minutes: i64) -> String {
     match minutes {
-        ..60 => format!("{minutes} min"),
-        60..1440 => format!("{} h", minutes / 60),
-        1440..2880 => "1 day".to_owned(),
-        _ => format!("{} days", minutes / 1440),
+        ..60 => trf("{n} min", &[("n", &minutes)]),
+        60..1440 => trf("{n} h", &[("n", &(minutes / 60))]),
+        _ => plural(minutes / 1440, "{n} day", "{n} days"),
     }
 }
 
@@ -102,8 +113,8 @@ pub(crate) fn short_span(minutes: i64) -> String {
 /// idle only after five minutes, so it never says less.)
 fn idle_words(now: f64, last_active: Option<i64>) -> String {
     match last_active {
-        Some(at) => format!("Idle for {}", short_span(minutes_since(now, at).max(5))),
-        None => "Idle".to_owned(),
+        Some(at) => trf("Idle for {time}", &[("time", &short_span(minutes_since(now, at).max(5)))]),
+        None => tr("Idle").to_owned(),
     }
 }
 
@@ -115,12 +126,13 @@ const WEEK_MINUTES: i64 = 7 * 24 * 60;
 /// time zone's offset, in minutes behind UTC.
 fn last_online_words(now: f64, at: i64, offset: i64) -> String {
     match minutes_since(now, at) {
-        0 => "Last online just now".to_owned(),
-        minutes if minutes < WEEK_MINUTES => format!("Last online {} ago", short_span(minutes)),
+        0 => tr("Last online just now").to_owned(),
+        minutes if minutes < WEEK_MINUTES => trf("Last online {time} ago", &[("time", &short_span(minutes))]),
         _ => {
             #[allow(clippy::cast_possible_truncation)]
             let today = crate::profile::local_day(now as i64, offset);
-            format!("Last online on {}", crate::profile::date_words(crate::profile::local_day(at, offset), today))
+            let day = crate::profile::date_words(crate::profile::local_day(at, offset), today);
+            trf("Last online on {day}", &[("day", &day)])
         }
     }
 }
@@ -129,10 +141,10 @@ fn last_online_words(now: f64, at: i64, offset: i64) -> String {
 /// yet). `offset` is the time zone's offset, in minutes behind UTC, for a date.
 pub fn presence_words(status: Option<&PartyStatus>, now: f64, offset: i64) -> String {
     match status.map(|s| (s.presence, s.last_active, s.last_online)) {
-        Some((Presence::Online, ..)) => "Online".to_owned(),
+        Some((Presence::Online, ..)) => tr("Online").to_owned(),
         Some((Presence::Idle, last_active, _)) => idle_words(now, last_active),
         Some((Presence::Offline, _, Some(at))) => last_online_words(now, at, offset),
-        _ => "Offline".to_owned(),
+        _ => tr("Offline").to_owned(),
     }
 }
 
@@ -143,12 +155,12 @@ pub fn offset_at(at: f64) -> i64 {
     offset
 }
 
-/// What someone is doing, in words that follow their name.
+/// What someone is doing, alone under their name (`Recording…`), whoever they write to.
 fn doing(activity: Activity) -> &'static str {
     match activity {
-        Activity::Typing => "writing",
-        Activity::Recording => "recording",
-        Activity::Attaching => "attaching a file",
+        Activity::Typing => tr("Writing…"),
+        Activity::Recording => tr("Recording…"),
+        Activity::Attaching => tr("Attaching a file…"),
     }
 }
 
@@ -158,9 +170,9 @@ fn doing(activity: Activity) -> &'static str {
 pub fn agent_state(status: Option<&PartyStatus>) -> Option<&'static str> {
     let status = status?;
     if status.tools {
-        Some("Using tools…")
+        Some(tr("Using tools…"))
     } else if status.thinking {
-        Some("Thinking…")
+        Some(tr("Thinking…"))
     } else {
         None
     }
@@ -170,9 +182,9 @@ pub fn agent_state(status: Option<&PartyStatus>) -> Option<&'static str> {
 /// (an older server does not say: writing).
 fn writing(to: Option<WritingTo>) -> &'static str {
     match to {
-        Some(WritingTo::You) | None => "Writing…",
-        Some(WritingTo::Agent) => "Grinding…",
-        Some(WritingTo::Others) => "Chatting…",
+        Some(WritingTo::You) | None => tr("Writing…"),
+        Some(WritingTo::Agent) => tr("Grinding…"),
+        Some(WritingTo::Others) => tr("Chatting…"),
     }
 }
 
@@ -186,11 +198,7 @@ pub fn doing_words(status: Option<&PartyStatus>) -> Option<String> {
         return Some(writing(status.writing_to).to_owned());
     }
     if let Some(activity) = status.and_then(|s| s.activity) {
-        let mut words = doing(activity).to_owned();
-        if let Some(first) = words.get_mut(..1) {
-            first.make_ascii_uppercase();
-        }
-        return Some(format!("{words}…"));
+        return Some(doing(activity).to_owned());
     }
     agent_state(status).map(str::to_owned)
 }
@@ -216,10 +224,23 @@ pub fn device_icon(kind: Device) -> &'static str {
     }
 }
 
-/// A kind of device in words, one or many: `phone`, `2 laptops`.
+/// A kind of device in a word, for a label (`Phone`, `Laptop`, `Desktop`), in the language shown: the protocol's
+/// `Device::label` is English.
+pub fn device_word(kind: Device) -> &'static str {
+    match kind {
+        Device::Phone => tr("Phone"),
+        Device::Laptop => tr("Laptop"),
+        Device::Desktop => tr("Desktop"),
+    }
+}
+
+/// A number of devices of a kind, in words: `1 phone`, `2 laptops`.
 pub fn kind_words(kind: Device, count: usize) -> String {
-    let word = kind.label().to_lowercase();
-    if count == 1 { word } else { format!("{count} {word}s") }
+    match kind {
+        Device::Phone => plural(count, "{n} phone", "{n} phones"),
+        Device::Laptop => plural(count, "{n} laptop", "{n} laptops"),
+        Device::Desktop => plural(count, "{n} desktop", "{n} desktops"),
+    }
 }
 
 /// The devices a person is on, by kind in the order they show (a phone, a laptop, a desktop), each kind with the names
@@ -237,14 +258,9 @@ pub fn device_groups(on: &[OnDevice]) -> Vec<(Device, Vec<String>)> {
 /// A kind's devices in words, for a tag's tooltip and a screen reader: `Phone: iPhone`, `2 phones: iPhone, Pixel`
 /// (those without a name only counted).
 pub fn device_tag_words(kind: Device, names: &[String]) -> String {
-    let count = kind_words(kind, names.len());
-    let mut count = if names.len() == 1 { kind.label().to_owned() } else { count };
+    let devices = if names.len() == 1 { device_word(kind).to_owned() } else { kind_words(kind, names.len()) };
     let named: Vec<&str> = names.iter().map(String::as_str).filter(|n| !n.is_empty()).collect();
-    if !named.is_empty() {
-        count.push_str(": ");
-        count.push_str(&named.join(", "));
-    }
-    count
+    if named.is_empty() { devices } else { trf("{devices}: {names}", &[("devices", &devices), ("names", &named.join(", "))]) }
 }
 
 /// The devices a person is on, as tags after their role: one per kind, in the order phone, laptop, desktop, each the
@@ -295,9 +311,8 @@ fn device_tags(store: Store, user_id: Id) -> View {
 /// How many subagents run, said in full for a tooltip and a screen reader.
 fn subagents_words(count: u32) -> String {
     match count {
-        0 => "No subagent at work".to_owned(),
-        1 => "1 subagent at work".to_owned(),
-        n => format!("{n} subagents at work"),
+        0 => tr("No subagent at work").to_owned(),
+        n => plural(n, "{n} subagent at work", "{n} subagents at work"),
     }
 }
 
@@ -341,16 +356,44 @@ pub fn describe(people: &[(String, Activity)]) -> Option<String> {
     let mut phrases = Vec::new();
     for activity in [Activity::Recording, Activity::Attaching, Activity::Typing] {
         let names: Vec<&str> = each.iter().filter(|(_, a)| *a == activity).map(|(n, _)| n.as_str()).collect();
-        let who = match names.as_slice() {
-            [] => continue,
-            [one] => format!("{one} is"),
-            [first, second] => format!("{first} and {second} are"),
-            [first, second, third] => format!("{first}, {second} and {third} are"),
-            many => format!("{} people are", many.len()),
-        };
-        phrases.push(format!("{who} {}…", doing(activity)));
+        if !names.is_empty() {
+            phrases.push(people_doing(activity, &names));
+        }
     }
     (!phrases.is_empty()).then(|| phrases.join(" · "))
+}
+
+/// Some people doing one thing, as a whole sentence for each number of them (so that a language agrees its verb with
+/// them): `Bo is writing…`, `Bo and Cy are writing…`, `Bo, Cy and Di are writing…`, `4 people are writing…`.
+fn people_doing(activity: Activity, names: &[&str]) -> String {
+    let n = names.len();
+    match (activity, names) {
+        (Activity::Typing, [name]) => trf("{name} is writing…", &[("name", name)]),
+        (Activity::Typing, [first, second]) => {
+            trf("{first} and {second} are writing…", &[("first", first), ("second", second)])
+        }
+        (Activity::Typing, [first, second, third]) => {
+            trf("{first}, {second} and {third} are writing…", &[("first", first), ("second", second), ("third", third)])
+        }
+        (Activity::Typing, _) => trf("{n} people are writing…", &[("n", &n)]),
+        (Activity::Recording, [name]) => trf("{name} is recording…", &[("name", name)]),
+        (Activity::Recording, [first, second]) => {
+            trf("{first} and {second} are recording…", &[("first", first), ("second", second)])
+        }
+        (Activity::Recording, [first, second, third]) => {
+            trf("{first}, {second} and {third} are recording…", &[("first", first), ("second", second), ("third", third)])
+        }
+        (Activity::Recording, _) => trf("{n} people are recording…", &[("n", &n)]),
+        (Activity::Attaching, [name]) => trf("{name} is attaching a file…", &[("name", name)]),
+        (Activity::Attaching, [first, second]) => {
+            trf("{first} and {second} are attaching a file…", &[("first", first), ("second", second)])
+        }
+        (Activity::Attaching, [first, second, third]) => trf(
+            "{first}, {second} and {third} are attaching a file…",
+            &[("first", first), ("second", second), ("third", third)],
+        ),
+        (Activity::Attaching, _) => trf("{n} people are attaching a file…", &[("n", &n)]),
+    }
 }
 
 /// One's direct conversation with someone, once there is one (with oneself: one's notes to self).
@@ -490,8 +533,8 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
             button(
                 r#type="button",
                 class="btn btn-icon side-action side-gear",
-                aria-label=move || format!("{}'s profile", name.get_clone()),
-                title="Profile",
+                aria-label=move || trf("{name}'s profile", &[("name", &name.get_clone())]),
+                title=tr("Profile"),
                 on:click=move |_| store.dialog.set(Some(Dialog::Profile(user_id))),
             ) { (icon("user-circle", "h-5 w-5")) }
         }
@@ -517,19 +560,19 @@ pub fn parties_section(store: Store) -> View {
     });
     view! {
         div(class="side-heading pt-2") {
-            span(class="section-label") { "Parties" (crate::chat::section_count(move || parties.with(Vec::len))) }
+            span(class="section-label") { (tr("Parties")) (crate::chat::section_count(move || parties.with(Vec::len))) }
             button(
                 r#type="button",
                 class="btn btn-icon side-add",
-                aria-label="New conversation",
-                title="New conversation",
+                aria-label=tr("New conversation"),
+                title=tr("New conversation"),
                 on:click=move |_| store.dialog.set(Some(Dialog::NewDirect)),
             ) { (icon("add-circle", "h-5 w-5")) }
         }
         div(class="space-y-1/5") {
             Keyed(list=parties, view=move |id| party_row(store, id, now), key=|id| *id)
             (if parties.with(Vec::is_empty) {
-                view! { p(class="px-1 py-1 text-xs text-faint") { "No one else yet: a head invites people in." } }
+                view! { p(class="px-1 py-1 text-xs text-faint") { (tr("No one else yet: a head invites people in.")) } }
             } else {
                 view! {}
             })
@@ -559,7 +602,7 @@ pub fn new_conversation(store: Store) -> View {
     };
     view! {
         div(class="space-y-1") {
-            input(class="field", placeholder="Search people", autocomplete="off", on:input=move |e: web_sys::Event| query.set(input_value(&e)))
+            input(class="field", placeholder=tr("Search people"), autocomplete="off", on:input=move |e: web_sys::Event| query.set(input_value(&e)))
             div(class="space-y-1/5") {
                 Keyed(
                     list=people,

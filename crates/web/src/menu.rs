@@ -12,7 +12,7 @@ use std::{cell::Cell, rc::Rc};
 use sycamore::prelude::*;
 use wasm_bindgen::JsCast;
 
-use crate::ui::icon;
+use crate::{i18n::trf, ui::icon};
 
 /// One choice: its value, its words, the heading it comes under (shown above the first choice of its group), the
 /// icon the pill shows while it is the one chosen (else the menu's own; in a menu of actions, the row's own), and in a
@@ -483,7 +483,7 @@ pub fn menu<T: Clone + PartialEq + 'static>(
         choices.with(|all| index.and_then(|i| all.get(i)).map(|c| c.label.clone()))
     };
     let pill_label = move || match current() {
-        Some(label) => format!("{}: {label}", look.name),
+        Some(label) => trf("{name}: {choice}", &[("name", &look.name), ("choice", &label)]),
         None => look.name.to_owned(),
     };
     let lead_icon = create_selector(move || {
