@@ -298,7 +298,7 @@ pub async fn workspace(State(state): State<AppState>, CurrentUser(me): CurrentUs
     let places: std::collections::HashSet<Id> = channels.iter().map(|c| c.id).collect();
     let drafts = state.live.drafts(|d| d.seen_by(me.id, &places));
     let live_drafts = crate::drafts::shares(&state.db, me.id).await;
-    let version = crate::deploy::running().to_owned();
+    let version = crate::deploy::running(&state.layout);
     let update_available = crate::updates::mark_for(&me);
     let read_states = crate::reads::states(&state.db, me.id).await?;
     Ok(Json(Workspace {

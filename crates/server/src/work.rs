@@ -2490,7 +2490,7 @@ pub(crate) mod tests {
         let channel = crate::chat::channel_by_id(&state.db, id).await.unwrap().unwrap();
         let repo = state.git.path_of(id);
         state.git.init(&repo, "dev").await.unwrap();
-        let tree = state.data.join(format!("tree-{name}"));
+        let tree = state.layout.root().join(format!("tree-{name}"));
         std::fs::create_dir_all(&tree).unwrap();
         git_in(&tree, &["init", "--quiet"]);
         let base = commit(&tree, files, "docs: the start");
