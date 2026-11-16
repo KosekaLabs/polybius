@@ -408,6 +408,8 @@ pub fn App() -> View {
                     }) {
                         Sidebar()
                     }
+                    // On a computer, the gap beside the sidebar: dragged, it widens or narrows it.
+                    crate::sidebar_width::SidebarEdge()
                     main(class=move || if thread_open.get() { "main-area with-thread" } else { "main-area" }) {
                         div(class=move || crate::ui::layer_class(screen.get() == Screen::Chat), "inert"=move || crate::ui::inert(screen.get() != Screen::Chat)) {
                             Conversation()

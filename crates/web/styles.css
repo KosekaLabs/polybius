@@ -113,6 +113,19 @@
 			scroll-behavior: auto !important;
 		}
 	}
+
+	/* While the sidebar's edge is dragged (sidebar_width.rs): its cursor everywhere, no text selected on the way, and no
+	   page (a Page's frame) taking the pointer. */
+	:root[data-resizing],
+	:root[data-resizing] * {
+		cursor: col-resize !important;
+		-webkit-user-select: none !important;
+		user-select: none !important;
+	}
+
+	:root[data-resizing] iframe {
+		pointer-events: none;
+	}
 }
 
 /* ==================================================================================================================
@@ -289,9 +302,11 @@
 		z-index: 40;
 		display: flex;
 		flex-direction: column;
-		width: 272px;
+		/* (Its width follows the main area's edge as it glides: to the usual width, or as the window narrows.) */
+		width: var(--sidebar-width);
 		transition:
 			transform 0.42s var(--ease-out),
+			width 0.42s var(--ease-out),
 			box-shadow var(--slow) var(--ease);
 		/* The line every control on the right of the sidebar is centred on (a party's profile button, the settings'
 		 * gear, a section's +, the header's buttons): this far in from the edge of its rows. */
@@ -304,6 +319,78 @@
 		transition: opacity var(--slow) var(--ease);
 	}
 
+	/* The sidebar's edge, on a computer: the gap beside it, which a drag widens or narrows the sidebar from (or the arrow
+	 * keys, once it has the keyboard; a double click puts back the usual width; sidebar_width.rs). Unseen until the
+	 * pointer comes over it: then a thin line shows down the middle of the gap, along the pane's straight side, and
+	 * stronger while it is dragged. */
+	.sidebar-edge {
+		position: absolute;
+		top: calc(var(--space) + env(safe-area-inset-top, 0px));
+		bottom: calc(var(--space) + var(--safe-bottom));
+		left: calc(var(--space) + env(safe-area-inset-left, 0px) + var(--sidebar-width));
+		z-index: 41;
+		width: var(--space);
+		cursor: col-resize;
+		touch-action: none;
+		transition: left 0.42s var(--ease-out);
+	}
+
+	/* (A little wider than the gap, to be easier to grab.) */
+	.sidebar-edge::before {
+		content: "";
+		position: absolute;
+		inset: 0 calc(-1 * var(--space-1-4));
+	}
+
+	.sidebar-edge::after {
+		content: "";
+		position: absolute;
+		top: var(--radius);
+		bottom: var(--radius);
+		left: 50%;
+		width: 2px;
+		border-radius: 9999px;
+		background-color: rgb(var(--faint));
+		opacity: 0;
+		transform: translateX(-50%);
+		transition:
+			opacity var(--mid) var(--ease),
+			background-color var(--fast) var(--ease);
+	}
+
+	/* (A pointer only passing by shows nothing: the line comes after a moment, and goes at once.) */
+	.sidebar-edge:hover::after {
+		opacity: 0.5;
+		transition-delay: 0.1s, 0s;
+	}
+
+	.sidebar-edge:focus-visible {
+		outline: none;
+	}
+
+	.sidebar-edge:focus-visible::after {
+		opacity: 0.8;
+	}
+
+	:root[data-resizing] .sidebar-edge::after {
+		background-color: rgb(var(--accent));
+		opacity: 0.6;
+		transition-delay: 0s;
+	}
+
+	/* While the edge is dragged, the sidebar and all that follows it keep up at once, without a glide. */
+	:root[data-resizing] .sidebar-pane,
+	:root[data-resizing] .sidebar-edge,
+	:root[data-resizing] .main-area,
+	:root[data-resizing] .menu-blur {
+		transition: none;
+	}
+
+	/* Retracted, the sidebar has no edge to drag; on a phone it is a drawer (below). */
+	.app-root.sidebar-retracted .sidebar-edge {
+		display: none;
+	}
+
 	/* The main area, between the sidebar and the thread. How far it stands from the window's edges (--reach-left and
 	   --reach-right) is kept apart, so the blurs of the views in it can reach past it to the window's edges (.menu-blur). */
 	/* The main area starts one gap from the sidebar (and from an open thread beside it), so its header, messages and
@@ -311,7 +398,7 @@
 	 * edge, a hovered message say, is one gap from the sidebar, as the sidebar is from the window. Where the main area
 	 * meets the window's edge instead, they keep that gap themselves. */
 	.main-area {
-		--reach-left: calc(272px + var(--space-2) + env(safe-area-inset-left, 0px));
+		--reach-left: calc(var(--sidebar-width) + var(--space-2) + env(safe-area-inset-left, 0px));
 		--reach-right: 0px;
 		--edge-left: 0px;
 		--edge-right: var(--space);
@@ -399,6 +486,10 @@
 	@media (max-width: 767px) {
 		.sidebar-pane {
 			width: min(320px, calc(100vw - var(--space-2)));
+		}
+
+		.sidebar-edge {
+			display: none;
 		}
 
 		/* The panes standing a space from the screen's bottom round their bottom corners with the screen's

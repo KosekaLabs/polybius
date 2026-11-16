@@ -91,6 +91,10 @@
 	   are 39 to 62px round: at 38px the gap at the corner is from 4 to 14px, a space beside a 47px corner.) */
 	--radius-foot: calc(var(--radius) + min(var(--home-bar), var(--space)));
 
+	/* The sidebar's width on a computer: the one chosen on this device (--sidebar-chosen, set on the root by
+	   sidebar_width.rs, and by index.html before the first paint), else the usual 272px; never under 220px (pictures,
+	   names and tags still fit), nor over 420px or two fifths of the window. */
+	--sidebar-width: clamp(220px, var(--sidebar-chosen, 272px), max(220px, min(420px, 40vw)));
 	/* A sidebar entry's height (a channel, a party, one's own element at its bottom). */
 	--entry-height: 3rem;
 	/* The two lines the window's ends are laid out on, this far in from its top and its bottom (and their safe
