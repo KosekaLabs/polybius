@@ -68,7 +68,7 @@ pub fn apply(theme: Theme, mode: Mode) {
     let dark = shows_dark(mode);
     let _ = root.set_attribute("data-theme", theme.id());
     let _ = root.set_attribute("data-mode", if dark { "dark" } else { "light" });
-    paint_browser_bar(&root);
+    paint_browser_bar(&root, dark);
     if let Some(s) = storage() {
         let _ = s.set_item(THEME_KEY, theme.id());
         let _ = s.set_item(MODE_KEY, mode.id());
@@ -76,10 +76,15 @@ pub fn apply(theme: Theme, mode: Mode) {
     crate::live::say_appearance(Appearance { theme, mode, dark });
 }
 
-/// Gives the browser's (and an installed app's) bar the theme's background, read from the `--bg` token.
-fn paint_browser_bar(root: &web_sys::Element) {
+/// Gives the browser's (and an installed app's) bar the theme's background, read from the `--bg` token; and an iPhone's
+/// status bar its style for the mode, as index.html does as the app opens (over the app in a dark mode, above it in a
+/// light one: see the meta's comment there). iOS may take the new style only when the app opens again.
+fn paint_browser_bar(root: &web_sys::Element, dark: bool) {
     let Some(window) = web_sys::window() else { return };
     let Some(document) = window.document() else { return };
+    if let Ok(Some(bar)) = document.query_selector("meta[name=apple-mobile-web-app-status-bar-style]") {
+        let _ = bar.set_attribute("content", if dark { "black-translucent" } else { "default" });
+    }
     let Some(bg) = window
         .get_computed_style(root)
         .ok()

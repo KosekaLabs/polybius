@@ -13,7 +13,20 @@
 		<meta name="mobile-web-app-capable" content="yes" />
 		<meta name="apple-mobile-web-app-capable" content="yes" />
 		<meta name="apple-mobile-web-app-title" content="Polybius" />
-		<meta name="apple-mobile-web-app-status-bar-style" content="default" />
+		<!-- The status bar of the app on an iPhone's home screen (its clock, its battery). In a dark mode it lies over the
+		     app, as in native apps: the app's background and the blur of its headers reach the screen's top, and what
+		     scrolls passes under the clock (every top inset in styles.css adds env(safe-area-inset-top)). iOS draws it in
+		     white then, always, which a light mode would not let read: there, the script below asks for the system's own
+		     bar above the app instead, dark on light, in the app's background where iOS takes the theme's colour (the
+		     theme-color below, kept by appearance.rs as the theme changes).
+		     iOS reads this as the app opens. Whether it reads the value the script sets, or the one written here, is not
+		     documented: written here is the dark one, which Amon uses; and should a light mode find the bar over the app
+		     all the same (iOS keeping the written value, or the mode changed while the app is open), styles.css darkens
+		     the top of the screen softly behind the bar, so that its white still reads. -->
+		<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+		<!-- The browser's own bar (Android's status bar, an installed app's title bar) in the app's background: set from
+		     the theme's --bg as soon as the styles are in (the script after them), then by appearance.rs. -->
+		<meta name="theme-color" content="#fafafa" />
 		<link rel="manifest" href="/manifest.webmanifest" />
 		<link rel="icon" type="image/svg+xml" href="/icons/icon.svg" />
 		<link rel="apple-touch-icon" href="/icons/icon-180.png" />
@@ -33,6 +46,9 @@
 				const dark = mode === "dark" || (mode === "system" && matchMedia("(prefers-color-scheme: dark)").matches)
 				document.documentElement.dataset.theme = theme
 				document.documentElement.dataset.mode = dark ? "dark" : "light"
+				// The status bar over the app in a dark mode, above it in a light one (the meta's comment above).
+				const bar = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]')
+				if (bar) bar.content = dark ? "black-translucent" : "default"
 			})()
 			// The app fills the part of the screen that is visible: on a phone whose browser doesn't shrink the page for
 			// the keyboard (iOS), the visual viewport's height, so the composer stays above the keyboard.
@@ -70,6 +86,15 @@
 		<link data-trunk rel="copy-dir" href="public" data-target-path="." />
 		<link data-trunk rel="css" href="themes.css" />
 		<link data-trunk rel="tailwind-css" href="styles.css" />
+		<!-- The browser's bar in the theme's background, before the first paint: a script after the stylesheets runs only
+		     once they are in, so the theme's --bg can be read. -->
+		<script>
+			;(() => {
+				const bg = getComputedStyle(document.documentElement).getPropertyValue("--bg").trim()
+				const meta = document.querySelector('meta[name="theme-color"]')
+				if (bg && meta) meta.content = `rgb(${bg})`
+			})()
+		</script>
 		<link data-trunk rel="rust" data-wasm-opt="s" />
 	</head>
 	<body class="antialiased"></body>

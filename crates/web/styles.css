@@ -44,6 +44,24 @@
 		background-attachment: fixed;
 	}
 
+	/* An iPhone's status bar lying over the app in a light mode (index.html): iOS draws it in white, which would not
+	   read over a light theme, so the top of the screen darkens softly behind it, down to the end of its inset. A light
+	   mode asks for the bar above the app instead, where the page has no inset at the top and this is nothing: it is
+	   only for a bar iOS keeps over the app all the same (the dark mode's, until the app opens again). */
+	@media (display-mode: standalone) {
+		:root[data-mode="light"] body::after {
+			content: "";
+			position: fixed;
+			top: 0;
+			right: 0;
+			left: 0;
+			z-index: 300;
+			height: env(safe-area-inset-top, 0px);
+			background-image: linear-gradient(to bottom, rgb(0 0 0 / 0.5), rgb(0 0 0 / 0.38) 60%, rgb(0 0 0 / 0));
+			pointer-events: none;
+		}
+	}
+
 	/* No scrollbars anywhere: the fades and blurs at the edges say that there is more. */
 	* {
 		scrollbar-width: none;
