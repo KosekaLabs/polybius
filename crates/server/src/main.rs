@@ -447,6 +447,7 @@ pub async fn serve(layout: Layout) -> Result<()> {
     presence::start(&state).await;
     screentime::start(&state).await;
     monitor::start(&state);
+    terminal::start(&state);
     drafts::start(&state).await;
     updates::start(&state).await;
     cli::listen(state.clone());
