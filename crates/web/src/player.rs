@@ -20,6 +20,7 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::{
     api,
+    i18n::{tr, trf},
     store::{Phase, Store},
     ui::icon,
 };
@@ -238,7 +239,7 @@ impl Player {
             if self.loaded.with_untracked(Option::is_some) {
                 self.loaded.set(None);
                 self.playing.set(false);
-                store.notice.set(Some("The voice message could not be played. Try again.".into()));
+                store.notice.set(Some(tr("The voice message could not be played. Try again.").into()));
             }
         });
     }
@@ -508,11 +509,11 @@ pub fn stop_over_picture(store: Store, channel: impl Fn() -> Option<Id> + 'stati
     let player = use_context::<Player>();
     let from = playing_from(player, channel);
     let label = move || match from.get() {
-        Some(author) if author == store.me_id() => "Stop your voice message".to_owned(),
-        Some(author) => {
-            let name = store.user(author).map_or_else(|| "someone".to_owned(), |u| u.display_name);
-            format!("Stop the voice message from {name}")
-        }
+        Some(author) if author == store.me_id() => tr("Stop your voice message").to_owned(),
+        Some(author) => match store.user(author) {
+            Some(user) => trf("Stop the voice message from {name}", &[("name", &user.display_name)]),
+            None => tr("Stop the voice message").to_owned(),
+        },
         None => String::new(),
     };
     view! {

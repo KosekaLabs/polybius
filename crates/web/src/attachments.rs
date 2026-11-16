@@ -18,6 +18,7 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::{
     api,
+    i18n::{decimal, tr, trf},
     player::{Loaded, Player},
     store::{DraftKey, Store},
 };
@@ -30,13 +31,13 @@ pub fn size_text(bytes: i64) -> String {
     #[allow(clippy::cast_precision_loss)]
     let b = bytes as f64;
     if b < 1024.0 {
-        format!("{bytes} B")
+        trf("{n} B", &[("n", &bytes)])
     } else if b < 1024.0 * 1024.0 {
-        format!("{:.0} KB", b / 1024.0)
+        trf("{n} KB", &[("n", &decimal(b / 1024.0, 0))])
     } else if b < 1024.0 * 1024.0 * 1024.0 {
-        format!("{:.1} MB", b / 1024.0 / 1024.0)
+        trf("{n} MB", &[("n", &decimal(b / 1024.0 / 1024.0, 1))])
     } else {
-        format!("{:.1} GB", b / 1024.0 / 1024.0 / 1024.0)
+        trf("{n} GB", &[("n", &decimal(b / 1024.0 / 1024.0 / 1024.0, 1))])
     }
 }
 
@@ -46,7 +47,15 @@ fn clock_text(seconds: f64) -> String {
 }
 
 fn speed_text(speed: f64) -> String {
-    if (speed - speed.round()).abs() < f64::EPSILON { format!("{speed:.0}×") } else { format!("{speed}×") }
+    // (In the language's decimal mark: 1,5× in French.)
+    let places = if (speed - speed.round()).abs() < f64::EPSILON {
+        0
+    } else if (speed * 10.0 - (speed * 10.0).round()).abs() < 1e-9 {
+        1
+    } else {
+        2
+    };
+    format!("{}×", decimal(speed, places))
 }
 
 /// The picture formats by type, and the names some extensions go by (as the message box says them).
@@ -90,7 +99,7 @@ pub fn type_label(attachment: &Attachment) -> String {
             .find(|(e, _)| *e == extension)
             .map_or_else(|| extension.to_ascii_uppercase(), |(_, label)| (*label).to_owned());
     }
-    if is_picture(attachment) { "Image" } else { "File" }.to_owned()
+    if is_picture(attachment) { tr("Image") } else { tr("File") }.to_owned()
 }
 
 /// The icon a file's chip shows when it has no miniature, by its type (as the message box chooses it).
@@ -238,7 +247,7 @@ fn show_preview(chip: &web_sys::Element, tapped: bool) {
     element.set_inner_html(&format!(r#"<div class="file-preview-name"><span>{}</span>{size}</div>{shown}"#, read("data-name")));
     if tapped {
         let _ = element.set_attribute("data-tapped", "");
-        let _ = element.set_attribute("aria-label", "Open the file");
+        let _ = element.set_attribute("aria-label", tr("Open the file"));
     } else {
         let _ = element.remove_attribute("data-tapped");
         let _ = element.remove_attribute("aria-label");
@@ -549,14 +558,14 @@ fn voice_player(
                 button(
                     r#type="button",
                     class="btn btn-primary btn-icon",
-                    aria-label=move || if playing.get() { "Pause" } else { "Play" },
+                    aria-label=move || if playing.get() { tr("Pause") } else { tr("Play") },
                     on:click=toggle,
                 ) { (if playing.get() { crate::ui::icon("bold/pause", "h-4 w-4") } else { crate::ui::icon("bold/play", "h-4 w-4") }) }
                 div(
                     class="flex h-8 min-w-0 flex-1 cursor-pointer touch-none select-none items-center",
                     role="slider",
                     tabindex="0",
-                    aria-label="Position in the voice message",
+                    aria-label=tr("Position in the voice message"),
                     aria-valuemin="0",
                     aria-valuemax=move || format!("{:.0}", duration.get()),
                     aria-valuenow=move || format!("{:.0}", position.get()),
@@ -581,13 +590,13 @@ fn voice_player(
                 span(class="shrink-0 text-xs tabular-nums text-muted") {
                     (format!("{} / {}", clock_text(position.get()), clock_text(duration.get())))
                 }
-                button(r#type="button", class="btn btn-small min-w-[3rem] tabular-nums", title="Playback speed", on:click=next_speed) {
+                button(r#type="button", class="btn btn-small min-w-[3rem] tabular-nums", title=tr("Playback speed"), on:click=next_speed) {
                     (speed_text(VOICE_SPEEDS[speed.get()]))
                 }
             }
             div(class="mt-1/3 flex gap-1/3 pl-1/3") {
                 button(r#type="button", class=small, on:click=move |_| show_text.set(!show_text.get())) {
-                    (if show_text.get() { "Hide transcript" } else { "Transcript" })
+                    (if show_text.get() { tr("Hide transcript") } else { tr("Transcript") })
                 }
             }
             (if show_text.get() {
@@ -596,8 +605,8 @@ fn voice_player(
                         div(class="mt-1/3 space-y-1") {
                             textarea(class="field text-sm", rows="4", bind:value=draft)
                             div(class="flex gap-1/3") {
-                                button(r#type="button", class=small, on:click=save) { "Save" }
-                                button(r#type="button", class=small, on:click=move |_| editing.set(false)) { "Cancel" }
+                                button(r#type="button", class=small, on:click=save) { (tr("Save")) }
+                                button(r#type="button", class=small, on:click=move |_| editing.set(false)) { (tr("Cancel")) }
                             }
                         }
                     }
@@ -607,10 +616,10 @@ fn voice_player(
                         div(class="mt-1/3 space-y-1/3") {
                             (match shown.clone() {
                                 Some(text) if !text.is_empty() => view! { p(class="whitespace-pre-wrap text-sm text-text") { (text) } },
-                                _ => view! { p(class="text-sm text-faint") { "No transcript yet." } },
+                                _ => view! { p(class="text-sm text-faint") { (tr("No transcript yet.")) } },
                             })
                             (if can_edit {
-                                view! { button(r#type="button", class=small, on:click=move |_| { draft.set(transcript.get_clone_untracked().unwrap_or_default()); editing.set(true); }) { "Correct it" } }
+                                view! { button(r#type="button", class=small, on:click=move |_| { draft.set(transcript.get_clone_untracked().unwrap_or_default()); editing.set(true); }) { (tr("Correct it")) } }
                             } else {
                                 view! {}
                             })
@@ -788,7 +797,7 @@ impl Recorder {
                     self.session.set(Some(recording));
                 }
                 Err(_) => store.notice.set(Some(
-                    "The microphone is not available. Allow it for this site (it needs HTTPS) and try again.".into(),
+                    tr("The microphone is not available. Allow it for this site (it needs HTTPS) and try again.").into(),
                 )),
             }
         });
