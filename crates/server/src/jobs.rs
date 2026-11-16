@@ -195,6 +195,18 @@ impl Job {
         self.place
     }
 
+    /// Its number, as its members are shown it (`AgentJob::id`).
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Stops it, as `who`, as stopping it from the settings would.
+    pub fn stop(&self, who: &str) {
+        if let Some(entry) = running().iter().find(|r| r.id == self.id) {
+            stop_as(entry, who);
+        }
+    }
+
     /// Changes what its members see of it, and tells them if that changed.
     fn update(&self, change: impl FnOnce(&mut AgentJob)) {
         let told = {

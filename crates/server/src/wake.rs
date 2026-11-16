@@ -9,7 +9,9 @@
 //! conversation: the notice is no message, and the work is not shown there (`jobs::Job::unseen`); the agent's status says
 //! it is at work, never where. The agent may answer nothing: an answer that is only the word quiet, or none, posts
 //! nothing, and Polybius says nothing of the work unless it changed something (where the changes went). What it writes
-//! there with its tools, or answers otherwise, is posted as its own words, as usual.
+//! there with its tools, or answers otherwise, is posted as its own words, as usual. It runs as a scheduled look does
+//! (one run, going on from that conversation's session); what they ask of the agent there meanwhile goes first: the run
+//! gives way (stopped, as from the settings), so their message never waits on it, and the session goes on with it.
 //!
 //! No storms: an agent is told of a person at most once an hour (`agent_wake_told_{agent}_{person}`), and never while
 //! that person has work of the agent's under way. Since when each person has had no page open is kept across restarts
@@ -38,6 +40,9 @@ use crate::{
 pub const AWAY: i64 = WAKE_AWAY_MINUTES * 60 * 1000;
 /// An agent is told of each person once in this time at most (an hour).
 pub const ONCE_IN: i64 = 60 * 60 * 1000;
+
+/// How often the work of telling the agent looks whether something else was asked of it in that conversation.
+const GIVE_WAY_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// What the agent's instructions say of it, when it is on for the agent.
 const TOLD: &str = "\n\nWhen someone comes back online after a while away, Polybius tells you so in your direct \
@@ -94,6 +99,12 @@ pub async fn keep_offline(db: &Db, offline: &[(Id, i64)]) {
 /// with no page open, and `ONCE_IN` or more after the last time.
 fn worth_telling(back: &Back, told: Option<i64>) -> bool {
     back.at.saturating_sub(back.offline_since) >= AWAY && told.is_none_or(|told| back.at.saturating_sub(told) >= ONCE_IN)
+}
+
+/// Whether other work is under way in `place` than the agent being told someone came back (`ours`): something they
+/// asked of it there since.
+fn asked_meanwhile(jobs: &[AgentJob], place: crate::jobs::Place, ours: u64) -> bool {
+    jobs.iter().any(|job| job.id != ours && (job.channel_id, job.thread_root) == place)
 }
 
 /// Whether `person` has work of `agent`'s under way (`jobs`), anywhere: then it is busy with them already.
@@ -200,8 +211,24 @@ where
         permission: None,
         by_polybius: false,
     };
-    let job = Job::unseen(state, (direct.id, None), agent.id, person.id);
-    let done = run(&direct, &asks, &job, &words(person, back)).await;
+    let place = (direct.id, None);
+    let job = Job::unseen(state, place, agent.id, person.id);
+    let told = words(person, back);
+    let done = {
+        let mut run = std::pin::pin!(run(&direct, &asks, &job, &told));
+        // (What they ask of the agent there meanwhile goes first: this gives way, so it never waits on it. It is stopped
+        // as from the settings, and its session goes on with their message.)
+        loop {
+            tokio::select! {
+                done = &mut run => break done,
+                () = tokio::time::sleep(GIVE_WAY_EVERY) => {
+                    if asked_meanwhile(&crate::jobs::snapshot(), place, job.id()) {
+                        job.stop("Polybius");
+                    }
+                }
+            }
+        }
+    };
     drop(job);
     let done = done?;
     // (A run a restart cut short does not run again, and says nothing unless it left changes.)
@@ -287,6 +314,10 @@ mod tests {
         // Busy with them already (its work for them, wherever it is): not; with someone else, or another agent's: told.
         assert!(busy(&[job(4, 2)], 4, 2));
         assert!(!busy(&[job(4, 3), job(5, 2)], 4, 2));
+        // Other work in that conversation (theirs, since): it gives way; its own, or elsewhere: not.
+        assert!(asked_meanwhile(&[job(4, 2)], (9, None), 2));
+        assert!(!asked_meanwhile(&[job(4, 2)], (9, None), 1));
+        assert!(!asked_meanwhile(&[job(4, 2)], (9, Some(3)), 2));
         assert!(read(None) && read(Some("1")) && !read(Some("0")) && !read(Some(" 0 ")));
     }
 
@@ -373,6 +404,15 @@ mod tests {
         tell(&state, agent, bo, &away, answer).await.unwrap();
         let last = posted().await.pop().unwrap();
         assert_eq!((last.author_id, last.by_polybius, last.body.as_str()), (agent.id, false, "Welcome back. Ada asks: lunch?"));
+        // Bo asks the agent there meanwhile: the run gives way at once (stopped), and says nothing.
+        let theirs = Job::begin(&state, &direct, (direct.id, None), agent.id, bo.id);
+        let waits = async |_: &Channel, _: &Message, job: &Job, _: &str| {
+            let who = job.stopped().await;
+            Ok(Done::ended(crate::ended::stopped(&who, "Claude", ""), Vec::new()))
+        };
+        let gave_way = tokio::time::timeout(std::time::Duration::from_secs(5), tell(&state, agent, bo, &away, waits)).await;
+        assert!(matches!(gave_way, Ok(Ok(()))));
+        drop(theirs);
         // A failure says nothing there either.
         let failed = async |_: &Channel, _: &Message, _: &Job, _: &str| Err("no bubblewrap".to_owned());
         assert!(tell(&state, agent, bo, &away, failed).await.is_err());
