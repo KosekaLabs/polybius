@@ -238,8 +238,13 @@ pub fn tab_title(space: &str, place: Option<&str>, unread: usize) -> String {
 }
 
 /// The button that brings the sidebar back, at the start of a main pane's header: always on a phone, on a computer
-/// while the sidebar is retracted. A drop on it when a conversation has something new.
+/// while the sidebar is retracted. A drop on it when another conversation than the one open has something new (the one
+/// open shows no ring in the sidebar).
 pub fn menu_button(store: Store) -> View {
+    let elsewhere = move || {
+        let open = store.current.get();
+        store.unread.with(|u| u.iter().any(|id| Some(*id) != open))
+    };
     view! {
         button(
             r#type="button",
@@ -249,7 +254,7 @@ pub fn menu_button(store: Store) -> View {
             on:click=move |_| store.show_sidebar(),
         ) {
             (icon("hamburger-menu", "h-5 w-5"))
-            (if store.unread.with(|u| !u.is_empty()) { view! { span(class="dot absolute top-1/3 right-1/3") } } else { view! {} })
+            (if elsewhere() { view! { span(class="dot absolute top-1/3 right-1/3") } } else { view! {} })
         }
     }
 }
@@ -301,6 +306,7 @@ pub fn App() -> View {
     swipe_for_sidebar(store);
     crate::version::watch(store);
     crate::live::report_viewing(store);
+    crate::reads::catch_up(store);
     let thread_open = create_selector(move || {
         store.thread.with(Option::is_some) && store.screen.get() == Screen::Chat && store.pane.get() == Pane::Chat
     });

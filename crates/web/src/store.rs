@@ -20,7 +20,9 @@ use wasm_bindgen_futures::spawn_local;
 use crate::api;
 
 const LAST_CHANNEL_KEY: &str = "polybius-channel";
-const SEEN_KEY: &str = "polybius-seen";
+/// Where a page once kept the latest message it had seen in each conversation, when what was unread was the device's:
+/// cleared as the page loads.
+const OLD_SEEN_KEY: &str = "polybius-seen";
 /// Whether the sidebar is retracted on a computer, kept on this device.
 const RETRACTED_KEY: &str = "polybius-sidebar-retracted";
 
@@ -279,10 +281,10 @@ pub struct Store {
     loading_older: Signal<bool>,
     /// The thread open beside the conversation.
     pub thread: Signal<Option<Thread>>,
-    /// Conversations with messages posted since they were last open.
-    pub unread: Signal<HashSet<Id>>,
-    /// The latest message seen in each conversation (kept on this device), to tell what is unread after a reload.
-    seen: Signal<HashMap<Id, Id>>,
+    /// Where the person stands in each of their conversations: what they read, and what others wrote (`reads.rs`).
+    pub standing: Signal<crate::reads::Standing>,
+    /// The conversations with messages new to the person, as `standing` says: the same on all their devices.
+    pub unread: ReadSignal<HashSet<Id>>,
     /// Whether the live connection is up.
     pub online: Signal<bool>,
     /// A problem to show the person, until they dismiss it.
@@ -369,14 +371,6 @@ fn storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok().flatten()
 }
 
-fn remembered_seen() -> HashMap<Id, Id> {
-    storage()
-        .and_then(|s| s.get_item(SEEN_KEY).ok().flatten())
-        .and_then(|text| serde_json::from_str::<Vec<(Id, Id)>>(&text).ok())
-        .map(|pairs| pairs.into_iter().collect())
-        .unwrap_or_default()
-}
-
 /// Whether the window is a phone's (narrower than the sidebar and a conversation side by side).
 pub fn narrow() -> bool {
     web_sys::window().and_then(|w| w.match_media("(max-width: 767px)").ok().flatten()).is_some_and(|q| q.matches())
@@ -396,6 +390,7 @@ fn merge(mut into: Vec<Message>, more: impl IntoIterator<Item = Message>) -> Vec
 
 impl Store {
     pub fn new() -> Self {
+        let standing = create_signal(crate::reads::Standing::default());
         Self {
             phase: create_signal(Phase::Loading),
             screen: create_signal(Screen::Chat),
@@ -410,8 +405,8 @@ impl Store {
             more_before: create_signal(false),
             loading_older: create_signal(false),
             thread: create_signal(None),
-            unread: create_signal(HashSet::new()),
-            seen: create_signal(remembered_seen()),
+            standing,
+            unread: create_memo(move || standing.with(crate::reads::Standing::unread)),
             online: create_signal(false),
             notice: create_signal(None),
             sidebar_open: create_signal(false),
@@ -597,7 +592,14 @@ impl Store {
         self.shared_drafts.set(others);
         self.live_drafts.set(workspace.live_drafts);
         crate::drafts::adopt(*self, mine);
-        self.mark_unread_from_seen();
+        let joined: HashSet<Id> = self.channels.with_untracked(|cs| cs.iter().map(|c| c.id).collect());
+        self.standing.update(|s| {
+            s.keep_only(&joined);
+            s.take(&workspace.read_states);
+        });
+        if let Some(s) = storage() {
+            let _ = s.remove_item(OLD_SEEN_KEY);
+        }
         if !initial && let Some(id) = self.current.get_untracked().filter(|id| self.channel(*id).is_some()) {
             self.refresh_conversation(id);
             return;
@@ -615,57 +617,6 @@ impl Store {
             if let Some((_, Some(thread))) = notified {
                 self.open_thread(thread);
             }
-        }
-    }
-
-    /// Marks unread every conversation whose latest message is newer than the one last seen here. On a device that has
-    /// seen nothing yet, everything starts as seen (so it does not show everything as unread); on one that has, a
-    /// conversation it never saw (a direct message opened by someone else meanwhile) is unread.
-    fn mark_unread_from_seen(&self) {
-        let current = self.current.get_untracked();
-        let fresh_device = self.seen.with_untracked(HashMap::is_empty);
-        let latest: Vec<(Id, Id)> =
-            self.channels.with_untracked(|cs| cs.iter().filter_map(|c| c.last_message_id.map(|last| (c.id, last))).collect());
-        let mut newly_unread = Vec::new();
-        self.seen.update(|seen| {
-            for (channel, last) in latest {
-                match seen.get(&channel) {
-                    Some(seen_id) if *seen_id >= last => {}
-                    Some(_) if Some(channel) != current => newly_unread.push(channel),
-                    Some(_) => {
-                        seen.insert(channel, last);
-                    }
-                    None if fresh_device || Some(channel) == current => {
-                        seen.insert(channel, last);
-                    }
-                    None => newly_unread.push(channel),
-                }
-            }
-        });
-        self.save_seen();
-        if !newly_unread.is_empty() {
-            self.unread.update(|u| u.extend(newly_unread));
-        }
-    }
-
-    /// Records that the messages of `channel` up to `message` were seen.
-    fn mark_seen(&self, channel: Id, message: Id) {
-        let mut changed = false;
-        self.seen.update(|seen| {
-            if seen.get(&channel).is_none_or(|old| *old < message) {
-                seen.insert(channel, message);
-                changed = true;
-            }
-        });
-        if changed {
-            self.save_seen();
-        }
-    }
-
-    fn save_seen(&self) {
-        let pairs: Vec<(Id, Id)> = self.seen.with_untracked(|s| s.iter().map(|(k, v)| (*k, *v)).collect());
-        if let (Some(s), Ok(text)) = (storage(), serde_json::to_string(&pairs)) {
-            let _ = s.set_item(SEEN_KEY, &text);
         }
     }
 
@@ -700,9 +651,6 @@ impl Store {
             if let Ok(messages) = api::get::<Vec<Message>>(&format!("/api/channels/{id}/messages?limit={PAGE}")).await
                 && self.current.get_untracked() == Some(id)
             {
-                if let Some(last) = messages.last() {
-                    self.mark_seen(id, last.id);
-                }
                 let oldest_fetched = messages.first().map(|m| m.id);
                 let gap = messages.len() == PAGE && matches!((newest_shown, oldest_fetched), (Some(n), Some(o)) if o > n);
                 if gap {
@@ -727,6 +675,10 @@ impl Store {
             if let Ok(marks) = api::get::<Vec<ReadMark>>(&format!("/api/channels/{id}/reads")).await
                 && self.current.get_untracked() == Some(id)
             {
+                let me = self.me_id();
+                if let Some(mine) = marks.iter().find(|m| m.user_id == me && m.thread_root.is_none()) {
+                    self.standing.update(|s| s.read_to(id, mine.message_id));
+                }
                 self.reads.update(|known| {
                     for mark in marks {
                         crate::reads::take(known, mark);
@@ -761,9 +713,6 @@ impl Store {
         self.current.set(Some(id));
         self.screen.set(Screen::Chat);
         self.sidebar_open.set(false);
-        self.unread.update(|u| {
-            u.remove(&id);
-        });
         if let Some(s) = storage() {
             let _ = s.set_item(LAST_CHANNEL_KEY, &id.to_string());
         }
@@ -772,9 +721,6 @@ impl Store {
             match api::get::<Vec<Message>>(&format!("/api/channels/{id}/messages?limit={PAGE}")).await {
                 Ok(messages) if self.current.get_untracked() == Some(id) => {
                     self.more_before.set(messages.len() == PAGE);
-                    if let Some(last) = messages.last() {
-                        self.mark_seen(id, last.id);
-                    }
                     // A message that arrived live while the page was loading is kept.
                     self.messages.update(|shown| *shown = merge(messages, std::mem::take(shown)));
                 }
@@ -870,6 +816,15 @@ impl Store {
 
     /// Takes in an event from the server.
     pub fn apply(&self, event: Event) {
+        // What is unread for the person: someone else's message, the person's own mark (from this device or another).
+        if crate::reads::Standing::moved_by(&event) {
+            let me = self.me_id();
+            let mut ask_again = false;
+            self.standing.update(|s| ask_again = s.hear(me, &event));
+            if ask_again {
+                crate::reads::ask_standing(*self);
+            }
+        }
         match event {
             Event::MessagePosted { message, root } => {
                 let here = self.current.get_untracked() == Some(message.channel_id);
@@ -890,12 +845,6 @@ impl Store {
                         self.code_version.update(|v| *v += 1);
                     }
                     self.messages.update(|list| Self::upsert_message(list, &message));
-                    self.mark_seen(message.channel_id, message.id);
-                }
-                if !here && message.author_id != self.me_id() && root.is_none() {
-                    self.unread.update(|u| {
-                        u.insert(message.channel_id);
-                    });
                 }
             }
             Event::MessageEdited(message) => {
