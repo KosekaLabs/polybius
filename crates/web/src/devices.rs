@@ -69,12 +69,21 @@ fn watch(store: Store, user_id: Id) -> (Signal<Option<Vec<KnownDevice>>>, Signal
             if !devices.is_alive() || asked.get_untracked() != question {
                 return;
             }
+            // (Each the same as before, most of the time: nothing that shows it is told of it then.)
             match answer {
                 Ok(list) => {
-                    problem.set(None);
-                    devices.set(Some(list));
+                    if problem.with_untracked(Option::is_some) {
+                        problem.set(None);
+                    }
+                    if devices.with_untracked(|known| known.as_ref() != Some(&list)) {
+                        devices.set(Some(list));
+                    }
                 }
-                Err(e) => problem.set(Some(e.message)),
+                Err(e) => {
+                    if problem.with_untracked(|known| known.as_deref() != Some(e.message.as_str())) {
+                        problem.set(Some(e.message));
+                    }
+                }
             }
         });
     };
@@ -90,8 +99,9 @@ fn watch(store: Store, user_id: Id) -> (Signal<Option<Vec<KnownDevice>>>, Signal
         here.track();
         load();
     });
+    // (Not while the page is hidden, when nothing of it is seen: the first minute after it shows again catches up.)
     let ticker = Interval::new(60_000, move || {
-        if devices.is_alive() {
+        if devices.is_alive() && web_sys::window().and_then(|w| w.document()).is_some_and(|d| !d.hidden()) {
             load();
         }
     });

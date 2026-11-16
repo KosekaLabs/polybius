@@ -22,8 +22,8 @@ use crate::{
     updates::update_switch,
 };
 
-/// How often the Agents card asks where the agents' work stands while the settings show, in milliseconds: work that
-/// waits its turn, or a background command alone, changes no status it would hear of sooner.
+/// How often the Agents card asks where the agents' work stands while it is in sight, in milliseconds: work that waits
+/// its turn, or a background command alone, changes no status it would hear of sooner.
 const WORK_EVERY_MS: u32 = 3_000;
 
 /// The id of the Agent card (its model, its effort, its sign-in), which each agent's row leads to.
@@ -49,17 +49,20 @@ fn conversations(count: u32) -> String {
 }
 
 /// Where the agents' work stands, as the server says (to the admin only), kept current while the settings show: as
-/// they open, as an agent's status changes (a turn of its, its subagents), and every few seconds besides.
+/// they open, as an agent's status changes (a turn of its, its subagents), and every few seconds besides while the
+/// card is in sight (not while the page is hidden, or the card scrolled away).
 #[derive(Clone, Copy)]
 struct Work {
     list: Signal<Vec<AgentWork>>,
     /// The newest question asked: only its answer counts (an older one may come after it).
     asked: Signal<u32>,
+    /// The card, whose place says whether the question every few seconds is worth asking.
+    card: NodeRef,
 }
 
 impl Work {
     fn follow(store: Store) -> Self {
-        let work = Self { list: create_signal(Vec::new()), asked: create_signal(0) };
+        let work = Self { list: create_signal(Vec::new()), asked: create_signal(0), card: create_node_ref() };
         let agents_busy = create_selector(move || {
             store.statuses.with(|all| {
                 let mut busy: Vec<(Id, u32)> =
@@ -75,7 +78,7 @@ impl Work {
             }
         });
         let ticker = Interval::new(WORK_EVERY_MS, move || {
-            if work.list.is_alive() && store.screen.get_untracked() == Screen::Settings {
+            if work.list.is_alive() && store.screen.get_untracked() == Screen::Settings && crate::ui::in_sight(work.card) {
                 work.refresh();
             }
         });
@@ -92,7 +95,8 @@ impl Work {
         self.asked.set(asked);
         spawn_local(async move {
             let Ok(list) = api::get::<Vec<AgentWork>>("/api/agents/work").await else { return };
-            if self.list.is_alive() && self.asked.get_untracked() == asked {
+            // (The same answer as before, most of the time: nothing that shows it is told of it then.)
+            if self.list.is_alive() && self.asked.get_untracked() == asked && self.list.with_untracked(|known| *known != list) {
                 self.list.set(list);
             }
         });
@@ -266,7 +270,8 @@ pub fn agents_card(store: Store) -> View {
             Keyed(list=agents, view=move |id| agent_row(store, id, work), key=|id| *id)
         }
     };
-    card("Agents", "Only the admin sees this, changes an agent's picture and name, and stops its work.", content)
+    let card = card("Agents", "Only the admin sees this, changes an agent's picture and name, and stops its work.", content);
+    view! { div(r#ref=work.card) { (card) } }
 }
 
 /// One agent: its picture (added, changed or removed), its name, its bio, its username (read only), its work under way

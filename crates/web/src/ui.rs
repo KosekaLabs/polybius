@@ -336,6 +336,19 @@ pub fn before_reorder() {
     }
 }
 
+/// Whether an element is in sight: the page shows, and part of the element is inside the window. What asks the server
+/// every few seconds only to keep something on screen current asks this first, and skips its question otherwise.
+pub fn in_sight(node: NodeRef) -> bool {
+    let Some(window) = web_sys::window() else { return false };
+    if window.document().is_none_or(|d| d.hidden()) {
+        return false;
+    }
+    let Some(element) = node.try_get().and_then(|n| n.dyn_into::<web_sys::Element>().ok()) else { return false };
+    let rect = element.get_bounding_client_rect();
+    let height = window.inner_height().ok().and_then(|h| h.as_f64()).unwrap_or(0.0);
+    rect.height() > 0.0 && rect.bottom() > 0.0 && rect.top() < height
+}
+
 /// Reads the value of an input or text area from its event.
 pub fn input_value(e: &web_sys::Event) -> String {
     e.target()

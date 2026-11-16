@@ -65,20 +65,30 @@ pub(crate) fn update_switch(store: Store, id: Id) -> View {
 
 /// Who else may update (the admin only): each party but the admin, with its switch.
 fn updaters(store: Store) -> View {
+    // (Rebuilt only when what the list shows changes: not when someone's picture, bio or right does, which the
+    // switches follow by themselves.)
+    let parties = create_selector(move || {
+        store.users.with(|all| {
+            all.iter()
+                .filter(|u| !u.is_admin)
+                .map(|u| (u.id, u.display_name.clone(), u.username.clone(), u.is_agent))
+                .collect::<Vec<_>>()
+        })
+    });
     let rows = move || {
-        let parties: Vec<User> = store.users.with(|all| all.iter().filter(|u| !u.is_admin).cloned().collect());
+        let parties = parties.get_clone();
         if parties.is_empty() {
             return view! { p(class="hint") { "No one else is in the workspace yet." } };
         }
         let rows = parties
             .into_iter()
-            .map(|user| {
-                let handle = format!(" @{}{}", user.username, if user.is_agent { " · agent" } else { "" });
-                let switch = update_switch(store, user.id);
+            .map(|(id, display_name, username, is_agent)| {
+                let handle = format!(" @{username}{}", if is_agent { " · agent" } else { "" });
+                let switch = update_switch(store, id);
                 view! {
                     li(class="flex flex-wrap items-center justify-between gap-x-1 gap-y-1/2 py-1/2") {
                         span(class="min-w-0 flex-1 truncate") {
-                            (user.display_name)
+                            (display_name)
                             span(class="text-faint") { (handle) }
                         }
                         div(class="flex shrink-0 items-center gap-1/2") {
@@ -151,6 +161,11 @@ pub fn updates_card(store: Store) -> View {
     let source_text = create_signal(String::new());
     let source_saved = create_signal(String::new());
     let show = move |updates: Updates| {
+        // (While a check or an update is followed, most answers are the same as the one before: nothing that shows
+        // them is told of those.)
+        if info.with_untracked(|known| known.as_ref() == Some(&updates)) {
+            return;
+        }
         // What is being typed stays; what was not changed follows the server.
         if source_text.with_untracked(|typed| source_saved.with_untracked(|saved| typed == saved)) {
             source_text.set(updates.source.clone());
@@ -180,7 +195,9 @@ pub fn updates_card(store: Store) -> View {
                 match answer {
                     Ok(updates) => {
                         misses = 0;
-                        away.set(false);
+                        if away.get_untracked() {
+                            away.set(false);
+                        }
                         let done = !under_way(&updates);
                         show(updates);
                         if done {
@@ -193,7 +210,9 @@ pub fn updates_card(store: Store) -> View {
                     }
                     Err(_) => {
                         misses += 1;
-                        away.set(true);
+                        if !away.get_untracked() {
+                            away.set(true);
+                        }
                         if misses >= AWAY_LIMIT {
                             break;
                         }
@@ -517,11 +536,18 @@ pub fn updates_card(store: Store) -> View {
     };
     // Where updates are announced: a channel (one of the person's), or nowhere.
     let announced = create_selector(move || info.with(|i| i.as_ref().map(|i| (i.announce, i.announce_name.clone()))));
+    // (Rebuilt only when the channels' names change, not with every change to a channel, which would close the menu.)
+    let channels = create_selector(move || {
+        store.channels.with(|cs| {
+            cs.iter()
+                .filter(|c| c.kind == ChannelKind::Channel)
+                .map(|c| (c.id, c.shown_name().to_owned()))
+                .collect::<Vec<(Id, String)>>()
+        })
+    });
     let announce = move || {
         let Some((current, current_name)) = announced.get_clone() else { return view! {} };
-        let mut list: Vec<(Id, String)> = store.channels.with(|cs| {
-            cs.iter().filter(|c| c.kind == ChannelKind::Channel).map(|c| (c.id, c.shown_name().to_owned())).collect()
-        });
+        let mut list = channels.get_clone();
         if let (Some(id), Some(name)) = (current, current_name)
             && !list.iter().any(|(other, _)| *other == id)
         {
