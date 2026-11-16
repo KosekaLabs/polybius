@@ -7,7 +7,12 @@ use polybius_protocol::{AgentServerRead, Id, ServerCall};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::{api, store::Store, ui::icon};
+use crate::{
+    api,
+    i18n::{tr, trf},
+    store::Store,
+    ui::icon,
+};
 
 /// How many of the latest reads show before "Show all".
 const SHOWN: usize = 8;
@@ -82,17 +87,25 @@ impl ServerRead {
 
     /// The "Read the server" switch.
     pub fn read_switch(self) -> View {
-        self.switch(|s| s.on, |s, on| s.on = on, |name| format!("{name} may read the server"))
+        self.switch(|s| s.on, |s, on| s.on = on, |name| trf("{name} may read the server", &[("name", &name)]))
     }
 
     /// The "Read terminals without asking" switch.
     pub fn terminals_switch(self) -> View {
-        self.switch(|s| s.terminals, |s, on| s.terminals = on, |name| format!("{name} reads terminals without asking"))
+        self.switch(
+            |s| s.terminals,
+            |s, on| s.terminals = on,
+            |name| trf("{name} reads terminals without asking", &[("name", &name)]),
+        )
     }
 
     /// The "Anyone may ask it" switch.
     pub fn anyone_switch(self) -> View {
-        self.switch(|s| s.anyone, |s, on| s.anyone = on, |name| format!("Anyone may ask {name} to read the server"))
+        self.switch(
+            |s| s.anyone,
+            |s, on| s.anyone = on,
+            |name| trf("Anyone may ask {name} to read the server", &[("name", &name)]),
+        )
     }
 
     /// Whether one of the rights it qualifies is on (the "Anyone may ask it" row shows only then).
@@ -106,9 +119,9 @@ impl ServerRead {
         let store = self.store;
         let state = self.state;
         let rows = move || {
-            let Some(read) = state.get_clone() else { return view! { p(class="hint mt-0") { "Loading…" } } };
+            let Some(read) = state.get_clone() else { return view! { p(class="hint mt-0") { (tr("Loading…")) } } };
             if read.calls.is_empty() {
-                return view! { p(class="hint mt-0") { "None yet." } };
+                return view! { p(class="hint mt-0") { (tr("None yet.")) } };
             }
             let total = read.calls.len();
             let shown = if all.get() { total } else { total.min(SHOWN) };
@@ -116,7 +129,7 @@ impl ServerRead {
             let more = if shown < total {
                 view! {
                     button(r#type="button", class="btn btn-small btn-glass mt-1/2", on:click=move |_| all.set(true)) {
-                        (format!("Show all {total}"))
+                        (trf("Show all {total}", &[("total", &total)]))
                     }
                 }
             } else {
@@ -131,9 +144,9 @@ impl ServerRead {
             div(class="space-y-1") {
                 div(class="flex items-center justify-between gap-1") {
                     p(class="text-xs text-faint") {
-                        "Its latest reads of the server and of terminals, newest first. Secret-looking values are hidden."
+                        (tr("Its latest reads of the server and of terminals, newest first. Secret-looking values are hidden."))
                     }
-                    button(r#type="button", class="btn btn-icon btn-small btn-glass shrink-0", aria-label="Refresh its latest reads", title="Refresh", on:click=move |_| self.load()) {
+                    button(r#type="button", class="btn btn-icon btn-small btn-glass shrink-0", aria-label=tr("Refresh its latest reads"), title=tr("Refresh"), on:click=move |_| self.load()) {
                         (icon("refresh", "h-4 w-4"))
                     }
                 }
@@ -145,11 +158,12 @@ impl ServerRead {
 
 /// One read, as the list shows it.
 fn row(store: Store, call: ServerCall) -> View {
-    let asker = store.user(call.asked_by).map_or_else(|| "someone who left".to_owned(), |u| u.display_name);
+    let asker = store.user(call.asked_by).map_or_else(|| tr("someone who left").to_owned(), |u| u.display_name);
     let when = format!("{} {}", crate::time::day(call.at), crate::time::clock(call.at));
     let what = shown_call(&call);
     let tip = what.clone();
-    let said = format!("{when} · for {asker} · {}", call.outcome);
+    // (How it went is the server's words.)
+    let said = format!("{when} · {} · {}", trf("for {name}", &[("name", &asker)]), call.outcome);
     let refused = call.outcome.starts_with("refused") || call.outcome.starts_with("denied");
     let said_class = if refused { "block text-xs text-record" } else { "block text-xs text-faint" };
     view! {

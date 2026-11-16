@@ -228,7 +228,7 @@ pub fn SidebarEdge() -> View {
             role="separator",
             tabindex="0",
             aria-orientation="vertical",
-            aria-label="The menu's width",
+            aria-label=crate::i18n::tr("The menu's width"),
             aria-valuemin=format!("{LEAST_PX:.0}"),
             aria-valuemax=move || format!("{:.0}", most_now.get()),
             aria-valuenow=move || format!("{:.0}", now.get()),
