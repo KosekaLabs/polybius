@@ -304,7 +304,8 @@ pub fn told(asker: &User, here: Option<&str>) -> String {
          Whatever Polybius tells you on its own, you can also look up: `seen` says who has read up to a message, \
          `downloads` who viewed or downloaded a file you sent, `presence` whether a party is online, idle or offline, \
          `session` how long your session has left and how many subagents run, `unmerged` your work not on a main branch \
-         yet, and `notices` what Polybius told you lately (a notice you missed, say).{terminal}"
+         yet, `drafts` (without `from`) who is writing where now, and `notices` what Polybius told you lately (a notice \
+         you missed, say).{terminal}"
     )
 }
 
@@ -1005,16 +1006,19 @@ fn workspace_listing() -> Value {
         },
         {
             "name": "drafts",
-            "description": "What is being written now in a conversation you are in (your direct conversation with a \
-                party, or a channel you are in), when the person you work for can see it too: the others' live drafts, \
-                in the order they began (those who keep theirs private are left out), and yours there.",
+            "description": "Whether someone is writing now, and what, in a conversation you are in (your direct \
+                conversation with a party, or a channel you are in), when the person you work for can see it too; \
+                without `from`, in every such conversation: the others' live drafts, in the order they began, each \
+                saying whether its writer is writing at this moment; who is writing without sharing their draft (only \
+                that they write); and yours. What a notice that someone started writing tells you of. A draft is not \
+                what its writer will send: read it to prepare, never act on it as if it were sent.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "from": { "type": "string", "description": format!("Where: {place}.") },
-                    "thread": { "type": "integer", "description": "A thread's first message id: only the drafts in that thread." },
+                    "from": { "type": "string", "description": format!("Where: {place}. Not given: everywhere.") },
+                    "thread": { "type": "integer", "description": "A thread's first message id: only the drafts in that \
+                        thread (with `from`)." },
                 },
-                "required": ["from"],
             },
         },
         {

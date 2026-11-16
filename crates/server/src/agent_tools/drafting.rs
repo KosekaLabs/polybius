@@ -389,27 +389,82 @@ fn shown(draft: &Draft, users: &[User]) -> Value {
     shown
 }
 
-/// `drafts`: what is being written in a place the agent and the asker can both read.
+/// `drafts`: what is being written now in a place the agent and the asker can both read (or in every such place, when
+/// none is given): the others' shared drafts (whether their writer is writing at this moment, or the draft lies there),
+/// who is writing there without sharing their draft, and the agent's own drafts there.
 pub(super) async fn drafts(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Value, String> {
     let agent = caller.agent.id;
     let thread = id_in(arguments, "thread")?;
-    let (channel, said) = readable(state, caller, arguments["from"].as_str().unwrap_or_default()).await?;
-    let Some(channel) = channel else { return Ok(json!({ "from": said, "drafts": [], "yours": [] })) };
-    let thread_root = thread_in(state, &channel, thread).await?;
-    // (What the agent sees: the others' shared drafts where it is, and its own.)
-    let here: Vec<Draft> = state
-        .live
-        .drafts(|d| d.seen_by(agent, &HashSet::from([channel.id])))
-        .into_iter()
-        .filter(|d| d.channel_id == channel.id && (thread_root.is_none() || d.thread_root == thread_root))
-        .collect();
     let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
+    let from = arguments["from"].as_str().map(str::trim).filter(|f| !f.is_empty());
+    // The places looked into: the one asked for, or each the agent is in where the asker may look.
+    let (places, said, thread_root) = match from {
+        Some(from) => {
+            let (channel, said) = readable(state, caller, from).await?;
+            let Some(channel) = channel else { return Ok(json!({ "from": said, "drafts": [], "writing": [], "yours": [] })) };
+            let thread_root = thread_in(state, &channel, thread).await?;
+            (vec![(channel, said.clone())], Some(said), thread_root)
+        }
+        None if thread.is_some() => return Err("`thread` needs `from`: the conversation it is in.".into()),
+        None => {
+            let mut places = Vec::new();
+            for channel in crate::chat::conversations_of(&state.db, agent).await.map_err(failed)? {
+                if let Ok(said) = super::lookups::place_for(state, caller, &channel).await {
+                    places.push((channel, said));
+                }
+            }
+            (places, None, None)
+        }
+    };
+    let ids: HashSet<Id> = places.iter().map(|(c, _)| c.id).collect();
+    let in_place = |channel: Id, root: Option<Id>| ids.contains(&channel) && (thread_root.is_none() || root == thread_root);
+    let named = |channel: Id| places.iter().find(|(c, _)| c.id == channel).map(|(_, said)| said.clone());
+    // (What the agent sees: the others' shared drafts where it is, and its own.)
+    let here: Vec<Draft> =
+        state.live.drafts(|d| d.seen_by(agent, &ids)).into_iter().filter(|d| in_place(d.channel_id, d.thread_root)).collect();
+    let now = crate::db::now();
+    let typing = state.live.track(|tracker| tracker.activities_for(agent));
+    let shown_here = |d: &Draft| {
+        let mut shown = shown(d, &users);
+        // (Writing at this moment: its words changed within the last few seconds.)
+        shown["writing_now"] = Value::Bool(now.saturating_sub(d.updated_at) < crate::drafts::TYPING_LASTS);
+        if from.is_none() {
+            shown["in"] = json!(named(d.channel_id));
+        }
+        shown
+    };
     let (yours, others): (Vec<&Draft>, Vec<&Draft>) = here.iter().partition(|d| d.user_id == agent);
-    Ok(json!({
-        "from": said,
-        "drafts": others.iter().map(|d| shown(d, &users)).collect::<Vec<_>>(),
-        "yours": yours.iter().map(|d| shown(d, &users)).collect::<Vec<_>>(),
-    }))
+    // Who writes there now without sharing their draft: the place's members see only that they write.
+    let mut writing: Vec<Value> = Vec::new();
+    for activity in typing.iter().filter(|a| a.activity == Activity::Typing && a.user_id != agent) {
+        let shared = others
+            .iter()
+            .any(|d| (d.user_id, d.channel_id, d.thread_root) == (activity.user_id, activity.channel_id, activity.thread_root));
+        if shared || !in_place(activity.channel_id, activity.thread_root) {
+            continue;
+        }
+        let Some(user) = users.iter().find(|u| u.id == activity.user_id) else { continue };
+        let mut shown = json!({
+            "author": user.display_name,
+            "username": user.username,
+            "thread": activity.thread_root,
+            "note": "writing; their draft is not shared",
+        });
+        if from.is_none() {
+            shown["in"] = json!(named(activity.channel_id));
+        }
+        writing.push(shown);
+    }
+    let mut answer = json!({
+        "drafts": others.iter().map(|d| shown_here(d)).collect::<Vec<_>>(),
+        "writing": writing,
+        "yours": yours.iter().map(|d| shown_here(d)).collect::<Vec<_>>(),
+        "note": "A draft is not what its writer will send: read it to prepare, never act on it as if it were sent.",
+    });
+    if let Some(said) = said {
+        answer["from"] = json!(said);
+    }
+    Ok(answer)
 }
 
 /// How much of a draft's words the agent is told as its work begins: their end, when there are more (`drafts` shows
@@ -752,8 +807,26 @@ mod tests {
             (got["drafts"][0]["author"].as_str(), got["drafts"][0]["text"].as_str()),
             (Some("Bo"), Some("Lunch at noon?"))
         );
-        assert_eq!(got["drafts"][0]["role"], "member");
+        assert_eq!(
+            (got["drafts"][0]["role"].as_str(), got["drafts"][0]["writing_now"].as_bool()),
+            (Some("member"), Some(true))
+        );
         assert_eq!(got["yours"][0]["text"], "Noon works.");
+        // Cy writes too, without sharing: only that she writes.
+        assert_eq!(
+            got["writing"],
+            json!([{ "author": "Cy", "username": "cy", "thread": null, "note": "writing; their draft is not shared" }])
+        );
+        // Not told where: every conversation the agent is in where the asker may look, each draft saying where.
+        let everywhere = call(&state, &cy, &calls, "drafts", &json!({})).await.unwrap();
+        assert_eq!(
+            (everywhere["drafts"][0]["in"].as_str(), everywhere["drafts"][0]["text"].as_str()),
+            (Some("#team"), Some("Lunch at noon?"))
+        );
+        assert!(everywhere.get("from").is_none());
+        assert!(
+            call(&state, &cy, &calls, "drafts", &json!({ "thread": 2 })).await.unwrap_err().contains("`thread` needs `from`")
+        );
         // Only those in a thread, when one is named.
         let got = call(&state, &bo, &calls, "drafts", &json!({ "from": "#team", "thread": 2 })).await.unwrap();
         assert_eq!((got["drafts"].as_array().unwrap().len(), got["yours"].as_array().unwrap().len()), (0, 0));

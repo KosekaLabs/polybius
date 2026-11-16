@@ -7,34 +7,28 @@
 //! page shown again at once, count once). Fetches by the agents, and by whoever sent the file, are not kept, nor
 //! anything about people's own files.
 //!
-//! At a person's first download of a file an agent sent, the agent is told (on until turned off, in the settings,
-//! Agents: `agent_downloads_{agent}`), once per person and file, as Polybius tells it something for it alone (see
-//! `told`): where the file was sent, with that person's rights, or in its direct conversation with them if they are no
-//! longer there. A session of its at work there takes it into its turn; other work under way there goes first (the
-//! notice waits for it, ten minutes at most); otherwise it works on it as it does when someone comes back online
-//! (`wake`), and may answer only the word quiet, so nothing is posted. Its `downloads` tool looks up the same.
+//! At a person's first download of a file an agent sent, the agent is told, once per person and file, as Polybius
+//! tells it something for it alone (see `told`): where the file was sent, with that person's rights, or in its direct
+//! conversation with them if they are no longer there. It is how Polybius works: no setting turns it off. A session of
+//! its at work there takes it into its turn; other work under way there goes first (the notice waits for it, ten
+//! minutes at most); otherwise it works on it as it does when someone comes back online (`wake`), and may answer only
+//! the word quiet, so nothing is posted. Its `downloads` tool looks up the same.
 
-use axum::{
-    Json,
-    extract::{Path, State},
-};
-use polybius_protocol::{AgentDownloads, Attachment, Channel, Id, Message, User, access::Act};
+use polybius_protocol::{Attachment, Channel, Id, Message, User};
 
 use crate::{
     AppState,
-    access::Access,
     db::Db,
     error::{ApiError, ApiResult},
 };
 
 /// A fetch counts again only this long after the person's last one of that file and kind (a minute).
 const AGAIN_AFTER: i64 = 60 * 1000;
-/// How long telling the agent waits for other work in the place to end (ten minutes), and how often it looks.
+/// How long telling the agent waits for other work in the place to end (ten minutes).
 const WAIT_AT_MOST: std::time::Duration = std::time::Duration::from_secs(10 * 60);
-const LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// What the agent's instructions say of it, when it is on for the agent.
-const TOLD: &str = "\n\nWhen someone downloads a file you sent, Polybius tells you so once (where you sent it, for you \
+/// What the agent's instructions say of it.
+pub const TOLD: &str = "\n\nWhen someone downloads a file you sent, Polybius tells you so once (where you sent it, for you \
      alone: no one sees it): act on it only if it matters (they now have what you meant them to get); otherwise answer \
      only the word quiet, and nothing is posted.";
 
@@ -165,21 +159,6 @@ pub(crate) async fn fetches(db: &Db, attachment: Id) -> ApiResult<Vec<Fetched>> 
     Ok(found)
 }
 
-fn key(agent: Id) -> String {
-    format!("agent_downloads_{agent}")
-}
-
-/// Whether `agent` is told when someone downloads a file it sent: on unless turned off (`0`).
-pub async fn on(state: &AppState, agent: Id) -> bool {
-    let kept = crate::db::setting(&state.db, &key(agent)).await.ok().flatten();
-    kept.is_none_or(|kept| kept.trim() != "0")
-}
-
-/// What the agent's instructions say of it: a line when it is on for `agent`; nothing when it is off.
-pub async fn instructions(state: &AppState, agent: Id) -> &'static str {
-    if on(state, agent).await { TOLD } else { "" }
-}
-
 /// Where the agent is told that `person` downloaded a file sent in `sent_in`: there (the message's thread, `thread`),
 /// if they are in it; else its direct conversation with them (opened if need be).
 async fn where_told(
@@ -233,19 +212,12 @@ fn words(person: &User, file: &str, message: Id, here: bool, from: &str, at: i64
     )
 }
 
-/// Tells `agent` that `person` downloaded `file`, sent with `message`, at `at`, if it is on for it and it can work:
-/// into the turn of its session at work there, or, once no other work is under way there (ten minutes at most), as
-/// `told::tell_in` does.
+/// Tells the agent that sent `file` (`agent`) that `person` downloaded it, with `message`, at `at`, if it can work:
+/// as `told::deliver` does, waiting ten minutes at most for other work there.
 async fn tell(state: &AppState, agent: &User, person: &User, file: &Attachment, message: &Message, at: i64) {
-    if !on(state, agent.id).await {
-        return;
-    }
-    let Some(config) = crate::agents::configured_in(&state.db).await else { return };
-    if config.username != agent.username {
-        return;
-    }
-    if let Some(problem) = crate::work::unable(state, &config).await {
-        tracing::info!("{} is not told that {} downloaded a file: {problem}", agent.username, person.username);
+    let what = format!("that {} downloaded file {}", person.username, file.id);
+    let Some((config, working)) = crate::told::working_agent(state, &what).await else { return };
+    if working.id != agent.id {
         return;
     }
     let Ok(Some(sent_in)) = crate::chat::channel_by_id(&state.db, message.channel_id).await else { return };
@@ -253,68 +225,13 @@ async fn tell(state: &AppState, agent: &User, person: &User, file: &Attachment, 
     let (channel, thread) = match where_told(state, agent, person, &sent_in, message.thread_root).await {
         Ok(told) => told,
         Err(problem) => {
-            tracing::warn!("{} could not be told that {} downloaded a file: {problem}", agent.username, person.username);
+            tracing::warn!("{} could not be told {what}: {problem}", agent.username);
             return;
         }
     };
     let here = channel.id == sent_in.id;
-    let place = (channel.id, thread);
     let say = |joined| words(person, &file.name, message.id, here, &from, at, joined);
-    let until = std::time::Instant::now() + WAIT_AT_MOST;
-    loop {
-        if crate::resident::at_work(place) && crate::work::tell_session(place, &say(true)).await {
-            tracing::info!("{} is told in its session that {} downloaded file {}", agent.username, person.username, file.id);
-            return;
-        }
-        let busy = crate::jobs::snapshot().iter().any(|job| (job.channel_id, job.thread_root) == place);
-        if !busy {
-            break;
-        }
-        if std::time::Instant::now() >= until {
-            tracing::info!("{} is not told that {} downloaded file {}: busy there", agent.username, person.username, file.id);
-            return;
-        }
-        tokio::time::sleep(LOOK_EVERY).await;
-    }
-    tracing::info!("{} is told that {} downloaded file {}", agent.username, person.username, file.id);
-    let told = crate::told::tell_in(state, agent, person, &channel, thread, at, &say(false), async |c, m, job, w| {
-        crate::work::work(state, &config, agent, c, m, job, crate::work::Asked::Told(w)).await
-    })
-    .await;
-    if let Err(problem) = told {
-        tracing::warn!("{} could not be told that {} downloaded a file: {problem}", agent.username, person.username);
-    }
-}
-
-/// The agent `id`, for whoever may change the agents' settings: refused to anyone else, not found if it is not an
-/// agent.
-async fn agent_for(state: &AppState, access: &Access, id: Id) -> ApiResult<User> {
-    access.require(Act::ManageAgent)?;
-    crate::auth::user_by_id(&state.db, id)
-        .await?
-        .filter(|u| u.is_agent)
-        .ok_or_else(|| ApiError::NotFound("There is no such agent.".into()))
-}
-
-/// `GET /api/agents/{id}/downloads`: whether an agent is told when someone downloads a file it sent.
-pub async fn view(State(state): State<AppState>, access: Access, Path(id): Path<Id>) -> ApiResult<Json<AgentDownloads>> {
-    let agent = agent_for(&state, &access, id).await?;
-    Ok(Json(AgentDownloads { on: on(&state, agent.id).await }))
-}
-
-/// `PUT /api/agents/{id}/downloads`: whether an agent is told when someone downloads a file it sent, from the next one.
-pub async fn edit(
-    State(state): State<AppState>,
-    access: Access,
-    Path(id): Path<Id>,
-    Json(form): Json<AgentDownloads>,
-) -> ApiResult<Json<AgentDownloads>> {
-    let agent = agent_for(&state, &access, id).await?;
-    crate::db::set_setting(&state.db, &key(agent.id), (!form.on).then_some("0")).await?;
-    let on = on(&state, agent.id).await;
-    let turned = if on { "on" } else { "off" };
-    tracing::info!("{} turned {turned} telling {} when someone downloads its files", access.me.username, agent.username);
-    Ok(Json(AgentDownloads { on }))
+    crate::told::deliver_as_work(state, &config, agent, person, &channel, thread, at, &say, WAIT_AT_MOST, &what).await;
 }
 
 #[cfg(test)]
@@ -362,6 +279,7 @@ mod tests {
         assert!(elsewhere.contains("which you sent in #general") && elsewhere.contains("direct conversation with Ada"));
         let joined = words(&ada, "plot.png", 1234, true, "#general", at, true);
         assert!(joined.starts_with("Polybius tells you, for you alone") && joined.contains("Carry on with your work"));
+        assert!(TOLD.contains("downloads a file you sent"));
     }
 
     #[tokio::test]
@@ -391,7 +309,10 @@ mod tests {
 
     #[tokio::test]
     async fn only_people_s_fetches_of_what_an_agent_sent_are_kept() {
-        use axum::{body::Body, extract::Request};
+        use axum::{
+            body::Body,
+            extract::{Path, Request, State},
+        };
         let (state, data, users) = crate::agent_tools::tests::workspace("downloads-serve").await;
         let (bo, cy, agent) = (&users[1], &users[2], &users[3]);
         // The agent's plot (1) and Bo's notes (2), sent in #team, on disk.
@@ -436,28 +357,6 @@ mod tests {
         let kept: Vec<(Id, Fetch)> = fetches(&state.db, 1).await.unwrap().iter().map(|f| (f.user, f.kind)).collect();
         assert_eq!(kept, [(bo.id, Fetch::View), (bo.id, Fetch::Download)]);
         assert!(fetches(&state.db, 2).await.unwrap().is_empty());
-        drop(state);
-        let _ = std::fs::remove_dir_all(&data);
-    }
-
-    #[tokio::test]
-    async fn only_a_head_turns_it_off() {
-        let (state, data, users) = crate::agent_tools::tests::workspace("downloads-setting").await;
-        let (ada, bo, agent) = (&users[0], &users[1], &users[3]);
-        let as_ = async |u: &User| crate::access::tests::as_access(&state, u).await;
-        let refused = edit(State(state.clone()), as_(bo).await, Path(agent.id), Json(AgentDownloads { on: false })).await;
-        assert!(matches!(refused, Err(ApiError::Forbidden(_))));
-        assert!(matches!(view(State(state.clone()), as_(ada).await, Path(bo.id)).await, Err(ApiError::NotFound(_))));
-        assert_eq!(view(State(state.clone()), as_(ada).await, Path(agent.id)).await.unwrap().0, AgentDownloads { on: true });
-        assert!(instructions(&state, agent.id).await.contains("downloads a file you sent"));
-        let Json(off) =
-            edit(State(state.clone()), as_(ada).await, Path(agent.id), Json(AgentDownloads { on: false })).await.unwrap();
-        assert_eq!((off, on(&state, agent.id).await), (AgentDownloads { on: false }, false));
-        assert_eq!(instructions(&state, agent.id).await, "");
-        let Json(again) =
-            edit(State(state.clone()), as_(ada).await, Path(agent.id), Json(AgentDownloads { on: true })).await.unwrap();
-        assert_eq!(again, AgentDownloads { on: true });
-        assert_eq!(crate::db::setting(&state.db, &key(agent.id)).await.unwrap(), None);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

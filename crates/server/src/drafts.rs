@@ -62,12 +62,14 @@ pub fn words(body: &str) -> String {
 /// What to tell, and to whom.
 pub type Told = Vec<(Arc<[Id]>, Event)>;
 
-/// What a change to a draft makes happen: what to tell whom, and whether its writer is typing there (`Some(true)`: its
-/// words changed; `Some(false)`: none are left).
+/// What a change to a draft makes happen: what to tell whom, whether its writer is typing there (`Some(true)`: its
+/// words changed; `Some(false)`: none are left), and whether the draft began: the message box went from empty (no
+/// words, no files, no recording: no draft) to not empty, and someone starts writing there.
 #[derive(Debug, Default, PartialEq)]
 pub struct Outcome {
     pub told: Told,
     pub typing: Option<bool>,
+    pub began: bool,
 }
 
 /// A draft as the database keeps it: its text, its files' ids, when it began and when it last changed.
@@ -152,14 +154,16 @@ impl Drafts {
             audience: audience.clone(),
         };
         if next.is_empty() {
-            return Outcome { told: self.end(key, None), typing };
+            return Outcome { told: self.end(key, None), typing, began: false };
         }
+        // (An emptied draft is gone: there is none before only when the box was empty.)
+        let began = before.is_none();
         let changed_content =
             before.as_ref().is_none_or(|k| k.body != next.body || ids(&k.attachments) != ids(&next.attachments));
         let changed = changed_content || before.as_ref().is_some_and(|k| k.recording.is_some() != next.recording.is_some());
         if !changed {
             // (The audience is kept as it was told.)
-            return Outcome { told: Vec::new(), typing };
+            return Outcome { told: Vec::new(), typing, began };
         }
         if changed_content {
             self.unwritten.insert(key);
@@ -176,7 +180,7 @@ impl Drafts {
             told.push((audience, Event::Draft(shown(key, &next))));
         }
         self.kept.insert(key, next);
-        Outcome { told, typing }
+        Outcome { told, typing, began }
     }
 
     /// Ends a draft: it was emptied, or sent (`posted`: the message it became). Its audience hears it is gone.
@@ -346,6 +350,10 @@ pub async fn take(state: &AppState, connection: u64, me: Id, update: DraftUpdate
     let now = crate::db::now();
     let outcome = state.live.drafts(|d| d.update(me, connection, update, attachments, &audience.members, now));
     tell(state, outcome.told);
+    // (An agent in the place may be told someone started writing there, see `writing`.)
+    if outcome.began {
+        crate::writing::began(state, me, key.1, key.2);
+    }
     if let Some(on) = outcome.typing {
         typing(state, me, key.1, key.2, on, audience).await;
     }
@@ -535,7 +543,7 @@ mod tests {
     fn a_draft_goes_to_the_others_in_its_place() {
         let mut drafts = Drafts::default();
         let outcome = drafts.update(ADA, 1, update("Hel"), Vec::new(), &members(), 1_000);
-        assert_eq!(outcome.typing, Some(true));
+        assert_eq!((outcome.typing, outcome.began), (Some(true), true));
         assert_eq!(audience(&outcome.told), vec![vec![BO, CY]], "its writer is left out");
         let Event::Draft(draft) = &outcome.told[0].1 else { panic!("{:?}", outcome.told) };
         assert_eq!((draft.body.as_str(), draft.started_at, draft.recording), ("Hel", 1_000, false));
@@ -544,9 +552,13 @@ mod tests {
         let outcome = drafts.update(ADA, 1, update("Hello"), Vec::new(), &members(), 1_250);
         let Event::Draft(draft) = &outcome.told[0].1 else { panic!() };
         assert_eq!((draft.body.as_str(), draft.started_at, draft.updated_at), ("Hello", 1_000, 1_250));
+        assert!(!outcome.began);
 
         // The same again: nothing to tell, and no typing.
         assert_eq!(drafts.update(ADA, 1, update("Hello"), Vec::new(), &members(), 1_500), Outcome::default());
+
+        // However long it lay untouched, a box that is not empty begins nothing when written in again.
+        assert!(!drafts.update(ADA, 1, update("Hello?"), Vec::new(), &members(), 1_500 + 3_600_000).began);
 
         // Emptied, it is gone for everyone, and typing stops.
         let outcome = drafts.update(ADA, 1, update("  "), Vec::new(), &members(), 2_000);
@@ -559,6 +571,13 @@ mod tests {
             )]
         );
         assert!(drafts.seen_by(BO, &HashSet::from([HERE])).is_empty());
+
+        // Emptied, the next start begins it again: a word, a file, a recording alike.
+        assert!(drafts.update(ADA, 1, update("Again"), Vec::new(), &members(), 3_000).began);
+        drafts.update(ADA, 1, update(""), Vec::new(), &members(), 3_100);
+        assert!(drafts.update(ADA, 1, update("\u{FFFC}"), vec![file(7)], &members(), 3_200).began);
+        drafts.update(ADA, 1, update(""), Vec::new(), &members(), 3_300);
+        assert!(drafts.update(ADA, 1, DraftUpdate { recording: true, ..update("") }, Vec::new(), &members(), 3_400).began);
     }
 
     #[test]
