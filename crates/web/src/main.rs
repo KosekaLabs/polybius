@@ -12,6 +12,7 @@ mod channels;
 mod chat;
 mod code;
 mod composer;
+mod crash;
 mod devices;
 mod drafts;
 mod edit;
@@ -47,6 +48,8 @@ mod version;
 mod welcome;
 
 fn main() {
+    // First, so that a bug anywhere after shows rather than silently stopping the page.
+    crash::show_on_panic();
     appearance::register_service_worker();
     sycamore::render(app::App);
 }

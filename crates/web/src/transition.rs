@@ -113,6 +113,17 @@ pub fn finish_running() {
     skip(&running.transition);
 }
 
+/// Ends the transition under way without making anything (for when the app's own code can no longer run: a panic).
+/// Never panics itself.
+pub fn drop_running() {
+    let transition =
+        RUNNING.try_with(|r| r.try_borrow().ok().and_then(|r| r.as_ref().map(|r| r.transition.clone()))).ok().flatten();
+    if let Some(transition) = transition {
+        skip(&transition);
+    }
+    unmark();
+}
+
 /// Takes the transition `id` off the books if it is still the one under way; says whether it was.
 fn settle(id: u32) -> bool {
     RUNNING.with_borrow_mut(|r| {
