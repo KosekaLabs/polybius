@@ -377,15 +377,32 @@ fn build_path() -> OsString {
     std::env::join_paths(dirs).unwrap_or_default()
 }
 
-/// Where the release build puts the server's binary: in `CARGO_TARGET_DIR` if it is set, else in the build's `target`.
-fn built_binary(build: &Path) -> PathBuf {
+/// Where the builds in `build` put what they make: `CARGO_TARGET_DIR` if it is set, else the build's `target`.
+fn target_of(build: &Path) -> PathBuf {
     let target = std::env::var_os("CARGO_TARGET_DIR").filter(|t| !t.is_empty()).map(PathBuf::from);
-    let target = match target {
+    match target {
         Some(target) if target.is_absolute() => target,
         Some(target) => build.join(target),
         None => build.join("target"),
-    };
-    target.join("release").join("polybius")
+    }
+}
+
+/// Where the release build puts the server's binary.
+fn built_binary(build: &Path) -> PathBuf {
+    target_of(build).join("release").join("polybius")
+}
+
+/// The Cargo target folder updates build in, for its clean (see `builds`): only in a build folder Polybius made (marked
+/// so), and only inside it (a `CARGO_TARGET_DIR` elsewhere is the server's admin's own, never cleaned).
+pub(crate) fn update_target(layout: &Layout) -> Option<PathBuf> {
+    let build = layout.build()?;
+    let target = target_of(&build);
+    (build.join(".git").join(MARK).is_file() && target.starts_with(&build) && target != build).then_some(target)
+}
+
+/// Whether an update (or a rollback) is under way.
+pub(crate) fn under_way() -> bool {
+    RUNNING.try_lock().is_err()
 }
 
 /// The build folder (`Layout::build`), if Polybius may build there: outside the workspace's folder, and either made by
@@ -603,6 +620,8 @@ async fn run(
     )
     .map_err(|e| format!("its log could not be written ({e})"))?;
     check_out(state, &ready, &log).await.map_err(|e| format!("the source could not be checked out ({e})"))?;
+    // (A clean of the build folders under way ends first: it never meets a build.)
+    let _no_clean = crate::builds::hold().await;
     step(commit, "Building the server", started_at);
     build(&ready, &ready.build, &["cargo", "build", "--release", "-p", "polybius-server"], &log)
         .await
@@ -1189,6 +1208,10 @@ pub fn started(state: &AppState) {
     }
     let body = outcome(&restart);
     tracing::info!("{body}");
+    if restart.why == Why::Update {
+        // (What the update's build left behind is cleaned at the next quiet moment.)
+        crate::builds::due_now();
+    }
     let state = state.clone();
     tokio::spawn(async move {
         // (For whom the agent updated, by their name now.)

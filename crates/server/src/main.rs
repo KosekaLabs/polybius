@@ -11,6 +11,7 @@ mod approvals;
 mod archive;
 mod auth;
 mod backups;
+mod builds;
 mod channel_data;
 mod chat;
 mod cli;
@@ -276,6 +277,7 @@ fn api() -> Router<AppState> {
         .route("/pulls/{id}", get(pulls::view).patch(pulls::edit))
         .route("/pulls/{id}/reviews", post(pulls::review))
         .route("/backups", get(backups::view).put(backups::edit).post(backups::backup_now))
+        .route("/builds", get(builds::view).put(builds::edit).post(builds::clean_now))
         .route("/address", get(address::view).put(address::edit))
         .route("/updates", get(updates::view).put(updates::edit).post(updates::update_now))
         .route("/updates/check", post(updates::check_now))
@@ -443,6 +445,7 @@ pub async fn serve(layout: Layout) -> Result<()> {
     agents::ensure(&state).await;
     approvals::expire_left(&state).await;
     backups::schedule(state.clone());
+    builds::start(&state);
     looks::start(&state);
     presence::start(&state).await;
     screentime::start(&state).await;

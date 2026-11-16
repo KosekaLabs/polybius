@@ -40,6 +40,10 @@ Commands:
   backups keep N               Sets how many backups are kept.
   restore NAME|PATH            Puts a backup back in place of the workspace (the server stopped). What was there is
                                set aside in the workspace's folder first.
+  builds                       Lists the build folders Polybius cleans (the agent's and the updates'), what they
+                               hold, and the last clean.
+  builds clean [--dry-run]     Cleans them now: what was not used for a while, and what is over each folder's
+                               limit, goes in whole pieces (--dry-run: only says what would go).
   port [N]                     Shows the address and its port, or moves Polybius to port N.
   export CHANNEL FILE          Writes a channel's repository, its branches and tags, to a git bundle.
   monitor allow USERNAME       Lets a member, or an agent, watch the server's resources in the web app (the admin
@@ -277,7 +281,7 @@ fn said(error: ApiError) -> String {
 }
 
 /// A size in bytes, in words (as the app writes them).
-fn size(bytes: i64) -> String {
+pub(crate) fn size(bytes: i64) -> String {
     #[allow(clippy::cast_precision_loss)]
     let b = bytes as f64;
     match b {
@@ -505,6 +509,13 @@ async fn execute(state: &AppState, words: &[String], serving: bool) -> std::resu
             let count: i64 = count.parse().map_err(|_| "Keep a number of backups (1 to 365).")?;
             backups::set(state, None, Some(count)).await.map_err(said)?;
             Ok(format!("The last {count} backups are kept."))
+        }
+        ("builds", []) => crate::builds::described(state).await.map_err(said),
+        ("builds", ["clean"]) => {
+            crate::builds::clean(state, true, false).await.map(|r| crate::builds::report_in_words(&r)).map_err(|r| r.said())
+        }
+        ("builds", ["clean", "--dry-run"] | ["--dry-run", "clean"]) => {
+            crate::builds::clean(state, true, true).await.map(|r| crate::builds::report_in_words(&r)).map_err(|r| r.said())
         }
         ("port", []) => {
             let url = crate::address::url_in(&state.db).await.map_err(said)?;
