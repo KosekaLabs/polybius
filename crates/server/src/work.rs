@@ -12,8 +12,10 @@
 //! every channel, whoever asks.
 //!
 //! It runs contained, by bubblewrap: besides the above it sees the system's programs, the Rust toolchain and Node read only,
-//! and its own folder (`agent/`: its Claude Code sign-in, its memory, its caches, the copies), and nothing else of the
-//! server: not the workspace's database, keys, settings or command line, not anyone's home. Everything the agent could
+//! its own folder (`agent/`: its Claude Code sign-in, its memory, its caches, the copies), the data folders of the
+//! channels of the person asking (see `channel_data`), and what the admin lets it reach (server folders, the graphics
+//! cards: see `agent_access`), and nothing else of the server: not the workspace's database, keys, settings or command
+//! line, not anyone's home. Everything the agent could
 //! leave behind in its folder (a link pointing elsewhere, a git hook or setting in a copy, a Claude Code setting) is
 //! only ever acted on inside a container too: the server itself never follows a link in it, never runs git in it, and
 //! takes its commits from a bundle. Claude Code's settings are the server's own, read only. The network is still the
