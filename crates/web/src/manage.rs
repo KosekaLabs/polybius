@@ -84,6 +84,10 @@ impl Work {
     }
 
     fn refresh(self) {
+        // (Called after a stop's answer comes, when the settings may have gone meanwhile.)
+        if !self.asked.is_alive() {
+            return;
+        }
         let asked = self.asked.get_untracked().wrapping_add(1);
         self.asked.set(asked);
         spawn_local(async move {

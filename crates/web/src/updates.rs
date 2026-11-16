@@ -172,7 +172,12 @@ pub fn updates_card(store: Store) -> View {
                 if !info.is_alive() {
                     return;
                 }
-                match api::get::<Updates>("/api/updates").await {
+                let answer = api::get::<Updates>("/api/updates").await;
+                // (Asked again: the settings may have been let go while the server answered.)
+                if !info.is_alive() {
+                    return;
+                }
+                match answer {
                     Ok(updates) => {
                         misses = 0;
                         away.set(false);
