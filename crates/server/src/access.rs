@@ -143,6 +143,18 @@ pub fn require_for(standing: &Standing, act: Act, channel: &Channel) -> ApiResul
     if access::may(standing, act, Some(channel)) { Ok(()) } else { Err(ApiError::Forbidden(access::refusal(act))) }
 }
 
+/// `user` may do `act` (any act but a channel's: their powers are read now), or `403` saying who may.
+pub async fn require_of(db: &Db, user: &User, act: Act) -> ApiResult<()> {
+    require(&standing(db, user).await?, act)
+}
+
+/// `user` may do `act`, an act of the workspace or of a channel (in none: only a head may), which their role alone
+/// decides, or `403` saying who may. (An act of the installation takes their powers: an `Access`, or `standing`.)
+pub fn require_role(user: &User, act: Act) -> ApiResult<()> {
+    debug_assert_ne!(act.scope(), access::Scope::Installation, "{act:?} takes powers");
+    require(&Standing::of(user), act)
+}
+
 /// Whether `user` reaches every channel (a head: their requests to the agent, profiles, cards in any conversation).
 pub fn reaches_every_channel(user: &User) -> bool {
     access::may(&Standing::of(user), Act::ReachEveryChannel, None)
@@ -703,6 +715,62 @@ pub(crate) mod tests {
         assert_eq!(list_admins(State(state.clone()), as_access(&state, cy).await).await.unwrap().0, [ada.id, cy.id]);
         // (A head is no admin, an admin no head: Cy, an admin, makes no head.)
         assert!(matches!(head(cy.clone(), cy.id, true).await, Err(ApiError::Forbidden(_))));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn no_one_reaches_beyond_their_role() {
+        let (state, data, users) = crate::deploy::tests::people("access-isolation").await;
+        let (ada, bo, cy) = (&users[0], &users[1], &users[2]);
+        let make = |name: &'static str, members: Vec<Id>| crate::chat::make_channel(&state, ada, name, "", None, members);
+        let design = make("Design", vec![bo.id, cy.id]).await.unwrap();
+        let plans = make("Plans", vec![bo.id]).await.unwrap();
+        let secret = make("Secret", Vec::new()).await.unwrap();
+        set_lead(&state, &design, bo.id, true).await.unwrap();
+        let lead = |by: User, id: Id, user: Id| {
+            let state = state.clone();
+            async move { grant_lead(State(state.clone()), as_access(&state, &by).await, Path((id, user))).await }
+        };
+        let rename = |by: &User, id: Id| {
+            let form = Json(polybius_protocol::EditChannel { display_name: Some("Mine".into()), ..Default::default() });
+            crate::chat::edit_channel(State(state.clone()), CurrentUser(by.clone()), Path(id), form)
+        };
+        // A lead runs their own channel only: one they are in but do not lead, nothing; one they are not in, not found.
+        assert!(lead(bo.clone(), design.id, cy.id).await.is_ok());
+        assert!(matches!(lead(bo.clone(), plans.id, bo.id).await, Err(ApiError::Forbidden(_))));
+        assert!(matches!(lead(bo.clone(), secret.id, bo.id).await, Err(ApiError::NotFound(_))));
+        assert!(matches!(rename(bo, plans.id).await, Err(ApiError::Forbidden(_))));
+        assert!(matches!(rename(bo, secret.id).await, Err(ApiError::NotFound(_))));
+        // A member uses none of a head's endpoints.
+        let form = Json(polybius_protocol::NewChannel {
+            display_name: "Cy's".into(),
+            topic: String::new(),
+            icon: None,
+            members: Vec::new(),
+        });
+        let made = crate::chat::create_channel(State(state.clone()), CurrentUser(cy.clone()), form).await;
+        assert!(matches!(made, Err(ApiError::Forbidden(_))));
+        let invited = crate::auth::invite(State(state.clone()), CurrentUser(cy.clone())).await;
+        assert!(matches!(invited, Err(ApiError::Forbidden(_))));
+        assert!(matches!(
+            crate::parties::list(State(state.clone()), CurrentUser(cy.clone())).await,
+            Err(ApiError::Forbidden(_))
+        ));
+        assert!(matches!(crate::order::reorder(&state, cy, &[design.id]).await, Err(ApiError::Forbidden(_))));
+        // A head who is no admin runs every channel, even one they are not in, but has no terminal, and changes neither
+        // where updates come from, the backups nor the address.
+        set_head(&state, bo, true).await.unwrap();
+        let bo = &crate::auth::user_by_id(&state.db, bo.id).await.unwrap().unwrap();
+        assert!(rename(bo, secret.id).await.is_ok());
+        let standing = standing(&state.db, bo).await.unwrap();
+        assert!(!access::may(&standing, Act::UseTerminal, None) && !crate::terminal::offered(&standing));
+        let source = polybius_protocol::EditUpdates { source: Some("https://example.com/x.git".into()), ..Default::default() };
+        assert!(matches!(crate::updates::choose(&state, Some(bo), &source).await, Err(ApiError::Forbidden(_))));
+        let backups = crate::backups::view(State(state.clone()), CurrentUser(bo.clone())).await;
+        assert!(matches!(backups, Err(ApiError::Forbidden(_))));
+        let address = crate::address::view(State(state.clone()), CurrentUser(bo.clone())).await;
+        assert!(matches!(address, Err(ApiError::Forbidden(_))));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

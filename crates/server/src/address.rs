@@ -238,9 +238,7 @@ async fn overview(db: &Db) -> ApiResult<Address> {
 
 /// `GET /api/address`: where people reach Polybius (admins only).
 pub async fn view(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Address>> {
-    if !me.is_admin {
-        return Err(ApiError::Forbidden("Only the admin sees and sets the address.".into()));
-    }
+    crate::access::require_of(&state.db, &me, polybius_protocol::access::Act::SetAddress).await?;
     Ok(Json(overview(&state.db).await?))
 }
 
@@ -250,9 +248,7 @@ pub async fn edit(
     CurrentUser(me): CurrentUser,
     Json(form): Json<EditAddress>,
 ) -> ApiResult<Json<Address>> {
-    if !me.is_admin {
-        return Err(ApiError::Forbidden("Only the admin sees and sets the address.".into()));
-    }
+    crate::access::require_of(&state.db, &me, polybius_protocol::access::Act::SetAddress).await?;
     to_completion(async move {
         change(&state, form.port).await?;
         Ok(Json(overview(&state.db).await?))

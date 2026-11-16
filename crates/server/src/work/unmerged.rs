@@ -2,7 +2,7 @@
 //! the main branch got meanwhile, work stopped or cut short by a restart, work kept from an earlier request, commits
 //! held for their authorship (see `authorship`). Each such branch is kept in the database until its commits reach the
 //! main branch (or the branch is gone), and the agent is told of the ones it may merge as each of its turns begins, so
-//! none is forgotten; those held for their authorship it is told to leave, for the admin decides them.
+//! none is forgotten; those held for their authorship it is told to leave, for a head decides them.
 
 use std::collections::{HashMap, hash_map::Entry};
 
@@ -19,8 +19,8 @@ pub(crate) struct Unmerged {
     pub channel: Id,
     pub branch: String,
     /// Why it is there: `clashing`, `stopped`, `kept` or `rewritten`; `authorship` (held for whom its commits are
-    /// attributed to, until the admin decides), `authorship-denied` (the admin denied them), or `approved` (held only
-    /// for commits another card held, which the admin approved since).
+    /// attributed to, until a head decides), `authorship-denied` (a head denied them), or `approved` (held only
+    /// for commits another card held, which a head approved since).
     pub why: String,
     /// The files that clashed, if it clashed; the commits held, if they were held for their authorship.
     pub files: Vec<String>,
@@ -52,7 +52,7 @@ pub(crate) async fn record(state: &AppState, unmerged: &Unmerged) {
     }
 }
 
-/// The branches of a channel that hold the agent's commits for their authorship (waiting for the admin, or denied).
+/// The branches of a channel that hold the agent's commits for their authorship (waiting for a head, or denied).
 pub(crate) async fn held(state: &AppState, channel: Id) -> Vec<Unmerged> {
     let held = [super::authorship::HELD, super::authorship::DENIED];
     kept(state, Some(channel)).await.into_iter().filter(|u| held.contains(&u.why.as_str())).collect()
@@ -172,7 +172,7 @@ pub(crate) async fn sweep(state: &AppState, channel: Option<Id>) -> Vec<(Unmerge
 }
 
 /// What the agent is told of its branches not on their main branch yet, as a turn begins in `place` for `asker`: those
-/// in the channels it may change for them (every channel, for an admin), the ones from this place marked. None if
+/// in the channels it may change for them (every channel, for a head), the ones from this place marked. None if
 /// there are none.
 pub(crate) async fn told(state: &AppState, asker: &User, place: Place) -> Option<String> {
     let left = sweep(state, None).await;
@@ -183,7 +183,7 @@ pub(crate) async fn told(state: &AppState, asker: &User, place: Place) -> Option
     let (mut lines, mut held) = (Vec::new(), Vec::new());
     for (unmerged, main) in &left {
         let Some(channel) = channels.iter().find(|c| c.id == unmerged.channel) else { continue };
-        if !asker.is_admin && !channel.members.contains(&asker.id) {
+        if !crate::access::reaches_every_channel(asker) && !channel.members.contains(&asker.id) {
             continue;
         }
         let here = if unmerged.place == Some(place) { "; from this conversation" } else { "" };
@@ -196,13 +196,13 @@ pub(crate) async fn told(state: &AppState, asker: &User, place: Place) -> Option
             "stopped" => "unfinished: stopped, failed or cut short by a restart".to_owned(),
             "kept" => "unfinished, from an earlier request".to_owned(),
             "rewritten" => format!("it does not build on {main}"),
-            "approved" => "held for the authorship of commits the admin approved since".to_owned(),
+            "approved" => "held for the authorship of commits a head approved since".to_owned(),
             super::authorship::HELD => {
-                held.push(line("waiting for the admin's decision".to_owned()));
+                held.push(line("waiting for a head's decision".to_owned()));
                 continue;
             }
             super::authorship::DENIED => {
-                held.push(line("the admin denied them".to_owned()));
+                held.push(line("a head denied them".to_owned()));
                 continue;
             }
             other => other.to_owned(),
@@ -231,7 +231,7 @@ pub(crate) async fn told(state: &AppState, asker: &User, place: Place) -> Option
     if !held.is_empty() {
         told.push(format!(
             "These branches hold commits of yours attributed to someone else than whom you worked for (or you), so they \
-             wait for the admin, who alone decides whether they come in:\n{}\nLeave them: never merge them yourself; if \
+             wait for a head, who alone decides whether they come in:\n{}\nLeave them: never merge them yourself; if \
              their changes are still wanted, ask whoever asked for them.",
             listed(held)
         ));

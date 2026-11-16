@@ -2,28 +2,28 @@
 //! conversations (`read`), and writing in them as people do, through a draft its members see live (`draft`, `attach`,
 //! `send`, see `drafting`), or at once (`post`), to answer, to pass a message on ("tell Sam I liked the demo") or to
 //! tell someone what needs them. It also sees what the others are writing (`drafts`), updates Polybius (`update`), and
-//! asks to read one of the admin's terminals (`terminal`). Everyone in the workspace, person or agent, is a party, and
-//! each has a role: the admin (exactly one), an agent, or a member.
+//! asks to read one of the server's terminals (`terminal`). Everyone in the workspace, person or agent, is a party, and
+//! each has a role: a head, a member or an agent (and in a channel, a lead).
 //!
 //! They reach Claude Code as an MCP server, which is this very program (`polybius mcp-workspace SOCKET`, bound read
 //! only into the container), beside the approvals relay: each call goes over a socket the server opens for that piece
 //! of work only, outside the agent's folder, and is answered there. They are there in every permission mode. What a
 //! call may do is checked here, never taken from the container: the socket stands for its piece of work, and so for
-//! who asked it (the admin, for a scheduled look).
+//! who asked it (a lead of the channel, or a head, for a scheduled look).
 //!
 //! - The agent writes to any party (in its direct conversation with them), and in a channel only if the asker is in it
 //!   (the agent joins it, as a mention would have it). At most 10 messages a minute in a piece of work (posted or
 //!   sent), none empty, each recorded with who asked.
 //! - The agent reads only where it is a party (its own direct conversations, the channels it is in), and only what the
-//!   asker can see too (a member, the other party of that direct conversation, or the admin): what it reads goes back
+//!   asker can see too (a member, the other party of that direct conversation, or a head): what it reads goes back
 //!   to them. The same holds for the drafts it sees.
 //! - It attaches only files in its own folders (its copies, its inbox, its home), never through a link.
-//! - It updates Polybius only if the admin let it, and only for someone who may update too (the admin, or a party the
+//! - It updates Polybius only if an admin let it, and only for someone who may update too (an admin, or a party an
 //!   admin let), so no one gets through it an update they could not start themselves, and not while its own background
 //!   tasks run (the restart would wait for them). The update starts in the background; the restart waits for the
 //!   agent's work to end.
-//! - It reads one of the admin's terminals (`terminal`, see `terminal_read`) only by asking, each time: a card names the
-//!   terminal and how many of its last lines, with the agent's reason, for the admin alone to decide (whoever asked the
+//! - It reads one of the server's terminals (`terminal`, see `terminal_read`) only by asking, each time: a card names the
+//!   terminal and how many of its last lines, with the agent's reason, for an admin alone to decide (whoever asked the
 //!   agent's work), and only an approval gives it one read-only snapshot of them. Terminals off, or none open, it is not
 //!   even asked.
 
@@ -256,7 +256,8 @@ pub fn told(asker: &User, here: Option<&str>) -> String {
     let terminal = if crate::terminal::shared().enabled() { terminal_read::TOLD } else { "" };
     format!(
         "Your workspace tools (`mcp__{SERVER}__…`) let you see and reach the people here. Everyone in the workspace, \
-         person or agent, is a party, with a role: the admin (one), an agent, or a member. `parties` and `channels` say \
+         person or agent, is a party, with a role: a head (who runs the workspace), a member or an agent; in a channel, \
+         its leads run it. `parties` and `channels` say \
          who is where, and which repositories you may change for whom; `read` reads your direct conversation with a \
          party, or a channel you are in, when {asker} can see it too (with `new` true, only what is new there since you \
          last read it, as a notice gives you to), and `drafts` what is being written there now (your own draft too). \
@@ -367,19 +368,19 @@ fn has_repository(state: &AppState, channel: &Channel) -> bool {
     state.git.path_of(channel.id).is_dir()
 }
 
-/// The channels the agent may know of for the person who asked: every one, unless the admin keeps it to the asker's
-/// channels (the admin's requests see all).
+/// The channels the agent may know of for the person who asked: every one, unless the heads keep it to the asker's
+/// channels (the heads' requests see all).
 async fn known_channels(state: &AppState, caller: &Caller) -> Result<Vec<Channel>, String> {
     let channels = crate::chat::all_channels(&state.db).await.map_err(failed)?;
-    if caller.asker.is_admin || !crate::space::agent_reads_own(&state.db).await {
+    if crate::access::reaches_every_channel(&caller.asker) || !crate::space::agent_reads_own(&state.db).await {
         return Ok(channels);
     }
     Ok(channels.into_iter().filter(|c| c.members.contains(&caller.asker.id)).collect())
 }
 
 /// Every party, with the channels each is in (of those the agent may know of for the asker), and whether the agent may
-/// change each one's repository when they ask (Polybius's own rule: they are in it, or they are the admin, whose
-/// requests reach every channel).
+/// change each one's repository when they ask (Polybius's own rule: they are in it, or they are a head, whose requests
+/// reach every channel).
 async fn parties(state: &AppState, caller: &Caller) -> Result<Value, String> {
     let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
     let channels = known_channels(state, caller).await?;
@@ -584,7 +585,7 @@ async fn post(state: &AppState, caller: &Caller, calls: &Calls, arguments: &Valu
     Ok(json!({ "id": posted.id, "to": said, "thread": posted.thread_root }))
 }
 
-/// A party as it is now (the admin may have changed what it may do since the work began).
+/// A party as it is now (an admin may have changed what it may do since the work began).
 async fn as_now(state: &AppState, user: &User) -> Result<User, String> {
     crate::auth::user_by_id(&state.db, user.id)
         .await
@@ -593,17 +594,17 @@ async fn as_now(state: &AppState, user: &User) -> Result<User, String> {
 }
 
 /// `update`: updates Polybius to what it follows in its update source, if the agent may update and so may whom it
-/// works for (the admin, or a party the admin let), and its session has no background task running (the restart would
+/// works for (an admin, or a party an admin let), and its session has no background task running (the restart would
 /// wait for it). It starts in the background and answers at once; the restart waits for the agent's work to end, which
 /// the answer says.
 async fn update(state: &AppState, caller: &Caller) -> Result<Value, String> {
     let (agent, asker) = (as_now(state, &caller.agent).await?, as_now(state, &caller.asker).await?);
     if !crate::updates::may_update(&agent) {
-        return Err("You may not update Polybius: the admin has not let you (Settings, Updates).".into());
+        return Err("You may not update Polybius: no admin has let you (Settings, Updates).".into());
     }
     if !crate::updates::may_update(&asker) {
         return Err(format!(
-            "{} may not update Polybius, so you cannot update it for them: the admin, or someone the admin lets, can.",
+            "{} may not update Polybius, so you cannot update it for them: an admin, or someone an admin lets, can.",
             asker.display_name
         ));
     }
@@ -650,10 +651,10 @@ async fn readable(state: &AppState, caller: &Caller, from: &str) -> Result<(Opti
             if party.id == agent.id {
                 return Err("That is you: read someone's conversation with you.".into());
             }
-            if party.id != asker.id && !asker.is_admin {
+            if party.id != asker.id && !crate::access::reaches_every_channel(asker) {
                 return Err(format!(
-                    "Only {} and the admin see your conversation with them, and {} asked this work: you cannot read it \
-                     for them.",
+                    "Only {} and the workspace's heads see your conversation with them, and {} asked this work: you \
+                     cannot read it for them.",
                     party.display_name, asker.display_name
                 ));
             }
@@ -664,7 +665,7 @@ async fn readable(state: &AppState, caller: &Caller, from: &str) -> Result<(Opti
             if !channel.members.contains(&agent.id) {
                 return Err(format!("You are not in #{}: you read only the channels you are in.", channel.name));
             }
-            if !channel.members.contains(&asker.id) && !asker.is_admin {
+            if !channel.members.contains(&asker.id) && !crate::access::reaches_every_channel(asker) {
                 return Err(format!(
                     "{} is not in #{}, and asked this work: you cannot read it for them.",
                     asker.display_name, channel.name
@@ -837,25 +838,25 @@ fn listing() -> Value {
     json!({ "tools": [
         {
             "name": "parties",
-            "description": "Everyone in the workspace, people and agents: each is a party, with a role (admin: exactly one; \
-                agent; member), the channels they are in (of those you may know of for the person you work for), and \
-                for each whether you may change its repository when they ask (they are in it; the admin may have any \
-                channel changed), and whether they may update Polybius.",
+            "description": "Everyone in the workspace, people and agents: each is a party, with a role in the workspace \
+                (head: they run it; member; agent), the channels they are in (of those you may know of for the person \
+                you work for), and for each whether you may change its repository when they ask (they are in it; a head \
+                may have any channel changed), and whether they may update Polybius.",
             "inputSchema": { "type": "object", "properties": {} },
         },
         {
             "name": "channels",
-            "description": "The workspace's channels (every one, or only those of the person you work for, as the admin \
+            "description": "The workspace's channels (every one, or only those of the person you work for, as the heads \
                 set it): its id, its fixed name (`#name`, which never changes), the name people see, its topic, whether \
-                it has a repository, and its members with their roles; then the archived channels the admin lets you \
-                read, if any (`archived`, no members; read only).",
+                it has a repository, and its members with their roles there (lead: they run it); then the archived \
+                channels the heads let you read, if any (`archived`, no members; read only).",
             "inputSchema": { "type": "object", "properties": {} },
         },
         {
             "name": "read",
             "description": "Reads a conversation you are in, oldest first: your direct conversation with a party, or a \
                 channel you are in, or a thread in either. Only what the person you work for can see too; and the \
-                archived channels the admin lets you read. With `new`, what is new there since you last read it (your \
+                archived channels the heads let you read. With `new`, what is new there since you last read it (your \
                 own messages included, and what you had read and was edited since): what a notice tells you of, with \
                 the arguments it gives. Without `new` or `before`, what is new if anything is, else the latest messages. \
                 Each message comes with its author, their role and the time, its files where you find them \
@@ -953,21 +954,21 @@ fn listing() -> Value {
         },
         {
             "name": "terminal",
-            "description": "Asks the admin to let you read one of their terminals on the server, once: a card shows them \
+            "description": "Asks an admin to let you read one of the server's terminals, once: a card shows them \
                 the terminal, how many of its last lines and your reason (and warns that a terminal may show secrets), \
                 and only they decide, whoever you work for. The call waits for their answer (10 minutes at most). \
                 Approved, it gives one read-only snapshot of those lines as plain text, with the terminal's name and \
-                the time; denied or unanswered, a refusal: then go on without it, and do not ask again unless the \
-                admin asks you to. Only when the admin turned terminals on and one is open (else it says so without \
+                the time; denied or unanswered, a refusal: then go on without it, and do not ask again unless an \
+                admin asks you to. Only when terminals are on and one is open (else it says so without \
                 asking). Ask only when the request needs what a terminal shows, say exactly why, and never pass on a \
                 secret you read.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "reason": { "type": "string", "description": "Why you need to read it, in a sentence: the admin \
-                        reads it on the card." },
+                        asked reads it on the card." },
                     "session": { "type": "string", "description": "Which terminal: its name (`Terminal 2`), its \
-                        number (`2`) or its id. Not given: the one the admin used last." },
+                        number (`2`) or its id. Not given: the one used last." },
                     "lines": { "type": "integer", "description": "How many of its last lines: 200 if not given, at \
                         most 2000." },
                 },
@@ -978,7 +979,7 @@ fn listing() -> Value {
             "name": "update",
             "description": "Updates Polybius: builds what it follows in its update source (a version branch, dev or a \
                 tag, as set in Settings, Updates), then restarts into the new version. Only when you may update and so \
-                may the person you work for (the admin, or someone the admin lets), and not while your own subagents or \
+                may the person you work for (an admin, or someone an admin lets), and not while your own subagents or \
                 background commands run. It starts in the background and answers at once; Polybius restarts only once \
                 your work ends, so after calling it, say that it started and end your turn at once (do not wait for it \
                 or check on it). Its notice says how it goes.",
@@ -1370,7 +1371,7 @@ pub(crate) mod tests {
         );
         assert!(call(&state, &ada, &calls, "read", &from("@cy")).await.is_ok());
         let refused = call(&state, &bo, &calls, "read", &from("@cy")).await.unwrap_err();
-        assert!(refused.contains("Only Cy and the admin"), "{refused}");
+        assert!(refused.contains("Only Cy and the workspace's heads"), "{refused}");
         let got = call(&state, &bo, &calls, "read", &from("@bo")).await.unwrap();
         assert_eq!(got["messages"], json!([]));
         assert!(crate::chat::direct_of(&state.db, users[3].id, users[1].id).await.unwrap().is_none(), "reading opens nothing");
@@ -1465,7 +1466,7 @@ pub(crate) mod tests {
         assert!(read(json!({ "from": "@ada", "new": true, "before": first })).await.unwrap_err().contains("one or the other"));
         assert!(read(json!({ "from": "@ada", "new": "yes" })).await.is_err());
         let refused = call(&state, &caller(&users, 1), &calls, "read", &json!({ "from": "@ada", "new": true })).await;
-        assert!(refused.unwrap_err().contains("Only Ada and the admin"));
+        assert!(refused.unwrap_err().contains("Only Ada and the workspace's heads"));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

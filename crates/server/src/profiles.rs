@@ -39,20 +39,21 @@ pub struct ProfileQuery {
 
 /// The projects a profile may be filtered by, and that its figures cover, for `viewer` looking at `party`. The rule:
 /// only the projects (channels with a repository) that both the viewer and the party are in, so a profile never tells
-/// anyone of a project they are not in; the admin, who may read everything, sees every project the party is in.
+/// anyone of a project they are not in; a head, who reaches every channel, sees every project the party is in.
 pub fn shared_projects<'a>(channels: &'a [Channel], viewer: &User, party: Id) -> Vec<&'a Channel> {
+    let every = crate::access::reaches_every_channel(viewer);
     channels
         .iter()
         .filter(|c| c.repository.is_some() && c.members.contains(&party))
-        .filter(|c| viewer.is_admin || c.members.contains(&viewer.id))
+        .filter(|c| every || c.members.contains(&viewer.id))
         .collect()
 }
 
 /// The conversations whose time `viewer` may see of `party`: those both are in (channels and direct conversations
-/// alike), and time in none (0). The admin sees every one.
+/// alike), and time in none (0). A head sees every one.
 async fn shared_places(db: &Db, viewer: &User, party: Id) -> ApiResult<HashSet<Id>> {
     let conn = db.conn().await;
-    let mut places = if viewer.is_admin {
+    let mut places = if crate::access::reaches_every_channel(viewer) {
         ids(&conn, "SELECT id FROM channels", ()).await?
     } else {
         let theirs = ids(&conn, "SELECT channel_id FROM members WHERE user_id = ?1", [party]).await?;
@@ -338,14 +339,14 @@ mod tests {
     }
 
     #[test]
-    fn projects_need_both_or_the_admin() {
+    fn projects_need_both_or_a_head() {
         let channels = [channel(1, &[2, 3], true), channel(2, &[2], true), channel(3, &[2, 3], false)];
-        let viewer = |id, is_admin| User {
+        let viewer = |id, head| User {
             id,
             username: String::new(),
             display_name: String::new(),
-            role: if is_admin { polybius_protocol::Role::Head } else { polybius_protocol::Role::Member },
-            is_admin,
+            role: if head { polybius_protocol::Role::Head } else { polybius_protocol::Role::Member },
+            is_admin: false,
             is_agent: false,
             avatar: None,
             may_update: false,

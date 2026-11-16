@@ -341,7 +341,8 @@ pub async fn view(
     let (_, folder) = data_of(&state, id, &me).await?;
     let exists = there(&folder);
     let (size, files) = if exists { measured(folder.clone()).await } else { (0, 0) };
-    let path = if me.is_admin && !me.is_agent { folder.display().to_string() } else { String::new() };
+    let admin = crate::access::powers(&state.db, &me).await?.admin;
+    let path = if admin && !me.is_agent { folder.display().to_string() } else { String::new() };
     Ok(Json(DataFolder { path, exists, size, files }))
 }
 

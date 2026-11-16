@@ -514,7 +514,7 @@ pub async fn serve(
     Ok(response.into_response())
 }
 
-/// `PATCH /api/attachments/{id}`: corrects a voice message's transcript. Its sender (or an admin) may.
+/// `PATCH /api/attachments/{id}`: corrects a voice message's transcript. Its sender may, and those who run the channel.
 pub async fn edit_transcript(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -528,8 +528,15 @@ pub async fn edit_transcript(
     if attachment.kind != AttachmentKind::Voice {
         return Err(ApiError::BadRequest("Only a voice message has a transcript.".into()));
     }
-    if uploader != me.id && !me.is_admin {
-        return Err(ApiError::Forbidden("Only its sender can correct a transcript.".into()));
+    let moderates = polybius_protocol::access::may(
+        &polybius_protocol::access::Standing::of(&me),
+        polybius_protocol::access::Act::Moderate,
+        Some(&channel),
+    );
+    if uploader != me.id && !moderates {
+        return Err(ApiError::Forbidden(
+            "Only its sender, the channel's leads and the workspace's heads can correct a transcript.".into(),
+        ));
     }
     let transcript: String = form.transcript.trim().chars().take(20_000).collect();
     state.db.conn().await.execute("UPDATE attachments SET transcript = ?1 WHERE id = ?2", (transcript.as_str(), id)).await?;

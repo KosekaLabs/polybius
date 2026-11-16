@@ -464,13 +464,14 @@ async fn overview(state: &AppState) -> ApiResult<Backups> {
     })
 }
 
-fn admin_only(me: &polybius_protocol::User) -> ApiResult<()> {
-    if me.is_admin { Ok(()) } else { Err(ApiError::Forbidden("Only the admin sees and sets the backups.".into())) }
+/// `me` is an admin, or `403`.
+async fn admin_only(state: &AppState, me: &polybius_protocol::User) -> ApiResult<()> {
+    crate::access::require_of(&state.db, me, polybius_protocol::access::Act::SetBackups).await
 }
 
 /// `GET /api/backups`: where backups go, the backups there, and how the last attempt went (admins only).
 pub async fn view(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Backups>> {
-    admin_only(&me)?;
+    admin_only(&state, &me).await?;
     Ok(Json(overview(&state).await?))
 }
 
@@ -480,7 +481,7 @@ pub async fn edit(
     CurrentUser(me): CurrentUser,
     Json(form): Json<EditBackups>,
 ) -> ApiResult<Json<Backups>> {
-    admin_only(&me)?;
+    admin_only(&state, &me).await?;
     to_completion(async move {
         set(&state, form.folder.as_deref(), form.keep).await?;
         Ok(Json(overview(&state).await?))
@@ -517,7 +518,7 @@ pub async fn kept(state: &AppState) -> ApiResult<(i64, Vec<Backup>)> {
 
 /// `POST /api/backups`: makes a backup now (admins only).
 pub async fn backup_now(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Backup>> {
-    admin_only(&me)?;
+    admin_only(&state, &me).await?;
     to_completion(async move {
         let folder = folder(&state).await?.ok_or_else(|| ApiError::BadRequest("Choose where backups go first.".into()))?;
         Ok(Json(make(&state, &folder).await?))

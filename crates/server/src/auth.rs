@@ -479,7 +479,8 @@ mod tests {
         // The first account is the admin's, with no channel made for it; the other invite the server printed is spent.
         let printed = [create_invite(&db, None).await.unwrap(), create_invite(&db, None).await.unwrap()];
         let ada = create_account(&db, "ada", "Ada", "!", &token_hash(&printed[0].token)).await.unwrap();
-        assert!(ada.role == Role::Head && ada.is_admin && ada.may_update);
+        assert!(ada.role == Role::Head && ada.may_update);
+        assert!(crate::access::powers(&db, &ada).await.unwrap().admin);
         assert_eq!(user_by_id(&db, ada.id).await.unwrap().as_ref(), Some(&ada));
         assert_eq!(count(&db, "SELECT COUNT(*) FROM channels").await, 0);
         assert_eq!(count(&db, "SELECT COUNT(*) FROM members").await, 0);
@@ -498,7 +499,8 @@ mod tests {
             .unwrap();
         let invite = create_invite(&db, Some(ada.id)).await.unwrap();
         let bo = create_account(&db, "bo", "Bo", "!", &token_hash(&invite.token)).await.unwrap();
-        assert!(bo.role == Role::Member && !bo.is_admin && !bo.may_update);
+        assert!(bo.role == Role::Member && !bo.may_update);
+        assert!(!crate::access::powers(&db, &bo).await.unwrap().admin);
         assert_eq!(user_by_id(&db, bo.id).await.unwrap().as_ref(), Some(&bo));
         assert_eq!(count(&db, &format!("SELECT COUNT(*) FROM members WHERE user_id = {}", bo.id)).await, 0);
         assert_eq!(count(&db, "SELECT COUNT(*) FROM members").await, 1);

@@ -30,7 +30,10 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use polybius_protocol::{AgentFolder, AgentFolders, AgentGpu, Channel, ChannelKind, Id, MAX_AGENT_FOLDERS, User};
+use polybius_protocol::{
+    AgentFolder, AgentFolders, AgentGpu, Channel, ChannelKind, Id, MAX_AGENT_FOLDERS, User,
+    access::{self, Act, Standing},
+};
 
 use crate::{
     AppState,
@@ -216,12 +219,12 @@ pub async fn folders(state: &AppState, agent: Id) -> Vec<AgentFolder> {
     })
 }
 
-/// The server folders bound into the agent's container for a request by `asker`, from those the admin lets it reach
-/// (`folders`), parents first: each with its links resolved, written to when it is written to for the admin and the
-/// asker is the admin, or for a channel of `channels` the asker may change (they are in it, or the admin); read only
+/// The server folders bound into the agent's container for a request by `asker`, from those the admins let it reach
+/// (`folders`), parents first: each with its links resolved, written to when it is written to for the admins and the
+/// asker is an admin, or for a channel of `channels` the asker may change (they are in it, or a head); read only
 /// otherwise. Those that may not be given to an agent (any more) are left out, with a warning. `layout` says where the
 /// workspace's own folders are; `agent` is the agent's username.
-pub fn mounts(layout: &Layout, agent: &str, asker: &User, channels: &[Channel], folders: &[AgentFolder]) -> Vec<Mount> {
+pub fn mounts(layout: &Layout, agent: &str, asker: &Standing, channels: &[Channel], folders: &[AgentFolder]) -> Vec<Mount> {
     let layout = layout.resolved().unwrap_or_else(|_| layout.clone());
     let home = server_home();
     let reserved = crate::work::view::reserved(&layout, agent);
@@ -234,11 +237,12 @@ pub fn mounts(layout: &Layout, agent: &str, asker: &User, channels: &[Channel], 
                 continue;
             }
         };
+        let every = access::may(asker, Act::ReachEveryChannel, None);
         let may = match folder.channel {
             Some(id) => channels
                 .iter()
-                .any(|c| c.id == id && c.kind == ChannelKind::Channel && (asker.is_admin || c.members.contains(&asker.id))),
-            None => asker.is_admin,
+                .any(|c| c.id == id && c.kind == ChannelKind::Channel && (every || c.members.contains(&asker.id))),
+            None => asker.powers.admin,
         };
         if !found.iter().any(|m| m.path == path) {
             found.push(Mount { path, writable: folder.writable && may });
@@ -286,7 +290,7 @@ pub async fn view_folders(
     CurrentUser(me): CurrentUser,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<AgentFolders>> {
-    let agent = agent_for(&state, &me, id, "sees the server folders an agent reaches").await?;
+    let agent = agent_for(&state, &me, id).await?;
     Ok(Json(AgentFolders { folders: folders(&state, agent.id).await }))
 }
 
@@ -298,7 +302,7 @@ pub async fn edit_folders(
     Path(id): Path<Id>,
     Json(form): Json<AgentFolders>,
 ) -> ApiResult<Json<AgentFolders>> {
-    let agent = agent_for(&state, &me, id, "sets the server folders an agent reaches").await?;
+    let agent = agent_for(&state, &me, id).await?;
     let layout = state.layout.resolved().unwrap_or_else(|_| state.layout.clone());
     let channels = crate::chat::all_channels(&state.db).await?;
     let reserved = crate::work::view::reserved(&layout, &agent.username);
@@ -364,11 +368,9 @@ fn gpu_found() -> bool {
     !gpu_devices(FsPath::new("/dev")).is_empty()
 }
 
-/// The agent `id`, for the admin: refused to anyone else, not found if it is not an agent.
-async fn agent_for(state: &AppState, me: &User, id: Id, what: &str) -> ApiResult<User> {
-    if !me.is_admin || me.is_agent {
-        return Err(ApiError::Forbidden(format!("Only the admin {what}.")));
-    }
+/// The agent `id`, for an admin: refused to anyone else, not found if it is not an agent.
+async fn agent_for(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
+    crate::access::require_of(&state.db, me, Act::GiveAgentServerAccess).await?;
     crate::auth::user_by_id(&state.db, id)
         .await?
         .filter(|u| u.is_agent)
@@ -382,7 +384,7 @@ pub async fn view_gpu(
     CurrentUser(me): CurrentUser,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<AgentGpu>> {
-    let agent = agent_for(&state, &me, id, "sees whether an agent may use the graphics cards").await?;
+    let agent = agent_for(&state, &me, id).await?;
     Ok(Json(AgentGpu { on: gpu_on(&state, agent.id).await, found: gpu_found() }))
 }
 
@@ -394,7 +396,7 @@ pub async fn edit_gpu(
     Path(id): Path<Id>,
     Json(form): Json<AgentGpu>,
 ) -> ApiResult<Json<AgentGpu>> {
-    let agent = agent_for(&state, &me, id, "lets an agent use the graphics cards").await?;
+    let agent = agent_for(&state, &me, id).await?;
     crate::db::set_setting(&state.db, &gpu_key(agent.id), form.on.then_some("1")).await?;
     let on = gpu_on(&state, agent.id).await;
     tracing::info!("{} {} {} the graphics cards", me.username, if on { "lets" } else { "keeps" }, agent.username);
@@ -561,7 +563,12 @@ mod tests {
         // Each request: the admin writes where the admin may; Bo, in #general, writes in its folder; Cy writes nowhere.
         // Parents first, whatever the order they were listed in.
         let rights = |asker: &User| -> Vec<(PathBuf, bool)> {
-            mounts(&state.layout, &agent.username, asker, &channels, &kept).into_iter().map(|m| (m.path, m.writable)).collect()
+            let standing =
+                Standing::new(asker, polybius_protocol::Powers { admin: asker.id == admin.id, ..Default::default() });
+            mounts(&state.layout, &agent.username, &standing, &channels, &kept)
+                .into_iter()
+                .map(|m| (m.path, m.writable))
+                .collect()
         };
         let (runs, models, tools, projects) =
             (root.join("srv/runs"), root.join("srv/runs/models"), root.join("srv/tools"), root.join("home/projects"));

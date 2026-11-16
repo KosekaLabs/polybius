@@ -314,11 +314,10 @@ pub async fn setup(state: &AppState) -> ApiResult<Option<AgentSetup>> {
     }))
 }
 
-/// The agent's Claude Code program, for signing in and out; an error if it answers through an API.
-fn claude_bin(me: &User) -> ApiResult<String> {
-    if !me.is_admin {
-        return Err(ApiError::Forbidden("Only the admin signs the agent in or out.".into()));
-    }
+/// The agent's Claude Code program, for signing in and out (an admin: its account is the server's); an error if it
+/// answers through an API.
+async fn claude_bin(state: &AppState, me: &User) -> ApiResult<String> {
+    crate::access::require_of(&state.db, me, polybius_protocol::access::Act::SignInAgent).await?;
     match configured().map(|a| a.backend) {
         Some(Backend::ClaudeCode { bin, .. }) => Ok(bin),
         Some(_) => Err(ApiError::BadRequest("The agent answers through an API: it has nothing to sign in to.".into())),
@@ -328,7 +327,7 @@ fn claude_bin(me: &User) -> ApiResult<String> {
 
 /// `POST /api/agent/sign-in`: starts signing the agent in to Claude; answers Claude's page.
 pub async fn sign_in(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<AgentSignIn>> {
-    let bin = claude_bin(&me)?;
+    let bin = claude_bin(&state, &me).await?;
     let url = crate::work::start_sign_in(&bin, &state.layout).await.map_err(ApiError::Conflict)?;
     Ok(Json(AgentSignIn { url }))
 }
@@ -339,22 +338,22 @@ pub async fn sign_in_code(
     CurrentUser(me): CurrentUser,
     Json(form): Json<AgentCode>,
 ) -> ApiResult<Json<AgentSetup>> {
-    let bin = claude_bin(&me)?;
+    let bin = claude_bin(&state, &me).await?;
     crate::work::finish_sign_in(&bin, &state.layout, &form.code).await.map_err(ApiError::BadRequest)?;
     tracing::info!("{} signed the agent in to Claude", me.username);
     setup(&state).await?.map(Json).ok_or_else(|| ApiError::NotFound("There is no agent in this workspace.".into()))
 }
 
 /// `DELETE /api/agent/sign-in`: gives up a sign-in under way.
-pub async fn cancel_sign_in(CurrentUser(me): CurrentUser) -> ApiResult<()> {
-    claude_bin(&me)?;
+pub async fn cancel_sign_in(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<()> {
+    claude_bin(&state, &me).await?;
     crate::work::cancel_sign_in().await;
     Ok(())
 }
 
 /// `POST /api/agent/sign-out`: signs the agent out of Claude.
 pub async fn sign_out(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<AgentSetup>> {
-    let bin = claude_bin(&me)?;
+    let bin = claude_bin(&state, &me).await?;
     crate::work::sign_out(&bin, &state.layout).await.map_err(ApiError::Conflict)?;
     tracing::info!("{} signed the agent out of Claude", me.username);
     setup(&state).await?.map(Json).ok_or_else(|| ApiError::NotFound("There is no agent in this workspace.".into()))
@@ -392,24 +391,20 @@ pub async fn choose(state: &AppState, model: Option<&str>, effort: Option<&str>,
     Ok(())
 }
 
-/// `GET /api/agent`: the agent, as an admin sees it.
+/// `GET /api/agent`: the agent, as a head sees it.
 pub async fn view(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<AgentSetup>> {
-    if !me.is_admin {
-        return Err(ApiError::Forbidden("Only the admin sees and sets the agent.".into()));
-    }
+    crate::access::require_role(&me, polybius_protocol::access::Act::ManageAgent)?;
     setup(&state).await?.map(Json).ok_or_else(|| ApiError::NotFound("There is no agent in this workspace.".into()))
 }
 
-/// `PUT /api/agent`: an admin chooses the agent's model, how hard it thinks, what it may do on its own and who approves
+/// `PUT /api/agent`: a head chooses the agent's model, how hard it thinks, what it may do on its own and who approves
 /// what it asks.
 pub async fn edit(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
     Json(form): Json<EditAgent>,
 ) -> ApiResult<Json<AgentSetup>> {
-    if !me.is_admin {
-        return Err(ApiError::Forbidden("Only the admin sees and sets the agent.".into()));
-    }
+    crate::access::require_role(&me, polybius_protocol::access::Act::ManageAgent)?;
     choose(&state, form.model.as_deref(), form.effort.as_deref(), form.permissions.as_deref()).await?;
     if let Some(approvals) = form.approvals.as_deref() {
         crate::approvals::choose(&state, approvals).await?;

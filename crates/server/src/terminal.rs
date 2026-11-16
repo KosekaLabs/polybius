@@ -25,13 +25,13 @@
 //! The list of terminals says the same of each, as it stands when asked (`ready`), and where its shell is (its current
 //! folder): a code block's Run offers only the terminals ready for it.
 //!
-//! Only the admin reaches any of it, with their session's cookie alone (a live connection whose session ends, or whose
-//! person stops being the admin, closes within seconds), and a live connection must come from Polybius's own page (its
+//! Only the admins reach any of it (the terminals are the server's, shared by its admins), each with their session's
+//! cookie alone (a live connection whose session ends, or whose person stops being an admin, closes within seconds), and a live connection must come from Polybius's own page (its
 //! `Origin`); nothing here is reachable by the contained agent, and the terminals' descriptors are never inherited by
 //! anything else the server starts. Opening, closing and running are logged; what a command said never is.
 //!
 //! The one way the agent sees a terminal is by asking, each time: its `terminal` tool (see `agent_tools`) puts a card
-//! to the admin naming the terminal and how many of its last lines, and only if the admin approves it is the agent
+//! to an admin naming the terminal and how many of its last lines, and only if an admin approves it is the agent
 //! given one snapshot of them (`Terminals::snapshot`), as plain text (`plain_lines`), read only: never a live stream,
 //! never a keystroke. Terminals off, or none open, it is not even asked.
 
@@ -61,7 +61,10 @@ use axum::{
     routing::{any, delete, get, post},
 };
 use futures_util::{SinkExt, StreamExt};
-use polybius_protocol::{Event, Id, RunCommand, TerminalSession, User};
+use polybius_protocol::{
+    Event, Id, RunCommand, TerminalSession,
+    access::{self, Act, Standing},
+};
 use tokio::{
     io::unix::AsyncFd,
     sync::{broadcast, mpsc},
@@ -69,7 +72,7 @@ use tokio::{
 
 use crate::{
     AppState,
-    auth::CurrentUser,
+    access::Access,
     db::{Db, now},
     error::{ApiError, ApiResult},
 };
@@ -114,13 +117,9 @@ pub fn shared() -> Arc<Terminals> {
     Arc::clone(&SHARED)
 }
 
-/// Whether `person` gets a terminal: the admin, when terminals are on.
-pub fn offered(person: &User) -> bool {
-    shared().enabled && is_admin(person)
-}
-
-fn is_admin(person: &User) -> bool {
-    person.is_admin && !person.is_agent
+/// Whether someone standing as `standing` gets a terminal: an admin, when terminals are on.
+pub fn offered(standing: &Standing) -> bool {
+    shared().enabled && access::may(standing, Act::UseTerminal, None)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1169,36 +1168,31 @@ async fn switched_off() -> ApiError {
     ApiError::NotFound("There is no terminal on this server.".into())
 }
 
-fn admin_only(me: &User) -> ApiResult<()> {
-    if is_admin(me) { Ok(()) } else { Err(ApiError::Forbidden("Only the admin has a terminal.".into())) }
+fn admin_only(access: &Access) -> ApiResult<()> {
+    access.require(Act::UseTerminal)
 }
 
 /// `GET /api/terminal/sessions`: the terminals open.
-async fn list(
-    Extension(terminals): Extension<Arc<Terminals>>,
-    CurrentUser(me): CurrentUser,
-) -> ApiResult<Json<Vec<TerminalSession>>> {
-    admin_only(&me)?;
+async fn list(Extension(terminals): Extension<Arc<Terminals>>, access: Access) -> ApiResult<Json<Vec<TerminalSession>>> {
+    admin_only(&access)?;
     Ok(Json(terminals.list()))
 }
 
 /// `POST /api/terminal/sessions`: opens a terminal.
 async fn create(
     Extension(terminals): Extension<Arc<Terminals>>,
-    CurrentUser(me): CurrentUser,
+    access: Access,
 ) -> ApiResult<(StatusCode, Json<TerminalSession>)> {
-    admin_only(&me)?;
+    admin_only(&access)?;
+    let me = &access.me;
     let terminal = terminals.open(&me.username)?;
     Ok((StatusCode::CREATED, Json(terminal.summary())))
 }
 
 /// `DELETE /api/terminal/sessions/{id}`: closes a terminal.
-async fn close(
-    Extension(terminals): Extension<Arc<Terminals>>,
-    CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
-) -> ApiResult<StatusCode> {
-    admin_only(&me)?;
+async fn close(Extension(terminals): Extension<Arc<Terminals>>, access: Access, Path(id): Path<Id>) -> ApiResult<StatusCode> {
+    admin_only(&access)?;
+    let me = &access.me;
     let terminal = terminals.get(id)?;
     tracing::info!("{} closed by @{} (terminal {id}).", terminal.name(), me.username);
     terminal.hang_up();
@@ -1208,11 +1202,12 @@ async fn close(
 /// `POST /api/terminal/sessions/{id}/run`: runs a command in a terminal.
 async fn run(
     Extension(terminals): Extension<Arc<Terminals>>,
-    CurrentUser(me): CurrentUser,
+    access: Access,
     Path(id): Path<Id>,
     Json(form): Json<RunCommand>,
 ) -> ApiResult<Json<TerminalSession>> {
-    admin_only(&me)?;
+    admin_only(&access)?;
+    let me = &access.me;
     let terminal = terminals.get(id)?;
     if form.command.len() > MAX_COMMAND {
         return Err(ApiError::BadRequest("This command is too long to run.".into()));
@@ -1247,12 +1242,12 @@ fn from_polybius(headers: &HeaderMap, public_origin: &str) -> bool {
 async fn attach(
     State(state): State<AppState>,
     Extension(terminals): Extension<Arc<Terminals>>,
-    CurrentUser(me): CurrentUser,
+    access: Access,
     Path(id): Path<Id>,
     headers: HeaderMap,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
-    if let Err(refused) = admin_only(&me) {
+    if let Err(refused) = admin_only(&access) {
         return refused.into_response();
     }
     if !from_polybius(&headers, &state.public_origin) {
@@ -1827,6 +1822,9 @@ mod tests {
             assert_eq!(call(&app_on, "GET", "/api/terminal/sessions", Some(who), None).await.0, StatusCode::FORBIDDEN);
             assert_eq!(call(&app_on, "POST", "/api/terminal/sessions", Some(who), None).await.0, StatusCode::FORBIDDEN);
         }
+        // A head is no admin: refused too.
+        state.db.conn().await.execute("UPDATE users SET role = 'head' WHERE username = 'bo'", ()).await.unwrap();
+        assert_eq!(call(&app_on, "POST", "/api/terminal/sessions", Some("bo"), None).await.0, StatusCode::FORBIDDEN);
         assert!(on.list().is_empty());
         // The admin opens one, runs a command in it, and closes it.
         let (status, body) = call(&app_on, "POST", "/api/terminal/sessions", Some("ada"), None).await;

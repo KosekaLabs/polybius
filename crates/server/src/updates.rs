@@ -16,8 +16,8 @@
 //! section. When Polybius cannot replace its own files (installed by a package manager: its binary's folder is not its
 //! user's to change), or `POLYBIUS_UPDATES=notify` says so, it only says that an update is out, and how to get it.
 //!
-//! Who updates: the admin, and the parties the admin lets (`may_update`, members or agents); the agent only for someone
-//! who may update too. Only the admin changes the source, and decides who may.
+//! Who updates: the admins, and the parties an admin lets (`may_update`, members or agents); the agent only for someone
+//! who may update too. Only an admin changes the source, and decides who may (see `access`).
 //!
 //! A workspace that deployed itself from one of its channels before (as Polybius once did) goes on as it did: at the
 //! first start without a source, that channel's repository (`deploy_channel`, else the channel named polybius, once it
@@ -39,8 +39,9 @@ use axum::{
     extract::{Path as UrlPath, State},
 };
 use polybius_protocol::{
-    Announce, Channel, ChannelKind, EditUpdates, Event, Id, RunningVersion, UpdateCommit, UpdateGrant, UpdateState, Updates,
-    User,
+    Announce, Channel, ChannelKind, EditUpdates, Event, Id, Powers, RunningVersion, UpdateCommit, UpdateGrant, UpdateState,
+    Updates, User,
+    access::{self, Act, Standing},
 };
 use tokio::process::Command;
 
@@ -708,12 +709,12 @@ pub async fn overview(state: &AppState) -> ApiResult<Updates> {
     })
 }
 
-/// Changes, each if given: the source (empty: the project's own; `who`, if given, must be the admin), what is followed
-/// (empty: the default), and where updates are announced (a channel `who`, if given, is in, or the admin).
+/// Changes, each if given: the source (empty: the project's own; `who`, if given, must be an admin), what is followed
+/// (empty: the default), and where updates are announced (a channel `who`, if given, is in, or any for a head).
 pub async fn choose(state: &AppState, who: Option<&User>, form: &EditUpdates) -> ApiResult<()> {
     if let Some(source) = &form.source {
-        if who.is_some_and(|w| !w.is_admin) {
-            return Err(ApiError::Forbidden("Only the admin changes where Polybius updates from.".into()));
+        if let Some(who) = who {
+            crate::access::require_of(&state.db, who, Act::ChangeUpdateSource).await?;
         }
         let source = if source.trim().is_empty() {
             DEFAULT_SOURCE.to_owned()
@@ -742,7 +743,7 @@ pub async fn choose(state: &AppState, who: Option<&User>, form: &EditUpdates) ->
             let channel = crate::chat::channel_by_id(&state.db, id).await?.filter(|c| {
                 c.kind == ChannelKind::Channel
                     && c.archived_at.is_none()
-                    && who.is_none_or(|w| w.is_admin || c.members.contains(&w.id))
+                    && who.is_none_or(|w| crate::access::reaches_every_channel(w) || c.members.contains(&w.id))
             });
             if channel.is_none() {
                 return Err(ApiError::NotFound("There is no such channel.".into()));
@@ -874,8 +875,9 @@ pub async fn described(state: &AppState) -> ApiResult<String> {
         None => "Updates are announced nowhere (`polybius update announce CHANNEL` chooses where).".to_owned(),
     });
     let users = crate::auth::all_users(&state.db).await?;
+    let admins: Vec<Id> = crate::access::admins(&state.db).await?.iter().map(|a| a.id).collect();
     let granted: Vec<String> =
-        users.iter().filter(|u| u.may_update && !u.is_admin).map(|u| format!("@{}", u.username)).collect();
+        users.iter().filter(|u| u.may_update && !admins.contains(&u.id)).map(|u| format!("@{}", u.username)).collect();
     lines.push(if granted.is_empty() {
         "Only the admins update (`polybius update allow USERNAME` lets someone).".to_owned()
     } else {
@@ -885,17 +887,14 @@ pub async fn described(state: &AppState) -> ApiResult<String> {
     Ok(lines.join("\n"))
 }
 
-/// Whether a party may update Polybius (and roll it back): the admin always, anyone else once the admin lets them.
+/// Whether a party may update Polybius (and roll it back): an admin always, anyone else once an admin lets them (as
+/// read with the party: `User::may_update` holds both).
 pub fn may_update(user: &User) -> bool {
-    user.is_admin || user.may_update
+    access::may(&Standing::new(user, Powers { may_update: user.may_update, ..Powers::default() }), Act::Update, None)
 }
 
-fn updaters_only(me: &User) -> ApiResult<()> {
-    if may_update(me) {
-        Ok(())
-    } else {
-        Err(ApiError::Forbidden("Only the admin, and those the admin lets, update Polybius.".into()))
-    }
+async fn updaters_only(state: &AppState, me: &User) -> ApiResult<()> {
+    crate::access::require_of(&state.db, me, Act::Update).await
 }
 
 /// Lets a party (a member or an agent) update Polybius, or no longer, as the admin `by` decides (none: the server's
@@ -925,16 +924,14 @@ pub async fn set_grant(
     UrlPath(id): UrlPath<Id>,
     Json(form): Json<UpdateGrant>,
 ) -> ApiResult<Json<User>> {
-    if !me.is_admin {
-        return Err(ApiError::Forbidden("Only the admin decides who may update Polybius.".into()));
-    }
+    crate::access::require_of(&state.db, &me, Act::GrantUpdate).await?;
     to_completion(async move { Ok(Json(grant(&state, id, form.may_update, Some(me.id)).await?)) }).await
 }
 
 /// `GET /api/updates`: the updates (those who may update); a check starts when the last one is not recent, or checked
 /// something else.
 pub async fn view(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Updates>> {
-    updaters_only(&me)?;
+    updaters_only(&state, &me).await?;
     let (source, follow) = (source(&state).await?, follows(&state).await?);
     if last_of(&source, &follow).is_none_or(|c| now() - c.at > FRESH) {
         check_soon(&state);
@@ -949,7 +946,7 @@ pub async fn edit(
     CurrentUser(me): CurrentUser,
     Json(form): Json<EditUpdates>,
 ) -> ApiResult<Json<Updates>> {
-    updaters_only(&me)?;
+    updaters_only(&state, &me).await?;
     to_completion(async move {
         choose(&state, Some(&me), &form).await?;
         if form.source.is_some() || form.follows.is_some() {
@@ -962,14 +959,14 @@ pub async fn edit(
 
 /// `POST /api/updates/check`: checks the source now (those who may update), in the background.
 pub async fn check_now(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Updates>> {
-    updaters_only(&me)?;
+    updaters_only(&state, &me).await?;
     check_soon(&state);
     Ok(Json(overview(&state).await?))
 }
 
 /// `POST /api/updates`: updates Polybius to what it follows (those who may update); it goes on in the background.
 pub async fn update_now(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Updates>> {
-    updaters_only(&me)?;
+    updaters_only(&state, &me).await?;
     to_completion(async move {
         apply(&state, &me, None).await?;
         Ok(Json(overview(&state).await?))
@@ -987,7 +984,7 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>
 
 /// `POST /api/updates/rollback`: puts the version before back (those who may update); it goes on in the background.
 pub async fn rollback(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Updates>> {
-    updaters_only(&me)?;
+    updaters_only(&state, &me).await?;
     to_completion(async move {
         roll_back(&state, &me).await?;
         Ok(Json(overview(&state).await?))

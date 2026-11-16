@@ -255,18 +255,16 @@ pub fn gate(socket: Option<&String>) -> mabe::Result<()> {
     }
 }
 
-/// The agent `id`, for the admin: refused to anyone else, not found if it is not an agent.
+/// The agent `id`, for a head: refused to anyone else, not found if it is not an agent.
 async fn agent_for(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
-    if !me.is_admin {
-        return Err(ApiError::Forbidden("Only the admin sees and sets how many subagents an agent may run.".into()));
-    }
+    crate::access::require_role(me, polybius_protocol::access::Act::ManageAgent)?;
     crate::auth::user_by_id(&state.db, id)
         .await?
         .filter(|u| u.is_agent)
         .ok_or_else(|| ApiError::NotFound("There is no such agent.".into()))
 }
 
-/// `GET /api/agents/{id}/subagents`: how many subagents an agent may run at once (the admin only).
+/// `GET /api/agents/{id}/subagents`: how many subagents an agent may run at once (a head only).
 pub async fn view(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,

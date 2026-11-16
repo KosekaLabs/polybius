@@ -1,14 +1,15 @@
-//! Archiving and deleting channels, the admin's alone. An archived channel keeps everything (its messages, its files,
-//! its repository, its data folder), but no one is in it any more, so no one sees it listed: who was in it is kept,
-//! with when, and the agent leaves it (its work there stops, and it no longer has a copy of it), and it leaves the
-//! channels' order. The admin brings it back from the settings, alone in it at first, inviting back whom they choose,
-//! at the end of the order. Deleting a channel removes it for good: its messages and their files, its drafts and read
-//! marks, its repository, its data folder and the agent's copies of it. The backups made before still hold it.
+//! Archiving and deleting channels. A channel's leads, and the heads, archive it; only the heads bring it back or
+//! delete it. An archived channel keeps everything (its messages, its files, its repository, its data folder), but no
+//! one is in it any more, so no one sees it listed: who was in it is kept, with when, and the agent leaves it (its
+//! work there stops, and it no longer has a copy of it), and it leaves the channels' order. A head brings it back from
+//! the settings, alone in it at first as its lead, inviting back whom they choose, at the end of the order. Deleting a
+//! channel removes it for good: its messages and their files, its drafts and read marks, its repository, its data
+//! folder and the agent's copies of it. The backups made before still hold it.
 //!
-//! The admin may let an agent read archived channels (`agent_archived_{agent}`: none, the default; all; or only those
+//! The heads may let an agent read archived channels (`agent_archived_{agent}`: none, the default; all; or only those
 //! listed): their repositories, read only in its container (never a copy, never a commit), and their messages, through
 //! its `read` tool. People never do. When the agent reads only the channels of the person asking
-//! (`space::agent_reads_own`), only the admin's requests get them, an archived channel having no one in it; else every
+//! (`space::agent_reads_own`), only the heads' requests get them, an archived channel having no one in it; else every
 //! request does.
 
 use std::time::Duration;
@@ -19,8 +20,9 @@ use axum::{
     http::StatusCode,
 };
 use polybius_protocol::{
-    ArchivedAccess, ArchivedChannel, ArchivedReading, Channel, ChannelKind, DeleteChannel, Event, FormerMember, Id, Unarchive,
-    User,
+    ArchivedAccess, ArchivedChannel, ArchivedReading, Channel, ChannelKind, DeleteChannel, Event, FormerMember, Id, Role,
+    Unarchive, User,
+    access::{Act, Standing},
 };
 
 use crate::{
@@ -34,9 +36,18 @@ use crate::{
 /// How long a deletion waits for the agent's work in the channel to end, before it removes the channel all the same.
 const WORK_ENDS_WITHIN: Duration = Duration::from_secs(30);
 
-/// Refuses anyone but the admin, saying what only the admin does.
-fn admin_only(me: &User, what: &str) -> ApiResult<()> {
-    if me.is_admin && !me.is_agent { Ok(()) } else { Err(ApiError::Forbidden(format!("Only the admin {what}."))) }
+/// Refuses anyone who may not do `act` (an act of the workspace: a head's), saying who may.
+fn heads_only(me: &User, act: Act) -> ApiResult<()> {
+    crate::access::require_role(me, act)
+}
+
+/// Those told the list of archived channels changed: the heads, and `also` (who changed it).
+async fn told_archived(state: &AppState, also: Id) -> Vec<Id> {
+    let mut told: Vec<Id> = crate::access::heads(&state.db).await.unwrap_or_default().iter().map(|h| h.id).collect();
+    if !told.contains(&also) {
+        told.push(also);
+    }
+    told
 }
 
 /// The channel `id` (not a direct conversation), archived or not.
@@ -80,22 +91,27 @@ async fn finish(conn: &turso::Connection, done: Result<(), turso::Error>) -> Api
 
 /// Tells the channel's people that it is gone from their sidebars (what they were writing there goes with it), and the
 /// admin `admin` that the archived channels changed.
-fn tell_gone(state: &AppState, channel: &Channel, admin: Id) {
+async fn tell_gone(state: &AppState, channel: &Channel, by: Id) {
     for member in &channel.members {
         let told = state.live.drafts(|d| d.left(*member, channel.id));
         crate::drafts::tell(state, told);
     }
     state.live.send(Some(channel.members.clone()), Event::ChannelLeft { channel_id: channel.id });
-    state.live.send(Some(vec![admin]), Event::ArchivedChanged);
+    state.live.send(Some(told_archived(state, by).await), Event::ArchivedChanged);
 }
 
-/// Archives the channel `id`, as the admin `me`: everyone in it is taken out (who they were is kept, with when), it is
-/// listed for no one, and the agent's work there stops. Everything else stays. Answers it as it was.
+/// Archives the channel `id`, as `me` (one of its leads, or a head): everyone in it is taken out (who they were is
+/// kept, with when), it is listed for no one, and the agent's work there stops. Everything else stays. Answers it as it
+/// was.
 pub async fn archive(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
-    admin_only(me, "archives a channel")?;
     let channel = {
         let _gate = state.writes.lock().await;
         let channel = channel_of(&state.db, id).await?;
+        let standing = Standing::of(me);
+        if !standing.head() && (!channel.members.contains(&me.id) || channel.archived_at.is_some()) {
+            return Err(ApiError::NotFound("This channel does not exist.".into()));
+        }
+        crate::access::require_for(&standing, Act::ArchiveChannel, &channel)?;
         if channel.archived_at.is_some() {
             return Err(ApiError::Conflict("This channel is archived already.".into()));
         }
@@ -118,7 +134,7 @@ pub async fn archive(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> 
         channel
     };
     crate::order::take_out(&state.db, id).await;
-    tell_gone(state, &channel, me.id);
+    tell_gone(state, &channel, me.id).await;
     // What was asked of the agent there is forgotten now; its work under way stops in the background, coming in onto a
     // branch of the channel's repository as any stopped work does. Nothing is posted there any more: no one is in it.
     crate::pending::forget_channel(&state.db, id).await;
@@ -128,10 +144,10 @@ pub async fn archive(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> 
     Ok(channel)
 }
 
-/// Brings the archived channel `id` back, as the admin `me`: listed again, with the admin in it, and those of its
+/// Brings the archived channel `id` back, as the head `me`: listed again, with them in it as its lead, and those of its
 /// former members `reinvite` names. No one else comes back: the others are invited back by hand, if at all.
 pub async fn unarchive(state: &AppState, me: &User, id: Id, reinvite: &[Id]) -> ApiResult<Channel> {
-    admin_only(me, "brings an archived channel back")?;
+    heads_only(me, Act::UnarchiveChannel)?;
     let channel = {
         let _gate = state.writes.lock().await;
         let channel = channel_of(&state.db, id).await?;
@@ -154,9 +170,10 @@ pub async fn unarchive(state: &AppState, me: &User, id: Id, reinvite: &[Id]) -> 
         let done = async {
             conn.execute("UPDATE channels SET archived_at = NULL WHERE id = ?1", [id]).await?;
             for user_id in &members {
+                let role = if *user_id == me.id { Role::Lead } else { Role::Member };
                 conn.execute(
-                    "INSERT OR IGNORE INTO members (channel_id, user_id, joined_at) VALUES (?1, ?2, ?3)",
-                    (id, *user_id, at),
+                    "INSERT OR IGNORE INTO members (channel_id, user_id, joined_at, role) VALUES (?1, ?2, ?3, ?4)",
+                    (id, *user_id, at, role.id()),
                 )
                 .await?;
             }
@@ -170,17 +187,17 @@ pub async fn unarchive(state: &AppState, me: &User, id: Id, reinvite: &[Id]) -> 
     // It comes back at the end of the channels' order.
     crate::order::put_last(state, id, &channel.members).await;
     state.live.send(audience(&channel), Event::ChannelUpdated(channel.clone()));
-    state.live.send(Some(vec![me.id]), Event::ArchivedChanged);
+    state.live.send(Some(told_archived(state, me.id).await), Event::ArchivedChanged);
     tracing::info!("{} brought the channel {id} back", me.username);
     Ok(channel)
 }
 
-/// Deletes the channel `id` for good, archived or not, as the admin `me`: its messages and their files, its pull
+/// Deletes the channel `id` for good, archived or not, as the head `me`: its messages and their files, its pull
 /// requests, the agent's records there, the drafts and read marks, who was and is in it, its repository with what
 /// lies beside it, its picture, its data folder, and the agent's copies of it. The agent's work there is stopped
 /// first, and nothing is posted about it. The backups made before still hold it. Answers it as it was.
 pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
-    admin_only(me, "deletes a channel")?;
+    heads_only(me, Act::DeleteChannel)?;
     channel_of(&state.db, id).await?;
     // Nothing the agent does there lands in what goes.
     crate::work::leave_channel(state, id, &me.display_name, WORK_ENDS_WITHIN).await;
@@ -257,7 +274,7 @@ pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
     crate::order::take_out(&state.db, id).await;
     crate::work::forget_copies(state, &channel).await;
     crate::channel_data::forget(&state.layout, &channel).await;
-    tell_gone(state, &channel, me.id);
+    tell_gone(state, &channel, me.id).await;
     tracing::info!("{} deleted the channel {id} ({})", me.username, channel.name);
     Ok(channel)
 }
@@ -283,7 +300,7 @@ pub async fn agent_access(db: &Db, agent: Id) -> ArchivedAccess {
 /// The archived channels the agent `agent` reads when `asker` asks it something: those the admin lets it read, for
 /// the admin's requests, or for anyone's when the agent reads every channel, whoever asks.
 pub async fn readable_archived(state: &AppState, agent: Id, asker: &User) -> Vec<Channel> {
-    if !asker.is_admin && crate::space::agent_reads_own(&state.db).await {
+    if !crate::access::reaches_every_channel(asker) && crate::space::agent_reads_own(&state.db).await {
         return Vec::new();
     }
     let access = agent_access(&state.db, agent).await;
@@ -333,9 +350,9 @@ async fn keep_access(db: &Db, agent: Id, access: &ArchivedAccess) -> ApiResult<(
     crate::db::set_setting(db, &access_key(agent), value.as_deref()).await
 }
 
-/// The agent `id`, for the admin: refused to anyone else, not found if it is not an agent.
+/// The agent `id`, for a head: refused to anyone else, not found if it is not an agent.
 async fn agent_for(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
-    admin_only(me, "chooses which archived channels an agent reads")?;
+    heads_only(me, Act::ManageAgent)?;
     crate::auth::user_by_id(&state.db, id)
         .await?
         .filter(|u| u.is_agent)
@@ -380,7 +397,7 @@ pub async fn edit_access(
 /// `GET /api/channels/archived`: the archived channels, the latest archived first, each with who was in it (the admin
 /// only).
 pub async fn list(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Vec<ArchivedChannel>>> {
-    admin_only(&me, "sees the archived channels")?;
+    heads_only(&me, Act::SeeArchived)?;
     let mut listed = Vec::new();
     for channel in crate::chat::archived_channels(&state.db).await? {
         let former_members = former_members(&state.db, channel.id, channel.archived_at.unwrap_or_default()).await?;
@@ -390,7 +407,7 @@ pub async fn list(State(state): State<AppState>, CurrentUser(me): CurrentUser) -
     Ok(Json(listed))
 }
 
-/// `POST /api/channels/{id}/archive`: the admin archives a channel.
+/// `POST /api/channels/{id}/archive`: one of its leads, or a head, archives a channel.
 pub async fn archive_channel(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -399,7 +416,7 @@ pub async fn archive_channel(
     to_completion(async move { archive(&state, &me, id).await.map(|_| StatusCode::NO_CONTENT) }).await
 }
 
-/// `POST /api/channels/{id}/unarchive`: the admin brings an archived channel back, inviting back the former members
+/// `POST /api/channels/{id}/unarchive`: a head brings an archived channel back, inviting back the former members
 /// chosen.
 pub async fn unarchive_channel(
     State(state): State<AppState>,
@@ -410,14 +427,14 @@ pub async fn unarchive_channel(
     to_completion(async move { unarchive(&state, &me, id, &form.reinvite).await.map(Json) }).await
 }
 
-/// `DELETE /api/channels/{id}`: the admin deletes a channel, having typed its display name to confirm.
+/// `DELETE /api/channels/{id}`: a head deletes a channel, having typed its display name to confirm.
 pub async fn delete_channel(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
     Path(id): Path<Id>,
     Json(form): Json<DeleteChannel>,
 ) -> ApiResult<StatusCode> {
-    admin_only(&me, "deletes a channel")?;
+    heads_only(&me, Act::DeleteChannel)?;
     let channel = channel_of(&state.db, id).await?;
     if form.confirm.trim() != channel.shown_name() {
         return Err(ApiError::BadRequest(format!("Type the channel's name, {}, to delete it.", channel.shown_name())));
@@ -461,47 +478,61 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_the_admin_archives_brings_back_and_deletes() {
-        let (state, data, users) = crate::deploy::tests::people("archive-admin").await;
-        let (ada, bo, claude) = (&users[0], &users[1], &users[3]);
-        let channel = make_channel(&state, ada, "Design", "", None, vec![bo.id, claude.id]).await.unwrap();
+    async fn leads_archive_and_only_heads_bring_back_and_delete() {
+        let (state, data, users) = crate::deploy::tests::people("archive-roles").await;
+        let (ada, bo, cy, claude) = (&users[0], &users[1], &users[2], &users[3]);
+        let channel = make_channel(&state, ada, "Design", "", None, vec![bo.id, cy.id, claude.id]).await.unwrap();
+        let other = make_channel(&state, ada, "Plans", "", None, vec![bo.id]).await.unwrap();
         let id = channel.id;
-        // Bo manages it, and still may not.
         let _ = make_lead(&state, ada, id, bo.id).await.unwrap();
-        for who in [bo, claude] {
+        // A member and the agent do not archive it; someone outside a channel does not even find it.
+        for who in [cy, claude] {
             assert!(matches!(archive(&state, who, id).await, Err(ApiError::Forbidden(_))));
+        }
+        assert!(matches!(archive(&state, cy, other.id).await, Err(ApiError::NotFound(_))));
+        // Nor do they, or a lead, delete one or see the archived ones.
+        for who in [bo, cy, claude] {
             let refused =
                 delete_channel(State(state.clone()), me(who), Path(id), Json(DeleteChannel { confirm: "Design".into() }));
             assert!(matches!(refused.await, Err(ApiError::Forbidden(_))));
             assert!(matches!(list(State(state.clone()), me(who)).await, Err(ApiError::Forbidden(_))));
         }
-        assert!(all_channels(&state.db).await.unwrap().iter().any(|c| c.id == id));
-        archive(&state, ada, id).await.unwrap();
+        // Bo, one of its leads, archives it; the heads are told the archived channels changed.
+        let mut heard = state.live.listen();
+        archive(&state, bo, id).await.unwrap();
+        let told = heard.drain();
+        let archived = told.iter().find(|(_, e)| *e == Event::ArchivedChanged).and_then(|(to, _)| to.clone());
+        assert_eq!(archived, Some(vec![ada.id, bo.id]));
         assert!(matches!(archive(&state, ada, id).await, Err(ApiError::Conflict(_))));
+        // Only a head brings it back, alone in it as its lead.
         assert!(matches!(unarchive(&state, bo, id, &[]).await, Err(ApiError::Forbidden(_))));
         let refused = unarchive_channel(State(state.clone()), me(claude), Path(id), Json(Unarchive::default())).await;
         assert!(matches!(refused, Err(ApiError::Forbidden(_))));
         assert!(channel_of(&state.db, id).await.unwrap().archived_at.is_some());
+        let back = unarchive(&state, ada, id, &[]).await.unwrap();
+        assert_eq!((back.members, back.leads), (vec![ada.id], vec![ada.id]));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
 
     #[tokio::test]
-    async fn the_admin_never_leaves_a_channel() {
+    async fn a_channels_last_lead_never_leaves_it_and_only_a_head_takes_a_head_out() {
         let (state, data, users) = crate::deploy::tests::people("archive-leave").await;
         let (ada, bo, cy) = (&users[0], &users[1], &users[2]);
         let channel = make_channel(&state, ada, "Design", "", None, vec![bo.id, cy.id]).await.unwrap();
         let id = channel.id;
         let remove = |who: &User, user: Id| crate::chat::remove_member(State(state.clone()), me(who), Path((id, user)));
-        // Not by leaving, nor removed by someone who manages the channel.
+        // Ada, its last lead, does not leave it; Bo, a lead but no head, does not take her out.
         assert!(matches!(remove(ada, ada.id).await, Err(ApiError::BadRequest(_))));
         let _ = make_lead(&state, ada, id, bo.id).await.unwrap();
         assert!(matches!(remove(bo, ada.id).await, Err(ApiError::Forbidden(_))));
         assert!(channel_by_id(&state.db, id).await.unwrap().unwrap().members.contains(&ada.id));
-        // The others still leave, as before.
-        assert!(remove(cy, cy.id).await.is_ok());
-        assert!(remove(bo, bo.id).await.is_ok());
-        assert_eq!(channel_by_id(&state.db, id).await.unwrap().unwrap().members, [ada.id]);
+        // With another lead, Ada leaves; Bo is its last lead then, and stays.
+        assert!(remove(ada, ada.id).await.is_ok());
+        assert!(matches!(remove(bo, bo.id).await, Err(ApiError::BadRequest(_))));
+        // A head out of it still takes someone out (from the settings); the others still leave, as before.
+        assert!(remove(ada, cy.id).await.is_ok());
+        assert_eq!(channel_by_id(&state.db, id).await.unwrap().unwrap().members, [bo.id]);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
