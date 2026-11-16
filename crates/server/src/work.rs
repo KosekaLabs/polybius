@@ -1221,6 +1221,12 @@ fn contained(
     }
     if let Some(agent_tools) = agent_tools {
         agent_tools.bind(&mut command);
+        // A tool's call may wait for a person (the admin's answer to a terminal's read): Claude Code waits as long.
+        // (With a desk, its own wait covers it.)
+        if desk.is_none() {
+            let wait = (crate::agent_tools::LONGEST_WAIT + std::time::Duration::from_secs(60)).as_millis().to_string();
+            command.arg("--setenv").arg("MCP_TOOL_TIMEOUT").arg(wait);
+        }
     }
     command.arg(claude.as_os_str());
     command

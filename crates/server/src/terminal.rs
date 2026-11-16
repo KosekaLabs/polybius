@@ -20,6 +20,11 @@
 //! person stops being the admin, closes within seconds), and a live connection must come from Polybius's own page (its
 //! `Origin`); nothing here is reachable by the contained agent, and the terminals' descriptors are never inherited by
 //! anything else the server starts. Opening, closing and running are logged; what a command said never is.
+//!
+//! The one way the agent sees a terminal is by asking, each time: its `terminal` tool (see `agent_tools`) puts a card
+//! to the admin naming the terminal and how many of its last lines, and only if the admin approves it is the agent
+//! given one snapshot of them (`Terminals::snapshot`), as plain text (`plain_lines`), read only: never a live stream,
+//! never a keystroke. Terminals off, or none open, it is not even asked.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -293,6 +298,12 @@ impl PasteMode {
     }
 }
 
+/// How many of a terminal's last lines the agent reads when it does not say, and at most.
+pub const READ_DEFAULT: usize = 200;
+pub const READ_MAX: usize = 2_000;
+/// The most text a snapshot gives, in characters (its end).
+const READ_TEXT_MAX: usize = 64 * 1024;
+
 /// What a Run types into a terminal: the command, pasted whole when the shell asked for bracketed paste (without any
 /// paste marker of its own, which could end the paste early), then Enter.
 fn typed(command: &str, bracketed: bool) -> Vec<u8> {
@@ -340,6 +351,9 @@ struct Terminal {
     output: broadcast::Sender<Output>,
     screen: Mutex<Screen>,
     started: Instant,
+    /// When the admin last used it (opened it, typed or ran something in it, or opened its view): the terminal the
+    /// agent reads when it names none.
+    used: AtomicI64,
 }
 
 impl Terminal {
@@ -349,6 +363,10 @@ impl Terminal {
 
     fn summary(&self) -> TerminalSession {
         TerminalSession { id: self.id, name: self.name() }
+    }
+
+    fn touch(&self) {
+        self.used.fetch_max(now(), Ordering::Relaxed);
     }
 
     fn ended(&self) -> bool {
@@ -407,6 +425,7 @@ impl Terminal {
 
     /// Types what a viewer typed (dropped if the terminal takes nothing in for a long while).
     fn type_in(&self, bytes: Vec<u8>) {
+        self.touch();
         let _ = self.input.try_send(bytes);
     }
 
@@ -417,6 +436,7 @@ impl Terminal {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let bracketed = lock(&self.screen).paste.on;
+        self.touch();
         self.input.send(typed(command, bracketed)).await.map_err(|_| ended())
     }
 }
@@ -518,6 +538,7 @@ impl Terminals {
             output: broadcast::channel(1024).0,
             screen: Mutex::default(),
             started: Instant::now(),
+            used: AtomicI64::new(now()),
         });
         open.insert(terminal.id, Arc::clone(&terminal));
         drop(open);
@@ -525,6 +546,306 @@ impl Terminals {
         tokio::spawn(write_input(master, typed));
         tokio::spawn(supervise(Arc::clone(self), Arc::clone(&terminal), child));
         Ok(terminal)
+    }
+}
+
+/// Why the agent's terminal cannot be found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Unpicked {
+    /// No terminal is open.
+    NoneOpen,
+    /// None is called that: the names of those open.
+    NoSuch(Vec<String>),
+}
+
+/// A read-only snapshot of a terminal's last lines, for the agent: the terminal's name, its text (see `plain_lines`),
+/// how many lines it holds, whether older text was left out to keep it within `READ_TEXT_MAX`, whether a full-screen
+/// program (an editor, a pager, `top`) is open in it now (its screen is not in the text), and when it was taken.
+#[derive(Debug)]
+pub struct Snapshot {
+    pub name: String,
+    pub text: String,
+    pub lines: usize,
+    pub cut: bool,
+    pub full_screen: bool,
+    pub at: i64,
+}
+
+impl Terminals {
+    /// Whether terminals are switched on.
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// The open terminal the agent names (`named`): by its id, its name (`Terminal 2`, in any case) or its number
+    /// (`2`); naming none, the one the admin used last. Answers its id and name.
+    pub fn pick(&self, named: Option<&str>) -> Result<(Id, String), Unpicked> {
+        let open = lock(&self.open);
+        let live: Vec<&Arc<Terminal>> = open.values().filter(|t| !t.ended()).collect();
+        if live.is_empty() {
+            return Err(Unpicked::NoneOpen);
+        }
+        let named = named.map(str::trim).filter(|n| !n.is_empty());
+        let found = match named {
+            None => live.iter().max_by_key(|t| (t.used.load(Ordering::Relaxed), t.id)).copied(),
+            Some(named) => {
+                let number = named.parse::<i64>().ok();
+                live.iter()
+                    .find(|t| Some(t.id) == number)
+                    .or_else(|| live.iter().find(|t| t.name().eq_ignore_ascii_case(named)))
+                    .or_else(|| live.iter().find(|t| number.is_some_and(|n| usize::try_from(n).ok() == Some(t.number))))
+                    .copied()
+            }
+        };
+        found.map(|t| (t.id, t.name())).ok_or_else(|| Unpicked::NoSuch(live.iter().map(|t| t.name()).collect()))
+    }
+
+    /// The last `lines` lines of the terminal `id` as they are now, as plain text: none if it is no longer open.
+    pub fn snapshot(&self, id: Id, lines: usize) -> Option<Snapshot> {
+        let terminal = self.get(id).ok().filter(|t| !t.ended())?;
+        let bytes = lock(&terminal.screen).scrollback.contents();
+        let (mut all, full_screen) = plain_lines(&bytes);
+        all.drain(..all.len().saturating_sub(lines.clamp(1, READ_MAX)));
+        // Within its size: the end, from a line on (or the end of one line, if one alone is longer).
+        let mut cut = false;
+        let mut size: usize = all.iter().map(|l| l.chars().count() + 1).sum();
+        while size > READ_TEXT_MAX && all.len() > 1 {
+            size -= all.remove(0).chars().count() + 1;
+            cut = true;
+        }
+        if let Some(line) = all.first_mut().filter(|l| l.chars().count() > READ_TEXT_MAX) {
+            *line = line.chars().skip(line.chars().count() - READ_TEXT_MAX).collect();
+            cut = true;
+        }
+        Some(Snapshot { name: terminal.name(), lines: all.len(), text: all.join("\n"), cut, full_screen, at: now() })
+    }
+}
+
+/// A page of text as a terminal draws it, character by character: its lines, and where the cursor is.
+#[derive(Default)]
+struct Page {
+    lines: Vec<Vec<char>>,
+    row: usize,
+    col: usize,
+    saved: (usize, usize),
+}
+
+impl Page {
+    fn line(&mut self) -> &mut Vec<char> {
+        if self.lines.len() <= self.row {
+            self.lines.resize_with(self.row + 1, Vec::new);
+        }
+        &mut self.lines[self.row]
+    }
+
+    /// Writes a character where the cursor is, over what was there.
+    fn put(&mut self, c: char) {
+        let col = self.col;
+        let line = self.line();
+        if line.len() < col {
+            line.resize(col, ' ');
+        }
+        if col < line.len() {
+            line[col] = c;
+        } else {
+            line.push(c);
+        }
+        self.col += 1;
+    }
+
+    fn down(&mut self, n: usize) {
+        self.row += n;
+        self.line();
+    }
+
+    /// The cursor on a line of its own, after everything written (where a program drawing anywhere on the screen
+    /// starts, so it writes over nothing).
+    fn fresh_line(&mut self) {
+        while self.lines.last().is_some_and(Vec::is_empty) {
+            self.lines.pop();
+        }
+        self.row = self.lines.len();
+        self.col = 0;
+    }
+
+    /// Erases in the cursor's line (`how`: 0 to its end, 1 from its start, 2 all of it).
+    fn erase_line(&mut self, how: usize) {
+        let col = self.col;
+        let line = self.line();
+        match how {
+            0 => line.truncate(col),
+            1 => line.iter_mut().take(col + 1).for_each(|c| *c = ' '),
+            _ => line.clear(),
+        }
+    }
+
+    /// Erases on the screen (`how`: 0 from the cursor to the end; 2 all of it, which goes on below, as a terminal's
+    /// history keeps it; 3 the history too).
+    fn erase(&mut self, how: usize) {
+        match how {
+            0 => {
+                self.erase_line(0);
+                self.lines.truncate(self.row + 1);
+            }
+            2 => self.fresh_line(),
+            3 => *self = Page::default(),
+            _ => {}
+        }
+    }
+}
+
+/// What a terminal shows of what it printed (`bytes`), line by line, as plain text: escape sequences (colours, titles,
+/// cursor moves) and control characters taken out, and what they did done (a carriage return or a backspace writes
+/// over, an erased line is gone, a cleared history is gone, a full-screen program's screen is left out, as a
+/// terminal's history leaves it out), each line whole as it was printed (never cut at the terminal's width), with no
+/// spaces at the ends of lines nor empty lines at the end. And whether a full-screen program is open in it now.
+pub fn plain_lines(bytes: &[u8]) -> (Vec<String>, bool) {
+    let text = String::from_utf8_lossy(bytes);
+    let mut chars = text.chars().peekable();
+    let mut main = Page::default();
+    // A full-screen program's own screen, while it is open.
+    let mut other: Option<Page> = None;
+    while let Some(c) = chars.next() {
+        let page = other.as_mut().unwrap_or(&mut main);
+        match c {
+            '\x1b' => match chars.next() {
+                Some('[') => {
+                    // A control sequence: its parameters, then its last character.
+                    let mut params = String::new();
+                    let mut last = None;
+                    for c in chars.by_ref() {
+                        if ('\x40'..='\x7e').contains(&c) {
+                            last = Some(c);
+                            break;
+                        }
+                        params.push(c);
+                    }
+                    let private = params.starts_with('?');
+                    let numbers: Vec<usize> =
+                        params.trim_start_matches(['?', '>', '=', '<']).split(';').map(|n| n.parse().unwrap_or(0)).collect();
+                    let n = numbers.first().copied().unwrap_or(0);
+                    let count = n.max(1);
+                    match last {
+                        Some('h' | 'l') if private && numbers.iter().any(|n| [47, 1047, 1049].contains(n)) => {
+                            other = (last == Some('h')).then(Page::default);
+                        }
+                        Some('K') => page.erase_line(n),
+                        Some('J') => page.erase(n),
+                        Some('A') => page.row = page.row.saturating_sub(count),
+                        Some('B' | 'e') => page.down(count),
+                        Some('C' | 'a') => page.col += count,
+                        Some('D') => page.col = page.col.saturating_sub(count),
+                        Some('E') => {
+                            page.down(count);
+                            page.col = 0;
+                        }
+                        Some('F') => {
+                            page.row = page.row.saturating_sub(count);
+                            page.col = 0;
+                        }
+                        Some('G' | '`') => page.col = count - 1,
+                        Some('H' | 'f') => {
+                            page.fresh_line();
+                            page.col = numbers.get(1).copied().unwrap_or(1).max(1) - 1;
+                        }
+                        Some('P') => {
+                            let col = page.col;
+                            let line = page.line();
+                            if col < line.len() {
+                                line.drain(col..(col + count).min(line.len()));
+                            }
+                        }
+                        Some('@') => {
+                            let col = page.col;
+                            let line = page.line();
+                            if col < line.len() {
+                                line.splice(col..col, std::iter::repeat_n(' ', count));
+                            }
+                        }
+                        Some('X') => {
+                            let col = page.col;
+                            let line = page.line();
+                            let end = (col + count).min(line.len());
+                            line.iter_mut().take(end).skip(col).for_each(|c| *c = ' ');
+                        }
+                        Some('s') if params.is_empty() => page.saved = (page.row, page.col),
+                        Some('u') if params.is_empty() => (page.row, page.col) = page.saved,
+                        _ => {}
+                    }
+                }
+                // A string (a title, a link, a device's): up to its end, a bell or `ESC \`.
+                Some(']' | 'P' | 'X' | '^' | '_') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' {
+                            let _ = chars.next_if_eq(&'\\');
+                            break;
+                        }
+                    }
+                }
+                Some('7') => page.saved = (page.row, page.col),
+                Some('8') => (page.row, page.col) = page.saved,
+                Some('M') => page.row = page.row.saturating_sub(1),
+                Some('D') => page.down(1),
+                Some('E') => {
+                    page.down(1);
+                    page.col = 0;
+                }
+                Some('c') => *page = Page::default(),
+                // A character set chosen: one more character.
+                Some('(' | ')' | '*' | '+' | '-' | '.' | '/' | '#' | '%') => {
+                    chars.next();
+                }
+                _ => {}
+            },
+            '\n' | '\x0b' | '\x0c' => {
+                page.down(1);
+                page.col = 0;
+            }
+            '\r' => page.col = 0,
+            '\x08' => page.col = page.col.saturating_sub(1),
+            '\t' => page.col = (page.col / 8 + 1) * 8,
+            c if c.is_control() => {}
+            c => page.put(c),
+        }
+    }
+    let mut lines: Vec<String> =
+        main.lines.into_iter().map(|l| l.into_iter().collect::<String>().trim_end().to_owned()).collect();
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    (lines, other.is_some())
+}
+
+#[cfg(test)]
+impl Terminals {
+    /// Terminals of `/bin/sh` in the temporary folder, on or off, for tests elsewhere.
+    pub(crate) fn for_tests(enabled: bool) -> Arc<Self> {
+        let shell = Shell { program: "/bin/sh".into(), args: Vec::new(), home: std::env::temp_dir(), user: "polybius".into() };
+        Arc::new(Self::new(enabled, shell))
+    }
+
+    /// Opens a terminal and runs `command` in it, until it printed `wanted`: its id.
+    pub(crate) async fn open_running(self: &Arc<Self>, command: &str, wanted: &str) -> Id {
+        let terminal = self.open("ada").unwrap();
+        terminal.run(command).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !String::from_utf8_lossy(&lock(&terminal.screen).scrollback.contents()).contains(wanted) {
+            assert!(Instant::now() < deadline, "timed out waiting for {wanted}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        terminal.id
+    }
+
+    /// Closes a terminal, and waits until it is forgotten.
+    pub(crate) async fn close_for_tests(&self, id: Id) {
+        let Ok(terminal) = self.get(id) else { return };
+        terminal.hang_up();
+        while self.get(id).is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }
 
@@ -652,6 +973,7 @@ async fn attach(
         Err(refused) => return refused.into_response(),
     };
     let session = crate::auth::session_hash(&headers).unwrap_or_default();
+    terminal.touch();
     upgrade.on_upgrade(move |socket| view(socket, terminal, state.db, session))
 }
 
@@ -850,6 +1172,85 @@ mod tests {
         assert_eq!(typed("a\x1b[201~b\x1b[20\x1b[201~1~c", true), b"\x1b[200~abc\x1b[201~\r");
         // Without bracketed paste: each line typed, then Enter.
         assert_eq!(typed("a\r\nb\n\n", false), b"a\rb\r");
+    }
+
+    #[test]
+    fn a_terminal_reads_as_plain_text() {
+        let plain = |bytes: &[u8]| plain_lines(bytes).0;
+        // Colours, titles and links go; the text stays.
+        assert_eq!(
+            plain(b"\x1b]0;ada@host: ~\x07ada@host:~$ ls\r\n\x1b[01;34mdocs\x1b[0m  \x1b[32mrun.sh\x1b[m\r\n"),
+            ["ada@host:~$ ls", "docs  run.sh"]
+        );
+        assert_eq!(plain(b"see \x1b]8;;https://example.com\x1b\\the site\x1b]8;;\x1b\\.\r\n"), ["see the site."]);
+        // A carriage return writes over (a progress bar shows its last state); a backspace steps back.
+        assert_eq!(plain(b"Downloading 10%\rDownloading 55%\rDownloading 100%\r\ndone\r\n"), ["Downloading 100%", "done"]);
+        assert_eq!(plain(b"abc\x08\x08X\r\n"), ["aXc"]);
+        // Erased: the end of a line, or all of it; a line edited in place (a shell's line editing).
+        assert_eq!(plain(b"a long line\r\x1b[Kshort\r\n"), ["short"]);
+        assert_eq!(plain(b"keep this\x1b[2K\rgone\r\n"), ["gone"]);
+        assert_eq!(plain(b"$ abc\x1b[D\x1b[D\x1b[P\r\n"), ["$ ac"]);
+        assert_eq!(plain(b"$ ac\x1b[D\x1b[@b\r\n"), ["$ abc"]);
+        // Lines rewritten from below (several progress bars at once).
+        assert_eq!(plain(b"one 1%\r\ntwo 1%\r\n\x1b[2A\rone 99%\r\n\x1b[Ktwo 99%\r\n"), ["one 99%", "two 99%"]);
+        // Tabs, other control characters, and spaces at the ends of lines and empty lines at the end.
+        assert_eq!(plain(b"a\tb\x07  \r\n\r\n\r\n"), ["a       b"]);
+        // A screen cleared with its history: what came before is gone, as in the terminal.
+        assert_eq!(plain(b"old secret\r\n\x1b[H\x1b[2J\x1b[3Jada@host:~$ "), ["ada@host:~$"]);
+        // Cleared without its history: what came before stays, and what comes after goes below it.
+        assert_eq!(plain(b"before\r\n\x1b[H\x1b[2Jafter\r\n"), ["before", "after"]);
+        // A full-screen program's screen is left out, as a terminal's history leaves it, and said while it is open.
+        let (lines, open) = plain_lines(b"$ less notes\r\n\x1b[?1049h\x1b[H\x1b[2Jpage one\x1b[?1049l$ done\r\n");
+        assert_eq!((lines, open), (vec!["$ less notes".to_owned(), "$ done".to_owned()], false));
+        let (lines, open) = plain_lines(b"$ top\r\n\x1b[?1049h\x1b[Hload 0.5");
+        assert_eq!((lines, open), (vec!["$ top".to_owned()], true));
+        // Lines are kept whole (never cut at the terminal's width), and nothing is lost to a broken sequence.
+        let long = "x".repeat(500);
+        assert_eq!(plain(format!("{long}\r\n").as_bytes()), [long.as_str()]);
+        assert_eq!(plain(b"text \x1b["), ["text"]);
+        assert_eq!(plain(b"\xffbroken\r\n"), ["\u{FFFD}broken"]);
+    }
+
+    #[tokio::test]
+    async fn the_agent_picks_a_terminal_and_reads_its_end() {
+        let terminals = Terminals::for_tests(true);
+        assert_eq!(terminals.pick(None), Err(Unpicked::NoneOpen));
+        let first = terminals.open_running("printf '\\033[1mone-%s\\033[0m\\n' $((0 + 1))", "one-1").await;
+        let second = terminals.open_running("i=0; while [ $i -lt 30 ]; do i=$((i + 1)); echo line-$i; done", "line-30").await;
+        // Naming none: the one used last. By name (any case), number or id.
+        assert_eq!(terminals.pick(None), Ok((second, "Terminal 2".to_owned())));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        terminals.get(first).unwrap().type_in(b"echo again-$((1 + 1))\r".to_vec());
+        assert_eq!(terminals.pick(None).unwrap().0, first);
+        assert_eq!(terminals.pick(Some("terminal 2")).unwrap().0, second);
+        assert_eq!(terminals.pick(Some("2")).unwrap().0, second);
+        assert_eq!(terminals.pick(Some(&first.to_string())).unwrap().0, first);
+        assert_eq!(
+            terminals.pick(Some("Terminal 7")),
+            Err(Unpicked::NoSuch(vec!["Terminal 1".to_owned(), "Terminal 2".to_owned()]))
+        );
+        // Its last lines, as plain text: no escape sequence, no carriage return.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let snapshot = loop {
+            let snapshot = terminals.snapshot(first, 200).unwrap();
+            if snapshot.text.contains("again-2") {
+                break snapshot;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for the echo");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(snapshot.name, "Terminal 1");
+        assert!(snapshot.text.lines().any(|l| l == "one-1"), "{:?}", snapshot.text);
+        assert!(!snapshot.text.contains(['\x1b', '\r']) && !snapshot.cut && !snapshot.full_screen);
+        let end = terminals.snapshot(second, 3).unwrap();
+        assert_eq!(end.lines, 3);
+        assert!(end.text.contains("line-30") && !end.text.contains("line-27"), "{:?}", end.text);
+        // Closed, there is nothing to read.
+        terminals.close_for_tests(first).await;
+        assert!(terminals.snapshot(first, 10).is_none());
+        assert_eq!(terminals.pick(None).unwrap().0, second);
+        terminals.close_for_tests(second).await;
+        assert_eq!(terminals.pick(Some("2")), Err(Unpicked::NoneOpen));
     }
 
     #[test]

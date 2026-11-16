@@ -13,7 +13,12 @@
 //! always asks about added (`ASK`); a plan approved lets it change files on its own (accept edits) as it carries it out.
 //!
 //! The agent's proposals for the workspace's instructions come as cards too (see `instructions`), of their own kind:
-//! only the admin decides them, whatever the setting or the permission mode, and they wait a week for the answer.
+//! only the admin decides them, whatever the setting or the permission mode, and they wait a week for the answer. So do
+//! its requests to read one of the admin's terminals (its `terminal` tool, see `agent_tools`), of a third kind: only the
+//! admin decides them, whatever the setting or the mode; each card names the terminal and how many of its last lines,
+//! says why the agent asks and for whom it works, and warns that a terminal may show secrets. It is posted where the
+//! agent works if the admin is in that conversation, else in the admin's own conversation with the agent, and waits 10
+//! minutes. Approved, the agent is given one read-only snapshot of those lines, for that request alone.
 
 use std::{
     collections::HashMap,
@@ -27,7 +32,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use polybius_protocol::{Channel, ChannelKind, Choice, Decide, Event, Id, Message, PermissionRequest, User};
+use polybius_protocol::{Channel, ChannelKind, Choice, Decide, Event, Id, Message, PermissionRequest, TerminalRead, User};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -245,7 +250,8 @@ impl Desk {
     /// request does). Comes before the program in bubblewrap's arguments, after its environment is cleared.
     pub fn bind(&self, command: &mut tokio::process::Command) {
         command.arg("--bind").arg(self.socket.as_os_str()).arg(SOCKET_IN_CONTAINER);
-        let wait = (expiry() + Duration::from_secs(60)).as_millis().to_string();
+        // (A workspace tool may wait for the admin too: as long as the longer of the two.)
+        let wait = (expiry().max(crate::agent_tools::LONGEST_WAIT) + Duration::from_secs(60)).as_millis().to_string();
         command.arg("--setenv").arg("MCP_TOOL_TIMEOUT").arg(wait);
     }
 
@@ -445,9 +451,11 @@ fn fence(text: &str) -> String {
     "`".repeat(longest.max(2) + 1)
 }
 
-/// What a request is: something the agent asks to do as it works, or a proposal for the workspace's instructions.
+/// What a request is: something the agent asks to do as it works, a proposal for the workspace's instructions, or a
+/// read of one of the admin's terminals.
 const PERMISSION: &str = "permission";
 const PROPOSAL: &str = "instructions";
+const TERMINAL: &str = "terminal";
 
 /// Who decides a proposal, as its cards say: the admin, always.
 const THE_ADMIN: &str = "admin";
@@ -546,6 +554,148 @@ pub async fn propose(
     let id = post(state, place, &card).await?;
     expire_later(state.clone(), id, now());
     Ok(id)
+}
+
+/// A request to read one of the admin's terminals: which one (its id, and its name as the card shows it), how many of
+/// its last lines, and why the agent asks.
+pub struct TerminalAsk {
+    pub id: Id,
+    pub name: String,
+    pub lines: usize,
+    pub reason: String,
+}
+
+/// What became of a request to read a terminal: approved or denied by the admin (by name), no answer in time, the
+/// agent's work ended first, or its card could not be posted.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TerminalAnswer {
+    Approved { request: Id, by: String },
+    Denied { request: Id, by: String },
+    Expired,
+    Ended,
+    Unposted,
+}
+
+/// How a terminal's read is put on its card: `last 200 lines`.
+fn last_lines(lines: usize) -> String {
+    if lines == 1 { "last line".to_owned() } else { format!("last {lines} lines") }
+}
+
+/// Asks the admin, on a card, whether the agent may read the terminal `ask` names, for whom it works in `place`, and
+/// waits for the answer: `wait` at most, and no longer than its work lasts (`ended`). Only the admin decides it,
+/// whatever the approvals setting or the permission mode. The card is posted where the agent works if the admin is in
+/// that conversation, else in the admin's own conversation with the agent; it says for whom the agent works when that is
+/// someone else, since what it reads may reach them in its answer.
+pub async fn ask_terminal(
+    state: &AppState,
+    place: &Place,
+    ask: &TerminalAsk,
+    wait: Duration,
+    ended: impl std::future::Future<Output = ()>,
+) -> TerminalAnswer {
+    let summary = json!({ "reason": ask.reason, "session": ask.name, "id": ask.id, "lines": ask.lines }).to_string();
+    let card = Card {
+        kind: TERMINAL,
+        tool: "terminal",
+        action: "Read the admin's terminal",
+        summary: &summary,
+        deciders: THE_ADMIN,
+        shown: String::new(),
+        proposal: None,
+    };
+    let id = match post_terminal(state, place, ask, &card).await {
+        Ok(id) => id,
+        Err(e) => {
+            tracing::error!("The agent's request to read a terminal could not be posted: {e}");
+            return TerminalAnswer::Unposted;
+        }
+    };
+    tracing::info!(
+        "The agent asks to read {} (terminal {}, {}), for {} (request {id})",
+        ask.name,
+        ask.id,
+        last_lines(ask.lines),
+        place.asker.username
+    );
+    let (answer, answered) = oneshot::channel();
+    waiting().insert(id, answer);
+    let settled = || async {
+        match recorded(&state.db, id).await {
+            Ok(Some((now, by))) if now == "allowed" => TerminalAnswer::Approved { request: id, by: by.unwrap_or_default() },
+            Ok(Some((now, by))) if now == "denied" => TerminalAnswer::Denied { request: id, by: by.unwrap_or_default() },
+            _ => TerminalAnswer::Expired,
+        }
+    };
+    // (Answered before it was listening: the answer is in the database.)
+    if let Ok(Some((now, _))) = recorded(&state.db, id).await
+        && now != "pending"
+    {
+        waiting().remove(&id);
+        return settled().await;
+    }
+    // Whether the work ended first (else the answer came, or the time ran out).
+    let work_ended = tokio::select! {
+        decided = answered => {
+            if decided.is_ok() {
+                return settled().await;
+            }
+            false
+        }
+        () = tokio::time::sleep(wait) => false,
+        () = ended => true,
+    };
+    waiting().remove(&id);
+    if settle(&state.db, id, "expired", None).await.unwrap_or(false) {
+        retell(state, id).await;
+        return if work_ended { TerminalAnswer::Ended } else { TerminalAnswer::Expired };
+    }
+    // (Answered at the last moment.)
+    settled().await
+}
+
+/// Posts a terminal read's card: where the agent works if the admin is in that conversation (mentioning them), else in
+/// the admin's own conversation with the agent. Answers its id.
+async fn post_terminal(state: &AppState, place: &Place, ask: &TerminalAsk, card: &Card<'_>) -> ApiResult<Id> {
+    let users = crate::auth::all_users(&state.db).await?;
+    let admin = users
+        .iter()
+        .find(|u| u.is_admin && !u.is_agent)
+        .ok_or_else(|| ApiError::NotFound("This workspace has no admin to ask.".into()))?;
+    let channel = crate::chat::channel_by_id(&state.db, place.channel.id).await?.unwrap_or_else(|| place.channel.clone());
+    let (agent, asker) = (&place.agent, &place.asker);
+    // (The reason is the agent's own text: no mention in it reaches anyone.)
+    let reason = cut(&ask.reason, 500).replace('@', "\u{FF20}");
+    let what = format!(
+        "{} asks to read your terminal (session \"{}\", {})",
+        agent.display_name,
+        ask.name.replace('@', "\u{FF20}"),
+        last_lines(ask.lines)
+    );
+    let warning = "Terminal output may hold secrets (passwords, tokens, keys).";
+    let reach = if asker.id == admin.id {
+        String::new()
+    } else {
+        format!(" What it reads may reach {} in its answer.", asker.display_name)
+    };
+    if channel.members.contains(&admin.id) {
+        let whom = if asker.id == admin.id { String::new() } else { format!(", for {}", asker.display_name) };
+        let body = format!(
+            "@{}: {what}{whom}: {reason}\n{warning}{reach} Only the admin can approve or deny it, in Polybius.",
+            admin.username
+        );
+        return record(state, &channel, place.thread_root, agent, &body, None, card).await;
+    }
+    let whom = if asker.id == admin.id { "you".to_owned() } else { asker.display_name.clone() };
+    let from = match channel.kind {
+        ChannelKind::Channel => format!("in #{}", channel.name),
+        ChannelKind::Direct => "in a direct conversation".to_owned(),
+    };
+    let body = format!("{what}, for {whom} {from}: {reason}\n{warning}{reach} Approve or deny it here.");
+    let direct = {
+        let _gate = state.writes.lock().await;
+        crate::chat::direct_between(state, admin.id, agent.id).await?.0
+    };
+    record(state, &direct, None, agent, &body, None, card).await
 }
 
 /// A proposal nobody decides expires once its week is up (counted from when it was made: the server may have
@@ -696,7 +846,8 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
     let mut rows = conn
         .query(
             format!(
-                "SELECT r.message_id, r.request_id, r.tool, r.action, r.summary, r.deciders, r.state, u.display_name
+                "SELECT r.message_id, r.request_id, r.tool, r.action, r.summary, r.deciders, r.state, u.display_name,
+                        r.decided_at, r.kind
                  FROM agent_requests r LEFT JOIN users u ON u.id = r.decided_by WHERE r.message_id IN ({placeholders})"
             ),
             turso::params_from_iter(ids),
@@ -704,14 +855,29 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
         .await?;
     while let Some(row) = rows.next().await? {
         let message_id: Id = row.get(0)?;
+        let summary: String = row.get(4)?;
+        let kind: String = row.get(9)?;
+        // (A terminal's read keeps which terminal, how much and why, together: the card shows each.)
+        let (summary, terminal) = if kind == TERMINAL {
+            let kept: Value = serde_json::from_str(&summary).unwrap_or_default();
+            let read = TerminalRead {
+                session: kept["session"].as_str().unwrap_or_default().to_owned(),
+                lines: kept["lines"].as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0),
+            };
+            (kept["reason"].as_str().unwrap_or_default().to_owned(), Some(read))
+        } else {
+            (summary, None)
+        };
         let request = PermissionRequest {
             id: row.get(1)?,
             tool: row.get(2)?,
             action: row.get(3)?,
-            summary: row.get(4)?,
+            summary,
             deciders: row.get(5)?,
             state: row.get(6)?,
             decided_by: row.get(7)?,
+            decided_at: row.get(8)?,
+            terminal,
         };
         if let Some(message) = messages.iter_mut().find(|m| m.id == message_id) {
             message.permission = Some(request);
