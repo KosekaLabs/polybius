@@ -17,7 +17,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     api,
-    code::{Load, in_context, size_text},
+    code::{Load, size_text},
     i18n::{plural, pluralf, tr, trf},
     store::{CodeView, FileChoice, FileDraft, PieceChoice, Store},
     ui::icon,
@@ -871,7 +871,7 @@ fn conflict_view(
                                 button(r#type="button", class="btn btn-small", aria-label=change_label, on:click=move |_| {
                                     set(None);
                                     focus(boxed);
-                                }) { (in_context(tr("conflict|Change"))) }
+                                }) { (crate::i18n::in_context(tr("conflict|Change"))) }
                             }
                         }
                         (lines_view)

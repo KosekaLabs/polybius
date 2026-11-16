@@ -69,13 +69,6 @@ pub(crate) fn size_text(bytes: i64) -> String {
     }
 }
 
-/// A short word that means another thing elsewhere (the state "Open" of a pull request, and the button "Open"), which
-/// another language says each its own way: its sentence names what it is said of before a `|` (`"pull request|Open"`),
-/// so each has its own translation. Given the word in the language shown (`tr`), it returns the word alone.
-pub(crate) fn in_context(words: &'static str) -> &'static str {
-    words.split_once('|').map_or(words, |(_, word)| word)
-}
-
 /// A sentence of the interface with views in it (a branch's name, a menu): `sentence`, in the language shown, cut at
 /// each `{name}` of `slots`, so that each language orders them its own way. The words between are text (a line that
 /// lays its pieces out with a gap drops the spaces at their ends); a slot the sentence does not name is left out.
@@ -1244,7 +1237,7 @@ fn commit_body(store: Store, commit: CommitDetail) -> View {
 
 /// How a file changed, in a word (said of a file: the words mean other things elsewhere).
 fn change_label(kind: ChangeKind) -> &'static str {
-    in_context(match kind {
+    crate::i18n::in_context(match kind {
         ChangeKind::Added => tr("file|Added"),
         ChangeKind::Modified => tr("file|Changed"),
         ChangeKind::Deleted => tr("file|Deleted"),

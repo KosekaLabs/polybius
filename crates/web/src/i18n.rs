@@ -130,6 +130,14 @@ pub fn tr(english: &'static str) -> &'static str {
     TABLE.with(Cell::get).and_then(|t| t.get(english).copied()).unwrap_or(english)
 }
 
+/// A short word that means another thing elsewhere (the state "Open" of a pull request, and the button "Open"), which
+/// another language says each its own way: its key names what it is said of before a `|` (`tr("pull request|Open")`),
+/// so each has its own translation, and this gives the word alone (`in_context(tr("pull request|Open"))`: "Open" in
+/// English, "Ouverte" in French).
+pub fn in_context(words: &'static str) -> &'static str {
+    words.split_once('|').map_or(words, |(_, word)| word)
+}
+
 /// A sentence with something in it, in the language shown: each `{name}` is replaced by its value.
 pub fn trf(english: &'static str, values: &[(&str, &dyn Display)]) -> String {
     fill(tr(english), values)
@@ -565,6 +573,8 @@ mod tests {
             assert_eq!(plural(1_usize, "{n} file", "{n} files"), "1 file");
             assert_eq!(plural(2_i64, "{n} file", "{n} files"), "2 files");
             assert_eq!(tr("Save"), "Save");
+            assert_eq!(in_context("pull request|Open"), "Open");
+            assert_eq!(in_context("Open"), "Open");
             assert_eq!(decimal(1.25, 1), "1.2");
             assert_eq!(decimal(7.0, 0), "7");
         });
