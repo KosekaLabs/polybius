@@ -1,6 +1,15 @@
-//! What the admin lets each agent reach beyond its own folders, in the settings (Agents, for each agent): the server's
-//! graphics cards (`agent_gpu_{agent}`, off until the admin turns it on). It is the admin's alone, on the server as in
-//! the interface, and applies from the agent's next piece of work.
+//! What the admin lets each agent reach beyond its own folders, in the settings (Agents, for each agent): folders of the
+//! server (`agent_folders_{agent}`) and its graphics cards (`agent_gpu_{agent}`, off until the admin turns it on). Both
+//! are the admin's alone, on the server as in the interface, and apply from the agent's next piece of work.
+//!
+//! **Server folders.** Each is bound into the agent's container at its own path (its real one, links resolved): read
+//! only, or written to, for the admin's requests (and the scheduled looks, which work for the admin), or for those of
+//! anyone who may change a channel the admin names (read only for the others). Nested folders are bound parents first,
+//! so a read-only folder may sit inside one written to; Polybius's backups folder shows empty inside them. Never the
+//! root, the server's home or a folder holding it, a hidden folder of the home (keys, settings), nor the workspace's own
+//! folder or anything in it or holding it: refused when the admin adds one, and left out (with a warning in the log)
+//! should one become so later. `POLYBIUS_AGENT_MOUNTS` gives the list its first value, once: the first time an agent's
+//! folders are read, if none are kept for it, and from then on the settings rule and the variable is ignored.
 //!
 //! **Graphics cards.** Turned on, the agent's container gets the cards' devices (`/dev/nvidia*` for NVIDIA's cards,
 //! `/dev/dri` for those Linux drives itself, `/dev/kfd` for AMD's compute), and, read only, the parts of `/sys` the
@@ -19,13 +28,268 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use polybius_protocol::{AgentGpu, Id, User};
+use polybius_protocol::{AgentFolder, AgentFolders, AgentGpu, Channel, ChannelKind, Id, MAX_AGENT_FOLDERS, User};
 
 use crate::{
     AppState,
     auth::CurrentUser,
     error::{ApiError, ApiResult},
 };
+
+fn folders_key(agent: Id) -> String {
+    format!("agent_folders_{agent}")
+}
+
+/// The setting that says `POLYBIUS_AGENT_MOUNTS` has given an agent its first server folders (it is read only once).
+const FOLDERS_FROM_ENV: &str = "agent_folders_from_env";
+
+/// A server folder bound into the agent's container, as a piece of work may use it.
+pub struct Mount {
+    pub path: PathBuf,
+    pub writable: bool,
+}
+
+/// The server's home, with its links resolved, if it has one.
+fn server_home() -> Option<PathBuf> {
+    std::env::var_os("HOME").and_then(|h| std::fs::canonicalize(h).ok())
+}
+
+/// Why the folder `path` (its links resolved) may not be given to an agent, if it may not: `data` is the workspace's
+/// folder, `home` the server's home (both with their links resolved).
+fn refusal(path: &FsPath, data: &FsPath, home: Option<&FsPath>) -> Option<&'static str> {
+    let hidden = home
+        .and_then(|h| path.strip_prefix(h).ok())
+        .and_then(|rest| rest.components().next())
+        .is_some_and(|first| first.as_os_str().to_string_lossy().starts_with('.'));
+    if !path.is_dir() {
+        Some("is not a folder")
+    } else if path.parent().is_none() {
+        Some("is the server's root")
+    } else if data.starts_with(path) || path.starts_with(data) {
+        Some("is the workspace's own folder, holds it or lies in it")
+    } else if home.is_some_and(|h| h.starts_with(path)) {
+        Some("is the server's home, or holds it")
+    } else if hidden {
+        Some("is a hidden folder of the server's home, where its keys and settings are")
+    } else {
+        None
+    }
+}
+
+/// A folder named for an agent, with its links resolved, if it may be given to it: else why not, in words.
+fn checked(raw: &str, data: &FsPath, home: Option<&FsPath>) -> Result<PathBuf, String> {
+    if !raw.starts_with('/') {
+        return Err(format!("{raw} is not a full path (it starts with /)."));
+    }
+    let path = std::fs::canonicalize(raw).map_err(|_| format!("{raw} is not on the server."))?;
+    match refusal(&path, data, home) {
+        Some(why) => Err(format!("{raw} {why}, so no agent may be given it.")),
+        None => Ok(path),
+    }
+}
+
+/// A folder's path as it is kept: trimmed, without the slashes at its end.
+fn kept_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let bare = trimmed.trim_end_matches('/');
+    if bare.is_empty() { trimmed.to_owned() } else { bare.to_owned() }
+}
+
+/// The folders the admin lists for an agent, as they are kept, if they may be: each a full path to a folder of the
+/// server that may be given to an agent, listed once, written to for a channel only when that channel exists (`data`:
+/// the workspace's folder and `home` the server's home, links resolved; `channels`: the workspace's channels).
+fn cleaned(
+    folders: Vec<AgentFolder>,
+    channels: &[Channel],
+    data: &FsPath,
+    home: Option<&FsPath>,
+) -> Result<Vec<AgentFolder>, String> {
+    if folders.len() > MAX_AGENT_FOLDERS {
+        return Err(format!("An agent reaches {MAX_AGENT_FOLDERS} server folders at most."));
+    }
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut kept = Vec::new();
+    for folder in folders {
+        let path = kept_path(&folder.path);
+        let real = checked(&path, data, home)?;
+        if seen.contains(&real) {
+            return Err(format!("{path} is listed twice."));
+        }
+        seen.push(real);
+        let channel = match folder.channel.filter(|_| folder.writable) {
+            Some(id) if !channels.iter().any(|c| c.id == id && c.kind == ChannelKind::Channel) => {
+                return Err("A folder is written to for a channel that does not exist.".into());
+            }
+            channel => channel,
+        };
+        kept.push(AgentFolder { path, writable: folder.writable, channel });
+    }
+    Ok(kept)
+}
+
+/// The folders `POLYBIUS_AGENT_MOUNTS` lists (`spec`): entries separated by commas, each `PATH` (read only), `PATH:rw`
+/// (written to for the admin's requests) or `PATH:rw:CHANNEL` (written to when the person asking may change the channel
+/// of that slug, read only if there is none). Those that may not be given to an agent are left out, with a warning.
+fn from_env(spec: &str, channels: &[Channel], data: &FsPath, home: Option<&FsPath>) -> Vec<AgentFolder> {
+    let mut found: Vec<AgentFolder> = Vec::new();
+    for entry in spec.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        let mut parts = entry.splitn(3, ':');
+        let path = kept_path(parts.next().unwrap_or_default());
+        let mut writable = parts.next() == Some("rw");
+        let channel = match parts.next().map(|name| name.trim().trim_start_matches('#')) {
+            Some(name) if writable => match channels.iter().find(|c| c.kind == ChannelKind::Channel && c.name == name) {
+                Some(channel) => Some(channel.id),
+                None => {
+                    tracing::warn!("POLYBIUS_AGENT_MOUNTS names #{name}, which is not a channel: {path} is read only");
+                    writable = false;
+                    None
+                }
+            },
+            _ => None,
+        };
+        match checked(&path, data, home) {
+            Ok(_) if found.iter().any(|f| f.path == path) => {}
+            Ok(_) => found.push(AgentFolder { path, writable, channel }),
+            Err(why) => tracing::warn!("POLYBIUS_AGENT_MOUNTS: {why} It is left out."),
+        }
+    }
+    found
+}
+
+async fn store_folders(state: &AppState, agent: Id, folders: &[AgentFolder]) -> ApiResult<()> {
+    let json = serde_json::to_string(folders).map_err(|_| ApiError::Internal)?;
+    crate::db::set_setting(&state.db, &folders_key(agent), Some(&json)).await
+}
+
+/// The server folders the admin lets the agent `agent` reach. The first time any agent's are read with none kept for
+/// it, `spec` (`POLYBIUS_AGENT_MOUNTS`) gives them their first value; any other agent starts with none.
+async fn folders_with(state: &AppState, agent: Id, spec: Option<&str>) -> ApiResult<Vec<AgentFolder>> {
+    if let Some(json) = crate::db::setting(&state.db, &folders_key(agent)).await? {
+        return Ok(serde_json::from_str(&json).unwrap_or_else(|e| {
+            tracing::warn!("The server folders kept for agent {agent} cannot be read ({e}): it reaches none");
+            Vec::new()
+        }));
+    }
+    let first = crate::db::setting(&state.db, FOLDERS_FROM_ENV).await?.is_none();
+    let folders = match spec.filter(|_| first) {
+        Some(spec) => {
+            let data = std::fs::canonicalize(&state.data).unwrap_or_else(|_| state.data.clone());
+            let channels = crate::chat::all_channels(&state.db).await?;
+            let folders = from_env(spec, &channels, &data, server_home().as_deref());
+            tracing::info!(
+                "Agent {agent}'s server folders start from POLYBIUS_AGENT_MOUNTS ({} of them); the settings set them from \
+                 now on, and the variable is ignored",
+                folders.len()
+            );
+            folders
+        }
+        None => Vec::new(),
+    };
+    store_folders(state, agent, &folders).await?;
+    crate::db::set_setting(&state.db, FOLDERS_FROM_ENV, Some("1")).await?;
+    Ok(folders)
+}
+
+/// The server folders the admin lets the agent `agent` reach (see `folders_with`).
+pub async fn folders(state: &AppState, agent: Id) -> Vec<AgentFolder> {
+    let spec = std::env::var("POLYBIUS_AGENT_MOUNTS").ok();
+    folders_with(state, agent, spec.as_deref()).await.unwrap_or_else(|e| {
+        tracing::warn!("The server folders of agent {agent} could not be read: {e}");
+        Vec::new()
+    })
+}
+
+/// The server folders bound into the agent's container for a request by `asker`, from those the admin lets it reach
+/// (`folders`), parents first: each with its links resolved, written to when it is written to for the admin and the
+/// asker is the admin, or for a channel of `channels` the asker may change (they are in it, or the admin); read only
+/// otherwise. Those that may not be given to an agent (any more) are left out, with a warning. `data` is the
+/// workspace's folder.
+pub fn mounts(data: &FsPath, asker: &User, channels: &[Channel], folders: &[AgentFolder]) -> Vec<Mount> {
+    let data = std::fs::canonicalize(data).unwrap_or_else(|_| data.to_owned());
+    let home = server_home();
+    let mut found: Vec<Mount> = Vec::new();
+    for folder in folders {
+        let path = match checked(&folder.path, &data, home.as_deref()) {
+            Ok(path) => path,
+            Err(why) => {
+                tracing::warn!("An agent's server folder is left out: {why}");
+                continue;
+            }
+        };
+        let may = match folder.channel {
+            Some(id) => channels
+                .iter()
+                .any(|c| c.id == id && c.kind == ChannelKind::Channel && (asker.is_admin || c.members.contains(&asker.id))),
+            None => asker.is_admin,
+        };
+        if !found.iter().any(|m| m.path == path) {
+            found.push(Mount { path, writable: folder.writable && may });
+        }
+    }
+    found.sort_by_key(|m| m.path.components().count());
+    found
+}
+
+/// Takes a deleted channel out of the agents' server folders: a folder written to for its people becomes read only (its
+/// number may come again, for another channel).
+pub async fn forget_channel(state: &AppState, channel: Id) {
+    let keys: Vec<String> = {
+        let conn = state.db.conn().await;
+        let Ok(mut rows) = conn.query("SELECT key FROM settings WHERE key LIKE 'agent_folders_%'", ()).await else {
+            return;
+        };
+        let mut keys = Vec::new();
+        while let Ok(Some(row)) = rows.next().await {
+            if let Ok(key) = row.get::<String>(0) {
+                keys.push(key);
+            }
+        }
+        keys
+    };
+    for key in keys {
+        let Some(agent) = key.strip_prefix("agent_folders_").and_then(|a| a.parse::<Id>().ok()) else { continue };
+        let mut folders = folders_with(state, agent, None).await.unwrap_or_default();
+        if !folders.iter().any(|f| f.channel == Some(channel)) {
+            continue;
+        }
+        for folder in folders.iter_mut().filter(|f| f.channel == Some(channel)) {
+            folder.writable = false;
+            folder.channel = None;
+        }
+        if let Err(e) = store_folders(state, agent, &folders).await {
+            tracing::error!("Could not take the deleted channel {channel} out of agent {agent}'s server folders: {e:?}");
+        }
+    }
+}
+
+/// `GET /api/agents/{id}/folders`: the server folders an agent reaches (the admin only).
+pub async fn view_folders(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+) -> ApiResult<Json<AgentFolders>> {
+    let agent = agent_for(&state, &me, id, "sees the server folders an agent reaches").await?;
+    Ok(Json(AgentFolders { folders: folders(&state, agent.id).await }))
+}
+
+/// `PUT /api/agents/{id}/folders`: the admin sets the server folders an agent reaches, from its next piece of work.
+/// Refused whole if one of them may not be given to an agent.
+pub async fn edit_folders(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+    Json(form): Json<AgentFolders>,
+) -> ApiResult<Json<AgentFolders>> {
+    let agent = agent_for(&state, &me, id, "sets the server folders an agent reaches").await?;
+    let data = std::fs::canonicalize(&state.data).unwrap_or_else(|_| state.data.clone());
+    let channels = crate::chat::all_channels(&state.db).await?;
+    let folders = cleaned(form.folders, &channels, &data, server_home().as_deref()).map_err(ApiError::BadRequest)?;
+    // (Read first, so the variable never gives a first value over what the admin sets.)
+    folders_with(&state, agent.id, None).await?;
+    store_folders(&state, agent.id, &folders).await?;
+    tracing::info!("{} set the server folders {} reaches ({} of them)", me.username, agent.username, folders.len());
+    Ok(Json(AgentFolders { folders }))
+}
 
 fn gpu_key(agent: Id) -> String {
     format!("agent_gpu_{agent}")
@@ -192,6 +456,153 @@ mod tests {
         assert_eq!(args[2], OsString::from("/dev/dri"));
         assert_eq!(gpu_shown(&args).len(), 8);
         assert_eq!(gpu_shown(&args)[6], PathBuf::from("/dev/nvidia0"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Folders of a server of their own: a home with a hidden folder, the workspace's folder, and folders to give.
+    fn server(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("polybius-folders-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for folder in ["home/.ssh", "home/projects", "workspace/agent", "srv/runs/models", "srv/tools"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        std::fs::write(root.join("srv/notes.txt"), b"").unwrap();
+        std::os::unix::fs::symlink(root.join("srv/runs"), root.join("srv/latest")).unwrap();
+        std::fs::canonicalize(&root).unwrap()
+    }
+
+    fn folder(path: &FsPath, writable: bool, channel: Option<Id>) -> AgentFolder {
+        AgentFolder { path: path.display().to_string(), writable, channel }
+    }
+
+    #[test]
+    fn some_folders_are_never_given() {
+        let root = server("refused");
+        let (data, home) = (root.join("workspace"), root.join("home"));
+        let check = |path: &FsPath| checked(&path.display().to_string(), &data, Some(&home));
+        assert_eq!(check(&root.join("srv/runs")), Ok(root.join("srv/runs")));
+        assert_eq!(check(&root.join("home/projects")), Ok(root.join("home/projects")));
+        // (A link is followed to where it leads, which is what is bound.)
+        assert_eq!(check(&root.join("srv/latest")), Ok(root.join("srv/runs")));
+        for refused in [
+            PathBuf::from("/"),
+            root.join("home"),
+            root.clone(),
+            root.join("home/.ssh"),
+            root.join("workspace"),
+            root.join("workspace/agent"),
+            root.join("srv/notes.txt"),
+            root.join("srv/gone"),
+        ] {
+            assert!(check(&refused).is_err(), "{} is refused", refused.display());
+        }
+        assert!(checked("srv/runs", &data, Some(&home)).is_err(), "a path that is not full");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn the_admin_lists_the_folders_and_each_request_gets_its_rights() {
+        let (state, data, users) = crate::agent_tools::tests::workspace("folders").await;
+        let (admin, bo, cy, agent) = (&users[0], &users[1], &users[2], &users[3]);
+        let root = server("rights");
+        let home = root.join("home");
+        let channels = crate::chat::all_channels(&state.db).await.unwrap();
+        let id_of = |name: &str| channels.iter().find(|c| c.name == name).map(|c| c.id).unwrap();
+        let (general, design) = (id_of("general"), id_of("design"));
+        // What the admin sets is kept as given (trimmed), and checked whole.
+        let given = vec![
+            folder(&root.join("srv/runs/models"), false, None),
+            AgentFolder { path: format!("{}/", root.join("srv/runs").display()), writable: true, channel: Some(general) },
+            folder(&root.join("srv/tools"), true, None),
+            folder(&root.join("home/projects"), false, Some(design)),
+        ];
+        let kept = cleaned(given.clone(), &channels, &data, Some(&home)).unwrap();
+        assert_eq!(kept[1].path, root.join("srv/runs").display().to_string());
+        assert_eq!(kept[3].channel, None, "read only, it needs no channel");
+        let twice = vec![folder(&root.join("srv/runs"), false, None), folder(&root.join("srv/latest"), true, None)];
+        assert!(cleaned(twice, &channels, &data, Some(&home)).unwrap_err().contains("twice"));
+        let nowhere = vec![folder(&root.join("srv/runs"), true, Some(4))];
+        assert!(cleaned(nowhere, &channels, &data, Some(&home)).is_err(), "a direct conversation is no channel");
+        assert!(cleaned(vec![folder(&data, false, None)], &channels, &data, Some(&home)).is_err());
+        let many = vec![folder(&root.join("srv/runs"), false, None); MAX_AGENT_FOLDERS + 1];
+        assert!(cleaned(many, &channels, &data, Some(&home)).is_err());
+        // Each request: the admin writes where the admin may; Bo, in #general, writes in its folder; Cy writes nowhere.
+        // Parents first, whatever the order they were listed in.
+        let rights = |asker: &User| -> Vec<(PathBuf, bool)> {
+            mounts(&data, asker, &channels, &kept).into_iter().map(|m| (m.path, m.writable)).collect()
+        };
+        let (runs, models, tools, projects) =
+            (root.join("srv/runs"), root.join("srv/runs/models"), root.join("srv/tools"), root.join("home/projects"));
+        let (deep, flat) = (models.components().count(), runs.components().count());
+        assert!(deep > flat);
+        assert_eq!(
+            rights(admin),
+            [(runs.clone(), true), (tools.clone(), true), (projects.clone(), false), (models.clone(), false)]
+        );
+        assert_eq!(
+            rights(bo),
+            [(runs.clone(), true), (tools.clone(), false), (projects.clone(), false), (models.clone(), false)]
+        );
+        assert_eq!(rights(cy), [(runs.clone(), false), (tools, false), (projects, false), (models, false)]);
+        // A folder that can no longer be given is left out at its use.
+        std::fs::remove_dir_all(root.join("srv/runs")).unwrap();
+        assert_eq!(rights(admin).len(), 2);
+        // Through the settings: the admin only.
+        let get = |who: &User| view_folders(State(state.clone()), CurrentUser(who.clone()), Path(agent.id));
+        let set = |who: &User, folders: Vec<AgentFolder>| {
+            edit_folders(State(state.clone()), CurrentUser(who.clone()), Path(agent.id), Json(AgentFolders { folders }))
+        };
+        let tools_rw = vec![folder(&root.join("srv/tools"), true, Some(general))];
+        assert!(matches!(get(bo).await, Err(ApiError::Forbidden(_))));
+        assert!(matches!(set(bo, tools_rw.clone()).await, Err(ApiError::Forbidden(_))));
+        assert!(matches!(set(agent, tools_rw.clone()).await, Err(ApiError::Forbidden(_))));
+        assert!(matches!(set(admin, vec![folder(FsPath::new("/"), false, None)]).await, Err(ApiError::BadRequest(_))));
+        assert_eq!(set(admin, tools_rw.clone()).await.unwrap().0.folders, tools_rw);
+        assert_eq!(get(admin).await.unwrap().0.folders, tools_rw);
+        // A channel deleted: its folders are read only from then on.
+        forget_channel(&state, general).await;
+        assert_eq!(folders(&state, agent.id).await, [folder(&root.join("srv/tools"), false, None)]);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn the_variable_gives_the_first_folders_once() {
+        let (state, data, users) = crate::agent_tools::tests::workspace("folders-env").await;
+        let agent = &users[3];
+        let root = server("env");
+        let (runs, tools) = (root.join("srv/runs").display().to_string(), root.join("srv/tools").display().to_string());
+        let channels = crate::chat::all_channels(&state.db).await.unwrap();
+        let canonical = std::fs::canonicalize(&data).unwrap();
+        let home = root.join("home");
+        // Read only, written for the admin, written for a channel by its slug (read only when there is none); what may
+        // not be given is left out.
+        let spec = format!(
+            "{runs}:rw:general, {tools}:rw ,{}, {}:rw:nowhere, {}, {runs}",
+            root.join("srv/runs/models").display(),
+            root.join("home/projects").display(),
+            home.join(".ssh").display()
+        );
+        let found = from_env(&spec, &channels, &canonical, Some(&home));
+        let expected = vec![
+            AgentFolder {
+                path: runs.clone(),
+                writable: true,
+                channel: channels.iter().find(|c| c.name == "general").map(|c| c.id),
+            },
+            AgentFolder { path: tools.clone(), writable: true, channel: None },
+            folder(&root.join("srv/runs/models"), false, None),
+            folder(&root.join("home/projects"), false, None),
+        ];
+        assert_eq!(found, expected);
+        // The first agent read takes them, once; from then on the settings rule.
+        let spec = format!("{tools}:rw");
+        assert_eq!(folders_with(&state, agent.id, Some(&spec)).await.unwrap().len(), 1);
+        assert_eq!(folders_with(&state, agent.id, Some(&format!("{runs},{tools}"))).await.unwrap().len(), 1);
+        assert!(folders_with(&state, 99, Some(&spec)).await.unwrap().is_empty(), "another agent starts with none");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
         let _ = std::fs::remove_dir_all(&root);
     }
 
