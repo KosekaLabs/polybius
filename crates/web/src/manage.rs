@@ -375,6 +375,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
     );
     let looks = crate::looks::section(store, id);
     let archived = crate::archived_reading::section(store, id);
+    let folders = crate::agent_access::folders_section(store, id);
     view! {
         li(class="space-y-2 py-2 first:pt-0 last:pb-0") {
             div(class="flex items-center gap-2") {
@@ -444,6 +445,10 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
             div {
                 span(class="label") { "Archived channels" }
                 (archived)
+            }
+            div {
+                span(class="label") { "Server folders" }
+                (folders)
             }
             button(r#type="button", class="btn btn-small btn-glass", on:click=open_settings) {
                 (icon("settings", "h-4 w-4")) "Model, effort and sign-in"

@@ -38,6 +38,7 @@ use tokio::{io::AsyncWriteExt, sync::watch};
 
 use crate::{
     AppState,
+    agent_access::Mount,
     agents::{Agent, Backend},
     repos::{Identity, is_object_id},
 };
@@ -1270,56 +1271,6 @@ fn place_sessions(data: &FsPath, place: crate::jobs::Place) -> Result<PathBuf, S
     Ok(path)
 }
 
-/// A server folder mounted into the container, as this request may use it.
-struct Mount {
-    path: PathBuf,
-    writable: bool,
-}
-
-/// The server folders an admin mounts into the agent's container, in `POLYBIUS_AGENT_MOUNTS`: entries separated by
-/// commas, each `PATH` (read only), `PATH:rw` (read and write for an admin's request) or `PATH:rw:CHANNEL` (read and
-/// write when the person asking may change that channel), read only otherwise. The root, the server's home, a folder
-/// holding the workspace's data or lying in it, and the hidden folders of the home (keys, settings) are never mounted.
-/// Nested entries are mounted parents first, so a read-only folder can sit inside a writable one.
-fn mounts(data: &FsPath, asker: &User, copies: &[Copy]) -> Vec<Mount> {
-    let Ok(spec) = std::env::var("POLYBIUS_AGENT_MOUNTS") else { return Vec::new() };
-    let data = std::fs::canonicalize(data).unwrap_or_else(|_| data.to_owned());
-    let home = std::env::var_os("HOME").and_then(|h| std::fs::canonicalize(h).ok());
-    let mut found = Vec::new();
-    for entry in spec.split(',').map(str::trim).filter(|e| !e.is_empty()) {
-        let mut parts = entry.splitn(3, ':');
-        let raw = parts.next().unwrap_or_default();
-        let write = parts.next() == Some("rw");
-        let channel = parts.next();
-        let Ok(path) = std::fs::canonicalize(raw) else {
-            tracing::warn!("The agent's mount {raw} is not there, so it is left out");
-            continue;
-        };
-        let hidden = home
-            .as_ref()
-            .and_then(|h| path.strip_prefix(h).ok())
-            .and_then(|rest| rest.components().next())
-            .is_some_and(|first| first.as_os_str().to_string_lossy().starts_with('.'));
-        let refused = !path.is_dir()
-            || path.parent().is_none()
-            || data.starts_with(&path)
-            || path.starts_with(&data)
-            || home.as_ref().is_some_and(|h| h.starts_with(&path))
-            || hidden;
-        if refused {
-            tracing::warn!("The agent's mount {} would show it what it must not see, so it is left out", path.display());
-            continue;
-        }
-        let may = match channel {
-            Some(name) => copies.iter().any(|c| c.channel.name == name && c.writable),
-            None => asker.is_admin,
-        };
-        found.push(Mount { path, writable: write && may });
-    }
-    found.sort_by_key(|m| m.path.components().count());
-    found
-}
-
 /// What a piece of work came to: the agent's answer (its own words, empty if it said none), Polybius's word on how it
 /// ended if it ended badly (stopped, failed, cut short), and where its changes went, in Polybius's words (none if it
 /// changed nothing). See `ended`.
@@ -1685,7 +1636,10 @@ async fn set_up_with(
             asker.display_name
         ));
     }
-    let mounts = mounts(&state.data, asker, &copies);
+    // The server folders the admin lets it reach (see `agent_access`).
+    let channels = crate::chat::all_channels(&state.db).await.unwrap_or_default();
+    let folders = crate::agent_access::folders(state, me.id).await;
+    let mounts = crate::agent_access::mounts(&state.data, asker, &channels, &folders);
     // Polybius's own backups (its database and keys) stay hidden even inside a mounted folder.
     let backups = crate::backups::folder(state).await.ok().flatten().and_then(|b| std::fs::canonicalize(b).ok());
     let mounts: Vec<Mount> = mounts.into_iter().filter(|m| backups.as_ref().is_none_or(|b| !m.path.starts_with(b))).collect();

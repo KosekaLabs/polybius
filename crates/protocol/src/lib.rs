@@ -506,6 +506,27 @@ pub struct AgentGpu {
     pub found: bool,
 }
 
+/// A folder of the server the admin lets an agent reach, at the same path in its container: read only, or written to
+/// when `writable`, for the admin's requests (and the scheduled looks), or, with `channel`, for the requests of anyone
+/// who may change that channel (read only for the others).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentFolder {
+    pub path: String,
+    #[serde(default)]
+    pub writable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<Id>,
+}
+
+/// What `GET` and `PUT /api/agents/{id}/folders` say and take (the admin only): the server folders an agent reaches,
+/// `MAX_AGENT_FOLDERS` at most. Never the root, the server's home or its hidden folders, nor the workspace's own folder.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentFolders {
+    pub folders: Vec<AgentFolder>,
+}
+
+pub const MAX_AGENT_FOLDERS: usize = 32;
+
 /// The longest bio, in characters, and the most lines it may take.
 pub const MAX_BIO: usize = 300;
 pub const MAX_BIO_LINES: usize = 5;
