@@ -17,6 +17,7 @@ use wasm_bindgen_futures::spawn_local;
 use crate::{
     api,
     composer::composer,
+    i18n::{plural, tr, trf},
     store::{Dialog, Pane, Screen, Store},
     time,
     ui::{Segment, avatar, channel_face, icon, ring_frame, segmented},
@@ -213,8 +214,8 @@ fn sidebar_row(store: Store, id: Id) -> View {
                 button(
                     r#type="button",
                     class="btn btn-icon side-action side-gear",
-                    aria-label="The channel's settings",
-                    title="The channel's settings",
+                    aria-label=tr("The channel's settings"),
+                    title=tr("The channel's settings"),
                     data-reorder-hold="",
                     on:click=move |_| store.dialog.set(Some(Dialog::Channel(id))),
                 ) { (icon("settings-minimalistic", "h-5 w-5")) }
@@ -232,14 +233,14 @@ fn no_channel(store: Store) -> View {
     if store.may(Act::CreateChannel) {
         view! {
             div(class="space-y-1 px-1 pt-1/2 pb-1") {
-                p(class="text-xs text-faint") { "No channel yet. A channel is a project: its people, its messages and its files." }
+                p(class="text-xs text-faint") { (tr("No channel yet. A channel is a project: its people, its messages and its files.")) }
                 button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| store.dialog.set(Some(Dialog::NewChannel))) {
-                    (icon("add-circle", "h-4 w-4")) "New channel"
+                    (icon("add-circle", "h-4 w-4")) (tr("New channel"))
                 }
             }
         }
     } else {
-        view! { p(class="px-1 pt-1/2 pb-1 text-xs text-faint") { "No channel yet. A head adds you to the ones you work in." } }
+        view! { p(class="px-1 pt-1/2 pb-1 text-xs text-faint") { (tr("No channel yet. A head adds you to the ones you work in.")) } }
     }
 }
 
@@ -296,22 +297,22 @@ pub fn Sidebar() -> View {
             button(
                 r#type="button",
                 class="btn btn-icon side-end",
-                aria-label="Hide the menu",
-                title="Hide the menu",
+                aria-label=tr("Hide the menu"),
+                title=tr("Hide the menu"),
                 on:click=move |_| store.hide_sidebar(),
             ) { (icon("alt-arrow-left", "h-5 w-5")) }
         }
         nav(class="under-bars from-top to-bottom absolute inset-0 overflow-y-auto overscroll-contain px-1", data-scroll-edges="fade") {
             div(class="side-heading") {
-                span(class="section-label") { "Channels" (section_count(move || channels.with(Vec::len))) }
+                span(class="section-label") { (tr("Channels")) (section_count(move || channels.with(Vec::len))) }
                 // Making a channel is a head's.
                 (if store.may(Act::CreateChannel) {
                     view! {
                         button(
                             r#type="button",
                             class="btn btn-icon side-add",
-                            aria-label="New channel",
-                            title="New channel",
+                            aria-label=tr("New channel"),
+                            title=tr("New channel"),
                             on:click=move |_| store.dialog.set(Some(Dialog::NewChannel)),
                         ) { (icon("add-circle", "h-5 w-5")) }
                     }
@@ -351,7 +352,7 @@ pub fn Sidebar() -> View {
                 button(
                     r#type="button",
                     class=move || if notes_open() { "row-pill side-row has-action active" } else { "row-pill side-row has-action" },
-                    title="Your notes to self",
+                    title=tr("Your notes to self"),
                     aria-current=move || if notes_open() { "page" } else { "false" },
                     on:click=move |_| crate::parties::open_direct(store, me),
                 ) {
@@ -376,8 +377,8 @@ pub fn Sidebar() -> View {
                 button(
                     r#type="button",
                     class="btn btn-icon side-action settings-button",
-                    aria-label=move || if store.update_available.get() { "Settings: update available" } else { "Settings" },
-                    title=move || if store.update_available.get() { "Settings: update available" } else { "Settings" },
+                    aria-label=move || if store.update_available.get() { tr("Settings: update available") } else { tr("Settings") },
+                    title=move || if store.update_available.get() { tr("Settings: update available") } else { tr("Settings") },
                     aria-pressed=move || (store.screen.get() == Screen::Settings).to_string(),
                     on:click=open_settings,
                 ) {
@@ -433,7 +434,7 @@ fn message_view(
     let current = create_selector(move || find_message(store, id, in_thread));
     let text = create_selector(move || current.with(|m| m.as_ref().map(|m| (m.body.clone(), m.edited_at.is_some()))));
     let replies = create_selector(move || current.with(|m| m.as_ref().map_or(0, |m| m.reply_count)));
-    let name = create_selector(move || store.user(author).map_or_else(|| "Someone".to_owned(), |u| u.display_name));
+    let name = create_selector(move || store.user(author).map_or_else(|| tr("Someone").to_owned(), |u| u.display_name));
     let mine = author == store.me.with_untracked(|me| me.as_ref().map_or(0, |u| u.id));
     // A push is said by a card, and is not edited.
     let push = initial.push.as_ref().map(|push| crate::code::push_card(store, push, author));
@@ -496,7 +497,7 @@ fn message_view(
     };
     let delete = move |_| {
         let confirmed = web_sys::window()
-            .and_then(|w| w.confirm_with_message("Delete this message? Its thread's replies go with it.").ok())
+            .and_then(|w| w.confirm_with_message(tr("Delete this message? Its thread's replies go with it.")).ok())
             .unwrap_or(false);
         if confirmed {
             spawn_local(async move {
@@ -518,7 +519,7 @@ fn message_view(
         });
         crate::code::copy_then(body, move |done| {
             if !done {
-                store.notice.set(Some("This browser would not copy it: select it and copy it instead.".into()));
+                store.notice.set(Some(tr("This browser would not copy it: select it and copy it instead.").into()));
                 return;
             }
             if !copied.is_alive() {
@@ -673,8 +674,8 @@ fn message_view(
                     div(class="space-y-1/2") {
                         (edit)
                         div(class="flex flex-wrap items-center gap-1/2") {
-                            button(r#type="button", class="btn btn-small", on:click=move |_| editing.set(None)) { "Cancel" }
-                            p(class="hint edit-keys") { "Enter saves, Escape cancels." }
+                            button(r#type="button", class="btn btn-small", on:click=move |_| editing.set(None)) { (tr("Cancel")) }
+                            p(class="hint edit-keys") { (tr("Enter saves, Escape cancels.")) }
                         }
                     }
                 }
@@ -695,7 +696,7 @@ fn message_view(
                     };
                     view! { div(class=look, dangerously_set_inner_html=html, on:click=crate::notes::follow_link) }
                 };
-                let edited_view = if edited { view! { span(class="msg-edited text-xs text-faint") { "(edited)" } } } else { view! {} };
+                let edited_view = if edited { view! { span(class="msg-edited text-xs text-faint") { (tr("(edited)")) } } } else { view! {} };
                 view! { div(class="msg-text") { (body_view) (edited_view) } }
             })
         },
@@ -768,7 +769,7 @@ fn message_view(
                                 on:click=move |_| store.open_thread(id),
                             ) {
                                 (icon("chat-round-line", "h-4 w-4"))
-                                (if count == 1 { "1 reply".to_string() } else { format!("{count} replies") })
+                                (plural(count, "{n} reply", "{n} replies"))
                             }
                         }
                     } else {
@@ -781,13 +782,13 @@ fn message_view(
             div(class="msg-actions glass", on:click=on_tool_used) {
                 (if in_thread { view! {} } else {
                     view! {
-                        button(r#type="button", class="btn btn-icon btn-small", aria-label="Reply in a thread", title="Reply in a thread", on:click=move |_| store.open_thread(id)) {
+                        button(r#type="button", class="btn btn-icon btn-small", aria-label=tr("Reply in a thread"), title=tr("Reply in a thread"), on:click=move |_| store.open_thread(id)) {
                             (icon("reply", "h-4 w-4"))
                         }
                     }
                 })
                 (if copyable && text.with(|t| t.as_ref().is_some_and(|t| !t.0.trim().is_empty())) {
-                    let said = move || if copied.get() { "Copied" } else { "Copy" };
+                    let said = move || if copied.get() { tr("Copied") } else { tr("Copy") };
                     view! {
                         button(r#type="button", class="btn btn-icon btn-small", aria-label=said, title=said, data-copy="", on:click=copy) {
                             (if copied.get() { icon("check-circle", "h-4 w-4") } else { icon("copy", "h-4 w-4") })
@@ -798,7 +799,7 @@ fn message_view(
                 })
                 (if editable {
                     view! {
-                        button(r#type="button", class="btn btn-icon btn-small", aria-label="Edit", title="Edit", on:click=start_edit) {
+                        button(r#type="button", class="btn btn-icon btn-small", aria-label=tr("Edit"), title=tr("Edit"), on:click=start_edit) {
                             (icon("pen", "h-4 w-4"))
                         }
                     }
@@ -807,7 +808,7 @@ fn message_view(
                 })
                 (if may_delete {
                     view! {
-                        button(r#type="button", class="btn btn-icon btn-small btn-danger", aria-label="Delete", title="Delete", on:click=delete) {
+                        button(r#type="button", class="btn btn-icon btn-small btn-danger", aria-label=tr("Delete"), title=tr("Delete"), on:click=delete) {
                             (icon("trash-bin-minimalistic", "h-4 w-4"))
                         }
                     }
@@ -993,12 +994,12 @@ fn pane_switch(store: Store, has_folder: bool, has_code: bool) -> View {
     if !has_folder && !has_code {
         return view! {};
     }
-    let mut panes = vec![(Pane::Chat, "chat-round-line", "Chat")];
+    let mut panes = vec![(Pane::Chat, "chat-round-line", tr("Chat"))];
     if has_folder {
-        panes.push((Pane::Folder, "folder-with-files", "Files"));
+        panes.push((Pane::Folder, "folder-with-files", tr("Files")));
     }
     if has_code && !has_folder {
-        panes.push((Pane::Folder, "folder-with-files", "Files"));
+        panes.push((Pane::Folder, "folder-with-files", tr("Files")));
     }
     let segments = panes
         .into_iter()
@@ -1008,7 +1009,7 @@ fn pane_switch(store: Store, has_folder: bool, has_code: bool) -> View {
         })
         .collect::<Vec<_>>();
     let show = move |pane| crate::ui::cross_fade(move || store.pane.set(pane));
-    segmented(segments, move || Some(store.pane.get()), show, "glass-chip shrink-0", "Views")
+    segmented(segments, move || Some(store.pane.get()), show, "glass-chip shrink-0", tr("Views"))
 }
 
 /// How many of a channel's people its header shows pictures of; their number says how many it has.
@@ -1062,7 +1063,7 @@ fn conversation_header(store: Store) -> View {
                             }
                             None => {
                                 let subtitle = match kind {
-                                    ChannelKind::Direct => view! { p(class="truncate text-xs text-muted") { "Notes to yourself" } },
+                                    ChannelKind::Direct => view! { p(class="truncate text-xs text-muted") { (tr("Notes to yourself")) } },
                                     _ if topic.is_empty() => view! {},
                                     _ => view! { p(class="truncate text-xs text-muted") { (topic) } },
                                 };
@@ -1078,13 +1079,13 @@ fn conversation_header(store: Store) -> View {
                         // Their profile, from a button at the header's end too, as from their entry's.
                         let profile_button = match profile_of {
                             Some(user) => {
-                                let label = format!("{title}'s profile");
+                                let label = trf("{name}'s profile", &[("name", &title)]);
                                 view! {
                                     button(
                                         r#type="button",
                                         class="btn btn-icon btn-glass h-10 w-10",
                                         aria-label=label,
-                                        title="Profile",
+                                        title=tr("Profile"),
                                         on:click=move |_| store.dialog.set(Some(Dialog::Profile(user))),
                                     ) { (icon("user-circle", "h-5 w-5")) }
                                 }
@@ -1101,7 +1102,7 @@ fn conversation_header(store: Store) -> View {
                                 r#type="button",
                                 class="min-w-0 flex-1 rounded-full px-1/3 text-left",
                                 disabled=kind == ChannelKind::Direct && profile_of.is_none(),
-                                title=if profile_of.is_some() { "Their profile" } else { "" },
+                                title=if profile_of.is_some() { tr("Their profile") } else { "" },
                                 on:click=move |_| match profile_of {
                                     Some(user) => store.dialog.set(Some(Dialog::Profile(user))),
                                     None => store.dialog.set(Some(Dialog::Channel(id))),
@@ -1114,7 +1115,7 @@ fn conversation_header(store: Store) -> View {
                                     button(
                                         r#type="button",
                                         class="btn btn-glass h-10 gap-1/3 rounded-full pr-1 pl-1/2",
-                                        aria-label="The channel's people and details",
+                                        aria-label=tr("The channel's people and details"),
                                         on:click=move |_| store.dialog.set(Some(Dialog::Channel(id))),
                                     ) {
                                         // Each next one over half of the one before.
@@ -1229,25 +1230,28 @@ fn conversation_body(
         return view! {
             div(class="grid h-full place-items-center p-3 text-center") {
                 div(class="max-w-xs space-y-1") {
-                    p(class="text-lg font-semibold tracking-tight") { "Nothing open" }
-                    p(class="text-sm text-muted") { "Pick a conversation in the menu, or start one." }
+                    p(class="text-lg font-semibold tracking-tight") { (tr("Nothing open")) }
+                    p(class="text-sm text-muted") { (tr("Pick a conversation in the menu, or start one.")) }
                 }
             }
         };
     };
     let placeholder = match channel.kind {
-        ChannelKind::Channel => format!("Message {}", channel.shown_name()),
-        ChannelKind::Direct => format!("Message {}", store.title(&channel)),
+        ChannelKind::Channel => trf("Message {channel}", &[("channel", &channel.shown_name())]),
+        ChannelKind::Direct => trf("Message {name}", &[("name", &store.title(&channel))]),
     };
     let hint = match channel.kind {
         ChannelKind::Channel => match store.agent() {
-            Some(agent) => format!("Say hello, or mention @{} to bring {} in.", agent.username, agent.display_name),
-            None => "Say hello.".to_owned(),
+            Some(agent) => trf(
+                "Say hello, or mention @{username} to bring {name} in.",
+                &[("username", &agent.username), ("name", &agent.display_name)],
+            ),
+            None => tr("Say hello.").to_owned(),
         },
         ChannelKind::Direct => match store.other_member(&channel).and_then(|id| store.user(id)) {
-            Some(u) if u.is_agent => format!("Ask {} anything: it answers every message here.", u.display_name),
-            Some(u) => format!("This is the start of your conversation with {}.", u.display_name),
-            None => "Notes to yourself: only you see them.".to_owned(),
+            Some(u) if u.is_agent => trf("Ask {name} anything: it answers every message here.", &[("name", &u.display_name)]),
+            Some(u) => trf("This is the start of your conversation with {name}.", &[("name", &u.display_name)]),
+            None => tr("Notes to yourself: only you see them.").to_owned(),
         },
     };
     let composer_view = composer(store, channel.id, None, placeholder);
@@ -1278,7 +1282,7 @@ fn conversation_body(
                     view! {
                         div(class="flex justify-center py-1") {
                             button(r#type="button", class="btn btn-glass btn-small", on:click=move |_| store.load_older()) {
-                                "Load older messages"
+                                (tr("Load older messages"))
                             }
                         }
                     }
@@ -1290,7 +1294,7 @@ fn conversation_body(
                     view! {
                         div(class="grid min-h-[40vh] place-items-center text-center") {
                             div(class="space-y-1/3") {
-                                p(class="text-base font-semibold tracking-tight") { "No messages yet" }
+                                p(class="text-base font-semibold tracking-tight") { (tr("No messages yet")) }
                                 p(class="text-sm text-muted") { (hint) }
                             }
                         }
@@ -1370,7 +1374,7 @@ pub fn ThreadPanel() -> View {
         untrack(move || {
             let place = store.channel(channel_id).map(|c| store.title(&c)).unwrap_or_default();
             let root_view = message_view(store, root.clone(), true, true, editing, receipts);
-            let composer_view = composer(store, channel_id, Some(root_id), "Reply".to_string());
+            let composer_view = composer(store, channel_id, Some(root_id), tr("Reply").to_string());
             let drafts_view = crate::drafts::live_bubbles(store, channel_id, Some(root_id));
             follow_drafts(store, channel_id, Some(root_id), list);
             hold_bottom(list);
@@ -1379,13 +1383,13 @@ pub fn ThreadPanel() -> View {
                     // The replies scroll under the header, through its blur, and under the composer, through its own.
                     div(class="pane-bar top pane-head flex items-center gap-1 px-2 pb-1", data-size-var="--bar-top") {
                         div(class="min-w-0 flex-1 pl-1/3") {
-                            h2(class="text-[15px] font-semibold tracking-tight") { "Thread" }
+                            h2(class="text-[15px] font-semibold tracking-tight") { (tr("Thread")) }
                             p(class="truncate text-xs text-muted") { (place) }
                         }
                         button(
                             r#type="button",
                             class="btn btn-icon btn-small",
-                            aria-label="Close the thread",
+                            aria-label=tr("Close the thread"),
                             on:click=move |_| store.thread.set(None),
                         ) { (icon("close-circle", "h-5 w-5")) }
                     }
@@ -1400,9 +1404,8 @@ pub fn ThreadPanel() -> View {
                             (root_view)
                             div(class="day-pill glass-chip") {
                                 (match reply_count.get() {
-                                    0 => "No replies yet".to_string(),
-                                    1 => "1 reply".to_string(),
-                                    n => format!("{n} replies"),
+                                    0 => tr("No replies yet").to_string(),
+                                    n => plural(n, "{n} reply", "{n} replies"),
                                 })
                             }
                             Keyed(
