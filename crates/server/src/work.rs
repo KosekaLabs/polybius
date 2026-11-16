@@ -306,7 +306,7 @@ fn ready_tools(layout: &Layout) -> Result<(), String> {
 }
 
 /// Bubblewrap, if the server has it: `POLYBIUS_BWRAP`, else in `/usr/bin` or `/bin`, else on the `PATH`.
-fn bubblewrap() -> Option<PathBuf> {
+pub(crate) fn bubblewrap() -> Option<PathBuf> {
     let configured = std::env::var("POLYBIUS_BWRAP").ok().filter(|b| !b.trim().is_empty());
     let candidates = configured.map(PathBuf::from).into_iter().chain(["/usr/bin/bwrap", "/bin/bwrap"].map(PathBuf::from));
     candidates.into_iter().find(|p| p.is_file()).or_else(|| which("bwrap"))
@@ -1193,8 +1193,8 @@ fn mcp(desk: Option<&crate::approvals::Desk>, tools: Option<&crate::agent_tools:
         let (name, server) = crate::approvals::server();
         servers.insert(name.to_owned(), server);
     }
-    if tools.is_some() {
-        let (name, server) = crate::agent_tools::server();
+    if let Some(tools) = tools {
+        let (name, server) = crate::agent_tools::server(tools.reads_server());
         servers.insert(name.to_owned(), server);
         arguments.extend(["--allowedTools".to_owned(), crate::agent_tools::allowed()]);
     }
@@ -1544,13 +1544,20 @@ async fn set_up_with(
     // Its workspace tools, in every mode, for whom it works (see `agent_tools`), and where it answers through them.
     let folders = view.folders(&state.layout);
     let caller = crate::agent_tools::Caller { asker: asker.clone(), agent: me.clone(), folders, place: Some(job.place()) };
+    // (With those that read the server, when an admin lets it and lets it for this asker: see `server_read`.)
+    let reads_server = crate::server_read::offered(state, me, asker).await;
     let tools = crate::agent_tools::Tools::open(state, caller)
         .inspect_err(|problem| tracing::warn!("The agent has no workspace tools for this work: {problem}"))
-        .ok();
+        .ok()
+        .map(|tools| tools.reading_server(reads_server));
     let told = match &tools {
         Some(_) => {
             let here = crate::agent_tools::address(state, channel, thread_root, me.id).await;
-            Some(crate::agent_tools::told(asker, here.as_deref()))
+            let mut told = crate::agent_tools::told(asker, here.as_deref());
+            if reads_server {
+                told.push_str(crate::server_read::TOLD);
+            }
+            Some(told)
         }
         None => None,
     };

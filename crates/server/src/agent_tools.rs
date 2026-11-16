@@ -26,6 +26,9 @@
 //!   terminal and how many of its last lines, with the agent's reason, for an admin alone to decide (whoever asked the
 //!   agent's work), and only an approval gives it one read-only snapshot of them. Terminals off, or none open, it is not
 //!   even asked.
+//! - It reads the server beyond its container (`server_list`, `server_read`, `server_run`, see `server_read`) only if
+//!   an admin lets it, and only for an admin's requests unless an admin lets it for anyone's: listed only then, and
+//!   checked at each call all the same.
 
 use std::{
     collections::{HashSet, VecDeque},
@@ -84,6 +87,8 @@ pub struct Tools {
     state: AppState,
     agent: Id,
     calls: Arc<Calls>,
+    /// Whether its tools to read the server are offered (see `server_read`).
+    reads_server: bool,
 }
 
 /// What the calls of a piece of work share: when its latest messages were posted or sent, for the limit; where it
@@ -187,7 +192,18 @@ impl Tools {
                 }
             }
         });
-        Ok(Tools { socket, program, listening, state: state.clone(), agent, calls })
+        Ok(Tools { socket, program, listening, state: state.clone(), agent, calls, reads_server: false })
+    }
+
+    /// The same tools, with those that read the server offered or not (see `server_read::offered`).
+    pub fn reading_server(mut self, offered: bool) -> Self {
+        self.reads_server = offered;
+        self
+    }
+
+    /// Whether the tools that read the server are offered.
+    pub fn reads_server(&self) -> bool {
+        self.reads_server
     }
 
     /// The socket, as the server has it (for tests that call through it).
@@ -228,11 +244,19 @@ impl Drop for Tools {
     }
 }
 
-/// The tools' MCP server, as Claude Code's `--mcp-config` names it and runs it.
-pub fn server() -> (&'static str, Value) {
+/// The tools' MCP server, as Claude Code's `--mcp-config` names it and runs it (`reads_server`: with the tools that
+/// read the server listed).
+pub fn server(reads_server: bool) -> (&'static str, Value) {
     let command = crate::approvals::RELAY_IN_CONTAINER;
-    (SERVER, json!({ "type": "stdio", "command": command, "args": ["mcp-workspace", SOCKET_IN_CONTAINER] }))
+    let mut args = vec!["mcp-workspace", SOCKET_IN_CONTAINER];
+    if reads_server {
+        args.push(SERVER_FLAG);
+    }
+    (SERVER, json!({ "type": "stdio", "command": command, "args": args }))
 }
+
+/// What tells the tools' MCP server to list the tools that read the server.
+const SERVER_FLAG: &str = "--server";
 
 /// The rule that lets Claude Code use the tools without asking, in every permission mode.
 pub fn allowed() -> String {
@@ -344,6 +368,7 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "drafts" => drafting::drafts(state, caller, arguments).await,
         "update" => update(state, caller).await,
         "terminal" => terminal_read::terminal(state, caller, calls, arguments, &crate::terminal::shared()).await,
+        tool if crate::server_read::TOOLS.contains(&tool) => crate::server_read::call(state, caller, tool, arguments).await,
         _ => Err(format!("There is no tool called {tool}.")),
     }
 }
@@ -830,8 +855,17 @@ fn message(m: &Message, users: &[User], inbox: Option<&crate::inbox::Inbox>) -> 
     shown
 }
 
-/// The tools as the MCP server lists them.
-fn listing() -> Value {
+/// The tools as the MCP server lists them (`reads_server`: with those that read the server).
+fn listing(reads_server: bool) -> Value {
+    let mut listed = workspace_listing();
+    if reads_server && let Some(tools) = listed["tools"].as_array_mut() {
+        tools.extend(crate::server_read::listing());
+    }
+    listed
+}
+
+/// The workspace tools, as the MCP server lists them.
+fn workspace_listing() -> Value {
     let place = "`@username` for your direct conversation with that party, or `#channel` (its fixed name, or its \
                  display name when no other channel has it, or `#ID`)";
     let thread = json!({ "type": "integer", "description": "A thread's first message id, for that thread." });
@@ -988,11 +1022,12 @@ fn listing() -> Value {
     ] })
 }
 
-/// `polybius mcp-workspace SOCKET`, run by Claude Code in the container: the MCP server (over its standard input and
-/// output) of the workspace tools. Each call goes to Polybius through `SOCKET`, in a thread of its own, and its answer
-/// comes back as the tool's result.
-pub fn relay(socket: Option<&String>) -> mabe::Result<()> {
-    let Some(socket) = socket.cloned() else { mabe::bail!("Usage: polybius mcp-workspace SOCKET") };
+/// `polybius mcp-workspace SOCKET [--server]`, run by Claude Code in the container: the MCP server (over its standard
+/// input and output) of the workspace tools (with `--server`, those that read the server too). Each call goes to
+/// Polybius through `SOCKET`, in a thread of its own, and its answer comes back as the tool's result.
+pub fn relay(socket: Option<&String>, flag: Option<&String>) -> mabe::Result<()> {
+    let Some(socket) = socket.cloned() else { mabe::bail!("Usage: polybius mcp-workspace SOCKET [--server]") };
+    let reads_server = flag.is_some_and(|f| f == SERVER_FLAG);
     let out = Arc::new(Mutex::new(std::io::stdout()));
     let say = |out: &Mutex<std::io::Stdout>, message: Value| {
         let mut out = held(out);
@@ -1009,7 +1044,7 @@ pub fn relay(socket: Option<&String>) -> mabe::Result<()> {
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": SERVER, "version": env!("CARGO_PKG_VERSION") },
             }),
-            "tools/list" => listing(),
+            "tools/list" => listing(reads_server),
             "tools/call" => {
                 let (out, socket, params) = (out.clone(), socket.clone(), message["params"].clone());
                 std::thread::spawn(move || {
@@ -1080,7 +1115,7 @@ pub(crate) mod tests {
         (state, data, users)
     }
 
-    pub(super) fn caller(users: &[User], asker: usize) -> Caller {
+    pub(crate) fn caller(users: &[User], asker: usize) -> Caller {
         Caller { asker: users[asker].clone(), agent: users[3].clone(), folders: Folders::default(), place: None }
     }
 
@@ -1121,14 +1156,21 @@ pub(crate) mod tests {
 
     #[test]
     fn the_tools_are_listed() {
-        let listed = listing();
+        let listed = listing(false);
         let names: Vec<&str> = listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["parties", "channels", "read", "post", "draft", "attach", "send", "drafts", "terminal", "update"]);
+        // The tools that read the server, only when offered.
+        let with = listing(true);
+        let names: Vec<&str> = with["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names[10..], ["server_list", "server_read", "server_run"]);
+        assert_eq!(with["tools"][12]["inputSchema"]["required"], json!(["command"]));
+        assert_eq!(server(true).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server"]));
+        assert_eq!(server(false).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER]));
         assert_eq!(listed["tools"][5]["inputSchema"]["required"], json!(["to", "path"]));
         assert_eq!(listed["tools"][6]["inputSchema"]["required"], json!(["to"]));
         assert_eq!(listed["tools"][3]["inputSchema"]["required"], json!(["to", "text"]));
         assert_eq!(listed["tools"][2]["inputSchema"]["required"], json!(["from"]));
-        let (name, config) = server();
+        let (name, config) = server(false);
         assert_eq!((name, config["args"][0].as_str()), ("polybius-workspace", Some("mcp-workspace")));
         assert_eq!(allowed(), "mcp__polybius-workspace");
         // Without Polybius to answer, a call says so, as an error.

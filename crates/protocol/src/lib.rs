@@ -574,6 +574,36 @@ pub struct AgentFolders {
 
 pub const MAX_AGENT_FOLDERS: usize = 32;
 
+/// Whether an agent may read the server (`GET` and `PUT /api/agents/{id}/server`, an admin only; off until an admin
+/// turns it on): list its folders, read its text files and run a fixed set of read-only programs on it, from tools
+/// Polybius serves outside the agent's container, nothing that changes the server and nothing that holds a secret.
+/// It does so only for an admin's requests, unless `anyone` (off until an admin turns it on) lets it for anyone's.
+/// `calls` is only said, never taken: its latest reads, newest first.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentServerRead {
+    pub on: bool,
+    #[serde(default)]
+    pub anyone: bool,
+    #[serde(default)]
+    pub calls: Vec<ServerCall>,
+}
+
+/// One of an agent's reads of the server, as it is recorded: when, for whom, which tool and with what (`server_run`
+/// names its program and arguments), how it went, and how much it answered.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerCall {
+    pub at: i64,
+    pub asked_by: Id,
+    pub tool: String,
+    pub arguments: String,
+    pub outcome: String,
+    #[serde(default)]
+    pub bytes: u64,
+}
+
+/// How many of an agent's latest reads of the server are kept, for the settings.
+pub const SERVER_CALLS_KEPT: usize = 30;
+
 /// The longest bio, in characters, and the most lines it may take.
 pub const MAX_BIO: usize = 300;
 pub const MAX_BIO_LINES: usize = 5;
