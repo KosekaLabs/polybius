@@ -18,10 +18,10 @@ use crate::{
 
 /// When a channel was archived, as it follows "archived": `today`, `yesterday`, `on Monday 9 November`.
 fn archived_when(at: i64) -> String {
-    let day = crate::time::day(at);
-    match day.as_str() {
-        "Today" | "Yesterday" => day.to_lowercase(),
-        _ => format!("on {day}"),
+    match crate::time::day_of(at) {
+        crate::time::Day::Today => crate::i18n::tr("today").to_owned(),
+        crate::time::Day::Yesterday => crate::i18n::tr("yesterday").to_owned(),
+        crate::time::Day::On(day) => crate::i18n::trf("on {day}", &[("day", &day)]),
     }
 }
 

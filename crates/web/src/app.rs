@@ -9,6 +9,7 @@ use crate::{
     appearance,
     channels::Dialogs,
     chat::{Conversation, Sidebar, ThreadPanel},
+    i18n::tr,
     settings::Settings,
     store::{Pane, Phase, Screen, Store},
     ui::icon,
@@ -31,7 +32,7 @@ fn notice_view(store: Store, text: Option<String>, leaving: ReadSignal<bool>) ->
         Some(text) => view! {
             div(class=move || if leaving.get() { "toast glass leaving" } else { "toast glass" }, role="status") {
                 span(class="text-text") { (text) }
-                button(r#type="button", class="btn btn-icon btn-small", aria-label="Dismiss", on:click=move |_| store.notice.set(None)) {
+                button(r#type="button", class="btn btn-icon btn-small", aria-label=tr("Dismiss"), on:click=move |_| store.notice.set(None)) {
                     (icon("close-circle", "h-[18px] w-[18px]"))
                 }
             }
@@ -265,8 +266,8 @@ pub fn menu_button(store: Store) -> View {
         button(
             r#type="button",
             class=move || if store.sidebar_retracted.get() { "btn btn-icon btn-glass relative" } else { "btn btn-icon btn-glass relative md:hidden" },
-            aria-label="Open the menu",
-            title="Open the menu",
+            aria-label=tr("Open the menu"),
+            title=tr("Open the menu"),
             on:click=move |_| store.show_sidebar(),
         ) {
             (icon("hamburger-menu", "h-5 w-5"))
@@ -304,8 +305,8 @@ pub fn App() -> View {
     let title = create_selector(move || {
         let space = store.space.with(|s| s.name.clone());
         let place = match store.screen.get() {
-            Screen::Settings => Some("Settings".to_owned()),
-            Screen::Server => Some("Server".to_owned()),
+            Screen::Settings => Some(tr("Settings").to_owned()),
+            Screen::Server => Some(tr("Server").to_owned()),
             Screen::Chat => store.current.get().and_then(|id| store.channel(id)).map(|c| store.title(&c)),
         };
         tab_title(&space, place.as_deref(), store.unread.with(std::collections::HashSet::len))
@@ -383,7 +384,7 @@ pub fn App() -> View {
                 div(class="app-root grid place-items-center") {
                     div(class="flex flex-col items-center gap-1 text-sm text-faint") {
                         span(class="glass grid h-14 w-14 place-items-center rounded-full") { img(src="/icons/icon.svg", alt="", class="h-7 w-7") }
-                        "Connecting…"
+                        (tr("Connecting…"))
                     }
                 }
             },

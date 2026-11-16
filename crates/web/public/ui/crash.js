@@ -2,8 +2,10 @@
 // exhausted, a trap), the page would silently stop responding. The same notice as the app's (`crash.rs`) shows then,
 // made here without the app: what happened, its words in short, and Reload. Only once: a panic already showed it.
 
-const WORDS = "Polybius hit a bug and stopped responding."
 const SHOWN_CHARS = 240
+
+// The interface's words in the language shown (the app's translations, `i18n.rs`; English until the app has started).
+const tr = (words) => window.polybiusStrings?.[words] ?? words
 
 function show(detail) {
 	if (!document.body || document.querySelector(".crash")) return
@@ -14,7 +16,7 @@ function show(detail) {
 	said.className = "crash-words"
 	const title = document.createElement("p")
 	title.className = "crash-title"
-	title.textContent = WORDS
+	title.textContent = tr("Polybius hit a bug and stopped responding.")
 	const small = document.createElement("p")
 	small.className = "crash-detail"
 	const words = String(detail || "a trap")
@@ -23,7 +25,7 @@ function show(detail) {
 	const reload = document.createElement("a")
 	reload.className = "btn btn-small btn-primary shrink-0"
 	reload.href = location.href
-	reload.textContent = "Reload"
+	reload.textContent = tr("Reload")
 	said.append(title, small)
 	notice.append(said, reload)
 	document.body.append(notice)

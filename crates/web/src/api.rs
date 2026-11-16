@@ -5,6 +5,8 @@ use gloo_net::http::{Request, RequestBuilder, Response};
 use polybius_protocol::Problem;
 use serde::{Serialize, de::DeserializeOwned};
 
+use crate::i18n::{tr, trf};
+
 /// What went wrong, ready to show the person.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApiError {
@@ -16,7 +18,7 @@ pub type ApiResult<T> = Result<T, ApiError>;
 
 impl ApiError {
     fn offline() -> Self {
-        Self { status: 0, message: "The server cannot be reached. Check the connection and try again.".into() }
+        Self { status: 0, message: tr("The server cannot be reached. Check the connection and try again.").into() }
     }
 }
 
@@ -27,12 +29,12 @@ async fn read<T: DeserializeOwned>(response: Response) -> ApiResult<T> {
         let text = if text.is_empty() { "null" } else { text.as_str() };
         return serde_json::from_str(text).map_err(|_| ApiError {
             status: response.status(),
-            message: "The server answered something this version of the app does not understand. Reload it.".into(),
+            message: tr("The server answered something this version of the app does not understand. Reload it.").into(),
         });
     }
     let message = match response.json::<Problem>().await {
         Ok(problem) => problem.error,
-        Err(_) => format!("The server answered with an error ({}).", response.status()),
+        Err(_) => trf("The server answered with an error ({status}).", &[("status", &response.status())]),
     };
     Err(ApiError { status: response.status(), message })
 }

@@ -21,6 +21,7 @@ use wasm_bindgen::{JsCast, closure::Closure};
 use wasm_bindgen_futures::spawn_local;
 
 use crate::{
+    i18n::{tr, trf},
     store::{Pane, Phase, Screen, Store},
     time,
     ui::avatar,
@@ -221,11 +222,12 @@ pub(crate) fn when(at: Timestamp) -> String {
     #[allow(clippy::cast_possible_truncation)]
     let now = js_sys::Date::now() as Timestamp;
     if time::same_day(at, now) {
-        return format!("at {clock}");
+        return trf("at {time}", &[("time", &clock)]);
     }
-    match time::day(at).as_str() {
-        "Yesterday" => format!("yesterday at {clock}"),
-        day => format!("on {day} at {clock}"),
+    match time::day_of(at) {
+        time::Day::Today => trf("at {time}", &[("time", &clock)]),
+        time::Day::Yesterday => trf("yesterday at {time}", &[("time", &clock)]),
+        time::Day::On(day) => trf("on {day} at {time}", &[("day", &day), ("time", &clock)]),
     }
 }
 
@@ -234,11 +236,11 @@ fn read_by(store: Store, readers: &[ReadMark]) -> String {
     let named: Vec<String> = readers
         .iter()
         .map(|m| {
-            let name = store.user(m.user_id).map_or_else(|| "Someone".to_owned(), |u| u.display_name);
+            let name = store.user(m.user_id).map_or_else(|| tr("Someone").to_owned(), |u| u.display_name);
             format!("{name} {}", when(m.at))
         })
         .collect();
-    format!("Read by {}", named.join(", "))
+    trf("Read by {names}", &[("names", &named.join(", "))])
 }
 
 /// Who read one of one's messages (none: nothing): their pictures stacked on its bottom-right corner, the first to read

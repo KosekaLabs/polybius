@@ -30,12 +30,15 @@ pub fn interval(minutes: i64) -> String {
 /// When a look last started, in words.
 fn last_words(last: Option<i64>) -> String {
     match last {
-        None => "No look yet".to_owned(),
-        Some(at) => match time::day(at).as_str() {
-            "Today" => format!("Last look at {}", time::clock(at)),
-            "Yesterday" => format!("Last look yesterday at {}", time::clock(at)),
-            day => format!("Last look on {day} at {}", time::clock(at)),
-        },
+        None => crate::i18n::tr("No look yet").to_owned(),
+        Some(at) => {
+            let clock = time::clock(at);
+            match time::day_of(at) {
+                time::Day::Today => crate::i18n::trf("Last look at {time}", &[("time", &clock)]),
+                time::Day::Yesterday => crate::i18n::trf("Last look yesterday at {time}", &[("time", &clock)]),
+                time::Day::On(day) => crate::i18n::trf("Last look on {day} at {time}", &[("day", &day), ("time", &clock)]),
+            }
+        }
     }
 }
 

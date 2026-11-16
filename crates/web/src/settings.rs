@@ -16,6 +16,7 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 use crate::{
     api,
     appearance::{self, ScreenTop},
+    i18n::{tr, trf},
     store::Store,
     ui::{avatar, icon},
 };
@@ -227,6 +228,7 @@ fn profile(store: Store) -> View {
         }
         (github(store))
         (live_drafts_switch(store))
+        (language_choice(store))
     };
     card("Profile", "", content)
 }
@@ -363,6 +365,50 @@ fn live_drafts_switch(store: Store) -> View {
             }
             p(class="hint") {
                 "The others in a conversation see what you write as you write it, with the files you add and while you record. Off, they see only that you are typing."
+            }
+        }
+    }
+}
+
+/// The language of the interface, on every device one uses: the browser's (Automatic), or one chosen, each named in
+/// itself. A choice is kept on one's account, then the page reloads in it (and opens the settings again).
+fn language_choice(store: Store) -> View {
+    use crate::i18n::{self, Choice, Language};
+    let picked = create_signal(i18n::chosen());
+    let choose = move |choice: Choice| {
+        let before = picked.get_untracked();
+        if choice == before {
+            return;
+        }
+        picked.set(choice);
+        let form = EditProfile { language: Some(choice.code().to_owned()), ..EditProfile::default() };
+        spawn_local(async move {
+            match api::patch::<User>("/api/me", &form).await {
+                Ok(_) => {
+                    i18n::keep(choice);
+                    i18n::reload_for_language();
+                }
+                Err(e) => {
+                    if picked.is_alive() {
+                        picked.set(before);
+                    }
+                    store.fail(e);
+                }
+            }
+        });
+    };
+    let mut options = vec![(Choice::Automatic, tr("Automatic").to_owned())];
+    options.extend(Language::ALL.map(|language| (Choice::Chosen(language), language.name().to_owned())));
+    let browser = i18n::browser_language().name();
+    let control = crate::ui::choice(options, move || Some(picked.get()), choose, "", tr("Language"), tr("Language"));
+    view! {
+        div(class="space-y-1/2") {
+            div(class="flex flex-wrap items-center justify-between gap-1") {
+                span(class="label mb-0") { (tr("Language")) }
+                (control)
+            }
+            p(class="hint") {
+                (trf("On every device you use. Automatic follows the browser's language ({language} here).", &[("language", &browser)]))
             }
         }
     }
