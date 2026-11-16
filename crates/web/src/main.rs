@@ -53,7 +53,6 @@ mod transition;
 mod ui;
 mod updates;
 mod version;
-mod wake;
 mod welcome;
 
 fn main() {
