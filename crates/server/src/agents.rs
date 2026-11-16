@@ -290,8 +290,8 @@ pub async fn setup(state: &AppState) -> ApiResult<Option<AgentSetup>> {
     let works_with_tools = matches!(agent.backend, Backend::ClaudeCode { .. });
     let (signed_in, can_sign_in) = match &agent.backend {
         Backend::ClaudeCode { bin, .. } => {
-            let signed = crate::work::signed_in(bin, &state.data).await;
-            (signed, !signed && crate::work::claude_with_folder(bin, &state.data, &[]).is_ok())
+            let signed = crate::work::signed_in(bin, &state.layout).await;
+            (signed, !signed && crate::work::claude_with_folder(bin, &state.layout, &[]).is_ok())
         }
         _ => (true, false),
     };
@@ -329,7 +329,7 @@ fn claude_bin(me: &User) -> ApiResult<String> {
 /// `POST /api/agent/sign-in`: starts signing the agent in to Claude; answers Claude's page.
 pub async fn sign_in(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<AgentSignIn>> {
     let bin = claude_bin(&me)?;
-    let url = crate::work::start_sign_in(&bin, &state.data).await.map_err(ApiError::Conflict)?;
+    let url = crate::work::start_sign_in(&bin, &state.layout).await.map_err(ApiError::Conflict)?;
     Ok(Json(AgentSignIn { url }))
 }
 
@@ -340,7 +340,7 @@ pub async fn sign_in_code(
     Json(form): Json<AgentCode>,
 ) -> ApiResult<Json<AgentSetup>> {
     let bin = claude_bin(&me)?;
-    crate::work::finish_sign_in(&bin, &state.data, &form.code).await.map_err(ApiError::BadRequest)?;
+    crate::work::finish_sign_in(&bin, &state.layout, &form.code).await.map_err(ApiError::BadRequest)?;
     tracing::info!("{} signed the agent in to Claude", me.username);
     setup(&state).await?.map(Json).ok_or_else(|| ApiError::NotFound("There is no agent in this workspace.".into()))
 }
@@ -355,7 +355,7 @@ pub async fn cancel_sign_in(CurrentUser(me): CurrentUser) -> ApiResult<()> {
 /// `POST /api/agent/sign-out`: signs the agent out of Claude.
 pub async fn sign_out(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<AgentSetup>> {
     let bin = claude_bin(&me)?;
-    crate::work::sign_out(&bin, &state.data).await.map_err(ApiError::Conflict)?;
+    crate::work::sign_out(&bin, &state.layout).await.map_err(ApiError::Conflict)?;
     tracing::info!("{} signed the agent out of Claude", me.username);
     setup(&state).await?.map(Json).ok_or_else(|| ApiError::NotFound("There is no agent in this workspace.".into()))
 }
@@ -765,7 +765,7 @@ pub async fn transcript_since(
     messages.retain(|m| after.is_none_or(|after| m.id > after) && m.id <= message.id);
     let newest = message.id;
     let inbox = inbox.map(|inbox| {
-        inbox.replan(&state.data, &messages);
+        inbox.replan(&state.layout, &messages);
         &*inbox
     });
     let rendered = render(state, &messages, inbox).await?;

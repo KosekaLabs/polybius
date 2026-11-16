@@ -8,7 +8,6 @@
 
 use std::{
     collections::HashSet,
-    path::Path as FsPath,
     sync::{
         LazyLock, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -31,6 +30,7 @@ use crate::{
     AppState,
     auth::CurrentUser,
     error::{ApiError, ApiResult},
+    layout::Layout,
 };
 
 /// Where the agent is asked: the conversation, and the thread in it (none for a direct conversation's own flow).
@@ -461,8 +461,8 @@ impl Run {
 
 /// Follows a Claude Code run started with `--output-format stream-json --verbose`: reads its events as they come,
 /// tells `job`'s members each step it takes, and keeps its result. It is killed if someone stops `job`, or after
-/// `timeout` (if any). `data` is the workspace's root, left out of the paths shown.
-pub async fn follow(mut child: tokio::process::Child, job: &Job, data: &FsPath, timeout: Option<Duration>) -> Run {
+/// `timeout` (if any). `layout` says where the workspace's root and the agent's copies are, left out of the paths shown.
+pub async fn follow(mut child: tokio::process::Child, job: &Job, layout: &Layout, timeout: Option<Duration>) -> Run {
     // What it says on its error output is read alongside (so it never waits on a full pipe), its end kept.
     let stderr = child.stderr.take().map(|mut stream| {
         tokio::spawn(async move {
@@ -505,7 +505,7 @@ pub async fn follow(mut child: tokio::process::Child, job: &Job, data: &FsPath, 
                 Some("assistant") => {
                     let blocks = event["message"]["content"].as_array().cloned().unwrap_or_default();
                     for block in blocks.iter().filter(|b| b["type"] == "tool_use") {
-                        job.step(&step(block["name"].as_str().unwrap_or_default(), &block["input"], data));
+                        job.step(&step(block["name"].as_str().unwrap_or_default(), &block["input"], layout));
                     }
                 }
                 // The result is the last event: what comes after it (a command it left running that holds the
@@ -555,16 +555,16 @@ fn shortened(text: &str) -> String {
 }
 
 /// A path as people read it: within the agent's copies (`polybius/crates/…`), or the workspace's root.
-fn short_path(path: &str, data: &FsPath) -> String {
-    let root = data.to_string_lossy();
+fn short_path(path: &str, layout: &Layout) -> String {
+    let root = layout.root().to_string_lossy();
     let root = root.trim_end_matches('/');
-    let copies = format!("{root}/agent/work/");
+    let copies = format!("{}/", layout.copies().to_string_lossy().trim_end_matches('/'));
     let path = path.strip_prefix(&copies).or_else(|| path.strip_prefix(&format!("{root}/"))).unwrap_or(path);
     path.to_owned()
 }
 
 /// A command as people read it: its first line, without the folder it starts in or its `nice`.
-fn short_command(command: &str, data: &FsPath) -> String {
+fn short_command(command: &str, layout: &Layout) -> String {
     let mut text = command.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
     loop {
         if let Some(rest) = text.strip_prefix("cd ").and_then(|r| r.split_once("&&").map(|(_, rest)| rest.trim_start())) {
@@ -578,22 +578,23 @@ fn short_command(command: &str, data: &FsPath) -> String {
             break;
         }
     }
-    let root = data.to_string_lossy();
-    text.replace(&format!("{}/agent/work/", root.trim_end_matches('/')), "")
+    let root = layout.root().to_string_lossy();
+    let copies = layout.copies();
+    text.replace(&format!("{}/", copies.to_string_lossy().trim_end_matches('/')), "")
         .replace(&format!("{}/", root.trim_end_matches('/')), "")
 }
 
 /// What a tool use of Claude Code's is, in words: "Reading crates/server/src/work.rs", "Running cargo test".
-pub fn step(tool: &str, input: &Value, data: &FsPath) -> String {
+pub fn step(tool: &str, input: &Value, layout: &Layout) -> String {
     let text = |key: &str| input[key].as_str().unwrap_or_default().trim().to_owned();
     let or = |given: String, otherwise: &str| if given.is_empty() { otherwise.to_owned() } else { given };
-    let path = |key: &str| or(short_path(&text(key), data), "a file");
+    let path = |key: &str| or(short_path(&text(key), layout), "a file");
     match tool {
         "Read" => format!("Reading {}", path("file_path")),
         "Edit" | "MultiEdit" => format!("Editing {}", path("file_path")),
         "Write" => format!("Writing {}", path("file_path")),
         "NotebookEdit" => format!("Editing {}", path("notebook_path")),
-        "Bash" => format!("Running {}", or(short_command(&text("command"), data), "a command")),
+        "Bash" => format!("Running {}", or(short_command(&text("command"), layout), "a command")),
         "Grep" => format!("Searching for {}", or(text("pattern"), "something")),
         "Glob" => format!("Looking for {}", or(text("pattern"), "files")),
         "WebFetch" => format!("Reading {}", or(text("url"), "a page")),
@@ -620,7 +621,7 @@ mod tests {
 
     #[test]
     fn steps_in_words() {
-        let data = FsPath::new("/srv/space");
+        let data = &Layout::legacy("/srv/space");
         let read = step("Read", &json!({ "file_path": "/srv/space/agent/work/polybius/crates/server/src/work.rs" }), data);
         assert_eq!(read, "Reading polybius/crates/server/src/work.rs");
         let run = step("Bash", &json!({ "command": "cd /srv/space/agent/work/polybius && nice -n 19 cargo test -q" }), data);

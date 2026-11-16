@@ -198,7 +198,7 @@ pub fn own_program() -> Result<PathBuf, String> {
 pub fn listen(state: &AppState, kind: &str) -> Result<(tokio::net::UnixListener, PathBuf), String> {
     use std::os::unix::fs::PermissionsExt;
     static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let dir = state.data.join(".agent-requests");
+    let dir = state.layout.request_sockets();
     if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
         let _ = std::fs::remove_file(&dir);
         std::fs::create_dir(&dir).map_err(|e| format!("could not make {}: {e}", dir.display()))?;
@@ -1139,9 +1139,9 @@ async fn decide_proposal(state: &AppState, id: Id, me: &User, allow: bool) -> Ap
         return Err(decided_already(&state.db, id).await);
     }
     let outcome = if allow {
-        let data = state.data.clone();
+        let layout = state.layout.clone();
         let written =
-            tokio::task::spawn_blocking(move || crate::instructions::write(&data, base.as_deref(), &content, now())).await;
+            tokio::task::spawn_blocking(move || crate::instructions::write(&layout, base.as_deref(), &content, now())).await;
         match written {
             Ok(Ok(())) => "allowed",
             Ok(Err(crate::instructions::Unwritten::Changed)) => "outdated",
@@ -1423,7 +1423,7 @@ mod tests {
         );
         assert_eq!(card.summary, "@@ -1 +1,2 @@\n Be kind.\n+Be brief.\n");
         assert_eq!(read(), "Be kind.\nBe brief.\n");
-        let kept: Vec<_> = std::fs::read_dir(crate::instructions::history(&data)).unwrap().map(|e| e.unwrap().path()).collect();
+        let kept: Vec<_> = std::fs::read_dir(state.layout.instructions_history()).unwrap().map(|e| e.unwrap().path()).collect();
         assert_eq!(kept.len(), 1);
         assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), "Be kind.\n");
         assert!(matches!(decide_as(&ada, id, false).await, Err(ApiError::Conflict(_))));

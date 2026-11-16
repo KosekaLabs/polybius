@@ -7,16 +7,11 @@
 //! temporary file, then a rename), and the one before is kept in `instructions-history/` beside the database, out of
 //! the agent's reach. A card nobody decides expires after a week; one whose file changed meanwhile no longer applies.
 
-use std::{
-    fmt::Write as _,
-    io::Write as _,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{fmt::Write as _, io::Write as _, path::Path, time::Duration};
 
 use polybius_protocol::{Channel, Id, User};
 
-use crate::{AppState, work::INSTRUCTIONS};
+use crate::{AppState, layout::Layout, work::INSTRUCTIONS};
 
 /// The most a proposal may hold, in bytes.
 pub const MAX_PROPOSAL: usize = 64 * 1024;
@@ -27,19 +22,9 @@ pub const LIFE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// How many lines around each change the diff shows.
 const CONTEXT: usize = 3;
 
-/// Where the agent writes its proposal, in its own folder.
-pub fn proposal(data: &Path) -> PathBuf {
-    crate::work::folder(data).join("proposals").join(INSTRUCTIONS)
-}
-
-/// Where the versions replaced are kept, beside the database.
-pub fn history(data: &Path) -> PathBuf {
-    data.join("instructions-history")
-}
-
 /// The workspace's instructions as they are (none if there is no file).
-pub fn current(data: &Path) -> std::io::Result<Option<String>> {
-    match std::fs::read_to_string(data.join(INSTRUCTIONS)) {
+pub fn current(layout: &Layout) -> std::io::Result<Option<String>> {
+    match std::fs::read_to_string(layout.instructions()) {
         Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -57,17 +42,17 @@ pub enum Unwritten {
 /// Writes `content` as the workspace's instructions in place of `base` (none: there was no file), at `at`: the version
 /// before is kept in the history first, then the new one is written to a temporary file and renamed over the old, so
 /// the file is never half written. (If the file is a link an admin made, its target is written.)
-pub fn write(data: &Path, base: Option<&str>, content: &str, at: i64) -> Result<(), Unwritten> {
+pub fn write(layout: &Layout, base: Option<&str>, content: &str, at: i64) -> Result<(), Unwritten> {
     let failed = |what: &str, e: std::io::Error| Unwritten::Failed(format!("{what}: {e}"));
-    let before = current(data).map_err(|e| failed("could not read it", e))?;
+    let before = current(layout).map_err(|e| failed("could not read it", e))?;
     if before.as_deref() != base {
         return Err(Unwritten::Changed);
     }
-    let path = data.join(INSTRUCTIONS);
+    let path = layout.instructions();
     let path = if before.is_some() { std::fs::canonicalize(&path).unwrap_or(path) } else { path };
-    let folder = path.parent().map_or_else(|| data.to_owned(), Path::to_owned);
+    let folder = path.parent().map_or_else(|| layout.root().to_owned(), Path::to_owned);
     if let Some(before) = &before {
-        let history = history(data);
+        let history = layout.instructions_history();
         std::fs::create_dir_all(&history).map_err(|e| failed("could not make its history", e))?;
         let stamp = crate::backups::stamp(at);
         let mut kept = history.join(format!("{stamp}-{INSTRUCTIONS}"));
@@ -232,7 +217,7 @@ pub async fn offer(state: &AppState, channel: &Channel, thread_root: Option<Id>,
             return;
         }
     };
-    let base = match current(&state.data) {
+    let base = match current(&state.layout) {
         Ok(base) => base,
         Err(e) => {
             tracing::error!("The workspace's {INSTRUCTIONS} could not be read: {e}");
@@ -272,25 +257,27 @@ mod tests {
         let data = std::env::temp_dir().join(format!("polybius-instructions-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
+        let layout = Layout::legacy(&data);
+        let history = || layout.instructions_history();
         let file = data.join(INSTRUCTIONS);
         // No file yet: it is made, and there is nothing to keep.
-        write(&data, None, "one\n", 1_000).unwrap();
+        write(&layout, None, "one\n", 1_000).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
-        assert!(!history(&data).exists());
+        assert!(!history().exists());
         // Replaced: the version before goes into the history, and no temporary file is left.
-        write(&data, Some("one\n"), "two\n", 1_784_000_000_000).unwrap();
+        write(&layout, Some("one\n"), "two\n", 1_784_000_000_000).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "two\n");
         let kept: Vec<String> =
-            std::fs::read_dir(history(&data)).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            std::fs::read_dir(history()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(kept, [format!("{}-{INSTRUCTIONS}", crate::backups::stamp(1_784_000_000_000))]);
-        assert_eq!(std::fs::read_to_string(history(&data).join(&kept[0])).unwrap(), "one\n");
+        assert_eq!(std::fs::read_to_string(history().join(&kept[0])).unwrap(), "one\n");
         assert!(std::fs::read_dir(&data).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
         // The same second again: kept under another name, never over the first.
-        write(&data, Some("two\n"), "three\n", 1_784_000_000_500).unwrap();
-        assert_eq!(std::fs::read_dir(history(&data)).unwrap().count(), 2);
+        write(&layout, Some("two\n"), "three\n", 1_784_000_000_500).unwrap();
+        assert_eq!(std::fs::read_dir(history()).unwrap().count(), 2);
         // Proposed on a version that is no longer there: nothing is written.
-        assert_eq!(write(&data, Some("two\n"), "four\n", 1_784_000_001_000), Err(Unwritten::Changed));
-        assert_eq!(write(&data, None, "four\n", 1_784_000_001_000), Err(Unwritten::Changed));
+        assert_eq!(write(&layout, Some("two\n"), "four\n", 1_784_000_001_000), Err(Unwritten::Changed));
+        assert_eq!(write(&layout, None, "four\n", 1_784_000_001_000), Err(Unwritten::Changed));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "three\n");
         std::fs::remove_dir_all(&data).unwrap();
     }

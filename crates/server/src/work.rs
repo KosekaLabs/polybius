@@ -43,6 +43,7 @@ use crate::{
     AppState,
     agent_access::Mount,
     agents::{Agent, Backend},
+    layout::Layout,
     repos::{Identity, is_object_id},
 };
 
@@ -274,49 +275,17 @@ fn hold_if_idle(among: fn(crate::jobs::Place) -> bool) -> bool {
     false
 }
 
-/// The agent's own folder in the workspace.
-pub fn folder(data: &FsPath) -> PathBuf {
-    data.join("agent")
-}
-
-/// Where each resident session's own copies are (`agent-sessions-work/<channel>-<thread, or 0>/<copy>` in the data
-/// folder): outside the agent's folder, so a container sees only the copies bound into it.
-fn sessions_work(data: &FsPath) -> PathBuf {
-    data.join("agent-sessions-work")
-}
-
-/// A resident session's own copies.
-fn session_work(data: &FsPath, place: crate::jobs::Place) -> PathBuf {
-    sessions_work(data).join(format!("{}-{}", place.0, place.1.unwrap_or(0)))
-}
-
-/// The build caches the resident sessions share, one per copy (`agent-targets/<copy>` in the data folder, outside the
-/// agent's), each bound at its copy's `target` in the containers of the sessions that may change that copy.
-fn targets(data: &FsPath) -> PathBuf {
-    data.join("agent-targets")
-}
-
-/// The build slot's programs, outside the agent's folder (read only in the containers, at `TOOLS_IN_CONTAINER`).
-fn tools(data: &FsPath) -> PathBuf {
-    data.join("agent-tools")
-}
-
-/// Where the build slot's programs are in a container.
+/// Where the build slot's programs are in a container (they are `Layout::build_slot` on the server, bound read only).
 const TOOLS_IN_CONTAINER: &str = "/opt/polybius/bin";
-
-/// The build slot's lock, outside the agent's folder (read only in the containers: a lock needs no more).
-pub(crate) fn build_lock(data: &FsPath) -> PathBuf {
-    data.join("agent-locks").join("build.lock")
-}
 
 /// The build slot's program: cargo, trunk and npm, each a name for it.
 const BUILD_SLOT: &str = include_str!("work/build-slot.sh");
 
 /// Makes the build slot ready: its programs, and its lock.
-fn ready_tools(data: &FsPath) -> Result<(), String> {
+fn ready_tools(layout: &Layout) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
-    let tools = tools(data);
-    real_folders(data, &tools)?;
+    let tools = layout.build_slot();
+    real_folders(layout.root(), &tools)?;
     for name in ["cargo", "trunk", "npm"] {
         let path = tools.join(name);
         if std::fs::read_to_string(&path).ok().as_deref() != Some(BUILD_SLOT) {
@@ -325,9 +294,9 @@ fn ready_tools(data: &FsPath) -> Result<(), String> {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
             .map_err(|e| format!("could not make {} a program: {e}", path.display()))?;
     }
-    let lock = build_lock(data);
+    let lock = layout.build_lock();
     if let Some(locks) = lock.parent() {
-        real_folders(data, locks)?;
+        real_folders(layout.root(), locks)?;
     }
     std::fs::OpenOptions::new()
         .create(true)
@@ -335,25 +304,6 @@ fn ready_tools(data: &FsPath) -> Result<(), String> {
         .open(&lock)
         .map(drop)
         .map_err(|e| format!("could not make {}: {e}", lock.display()))
-}
-
-/// The agent's home, where it keeps what is its own.
-fn home(data: &FsPath) -> PathBuf {
-    folder(data).join("home")
-}
-
-/// Where Claude Code keeps the agent's sign-in, settings and memory: in its home, unless `POLYBIUS_AGENT_CLAUDE_CONFIG`
-/// says otherwise.
-pub fn config_dir(data: &FsPath) -> PathBuf {
-    match std::env::var("POLYBIUS_AGENT_CLAUDE_CONFIG") {
-        Ok(dir) if !dir.trim().is_empty() => PathBuf::from(dir.trim()),
-        _ => home(data).join(".claude"),
-    }
-}
-
-/// The server's settings file for Claude Code, outside the agent's reach.
-fn settings_file(data: &FsPath) -> PathBuf {
-    data.join(".agent-settings.json")
 }
 
 /// Bubblewrap, if the server has it: `POLYBIUS_BWRAP`, else in `/usr/bin` or `/bin`, else on the `PATH`.
@@ -442,12 +392,12 @@ fn system_program_in(name: &str, exists: impl Fn(&FsPath) -> bool) -> String {
         .unwrap_or_else(|| name.to_owned())
 }
 
-/// Makes sure every folder from the workspace down to `path` is a real folder: a link (or a file) the agent left in
-/// its place is removed, never followed, and the folder made. The agent runs only inside a container that ends with
-/// it, so nothing changes these between this check and their use.
-pub(crate) fn real_folders(data: &FsPath, path: &FsPath) -> Result<(), String> {
-    let relative = path.strip_prefix(data).map_err(|_| format!("{} is outside the workspace", path.display()))?;
-    let mut at = data.to_path_buf();
+/// Makes sure every folder from `base` (one of the workspace's own folders, its root say) down to `path` is a real
+/// folder: a link (or a file) the agent left in its place is removed, never followed, and the folder made. The agent
+/// runs only inside a container that ends with it, so nothing changes these between this check and their use.
+pub(crate) fn real_folders(base: &FsPath, path: &FsPath) -> Result<(), String> {
+    let relative = path.strip_prefix(base).map_err(|_| format!("{} is outside the workspace", path.display()))?;
+    let mut at = base.to_path_buf();
     for part in relative.components() {
         at.push(part);
         match std::fs::symlink_metadata(&at) {
@@ -462,16 +412,16 @@ pub(crate) fn real_folders(data: &FsPath, path: &FsPath) -> Result<(), String> {
 }
 
 /// Makes the agent's folders real, and writes the server's settings for Claude Code.
-fn ready_folders(data: &FsPath) -> Result<(), String> {
-    real_folders(data, &home(data))?;
-    real_folders(data, &folder(data).join("work"))?;
-    let config = config_dir(data);
-    if config.starts_with(folder(data)) {
-        real_folders(data, &config)?;
+fn ready_folders(layout: &Layout) -> Result<(), String> {
+    real_folders(layout.root(), &layout.agent_home())?;
+    real_folders(layout.root(), &layout.copies())?;
+    let config = layout.claude_config();
+    if config.starts_with(layout.agent()) {
+        real_folders(layout.root(), &config)?;
     }
     // The settings Claude Code works with are the server's, read only in the container, so nothing the agent does
     // carries a hook or a helper over to the next piece of work: they hold only the hook that asks before each subagent.
-    std::fs::write(settings_file(data), crate::subagents::settings())
+    std::fs::write(layout.claude_settings(), crate::subagents::settings())
         .map_err(|e| format!("could not write the agent's settings: {e}"))
 }
 
@@ -496,14 +446,14 @@ fn jail(bwrap: &FsPath, network: bool) -> tokio::process::Command {
 }
 
 /// The agent's folder in a container, written to, with the server's settings for Claude Code over its own, read only.
-fn with_folder(command: &mut tokio::process::Command, data: &FsPath) {
-    let agent = folder(data);
+fn with_folder(command: &mut tokio::process::Command, layout: &Layout) {
+    let agent = layout.agent();
     command.arg("--bind").arg(agent.as_os_str()).arg(agent.as_os_str());
-    let config = config_dir(data);
+    let config = layout.claude_config();
     if !config.starts_with(&agent) {
         command.arg("--bind").arg(config.as_os_str()).arg(config.as_os_str());
     }
-    command.arg("--ro-bind").arg(settings_file(data).as_os_str()).arg(config.join("settings.json").as_os_str());
+    command.arg("--ro-bind").arg(layout.claude_settings().as_os_str()).arg(config.join("settings.json").as_os_str());
 }
 
 /// Claude Code's program, resolved (it is bound by its real folder in a container).
@@ -513,16 +463,16 @@ fn claude_program(bin: &str) -> Result<PathBuf, String> {
 }
 
 /// Claude Code, contained, with the agent's folder: for `auth status` and `auth login`.
-pub fn claude_with_folder(bin: &str, data: &FsPath, args: &[&str]) -> Result<tokio::process::Command, String> {
+pub fn claude_with_folder(bin: &str, layout: &Layout, args: &[&str]) -> Result<tokio::process::Command, String> {
     let bwrap = bubblewrap().ok_or("the server has no bubblewrap")?;
     let claude = claude_program(bin)?;
-    ready_folders(data)?;
+    ready_folders(layout)?;
     let mut command = jail(&bwrap, true);
     if let Some(versions) = claude.parent() {
         command.arg("--ro-bind").arg(versions.as_os_str()).arg(versions.as_os_str());
     }
-    with_folder(&mut command, data);
-    let (home, config) = (home(data), config_dir(data));
+    with_folder(&mut command, layout);
+    let (home, config) = (layout.agent_home(), layout.claude_config());
     command.args(["--clearenv", "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin"]);
     command.arg("--setenv").arg("HOME").arg(home.as_os_str()).arg("--setenv").arg("CLAUDE_CONFIG_DIR").arg(config.as_os_str());
     command.args(["--setenv", "DISABLE_AUTOUPDATER", "1", "--setenv", "LANG", "C.UTF-8"]);
@@ -533,8 +483,8 @@ pub fn claude_with_folder(bin: &str, data: &FsPath, args: &[&str]) -> Result<tok
 }
 
 /// Whether the agent is signed in to Claude on its own (`claude auth status` in its folder, contained).
-pub async fn signed_in(bin: &str, data: &FsPath) -> bool {
-    let Ok(mut command) = claude_with_folder(bin, data, &["auth", "status", "--json"]) else { return false };
+pub async fn signed_in(bin: &str, layout: &Layout) -> bool {
+    let Ok(mut command) = claude_with_folder(bin, layout, &["auth", "status", "--json"]) else { return false };
     match tokio::time::timeout(Duration::from_secs(30), command.output()).await {
         Ok(Ok(output)) => serde_json::from_slice::<Value>(&output.stdout).is_ok_and(|s| s["loggedIn"] == true),
         _ => false,
@@ -555,12 +505,12 @@ static SIGNING_IN: LazyLock<tokio::sync::Mutex<Option<SigningIn>>> = LazyLock::n
 /// Starts signing the agent in from the settings: Claude Code's own sign-in, contained, in the agent's folder. Answers
 /// Claude's page, where an admin signs in and gets the code that `finish_sign_in` passes on. Polybius never keeps the
 /// code nor sees what Claude Code keeps.
-pub async fn start_sign_in(bin: &str, data: &FsPath) -> Result<String, String> {
+pub async fn start_sign_in(bin: &str, layout: &Layout) -> Result<String, String> {
     let mut held = SIGNING_IN.lock().await;
     if let Some(mut old) = held.take() {
         let _ = old.child.kill().await;
     }
-    let mut command = claude_with_folder(bin, data, &["auth", "login"])?;
+    let mut command = claude_with_folder(bin, layout, &["auth", "login"])?;
     command.stdin(Stdio::piped());
     let mut child = command.spawn().map_err(|e| format!("Claude Code could not be started: {e}"))?;
     let said = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
@@ -609,7 +559,7 @@ pub async fn start_sign_in(bin: &str, data: &FsPath) -> Result<String, String> {
 }
 
 /// Finishes the sign-in under way with the code from Claude's page.
-pub async fn finish_sign_in(bin: &str, data: &FsPath, code: &str) -> Result<(), String> {
+pub async fn finish_sign_in(bin: &str, layout: &Layout, code: &str) -> Result<(), String> {
     let code = code.trim();
     if code.is_empty() || code.len() > 2048 || code.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("That is not a code from Claude's page.".into());
@@ -636,7 +586,7 @@ pub async fn finish_sign_in(bin: &str, data: &FsPath, code: &str) -> Result<(), 
         return Err(format!("Claude did not take the code ({last})"));
     }
     drop(held);
-    if signed_in(bin, data).await {
+    if signed_in(bin, layout).await {
         Ok(())
     } else {
         Err("Claude Code finished, but the agent is not signed in: start again.".into())
@@ -651,10 +601,10 @@ pub async fn cancel_sign_in() {
 }
 
 /// Signs the agent out of Claude (`claude auth logout`, contained).
-pub async fn sign_out(bin: &str, data: &FsPath) -> Result<(), String> {
-    let mut command = claude_with_folder(bin, data, &["auth", "logout"])?;
+pub async fn sign_out(bin: &str, layout: &Layout) -> Result<(), String> {
+    let mut command = claude_with_folder(bin, layout, &["auth", "logout"])?;
     match tokio::time::timeout(Duration::from_secs(30), command.output()).await {
-        Ok(Ok(_)) if !signed_in(bin, data).await => Ok(()),
+        Ok(Ok(_)) if !signed_in(bin, layout).await => Ok(()),
         _ => Err("Claude Code could not sign the agent out".into()),
     }
 }
@@ -667,7 +617,7 @@ pub async fn unable(state: &AppState, agent: &Agent) -> Option<String> {
     if bubblewrap().is_none() {
         return Some("the server has no bubblewrap to contain me, so I may not run anything on it".into());
     }
-    if !signed_in(bin, &state.data).await {
+    if !signed_in(bin, &state.layout).await {
         return Some("I am not signed in to Claude on my own yet: the admin does it in the settings (Agent)".into());
     }
     None
@@ -676,10 +626,12 @@ pub async fn unable(state: &AppState, agent: &Agent) -> Option<String> {
 /// A channel's repository as the agent works in it: its copy, the main branch, and the commit the work starts from.
 struct Copy {
     channel: Channel,
+    /// The channel's hosted repository, which the copy is made from (read only in the container).
+    repo: PathBuf,
     /// Where the copy is on the server.
     path: PathBuf,
-    /// Where the agent sees it: the copies' usual place (`agent/work/<copy>`), where a resident session's own copy is
-    /// too, in its container.
+    /// Where the agent sees it: the copies' usual place (`Layout::copy`), where a resident session's own copy is too, in
+    /// its container.
     shown: PathBuf,
     main: String,
     base: String,
@@ -715,7 +667,7 @@ fn instructions(
     own: &Identity,
     author: Option<&Identity>,
     copies: &[Copy],
-    data: &FsPath,
+    layout: &Layout,
     admins: &str,
     permissions: &str,
     asking: Option<&str>,
@@ -726,12 +678,11 @@ fn instructions(
         .map(|c| {
             let rights = if c.writable { "" } else { ", read only for this request" };
             format!(
-                "- #{}: {}, on its main branch {} (its repository {}/repositories/{}.git){rights}",
+                "- #{}: {}, on its main branch {} (its repository {}){rights}",
                 c.channel.name,
                 c.shown.display(),
                 c.main,
-                data.display(),
-                c.channel.id
+                c.repo.display()
             )
         })
         .collect();
@@ -845,12 +796,12 @@ fn instructions(
         name = agent.name,
         username = agent.username,
         asker = asker.display_name,
-        root = data.display(),
+        root = layout.root().display(),
         instructions = INSTRUCTIONS,
-        proposal = crate::instructions::proposal(data).display(),
+        proposal = layout.proposal().display(),
         listed = listed.join("\n"),
-        folder = folder(data).display(),
-        config = config_dir(data).display(),
+        folder = layout.agent().display(),
+        config = layout.claude_config().display(),
     )
 }
 
@@ -878,10 +829,10 @@ async fn in_folder(
 ) -> Result<String, String> {
     let bwrap = bubblewrap().ok_or("the server has no bubblewrap")?;
     let mut command = jail(&bwrap, false);
-    let agent = folder(&state.data);
+    let agent = state.layout.agent();
     command.arg("--bind").arg(agent.as_os_str()).arg(agent.as_os_str());
     // In a resident session's own copies, only that session's (never the others').
-    let sessions_work = sessions_work(&state.data);
+    let sessions_work = state.layout.session_copies();
     if let Ok(inside) = dir.strip_prefix(&sessions_work)
         && let Some(std::path::Component::Normal(own)) = inside.components().next()
     {
@@ -908,26 +859,27 @@ async fn in_folder(
     }
 }
 
-/// Takes the agent's proposal for the workspace's instructions, if it left one: moved aside (into `proposals/sent/`,
+/// Takes the agent's proposal for the workspace's instructions, if it left one: moved aside (into `sent/` beside it,
 /// so it is never proposed twice) and read, inside a container, as everything in its folder is (a link there leads
 /// nowhere the agent could not read itself). Its bytes, cut after `max` and one more (so a longer one shows).
 pub(crate) async fn take_proposal(state: &AppState, max: usize) -> Result<Option<Vec<u8>>, String> {
     use base64::Engine;
-    let agent = folder(&state.data);
+    let (agent, proposals) = (state.layout.agent(), state.layout.proposals());
     // (Nothing there: no container to start.)
-    if std::fs::symlink_metadata(agent.join("proposals")).is_err() {
+    if std::fs::symlink_metadata(&proposals).is_err() {
         return Ok(None);
     }
     let script = format!(
-        r#"f="proposals/{INSTRUCTIONS}"; s="proposals/sent/$1-{INSTRUCTIONS}"
+        r#"f="$2/{INSTRUCTIONS}"; s="$2/sent/$1-{INSTRUCTIONS}"
 [ -e "$f" ] || [ -L "$f" ] || exit 0
-mkdir -p proposals/sent && mv -f -- "$f" "$s" || exit 1
+mkdir -p "$2/sent" && mv -f -- "$f" "$s" || exit 1
 if [ -L "$s" ] || [ ! -f "$s" ]; then exit 0; fi
 printf 'proposal:'; head -c {limit} -- "$s" | base64 -w 0"#,
         limit = max + 1
     );
     let at = crate::db::now().to_string();
-    let out = in_folder(state, &agent, None, &[&system_program("sh"), "-c", &script, "sh", &at], &[]).await?;
+    let proposals = proposals.to_string_lossy().into_owned();
+    let out = in_folder(state, &agent, None, &[&system_program("sh"), "-c", &script, "sh", &at, &proposals], &[]).await?;
     match out.strip_prefix("proposal:") {
         Some(encoded) => base64::engine::general_purpose::STANDARD
             .decode(encoded.trim())
@@ -957,7 +909,7 @@ async fn copy_git(
 /// right (a broken `.git`, a lock left by a killed run) is made anew. None if the repository has nothing on its main
 /// branch yet.
 async fn prepare(state: &AppState, me: &User, channel: Channel, writable: bool) -> Result<Option<Copy>, String> {
-    prepare_in(state, me, channel, writable, &folder(&state.data).join("work")).await
+    prepare_in(state, me, channel, writable, &state.layout.copies()).await
 }
 
 /// A channel's copy's name: its repository's, or its id.
@@ -974,7 +926,7 @@ fn copy_name(channel: &Channel) -> String {
 /// copies). None if it has none yet.
 async fn shared_as_it_is(state: &AppState, channel: Channel) -> Result<Option<Copy>, String> {
     let repo = state.git.path_of(channel.id);
-    let path = folder(&state.data).join("work").join(copy_name(&channel));
+    let path = state.layout.copy(&copy_name(&channel));
     if !repo.is_dir() || !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
         return Ok(None);
     }
@@ -984,6 +936,7 @@ async fn shared_as_it_is(state: &AppState, channel: Channel) -> Result<Option<Co
     let main = head.strip_prefix("refs/heads/").unwrap_or(&head).to_owned();
     Ok(Some(Copy {
         channel,
+        repo,
         shown: path.clone(),
         path,
         main,
@@ -1008,8 +961,8 @@ async fn prepare_in(
         return Ok(None);
     }
     let name = copy_name(&channel);
-    let shown = folder(&state.data).join("work").join(&name);
-    let path = work.join(name);
+    let shown = state.layout.copy(&name);
+    let path = work.join(&name);
     // What is being written is committed first, and the work starts from the main branch as it is then.
     let (main, base) = {
         let lock = state.git.push_lock(channel.id);
@@ -1020,8 +973,18 @@ async fn prepare_in(
         let Some((_, base)) = refs.get(&head).cloned() else { return Ok(None) };
         (head.strip_prefix("refs/heads/").unwrap_or(&head).to_owned(), base)
     };
-    let mut copy =
-        Copy { channel, path: path.clone(), shown, main, base, writable, author: None, asked_for: None, place: None };
+    let mut copy = Copy {
+        channel,
+        repo: repo.clone(),
+        path: path.clone(),
+        shown,
+        main,
+        base,
+        writable,
+        author: None,
+        asked_for: None,
+        place: None,
+    };
     let mut sound = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
         && std::fs::symlink_metadata(path.join(".git")).is_ok_and(|m| m.is_dir());
     // What the last piece of work committed or left there, if it did not come in, is kept on a branch first (for
@@ -1038,14 +1001,14 @@ async fn prepare_in(
         && let Err(problem) = bring_in(state, &copy, me, asker.as_ref(), Landing::Branch("kept")).await
     {
         // (A session's own copy goes beside the sessions' folders, so closing the session never removes it.)
-        let kept = format!("{}-kept-{}", copy_name(&copy.channel), crate::db::now());
-        let aside = match work.strip_prefix(sessions_work(&state.data)) {
+        let at = crate::db::now();
+        let aside = match work.strip_prefix(state.layout.session_copies()) {
             Ok(session) => {
-                let aside = sessions_work(&state.data).join("aside");
-                real_folders(&state.data, &aside)?;
-                aside.join(format!("{}-{kept}", session.to_string_lossy().replace('/', "-")))
+                let aside = state.layout.session_copies_aside();
+                real_folders(state.layout.root(), &aside)?;
+                aside.join(format!("{}-{name}-kept-{at}", session.to_string_lossy().replace('/', "-")))
             }
-            Err(_) => path.with_file_name(kept),
+            Err(_) => state.layout.kept_copy(&name, at),
         };
         std::fs::rename(&path, &aside).map_err(|e| format!("could not set {} aside: {e}", path.display()))?;
         tracing::warn!(
@@ -1057,7 +1020,7 @@ async fn prepare_in(
     }
     (copy.author, copy.asked_for) = (None, None);
     if !sound || reset(state, &copy, &repo, &copy.base).await.is_err() {
-        real_folders(&state.data, work)?;
+        real_folders(state.layout.root(), work)?;
         // (Removed inside a container: a link in it is never followed.)
         let target = path.to_string_lossy().into_owned();
         in_folder(state, work, None, &[&system_program("rm"), "-rf", "--", &target], &[]).await?;
@@ -1101,7 +1064,7 @@ async fn sign(state: &AppState, copy: &Copy) -> Result<(), String> {
 /// Where the settings note for whom the work in a copy is (`path`): the person who asked, by id, so that what it left
 /// there and did not come in is brought in later as theirs (see `prepare_in`). Nothing is noted for no one.
 fn asked_for_key(state: &AppState, path: &FsPath) -> String {
-    let inside = path.strip_prefix(&state.data).unwrap_or(path);
+    let inside = path.strip_prefix(state.layout.root()).unwrap_or(path);
     format!("agent_copy_for:{}", inside.display())
 }
 
@@ -1143,7 +1106,7 @@ fn node_folder(user_home: Option<&FsPath>) -> Option<PathBuf> {
 fn contained(
     bwrap: &FsPath,
     claude: &FsPath,
-    data: &FsPath,
+    layout: &Layout,
     copies: &[Copy],
     identity: &Identity,
     mounts: &[Mount],
@@ -1155,8 +1118,8 @@ fn contained(
     place: crate::jobs::Place,
     resident: bool,
 ) -> tokio::process::Command {
-    let home = home(data);
-    let config = config_dir(data);
+    let home = layout.agent_home();
+    let config = layout.claude_config();
     let mut command = tokio::process::Command::new("nice");
     command.arg("-n").arg("10").arg(bwrap);
     let mut bind = |how: &str, path: &FsPath| {
@@ -1183,34 +1146,34 @@ fn contained(
     }
     // The workspace's root as the agent knows it: its instructions and the channels' repositories, read only (nothing
     // else of that folder), and its own folder.
-    let instructions = data.join(INSTRUCTIONS);
+    let instructions = layout.instructions();
     if instructions.is_file() {
         bind("--ro-bind", &instructions);
     }
     for copy in copies {
-        bind("--ro-bind", &data.join("repositories").join(format!("{}.git", copy.channel.id)));
+        bind("--ro-bind", &copy.repo);
     }
     drop(bind);
-    with_folder(&mut command, data);
+    with_folder(&mut command, layout);
     // Claude Code's session folders are this place's own, over the shared ones.
     for name in SESSION_FOLDERS {
         command.arg("--bind").arg(sessions.join(name).as_os_str()).arg(config.join(name).as_os_str());
     }
     // The place's own inbox, read only: what is there is the server's (the files of what it reads, see `inbox`).
-    let inbox = crate::inbox::place_folder(data, place);
+    let inbox = layout.session_inbox(place);
     command.arg("--ro-bind").arg(inbox.as_os_str()).arg(inbox.as_os_str());
     if resident {
         // A resident session's own copies, at the copies' usual places, each with the build cache the sessions share
         // for it.
         for copy in copies.iter().filter(|c| c.writable) {
             command.arg("--bind").arg(copy.path.as_os_str()).arg(copy.shown.as_os_str());
-            let target = targets(data).join(copy.shown.file_name().unwrap_or_default());
+            let target = layout.target(copy.shown.file_name().unwrap_or_default());
             command.arg("--bind").arg(target.as_os_str()).arg(copy.shown.join("target").as_os_str());
         }
     }
     // The build slot, shared by every container: its programs, and its lock.
-    command.arg("--ro-bind").arg(tools(data).as_os_str()).arg(TOOLS_IN_CONTAINER);
-    let lock = build_lock(data);
+    command.arg("--ro-bind").arg(layout.build_slot().as_os_str()).arg(TOOLS_IN_CONTAINER);
+    let lock = layout.build_lock();
     command.arg("--ro-bind").arg(lock.as_os_str()).arg(lock.as_os_str());
     for copy in copies.iter().filter(|c| !c.writable) {
         command.arg("--ro-bind").arg(copy.path.as_os_str()).arg(copy.shown.as_os_str());
@@ -1240,7 +1203,7 @@ fn contained(
             }
         }
     }
-    command.arg("--chdir").arg(data.as_os_str());
+    command.arg("--chdir").arg(layout.root().as_os_str());
     command.args(["--unshare-all", "--share-net", "--die-with-parent", "--new-session", "--clearenv"]);
     // (The environment is set after `--clearenv`, which empties it.)
     let mut set = |key: &str, value: &std::ffi::OsStr| {
@@ -1270,9 +1233,9 @@ fn contained(
         set(&key, value.as_ref());
     }
     set("POLYBIUS_TOOLS", TOOLS_IN_CONTAINER.as_ref());
-    set("POLYBIUS_BUILD_LOCK", build_lock(data).as_os_str());
+    set("POLYBIUS_BUILD_LOCK", lock.as_os_str());
     if resident {
-        set("POLYBIUS_WORK", folder(data).join("work").as_os_str());
+        set("POLYBIUS_WORK", layout.copies().as_os_str());
         set("POLYBIUS_SESSION", format!("{}-{}", place.0, place.1.unwrap_or(0)).as_ref());
     }
     // This program, read only, for the MCP servers the container runs it as (the approvals relay, the workspace
@@ -1320,13 +1283,13 @@ fn mcp(desk: Option<&crate::approvals::Desk>, tools: Option<&crate::agent_tools:
 /// Claude Code's folders that hold a conversation's sessions (its transcripts, tasks, plans and shell state).
 const SESSION_FOLDERS: [&str; 7] = ["projects", "sessions", "session-env", "shell-snapshots", "plans", "todos", "file-history"];
 
-/// A place's own sessions folder, outside the agent's (`agent-sessions/<channel>-<thread, or 0>` in the data folder),
-/// with Claude Code's session folders made real in it: bound over the shared ones in the container, so a piece of work
-/// sees, and can change, only its own conversation's sessions.
-fn place_sessions(data: &FsPath, place: crate::jobs::Place) -> Result<PathBuf, String> {
-    let path = data.join("agent-sessions").join(format!("{}-{}", place.0, place.1.unwrap_or(0)));
+/// A place's own sessions folder, outside the agent's (`Layout::session`), with Claude Code's session folders made real
+/// in it: bound over the shared ones in the container, so a piece of work sees, and can change, only its own
+/// conversation's sessions.
+fn place_sessions(layout: &Layout, place: crate::jobs::Place) -> Result<PathBuf, String> {
+    let path = layout.session(place);
     for name in SESSION_FOLDERS {
-        real_folders(data, &path.join(name))?;
+        real_folders(layout.root(), &path.join(name))?;
     }
     Ok(path)
 }
@@ -1465,7 +1428,7 @@ async fn set_up(
     job: &crate::jobs::Job,
 ) -> Result<Setup, String> {
     job.step("Getting the repositories ready");
-    ready_folders(&state.data)?;
+    ready_folders(&state.layout)?;
     // Every channel's copy, up to date: the whole picture. Only the asker's channels can be changed.
     let mut copies = Vec::new();
     for (other, writable) in copied_channels(state, asker).await? {
@@ -1494,7 +1457,7 @@ pub(crate) async fn copied_channels(state: &AppState, asker: &User) -> Result<Ve
         .collect())
 }
 
-/// The copies in the agent's folder (`agent/work/`) of the channels it is not given for this piece of work (`copied`:
+/// The copies in the agent's folder (`Layout::copies`) of the channels it is not given for this piece of work (`copied`:
 /// those it is), hidden in its container: those the admin keeps it from for this asker, and the archived ones'
 /// (no longer copies), with those set aside beside each (`<copy>-kept-<time>`).
 async fn hidden_copies(state: &AppState, copied: &[Copy]) -> Vec<PathBuf> {
@@ -1504,7 +1467,7 @@ async fn hidden_copies(state: &AppState, copied: &[Copy]) -> Vec<PathBuf> {
     if names.is_empty() {
         return Vec::new();
     }
-    let work = folder(&state.data).join("work");
+    let work = state.layout.copies();
     let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
     let mut hidden = Vec::new();
     for entry in std::fs::read_dir(&work).into_iter().flatten().flatten() {
@@ -1541,15 +1504,15 @@ pub async fn leave_channel(state: &AppState, channel_id: Id, who: &str, within: 
 /// each resident session's own clone and its build cache, and the inboxes and Claude Code sessions of the channel's
 /// places (they hold its messages and files). Nothing is followed through a link the agent left there.
 pub async fn forget_copies(state: &AppState, channel: &Channel) {
-    let (data, id, name) = (state.data.clone(), channel.id, copy_name(channel));
-    let removed = tokio::task::spawn_blocking(move || forget_copies_in(&data, id, &name)).await;
+    let (layout, id, name) = (state.layout.clone(), channel.id, copy_name(channel));
+    let removed = tokio::task::spawn_blocking(move || forget_copies_in(&layout, id, &name)).await;
     if removed.is_err() {
         tracing::error!("The agent's copies of channel {id} could not all be removed");
     }
 }
 
-/// `forget_copies`, in the workspace's folder `data`, for the channel `id` whose copies are called `name`.
-fn forget_copies_in(data: &FsPath, id: Id, name: &str) {
+/// `forget_copies`, in the workspace laid out as `layout` says, for the channel `id` whose copies are called `name`.
+fn forget_copies_in(layout: &Layout, id: Id, name: &str) {
     let entries = |folder: &FsPath| -> Vec<(String, PathBuf)> {
         std::fs::read_dir(folder)
             .map(|list| list.flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())).collect())
@@ -1563,17 +1526,18 @@ fn forget_copies_in(data: &FsPath, id: Id, name: &str) {
         matches!(parts.as_slice(), [channel, thread, copy] if digits(channel) && digits(thread) && set_aside(copy))
     };
     let of_place = |file: &str| file.strip_prefix(&format!("{id}-")).is_some_and(digits);
-    let shared = folder(data).join("work");
-    let mut doomed = vec![shared.join(name), targets(data).join(name)];
+    let shared = layout.copies();
+    let mut doomed = vec![shared.join(name), layout.target(name)];
     doomed.extend(entries(&shared).into_iter().filter(|(file, _)| set_aside(file)).map(|(_, path)| path));
-    for (file, path) in entries(&sessions_work(data)) {
-        if file == "aside" {
+    let aside = layout.session_copies_aside();
+    for (_, path) in entries(&layout.session_copies()) {
+        if path == aside {
             doomed.extend(entries(&path).into_iter().filter(|(file, _)| of_session(file)).map(|(_, path)| path));
         } else {
             doomed.push(path.join(name));
         }
     }
-    for root in [data.join("agent-sessions"), data.join("agent-inbox")] {
+    for root in [layout.sessions(), layout.session_inboxes()] {
         doomed.extend(entries(&root).into_iter().filter(|(file, _)| of_place(file)).map(|(_, path)| path));
     }
     for path in doomed {
@@ -1594,7 +1558,7 @@ fn forget_copies_in(data: &FsPath, id: Id, name: &str) {
 /// shared one outside a resident session) and its home, its Claude Code settings and sign-in aside, and the copies
 /// hidden from it (`hidden`).
 fn own_folders(
-    data: &FsPath,
+    layout: &Layout,
     copies: &[Copy],
     hidden: &[PathBuf],
     place: crate::jobs::Place,
@@ -1603,19 +1567,20 @@ fn own_folders(
     let mut places = Vec::new();
     for copy in copies.iter().filter(|c| c.path != c.shown) {
         if resident && copy.writable {
-            let target = targets(data).join(copy.shown.file_name().unwrap_or_default());
+            let target = layout.target(copy.shown.file_name().unwrap_or_default());
             places.push((copy.shown.join("target"), target));
         }
         places.push((copy.shown.clone(), copy.path.clone()));
     }
-    let mut own = vec![folder(data).join("work"), home(data), crate::inbox::place_folder(data, place)];
+    let home = layout.agent_home();
+    let mut own = vec![layout.copies(), home.clone(), layout.session_inbox(place)];
     if !resident {
-        own.push(crate::inbox::folder(data));
+        own.push(layout.agent_inbox());
     }
     for own in own {
         places.push((own.clone(), own));
     }
-    crate::agent_tools::Folders::new(data, &home(data), places, vec![config_dir(data)]).closing(hidden.to_vec())
+    crate::agent_tools::Folders::new(layout.root(), &home, places, vec![layout.claude_config()]).closing(hidden.to_vec())
 }
 
 /// `set_up`, with the copies made ready already (`resident`: for a resident session).
@@ -1631,7 +1596,7 @@ async fn set_up_with(
     mut copies: Vec<Copy>,
     resident: bool,
 ) -> Result<Setup, String> {
-    ready_tools(&state.data)?;
+    ready_tools(&state.layout)?;
     let identity = Identity::of(me, &state.public_origin);
     // What it commits in the copies it may change is by whoever asked (if anyone did), the agent the committer.
     let asked_for = author.cloned();
@@ -1666,7 +1631,7 @@ async fn set_up_with(
     // The copies in its folder of the channels it is not given here: hidden in its container, and never attached.
     let hidden = hidden_copies(state, &copies).await;
     // Its workspace tools, in every mode, for whom it works (see `agent_tools`), and where it answers through them.
-    let folders = own_folders(&state.data, &copies, &hidden, job.place(), resident);
+    let folders = own_folders(&state.layout, &copies, &hidden, job.place(), resident);
     let caller = crate::agent_tools::Caller { asker: asker.clone(), agent: me.clone(), folders, place: Some(job.place()) };
     let tools = crate::agent_tools::Tools::open(state, caller)
         .inspect_err(|problem| tracing::warn!("The agent has no workspace tools for this work: {problem}"))
@@ -1686,7 +1651,7 @@ async fn set_up_with(
         &identity,
         author.as_ref(),
         &copies,
-        &state.data,
+        &state.layout,
         &admins,
         permissions,
         asking,
@@ -1702,7 +1667,7 @@ async fn set_up_with(
     // The server folders the admin lets it reach (see `agent_access`).
     let channels = crate::chat::all_channels(&state.db).await.unwrap_or_default();
     let folders = crate::agent_access::folders(state, me.id).await;
-    let mounts = crate::agent_access::mounts(&state.data, asker, &channels, &folders);
+    let mounts = crate::agent_access::mounts(&state.layout, asker, &channels, &folders);
     // Polybius's own backups (its database and keys) stay hidden even inside a mounted folder.
     let backups = crate::backups::folder(state).await.ok().flatten().and_then(|b| std::fs::canonicalize(b).ok());
     let mounts: Vec<Mount> = mounts.into_iter().filter(|m| backups.as_ref().is_none_or(|b| !m.path.starts_with(b))).collect();
@@ -1757,7 +1722,7 @@ async fn set_up_with(
         false => Vec::new(),
     };
     // This place's own sessions, and no other place's: a conversation never reads another's.
-    let sessions = place_sessions(&state.data, job.place())?;
+    let sessions = place_sessions(&state.layout, job.place())?;
     let system = format!("{system}\n\n{}", crate::jobs::CONTINUING);
     Ok(Setup { copies, identity, place, permissions, desk, tools, system, mounts, masks, gpu, sessions })
 }
@@ -1831,8 +1796,8 @@ pub async fn work(
     // scheduled looks, or without its tools, it is given the conversation instead.
     let notifying = tools.is_some() && !matches!(asked, Asked::Standing(_));
     // What it reads with them, wherever it read it, brings its files into the place's own inbox, empty to begin with.
-    crate::inbox::empty_place(&state.data, job.place())?;
-    real_folders(&state.data, &crate::inbox::place_folder(&state.data, job.place()))?;
+    crate::inbox::empty_place(&state.layout, job.place())?;
+    real_folders(state.layout.root(), &state.layout.session_inbox(job.place()))?;
     let run = loop {
         let (id, resuming) = match &session {
             Some(session) => (session.id.clone(), true),
@@ -1877,7 +1842,7 @@ pub async fn work(
         let mut command = contained(
             &bwrap,
             &claude,
-            &state.data,
+            &state.layout,
             &copies,
             &identity,
             &mounts,
@@ -1916,11 +1881,11 @@ pub async fn work(
             });
         }
         let followed = tokio::select! {
-            run = crate::jobs::follow(child, job, &state.data, limit) => Some(run),
+            run = crate::jobs::follow(child, job, &state.layout, limit) => Some(run),
             // A restart's time is up: Claude Code is stopped (its container with it), and what it did comes in.
             () = cut_short() => None,
         };
-        for emptied in [crate::inbox::empty(&state.data), crate::inbox::empty_place(&state.data, job.place())] {
+        for emptied in [crate::inbox::empty(&state.layout), crate::inbox::empty_place(&state.layout, job.place())] {
             if let Err(problem) = emptied {
                 tracing::warn!("{problem}");
             }
@@ -2118,7 +2083,7 @@ async fn bring_in_as(
     // repository never reads the copy's own files, which the agent controls.
     static BUNDLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let bundle = BUNDLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let outgoing = folder(&state.data).join(format!("outgoing-{bundle}.bundle"));
+    let outgoing = state.layout.outgoing(bundle);
     let outgoing_text = outgoing.to_string_lossy().into_owned();
     in_folder(state, &copy.path, None, &[&system_program("rm"), "-f", "--", &outgoing_text], &[]).await?;
     let not_base = format!("^{base}");
@@ -2574,6 +2539,7 @@ pub(crate) mod tests {
         let me = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
         let copy = Copy {
             channel: channel.clone(),
+            repo: repo.to_path_buf(),
             path: repo.to_path_buf(),
             shown: repo.to_path_buf(),
             main: "dev".into(),
@@ -2808,6 +2774,7 @@ pub(crate) mod tests {
         let me = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
         let copy = Copy {
             channel: channel.clone(),
+            repo: repo.to_path_buf(),
             path: repo.to_path_buf(),
             shown: repo.to_path_buf(),
             main: "dev".into(),
@@ -2996,9 +2963,10 @@ pub(crate) mod tests {
         let (state, data) = landing_workspace("noted").await;
         let (channel, repo, _, base) = channel_with(&state, "noted", &[("a.rs", "fn a() {}\n")]).await;
         let bo = crate::auth::user_by_id(&state.db, 2).await.unwrap().unwrap();
-        let path = super::folder(&state.data).join("work").join("noted");
+        let path = state.layout.copy("noted");
         let mut copy = Copy {
             channel,
+            repo: repo.clone(),
             path: path.clone(),
             shown: path.clone(),
             main: "dev".into(),
@@ -3093,11 +3061,12 @@ pub(crate) mod tests {
         assert_eq!(args(&jail(FsPath::new("/usr/bin/bwrap"), true)), before);
         // Claude Code's container: the system first, its top folders after the folders it is given, as before.
         let data = PathBuf::from("/srv/workspace");
+        let layout = &Layout::legacy(&data);
         let identity = Identity { name: "Claude".into(), address: "claude@host.example".into() };
         let claude = FsPath::new("/opt/claude/versions/1/claude");
-        let sessions = data.join("agent-sessions/1-0");
+        let sessions = layout.session((1, None));
         let bwrap = FsPath::new("/usr/bin/bwrap");
-        let command = contained(bwrap, claude, &data, &[], &identity, &[], &[], &[], &sessions, None, None, (1, None), false);
+        let command = contained(bwrap, claude, layout, &[], &identity, &[], &[], &[], &sessions, None, None, (1, None), false);
         let got = args(&command);
         let start = ["-n", "10", "/usr/bin/bwrap", "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc"];
         assert_eq!(got[..start.len()], start);
@@ -3112,7 +3081,7 @@ pub(crate) mod tests {
         let gpu: Vec<std::ffi::OsString> =
             ["--dev-bind", "/dev/nvidia0", "/dev/nvidia0", "--ro-bind", "/sys/bus", "/sys/bus"].map(Into::into).to_vec();
         let with =
-            args(&contained(bwrap, claude, &data, &[], &identity, &[], &[], &gpu, &sessions, None, None, (1, None), false));
+            args(&contained(bwrap, claude, layout, &[], &identity, &[], &[], &gpu, &sessions, None, None, (1, None), false));
         let dev = with.windows(2).position(|w| w == ["--dev", "/dev"]).unwrap();
         assert_eq!(
             with[dev + 4..dev + 10],
@@ -3124,7 +3093,7 @@ pub(crate) mod tests {
         let notes = data.join("channels/design/data");
         let mounts = [Mount { path: runs.clone(), writable: true }, Mount { path: notes.clone(), writable: false }];
         let with =
-            args(&contained(bwrap, claude, &data, &[], &identity, &mounts, &[], &[], &sessions, None, None, (1, None), false));
+            args(&contained(bwrap, claude, layout, &[], &identity, &mounts, &[], &[], &sessions, None, None, (1, None), false));
         let (runs, notes) = (runs.display().to_string(), notes.display().to_string());
         assert!(with.windows(3).any(|w| w == ["--bind", runs.as_str(), runs.as_str()]), "{with:?}");
         assert!(with.windows(3).any(|w| w == ["--ro-bind", notes.as_str(), notes.as_str()]), "{with:?}");
@@ -3157,7 +3126,7 @@ pub(crate) mod tests {
         assert_eq!(given(copied_channels(&state, &member).await.unwrap()), [(ours.id, true)]);
         assert_eq!(given(copied_channels(&state, &admin).await.unwrap()), [(ours.id, true), (theirs.id, true)]);
         // The copies of the others in the agent's folder are hidden (those set aside too); a link is left alone.
-        let work = super::folder(&data).join("work");
+        let work = state.layout.copies();
         let (mine, other) = (copy_name(&ours), copy_name(&theirs));
         for name in [mine.clone(), other.clone(), format!("{other}-kept-17"), format!("{mine}-kept-18")] {
             std::fs::create_dir_all(work.join(name)).unwrap();
@@ -3165,6 +3134,7 @@ pub(crate) mod tests {
         std::os::unix::fs::symlink(work.join(&mine), work.join(format!("{other}-kept-19"))).unwrap();
         let copy = Copy {
             channel: ours.clone(),
+            repo: state.git.path_of(ours.id),
             path: work.join(&mine),
             shown: work.join(&mine),
             main: "dev".into(),
@@ -3176,7 +3146,7 @@ pub(crate) mod tests {
         };
         let hidden = hidden_copies(&state, std::slice::from_ref(&copy)).await;
         assert_eq!(hidden, [work.join(&other), work.join(format!("{other}-kept-17"))]);
-        let folders = own_folders(&data, std::slice::from_ref(&copy), &hidden, (ours.id, None), false);
+        let folders = own_folders(&state.layout, std::slice::from_ref(&copy), &hidden, (ours.id, None), false);
         let shown = |path: &FsPath| path.strip_prefix(&data).unwrap().to_string_lossy().into_owned();
         std::fs::write(work.join(&other).join("b.md"), "b").unwrap();
         assert!(folders.attachable(&shown(&work.join(&other).join("b.md"))).is_err());
@@ -3193,8 +3163,9 @@ pub(crate) mod tests {
         let (channel, ..) = channel_with(&state, "engine", &[("a.md", "a\n")]).await;
         let asker = crate::auth::user_by_id(&state.db, 1).await.unwrap().unwrap();
         let me = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
-        let shown = super::folder(&data).join("work").join("engine");
+        let shown = state.layout.copy("engine");
         let copy = Copy {
+            repo: state.git.path_of(channel.id),
             channel,
             path: shown.clone(),
             shown,
@@ -3219,7 +3190,7 @@ pub(crate) mod tests {
                 &own,
                 None,
                 std::slice::from_ref(&copy),
-                &data,
+                &state.layout,
                 "",
                 mode,
                 None,
@@ -3251,7 +3222,7 @@ pub(crate) mod tests {
             &own,
             Some(&ada),
             std::slice::from_ref(&copy),
-            &data,
+            &state.layout,
             "",
             "auto",
             None,
@@ -3284,7 +3255,7 @@ pub(crate) mod tests {
         let own = Identity::of(&me, "https://host.example");
         let told = |tools: Option<String>| {
             let place = "a direct conversation with you";
-            instructions(&agent, place, &asker, &own, None, &[], &data, "", "bypass", None, tools)
+            instructions(&agent, place, &asker, &own, None, &[], &state.layout, "", "bypass", None, tools)
         };
         let with = told(Some("Your workspace tools.".into()));
         assert!(with.contains("in a direct conversation with you. Messages from people reach you as notices"), "{with}");
