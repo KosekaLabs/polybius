@@ -359,7 +359,15 @@ pub fn ServerView() -> View {
         if watching.get() {
             untrack(|| {
                 let content = crate::monitor::stats(monitor);
-                view! { section(class="server-stats", aria-label="The server's resources") { (content) } }
+                // The cards pass under the header (and the key numbers) and down to the window's bottom, over blur
+                // gradients like a conversation's and the settings'.
+                view! {
+                    section(class="server-stats", aria-label="The server's resources") {
+                        div(class="menu-blur upper server-blur", data-blur="to top", aria-hidden="true")
+                        (content)
+                        div(class="menu-blur edge-blur", data-blur="to bottom", aria-hidden="true")
+                    }
+                }
             })
         } else {
             view! {}

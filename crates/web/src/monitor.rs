@@ -499,7 +499,7 @@ fn summary(monitor: Monitor) -> View {
         )
     };
     view! {
-        div(class="server-summary", role="list", aria-label="The server now") {
+        div(class="server-summary", role="list", aria-label="The server now", data-size-var="--summary-height") {
             (key_number(monitor, "cpu", "Processors".to_owned(), |s| Some(f64::from(s.cpu.total)), |s| percent(f64::from(s.cpu.total))))
             (key_number(
                 monitor,
