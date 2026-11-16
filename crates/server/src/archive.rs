@@ -1,9 +1,9 @@
 //! Archiving and deleting channels, the admin's alone. An archived channel keeps everything (its messages, its files,
-//! its repository), but no one is in it any more, so no one sees it listed: who was in it is kept, with when, and the
-//! agent leaves it (its work there stops, and it no longer has a copy of it), and it leaves the channels' order. The
-//! admin brings it back from the settings, alone in it at first, inviting back whom they choose, at the end of the
-//! order. Deleting a channel removes it for good: its messages and their files, its drafts and read marks, its
-//! repository and the agent's copies of it. The backups made before still hold it.
+//! its repository, its data folder), but no one is in it any more, so no one sees it listed: who was in it is kept,
+//! with when, and the agent leaves it (its work there stops, and it no longer has a copy of it), and it leaves the
+//! channels' order. The admin brings it back from the settings, alone in it at first, inviting back whom they choose,
+//! at the end of the order. Deleting a channel removes it for good: its messages and their files, its drafts and read
+//! marks, its repository, its data folder and the agent's copies of it. The backups made before still hold it.
 //!
 //! The admin may let an agent read archived channels (`agent_archived_{agent}`: none, the default; all; or only those
 //! listed): their repositories, read only in its container (never a copy, never a commit), and their messages, through
@@ -177,8 +177,8 @@ pub async fn unarchive(state: &AppState, me: &User, id: Id, reinvite: &[Id]) -> 
 
 /// Deletes the channel `id` for good, archived or not, as the admin `me`: its messages and their files, its pull
 /// requests, the agent's records there, the drafts and read marks, who was and is in it, its repository with what
-/// lies beside it, its picture, and the agent's copies of it. The agent's work there is stopped first, and nothing is
-/// posted about it. The backups made before still hold it. Answers it as it was.
+/// lies beside it, its picture, its data folder, and the agent's copies of it. The agent's work there is stopped
+/// first, and nothing is posted about it. The backups made before still hold it. Answers it as it was.
 pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
     admin_only(me, "deletes a channel")?;
     channel_of(&state.db, id).await?;
@@ -256,6 +256,7 @@ pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
     };
     crate::order::take_out(&state.db, id).await;
     crate::work::forget_copies(state, &channel).await;
+    crate::channel_data::forget(&state.data, &channel).await;
     tell_gone(state, &channel, me.id);
     tracing::info!("{} deleted the channel {id} ({})", me.username, channel.name);
     Ok(channel)

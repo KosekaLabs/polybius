@@ -11,6 +11,7 @@ mod approvals;
 mod archive;
 mod auth;
 mod backups;
+mod channel_data;
 mod chat;
 mod cli;
 mod comments;
@@ -266,6 +267,9 @@ fn api() -> Router<AppState> {
                 .delete(chat::remove_picture)
                 .layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
+        .route("/channels/{id}/data", get(channel_data::view))
+        .route("/channels/{id}/data/list", get(channel_data::list))
+        .route("/channels/{id}/data/file", get(channel_data::file))
         .route("/channels/{id}/repository", get(repos::view))
         .route("/channels/{id}/repository/import", post(repos::import))
         .route("/channels/{id}/repository/tree", get(repos::tree))
