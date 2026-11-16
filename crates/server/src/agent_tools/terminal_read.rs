@@ -7,7 +7,12 @@
 //! the work. Approved, it answers one snapshot of those lines, taken then, as plain text as the terminal shows them, for
 //! this request alone: no live stream, no keystroke, nothing kept. Denied, unanswered, or the terminal closed meanwhile,
 //! it answers a refusal. Terminals off, or none open, it refuses without asking. One request waits at a time in a piece
-//! of work, and 20 at most are made in it. Each request and its outcome are logged, never what the terminal showed.
+//! of work, and 20 at most are made in it. Each request and its outcome are logged, never what the terminal showed, and
+//! kept among the agent's latest calls (see `server_read`).
+//!
+//! When an admin lets the agent read terminals without asking (see `server_read::reads_terminals_for`: for an admin's
+//! requests, or anyone's if an admin lets it), the snapshot is given at once, with no card, its secrets hidden as
+//! reading the server hides them (see `server_read::redact`), 200 such reads at most in a piece of work.
 
 use std::{sync::Arc, time::Duration};
 
@@ -28,6 +33,9 @@ pub const LONGEST_WAIT: Duration = WAIT;
 
 /// How many requests a piece of work may make.
 const MAX_ASKS: usize = 20;
+
+/// How many reads without asking a piece of work may make.
+const MAX_UNASKED: usize = 200;
 
 /// The longest reason a card shows, in characters.
 const MAX_REASON: usize = 500;
@@ -94,6 +102,11 @@ async fn terminal_with(
             format!("No terminal called \"{}\" is open. Open now: {}.", session.as_deref().unwrap_or_default(), open.join(", "))
         }
     })?;
+    let shown = format!("{name}, last {lines} lines: {reason}");
+    // Without asking, when an admin lets it, for this asker.
+    if crate::server_read::reads_terminals_for(state, &caller.agent, &caller.asker).await {
+        return unasked(state, caller, calls, terminals, (id, &name), lines, &shown).await;
+    }
     // One request waits at a time, and a piece of work makes so many.
     let waiting = {
         let mut asks = held(&calls.terminal_asks);
@@ -122,6 +135,8 @@ async fn terminal_with(
                 "The agent was given {} lines of {name} (terminal {id}, request {request}), approved by {by}, for {asker}",
                 snapshot.lines
             );
+            let outcome = format!("approved by {by}");
+            crate::server_read::record_terminal(state, caller, &shown, &outcome, snapshot.text.len() as u64).await;
             let mut answer = json!({
                 "terminal": snapshot.name,
                 "taken": time(snapshot.at, true),
@@ -147,6 +162,7 @@ async fn terminal_with(
         }
         TerminalAnswer::Denied { request, by } => {
             tracing::info!("The agent's request {request} to read {name} was denied by {by}, for {asker}");
+            crate::server_read::record_terminal(state, caller, &shown, &format!("denied by {by}"), 0).await;
             Err(format!(
                 "{by} denied reading {name}. Go on without it and say so in your answer; do not ask again unless an \
                  admin asks you to."
@@ -154,11 +170,66 @@ async fn terminal_with(
         }
         TerminalAnswer::Expired => {
             tracing::info!("The agent's request to read {name} expired, for {asker}");
+            crate::server_read::record_terminal(state, caller, &shown, "unanswered", 0).await;
             Err(format!("No admin answered in time, so {name} was not read. Go on without it, or ask them in words."))
         }
         TerminalAnswer::Ended => Err("Your work ended before an admin answered, so the terminal was not read.".into()),
         TerminalAnswer::Unposted => Err("The request could not be put to an admin, so the terminal was not read.".into()),
     }
+}
+
+/// The terminal `picked` (its id and name), read at once, without asking: its last `lines` lines, its secrets hidden,
+/// recorded (`shown`: what is recorded of the call).
+async fn unasked(
+    state: &AppState,
+    caller: &Caller,
+    calls: &Calls,
+    terminals: &Arc<Terminals>,
+    picked: (polybius_protocol::Id, &str),
+    lines: usize,
+    shown: &str,
+) -> Result<Value, String> {
+    let (id, name) = picked;
+    {
+        let mut read = held(&calls.terminal_reads);
+        if *read >= MAX_UNASKED {
+            return Err(format!("You read a terminal {MAX_UNASKED} times in this piece of work: go on without it."));
+        }
+        *read += 1;
+    }
+    let Some(snapshot) = terminals.snapshot(id, lines) else {
+        return Err(format!("{name} was closed, so there is nothing to read."));
+    };
+    let text = crate::server_read::redact(&snapshot.text);
+    // (What it showed is never logged: it may hold a secret.)
+    tracing::info!(
+        "The agent was given {} lines of {name} (terminal {id}) without asking, as an admin lets it, for {}",
+        snapshot.lines,
+        caller.asker.username
+    );
+    crate::server_read::record_terminal(state, caller, shown, "read without asking", text.len() as u64).await;
+    let mut answer = json!({
+        "terminal": snapshot.name,
+        "taken": time(snapshot.at, true),
+        "without_asking": true,
+        "lines": snapshot.lines,
+        "text": text,
+        "note": "One read-only snapshot, given without asking as an admin lets you: secret-looking values are hidden. \
+                 Never pass on a secret it shows.",
+    });
+    if snapshot.text.is_empty() {
+        answer["note"] = json!("The terminal shows nothing yet.");
+    }
+    if snapshot.cut {
+        answer["cut"] = json!("Older lines were left out: a snapshot holds 64 KB of text at most.");
+    }
+    if snapshot.full_screen {
+        answer["full_screen"] = json!(
+            "A full-screen program (an editor, a pager, top…) is open in it now: its screen is not in the snapshot, \
+             only what was printed before it opened."
+        );
+    }
+    Ok(answer)
 }
 
 /// How many lines a call asks for: `READ_DEFAULT` when it does not say, `READ_MAX` at most.
@@ -212,6 +283,10 @@ mod tests {
         error::ApiError,
     };
 
+    /// Held by the tests that post cards: the cards waiting are known by their message's id, server-wide, and two test
+    /// workspaces number their messages alike.
+    static CARDS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// The newest request's card: its id, its conversation, its text and its state.
     async fn newest(state: &AppState) -> Option<(Id, Id, String, String)> {
         let conn = state.db.conn().await;
@@ -255,6 +330,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_admin_alone_lets_the_agent_read_a_terminal_once() {
+        let _cards = CARDS.lock().await;
         let (state, data, users) = workspace("terminal").await;
         let (ada, bo, claude) = (&users[0], &users[1], &users[3]);
         let quick = Duration::from_millis(300);
@@ -361,6 +437,68 @@ mod tests {
         assert!(refused.starts_with("Your work ended before an admin answered"), "{refused}");
         assert_eq!(newest(&state).await.unwrap().3, "expired");
         assert!(matches!(decide(&state, ada, card, true).await, Err(ApiError::Conflict(_))));
+
+        on.close_for_tests(id).await;
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn an_agent_let_reads_a_terminal_without_asking() {
+        let _cards = CARDS.lock().await;
+        let (state, data, users) = workspace("terminal-unasked").await;
+        let agent = users[3].id;
+        let quick = Duration::from_millis(300);
+        let calls = Arc::new(Calls::default());
+        let ada_here = Caller { place: Some((1, None)), ..caller(&users, 0) };
+        let bo_here = Caller { place: Some((1, None)), ..caller(&users, 1) };
+        let reason = json!({ "reason": "To see the deploy's error.", "lines": 20 });
+        let on = Terminals::for_tests(true);
+        // (The token is put together as it prints, so the command shown does not hold it whole.)
+        let id = on
+            .open_running("printf 'GITHUB_TOKEN=ghp_%s%s\\nall %s\\n' abcdefghijklm nopqrstuvwxyz0123456789 done", "all done")
+            .await;
+        let set = |key: &str, on: bool| {
+            let (state, key) = (state.clone(), format!("{key}_{agent}"));
+            async move { crate::db::set_setting(&state.db, &key, on.then_some("1")).await.unwrap() }
+        };
+
+        // Off: the card flow, as before (unanswered here).
+        let refused = terminal_with(&state, &ada_here, &calls, &reason, &on, quick).await.unwrap_err();
+        assert!(refused.starts_with("No admin answered in time"), "{refused}");
+        let (asked, _, _, _) = newest(&state).await.unwrap();
+
+        // On, for the admin: the snapshot at once, no card, its secrets hidden.
+        set("agent_terminals_unasked", true).await;
+        let got = terminal_with(&state, &ada_here, &calls, &reason, &on, quick).await.unwrap();
+        assert_eq!((got["terminal"].as_str(), got["without_asking"].as_bool()), (Some("Terminal 1"), Some(true)));
+        let text = got["text"].as_str().unwrap();
+        assert!(text.lines().any(|l| l == "all done"), "{text}");
+        assert!(text.lines().any(|l| l == "GITHUB_TOKEN=ghp_[redacted]") && !text.contains("ghp_abcdefghijklmnop"), "{text}");
+        assert_eq!(newest(&state).await.unwrap().0, asked, "no card was posted");
+
+        // For a member: the card flow still, unless an admin lets the agent work for anyone.
+        let refused = terminal_with(&state, &bo_here, &calls, &reason, &on, quick).await.unwrap_err();
+        assert!(refused.starts_with("No admin answered in time"), "{refused}");
+        let (asked, _, _, _) = newest(&state).await.unwrap();
+        set("agent_server_read_anyone", true).await;
+        assert_eq!(terminal_with(&state, &bo_here, &calls, &reason, &on, quick).await.unwrap()["without_asking"], true);
+        assert_eq!(newest(&state).await.unwrap().0, asked, "no card was posted");
+
+        // Every read is kept among the agent's latest calls, newest first, never what it showed.
+        let recorded = crate::server_read::tests::recent_calls(&state, agent).await;
+        let seen: Vec<(&str, &str, Id)> = recorded.iter().map(|c| (c.tool.as_str(), c.outcome.as_str(), c.asked_by)).collect();
+        assert_eq!(
+            seen,
+            [
+                ("terminal", "read without asking", users[1].id),
+                ("terminal", "unanswered", users[1].id),
+                ("terminal", "read without asking", users[0].id),
+                ("terminal", "unanswered", users[0].id),
+            ]
+        );
+        assert_eq!(recorded[0].arguments, "Terminal 1, last 20 lines: To see the deploy's error.");
+        assert!(recorded.iter().all(|c| !c.arguments.contains("ghp_")));
 
         on.close_for_tests(id).await;
         drop(state);

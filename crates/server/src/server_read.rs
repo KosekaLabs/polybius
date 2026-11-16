@@ -21,6 +21,13 @@
 //!
 //! **Accountable:** every call is logged (the agent, the asker, the tool, its arguments, how it went and how much it
 //! answered), and the latest are kept for the settings, where admins see them under the agent.
+//!
+//! **Terminals without asking:** a second right an admin grants per agent, off until then ("Read terminals without
+//! asking"): its `terminal` tool (see `agent_tools::terminal_read`) then gives the snapshot of an admin's terminal at
+//! once, with no card, its secrets hidden as here, for the same askers (an admin, or anyone if an admin lets it), and
+//! each read is kept among the agent's latest calls. Terminals are the server's, shared by every admin (any admin opens,
+//! uses and closes each of them), so it reaches any open terminal, whichever admin opened it. Off, or for another
+//! asker, the card goes to an admin as before.
 
 mod exec;
 mod rules;
@@ -82,6 +89,10 @@ fn anyone_key(agent: Id) -> String {
     format!("agent_server_read_anyone_{agent}")
 }
 
+fn terminals_key(agent: Id) -> String {
+    format!("agent_terminals_unasked_{agent}")
+}
+
 fn calls_key(agent: Id) -> String {
     format!("agent_server_calls_{agent}")
 }
@@ -99,6 +110,42 @@ pub async fn granted(state: &AppState, agent: Id) -> bool {
 async fn for_anyone(state: &AppState, agent: Id) -> bool {
     flag(state, &anyone_key(agent)).await
 }
+
+/// Whether an admin lets the agent `agent` read the admins' terminals without asking.
+async fn reads_terminals(state: &AppState, agent: Id) -> bool {
+    flag(state, &terminals_key(agent)).await
+}
+
+/// Whether `agent` reads a terminal at once for `asker`, as things are now: an admin lets it read terminals without
+/// asking, and the asker is an admin, or an admin lets it for anyone (see `may_read`).
+pub async fn reads_terminals_for(state: &AppState, agent: &User, asker: &User) -> bool {
+    reads_terminals(state, agent.id).await && (is_admin(state, asker).await || for_anyone(state, agent.id).await)
+}
+
+/// Keeps a read of a terminal among the agent's latest calls, and logs it (never what it showed): `shown` names the
+/// terminal and the lines, `outcome` how it went.
+pub async fn record_terminal(state: &AppState, caller: &Caller, shown: &str, outcome: &str, bytes: u64) {
+    let shown = shortened(redact(shown).trim(), 300);
+    tracing::info!(
+        "{} read a terminal for {}: {shown}: {outcome}, {bytes} bytes",
+        caller.agent.username,
+        caller.asker.username
+    );
+    let call = ServerCall {
+        at: crate::db::now(),
+        asked_by: caller.asker.id,
+        tool: "terminal".to_owned(),
+        arguments: shown,
+        outcome: outcome.to_owned(),
+        bytes,
+    };
+    record(state, caller.agent.id, call).await;
+}
+
+/// What the agent is told of its `terminal` tool, when it reads terminals without asking for this request.
+pub const TOLD_TERMINALS: &str = "
+
+An admin lets you read the admins' terminals without asking: `terminal` gives you     the snapshot at once, with no card (still say why, in `reason`, which is recorded). Read one only when the request     needs it, and never pass on a secret it shows.";
 
 /// Whether `user` is an admin now (an agent never is).
 async fn is_admin(state: &AppState, user: &User) -> bool {
@@ -856,6 +903,7 @@ async fn view_of(state: &AppState, agent: Id) -> AgentServerRead {
     AgentServerRead {
         on: granted(state, agent).await,
         anyone: for_anyone(state, agent).await,
+        terminals: reads_terminals(state, agent).await,
         calls: recent(state, agent).await,
     }
 }
@@ -877,21 +925,28 @@ pub async fn edit(
     let agent = agent_for(&state, &access, id).await?;
     crate::db::set_setting(&state.db, &on_key(agent.id), form.on.then_some("1")).await?;
     crate::db::set_setting(&state.db, &anyone_key(agent.id), form.anyone.then_some("1")).await?;
+    crate::db::set_setting(&state.db, &terminals_key(agent.id), form.terminals.then_some("1")).await?;
     let now = view_of(&state, agent.id).await;
     tracing::info!(
-        "{} {} {} read the server{}",
+        "{} {} {} read the server{}, and {} read terminals without asking",
         access.me.username,
-        if now.on { "lets" } else { "no longer lets" },
+        if now.on { "lets" } else { "does not let" },
         agent.username,
-        if now.on && now.anyone { ", for anyone's requests" } else { "" }
+        if now.anyone { " (for anyone's requests)" } else { "" },
+        if now.terminals { "lets it" } else { "does not let it" },
     );
     Ok(Json(now))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::agent_tools::tests::{caller, workspace};
+
+    /// The agent's latest calls, for other modules' tests.
+    pub(crate) async fn recent_calls(state: &AppState, agent: Id) -> Vec<ServerCall> {
+        recent(state, agent).await
+    }
 
     /// A folder of the tests' own, outside the workspace.
     fn outside(name: &str) -> PathBuf {
@@ -961,9 +1016,10 @@ mod tests {
             let state = state.clone();
             async move { Access { standing: crate::access::standing(&state.db, &user).await.unwrap(), me: user } }
         };
-        let put = |access: Access, id: Id, on: bool, anyone: bool| {
-            edit(State(state.clone()), access, Path(id), Json(AgentServerRead { on, anyone, calls: Vec::new() }))
+        let put_all = |access: Access, id: Id, on: bool, anyone: bool, terminals: bool| {
+            edit(State(state.clone()), access, Path(id), Json(AgentServerRead { on, anyone, terminals, calls: Vec::new() }))
         };
+        let put = |access: Access, id: Id, on: bool, anyone: bool| put_all(access, id, on, anyone, false);
         assert!(matches!(view(State(state.clone()), access_of(bo).await, Path(agent.id)).await, Err(ApiError::Forbidden(_))));
         assert!(matches!(put(access_of(bo).await, agent.id, true, false).await, Err(ApiError::Forbidden(_))));
         assert!(matches!(put(access_of(agent).await, agent.id, true, false).await, Err(ApiError::Forbidden(_))));
@@ -975,6 +1031,17 @@ mod tests {
         assert!(now.on && now.anyone && now.calls.is_empty());
         let now = put(access_of(ada).await, agent.id, false, false).await.unwrap().0;
         assert!(!now.on && !granted(&state, agent.id).await);
+        // Reading terminals without asking: an admin's alone too, and apart from reading the server.
+        assert!(matches!(put_all(access_of(bo).await, agent.id, false, false, true).await, Err(ApiError::Forbidden(_))));
+        assert!(!reads_terminals(&state, agent.id).await);
+        let now = put_all(access_of(ada).await, agent.id, false, false, true).await.unwrap().0;
+        assert!(now.terminals && !now.on && reads_terminals(&state, agent.id).await);
+        // For an admin's requests only, unless an admin lets anyone.
+        assert!(reads_terminals_for(&state, agent, ada).await && !reads_terminals_for(&state, agent, bo).await);
+        assert!(put_all(access_of(ada).await, agent.id, false, true, true).await.unwrap().0.anyone);
+        assert!(reads_terminals_for(&state, agent, bo).await);
+        let now = put_all(access_of(ada).await, agent.id, false, true, false).await.unwrap().0;
+        assert!(!now.terminals && !reads_terminals_for(&state, agent, ada).await);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
