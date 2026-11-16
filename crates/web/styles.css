@@ -988,6 +988,15 @@
 		text-transform: uppercase;
 	}
 
+	/* How many entries a sidebar's section lists, beside its title (CHANNELS 7): the title's own size, tracking and
+	   colour (already the quietest text), at a regular weight against the title's semibold, so the number reads as
+	   an aside to the word. Its figures keep one width, so a count that changes does not shift. */
+	.section-count {
+		margin-left: 0.5em;
+		font-weight: 400;
+		font-variant-numeric: tabular-nums;
+	}
+
 	/* A section's title in the sidebar, with its + on the right. */
 	.side-heading {
 		display: flex;
