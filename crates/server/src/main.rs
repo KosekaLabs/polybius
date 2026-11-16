@@ -71,8 +71,6 @@ use crate::{db::Db, layout::Layout, live::Live};
 
 /// Where the server listens unless `POLYBIUS_ADDR` says otherwise.
 pub(crate) const DEFAULT_ADDR: &str = "127.0.0.1:3500";
-/// The web client's build (`trunk build` in `crates/web`), unless `POLYBIUS_WEB` says otherwise.
-const DEFAULT_WEB: &str = "crates/web/dist";
 
 /// What every request shares.
 #[derive(Clone)]
@@ -80,8 +78,6 @@ pub struct AppState {
     pub db: Db,
     /// Where everything the workspace keeps is on disk (see `layout`).
     pub layout: Layout,
-    /// The workspace's folder (`POLYBIUS_DATA`): its database at the top, everything else in folders beside it.
-    pub data: PathBuf,
     pub live: Live,
     /// Git, and the hosted repositories.
     pub git: std::sync::Arc<repos::Git>,
@@ -333,11 +329,6 @@ fn api() -> Router<AppState> {
         .merge(monitor::routes())
 }
 
-/// Where the web client is served from (`POLYBIUS_WEB`).
-pub(crate) fn web_folder() -> PathBuf {
-    PathBuf::from(env::var("POLYBIUS_WEB").unwrap_or_else(|_| DEFAULT_WEB.to_string()))
-}
-
 /// Held while a process uses a workspace (an exclusive lock on its lock file): never two at once, the server and a
 /// command alike.
 pub struct WorkspaceLock(#[allow(dead_code)] std::fs::File);
@@ -408,7 +399,6 @@ pub async fn open_workspace(layout: Layout) -> Result<AppState> {
     }
     let state = AppState {
         db,
-        data: layout.root().to_path_buf(),
         layout,
         git: std::sync::Arc::new(git),
         live: Live::new(),
@@ -438,7 +428,7 @@ pub async fn serve(layout: Layout) -> Result<()> {
     std::fs::create_dir_all(data).context(format!("Could not create the data folder {}.", data.display()))?;
     let _lock = lock_workspace(&layout)?;
     // (A version just installed that already failed to start is rolled back here, before it opens the workspace.)
-    deploy::recover(data);
+    deploy::recover(&layout);
     let state = open_workspace(layout.clone()).await?;
     // The invite printed at the last start is withdrawn, and a new one printed while there is no account (those made
     // with `polybius invite` stay).
@@ -449,7 +439,7 @@ pub async fn serve(layout: Layout) -> Result<()> {
         tracing::info!("No account yet. Create the first one (the workspace's admin) at {url}/?invite={}", invite.token);
     }
     let addr = address::listen_address(&state.db).await.context("Could not read the workspace's port.")?;
-    let web = web_folder();
+    let web = state.layout.web();
     agents::ensure(&state).await;
     approvals::expire_left(&state).await;
     backups::schedule(state.clone());

@@ -50,6 +50,7 @@ use crate::{
     db::{now, set_setting, setting},
     deploy::{self, Target, named, short},
     error::{ApiError, ApiResult, to_completion},
+    layout::Layout,
 };
 
 /// The source followed unless the admin chooses another: the project's public repository.
@@ -298,7 +299,7 @@ async fn deployed_from(state: &AppState) -> ApiResult<Option<Channel>> {
     {
         return Ok(Some(channel));
     }
-    if !deploy::ever_updated(&state.data) && deploy::COMMIT.is_none() {
+    if !deploy::ever_updated(&state.layout) && deploy::COMMIT.is_none() {
         return Ok(None);
     }
     let id: Option<Id> = {
@@ -376,15 +377,15 @@ fn writable(path: &Path) -> bool {
 
 /// Why updates are managed outside Polybius here, with how to get them, if they are: `POLYBIUS_UPDATES=notify`, or the
 /// folder of its binary (or of its web client) is not its user's to change, as when a package manager installed it.
-pub fn managed() -> Option<String> {
+pub fn managed(layout: &Layout) -> Option<String> {
     if std::env::var("POLYBIUS_UPDATES").is_ok_and(|v| v.trim().eq_ignore_ascii_case("notify")) {
         return Some(
             "Updates are managed outside Polybius here (POLYBIUS_UPDATES=notify): update it the way it was installed.".into(),
         );
     }
-    let exe = deploy::exe()?;
+    let exe = layout.program()?;
     let mut folders = vec![exe.parent()?.to_path_buf()];
-    let web = deploy::web();
+    let web = deploy::web(layout);
     if web.exists()
         && let Some(parent) = web.parent()
     {
@@ -567,7 +568,7 @@ async fn checked(state: &AppState, running: Option<&str>) -> Checked {
 /// commits since the running version.
 async fn list(state: &AppState, source: &str, follow: &Follow, checked: &mut Checked) {
     let Some(target) = checked.target.as_ref().map(|t| t.id.clone()) else { return };
-    let Ok(build) = deploy::usable_build_folder(&state.data) else { return };
+    let Ok(build) = deploy::usable_build_folder(&state.layout) else { return };
     let repo = build.join(".git");
     let _folder = deploy::FOLDER.lock().await;
     let has = |id: String| {
@@ -578,7 +579,7 @@ async fn list(state: &AppState, source: &str, follow: &Follow, checked: &mut Che
         }
     };
     // (Where Polybius does not install its own updates, it fetches nothing: it only says what is out.)
-    let wanted = (checked.update() || checked.running.is_none()) && managed().is_none();
+    let wanted = (checked.update() || checked.running.is_none()) && managed(&state.layout).is_none();
     if wanted && !has(target.clone()).await {
         if let Err(e) = deploy::prepare_build_folder(state, &build, None).await {
             tracing::info!("The new commits cannot be listed: {e}");
@@ -674,15 +675,15 @@ pub async fn overview(state: &AppState) -> ApiResult<Updates> {
     let follow = follows(state).await?;
     let checked = last_of(&source, &follow);
     let announce = announce_channel(state).await;
-    let managed = managed();
-    let can_roll_back = managed.is_none() && deploy::can_roll_back();
+    let managed = managed(&state.layout);
+    let can_roll_back = managed.is_none() && deploy::can_roll_back(&state.layout);
     let checked_ref = checked.as_ref();
     Ok(Updates {
         follows: follow.name(),
         running: RunningVersion {
             commit: deploy::COMMIT.map(str::to_owned),
             follows: deploy::FOLLOWED.map(str::to_owned),
-            built_at: deploy::built_at(),
+            built_at: deploy::built_at(&state.layout),
         },
         target: checked_ref.and_then(|c| c.target.clone()),
         available: checked_ref.is_some_and(Checked::update),
@@ -696,10 +697,10 @@ pub async fn overview(state: &AppState) -> ApiResult<Updates> {
         checking: checking(),
         check_problem: checked_ref.and_then(|c| c.problem.clone()),
         state: deploy::phase(),
-        notice: deploy::last_notice(&state.data),
+        notice: deploy::last_notice(&state.layout),
         announce: announce.as_ref().map(|c| c.id),
         announce_name: announce.as_ref().map(|c| c.shown_name().to_owned()),
-        previous: if can_roll_back { deploy::previous(&state.data) } else { None },
+        previous: if can_roll_back { deploy::previous(&state.layout) } else { None },
         can_roll_back,
         problem: if managed.is_some() { None } else { deploy::cannot_start(state).await },
         managed,
@@ -755,7 +756,7 @@ pub async fn choose(state: &AppState, who: Option<&User>, form: &EditUpdates) ->
 /// Starts an update to what is followed, by `who` (for `asker`, when the agent updates): asks the source for its
 /// commit now, then builds it in the background. Answers the commit. Who may update is checked before.
 pub async fn apply(state: &AppState, who: &User, asker: Option<&User>) -> ApiResult<String> {
-    if let Some(why) = managed() {
+    if let Some(why) = managed(&state.layout) {
         return Err(ApiError::BadRequest(why));
     }
     let source = source(state).await?;
@@ -880,7 +881,7 @@ pub async fn described(state: &AppState) -> ApiResult<String> {
     } else {
         format!("The admin updates, and so may {}.", granted.join(", "))
     });
-    lines.push(format!("The log: {}", deploy::log_of(&state.data).display()));
+    lines.push(format!("The log: {}", state.layout.update_log().display()));
     Ok(lines.join("\n"))
 }
 
@@ -978,7 +979,7 @@ pub async fn update_now(State(state): State<AppState>, CurrentUser(me): CurrentU
 
 /// Rolls back to the version before, by `who`, unless updates are managed outside Polybius here.
 pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>> {
-    if let Some(why) = managed() {
+    if let Some(why) = managed(&state.layout) {
         return Err(ApiError::BadRequest(why));
     }
     deploy::roll_back(state, who).await
@@ -1152,11 +1153,11 @@ mod tests {
         assert_eq!((shown.follows.as_str(), shown.target.map(|t| t.id)), ("v1", Some(three.clone())));
         assert_eq!(shown.newer, ["v2"]);
         assert!(shown.checked_at.is_some() && shown.check_problem.is_none() && !shown.checking);
-        assert_eq!(shown.running, RunningVersion { commit: None, follows: None, built_at: deploy::built_at() });
+        assert_eq!(shown.running, RunningVersion { commit: None, follows: None, built_at: deploy::built_at(&state.layout) });
         assert!(mark_for(&users[0]) && !mark_for(&users[1]));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
-        let _ = std::fs::remove_dir_all(deploy::usable_build_folder(Path::new("/nonexistent")).unwrap_or_default());
+        let _ = std::fs::remove_dir_all(deploy::usable_build_folder(&Layout::legacy("/nonexistent")).unwrap_or_default());
     }
 
     #[tokio::test]

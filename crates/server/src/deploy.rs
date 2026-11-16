@@ -30,11 +30,11 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError},
+    sync::{Arc, LazyLock, Mutex, PoisonError},
     time::Duration,
 };
 
-use axum::Json;
+use axum::{Json, extract::State};
 use polybius_protocol::{Id, UpdateNotice, UpdateState, User};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
@@ -44,6 +44,7 @@ use crate::{
     auth::CurrentUser,
     db::now,
     error::{ApiError, ApiResult},
+    layout::Layout,
 };
 
 /// How long each build (the server's, the web client's) may take.
@@ -78,8 +79,6 @@ static PHASE: LazyLock<Mutex<UpdateState>> = LazyLock::new(|| Mutex::new(UpdateS
 /// Held while git works in the build folder (an update getting its source, a check listing new commits), so two never
 /// meet there.
 pub(crate) static FOLDER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-/// The server's binary, as it was started.
-static EXE: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 /// What `polybius version` prints: the version, and the commit an update built it from, with what it followed.
 pub fn version() -> String {
@@ -91,19 +90,19 @@ pub fn version() -> String {
 }
 
 /// When this binary was built, if an update built it; else when it was put in place (its file's date), if known.
-pub fn built_at() -> Option<i64> {
+pub fn built_at(layout: &Layout) -> Option<i64> {
     if let Some(at) = BUILT_AT.and_then(|at| at.parse().ok()) {
         return Some(at);
     }
-    let modified = std::fs::metadata(exe()?).ok()?.modified().ok()?;
+    let modified = std::fs::metadata(layout.program()?).ok()?.modified().ok()?;
     let since = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
     i64::try_from(since.as_millis()).ok()
 }
 
 /// The commit of the web client the server serves, as a page compares it with its own (a reload brings that client).
 /// See `served_in`.
-pub fn running() -> String {
-    served_in(&web())
+pub fn running(layout: &Layout) -> String {
+    served_in(&web(layout))
 }
 
 /// The commit of the web client in the folder `web`: as its update stamped it; else, without a stamp, the one this
@@ -119,8 +118,8 @@ fn served_in(web: &Path) -> String {
 
 /// `GET /api/version`: the commit of the web client the server serves, for a page to tell whether a reload brings a new
 /// one.
-pub async fn current(CurrentUser(_): CurrentUser) -> Json<polybius_protocol::Version> {
-    Json(polybius_protocol::Version { commit: running() })
+pub async fn current(State(state): State<AppState>, CurrentUser(_): CurrentUser) -> Json<polybius_protocol::Version> {
+    Json(polybius_protocol::Version { commit: running(&state.layout) })
 }
 
 /// The commit named in what `polybius version` printed, if it names one.
@@ -143,7 +142,7 @@ pub(crate) fn named(followed: Option<&str>, commit: &str) -> String {
     }
 }
 
-/// What an update leaves for the server that comes after it (`update.json` in the workspace's folder).
+/// What an update leaves for the server that comes after it (`Layout::update_record`).
 #[derive(Default, Serialize, Deserialize)]
 struct Record {
     /// The commit of the version kept beside the running one (`.old`) for a rollback, if known.
@@ -196,43 +195,42 @@ struct Restart {
     notice: Option<Id>,
 }
 
-/// The record's file, and the one an earlier version kept it in (read when the new one is not there yet).
-const RECORD: &str = "update.json";
-const EARLIER_RECORD: &str = "deploy.json";
-
-fn read_record(data: &Path) -> Record {
-    let read = |name: &str| std::fs::read(data.join(name)).ok().and_then(|b| serde_json::from_slice(&b).ok());
-    read(RECORD).or_else(|| read(EARLIER_RECORD)).unwrap_or_default()
+/// The record, from its file, else from the one an earlier version kept it in (when the new one is not there yet).
+fn read_record(layout: &Layout) -> Record {
+    let read = |path: PathBuf| std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    read(layout.update_record()).or_else(|| read(layout.earlier_update_record())).unwrap_or_default()
 }
 
-fn write_record(data: &Path, record: &Record) -> std::io::Result<()> {
-    let part = data.join(".update.json.part");
+/// Writes the record (a temporary file beside it first, then renamed over it), and forgets an earlier version's.
+fn write_record(layout: &Layout, record: &Record) -> std::io::Result<()> {
+    let path = layout.update_record();
+    let mut part = OsString::from(".");
+    part.push(path.file_name().unwrap_or_default());
+    part.push(".part");
+    let part = path.with_file_name(part);
     std::fs::write(&part, serde_json::to_vec_pretty(record).map_err(std::io::Error::other)?)?;
-    std::fs::rename(&part, data.join(RECORD))?;
-    let _ = std::fs::remove_file(data.join(EARLIER_RECORD));
+    std::fs::rename(&part, &path)?;
+    let _ = std::fs::remove_file(layout.earlier_update_record());
     Ok(())
 }
 
-/// An update's log.
-pub(crate) fn log_of(data: &Path) -> PathBuf {
-    data.join("update.log")
-}
-
 /// Whether this workspace was ever updated (deployed, as it was called) by Polybius: it kept a log or a record of it.
-pub(crate) fn ever_updated(data: &Path) -> bool {
-    ["update.log", "deploy.log", RECORD, EARLIER_RECORD].iter().any(|name| data.join(name).is_file())
+pub(crate) fn ever_updated(layout: &Layout) -> bool {
+    [layout.update_log(), layout.earlier_update_log(), layout.update_record(), layout.earlier_update_record()]
+        .iter()
+        .any(|path| path.is_file())
 }
 
 /// The last thing said about an update or a rollback, if anything was.
-pub(crate) fn last_notice(data: &Path) -> Option<UpdateNotice> {
-    read_record(data).last
+pub(crate) fn last_notice(layout: &Layout) -> Option<UpdateNotice> {
+    read_record(layout).last
 }
 
 /// Keeps what was last said about an update or a rollback, for the Updates section.
-fn remember(data: &Path, text: &str) {
-    let mut record = read_record(data);
+fn remember(layout: &Layout, text: &str) {
+    let mut record = read_record(layout);
     record.last = Some(UpdateNotice { text: text.to_owned(), at: now() });
-    if let Err(e) = write_record(data, &record) {
+    if let Err(e) = write_record(layout, &record) {
         tracing::warn!("Could not keep what was said about the update: {e}");
     }
 }
@@ -349,18 +347,6 @@ fn watcher(state: &AppState, notice: Option<Notice>, doing: String) -> impl FnMu
     }
 }
 
-/// The server's binary, as it was started: once an update renames it, the system names it by its new name, so it is
-/// remembered at the start.
-pub(crate) fn exe() -> Option<PathBuf> {
-    EXE.get_or_init(|| {
-        let exe = std::env::current_exe().ok()?;
-        // (Replaced by hand while it ran, the system calls it deleted.)
-        let shown = exe.to_string_lossy().into_owned();
-        Some(shown.strip_suffix(" (deleted)").map_or(exe, PathBuf::from))
-    })
-    .clone()
-}
-
 /// `path` with `suffix` added to its name (`polybius.old`, `web.new`).
 fn beside(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.file_name().map(OsString::from).unwrap_or_default();
@@ -368,28 +354,14 @@ fn beside(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// The web client's folder (`POLYBIUS_WEB`), absolute.
-pub(crate) fn web() -> PathBuf {
-    let web = crate::web_folder();
+/// The web client's folder (`Layout::web`), absolute.
+pub(crate) fn web(layout: &Layout) -> PathBuf {
+    let web = layout.web();
     std::path::absolute(&web).unwrap_or(web)
 }
 
 fn home() -> Option<PathBuf> {
     std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from)
-}
-
-/// Where Polybius is built: a folder of their own for the tests, which never touch the server's.
-#[cfg(test)]
-fn build_folder() -> Option<PathBuf> {
-    Some(std::env::temp_dir().join(format!("polybius-build-test-{}", std::process::id())))
-}
-
-/// Where Polybius is built: `POLYBIUS_BUILD`, else `polybius-build` in the home folder.
-#[cfg(not(test))]
-fn build_folder() -> Option<PathBuf> {
-    let given = std::env::var_os("POLYBIUS_BUILD").filter(|b| !b.is_empty()).map(PathBuf::from);
-    let folder = given.or_else(|| home().map(|h| h.join("polybius-build")))?;
-    std::path::absolute(folder).ok()
 }
 
 /// The `PATH` builds run with: the toolchain's usual places first (a service's `PATH` lacks them), then the server's.
@@ -416,11 +388,11 @@ fn built_binary(build: &Path) -> PathBuf {
     target.join("release").join("polybius")
 }
 
-/// The build folder, if Polybius may build there: outside the workspace's folder, and either made by Polybius (marked
-/// so) or empty (a build cleans its folder). Else why not.
-pub(crate) fn usable_build_folder(data: &Path) -> Result<PathBuf, String> {
-    let build = build_folder().ok_or("There is no folder to build in: set POLYBIUS_BUILD.")?;
-    if build.starts_with(data) || data.starts_with(&build) {
+/// The build folder (`Layout::build`), if Polybius may build there: outside the workspace's folder, and either made by
+/// Polybius (marked so) or empty (a build cleans its folder). Else why not.
+pub(crate) fn usable_build_folder(layout: &Layout) -> Result<PathBuf, String> {
+    let build = layout.build().ok_or("There is no folder to build in: set POLYBIUS_BUILD.")?;
+    if layout.overlaps(&build) {
         return Err("The build folder (POLYBIUS_BUILD) must be outside the workspace's folder.".into());
     }
     let ours = build.join(".git").join(MARK).is_file();
@@ -486,10 +458,10 @@ struct Ready {
 async fn ready(state: &AppState, target: Target) -> ApiResult<Ready> {
     let missing = |text: String| ApiError::BadRequest(text);
     state.git.available()?;
-    if exe().is_none() {
+    if state.layout.program().is_none() {
         return Err(missing("The server cannot tell where its own binary is.".into()));
     }
-    let build = usable_build_folder(&state.data).map_err(missing)?;
+    let build = usable_build_folder(&state.layout).map_err(missing)?;
     let path = build_path();
     for program in ["cargo", "trunk"] {
         if !std::env::split_paths(&path).any(|dir| dir.join(program).is_file()) {
@@ -520,7 +492,7 @@ struct Notice {
 /// Posts the notice of an update or a rollback, as `by`, where updates are announced (if anywhere), and keeps it for
 /// the Updates section. A record among the messages, as a push is: neither the agent nor notifications answer it.
 async fn announce(state: &AppState, by: Id, body: &str) -> Option<Notice> {
-    remember(&state.data, body);
+    remember(&state.layout, body);
     let channel = crate::updates::announce_channel(state).await?;
     match crate::chat::insert_record(&state.db, channel.id, by, body, None).await {
         Ok(id) => {
@@ -539,7 +511,7 @@ async fn announce(state: &AppState, by: Id, body: &str) -> Option<Notice> {
 /// Changes the notice of an update or a rollback in place (if one was posted), and keeps what it says for the Updates
 /// section.
 async fn tell(state: &AppState, notice: Option<Notice>, body: &str) {
-    remember(&state.data, body);
+    remember(&state.layout, body);
     let Some(Notice { message }) = notice else { return };
     let body: String = body.chars().take(crate::chat::MAX_BODY).collect();
     let changed = state.db.conn().await.execute("UPDATE messages SET body = ?1 WHERE id = ?2", (body.as_str(), message)).await;
@@ -590,7 +562,7 @@ pub async fn start(state: &AppState, who: &User, asker: Option<&User>, target: T
         let _running = running;
         // (An update that works never comes back here: the server restarts into its new version.)
         if let Err(problem) = run(&state, &who, asker, ready, started_at, notice, doing).await {
-            let log = log_of(&state.data);
+            let log = state.layout.update_log();
             note(&log, &format!("The update failed: {problem}."));
             tracing::warn!("The update to {version} failed: {problem}");
             set_phase(UpdateState::Failed {
@@ -616,7 +588,7 @@ async fn run(
     notice: Option<Notice>,
     doing: String,
 ) -> Result<(), String> {
-    let log = log_of(&state.data);
+    let log = state.layout.update_log();
     let target = &ready.target;
     let commit = target.commit.as_str();
     std::fs::write(
@@ -651,10 +623,10 @@ async fn run(
     let backed_up = back_up(state).await?;
     note(&log, &backed_up);
     step(commit, "Getting it ready to install", started_at);
-    let before = read_record(&state.data);
-    let exe = exe().ok_or("the server's binary is not known")?;
-    let stamp = commit.to_owned();
-    let staged = tokio::task::spawn_blocking(move || stage(&binary, &site, &exe, &web(), &stamp))
+    let before = read_record(&state.layout);
+    let exe = state.layout.program().ok_or("the server's binary is not known")?;
+    let (stamp, web) = (commit.to_owned(), web(&state.layout));
+    let staged = tokio::task::spawn_blocking(move || stage(&binary, &site, &exe, &web, &stamp))
         .await
         .map_err(|_| "the install stopped".to_owned())?
         .map_err(|e| format!("it could not be installed ({e})"))?;
@@ -671,7 +643,7 @@ async fn run(
             asked_by: asker,
             notice: notice.map(|n| n.message),
         }),
-        last: read_record(&state.data).last,
+        last: read_record(&state.layout).last,
     };
     note(&log, "Ready to install: it goes in place at the restart, once the agent is done.");
     step(commit, "Restarting", started_at);
@@ -679,7 +651,7 @@ async fn run(
     // The binary and the web client go in place together, at the restart (what the restart is for written then too).
     let swap = || {
         let done = staged.swap_in().map_err(|e| format!("it could not be installed ({e})"))?;
-        if let Err(e) = write_record(&state.data, &record) {
+        if let Err(e) = write_record(&state.layout, &record) {
             done.undo();
             return Err(format!("what the restart is for could not be written ({e})"));
         }
@@ -691,7 +663,7 @@ async fn run(
     // Still here: the new version could not be put in place or started, and the one that runs stays.
     let Some(installed) = installed else { return Err(problem) };
     installed.undo();
-    let _ = write_record(&state.data, &Record { last: read_record(&state.data).last, ..before });
+    let _ = write_record(&state.layout, &Record { last: read_record(&state.layout).last, ..before });
     Err(format!("the server could not restart into it ({problem})"))
 }
 
@@ -825,7 +797,7 @@ async fn back_up(state: &AppState) -> Result<String, String> {
             Err(e) => tracing::warn!("The update's backup could not be made ({e}): the database is copied instead."),
         }
     }
-    let copies = state.data.join("backups");
+    let copies = state.layout.database_copies();
     let target = copies.join(crate::backups::stamp(now()));
     std::fs::create_dir_all(&target).map_err(|e| format!("the database could not be copied ({e})"))?;
     {
@@ -837,8 +809,12 @@ async fn back_up(state: &AppState) -> Result<String, String> {
         // Held while it is copied, so the copy is one moment of it.
         let conn = state.db.conn().await;
         let _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)", ()).await;
-        for name in ["polybius.db", "polybius.db-wal", "polybius.db-shm"] {
-            let from = state.data.join(name);
+        let files = [
+            (state.layout.database(), "polybius.db"),
+            (state.layout.database_log(), "polybius.db-wal"),
+            (state.layout.database_index(), "polybius.db-shm"),
+        ];
+        for (from, name) in files {
             if from.is_file() {
                 tokio::fs::copy(&from, target.join(name))
                     .await
@@ -993,7 +969,7 @@ async fn restart(
     swap: impl FnOnce() -> Result<(), String>,
 ) -> String {
     let wait = agent_wait(what);
-    restart_with(state, &wait, watcher(state, notice, doing), swap, replace_process).await
+    restart_with(state, &wait, watcher(state, notice, doing), swap, || replace_process(&state.layout)).await
 }
 
 /// `restart`, waiting for the agent as `wait` says (`told` hears how it goes), putting the new version in place with
@@ -1036,20 +1012,20 @@ async fn restart_with(
 
 /// Replaces this process with the server's binary (as it is now), run with the same arguments and environment.
 /// Answers only if it could not.
-fn replace_process() -> std::io::Error {
+fn replace_process(layout: &Layout) -> std::io::Error {
     use std::os::unix::process::CommandExt;
-    let Some(exe) = exe() else { return std::io::Error::other("the server's binary is not known") };
+    let Some(exe) = layout.program() else { return std::io::Error::other("the server's binary is not known") };
     std::process::Command::new(exe).args(std::env::args_os().skip(1)).exec()
 }
 
 /// Whether there is a version kept beside the running one, to roll back to.
-pub(crate) fn can_roll_back() -> bool {
-    exe().is_some_and(|exe| beside(&exe, ".old").is_file())
+pub(crate) fn can_roll_back(layout: &Layout) -> bool {
+    layout.program().is_some_and(|exe| beside(&exe, ".old").is_file())
 }
 
 /// The commit a rollback would put back, if known.
-pub(crate) fn previous(data: &Path) -> Option<String> {
-    read_record(data).previous.filter(|_| can_roll_back())
+pub(crate) fn previous(layout: &Layout) -> Option<String> {
+    read_record(layout).previous.filter(|_| can_roll_back(layout))
 }
 
 /// Rolls back to the version kept beside the running one, asked by `who`: tries it, and restarts into it (in the
@@ -1058,13 +1034,14 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>
     let Ok(running) = RUNNING.clone().try_lock_owned() else {
         return Err(ApiError::Conflict("An update is under way: roll back once it is done.".into()));
     };
-    let exe = exe().ok_or_else(|| ApiError::BadRequest("The server cannot tell where its own binary is.".into()))?;
+    let exe =
+        state.layout.program().ok_or_else(|| ApiError::BadRequest("The server cannot tell where its own binary is.".into()))?;
     let old = beside(&exe, ".old");
     if !old.is_file() {
         return Err(ApiError::BadRequest("There is no earlier version to put back.".into()));
     }
     let printed = try_binary(&old).await.map_err(|e| ApiError::BadRequest(format!("The earlier version cannot run: {e}.")))?;
-    let before = read_record(&state.data);
+    let before = read_record(&state.layout);
     let back = commit_in(&printed).or_else(|| before.previous.clone());
     let doing = match &back {
         Some(commit) => format!("Rolling back to {}", short(commit)),
@@ -1077,7 +1054,7 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>
     let (state, who, commit) = (state.clone(), who.clone(), back.clone());
     tokio::spawn(async move {
         let _running = running;
-        let web = web();
+        let web = web(&state.layout);
         let restart_for = Record {
             previous: COMMIT.map(str::to_owned),
             restart: Some(Restart {
@@ -1091,7 +1068,7 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>
                 asked_by: None,
                 notice: notice.map(|n| n.message),
             }),
-            last: read_record(&state.data).last,
+            last: read_record(&state.layout).last,
         };
         // (Whether the web client was exchanged too: a version installed by hand may have none kept.)
         let mut swapped: Option<bool> = None;
@@ -1100,7 +1077,7 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>
             exchange(&exe).map_err(|e| format!("the earlier version could not be put back ({e})"))?;
             let with_web = std::fs::symlink_metadata(beside(&web, ".old")).is_ok();
             let put_back = if with_web { exchange(&web) } else { Ok(()) };
-            if let Err(e) = put_back.and_then(|()| write_record(&state.data, &restart_for)) {
+            if let Err(e) = put_back.and_then(|()| write_record(&state.layout, &restart_for)) {
                 if with_web {
                     let _ = exchange(&web);
                 }
@@ -1122,7 +1099,7 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>
                     let _ = exchange(&web);
                     freshen(&web);
                 }
-                let _ = write_record(&state.data, &Record { last: read_record(&state.data).last, ..before });
+                let _ = write_record(&state.layout, &Record { last: read_record(&state.layout).last, ..before });
                 format!("the server could not restart into it ({problem})")
             }
             None => problem,
@@ -1137,14 +1114,14 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>
 /// Called as the server starts, before it opens the workspace: remembers where its binary is, and counts the starts of
 /// a version an update just installed. When that version started once already without serving (it failed, and systemd
 /// started it again), the version before is put back and the server restarts into it.
-pub fn recover(data: &Path) {
-    let Some(exe) = exe() else { return };
-    let mut record = read_record(data);
+pub fn recover(layout: &Layout) {
+    let Some(exe) = layout.program() else { return };
+    let mut record = read_record(layout);
     let Some(restart) = record.restart.as_mut() else { return };
     restart.starts += 1;
     let failed = restart.why == Why::Update && restart.starts > 1 && beside(&exe, ".old").is_file();
     if !failed {
-        let _ = write_record(data, &record);
+        let _ = write_record(layout, &record);
         return;
     }
     tracing::error!("The version just installed did not start: putting the one before back.");
@@ -1152,7 +1129,7 @@ pub fn recover(data: &Path) {
         tracing::error!("The version before could not be put back: {e}");
         return;
     }
-    let web = web();
+    let web = web(layout);
     if std::fs::symlink_metadata(beside(&web, ".old")).is_ok() {
         match exchange(&web) {
             Ok(()) => freshen(&web),
@@ -1174,8 +1151,8 @@ pub fn recover(data: &Path) {
         }),
         last: record.last.clone(),
     };
-    let _ = write_record(data, &recovered);
-    let error = replace_process();
+    let _ = write_record(layout, &recovered);
+    let error = replace_process(layout);
     tracing::error!("Could not restart into the version before: {error}");
 }
 
@@ -1205,9 +1182,9 @@ fn outcome(restart: &Restart) -> String {
 /// Called once the server serves: says what the restart brought, if an update or a rollback asked for it, changing its
 /// notice in place (or, for an update an earlier version started, in a message of its own where it told it began).
 pub fn started(state: &AppState) {
-    let mut record = read_record(&state.data);
+    let mut record = read_record(&state.layout);
     let Some(restart) = record.restart.take() else { return };
-    if let Err(e) = write_record(&state.data, &record) {
+    if let Err(e) = write_record(&state.layout, &record) {
         tracing::warn!("Could not note that the restart is done: {e}");
     }
     let body = outcome(&restart);
@@ -1223,10 +1200,10 @@ pub fn started(state: &AppState) {
         match (restart.notice, restart.channel) {
             (Some(message), _) => tell(&state, Some(Notice { message }), &body).await,
             (None, Some(channel)) => {
-                remember(&state.data, &body);
+                remember(&state.layout, &body);
                 say(&state, channel, restart.by, &body).await;
             }
-            (None, None) => remember(&state.data, &body),
+            (None, None) => remember(&state.layout, &body),
         }
     });
 }
@@ -1271,11 +1248,11 @@ pub(crate) mod tests {
     async fn the_server_says_which_version_it_runs() {
         let (state, data, users) = people("version").await;
         // From its own endpoint, and with the workspace a page reads each time its live connection opens.
-        let Json(version) = current(as_now(&state, &users[1]).await).await;
+        let Json(version) = current(axum::extract::State(state.clone()), as_now(&state, &users[1]).await).await;
         assert_eq!(serde_json::to_value(&version).unwrap(), serde_json::json!({ "commit": "dev" }));
         let Json(workspace) =
             crate::chat::workspace(axum::extract::State(state.clone()), as_now(&state, &users[1]).await).await.unwrap();
-        assert_eq!(workspace.version, running());
+        assert_eq!(workspace.version, running(&state.layout));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -1307,7 +1284,7 @@ pub(crate) mod tests {
         assert_eq!(commit_in("polybius 0.0.0 (commit nonsense)"), None);
         assert!(version().starts_with("polybius "));
         // (A test is not built by a deploy.)
-        assert_eq!(running(), "dev");
+        assert_eq!(running(&Layout::legacy("data")), "dev");
         assert_eq!(short(id), "0123456");
         assert_eq!(named(Some("v1"), id), "v1 · 0123456");
         assert_eq!(named(None, id), "0123456");
@@ -1505,7 +1482,7 @@ pub(crate) mod tests {
         };
         // Announced nowhere (the default): nothing is posted, but the Updates section knows.
         assert!(announce(&state, ada, "Rolling back to the version before…").await.is_none());
-        assert_eq!(last_notice(&data).unwrap().text, "Rolling back to the version before…");
+        assert_eq!(last_notice(&state.layout).unwrap().text, "Rolling back to the version before…");
         assert!(said().await.is_empty());
         // Announced in #news: one notice, which says once that the update waits for the agent.
         crate::db::set_setting(&state.db, "update_announce", Some(&channel.to_string())).await.unwrap();
@@ -1533,21 +1510,21 @@ pub(crate) mod tests {
             notice,
         };
         let record = Record { restart: Some(restart(notice.map(|n| n.message), None, Some("v1"))), ..Record::default() };
-        write_record(&data, &record).unwrap();
+        write_record(&state.layout, &record).unwrap();
         started(&state);
         until(vec!["Updated to v1 · 0123456"]).await;
-        assert_eq!(last_notice(&data).unwrap().text, "Updated to v1 · 0123456");
-        assert!(read_record(&data).restart.is_none());
+        assert_eq!(last_notice(&state.layout).unwrap().text, "Updated to v1 · 0123456");
+        assert!(read_record(&state.layout).restart.is_none());
         // An update an earlier version started told its channel, without a notice to change: a message of its own.
         let earlier = format!(
             r#"{{"previous": null, "restart": {{"why": "deploy", "commit": "{id}", "channel": {channel}, "by": {ada}, "starts": 0}}}}"#
         );
-        std::fs::write(data.join(EARLIER_RECORD), earlier).unwrap();
-        let _ = std::fs::remove_file(data.join(RECORD));
-        assert!(read_record(&data).restart.is_some_and(|r| r.why == Why::Update && r.channel == Some(channel)));
+        std::fs::write(state.layout.earlier_update_record(), earlier).unwrap();
+        let _ = std::fs::remove_file(state.layout.update_record());
+        assert!(read_record(&state.layout).restart.is_some_and(|r| r.why == Why::Update && r.channel == Some(channel)));
         started(&state);
         until(vec!["Updated to v1 · 0123456", "Updated to 0123456"]).await;
-        assert!(!data.join(EARLIER_RECORD).exists());
+        assert!(!state.layout.earlier_update_record().exists());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -1569,18 +1546,18 @@ pub(crate) mod tests {
             asked_by: None,
             notice: None,
         };
-        write_record(&data, &Record { previous: Some(gone.to_owned()), restart: Some(restart), last: None }).unwrap();
+        write_record(&state.layout, &Record { previous: Some(gone.to_owned()), restart: Some(restart), last: None }).unwrap();
         // (No version is kept beside a test's binary: nothing to roll back to, said without a look at any history.)
-        assert_eq!(previous(&data), None);
+        assert_eq!(previous(&state.layout), None);
         started(&state);
         for _ in 0..100 {
-            if last_notice(&data).is_some() {
+            if last_notice(&state.layout).is_some() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_eq!(last_notice(&data).map(|n| n.text).as_deref(), Some("Rolled back to 89abcde"));
-        assert_eq!(read_record(&data).previous.as_deref(), Some(gone));
+        assert_eq!(last_notice(&state.layout).map(|n| n.text).as_deref(), Some("Rolled back to 89abcde"));
+        assert_eq!(read_record(&state.layout).previous.as_deref(), Some(gone));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

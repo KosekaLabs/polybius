@@ -3,8 +3,9 @@
 //! its web client). Nothing else in the server joins a name onto a folder of its own to find one of these: it asks the
 //! layout, so a new layout changes them all in one place.
 //!
-//! Every version so far keeps a workspace in one data folder (`Layout::Legacy`, see `README.md`): its database at the
-//! top, everything else in folders beside it, the program and its web client wherever they were installed.
+//! Every version so far keeps a workspace in one data folder (`Layout::Legacy`, `POLYBIUS_DATA` in `README.md`): its
+//! database at the top, everything else in folders beside it, the program and its web client wherever they were
+//! installed.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -75,53 +76,72 @@ impl Layout {
 
     /// The lock a process holds while it uses the workspace (see `lock_workspace`).
     pub fn lock(&self) -> PathBuf {
-        self.at(".lock")
+        match self {
+            Self::Legacy { data } => data.join(".lock"),
+        }
     }
 
     /// The file that keeps the data folder out of git, should it lie in a checkout.
     pub fn ignore_file(&self) -> PathBuf {
-        self.at(".gitignore")
+        match self {
+            Self::Legacy { data } => data.join(".gitignore"),
+        }
     }
 
     /// The workspace's database.
     pub fn database(&self) -> PathBuf {
-        self.at("polybius.db")
+        match self {
+            Self::Legacy { data } => data.join("polybius.db"),
+        }
     }
 
     /// The database's write-ahead log.
     pub fn database_log(&self) -> PathBuf {
-        self.at("polybius.db-wal")
+        match self {
+            Self::Legacy { data } => data.join("polybius.db-wal"),
+        }
     }
 
     /// The database's shared memory index.
     pub fn database_index(&self) -> PathBuf {
-        self.at("polybius.db-shm")
+        match self {
+            Self::Legacy { data } => data.join("polybius.db-shm"),
+        }
     }
 
     /// Where attachments are kept, each named by its id.
     pub fn files(&self) -> PathBuf {
-        self.at("files")
+        match self {
+            Self::Legacy { data } => data.join("files"),
+        }
     }
 
     /// Where pictures are kept: each person's by their id, each channel's (`channel-{id}`), the workspace's icon.
     pub fn avatars(&self) -> PathBuf {
-        self.at("avatars")
+        match self {
+            Self::Legacy { data } => data.join("avatars"),
+        }
     }
 
     /// Where the conversations' project folders from before every channel was a repository are kept, each named by its
     /// channel's id (brought into their repositories at the start, then set aside in `.migrated/`).
     pub fn folders(&self) -> PathBuf {
-        self.at("folders")
+        match self {
+            Self::Legacy { data } => data.join("folders"),
+        }
     }
 
     /// The folder of the hosted repositories.
     pub fn repositories(&self) -> PathBuf {
-        self.at("repositories")
+        match self {
+            Self::Legacy { data } => data.join("repositories"),
+        }
     }
 
     /// Where the channel `id` (its slug `slug`) has its hosted repository.
     pub fn repository(&self, id: Id, slug: &str) -> PathBuf {
         match self {
+            // (Named by the channel's id alone: its slug names nothing here.)
             Self::Legacy { .. } => {
                 let _ = slug;
                 self.repositories().join(format!("{id}.git"))
@@ -131,26 +151,35 @@ impl Layout {
 
     /// The hosted repositories there are on disk, each with its channel's id.
     pub fn repositories_on_disk(&self) -> Vec<(Id, PathBuf)> {
-        let entries = std::fs::read_dir(self.repositories()).into_iter().flatten().flatten();
-        let mut found: Vec<(Id, PathBuf)> = entries
-            .filter_map(|entry| {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let id = name.strip_suffix(".git")?.parse::<Id>().ok()?;
-                Some((id, entry.path()))
-            })
-            .collect();
-        found.sort();
-        found
+        match self {
+            // (Each named `{channel id}.git` in their folder.)
+            Self::Legacy { .. } => {
+                let entries = std::fs::read_dir(self.repositories()).into_iter().flatten().flatten();
+                let mut found: Vec<(Id, PathBuf)> = entries
+                    .filter_map(|entry| {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        let id = name.strip_suffix(".git")?.parse::<Id>().ok()?;
+                        Some((id, entry.path()))
+                    })
+                    .collect();
+                found.sort();
+                found
+            }
+        }
     }
 
     /// Where repositories that are no longer a channel's are set aside, for an admin of the server to find.
     pub fn removed(&self) -> PathBuf {
-        self.repositories().join(".removed")
+        match self {
+            Self::Legacy { data } => data.join("repositories").join(".removed"),
+        }
     }
 
     /// The folder of the channels' own directories.
     pub fn channels(&self) -> PathBuf {
-        self.at(crate::channel_data::CHANNELS)
+        match self {
+            Self::Legacy { data } => data.join(crate::channel_data::CHANNELS),
+        }
     }
 
     /// A channel's own directory, meant to hold everything about it outside the database (none for a direct
@@ -168,64 +197,88 @@ impl Layout {
 
     /// The workspace's instructions for agents.
     pub fn instructions(&self) -> PathBuf {
-        self.at(crate::work::INSTRUCTIONS)
+        match self {
+            Self::Legacy { data } => data.join(crate::work::INSTRUCTIONS),
+        }
     }
 
     /// Where the versions of the instructions an approved proposal replaced are kept.
     pub fn instructions_history(&self) -> PathBuf {
-        self.at("instructions-history")
+        match self {
+            Self::Legacy { data } => data.join("instructions-history"),
+        }
     }
 
     /// The key that signs notifications to people's devices.
     pub fn push_key(&self) -> PathBuf {
-        self.at("push.key")
+        match self {
+            Self::Legacy { data } => data.join("push.key"),
+        }
     }
 
     /// The server's environment file, which its service reads (kept in the backups).
     pub fn environment(&self) -> PathBuf {
-        self.at("env")
+        match self {
+            Self::Legacy { data } => data.join("env"),
+        }
     }
 
     /// The command line's socket, while the server runs.
     pub fn command_socket(&self) -> PathBuf {
-        self.at("polybius.sock")
+        match self {
+            Self::Legacy { data } => data.join("polybius.sock"),
+        }
     }
 
     /// What an update leaves for the server that comes after it.
     pub fn update_record(&self) -> PathBuf {
-        self.at("update.json")
+        match self {
+            Self::Legacy { data } => data.join("update.json"),
+        }
     }
 
     /// Where an earlier version kept the update's record (read when the new one is not there yet).
     pub fn earlier_update_record(&self) -> PathBuf {
-        self.at("deploy.json")
+        match self {
+            Self::Legacy { data } => data.join("deploy.json"),
+        }
     }
 
     /// The last update's log.
     pub fn update_log(&self) -> PathBuf {
-        self.at("update.log")
+        match self {
+            Self::Legacy { data } => data.join("update.log"),
+        }
     }
 
     /// Where an earlier version kept the update's log.
     pub fn earlier_update_log(&self) -> PathBuf {
-        self.at("deploy.log")
+        match self {
+            Self::Legacy { data } => data.join("deploy.log"),
+        }
     }
 
     /// Where an update copies the database before it installs, when backups go nowhere.
     pub fn database_copies(&self) -> PathBuf {
-        self.at("backups")
+        match self {
+            Self::Legacy { data } => data.join("backups"),
+        }
     }
 
     // The agent.
 
     /// The agent's folder, written to in its containers: its home, its copies, its proposals, its shared inbox.
     pub fn agent(&self) -> PathBuf {
-        self.at("agent")
+        match self {
+            Self::Legacy { data } => data.join("agent"),
+        }
     }
 
     /// The agent's home, where it keeps what is its own (its memory, its tools).
     pub fn agent_home(&self) -> PathBuf {
-        self.agent().join("home")
+        match self {
+            Self::Legacy { data } => data.join("agent").join("home"),
+        }
     }
 
     /// Where Claude Code keeps the agent's sign-in, settings and memory: in its home, unless
@@ -239,7 +292,9 @@ impl Layout {
 
     /// Where the agent writes what it proposes (the workspace's instructions).
     pub fn proposals(&self) -> PathBuf {
-        self.agent().join("proposals")
+        match self {
+            Self::Legacy { data } => data.join("agent").join("proposals"),
+        }
     }
 
     /// Where the agent writes its proposal for the workspace's instructions.
@@ -249,17 +304,23 @@ impl Layout {
 
     /// The agent's shared inbox, made anew for each piece of work (see `inbox`).
     pub fn agent_inbox(&self) -> PathBuf {
-        self.agent().join("inbox")
+        match self {
+            Self::Legacy { data } => data.join("agent").join("inbox"),
+        }
     }
 
     /// Where the commits of a copy leave its container, as the bundle numbered `n`.
     pub fn outgoing(&self, n: u64) -> PathBuf {
-        self.agent().join(format!("outgoing-{n}.bundle"))
+        match self {
+            Self::Legacy { data } => data.join("agent").join(format!("outgoing-{n}.bundle")),
+        }
     }
 
     /// The agent's shared copies of the channels' repositories, each named after its repository (see `work`).
     pub fn copies(&self) -> PathBuf {
-        self.agent().join("work")
+        match self {
+            Self::Legacy { data } => data.join("agent").join("work"),
+        }
     }
 
     /// The shared copy named `name`.
@@ -274,7 +335,9 @@ impl Layout {
 
     /// The resident sessions' own copies, outside the agent's folder, so a container sees only those bound into it.
     pub fn session_copies(&self) -> PathBuf {
-        self.at("agent-sessions-work")
+        match self {
+            Self::Legacy { data } => data.join("agent-sessions-work"),
+        }
     }
 
     /// A resident session's own copies, for its place.
@@ -284,12 +347,16 @@ impl Layout {
 
     /// Where a resident session's own copies are set aside as they were, when what they held could not be kept.
     pub fn session_copies_aside(&self) -> PathBuf {
-        self.session_copies().join("aside")
+        match self {
+            Self::Legacy { data } => data.join("agent-sessions-work").join("aside"),
+        }
     }
 
     /// The build caches the resident sessions share, one per copy, outside the agent's folder.
     pub fn targets(&self) -> PathBuf {
-        self.at("agent-targets")
+        match self {
+            Self::Legacy { data } => data.join("agent-targets"),
+        }
     }
 
     /// The build cache the resident sessions share for the copy named `name`.
@@ -299,7 +366,9 @@ impl Layout {
 
     /// The places' own Claude Code sessions, outside the agent's folder.
     pub fn sessions(&self) -> PathBuf {
-        self.at("agent-sessions")
+        match self {
+            Self::Legacy { data } => data.join("agent-sessions"),
+        }
     }
 
     /// A place's own Claude Code sessions.
@@ -309,7 +378,9 @@ impl Layout {
 
     /// The places' own inboxes, outside the agent's folder.
     pub fn session_inboxes(&self) -> PathBuf {
-        self.at("agent-inbox")
+        match self {
+            Self::Legacy { data } => data.join("agent-inbox"),
+        }
     }
 
     /// A place's own inbox, given read only to the work there.
@@ -319,22 +390,30 @@ impl Layout {
 
     /// The server's settings for Claude Code, outside the agent's reach (read only in its containers).
     pub fn claude_settings(&self) -> PathBuf {
-        self.at(".agent-settings.json")
+        match self {
+            Self::Legacy { data } => data.join(".agent-settings.json"),
+        }
     }
 
     /// The build slot's programs, outside the agent's folder (read only in the containers).
     pub fn build_slot(&self) -> PathBuf {
-        self.at("agent-tools")
+        match self {
+            Self::Legacy { data } => data.join("agent-tools"),
+        }
     }
 
     /// The build slot's lock, outside the agent's folder (read only in the containers: a lock needs no more).
     pub fn build_lock(&self) -> PathBuf {
-        self.at("agent-locks").join("build.lock")
+        match self {
+            Self::Legacy { data } => data.join("agent-locks").join("build.lock"),
+        }
     }
 
     /// The server's private folder of the sockets each piece of work asks it through (approvals, workspace tools).
     pub fn request_sockets(&self) -> PathBuf {
-        self.at(".agent-requests")
+        match self {
+            Self::Legacy { data } => data.join(".agent-requests"),
+        }
     }
 
     // The program.
@@ -366,13 +445,6 @@ impl Layout {
     pub fn build(&self) -> Option<PathBuf> {
         match self {
             Self::Legacy { .. } => build_folder(),
-        }
-    }
-
-    /// `name` in the data folder.
-    fn at(&self, name: &str) -> PathBuf {
-        match self {
-            Self::Legacy { data } => data.join(name),
         }
     }
 }

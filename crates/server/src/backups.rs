@@ -424,7 +424,7 @@ async fn check_folder(state: &AppState, raw: &str) -> ApiResult<PathBuf> {
         return Err(ApiError::BadRequest("Backups go outside the workspace's own folder.".into()));
     }
     // (Nor where the web client is served from: a backup holds the workspace's secrets.)
-    let web = std::fs::canonicalize(crate::web_folder()).unwrap_or_else(|_| crate::web_folder());
+    let web = std::fs::canonicalize(state.layout.web()).unwrap_or_else(|_| state.layout.web());
     if resolved.starts_with(&web) || web.starts_with(&resolved) {
         return Err(ApiError::BadRequest("Backups cannot go where the web client is served from.".into()));
     }
