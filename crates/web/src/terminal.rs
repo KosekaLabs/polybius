@@ -9,10 +9,12 @@
 //! theme or the mode changes) and the code font.
 //!
 //! Also the buttons of code blocks (markdown.rs draws them): Copy, for everyone; Run, for the admin with a terminal,
-//! which types the block into the terminal in front (a new one if none is open), opens the Server view on it and puts
-//! the keyboard there (for a password); and its chevron, to choose the terminal. A Run waits for its terminal to be
-//! drawn and connected, and the server for its shell to be ready at its prompt; if something is typed there and not
-//! run, or a program runs in it, the server runs the block in a new terminal instead, which comes in front.
+//! which asks the server, then and there, which terminals are ready for a command (open, at their shell's prompt,
+//! nothing typed there but spaces, no program running in front), and offers them in a small menu of glass, with a new
+//! one; with none ready, it runs in a new terminal at once. It types the block into the terminal chosen, opens the
+//! Server view on it and puts the keyboard there (for a password). A Run waits for its terminal to be drawn and
+//! connected, and the server for its shell to be ready at its prompt; if meanwhile something was typed there and not
+//! run, or a program started in it, the server runs the block in a new terminal instead, which comes in front.
 
 use std::{cell::RefCell, collections::HashMap};
 
@@ -24,6 +26,7 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::{
     api,
+    menu::Choice,
     server::Part,
     store::{Screen, Store},
     ui::icon,
@@ -88,23 +91,54 @@ struct Tab {
 }
 
 /// Where a Run goes.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
-    /// The terminal in front (or the first one open, or a new one).
-    Front,
     In(Id),
     New,
 }
 
-/// A code block's menu of terminals: where it opens, and what it runs.
+/// A code block's menu of terminals: the Run button it opens from, the terminals ready for a command (as the server
+/// said when it opened), the one lit first, and what it runs.
 #[derive(Clone)]
 struct Menu {
-    right: f64,
-    /// From the top of the window; the menu opens upwards from there if `up`.
-    y: f64,
-    up: bool,
+    button: web_sys::Element,
+    ready: Vec<TerminalSession>,
+    lit: usize,
     command: String,
     block: web_sys::Element,
+}
+
+/// What a code block's Run offers, from the terminals open (as the server lists them, in the order they opened): those
+/// ready for a command, the one in front lit first (else the first). None ready, there is no menu to show: the block
+/// runs in a new terminal at once.
+fn run_offers(open: &[TerminalSession], front: Option<Id>) -> Option<(Vec<TerminalSession>, usize)> {
+    let ready: Vec<TerminalSession> = open.iter().filter(|t| t.ready).cloned().collect();
+    if ready.is_empty() {
+        return None;
+    }
+    let lit = ready.iter().position(|t| Some(t.id) == front).unwrap_or(0);
+    Some((ready, lit))
+}
+
+/// A shell's folder as the menu shows it, quietly: whole if it is short, else its last two folders after an ellipsis
+/// (or its last one, or the end of that one if even it is long).
+fn short_folder(folder: &str) -> String {
+    const LONGEST: usize = 28;
+    let length = |text: &str| text.chars().count();
+    if length(folder) <= LONGEST {
+        return folder.to_owned();
+    }
+    let parts: Vec<&str> = folder.split('/').filter(|p| !p.is_empty()).collect();
+    let two = parts[parts.len().saturating_sub(2)..].join("/");
+    let last = parts.last().copied().unwrap_or_default();
+    if length(&two) < LONGEST - 1 {
+        format!("…/{two}")
+    } else if length(last) < LONGEST - 1 {
+        format!("…/{last}")
+    } else {
+        let end: String = last.chars().skip(length(last) - (LONGEST - 1)).collect();
+        format!("…{end}")
+    }
 }
 
 /// A terminal drawn in the page, and its live connection.
@@ -413,6 +447,13 @@ impl Terminals {
     /// Brings the list in line with the server's: the terminals opened elsewhere come in; those gone are ended, or left
     /// out if they were never drawn here (closed on another device before this one showed them).
     async fn refresh(self) {
+        self.fetch().await;
+    }
+
+    /// Brings the list in line with the server's (see `refresh`), and answers it as the server gave it: each terminal
+    /// open, whether it is ready for a command now, and where its shell is. None if the server could not be asked (the
+    /// page says why).
+    async fn fetch(self) -> Option<Vec<TerminalSession>> {
         match api::get::<Vec<TerminalSession>>("/api/terminal/sessions").await {
             Ok(open) => {
                 let mut gone = Vec::new();
@@ -435,8 +476,12 @@ impl Terminals {
                 for id in gone {
                     write_ended(id);
                 }
+                Some(open)
             }
-            Err(e) => self.store.fail(e),
+            Err(e) => {
+                self.store.fail(e);
+                None
+            }
         }
     }
 
@@ -709,10 +754,6 @@ impl Terminals {
             self.refresh().await;
             let id = match target {
                 Target::In(id) => Some(id),
-                Target::Front => match self.front() {
-                    Some(id) => Some(id),
-                    None => self.open_new(true).await,
-                },
                 Target::New => self.open_new(true).await,
             };
             let Some(id) = id else { return };
@@ -740,6 +781,22 @@ impl Terminals {
                     self.store.notice.set(Some("That terminal has ended: run it in another.".into()));
                 }
                 Err(e) => self.store.fail(e),
+            }
+        });
+    }
+
+    /// A code block's Run: asks the server which terminals are ready for a command now, and offers them in a menu
+    /// under the button, with a new one; with none ready, runs the block in a new terminal at once.
+    fn offer(self, command: String, button: web_sys::Element, block: web_sys::Element) {
+        if command.trim().is_empty() {
+            self.store.notice.set(Some("There is nothing to run in this block.".into()));
+            return;
+        }
+        spawn_local(async move {
+            let Some(open) = self.fetch().await else { return };
+            match run_offers(&open, self.front()) {
+                Some((ready, lit)) => self.menu.set(Some(Menu { button, ready, lit, command, block })),
+                None => self.run(command, Target::New, Some(block)),
             }
         });
     }
@@ -847,26 +904,9 @@ pub fn listen_for_code_buttons(store: Store, terminals: Terminals) {
                     }
                 });
             }
-            Some("run") if store.terminal.get_untracked() => {
-                terminals.run(crate::markdown::commands(&lang, &text), Target::Front, Some(block));
-            }
-            Some("choose") if store.terminal.get_untracked() => {
-                let rect = button.get_bounding_client_rect();
-                let (width, height) = web_sys::window()
-                    .map(|w| {
-                        let size = |v: Result<JsValue, JsValue>| v.ok().and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        (size(w.inner_width()), size(w.inner_height()))
-                    })
-                    .unwrap_or_default();
-                let up = rect.bottom() + 240.0 > height && rect.top() > 240.0;
-                terminals.menu.set(Some(Menu {
-                    right: (width - rect.right()).max(8.0),
-                    y: if up { rect.top() - 4.0 } else { rect.bottom() + 4.0 },
-                    up,
-                    command: crate::markdown::commands(&lang, &text),
-                    block,
-                }));
-                spawn_local(terminals.refresh());
+            // (Not again while its menu is open.)
+            Some("run") if store.terminal.get_untracked() && terminals.menu.with_untracked(Option::is_none) => {
+                terminals.offer(crate::markdown::commands(&lang, &text), button, block);
             }
             Some("show") => {
                 if let Some(id) = button.get_attribute("data-session").and_then(|id| id.parse().ok()) {
@@ -882,47 +922,33 @@ pub fn listen_for_code_buttons(store: Store, terminals: Terminals) {
     on_click.forget(); // lives as long as the page
 }
 
-/// A code block's menu: the terminals open, and a new one.
+/// A code block's menu: the terminals ready for its command, each named as its tab (with where its shell is, quietly),
+/// and a new one. It opens from the Run button, with the same list as every menu (menu.rs).
 fn run_menu(terminals: Terminals) -> View {
     view! {
         (match terminals.menu.get_clone() {
             Some(menu) => {
-                let style = format!(
-                    "right:{}px;top:{}px;{}",
-                    menu.right,
-                    menu.y,
-                    if menu.up { "translate:0 -100%" } else { "" }
-                );
-                let open: Vec<Tab> = terminals.tabs.with(|tabs| tabs.iter().filter(|t| !t.ended).cloned().collect());
-                let items = open
-                    .into_iter()
-                    .map(|tab| {
-                        let (command, block) = (menu.command.clone(), menu.block.clone());
-                        view! {
-                            button(r#type="button", class="menu-item", role="menuitem", on:click=move |_| {
-                                terminals.menu.set(None);
-                                terminals.run(command.clone(), Target::In(tab.id), Some(block.clone()));
-                            }) {
-                                (icon("programming", "h-4 w-4"))
-                                span(class="min-w-0 flex-1 truncate") { (tab.name.clone()) }
-                            }
+                let mut choices: Vec<Choice<Target>> = menu
+                    .ready
+                    .iter()
+                    .map(|t| {
+                        let choice = Choice::new(Target::In(t.id), t.name.clone()).with_icon("programming");
+                        match &t.folder {
+                            Some(folder) => choice.with_detail(short_folder(folder)),
+                            None => choice,
                         }
                     })
-                    .collect::<Vec<_>>();
-                let (command, block) = (menu.command.clone(), menu.block.clone());
-                view! {
-                    div(class="fixed inset-0 z-[59]", on:click=move |_| terminals.menu.set(None))
-                    div(class="glass popover fixed w-56", style=style, role="menu", aria-label="Run in") {
-                        (items)
-                        button(r#type="button", class="menu-item", role="menuitem", on:click=move |_| {
-                            terminals.menu.set(None);
-                            terminals.run(command.clone(), Target::New, Some(block.clone()));
-                        }) {
-                            (icon("add-circle", "h-4 w-4"))
-                            span(class="flex-1") { "New terminal" }
-                        }
-                    }
-                }
+                    .collect();
+                choices.push(Choice::new(Target::New, "New terminal").with_icon("add-circle"));
+                let Menu { button, lit, command, block, .. } = menu;
+                crate::menu::anchored(
+                    button,
+                    "Run in",
+                    choices,
+                    lit,
+                    move |target| terminals.run(command.clone(), target, Some(block.clone())),
+                    move || terminals.menu.set(None),
+                )
             }
             None => view! {},
         })
@@ -1087,6 +1113,38 @@ pub fn RunMenu() -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn session(id: Id, ready: bool, folder: Option<&str>) -> TerminalSession {
+        TerminalSession { id, name: format!("Terminal {id}"), ready, folder: folder.map(str::to_owned) }
+    }
+
+    #[test]
+    fn a_run_offers_the_terminals_ready_for_it() {
+        let open =
+            [session(1, true, Some("~")), session(2, false, None), session(3, true, Some("/srv")), session(4, false, None)];
+        // Only those ready, in the order they opened; the one in front lit first, if it is one of them.
+        let (ready, lit) = run_offers(&open, Some(3)).unwrap();
+        assert_eq!(ready.iter().map(|t| t.id).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(lit, 1);
+        // The one in front busy, or none in front: the first one ready.
+        assert_eq!(run_offers(&open, Some(2)).unwrap().1, 0);
+        assert_eq!(run_offers(&open, None).unwrap().1, 0);
+        // None ready, or none open: no menu (a new terminal at once).
+        assert!(run_offers(&[session(1, false, None), session(2, false, Some("~"))], Some(1)).is_none());
+        assert!(run_offers(&[], None).is_none());
+    }
+
+    #[test]
+    fn a_folder_shows_short() {
+        assert_eq!(short_folder("~"), "~");
+        assert_eq!(short_folder("/"), "/");
+        assert_eq!(short_folder("~/polybius-data/channels"), "~/polybius-data/channels");
+        // Long: its last two folders, or its last one, or that one's end.
+        assert_eq!(short_folder("~/polybius-data/channels/polybius/copies/ada"), "…/copies/ada");
+        assert_eq!(short_folder("/srv/a-very-long-folder-name/another-long-folder"), "…/another-long-folder");
+        assert_eq!(short_folder("/srv/x/a-folder-name-far-too-long-to-show"), "…r-name-far-too-long-to-show");
+        assert_eq!(short_folder("/srv/x/a-folder-name-far-too-long-to-show").chars().count(), 28);
+    }
 
     #[test]
     fn a_run_says_where_it_went_instead() {

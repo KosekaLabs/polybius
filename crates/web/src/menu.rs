@@ -3,6 +3,9 @@
 //! window. The current choice has a check mark, the one under the pointer or the keyboard is lit, and a long list
 //! scrolls. The keyboard does everything: the arrows, Home and End move, the first letters of a choice jump to it,
 //! Enter or Space picks, Escape or Tab closes; a click outside closes it too. It opens and closes with a short motion.
+//!
+//! The same list serves as a menu of actions opened from a button of another's (`anchored`: a code block's Run), each
+//! row with its icon and, if it has one, a quieter detail.
 
 use std::{cell::Cell, rc::Rc};
 
@@ -11,19 +14,27 @@ use wasm_bindgen::JsCast;
 
 use crate::ui::icon;
 
-/// One choice: its value, its words, the heading it comes under (shown above the first choice of its group), and the
-/// icon the pill shows while it is the one chosen (else the menu's own).
+/// One choice: its value, its words, the heading it comes under (shown above the first choice of its group), the
+/// icon the pill shows while it is the one chosen (else the menu's own; in a menu of actions, the row's own), and in a
+/// menu of actions, a detail shown after its words, quieter.
 #[derive(Clone)]
 pub struct Choice<T> {
     pub value: T,
     pub label: String,
     pub group: Option<&'static str>,
     pub icon: Option<&'static str>,
+    pub detail: Option<String>,
 }
 
 impl<T> Choice<T> {
     pub fn new(value: T, label: impl Into<String>) -> Self {
-        Self { value, label: label.into(), group: None, icon: None }
+        Self { value, label: label.into(), group: None, icon: None, detail: None }
+    }
+
+    /// The same choice, with a detail after its words (in a menu of actions).
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
     }
 
     /// The same choice, under a heading.
@@ -119,117 +130,149 @@ thread_local! {
     static NEXT_ID: Cell<u32> = const { Cell::new(0) };
 }
 
-/// The menu: `choices` to pick from, `chosen` the value picked now (read reactively), and `pick`, called with a new
-/// value when one is picked (not when the same one is picked again).
-pub fn menu<T: Clone + PartialEq + 'static>(
-    choices: Vec<Choice<T>>,
-    chosen: impl Fn() -> Option<T> + 'static,
-    pick: impl Fn(T) + 'static,
-    look: Look,
-) -> View {
-    let id = NEXT_ID.with(|n| {
+/// A new id for a list (its rows' ids start with it).
+fn next_id() -> String {
+    NEXT_ID.with(|n| {
         n.set(n.get() + 1);
         format!("menu-{}", n.get())
-    });
-    let headings = choices.windows(2).filter(|w| w[1].group.is_some() && w[1].group != w[0].group).count()
-        + usize::from(choices.first().is_some_and(|c| c.group.is_some()));
+    })
+}
+
+/// How many headings a list shows.
+fn headings<T>(choices: &[Choice<T>]) -> usize {
+    choices.windows(2).filter(|w| w[1].group.is_some() && w[1].group != w[0].group).count()
+        + usize::from(choices.first().is_some_and(|c| c.group.is_some()))
+}
+
+/// The window's size as a list is placed in it: its width without a scroll bar, and its height.
+fn window_size() -> (f64, f64) {
+    let window = web_sys::window();
+    let width = window
+        .as_ref()
+        .and_then(|w| w.document())
+        .and_then(|d| d.document_element())
+        .map_or(0.0, |e| f64::from(e.client_width()));
+    let height = window.as_ref().and_then(|w| w.inner_height().ok()).and_then(|v| v.as_f64()).unwrap_or(0.0);
+    (width, height)
+}
+
+fn element(node: NodeRef) -> Option<web_sys::HtmlElement> {
+    node.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok())
+}
+
+/// Brings a list's row (its id) into view, scrolling the list as little as it can.
+fn bring_into_view(row: &str) {
+    let found = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id(row));
+    if let Some(row) = found {
+        let options = web_sys::ScrollIntoViewOptions::new();
+        options.set_block(web_sys::ScrollLogicalPosition::Nearest);
+        row.scroll_into_view_with_scroll_into_view_options(&options);
+    }
+}
+
+/// The window changing size moves what a list opened from: `close` is called rather than let it float apart.
+fn close_on_resize(close: impl Fn() + 'static) {
+    let on_resize = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(close);
+    if let Some(window) = web_sys::window() {
+        let _ = window.add_event_listener_with_callback("resize", on_resize.as_ref().unchecked_ref());
+        on_cleanup(move || {
+            let _ = window.remove_event_listener_with_callback("resize", on_resize.as_ref().unchecked_ref());
+        });
+    }
+}
+
+/// What a list's rows are: choices of a value (a check mark beside the one chosen, `menu`), or actions, each with its
+/// icon (`anchored`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Choices,
+    Actions,
+}
+
+/// A list's state: whether it shows, the row lit, where it goes, and the letters typed in it.
+#[derive(Clone, Copy)]
+struct Open {
+    state: Signal<State>,
+    active: Signal<Option<usize>>,
+    place: Signal<String>,
+    up: Signal<bool>,
+    typed: Signal<(String, f64)>,
+    list: NodeRef,
+}
+
+impl Open {
+    fn new() -> Self {
+        Self {
+            state: create_signal(State::Closed),
+            active: create_signal(None),
+            place: create_signal(String::new()),
+            up: create_signal(false),
+            typed: create_signal((String::new(), 0.0)),
+            list: create_node_ref(),
+        }
+    }
+
+    /// Shows the list from the box of what opens it, with `lit` lit.
+    fn show(self, from: &web_sys::Element, rows: usize, headings: usize, lit: Option<usize>) {
+        let rect = from.get_bounding_client_rect();
+        let (style, upward) = placement((rect.left(), rect.top(), rect.right(), rect.bottom()), window_size(), rows, headings);
+        self.place.set(style);
+        self.up.set(upward);
+        self.active.set(lit.filter(|i| *i < rows).or(if rows > 0 { Some(0) } else { None }));
+        self.typed.set((String::new(), 0.0));
+        self.state.set(State::Open);
+    }
+
+    /// Starts closing the list: `refocus` (giving the keyboard back to what opened it, if asked) at once, `gone` once
+    /// its motion ended.
+    fn close(self, refocus: impl FnOnce(), gone: impl FnOnce() + 'static) {
+        if self.state.get_untracked() != State::Open {
+            return;
+        }
+        self.state.set(State::Closing);
+        refocus();
+        let state = self.state;
+        gloo_timers::callback::Timeout::new(CLOSING_MS, move || {
+            if state.is_alive() && state.get_untracked() == State::Closing {
+                gone();
+            }
+        })
+        .forget();
+    }
+}
+
+/// The list itself, while it shows: its rows and what catches a click outside it, put at the end of the page over
+/// everything (no pane's edge or blur clips or holds it), and taking the keyboard once there. `choose` picks a row;
+/// `close` closes the list, giving the keyboard back to what opened it if asked.
+#[allow(clippy::too_many_arguments)]
+fn floating<T: Clone + 'static>(
+    id: String,
+    kind: Kind,
+    name: &'static str,
+    choices: Rc<Vec<Choice<T>>>,
+    selected: ReadSignal<Option<usize>>,
+    open: Open,
+    choose: impl Fn(usize) + Clone + 'static,
+    close: impl Fn(bool) + Clone + 'static,
+) -> View {
     let rows = choices.len();
-    let choices = create_signal(Rc::new(choices));
-    let chosen = create_signal(Rc::new(chosen) as Rc<dyn Fn() -> Option<T>>);
-    let pick = create_signal(Rc::new(pick) as Rc<dyn Fn(T)>);
-    let selected = create_memo(move || {
-        let now = chosen.get_clone()();
-        choices.with(|all| all.iter().position(|c| Some(&c.value) == now.as_ref()))
-    });
-    let state = create_signal(State::Closed);
-    let active = create_signal(None::<usize>);
-    let place = create_signal(String::new());
-    let up = create_signal(false);
-    let typed = create_signal((String::new(), 0.0_f64));
-    let pill = create_node_ref();
-    let list = create_node_ref();
-    let shown = create_selector(move || state.get() != State::Closed);
     let option_id = {
         let id = id.clone();
         move |i: usize| format!("{id}-{i}")
     };
-
-    let element = |node: NodeRef| node.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok());
-    let bring_into_view = {
+    let light = {
         let option_id = option_id.clone();
         move |i: usize| {
-            let found = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id(&option_id(i)));
-            if let Some(row) = found {
-                let options = web_sys::ScrollIntoViewOptions::new();
-                options.set_block(web_sys::ScrollLogicalPosition::Nearest);
-                row.scroll_into_view_with_scroll_into_view_options(&options);
-            }
+            open.active.set(Some(i));
+            bring_into_view(&option_id(i));
         }
     };
-    let open = move || {
-        let Some(button) = element(pill) else { return };
-        let rect = button.get_bounding_client_rect();
-        let window = web_sys::window();
-        let size = |v: Option<Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>>| {
-            v.and_then(Result::ok).and_then(|v| v.as_f64()).unwrap_or(0.0)
-        };
-        let width = window
-            .as_ref()
-            .and_then(|w| w.document())
-            .and_then(|d| d.document_element())
-            .map_or(0.0, |e| f64::from(e.client_width()));
-        let height = size(window.as_ref().map(web_sys::Window::inner_height));
-        let (style, upward) =
-            placement((rect.left(), rect.top(), rect.right(), rect.bottom()), (width, height), rows, headings);
-        place.set(style);
-        up.set(upward);
-        active.set(selected.get_untracked().or(if rows > 0 { Some(0) } else { None }));
-        typed.set((String::new(), 0.0));
-        state.set(State::Open);
-    };
-    let close = move |refocus: bool| {
-        if state.get_untracked() != State::Open {
-            return;
-        }
-        state.set(State::Closing);
-        if refocus && let Some(button) = element(pill) {
-            let _ = button.focus();
-        }
-        gloo_timers::callback::Timeout::new(CLOSING_MS, move || {
-            if state.is_alive() && state.get_untracked() == State::Closing {
-                state.set(State::Closed);
-            }
-        })
-        .forget();
-    };
-    let choose = move |i: usize| {
-        let Some(value) = choices.with_untracked(|all| all.get(i).map(|c| c.value.clone())) else { return };
-        close(true);
-        if selected.get_untracked() != Some(i) {
-            let pick = pick.get_clone_untracked();
-            pick(value);
-        }
-    };
-    let light = {
-        let bring_into_view = bring_into_view.clone();
-        move |i: usize| {
-            active.set(Some(i));
-            bring_into_view(i);
-        }
-    };
-
-    let on_pill_key = move |e: web_sys::KeyboardEvent| {
-        if matches!(e.key().as_str(), "ArrowDown" | "ArrowUp") && state.get_untracked() != State::Open {
-            e.prevent_default();
-            open();
-        }
-    };
-    let on_list_key = {
-        let light = light.clone();
+    let on_key = {
+        let (choices, choose, close) = (Rc::clone(&choices), choose.clone(), close.clone());
         move |e: web_sys::KeyboardEvent| {
             let key = e.key();
             let last = rows.saturating_sub(1);
-            let now = active.get_untracked();
+            let now = open.active.get_untracked();
             let handled = match key.as_str() {
                 "ArrowDown" => {
                     light(now.map_or(0, |i| (i + 1).min(last)));
@@ -250,7 +293,8 @@ pub fn menu<T: Clone + PartialEq + 'static>(
                 // (A space in the middle of letters typed belongs to them.)
                 "Enter" | " "
                     if now.is_some()
-                        && (key == "Enter" || typed.with_untracked(|(_, when)| js_sys::Date::now() - when >= TYPING_MS)) =>
+                        && (key == "Enter"
+                            || open.typed.with_untracked(|(_, when)| js_sys::Date::now() - when >= TYPING_MS)) =>
                 {
                     if let Some(i) = now {
                         choose(i);
@@ -263,13 +307,11 @@ pub fn menu<T: Clone + PartialEq + 'static>(
                 }
                 _ if key.chars().count() == 1 && !e.ctrl_key() && !e.meta_key() && !e.alt_key() => {
                     let at = js_sys::Date::now();
-                    let (before, when) = typed.get_clone_untracked();
+                    let (before, when) = open.typed.get_clone_untracked();
                     let word = if at - when < TYPING_MS { format!("{before}{key}") } else { key.clone() };
-                    let found = choices.with_untracked(|all| {
-                        let labels: Vec<&str> = all.iter().map(|c| c.label.as_str()).collect();
-                        typed_to(&labels, &word, now)
-                    });
-                    typed.set((word, at));
+                    let labels: Vec<&str> = choices.iter().map(|c| c.label.as_str()).collect();
+                    let found = typed_to(&labels, &word, now);
+                    open.typed.set((word, at));
                     if let Some(i) = found {
                         light(i);
                     }
@@ -282,6 +324,157 @@ pub fn menu<T: Clone + PartialEq + 'static>(
                 e.prevent_default();
                 e.stop_propagation();
             }
+        }
+    };
+
+    let mut previous_group = None;
+    let mut items = Vec::with_capacity(rows + 2);
+    for (i, choice) in choices.iter().enumerate() {
+        if choice.group.is_some() && choice.group != previous_group {
+            let heading = choice.group.unwrap_or_default();
+            items.push(view! { div(class="menu-heading", role="presentation") { (heading) } });
+        }
+        previous_group = choice.group;
+        let label = choice.label.clone();
+        let row_id = option_id(i);
+        let choose = choose.clone();
+        let class = move || if open.active.get() == Some(i) { "menu-option active" } else { "menu-option" };
+        let point = move |_| {
+            if open.active.get_untracked() != Some(i) {
+                open.active.set(Some(i));
+            }
+        };
+        items.push(match kind {
+            Kind::Choices => view! {
+                div(
+                    id=row_id,
+                    class=class,
+                    role="option",
+                    aria-selected=move || (selected.get() == Some(i)).to_string(),
+                    on:pointermove=point,
+                    on:click=move |_| choose(i),
+                ) {
+                    span(class=move || if selected.get() == Some(i) { "menu-check" } else { "menu-check invisible" }) {
+                        (icon("check", "h-4 w-4"))
+                    }
+                    span(class="min-w-0 flex-1 truncate") { (label) }
+                }
+            },
+            Kind::Actions => {
+                let glyph =
+                    choice.icon.map_or_else(|| view! {}, |name| view! { span(class="menu-icon") { (icon(name, "h-4 w-4")) } });
+                let detail =
+                    choice.detail.clone().map_or_else(|| view! {}, |detail| view! { span(class="menu-detail") { (detail) } });
+                view! {
+                    div(id=row_id, class=class, role="menuitem", on:pointermove=point, on:click=move |_| choose(i)) {
+                        (glyph)
+                        span(class="min-w-0 flex-1 truncate") { (label) }
+                        (detail)
+                    }
+                }
+            }
+        });
+    }
+    let described = {
+        let option_id = option_id.clone();
+        move || open.active.get().map(&option_id).unwrap_or_default()
+    };
+    let close_outside = close.clone();
+    let floating = view! {
+        div(
+            class=move || if open.state.get() == State::Closing { "menu-veil closing" } else { "menu-veil" },
+            aria-hidden="true",
+            on:click=move |_| close_outside(true),
+        )
+        div(
+            r#ref=open.list,
+            id=id,
+            class=move || {
+                let actions = if kind == Kind::Actions { " actions" } else { "" };
+                let side = if open.up.get() { " up" } else { "" };
+                let going = if open.state.get() == State::Closing { " closing" } else { "" };
+                format!("menu-list glass{actions}{side}{going}")
+            },
+            style=move || open.place.get_clone(),
+            role=if kind == Kind::Actions { "menu" } else { "listbox" },
+            aria-label=name,
+            aria-activedescendant=described,
+            tabindex="-1",
+            on:keydown=on_key,
+        ) { (items) }
+    };
+    if let Some(body) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.body()) {
+        let nodes = floating.as_web_sys();
+        for node in &nodes {
+            let _ = body.append_child(node);
+        }
+        on_cleanup(move || {
+            for node in &nodes {
+                if let Some(parent) = node.parent_node() {
+                    let _ = parent.remove_child(node);
+                }
+            }
+        });
+    }
+    // Once in the page: the list takes the keyboard, its lit row in view.
+    on_mount(move || {
+        if let Some(list) = element(open.list) {
+            let _ = list.focus();
+        }
+        if let Some(i) = open.active.get_untracked() {
+            bring_into_view(&option_id(i));
+        }
+    });
+    view! {}
+}
+
+/// The menu: `choices` to pick from, `chosen` the value picked now (read reactively), and `pick`, called with a new
+/// value when one is picked (not when the same one is picked again).
+pub fn menu<T: Clone + PartialEq + 'static>(
+    choices: Vec<Choice<T>>,
+    chosen: impl Fn() -> Option<T> + 'static,
+    pick: impl Fn(T) + 'static,
+    look: Look,
+) -> View {
+    let id = next_id();
+    let headings = headings(&choices);
+    let rows = choices.len();
+    let choices = create_signal(Rc::new(choices));
+    let chosen = create_signal(Rc::new(chosen) as Rc<dyn Fn() -> Option<T>>);
+    let pick = create_signal(Rc::new(pick) as Rc<dyn Fn(T)>);
+    let selected = create_memo(move || {
+        let now = chosen.get_clone()();
+        choices.with(|all| all.iter().position(|c| Some(&c.value) == now.as_ref()))
+    });
+    let open = Open::new();
+    let pill = create_node_ref();
+    let shown = create_selector(move || open.state.get() != State::Closed);
+
+    let show = move || {
+        if let Some(button) = element(pill) {
+            open.show(&button, rows, headings, selected.get_untracked());
+        }
+    };
+    let close = move |refocus: bool| {
+        let back = move || {
+            if refocus && let Some(button) = element(pill) {
+                let _ = button.focus();
+            }
+        };
+        open.close(back, move || open.state.set(State::Closed));
+    };
+    let choose = move |i: usize| {
+        let Some(value) = choices.with_untracked(|all| all.get(i).map(|c| c.value.clone())) else { return };
+        close(true);
+        if selected.get_untracked() != Some(i) {
+            let pick = pick.get_clone_untracked();
+            pick(value);
+        }
+    };
+    let on_pill_key = move |e: web_sys::KeyboardEvent| {
+        if matches!(e.key().as_str(), "ArrowDown" | "ArrowUp") && open.state.get_untracked() != State::Open {
+            e.prevent_default();
+            show();
         }
     };
 
@@ -304,98 +497,14 @@ pub fn menu<T: Clone + PartialEq + 'static>(
             if !shown.get() {
                 return view! {};
             }
-            let id = id.clone();
-            let option_id = option_id.clone();
-            let bring_into_view = bring_into_view.clone();
-            let on_list_key = on_list_key.clone();
-            let all = choices.get_clone_untracked();
-            let mut previous_group = None;
-            let mut items = Vec::with_capacity(all.len() + 2);
-            for (i, choice) in all.iter().enumerate() {
-                if choice.group.is_some() && choice.group != previous_group {
-                    let heading = choice.group.unwrap_or_default();
-                    items.push(view! { div(class="menu-heading", role="presentation") { (heading) } });
-                }
-                previous_group = choice.group;
-                let label = choice.label.clone();
-                let row_id = option_id(i);
-                items.push(view! {
-                    div(
-                        id=row_id,
-                        class=move || if active.get() == Some(i) { "menu-option active" } else { "menu-option" },
-                        role="option",
-                        aria-selected=move || (selected.get() == Some(i)).to_string(),
-                        on:pointermove=move |_| if active.get_untracked() != Some(i) { active.set(Some(i)) },
-                        on:click=move |_| choose(i),
-                    ) {
-                        span(class=move || if selected.get() == Some(i) { "menu-check" } else { "menu-check invisible" }) {
-                            (icon("check", "h-4 w-4"))
-                        }
-                        span(class="min-w-0 flex-1 truncate") { (label) }
-                    }
-                });
-            }
-            let described = move || active.get().map(&option_id).unwrap_or_default();
-            // The list lives at the end of the page, over everything: no pane's edge or blur clips or holds it.
-            let floating = view! {
-                div(
-                    class=move || if state.get() == State::Closing { "menu-veil closing" } else { "menu-veil" },
-                    aria-hidden="true",
-                    on:click=move |_| close(true),
-                )
-                div(
-                    r#ref=list,
-                    id=id,
-                    class=move || {
-                        let side = if up.get() { " up" } else { "" };
-                        let going = if state.get() == State::Closing { " closing" } else { "" };
-                        format!("menu-list glass{side}{going}")
-                    },
-                    style=move || place.get_clone(),
-                    role="listbox",
-                    aria-label=look.name,
-                    aria-activedescendant=described,
-                    tabindex="-1",
-                    on:keydown=on_list_key,
-                ) { (items) }
-            };
-            if let Some(body) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.body()) {
-                let nodes = floating.as_web_sys();
-                for node in &nodes {
-                    let _ = body.append_child(node);
-                }
-                on_cleanup(move || {
-                    for node in &nodes {
-                        if let Some(parent) = node.parent_node() {
-                            let _ = parent.remove_child(node);
-                        }
-                    }
-                });
-            }
-            // Once in the page: the list takes the keyboard, its lit choice in view.
-            on_mount(move || {
-                if let Some(list) = element(list) {
-                    let _ = list.focus();
-                }
-                if let Some(i) = active.get_untracked() {
-                    bring_into_view(i);
-                }
-            });
-            view! {}
+            floating(id.clone(), Kind::Choices, look.name, choices.get_clone_untracked(), selected, open, choose, close)
         }
     };
-    // The window changing size moves the pill: the list closes rather than float apart from it.
-    let on_resize = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
-        if state.is_alive() {
+    close_on_resize(move || {
+        if open.state.is_alive() {
             close(false);
         }
     });
-    if let Some(window) = web_sys::window() {
-        let _ = window.add_event_listener_with_callback("resize", on_resize.as_ref().unchecked_ref());
-        on_cleanup(move || {
-            let _ = window.remove_event_listener_with_callback("resize", on_resize.as_ref().unchecked_ref());
-        });
-    }
 
     view! {
         button(
@@ -403,22 +512,68 @@ pub fn menu<T: Clone + PartialEq + 'static>(
             r#type="button",
             class=format!("menu-pill glass-chip {}", look.class),
             aria-haspopup="listbox",
-            aria-expanded=move || (state.get() == State::Open).to_string(),
+            aria-expanded=move || (open.state.get() == State::Open).to_string(),
             aria-controls=id.clone(),
             aria-label=pill_label,
-            on:click=move |_| if state.get_untracked() == State::Open { close(true) } else { open() },
+            on:click=move |_| if open.state.get_untracked() == State::Open { close(true) } else { show() },
             on:keydown=on_pill_key,
         ) {
             (lead())
             span(class=move || if selected.get().is_some() { "min-w-0 flex-1 truncate text-left" } else { "min-w-0 flex-1 truncate text-left text-faint" }) {
                 (current().unwrap_or_else(|| look.placeholder.to_owned()))
             }
-            span(class=move || if state.get() == State::Open { "menu-chevron open" } else { "menu-chevron" }) {
+            span(class=move || if open.state.get() == State::Open { "menu-chevron open" } else { "menu-chevron" }) {
                 (icon("alt-arrow-down", "h-3.5 w-3.5"))
             }
         }
         (list_view())
     }
+}
+
+/// A menu of actions, open at once, from a button that is not its own (a code block's Run): the same list of glass,
+/// placed from that button's box, with the same keyboard and motion; each row shows its icon and, if it has one, its
+/// detail. `lit` is the row lit first. Picking one closes the list and calls `pick` with its value. Once the list has
+/// gone (a row picked, Escape or Tab, a click outside, the window resized), the keyboard is back on the button and
+/// `closed` is called, for the menu's owner to drop it.
+pub fn anchored<T: Clone + 'static>(
+    anchor: web_sys::Element,
+    name: &'static str,
+    choices: Vec<Choice<T>>,
+    lit: usize,
+    pick: impl Fn(T) + 'static,
+    closed: impl Fn() + 'static,
+) -> View {
+    let id = next_id();
+    let open = Open::new();
+    open.show(&anchor, choices.len(), headings(&choices), Some(lit));
+    let choices = Rc::new(choices);
+    let pick: Rc<dyn Fn(T)> = Rc::new(pick);
+    let closed: Rc<dyn Fn()> = Rc::new(closed);
+    let close = move |refocus: bool| {
+        let (anchor, closed) = (anchor.clone(), Rc::clone(&closed));
+        let back = move || {
+            if refocus && let Some(button) = anchor.dyn_ref::<web_sys::HtmlElement>() {
+                let _ = button.focus();
+            }
+        };
+        open.close(back, move || closed());
+    };
+    let choose = {
+        let (choices, close) = (Rc::clone(&choices), close.clone());
+        move |i: usize| {
+            let Some(value) = choices.get(i).map(|c| c.value.clone()) else { return };
+            close(true);
+            pick(value);
+        }
+    };
+    let on_resize = close.clone();
+    close_on_resize(move || {
+        if open.state.is_alive() {
+            on_resize(false);
+        }
+    });
+    let selected = *create_signal(None);
+    floating(id, Kind::Actions, name, choices, selected, open, choose, close)
 }
 
 #[cfg(test)]

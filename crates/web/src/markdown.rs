@@ -407,7 +407,6 @@ fn code_block(info: Option<&str>, code: &str) -> String {
     let mut actions = code_action("copy", "Copy", "copy", "");
     if tag.as_deref().is_some_and(runnable) {
         actions.push_str(&code_action("run", "Run in a terminal", "play", " code-run"));
-        actions.push_str(&code_action("choose", "Choose a terminal", "alt-arrow-down", " code-run code-choose"));
     }
     let data = tag.map(|t| format!(" data-lang=\"{}\"", escape(&t))).unwrap_or_default();
     // Its spans are the highlighter's own, and every character of the code in them is escaped.
@@ -663,7 +662,8 @@ mod tests {
     fn shell_blocks_can_be_run() {
         for lang in ["sh", "bash", "shell", "zsh", "console", "terminal", "shell-session", "Bash"] {
             let html = render(&format!("```{lang}\nls\n```"), &[], None);
-            assert!(html.contains(r#"data-code="run""#) && html.contains(r#"data-code="choose""#), "{lang}");
+            // Run alone: it offers the terminals itself (no chevron beside it).
+            assert!(html.contains(r#"data-code="run""#) && !html.contains("data-code=\"choose\""), "{lang}");
             assert!(html.contains(&format!(r#"data-lang="{}""#, lang.to_ascii_lowercase())));
         }
         for source in ["```rust\nfn x() {}\n```", "```\nls\n```", "    ls\n", "```powershell\nls\n```"] {

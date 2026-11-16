@@ -2118,10 +2118,10 @@
 		font-size: inherit;
 	}
 
-	/* A code block's buttons (markdown.rs): Copy, and Run with its chevron for the admin's terminal (shown only while
-	   the root has `terminal-on`). Small circles of the theme's glass over the block's corner, as a message's tools:
-	   translucent, blurring and lifting the colour of the code under them, so they read clearly over any code, in every
-	   theme. They show when the block is pointed at or holds the keyboard,
+	/* A code block's buttons (markdown.rs): Copy, and Run for the admin's terminal (shown only while the root has
+	   `terminal-on`), which offers the terminals ready for it in a menu (menu.rs). Small circles of the theme's glass
+	   over the block's corner, as a message's tools: translucent, blurring and lifting the colour of the code under them,
+	   so they read clearly over any code, in every theme. They show when the block is pointed at or holds the keyboard,
 	   always on a touch screen. Hidden, they blur nothing (an invisible blur over every block would still be redrawn on
 	   every frame of a scroll): the blur comes at once with them, and goes once they have faded. Each fades by itself,
 	   not their row: a row partly faded would hide from their blur what lies behind it. */
@@ -2200,15 +2200,6 @@
 
 	:root.terminal-on .code-run {
 		display: grid;
-	}
-
-	.code-choose {
-		width: 1.25rem;
-	}
-
-	.code-choose .icon {
-		width: 0.75rem;
-		height: 0.75rem;
 	}
 
 	.code-ran {
@@ -2531,6 +2522,30 @@
 		flex: none;
 		place-items: center;
 		color: rgb(var(--accent));
+	}
+
+	/* A menu of actions (menu.rs, `anchored`: a code block's Run): each row with its icon, and a detail after its words,
+	   quieter (a terminal's folder). Wide enough to read at a glance, however small the button it opens from. */
+	.menu-list.actions > .menu-option {
+		min-width: 12rem;
+	}
+
+	.menu-icon {
+		display: inline-grid;
+		flex: none;
+		place-items: center;
+		color: rgb(var(--muted));
+	}
+
+	.menu-detail {
+		flex: none;
+		max-width: 14rem;
+		overflow: hidden;
+		padding-left: var(--space);
+		color: rgb(var(--faint));
+		font-family: var(--font-mono);
+		font-size: 0.75rem;
+		text-overflow: ellipsis;
 	}
 
 	/* A tooltip (tips.js): a small pill of glass saying what the control under the mouse, or at the keyboard's focus,
