@@ -883,6 +883,95 @@ fn at_end(node: NodeRef) -> bool {
         .is_none_or(|e| e.scroll_height() - e.scroll_top() - e.client_height() < 160)
 }
 
+/// How near its end a list stands to count as read to its end, and kept there, as its room changes.
+const HELD_END_PX: f64 = 2.0;
+
+/// Where a list stands once its room for messages has changed, its bottom kept where it was: at its end if it was read
+/// to its end; else moved by as much as the room's bottom moved (`before` and `after`: how far below the list's top the
+/// room ends, its height less its bottom padding), so the message at its bottom edge stays in place. It moves from
+/// where it last stood (`last`) if the browser has since pulled it back to its new end (a taller room leaves less to
+/// scroll), else from where it stands (`now`); never past its ends (`end`: as far as it scrolls now).
+fn held_scroll_top(at_end: bool, last: f64, now: f64, end: f64, before: f64, after: f64) -> f64 {
+    if at_end {
+        return end;
+    }
+    let pulled_back = (now - last).abs() > 1.0 && now >= end - 1.0;
+    let from = if pulled_back { last } else { now };
+    (from + before - after).clamp(0.0, end.max(0.0))
+}
+
+/// Holds a message list's bottom where it was as its room changes (a phone's keyboard coming up or going down, the
+/// window resized, the message box growing or shrinking by a line): a list read to its end stays at its end, its last
+/// message in view above the message box, and one scrolled up keeps the message at its bottom edge in place, as native
+/// apps do. A ResizeObserver runs once the page is laid out and before it is painted: the list shows at its new size
+/// and at its new place in the same frame, with no jump between.
+fn hold_bottom(list: NodeRef) {
+    struct Held {
+        element: web_sys::HtmlElement,
+        observer: web_sys::ResizeObserver,
+        _resized: Closure<dyn FnMut(JsValue)>,
+        scrolled: Closure<dyn FnMut(web_sys::Event)>,
+    }
+    /// How far below the list's top its room for messages ends (0 while it is not laid out).
+    fn room(element: &web_sys::HtmlElement) -> f64 {
+        let padding = web_sys::window()
+            .and_then(|w| w.get_computed_style(element).ok().flatten())
+            .and_then(|s| s.get_property_value("padding-bottom").ok())
+            .and_then(|p| p.trim_end_matches("px").parse::<f64>().ok())
+            .unwrap_or(0.0);
+        (f64::from(element.client_height()) - padding).max(0.0)
+    }
+    fn end(element: &web_sys::HtmlElement) -> f64 {
+        f64::from(element.scroll_height() - element.client_height()).max(0.0)
+    }
+    let held: Rc<RefCell<Option<Held>>> = Rc::default();
+    on_mount({
+        let held = held.clone();
+        move || {
+            let Some(element) = list.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) else { return };
+            // As last seen: the room's bottom, where the list stood, and whether it was read to its end.
+            let last_room = Rc::new(Cell::new(room(&element)));
+            let last_top = Rc::new(Cell::new(f64::from(element.scroll_top())));
+            let was_at_end = Rc::new(Cell::new(end(&element) - f64::from(element.scroll_top()) <= HELD_END_PX));
+            let scrolled = {
+                let (element, last_top, was_at_end) = (element.clone(), last_top.clone(), was_at_end.clone());
+                Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+                    let top = f64::from(element.scroll_top());
+                    last_top.set(top);
+                    was_at_end.set(end(&element) - top <= HELD_END_PX);
+                })
+            };
+            let resized = {
+                let element = element.clone();
+                Closure::<dyn FnMut(JsValue)>::new(move |_| {
+                    let (before, after) = (last_room.get(), room(&element));
+                    last_room.set(after);
+                    // (Hidden, or shown again: nothing to hold.)
+                    if before <= 0.0 || after <= 0.0 || (before - after).abs() < 0.5 {
+                        return;
+                    }
+                    let now = f64::from(element.scroll_top());
+                    #[allow(clippy::cast_possible_truncation)]
+                    let top =
+                        held_scroll_top(was_at_end.get(), last_top.get(), now, end(&element), before, after).round() as i32;
+                    element.set_scroll_top(top);
+                    last_top.set(f64::from(element.scroll_top()));
+                })
+            };
+            let _ = element.add_event_listener_with_callback("scroll", scrolled.as_ref().unchecked_ref());
+            let Ok(observer) = web_sys::ResizeObserver::new(resized.as_ref().unchecked_ref()) else { return };
+            observer.observe(&element);
+            *held.borrow_mut() = Some(Held { element, observer, _resized: resized, scrolled });
+        }
+    });
+    on_cleanup(move || {
+        if let Some(held) = held.borrow_mut().take() {
+            held.observer.disconnect();
+            let _ = held.element.remove_event_listener_with_callback("scroll", held.scrolled.as_ref().unchecked_ref());
+        }
+    });
+}
+
 /// The panes a conversation offers, when it has more than its messages: a pill of segments, their names shown from
 /// tablets up (only their icons on a phone).
 fn pane_switch(store: Store, has_folder: bool, has_code: bool) -> View {
@@ -1150,6 +1239,7 @@ fn conversation_body(
     let channel_id = channel.id;
     let drafts_view = crate::drafts::live_bubbles(store, channel_id, None);
     follow_drafts(store, channel_id, None, list);
+    hold_bottom(list);
     // Back from the files or the code, the conversation opens at its latest message, as it does at first.
     let mounted = create_signal(());
     on_mount(move || {
@@ -1268,6 +1358,7 @@ pub fn ThreadPanel() -> View {
             let composer_view = composer(store, channel_id, Some(root_id), "Reply".to_string());
             let drafts_view = crate::drafts::live_bubbles(store, channel_id, Some(root_id));
             follow_drafts(store, channel_id, Some(root_id), list);
+            hold_bottom(list);
             view! {
                 aside(class=move || if leaving.get() { "thread-pane glass pane layered leaving" } else { "thread-pane glass pane layered" }) {
                     // The replies scroll under the header, through its blur, and under the composer, through its own.
@@ -1330,5 +1421,27 @@ mod tests {
         assert_eq!(header_faces(&members, &[4, 5]), [4, 5, 2], "its leads first, as they joined");
         assert_eq!(header_faces(&[5], &[5]), [5]);
         assert!(header_faces(&[], &[5]).is_empty());
+    }
+
+    #[test]
+    fn a_list_read_to_its_end_stays_there_as_the_keyboard_comes_and_goes() {
+        // 2,000 px of messages in a room of 700 (end 1,300); the keyboard takes 300: the room ends at 400, the end at 1,600.
+        assert_eq!(held_scroll_top(true, 1_300.0, 1_300.0, 1_600.0, 700.0, 400.0), 1_600.0);
+        // It goes: the browser has already pulled the list back to the new end.
+        assert_eq!(held_scroll_top(true, 1_600.0, 1_300.0, 1_300.0, 400.0, 700.0), 1_300.0);
+    }
+
+    #[test]
+    fn a_list_scrolled_up_keeps_the_message_at_its_bottom_in_place() {
+        // Read up at 500: the room shrinks by 300, the list moves down as much.
+        assert_eq!(held_scroll_top(false, 500.0, 500.0, 1_600.0, 700.0, 400.0), 800.0);
+        // And back as the room grows again.
+        assert_eq!(held_scroll_top(false, 800.0, 800.0, 1_300.0, 400.0, 700.0), 500.0);
+        // Near the end, the browser pulled it back to its new end (1,500 → 1,300) before this: it moves from where it
+        // stood, not twice.
+        assert_eq!(held_scroll_top(false, 1_500.0, 1_300.0, 1_300.0, 400.0, 700.0), 1_200.0);
+        // Never past its ends.
+        assert_eq!(held_scroll_top(false, 100.0, 100.0, 1_300.0, 400.0, 700.0), 0.0);
+        assert_eq!(held_scroll_top(false, 1_200.0, 1_200.0, 1_250.0, 700.0, 500.0), 1_250.0);
     }
 }
