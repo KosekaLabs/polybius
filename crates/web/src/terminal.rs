@@ -33,20 +33,20 @@ extern "C" {
     type Terminal;
     #[wasm_bindgen(constructor, catch)]
     fn new(options: &JsValue) -> Result<Terminal, JsValue>;
-    #[wasm_bindgen(method)]
-    fn open(this: &Terminal, parent: &web_sys::HtmlElement);
-    #[wasm_bindgen(method, js_name = loadAddon)]
-    fn load_addon(this: &Terminal, addon: &FitAddon);
-    #[wasm_bindgen(method, js_name = write)]
-    fn write_bytes(this: &Terminal, data: &js_sys::Uint8Array);
-    #[wasm_bindgen(method, js_name = write)]
-    fn write_text(this: &Terminal, data: &str);
-    #[wasm_bindgen(method)]
-    fn reset(this: &Terminal);
-    #[wasm_bindgen(method)]
-    fn focus(this: &Terminal);
-    #[wasm_bindgen(method)]
-    fn dispose(this: &Terminal);
+    #[wasm_bindgen(method, catch)]
+    fn open(this: &Terminal, parent: &web_sys::HtmlElement) -> Result<(), JsValue>;
+    #[wasm_bindgen(method, catch, js_name = loadAddon)]
+    fn load_addon(this: &Terminal, addon: &FitAddon) -> Result<(), JsValue>;
+    #[wasm_bindgen(method, catch, js_name = write)]
+    fn write_bytes(this: &Terminal, data: &js_sys::Uint8Array) -> Result<(), JsValue>;
+    #[wasm_bindgen(method, catch, js_name = write)]
+    fn write_text(this: &Terminal, data: &str) -> Result<(), JsValue>;
+    #[wasm_bindgen(method, catch)]
+    fn reset(this: &Terminal) -> Result<(), JsValue>;
+    #[wasm_bindgen(method, catch)]
+    fn focus(this: &Terminal) -> Result<(), JsValue>;
+    #[wasm_bindgen(method, catch)]
+    fn dispose(this: &Terminal) -> Result<(), JsValue>;
     #[wasm_bindgen(method, getter)]
     fn cols(this: &Terminal) -> u32;
     #[wasm_bindgen(method, getter)]
@@ -62,8 +62,8 @@ extern "C" {
 
     /// xterm.js's addon that fits a terminal to its element (made by `fit_addon`).
     type FitAddon;
-    #[wasm_bindgen(method)]
-    fn fit(this: &FitAddon);
+    #[wasm_bindgen(method, catch)]
+    fn fit(this: &FitAddon) -> Result<(), JsValue>;
 }
 
 /// A new fit addon: `new FitAddon.FitAddon()` (a class in a namespace of its own name, which wasm-bindgen cannot import).
@@ -294,7 +294,7 @@ fn arrange(front: Option<Id>) {
 fn fit(front: Option<Id>) {
     LIVE.with_borrow(|live| {
         if let Some(l) = front.and_then(|id| live.get(&id)) {
-            l.fit.fit();
+            let _ = l.fit.fit();
         }
     });
 }
@@ -306,7 +306,7 @@ fn drop_live(id: Id) {
         socket.set_onclose(None);
         let _ = socket.close();
     }
-    live.terminal.dispose();
+    let _ = live.terminal.dispose();
     live.host.remove();
 }
 
@@ -429,7 +429,7 @@ impl Terminals {
             fit(Some(id));
             LIVE.with_borrow(|live| {
                 if let Some(l) = live.get(&id) {
-                    l.terminal.focus();
+                    let _ = l.terminal.focus();
                 }
             });
         });
@@ -464,10 +464,10 @@ impl Terminals {
         let front = self.active.get_untracked() == Some(id);
         let _ = host.style().set_property("display", if front { "block" } else { "none" });
         let _ = screens.append_child(&host);
-        terminal.load_addon(&fit);
-        terminal.open(&host);
+        let _ = terminal.load_addon(&fit);
+        let _ = terminal.open(&host);
         if front {
-            fit.fit();
+            let _ = fit.fit();
         }
         let typed = Closure::<dyn FnMut(JsValue)>::new(move |data: JsValue| {
             send_bytes(id, data.as_string().unwrap_or_default().as_bytes());
@@ -524,7 +524,7 @@ impl Terminals {
         let opened = Closure::<dyn FnMut(JsValue)>::new(move |_| {
             LIVE.with_borrow(|live| {
                 if let Some(l) = live.get(&id) {
-                    l.terminal.reset();
+                    let _ = l.terminal.reset();
                 }
             });
             let size = LIVE.with_borrow(|live| live.get(&id).map(|l| (l.terminal.cols(), l.terminal.rows())));
@@ -538,7 +538,7 @@ impl Terminals {
                 let bytes = js_sys::Uint8Array::new(buffer);
                 LIVE.with_borrow(|live| {
                     if let Some(l) = live.get(&id) {
-                        l.terminal.write_bytes(&bytes);
+                        let _ = l.terminal.write_bytes(&bytes);
                     }
                 });
             } else if data.as_string().is_some_and(|text| text.contains("\"ended\"")) {
@@ -646,7 +646,7 @@ impl Terminals {
             } else {
                 LIVE.with_borrow(|live| {
                     if let Some(l) = live.get(&id) {
-                        l.terminal.focus();
+                        let _ = l.terminal.focus();
                     }
                 });
             }
@@ -681,7 +681,7 @@ impl Terminals {
 fn write_ended(id: Id) {
     LIVE.with_borrow(|live| {
         if let Some(l) = live.get(&id) {
-            l.terminal.write_text("\r\n\x1b[2mThis terminal has ended.\x1b[22m\r\n");
+            let _ = l.terminal.write_text("\r\n\x1b[2mThis terminal has ended.\x1b[22m\r\n");
         }
     });
 }
