@@ -399,7 +399,7 @@ fn bubble(store: Store, channel_id: Id, thread_root: Option<Id>, user_id: Id) ->
                             div(class="message-body break-words text-[15px] leading-relaxed text-text", dangerously_set_inner_html=text)
                         },
                     })
-                    (shown.with(|(_, left)| crate::attachments::chips_view(left)))
+                    (crate::attachments::chips_view(&shown.with(|(_, left)| left.clone())))
                 }
             }
         }
