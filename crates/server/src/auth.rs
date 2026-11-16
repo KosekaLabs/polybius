@@ -149,15 +149,14 @@ async fn open_session(db: &Db, user_id: Id, secure: bool) -> ApiResult<Cookie<'s
     Ok(session_cookie(token, secure))
 }
 
-/// The columns `user_from` reads, in order (from `users`, unaliased: whether they hold admin and may update are their
-/// grants, `access.rs`).
+/// The columns `user_from` reads, in order (from `users`, unaliased: whether they may update is their grants, admin or
+/// update, `access.rs`).
 pub const USER_COLUMNS: &str = "id, username, display_name, role, is_agent, avatar,
-    (SELECT COUNT(*) FROM grants g WHERE g.user_id = users.id AND g.power = 'admin'),
-    (SELECT COUNT(*) FROM grants g WHERE g.user_id = users.id AND g.power = 'update'),
+    (SELECT COUNT(*) FROM grants g WHERE g.user_id = users.id AND g.power IN ('admin', 'update')),
     github_login, github_id, bio";
 
 /// How many columns `USER_COLUMNS` names.
-const USER_COLUMN_COUNT: usize = 11;
+const USER_COLUMN_COUNT: usize = 10;
 
 /// A user from a row that starts with `USER_COLUMNS`. An admin always may update Polybius; an agent is never an admin,
 /// whatever was kept.
@@ -170,20 +169,17 @@ pub fn user_from(row: &turso::Row) -> turso::Result<User> {
     } else {
         Role::Member
     };
-    let is_admin = !is_agent && row.get::<i64>(6)? > 0;
-    let granted = row.get::<i64>(7)? > 0;
     Ok(User {
         id: row.get(0)?,
         username: row.get(1)?,
         display_name: row.get(2)?,
         role,
-        is_admin,
         is_agent,
         avatar: row.get(5)?,
-        may_update: is_admin || granted,
-        github_login: row.get(8)?,
-        github_id: row.get(9)?,
-        bio: row.get(10)?,
+        may_update: row.get::<i64>(6)? > 0,
+        github_login: row.get(7)?,
+        github_id: row.get(8)?,
+        bio: row.get(9)?,
     })
 }
 
@@ -379,7 +375,6 @@ async fn create_account(
         username: username.to_owned(),
         display_name: display_name.to_owned(),
         role: if first { Role::Head } else { Role::Member },
-        is_admin: first,
         is_agent: false,
         avatar: None,
         may_update: first,

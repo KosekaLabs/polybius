@@ -11,7 +11,8 @@ use std::{
 use gloo_timers::future::TimeoutFuture;
 use polybius_protocol::{
     AgentJob, Attachment, Channel, ChannelKind, ChannelOrder, ConflictFile, Draft as SharedDraft, Entry, Event, Id, Message,
-    PartyStatus, PlaceActivity, ReadMark, Resolved, Side, Space, Thread, User, Workspace,
+    MonitorHolder, PartyStatus, PlaceActivity, Powers, ReadMark, Resolved, Role, Side, Space, Thread, User, Workspace,
+    access::{self, Act, Standing},
 };
 use serde::{Deserialize, Serialize};
 use sycamore::prelude::*;
@@ -346,10 +347,16 @@ pub struct Store {
     pub jobs: Signal<Vec<AgentJob>>,
     /// Which live connection is current: each sign-in starts a new one, and an older one stops.
     pub live_generation: Signal<u32>,
-    /// Whether the person has a terminal on the server (the admin, when the server has them on).
+    /// Whether the person has a terminal on the server (an admin, when the server has them on).
     pub terminal: Signal<bool>,
-    /// The parties the admin lets watch the server's resources (the admin always may, and is not listed).
+    /// The parties granted to watch the server's resources (the admins always may, and are not listed).
     pub monitors: Signal<Vec<Id>>,
+    /// Those grants, each with who made it (an admin, or a head passing it on).
+    pub monitor_grants: Signal<Vec<MonitorHolder>>,
+    /// The powers the person holds over the server (`access`): admin, may update, may watch it, may let others watch.
+    pub powers: Signal<Powers>,
+    /// The admins, as an admin is told them (empty for anyone else).
+    pub admins: Signal<Vec<Id>>,
     /// Each party's status: whether they are here, what they are doing (never where), an agent's work.
     pub statuses: Signal<HashMap<Id, PartyStatus>>,
     /// What people are doing now in the conversations the person is in.
@@ -446,6 +453,9 @@ impl Store {
             jobs: create_signal(Vec::new()),
             terminal: create_signal(false),
             monitors: create_signal(Vec::new()),
+            monitor_grants: create_signal(Vec::new()),
+            powers: create_signal(Powers::default()),
+            admins: create_signal(Vec::new()),
             statuses: create_signal(HashMap::new()),
             activities: create_signal(Vec::new()),
             shared_drafts: create_signal(Vec::new()),
@@ -528,15 +538,53 @@ impl Store {
         }
     }
 
-    /// Whether the person signed in is an admin.
-    pub fn is_admin(&self) -> bool {
-        self.me.with(|me| me.as_ref().is_some_and(|u| u.is_admin))
+    /// Where the person signed in stands: their role in the workspace and their powers (tracked), if anyone is.
+    pub fn me_standing(&self) -> Option<Standing> {
+        let powers = self.powers.get();
+        self.me.with(|me| me.as_ref().map(|me| Standing::new(me, powers)))
     }
 
-    /// Whether the person may watch the server's resources: the admin, and those the admin lets.
+    /// Whether the person may do `act`, as the server decides it (`access::may`; a channel's act asks `may_in`).
+    pub fn may(&self, act: Act) -> bool {
+        self.me_standing().is_some_and(|standing| access::may(&standing, act, None))
+    }
+
+    /// Whether the person may do `act` in the channel `id` (one they see).
+    pub fn may_in(&self, act: Act, id: Id) -> bool {
+        let Some(standing) = self.me_standing() else { return false };
+        self.channel(id).is_some_and(|channel| access::may(&standing, act, Some(&channel)))
+    }
+
+    /// Whether the person may do `act`, read without tracking (in an event's handler, or a view built once).
+    pub fn may_untracked(&self, act: Act) -> bool {
+        untrack(|| self.may(act))
+    }
+
+    /// Whether the person may watch the server's resources: an admin, and those granted it.
     pub fn may_monitor(&self) -> bool {
-        let me = self.me_id();
-        self.is_admin() || self.monitors.with(|ids| ids.contains(&me))
+        self.may(Act::WatchServer)
+    }
+
+    /// The badge `user_id` shows (tracked): in the channel `channel` if given, `Lead` when they lead it, else their
+    /// role in the workspace (`access::role_in`).
+    pub fn role_of(&self, user_id: Id, channel: Option<Id>) -> Option<Role> {
+        let channel = channel.and_then(|id| self.channel(id));
+        self.user(user_id).map(|user| access::role_in(&user, channel.as_ref()))
+    }
+
+    /// Asks the server who the admins are, when the person is one (the admins' list shows them, and those who may
+    /// update are told apart from them).
+    pub fn load_admins(&self) {
+        if !self.powers.get_untracked().admin {
+            self.admins.set(Vec::new());
+            return;
+        }
+        let admins = self.admins;
+        spawn_local(async move {
+            if let Ok(ids) = api::get::<Vec<Id>>("/api/admins").await {
+                admins.set(ids);
+            }
+        });
     }
 
     /// Shows a problem. A 401 means the session ended (signed out elsewhere, or expired): back to the sign-in screen,
@@ -600,6 +648,9 @@ impl Store {
         self.space.set(workspace.space);
         self.terminal.set(workspace.terminal);
         self.monitors.set(workspace.monitors);
+        self.monitor_grants.set(workspace.monitor_grants);
+        self.powers.set(workspace.powers);
+        self.load_admins();
         self.server_version.set(Some(workspace.version));
         self.update_available.set(workspace.update_available);
         self.statuses.set(workspace.statuses.into_iter().map(|s| (s.user_id, s)).collect());
@@ -986,8 +1037,19 @@ impl Store {
             Event::ArchivedChanged => self.archived_version.update(|v| *v += 1),
             Event::TerminalsChanged => self.terminals_version.update(|v| *v = v.wrapping_add(1)),
             Event::UpdateAvailable { available } => self.update_available.set(available),
-            Event::MonitorHolders(holders) => self.monitors.set(holders.iter().map(|h| h.user_id).collect()),
-            Event::PowersChanged(_) | Event::AdminsChanged(_) => {}
+            Event::MonitorHolders(holders) => {
+                self.monitors.set(holders.iter().map(|h| h.user_id).collect());
+                self.monitor_grants.set(holders);
+            }
+            Event::PowersChanged(powers) => {
+                self.powers.set(powers);
+                self.load_admins();
+            }
+            Event::AdminsChanged(ids) => {
+                if self.powers.get_untracked().admin {
+                    self.admins.set(ids);
+                }
+            }
             Event::ChannelOrder(ChannelOrder { order }) => {
                 // While the admin's own changes are on their way, the server's word waits for the last of them (an
                 // order from before them would show a moment, then go).

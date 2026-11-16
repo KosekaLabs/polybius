@@ -410,7 +410,8 @@ pub fn attachments_view(
     if message.attachments.is_empty() {
         return view! {};
     }
-    let sender_or_admin = store.me.with_untracked(|me| me.as_ref().is_some_and(|u| u.id == message.author_id || u.is_admin));
+    let sender_or_admin = message.author_id == store.me_id()
+        || untrack(|| store.may_in(polybius_protocol::access::Act::Moderate, message.channel_id));
     let place = (message.channel_id, message.author_id);
     let files: Vec<Attachment> = message.attachments.iter().filter(|a| a.kind != AttachmentKind::Voice).cloned().collect();
     let left = create_selector(move || {

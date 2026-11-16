@@ -103,6 +103,7 @@ pub type Timestamp = i64;
 
 /// A member of the workspace, as everyone else sees them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "UserWire", from = "UserWire")]
 pub struct User {
     pub id: Id,
     /// The handle used in mentions, lowercase, unique in the workspace.
@@ -110,32 +111,82 @@ pub struct User {
     /// The name shown beside messages.
     pub display_name: String,
     /// Their role in the workspace: a head, a member or an agent (`access::workspace_role` reads it). A channel's
-    /// leads are the channel's to say (`Channel::leads`).
-    #[serde(default)]
+    /// leads are the channel's to say (`Channel::leads`). Powers are no role: each person is told their own
+    /// (`Workspace::powers`).
     pub role: Role,
-    /// (Deprecated: whether they are an admin, for the pages of the release before roles. Powers are now told to each
-    /// person alone, `Workspace::powers`.)
-    #[serde(default)]
-    pub is_admin: bool,
     /// An agent (Claude), not a person: it answers when mentioned, and in direct messages.
-    #[serde(default)]
     pub is_agent: bool,
     /// The version of their profile picture (shown from `GET /api/users/{id}/avatar?v={version}`), or none.
-    #[serde(default)]
     pub avatar: Option<i64>,
     /// Whether they may update Polybius (and roll it back): an admin always, anyone else once an admin lets them.
-    #[serde(default, alias = "may_deploy")]
     pub may_update: bool,
     /// The GitHub account they linked, by its login, if they did: their commits, and those made at their request,
     /// show as theirs there.
-    #[serde(default)]
     pub github_login: Option<String>,
     /// That account's number on GitHub, which the address of their commits carries.
-    #[serde(default)]
     pub github_id: Option<i64>,
     /// A few words about them, shown on their profile (empty for none).
-    #[serde(default)]
     pub bio: String,
+}
+
+/// `User` as it is sent and read. It also says `is_admin`, for the pages of the release before roles, which cannot read
+/// a party without it (a head shows to them as their admin; they are told to reload); it is never read back.
+#[derive(Serialize, Deserialize)]
+struct UserWire {
+    id: Id,
+    username: String,
+    display_name: String,
+    #[serde(default)]
+    role: Role,
+    #[serde(default, skip_deserializing)]
+    is_admin: bool,
+    #[serde(default)]
+    is_agent: bool,
+    #[serde(default)]
+    avatar: Option<i64>,
+    #[serde(default, alias = "may_deploy")]
+    may_update: bool,
+    #[serde(default)]
+    github_login: Option<String>,
+    #[serde(default)]
+    github_id: Option<i64>,
+    #[serde(default)]
+    bio: String,
+}
+
+impl From<User> for UserWire {
+    fn from(u: User) -> Self {
+        UserWire {
+            is_admin: u.role == Role::Head && !u.is_agent,
+            id: u.id,
+            username: u.username,
+            display_name: u.display_name,
+            role: u.role,
+            is_agent: u.is_agent,
+            avatar: u.avatar,
+            may_update: u.may_update,
+            github_login: u.github_login,
+            github_id: u.github_id,
+            bio: u.bio,
+        }
+    }
+}
+
+impl From<UserWire> for User {
+    fn from(u: UserWire) -> Self {
+        User {
+            id: u.id,
+            username: u.username,
+            display_name: u.display_name,
+            role: u.role,
+            is_agent: u.is_agent,
+            avatar: u.avatar,
+            may_update: u.may_update,
+            github_login: u.github_login,
+            github_id: u.github_id,
+            bio: u.bio,
+        }
+    }
 }
 
 /// What `GET /api/session` answers: who is signed in, and the powers they hold.
@@ -419,7 +470,7 @@ pub struct LinkGithub {
     pub login: String,
 }
 
-/// What `PATCH /api/parties/{id}` takes (the admin, for an agent): the name shown and the words about it on its
+/// What `PATCH /api/parties/{id}` takes (a head, for an agent): the name shown and the words about it on its
 /// profile, each changed only if given.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EditParty {
@@ -429,7 +480,7 @@ pub struct EditParty {
     pub bio: Option<String>,
 }
 
-/// An agent's scheduled looks (`GET` and `PUT /api/agents/{id}/looks`, the admin only): whether it looks in on
+/// An agent's scheduled looks (`GET` and `PUT /api/agents/{id}/looks`, the heads only): whether it looks in on
 /// channels on its own at all, and how often at each. A change applies at once; each look still comes one interval
 /// after the last one started (soon, when that is past).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -456,7 +507,7 @@ pub const MIN_LOOK_MINUTES: i64 = 5;
 pub const MAX_LOOK_MINUTES: i64 = 7 * 24 * 60;
 
 /// How many subagents an agent may run at once, for all its work together (`GET` and `PUT /api/agents/{id}/subagents`,
-/// the admin only): from 0 to `MAX_SUBAGENTS`, `DEFAULT_SUBAGENTS` until the admin sets it. The agent is told it at each
+/// the heads only): from 0 to `MAX_SUBAGENTS`, `DEFAULT_SUBAGENTS` until a head sets it. The agent is told it at each
 /// turn, and Polybius refuses a subagent beyond it; a limit lowered stops none already running.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubagentLimit {
@@ -466,8 +517,8 @@ pub struct SubagentLimit {
 pub const MAX_SUBAGENTS: u32 = 10;
 pub const DEFAULT_SUBAGENTS: u32 = 4;
 
-/// How long each of an agent's sessions may run (`GET` and `PUT /api/agents/{id}/session-limit`, the admin only): a
-/// number of hours, from 1 to `MAX_SESSION_HOURS`, or none for no limit; `DEFAULT_SESSION_HOURS` until the admin sets
+/// How long each of an agent's sessions may run (`GET` and `PUT /api/agents/{id}/session-limit`, the heads only): a
+/// number of hours, from 1 to `MAX_SESSION_HOURS`, or none for no limit; `DEFAULT_SESSION_HOURS` until a head sets
 /// it. Its piece of work run once (not in a session) has the same limit. Near its limit, a session at work is told to
 /// round things up, and at it to finish, with a few minutes more before it is closed. A change applies at once, to the
 /// sessions running too.
@@ -492,8 +543,8 @@ pub struct AgentWake {
 /// How long a person must have been offline for their return to be told to the agents, in minutes.
 pub const WAKE_AWAY_MINUTES: i64 = 10;
 
-/// Whether an agent's commands may use the server's graphics cards (`GET` and `PUT /api/agents/{id}/gpu`, the admin
-/// only; off until the admin turns it on): its container then has the cards' devices, and runs CUDA, Vulkan or wgpu
+/// Whether an agent's commands may use the server's graphics cards (`GET` and `PUT /api/agents/{id}/gpu`, the admins
+/// only; off until an admin turns it on): its container then has the cards' devices, and runs CUDA, Vulkan or wgpu
 /// programs on them. `found` is only said, never taken: whether the server has a card the container could be given.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentGpu {
@@ -502,8 +553,8 @@ pub struct AgentGpu {
     pub found: bool,
 }
 
-/// A folder of the server the admin lets an agent reach, at the same path in its container: read only, or written to
-/// when `writable`, for the admin's requests (and the scheduled looks), or, with `channel`, for the requests of anyone
+/// A folder of the server the admins let an agent reach, at the same path in its container: read only, or written to
+/// when `writable`, for the admins' requests (and the scheduled looks), or, with `channel`, for the requests of anyone
 /// who may change that channel (read only for the others).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentFolder {
@@ -514,7 +565,7 @@ pub struct AgentFolder {
     pub channel: Option<Id>,
 }
 
-/// What `GET` and `PUT /api/agents/{id}/folders` say and take (the admin only): the server folders an agent reaches,
+/// What `GET` and `PUT /api/agents/{id}/folders` say and take (the admins only): the server folders an agent reaches,
 /// `MAX_AGENT_FOLDERS` at most. Never the root, the server's home or its hidden folders, nor the workspace's own folder.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentFolders {
@@ -549,7 +600,7 @@ pub fn clean_bio(raw: &str) -> Result<String, &'static str> {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartyProfile {
     pub party: Id,
-    /// The projects (channels with a repository) both are in, by name; every project the party is in for the admin.
+    /// The projects (channels with a repository) both are in, by name; every project the party is in for a head.
     pub projects: Vec<ChannelName>,
     /// The project the figures are for, if one was chosen.
     #[serde(default)]
@@ -561,7 +612,7 @@ pub struct PartyProfile {
 
 /// The time a party spent in Polybius (a person: with a page of theirs open and visible; an agent: with a turn of its
 /// running), over a period (`GET /api/parties/{id}/time?from=&to=`), as the one asking may see it: only the time in
-/// conversations both are in, or in none (the admin sees all). Projects do not filter it.
+/// conversations both are in, or in none (a head sees all). Projects do not filter it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimeConnected {
     /// When the server began to record it (none before it ever did).
@@ -597,7 +648,8 @@ pub struct ViewingSignal {
     pub viewing: Option<Id>,
 }
 
-/// A channel as a list names it: its id, its name and its icon, and whether the party it is listed for manages it.
+/// A channel as a list names it: its id, its name and its icon, and whether the party it is listed for leads it
+/// (`manages`, its name from before leads).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelName {
     pub id: Id,
@@ -610,7 +662,7 @@ pub struct ChannelName {
     pub manages: bool,
 }
 
-/// The channels a party is in (not the direct conversations), as the admin sees them in the settings
+/// The channels a party is in (not the direct conversations), as the heads see them in the settings
 /// (`GET /api/parties`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartyChannels {
@@ -625,19 +677,19 @@ pub struct ChangePassword {
     pub new: String,
 }
 
-/// The space everyone here belongs to: its name, its icon and what the admin chose for it.
+/// The space everyone here belongs to: its name, its icon and what its heads chose for it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Space {
     pub name: String,
-    /// The version of the icon the admin set for the workspace (shown from `GET /api/space/icon?v={version}`), or none
+    /// The version of the icon a head set for the workspace (shown from `GET /api/space/icon?v={version}`), or none
     /// for Polybius's own.
     #[serde(default)]
     pub icon: Option<i64>,
-    /// The branch a new repository starts on (the admin sets it; `main` until then). Each repository's main branch is
+    /// The branch a new repository starts on (a head sets it; `main` until then). Each repository's main branch is
     /// where its own `HEAD` points: an imported project keeps its own.
     #[serde(default = "main_branch")]
     pub default_branch: String,
-    /// Whether the agent reads only the channels of the person asking (the admin's requests read all): only their
+    /// Whether the agent reads only the channels of the person asking (the heads' requests read all): only their
     /// repositories are given to it, listed and read. Off, it reads every channel, whoever asks.
     #[serde(default)]
     pub agent_reads_own_channels: bool,
@@ -647,7 +699,7 @@ fn main_branch() -> String {
     "main".to_owned()
 }
 
-/// What `PATCH /api/space` takes: an admin renames the space, sets the branch new repositories start on, or what the
+/// What `PATCH /api/space` takes: a head renames the space, sets the branch new repositories start on, or what the
 /// agent reads, each if given.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EditSpace {
@@ -714,7 +766,7 @@ pub struct Channel {
     /// Whether it has a project folder (notes, whiteboards, files): none until a member adds one.
     #[serde(default)]
     pub has_folder: bool,
-    /// Who created it (who may remove others from it, with the admins).
+    /// Who created it (and so led it first).
     #[serde(default)]
     pub created_by: Id,
     /// Its repository (code beside the conversation), if a member added one.
@@ -728,8 +780,8 @@ pub struct Channel {
     /// shows in place of its icon.
     #[serde(default)]
     pub picture: Option<i64>,
-    /// When the admin archived it, if it is archived: it keeps everything, but no one is in it and no one sees it
-    /// listed, until the admin brings it back.
+    /// When it was archived (by one of its leads, or a head), if it is: it keeps everything, but no one is in it and no
+    /// one sees it listed, until a head brings it back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<Timestamp>,
 }
@@ -738,12 +790,6 @@ impl Channel {
     /// The name people see: its display name, else its slug.
     pub fn shown_name(&self) -> &str {
         if self.display_name.is_empty() { &self.name } else { &self.display_name }
-    }
-
-    /// Whether `user` runs it (its display name, icon and topic, who is in it): one of its leads, or a head
-    /// (`access::may`). Never an agent, and a direct conversation has nothing to run.
-    pub fn manageable_by(&self, user: &User) -> bool {
-        self.kind == ChannelKind::Channel && access::may(&access::Standing::of(user), access::Act::EditChannel, Some(self))
     }
 }
 
@@ -807,24 +853,24 @@ pub struct FormerMember {
     pub archived_at: Timestamp,
 }
 
-/// An archived channel, as the admin sees it (`GET /api/channels/archived`): the channel, and who was in it when it was
-/// archived (the admin included, if they were).
+/// An archived channel, as the heads see it (`GET /api/channels/archived`): the channel, and who was in it when it was
+/// archived.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArchivedChannel {
     pub channel: Channel,
     pub former_members: Vec<FormerMember>,
 }
 
-/// The channels' order, which the admin sets for everyone: each person sees their own channels in it. `PUT
+/// The channels' order, which the heads set for everyone: each person sees their own channels in it. `PUT
 /// /api/channels/order` takes some channels in their new order (they take the places they held, the others stay where
-/// they are) and answers the admin's channels in the workspace's order; `Event::ChannelOrder` and
+/// they are) and answers the head's channels in the workspace's order; `Event::ChannelOrder` and
 /// `Workspace::channel_order` give each person their own channels in it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelOrder {
     pub order: Vec<Id>,
 }
 
-/// Which archived channels an agent may read, as the admin sets it: none (the default), all of them, or only those
+/// Which archived channels an agent may read, as the heads set it: none (the default), all of them, or only those
 /// listed. It reads them only (their repositories, read only, and their messages), never changes them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -844,7 +890,7 @@ pub struct ArchivedAccess {
     pub channels: Vec<Id>,
 }
 
-/// What `POST /api/channels/{id}/unarchive` takes: the former members invited back. The admin is always in it again;
+/// What `POST /api/channels/{id}/unarchive` takes: the former members invited back. The head bringing it back is always in it again, as its lead;
 /// no one else is unless chosen here.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Unarchive {
@@ -852,7 +898,7 @@ pub struct Unarchive {
     pub reinvite: Vec<Id>,
 }
 
-/// What `DELETE /api/channels/{id}` takes: the channel's display name, typed by the admin to confirm.
+/// What `DELETE /api/channels/{id}` takes: the channel's display name, typed by a head to confirm.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeleteChannel {
     pub confirm: String,
@@ -911,10 +957,11 @@ impl Message {
 }
 
 /// Something the agent asks to be allowed to do as it works (a command, a change to a file, carrying out its plan),
-/// a new version of the workspace's instructions it proposes, a read of one of the admin's terminals, or commits it
+/// a new version of the workspace's instructions it proposes, a read of one of the server's terminals, or commits it
 /// made that are attributed to someone else, answered in the conversation (`POST /api/agent/requests/{id}`).
-/// `deciders` says who may answer: `members` (the conversation's members, and the admin), `admins` (the admin only, as
-/// the admin chose) or `admin` (a proposal, a terminal's read or held commits: the admin, always); `state` is
+/// `deciders` says who may answer: `members` (the conversation's members, and the heads), `heads` (the heads only, as
+/// they chose; a proposal or held commits, always) or `admin` (a terminal's read: an admin; cards from before heads
+/// say it of proposals and held commits too, which the heads decide); `state` is
 /// `pending`, `allowed`, `denied`, `expired` or, for a proposal whose file changed since (or held commits whose branch
 /// changed since), `outdated`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -933,11 +980,11 @@ pub struct PermissionRequest {
     /// When it was answered, or expired (none while it waits).
     #[serde(default)]
     pub decided_at: Option<Timestamp>,
-    /// A request to read one of the admin's terminals: which one, and how much of it.
+    /// A request to read one of the server's terminals: which one, and how much of it.
     #[serde(default)]
     pub terminal: Option<TerminalRead>,
     /// Commits the agent made that are attributed to someone else than whom it worked for (or itself), held on a
-    /// branch of their own until the admin approves them (they come in then) or denies them.
+    /// branch of their own until a head approves them (they come in then) or denies them.
     #[serde(default)]
     pub authorship: Option<HeldCommits>,
 }
@@ -973,8 +1020,8 @@ pub struct HeldCommit {
     pub committer: Option<String>,
 }
 
-/// What the agent asks to read of one of the admin's terminals: the terminal, by its name (`Terminal 2`), and how many
-/// of its last lines, given once, read only, if the admin approves.
+/// What the agent asks to read of one of the server's terminals: the terminal, by its name (`Terminal 2`), and how many
+/// of its last lines, given once, read only, if an admin approves.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalRead {
     pub session: String,
@@ -1096,12 +1143,12 @@ pub struct Workspace {
     pub me: User,
     pub users: Vec<User>,
     pub channels: Vec<Channel>,
-    /// The person's channels in the order the admin set (`ChannelOrder`).
+    /// The person's channels in the order the heads set (`ChannelOrder`).
     #[serde(default)]
     pub channel_order: Vec<Id>,
     #[serde(default)]
     pub space: Space,
-    /// Whether the person has a terminal on the server: the admin, when the server has them on (`POLYBIUS_TERMINAL=1`).
+    /// Whether the person has a terminal on the server: an admin, when the server has them on (`POLYBIUS_TERMINAL=1`).
     #[serde(default)]
     pub terminal: bool,
     /// The parties granted to watch the server's resources (the admins always may, and are not listed).
@@ -1248,7 +1295,7 @@ pub enum Event {
     },
     /// A party read a place further (sent to the conversation's members).
     Read(ReadMark),
-    /// A channel was archived, brought back or deleted, so the list of archived channels changed (sent to the admin).
+    /// A channel was archived, brought back or deleted, so the list of archived channels changed (sent to the heads).
     ArchivedChanged,
     /// Whether an update of Polybius, or a newer version of it, is out (sent to those who may update, when a check
     /// finds it changed).
@@ -1269,7 +1316,7 @@ pub enum Event {
     DevicesChanged {
         user_id: Id,
     },
-    /// A terminal on the server opened, or closed or ended (sent to the admin, whose devices read the list again).
+    /// A terminal on the server opened, or closed or ended (sent to the admins, whose devices read the list again).
     TerminalsChanged,
 }
 
@@ -1279,7 +1326,7 @@ pub enum Event {
 /// server's own programs at its path. Made when it is first used.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DataFolder {
-    /// Where it is on the server, which is where the agent sees it too: said to the admin only (empty for others).
+    /// Where it is on the server, which is where the agent sees it too: said to the admins only (empty for others).
     #[serde(default)]
     pub path: String,
     pub exists: bool,
@@ -1671,7 +1718,7 @@ pub struct NewPull {
     pub target: String,
 }
 
-/// What `PATCH /api/pulls/{id}` takes: a new title or description (its author, or an admin), or a new state (closed,
+/// What `PATCH /api/pulls/{id}` takes: a new title or description (its author, or one of the channel's leads, or a head), or a new state (closed,
 /// or open again), each only if given.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EditPull {
@@ -1983,7 +2030,7 @@ pub struct BuildClean {
     pub asked: bool,
 }
 
-/// What `GET /api/builds` answers (the admin only): whether Polybius cleans its build folders by itself (once a day at
+/// What `GET /api/builds` answers (the admins only): whether Polybius cleans its build folders by itself (once a day at
 /// a quiet moment, and after each update), what it removes (what was not used for `unused_days`) and how large it lets
 /// each folder grow (`limit_gb`), what the folders hold now (and in all), the last clean, and whether one is under way.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1999,7 +2046,7 @@ pub struct Builds {
     pub cleaning: bool,
 }
 
-/// What `PUT /api/builds` takes (the admin only): each setting given.
+/// What `PUT /api/builds` takes (the admins only): each setting given.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EditBuilds {
     #[serde(default)]
@@ -2058,7 +2105,7 @@ pub struct UpdateNotice {
     pub at: Timestamp,
 }
 
-/// What `GET /api/updates` answers (the admin, and those the admin lets update): the git source Polybius follows and
+/// What `GET /api/updates` answers (the admins, and those an admin lets update): the git source Polybius follows and
 /// what it follows there (a version branch `vN`, `dev`, or a tag `vN-phase.i`), the version running, the newest
 /// commit of what it follows when the last check found it, whether that is an update, the new commits (newest first,
 /// the first few) and how many there are in all, the newer versions out (newer version branches when it follows one,
@@ -2101,7 +2148,7 @@ pub struct Updates {
     pub problem: Option<String>,
 }
 
-/// What `PUT /api/updates/grants/{user_id}` takes (the admin only): whether that party may update Polybius.
+/// What `PUT /api/updates/grants/{user_id}` takes (the admins only): whether that party may update Polybius.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UpdateGrant {
     pub may_update: bool,
@@ -2115,7 +2162,7 @@ pub enum Announce {
     In(Id),
 }
 
-/// What `PUT /api/updates` takes, each only if given: the source (the admin only; empty: the default), what is followed
+/// What `PUT /api/updates` takes, each only if given: the source (the admins only; empty: the default), what is followed
 /// (empty: the default), and where updates are announced.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EditUpdates {
@@ -2134,7 +2181,7 @@ pub struct Choice {
     pub label: String,
 }
 
-/// What `GET /api/agent` answers (admins only): the agent, what it answers through, the model it uses and how hard it
+/// What `GET /api/agent` answers (heads only): the agent, what it answers through, the model it uses and how hard it
 /// thinks (its effort: none means the backend's own default), the choices for both (no models: any model the backend
 /// knows, written out), what it may do on its own as it works (its permission mode, and the modes: none when it does
 /// not work in the workspace), and whether it can work in the workspace (if not, why).
@@ -2149,7 +2196,7 @@ pub struct AgentSetup {
     pub efforts: Vec<Choice>,
     pub permissions: String,
     pub permission_modes: Vec<Choice>,
-    /// Who approves what the agent asks to do as it works (outside bypass): `members` or `admins`, and the choices
+    /// Who approves what the agent asks to do as it works (outside bypass): `members` or `heads`, and the choices
     /// (none when it does not work in the workspace).
     #[serde(default)]
     pub approvals: String,
@@ -2192,7 +2239,7 @@ pub struct AgentJob {
     pub waiting: bool,
 }
 
-/// What `POST /api/agent/stop` takes: where the work to stop is (only the admin may stop it).
+/// What `POST /api/agent/stop` takes: where the work to stop is (only a head may stop it).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StopAgent {
     pub channel_id: Id,
@@ -2203,7 +2250,7 @@ pub struct StopAgent {
     pub id: Option<u64>,
 }
 
-/// What `GET /api/agents/work` answers for each agent with work under way (the admin only): in how many places
+/// What `GET /api/agents/work` answers for each agent with work under way (the heads only): in how many places
 /// (a channel's thread, a direct conversation, or a thread in one) it has work nobody has stopped yet, waiting ones
 /// included, and in how many more its work is being stopped (it ends once what it did has come in).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2258,7 +2305,7 @@ pub struct ImportRepository {
     pub token: Option<String>,
 }
 
-/// A terminal on the server, open for the admin (`GET /api/terminal/sessions` lists them; `POLYBIUS_TERMINAL=1`).
+/// A terminal on the server, open for the admins (`GET /api/terminal/sessions` lists them; `POLYBIUS_TERMINAL=1`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalSession {
     pub id: Id,

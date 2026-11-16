@@ -1288,7 +1288,6 @@ pub(crate) mod tests {
             username: "ada".into(),
             display_name: "Ada".into(),
             role: polybius_protocol::Role::Head,
-            is_admin: true,
             is_agent: false,
             avatar: None,
             may_update: true,

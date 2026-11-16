@@ -510,7 +510,7 @@ struct Choices {
 fn pull_body(store: Store, view: PullView, choices: Choices) -> View {
     let PullView { pull, compare } = view;
     let me = store.me_id();
-    let is_admin = store.is_admin();
+    let moderates = untrack(|| store.may_in(polybius_protocol::access::Act::Moderate, pull.channel_id));
     let id = pull.id;
     let Choices { busy, method, editing, title_draft, body_draft, .. } = choices;
 
@@ -565,7 +565,7 @@ fn pull_body(store: Store, view: PullView, choices: Choices) -> View {
         let html = markdown::render(&pull.body, &usernames, None);
         view! { div(class="message-body readme break-words text-[15px] leading-relaxed", dangerously_set_inner_html=html, on:click=crate::notes::follow_link) }
     };
-    let may_rewrite = pull.author_id == me || is_admin;
+    let may_rewrite = pull.author_id == me || moderates;
     let open = pull.state == PullState::Open;
 
     let reviews = pull

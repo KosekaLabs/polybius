@@ -20,7 +20,7 @@ use wasm_bindgen::{JsCast, closure::Closure};
 
 use crate::{
     keep::{self, Winner},
-    parties::role_tag_of,
+    parties::role_tag_in,
     store::{Draft, DraftFile, DraftKey, Store},
     ui::avatar,
 };
@@ -376,7 +376,7 @@ fn bubble(store: Store, channel_id: Id, thread_root: Option<Id>, user_id: Id) ->
     let recording = create_selector(move || current.with(|d| d.as_ref().is_some_and(|d| d.recording)));
     let name = create_selector(move || store.user(user_id).map_or_else(|| "Someone".to_owned(), |u| u.display_name));
     let picture = avatar(store, user_id, "h-9 w-9 text-xs");
-    let tag = role_tag_of(store, user_id);
+    let tag = role_tag_in(store, user_id, store.current.get_untracked());
     view! {
         div(class="draft-live spawn mt-1", aria-live="off") {
             div(class="flex-none") { (picture) }

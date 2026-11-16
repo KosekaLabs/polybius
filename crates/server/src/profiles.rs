@@ -346,7 +346,6 @@ mod tests {
             username: String::new(),
             display_name: String::new(),
             role: if head { polybius_protocol::Role::Head } else { polybius_protocol::Role::Member },
-            is_admin: false,
             is_agent: false,
             avatar: None,
             may_update: false,

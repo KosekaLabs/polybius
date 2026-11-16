@@ -1855,7 +1855,6 @@ mod tests {
             username: "ada".into(),
             display_name: "Ada <Lovelace>".into(),
             role: polybius_protocol::Role::Member,
-            is_admin: false,
             is_agent: false,
             avatar: None,
             may_update: false,

@@ -74,8 +74,13 @@ pub enum Role {
 }
 
 impl Role {
-    /// The word shown in its badge.
+    /// The word shown in its badge, small and quiet beside a name: `head`, `lead`, `member`, `agent`.
     pub fn label(self) -> &'static str {
+        self.id()
+    }
+
+    /// Its name, as a phrase opens with it: `Head`, `Lead`, `Member`, `Agent`.
+    pub fn name(self) -> &'static str {
         match self {
             Role::Head => "Head",
             Role::Lead => "Lead",
@@ -329,7 +334,6 @@ mod tests {
             username: format!("u{id}"),
             display_name: format!("U{id}"),
             role,
-            is_admin: false,
             is_agent: role == Role::Agent,
             avatar: None,
             may_update: false,
@@ -488,6 +492,24 @@ mod tests {
         assert_eq!(role_in(&party(1, Role::Head), Some(&led_by_head)), Role::Lead);
         // No one shows as a workspace's lead, whatever was kept.
         assert_eq!(role_in(&party(6, Role::Lead), None), Role::Member);
+    }
+
+    #[test]
+    fn a_party_still_says_is_admin_to_the_pages_before_roles() {
+        let sent = serde_json::to_value(party(1, Role::Head)).unwrap();
+        assert_eq!((sent["role"].as_str(), sent["is_admin"].as_bool()), (Some("head"), Some(true)));
+        assert_eq!(serde_json::to_value(party(2, Role::Member)).unwrap()["is_admin"], false);
+        // Read back, it counts for nothing; a party from before roles reads as a member.
+        let read: User =
+            serde_json::from_value(serde_json::json!({ "id": 3, "username": "u3", "display_name": "U3", "is_admin": true }))
+                .unwrap();
+        assert_eq!(read.role, Role::Member);
+        assert_eq!(serde_json::from_value::<User>(sent).unwrap(), party(1, Role::Head));
+        // And a session says who it is and its powers side by side.
+        let session = crate::Session { me: party(1, Role::Head), powers: Powers { admin: true, ..Powers::default() } };
+        let said = serde_json::to_value(&session).unwrap();
+        assert_eq!((said["username"].as_str(), said["powers"]["admin"].as_bool()), (Some("u1"), Some(true)));
+        assert_eq!(serde_json::from_value::<crate::Session>(said).unwrap(), session);
     }
 
     #[test]
