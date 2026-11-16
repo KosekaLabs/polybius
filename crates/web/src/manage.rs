@@ -373,6 +373,11 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
         "Lets its commands run on the server's graphics cards (CUDA, Vulkan, wgpu). They are shared with whatever else runs on the server.",
         crate::agent_access::gpu_switch(store, id),
     );
+    let wake = right(
+        "Tell it when someone comes back online",
+        "After 10 minutes or more offline, once an hour at most for each person. It is told in its direct conversation with them, for it alone, and answers there only if it has something for them.",
+        crate::wake::wake_switch(store, id),
+    );
     let looks = crate::looks::section(store, id);
     let archived = crate::archived_reading::section(store, id);
     let folders = crate::agent_access::folders_section(store, id);
@@ -436,7 +441,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
             }
             div {
                 span(class="label mb-0") { "Rights" }
-                ul(class="divide-y divide-border text-sm") { (updates) (monitors) (subagents) (session) (gpu) }
+                ul(class="divide-y divide-border text-sm") { (updates) (monitors) (subagents) (session) (gpu) (wake) }
             }
             div {
                 span(class="label") { "Scheduled looks" }
