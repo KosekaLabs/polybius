@@ -209,6 +209,51 @@ mod tests {
         }
     }
 
+    /// The declarations of the first rule of styles.css with exactly this selector.
+    fn rule(css: &str, selector: &str) -> String {
+        let start = css.find(&format!("\t{selector} {{")).unwrap_or_else(|| panic!("no rule {selector}"));
+        let body = &css[start..];
+        body[body.find('{').unwrap() + 1..body.find('}').unwrap()].split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// An `rgb(r g b / a)` colour over an opaque one.
+    fn over(colour: &str, ground: [f64; 3]) -> [f64; 3] {
+        let inner = colour.trim().strip_prefix("rgb(").and_then(|c| c.strip_suffix(')')).unwrap();
+        let (channels, alpha) = inner.split_once('/').map_or((inner, 1.0), |(c, a)| (c, a.trim().parse().unwrap()));
+        let top = rgb(channels);
+        [0, 1, 2].map(|i| top[i] * alpha + ground[i] * (1.0 - alpha))
+    }
+
+    #[test]
+    fn the_unread_ring_shows_in_mono() {
+        // The ring is the accent, hidden until the entry is unread, and no theme draws it otherwise.
+        let css = include_str!("../styles.css");
+        let ring = rule(css, ".ring-frame::before");
+        assert!(ring.contains("border: 2px solid rgb(var(--accent));") && ring.contains("opacity: 0;"), "{ring}");
+        assert_eq!(rule(css, ".side-row.unread .ring-frame::before"), "opacity: 1;");
+        for sheet in [css, THEMES_CSS] {
+            for line in sheet.lines().filter(|l| l.contains("ring-frame")) {
+                assert!(!line.contains("data-theme") && !line.contains("data-mode"), "{line}");
+            }
+        }
+        // In Mono, light and dark, it stands out from the sidebar's glass as from the background and the surface.
+        let blocks = blocks();
+        for dark in [false, true] {
+            let mut tokens = palette(&blocks, Theme::Mono, false);
+            if dark {
+                tokens.extend(palette(&blocks, Theme::Mono, true));
+            }
+            let accent = rgb(&tokens["--accent"]);
+            let bg = rgb(&tokens["--bg"]);
+            for (ground, colour) in
+                [("--bg", bg), ("--surface", rgb(&tokens["--surface"])), ("--glass", over(&tokens["--glass"], bg))]
+            {
+                let ratio = contrast(accent, colour);
+                assert!(ratio >= 3.0, "Mono (dark: {dark}): the ring on {ground} is {ratio:.2}");
+            }
+        }
+    }
+
     #[test]
     fn the_accent_stands_out_on_every_theme() {
         // WCAG AA for a part of the interface (the unread ring, a chosen ball): 3:1 against the background and the
