@@ -461,7 +461,8 @@ impl Run {
 
 /// Follows a Claude Code run started with `--output-format stream-json --verbose`: reads its events as they come,
 /// tells `job`'s members each step it takes, and keeps its result. It is killed if someone stops `job`, or after
-/// `timeout` (if any). `layout` says where the workspace's root and the agent's copies are, left out of the paths shown.
+/// `timeout` (if any). `layout` says where the agent's container showed the workspace before its view (see
+/// `work::view`): the paths shown leave out its working folder, and that.
 pub async fn follow(mut child: tokio::process::Child, job: &Job, layout: &Layout, timeout: Option<Duration>) -> Run {
     // What it says on its error output is read alongside (so it never waits on a full pipe), its end kept.
     let stderr = child.stderr.take().map(|mut stream| {
@@ -554,16 +555,13 @@ fn shortened(text: &str) -> String {
     format!("{}…", kept.trim_end())
 }
 
-/// A path as people read it: within the agent's copies (`polybius/crates/…`), or the workspace's root.
+/// A path as people read it: from the agent's working folder (`polybius/crates/…`), see `work::view::short_path`.
 fn short_path(path: &str, layout: &Layout) -> String {
-    let root = layout.root().to_string_lossy();
-    let root = root.trim_end_matches('/');
-    let copies = format!("{}/", layout.copies().to_string_lossy().trim_end_matches('/'));
-    let path = path.strip_prefix(&copies).or_else(|| path.strip_prefix(&format!("{root}/"))).unwrap_or(path);
-    path.to_owned()
+    crate::work::view::short_path(path, layout)
 }
 
-/// A command as people read it: its first line, without the folder it starts in or its `nice`.
+/// A command as people read it: its first line, without the folder it starts in or its `nice`, its paths from the
+/// agent's working folder (see `work::view::short_command`).
 fn short_command(command: &str, layout: &Layout) -> String {
     let mut text = command.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
     loop {
@@ -578,10 +576,7 @@ fn short_command(command: &str, layout: &Layout) -> String {
             break;
         }
     }
-    let root = layout.root().to_string_lossy();
-    let copies = layout.copies();
-    text.replace(&format!("{}/", copies.to_string_lossy().trim_end_matches('/')), "")
-        .replace(&format!("{}/", root.trim_end_matches('/')), "")
+    crate::work::view::short_command(text, layout)
 }
 
 /// What a tool use of Claude Code's is, in words: "Reading crates/server/src/work.rs", "Running cargo test".
@@ -622,8 +617,14 @@ mod tests {
     #[test]
     fn steps_in_words() {
         let data = &Layout::legacy("/srv/space");
+        let read = step("Read", &json!({ "file_path": "/workspace/polybius/crates/server/src/work.rs" }), data);
+        assert_eq!(read, "Reading polybius/crates/server/src/work.rs");
+        // (By the path its container showed before, too.)
         let read = step("Read", &json!({ "file_path": "/srv/space/agent/work/polybius/crates/server/src/work.rs" }), data);
         assert_eq!(read, "Reading polybius/crates/server/src/work.rs");
+        let run =
+            step("Bash", &json!({ "command": "nice -n 19 cargo test --manifest-path /workspace/polybius/Cargo.toml" }), data);
+        assert_eq!(run, "Running cargo test --manifest-path polybius/Cargo.toml");
         let run = step("Bash", &json!({ "command": "cd /srv/space/agent/work/polybius && nice -n 19 cargo test -q" }), data);
         assert_eq!(run, "Running cargo test -q");
         assert_eq!(step("Bash", &json!({ "command": "git status\ngit log" }), data), "Running git status");

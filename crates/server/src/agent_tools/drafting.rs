@@ -45,32 +45,37 @@ const CONNECTION: u64 = u64::MAX;
 const TYPING_LASTS: i64 = 4 * 60 * 60 * 1000;
 
 /// The agent's own folders, where it may attach files from: each as its container shows it and where it is on the
-/// server (a resident session's own copies are shown where the shared ones are), with what is never attached.
+/// server (see `work::view`), with what is never attached.
 #[derive(Clone, Debug, Default)]
 pub struct Folders {
-    /// The workspace's data folder, where they all are, and the agent's root in its container.
+    /// The agent's working folder in its container, for a relative path.
+    cwd: PathBuf,
+    /// The workspace's data folder on the server, where they all are.
     data: PathBuf,
-    /// The agent's home, for `~`.
+    /// The agent's home in its container, for `~`.
     home: PathBuf,
     /// Each folder as the container shows it, and on the server, the deepest first.
     places: Vec<(PathBuf, PathBuf)>,
-    /// What is never attached: its Claude Code settings and sign-in.
+    /// What is never attached, as the container shows it: its Claude Code settings and sign-in.
     hidden: Vec<PathBuf>,
-    /// What is hidden from it in this piece of work: the copies of channels it is not given.
-    closed: Vec<PathBuf>,
+    /// The paths its container showed before, each with the new place it leads to, the deepest first.
+    aliases: Vec<(PathBuf, PathBuf)>,
 }
 
 impl Folders {
-    /// The agent's folders in the workspace `data`: `home` (its home), `places` (each folder as shown, and where it is),
-    /// and what is never attached, `hidden`.
-    pub fn new(data: &Path, home: &Path, mut places: Vec<(PathBuf, PathBuf)>, hidden: Vec<PathBuf>) -> Folders {
+    /// The agent's folders: `cwd` (its working folder) and `home` (its home) in its container, `data` (the workspace's
+    /// data folder on the server, where they all are), `places` (each folder as shown, and where it is), and what is
+    /// never attached, `hidden`.
+    pub fn new(cwd: &Path, data: &Path, home: &Path, mut places: Vec<(PathBuf, PathBuf)>, hidden: Vec<PathBuf>) -> Folders {
         places.sort_by_key(|(shown, _)| std::cmp::Reverse(shown.components().count()));
-        Folders { data: data.to_owned(), home: home.to_owned(), places, hidden, closed: Vec::new() }
+        Folders { cwd: cwd.to_owned(), data: data.to_owned(), home: home.to_owned(), places, hidden, aliases: Vec::new() }
     }
 
-    /// The same, with the folders hidden from the agent in this piece of work (`closed`), never attached either.
-    pub fn closing(mut self, closed: Vec<PathBuf>) -> Folders {
-        self.closed = closed;
+    /// The same, with the paths its container showed before leading to their new places (`aliases`: each old path and
+    /// its new place).
+    pub fn with_aliases(mut self, mut aliases: Vec<(PathBuf, PathBuf)>) -> Folders {
+        aliases.sort_by_key(|(old, _)| std::cmp::Reverse(old.components().count()));
+        self.aliases = aliases;
         self
     }
 
@@ -81,11 +86,11 @@ impl Folders {
     }
 
     /// Where a file the agent names is on the server, if it lies in its own folders: its path as the container shows
-    /// it (absolute, from the workspace's root where the agent works, or from `~`), with no `..`.
+    /// it (absolute, from its working folder, or from `~`; an old path leads to its new place), with no `..`.
     fn find(&self, given: &str) -> Result<PathBuf, String> {
         let full = match given.strip_prefix("~/") {
             Some(rest) => self.home.join(rest),
-            None => self.data.join(given),
+            None => self.cwd.join(given),
         };
         let mut path = PathBuf::new();
         for part in full.components() {
@@ -95,11 +100,13 @@ impl Folders {
                 Component::ParentDir | Component::Prefix(_) => return Err("Name the file without `..`.".into()),
             }
         }
+        if let Some((old, new)) = self.aliases.iter().find(|(old, _)| path.starts_with(old))
+            && let Ok(rest) = path.strip_prefix(old)
+        {
+            path = new.join(rest);
+        }
         if self.hidden.iter().any(|hidden| path.starts_with(hidden)) {
             return Err("Your Claude Code settings and sign-in are never attached.".into());
-        }
-        if self.closed.iter().any(|closed| path.starts_with(closed)) {
-            return Err(format!("{given} is not in your folders for this work."));
         }
         for (shown, real) in &self.places {
             if let Ok(rest) = path.strip_prefix(shown) {
@@ -502,22 +509,24 @@ mod tests {
     const AGENT: Id = 4;
     const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
 
-    /// The agent's folders in a test workspace: its home, its shared copies and its inbox, and a copy of its own shown
-    /// where the shared one is, with its build cache (as a resident session's).
+    /// The agent's folders in a test workspace, as its container shows them: its home, a shared copy and its inbox, and
+    /// a copy of its own shown where the shared one would be, with its build cache (as a resident session's).
     fn folders(data: &Path) -> Folders {
         let agent = data.join("agent");
         let (own, target) = (data.join("agent-sessions-work/3-1/notes"), data.join("agent-targets/notes"));
-        for made in [agent.join("home/.claude"), agent.join("work/site"), agent.join("inbox/5"), own.clone(), target.clone()] {
+        let inbox = data.join("agent-inbox/3-1");
+        for made in [agent.join("home/.claude"), agent.join("work/site"), inbox.join("5"), own.clone(), target.clone()] {
             std::fs::create_dir_all(made).unwrap();
         }
         let places = vec![
-            (agent.join("work"), agent.join("work")),
-            (agent.join("work/notes"), own),
-            (agent.join("work/notes/target"), target),
-            (agent.join("home"), agent.join("home")),
-            (agent.join("inbox"), agent.join("inbox")),
+            ("/workspace/site".into(), agent.join("work/site")),
+            ("/workspace/notes".into(), own),
+            ("/workspace/notes/target".into(), target),
+            ("/home/claude".into(), agent.join("home")),
+            ("/home/claude/inbox".into(), inbox),
         ];
-        Folders::new(data, &agent.join("home"), places, vec![agent.join("home/.claude")])
+        let (cwd, home) = (Path::new("/workspace"), Path::new("/home/claude"));
+        Folders::new(cwd, data, home, places, vec!["/home/claude/.claude".into()])
     }
 
     /// What the agent began (`true`) or stopped doing, as its places hear it.
@@ -548,11 +557,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
         let folders = folders(&data);
         let (home, agent) = (data.join("agent/home"), data.join("agent"));
+        let inbox = data.join("agent-inbox/3-1");
         std::fs::write(home.join("plot.png"), PNG).unwrap();
         std::fs::write(agent.join("work/site/README.md"), "# Site\n").unwrap();
         std::fs::write(data.join("agent-sessions-work/3-1/notes/a.md"), "Own copy\n").unwrap();
         std::fs::write(data.join("agent-targets/notes/out.bin"), "built").unwrap();
-        std::fs::write(agent.join("inbox/5/pic.jpg"), [0xFF, 0xD8, 0xFF]).unwrap();
+        std::fs::write(inbox.join("5/pic.jpg"), [0xFF, 0xD8, 0xFF]).unwrap();
         std::fs::write(home.join(".claude/.credentials.json"), "{}").unwrap();
         std::fs::write(data.join("polybius.db.secret"), "secret").unwrap();
         std::fs::write(home.join("empty.txt"), "").unwrap();
@@ -565,13 +575,16 @@ mod tests {
         let open = |given: &str| folders.open(given, 1024).map(|(_, name)| name);
         let at = |path: PathBuf| path.to_string_lossy().into_owned();
 
-        // In its home (by `~` too), its copies (from the workspace's root too), its own copy and its build cache, its inbox.
-        assert_eq!(open(&at(home.join("plot.png"))), Ok("plot.png".to_owned()));
+        // In its home (by `~` too), its copies (from its working folder too), its own copy and its build cache, its
+        // inbox: each by its path in the container.
+        assert_eq!(open("/home/claude/plot.png"), Ok("plot.png".to_owned()));
         assert_eq!(open("~/plot.png"), Ok("plot.png".to_owned()));
-        assert_eq!(open("agent/work/site/README.md"), Ok("README.md".to_owned()));
-        assert_eq!(open("agent/work/./notes/a.md"), Ok("a.md".to_owned()), "a session's own copy, where the shared one is");
-        assert_eq!(open(&at(agent.join("work/notes/target/out.bin"))), Ok("out.bin".to_owned()));
-        assert_eq!(open(&at(agent.join("inbox/5/pic.jpg"))), Ok("pic.jpg".to_owned()));
+        assert_eq!(open("site/README.md"), Ok("README.md".to_owned()));
+        assert_eq!(open("./notes/a.md"), Ok("a.md".to_owned()), "a session's own copy, where the shared one is");
+        assert_eq!(open("/workspace/notes/target/out.bin"), Ok("out.bin".to_owned()));
+        assert_eq!(open("/home/claude/inbox/5/pic.jpg"), Ok("pic.jpg".to_owned()));
+        // Not by where they are on the server.
+        assert!(open(&at(home.join("plot.png"))).is_err());
         // Nothing outside, nor through `..`, nor its sign-in.
         let refused = |given: &str, said: &str| {
             let problem = open(given).unwrap_err();
@@ -579,13 +592,13 @@ mod tests {
         };
         refused("/etc/hostname", "not in your own folders");
         refused(&at(data.join("polybius.db.secret")), "not in your own folders");
-        refused("agent/home/../../polybius.db.secret", "without `..`");
+        refused("~/../../polybius.db.secret", "without `..`");
         refused("~/.claude/.credentials.json", "never attached");
         // Never through a link, to a file or a folder.
         refused("~/link.txt", "links are never followed");
         refused("~/linked/polybius.db.secret", "links are never followed");
         // Only files, neither empty nor too large; a pipe is not waited on.
-        refused("agent/home", "is a folder");
+        refused("/home/claude", "is a folder");
         refused("~/folder", "is not a file");
         refused("~/pipe", "is not a file");
         refused("~/empty.txt", "is empty");
@@ -666,7 +679,7 @@ mod tests {
         let got =
             call(&state, &bo, &calls, "attach", &json!({ "to": "#team", "thread": 2, "path": "~/plot.png" })).await.unwrap();
         assert_eq!(got["attached"]["kind"], "image, shown");
-        let got = call(&state, &bo, &calls, "attach", &json!({ "to": "#team", "thread": 2, "path": "agent/home/notes.txt" }))
+        let got = call(&state, &bo, &calls, "attach", &json!({ "to": "#team", "thread": 2, "path": "/home/claude/notes.txt" }))
             .await
             .unwrap();
         assert_eq!(got["files"], json!(["plot.png", "notes.txt"]));

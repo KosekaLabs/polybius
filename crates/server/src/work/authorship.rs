@@ -491,7 +491,7 @@ pub(crate) async fn approve(state: &AppState, held: &Held) -> Result<Approved, S
         channel: channel.clone(),
         repo: repo.clone(),
         path: repo.clone(),
-        shown: repo.clone(),
+        name: super::view::name(&channel),
         main: main.clone(),
         base: held.base.clone(),
         writable: true,

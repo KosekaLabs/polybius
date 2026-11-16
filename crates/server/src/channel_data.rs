@@ -3,9 +3,10 @@
 //! (`Layout::channel_data`): the place for its large, changing files that do not belong in git (training runs, model
 //! binaries, logs, datasets), never committed.
 //!
-//! It is made when first used. The agent's container has it at the same path, written to when the person asking may
-//! change the channel (they are in it, or the admin), read only when they are in it all the same, and not at all for
-//! anyone else (see `access`); the server's own programs read and write it at that path too. The channel's people see
+//! It is made when first used. The agent's container has it beside the channel's copy, as `/workspace/<copy>.data` (see
+//! `work::view`), written to when the person asking may change the channel (they are in it, or the admin), read only
+//! when they are in it all the same, and not at all for anyone else (see `access`); the server's own programs read and
+//! write it where it is. The channel's people see
 //! it in its Files, read only (its folders and files, with their sizes and dates, a file downloaded), and its size in
 //! its settings, where the admin also sees where it is. It is in Polybius's backups. Archiving the channel keeps it;
 //! deleting the channel removes it.
@@ -122,8 +123,9 @@ pub fn mounts(layout: &Layout, asker: &User, given: &[(Channel, bool)]) -> Vec<(
     found
 }
 
-/// What the agent is told of the data folders bound into its container (`mounts`, see above).
-pub fn told(mounts: &[(Channel, Mount)]) -> String {
+/// What the agent is told of the data folders bound into its container (`mounts`, see above), each where its
+/// container shows it (`shown`).
+pub fn told(mounts: &[(Channel, Mount)], shown: impl Fn(&Channel) -> PathBuf) -> String {
     if mounts.is_empty() {
         return String::new();
     }
@@ -131,7 +133,7 @@ pub fn told(mounts: &[(Channel, Mount)]) -> String {
         .iter()
         .map(|(channel, mount)| {
             let how = if mount.writable { "read and write" } else { "read only" };
-            format!("- #{}: {} ({how})", channel.name, mount.path.display())
+            format!("- #{}: {} ({how})", channel.name, shown(channel).display())
         })
         .collect();
     format!(
@@ -479,8 +481,8 @@ mod tests {
         // In a channel without the right to change it (not a rule Polybius has yet), read only, and only once made.
         let team: Vec<(Channel, bool)> = given(cy).await.into_iter().map(|(c, _)| (c, false)).collect();
         assert_eq!(shown(mounts(&state.layout, cy, &team)), [("design".into(), false), ("team".into(), false)]);
-        let told = told(&mounts(&state.layout, bo, &given(bo).await));
-        assert!(told.contains("#general: ") && told.contains("(read and write)") && !told.contains("#design"), "{told}");
+        let told = told(&mounts(&state.layout, bo, &given(bo).await), |c| PathBuf::from(format!("/workspace/{}.data", c.name)));
+        assert!(told.contains("#general: /workspace/general.data (read and write)") && !told.contains("#design"), "{told}");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

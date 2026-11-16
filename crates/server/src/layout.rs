@@ -55,10 +55,18 @@ impl Layout {
         }
     }
 
-    /// The workspace's root: the folder that holds it all (the data folder). The agent's container starts there, the
-    /// paths it is shown are told from there, and every folder of the workspace is made real from it down (see
-    /// `work::real_folders`).
+    /// The workspace's root: the folder that holds it all (the data folder). Every folder of the workspace is made real
+    /// from it down (see `work::real_folders`), and the agent's files are opened from it (the agent's container shows
+    /// a view of its own instead: see `work::view`).
     pub fn root(&self) -> &Path {
+        match self {
+            Self::Legacy { data } => data,
+        }
+    }
+
+    /// The data folder whose own paths the agent's container showed before it showed a fixed view (`work::view`): the
+    /// paths it showed there lead to their new places for a while, so what the agent wrote before still resolves.
+    pub fn shown_before(&self) -> &Path {
         match self {
             Self::Legacy { data } => data,
         }
@@ -267,7 +275,8 @@ impl Layout {
 
     // The agent.
 
-    /// The agent's folder, written to in its containers: its home, its copies, its proposals, its shared inbox.
+    /// The agent's folder: its home, its copies, its proposals, its own files (each shown where its view says, see
+    /// `work::view`).
     pub fn agent(&self) -> PathBuf {
         match self {
             Self::Legacy { data } => data.join("agent"),
@@ -290,6 +299,13 @@ impl Layout {
         }
     }
 
+    /// The agent's own files beside its home, kept between pieces of work (its home's `tmp` in its container).
+    pub fn agent_tmp(&self) -> PathBuf {
+        match self {
+            Self::Legacy { data } => data.join("agent").join("tmp"),
+        }
+    }
+
     /// Where the agent writes what it proposes (the workspace's instructions).
     pub fn proposals(&self) -> PathBuf {
         match self {
@@ -302,7 +318,7 @@ impl Layout {
         self.proposals().join(crate::work::INSTRUCTIONS)
     }
 
-    /// The agent's shared inbox, made anew for each piece of work (see `inbox`).
+    /// The shared inbox earlier versions gave the agent in its folder, emptied at the start (see `inbox::empty`).
     pub fn agent_inbox(&self) -> PathBuf {
         match self {
             Self::Legacy { data } => data.join("agent").join("inbox"),
@@ -488,6 +504,7 @@ mod tests {
         let layout = Layout::legacy(&data);
         let at = |name: &str| data.join(name);
         assert_eq!(layout.root(), data.as_path());
+        assert_eq!(layout.shown_before(), data.as_path());
         for (path, expected) in [
             (layout.lock(), at(".lock")),
             (layout.ignore_file(), at(".gitignore")),
@@ -513,6 +530,7 @@ mod tests {
             (layout.database_copies(), at("backups")),
             (layout.agent(), at("agent")),
             (layout.agent_home(), at("agent/home")),
+            (layout.agent_tmp(), at("agent/tmp")),
             (layout.proposals(), at("agent/proposals")),
             (layout.proposal(), at("agent/proposals/AGENTS.md")),
             (layout.agent_inbox(), at("agent/inbox")),

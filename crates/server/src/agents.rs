@@ -765,7 +765,7 @@ pub async fn transcript_since(
     messages.retain(|m| after.is_none_or(|after| m.id > after) && m.id <= message.id);
     let newest = message.id;
     let inbox = inbox.map(|inbox| {
-        inbox.replan(&state.layout, &messages);
+        inbox.replan(&messages);
         &*inbox
     });
     let rendered = render(state, &messages, inbox).await?;

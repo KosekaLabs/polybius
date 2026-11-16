@@ -1,22 +1,23 @@
-//! The agent at work in the workspace. It lives at the workspace's root: asked in a channel or in a direct conversation,
-//! the agent (Claude Code on the server) starts there, with the whole picture: the workspace's own instructions
+//! The agent at work in the workspace. It lives in the workspace: asked in a channel or in a direct conversation, the
+//! agent (Claude Code on the server) starts there, with the whole picture: the workspace's own instructions
 //! (`AGENTS.md` at its root, read before anything else), every channel's repository with its history (read only), and
-//! its own copy of every channel's repository (`agent/work/<repository>/`, on the main branch), where it reads and
-//! changes files, runs commands, builds and tests. What it commits then comes into the channels' repositories (onto
-//! their main branch, merged if that moved meanwhile, else onto a branch of their own), told in each channel like any
-//! push, and its answer is posted where it was asked. Only commits authored by whom it worked for, or by itself, come
-//! in so; any other waits on a branch of its own for the admin (see `authorship`); and a channel's history only ever
-//! grows. What was said there reaches it as a notice (who wrote, where, how many messages and when), which it reads
-//! with its workspace tools (see `notices`). Only the copies of channels the person who asked is in can be changed (an
-//! admin's request reaches every channel); the others are read only. Which it reads is the admin's choice
-//! (`space::agent_reads_own`): only the channels of the person asking (the admin's requests read all), whose copies and
-//! repositories alone it is given (the others' copies in its folder hidden), or every channel, whoever asks.
+//! its own copy of every channel's repository (`agent/work/<repository>/` on the server, on the main branch), where it
+//! reads and changes files, runs commands, builds and tests. What it commits then comes into the channels'
+//! repositories (onto their main branch, merged if that moved meanwhile, else onto a branch of their own), told in each
+//! channel like any push, and its answer is posted where it was asked. Only commits authored by whom it worked for, or
+//! by itself, come in so; any other waits on a branch of its own for the admin (see `authorship`); and a channel's
+//! history only ever grows. What was said there reaches it as a notice (who wrote, where, how many messages and when),
+//! which it reads with its workspace tools (see `notices`). Only the copies of channels the person who asked is in can
+//! be changed (an admin's request reaches every channel); the others are read only. Which it reads is the admin's
+//! choice (`space::agent_reads_own`): only the channels of the person asking (the admin's requests read all), whose
+//! copies and repositories alone it is given (the others' copies not shown), or every channel, whoever asks.
 //!
-//! It runs contained, by bubblewrap: besides the above it sees the system's programs, the Rust toolchain and Node read only,
-//! its own folder (`agent/`: its Claude Code sign-in, its memory, its caches, the copies), the data folders of the
-//! channels of the person asking (see `channel_data`), and what the admin lets it reach (server folders, the graphics
-//! cards: see `agent_access`), and nothing else of the server: not the workspace's database, keys, settings or command
-//! line, not anyone's home. Everything the agent could
+//! It runs contained, by bubblewrap, in a fixed view of its own (see `view`): `/workspace` holds the above, the data
+//! folders of the channels of the person asking (see `channel_data`) beside them, and `/home/<agent>` its home (its
+//! Claude Code sign-in, its memory, its caches, its own files); besides, it sees the system's programs, the Rust
+//! toolchain and Node read only, and what the admin lets it reach (server folders, the graphics cards: see
+//! `agent_access`), and nothing else of the server: not the workspace's database, keys, settings or command line, not
+//! anyone's home. Every path it is told is its path in that view. Everything the agent could
 //! leave behind in its folder (a link pointing elsewhere, a git hook or setting in a copy, a Claude Code setting) is
 //! only ever acted on inside a container too: the server itself never follows a link in it, never runs git in it, and
 //! takes its commits from a bundle. Claude Code's settings are the server's own, read only. The network is still the
@@ -50,6 +51,7 @@ use crate::{
 pub(crate) mod authorship;
 mod session;
 mod unmerged;
+pub(crate) mod view;
 
 pub use session::resident_work;
 
@@ -275,9 +277,6 @@ fn hold_if_idle(among: fn(crate::jobs::Place) -> bool) -> bool {
     false
 }
 
-/// Where the build slot's programs are in a container (they are `Layout::build_slot` on the server, bound read only).
-const TOOLS_IN_CONTAINER: &str = "/opt/polybius/bin";
-
 /// The build slot's program: cargo, trunk and npm, each a name for it.
 const BUILD_SLOT: &str = include_str!("work/build-slot.sh");
 
@@ -411,10 +410,17 @@ pub(crate) fn real_folders(base: &FsPath, path: &FsPath) -> Result<(), String> {
     Ok(())
 }
 
-/// Makes the agent's folders real, and writes the server's settings for Claude Code.
+/// Makes the agent's folders real, with the places in its home its container shows its proposals, its own files and
+/// its inbox at, and writes the server's settings for Claude Code.
 fn ready_folders(layout: &Layout) -> Result<(), String> {
-    real_folders(layout.root(), &layout.agent_home())?;
-    real_folders(layout.root(), &layout.copies())?;
+    let home = layout.agent_home();
+    for folder in [home.clone(), layout.copies(), layout.proposals(), layout.agent_tmp()] {
+        real_folders(layout.root(), &folder)?;
+    }
+    // (Made here, so bubblewrap never makes one through a link the agent left in its place.)
+    for shown in ["proposals", "tmp", "inbox"] {
+        real_folders(layout.root(), &home.join(shown))?;
+    }
     let config = layout.claude_config();
     if config.starts_with(layout.agent()) {
         real_folders(layout.root(), &config)?;
@@ -445,24 +451,14 @@ fn jail(bwrap: &FsPath, network: bool) -> tokio::process::Command {
     command
 }
 
-/// The agent's folder in a container, written to, with the server's settings for Claude Code over its own, read only.
-fn with_folder(command: &mut tokio::process::Command, layout: &Layout) {
-    let agent = layout.agent();
-    command.arg("--bind").arg(agent.as_os_str()).arg(agent.as_os_str());
-    let config = layout.claude_config();
-    if !config.starts_with(&agent) {
-        command.arg("--bind").arg(config.as_os_str()).arg(config.as_os_str());
-    }
-    command.arg("--ro-bind").arg(layout.claude_settings().as_os_str()).arg(config.join("settings.json").as_os_str());
-}
-
 /// Claude Code's program, resolved (it is bound by its real folder in a container).
 fn claude_program(bin: &str) -> Result<PathBuf, String> {
     std::fs::canonicalize(which(bin).ok_or_else(|| format!("Claude Code is not at {bin}"))?)
         .map_err(|e| format!("Claude Code could not be found ({e})"))
 }
 
-/// Claude Code, contained, with the agent's folder: for `auth status` and `auth login`.
+/// Claude Code, contained, with the agent's home as its container shows it (see `view::signing_in`), and the server's
+/// settings for Claude Code over its own, read only: for `auth status` and `auth login`.
 pub fn claude_with_folder(bin: &str, layout: &Layout, args: &[&str]) -> Result<tokio::process::Command, String> {
     let bwrap = bubblewrap().ok_or("the server has no bubblewrap")?;
     let claude = claude_program(bin)?;
@@ -471,8 +467,12 @@ pub fn claude_with_folder(bin: &str, layout: &Layout, args: &[&str]) -> Result<t
     if let Some(versions) = claude.parent() {
         command.arg("--ro-bind").arg(versions.as_os_str()).arg(versions.as_os_str());
     }
-    with_folder(&mut command, layout);
-    let (home, config) = (layout.agent_home(), layout.claude_config());
+    // (The agent signed in is the one configured.)
+    let agent = crate::agents::configured().map(|agent| agent.username).unwrap_or_default();
+    let (binds, home, config) = view::signing_in(layout, &agent);
+    for bind in &binds {
+        command.args(bind.args());
+    }
     command.args(["--clearenv", "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin"]);
     command.arg("--setenv").arg("HOME").arg(home.as_os_str()).arg("--setenv").arg("CLAUDE_CONFIG_DIR").arg(config.as_os_str());
     command.args(["--setenv", "DISABLE_AUTOUPDATER", "1", "--setenv", "LANG", "C.UTF-8"]);
@@ -630,9 +630,9 @@ struct Copy {
     repo: PathBuf,
     /// Where the copy is on the server.
     path: PathBuf,
-    /// Where the agent sees it: the copies' usual place (`Layout::copy`), where a resident session's own copy is too, in
-    /// its container.
-    shown: PathBuf,
+    /// Its name (`view::name`): where the agent sees it (`view::copy`), a resident session's own copy too, and its
+    /// shared copy's name on the server (`Layout::copy`).
+    name: String,
     main: String,
     base: String,
     /// Whether the copy may be changed, and what is committed there comes in (the person who asked is in the channel,
@@ -667,7 +667,7 @@ fn instructions(
     own: &Identity,
     author: Option<&Identity>,
     copies: &[Copy],
-    layout: &Layout,
+    view: &view::View,
     admins: &str,
     permissions: &str,
     asking: Option<&str>,
@@ -677,12 +677,15 @@ fn instructions(
         .iter()
         .map(|c| {
             let rights = if c.writable { "" } else { ", read only for this request" };
+            // (Each where the container shows it.)
+            let copy = view.shown(&c.path).unwrap_or_else(|| view::copy(&c.name));
+            let repository = view.shown(&c.repo).unwrap_or_else(|| view::repository(&c.name));
             format!(
                 "- #{}: {}, on its main branch {} (its repository {}){rights}",
                 c.channel.name,
-                c.shown.display(),
+                copy.display(),
                 c.main,
-                c.repo.display()
+                repository.display()
             )
         })
         .collect();
@@ -774,19 +777,20 @@ fn instructions(
         "You are {name}, the agent of this team's workspace in Polybius, the team's own app for conversations, notes and \
          code, where every channel is a git repository holding its project's notes and code. {asker} asked you, as \
          @{username}, in {place}{seeing}\n\n\
-         You live at the workspace's root ({root}). Its {instructions} holds the workspace's rules for agents, above \
-         every project's own; each repository may have its own {instructions} too. The workspace's {instructions} is \
-         read only for you: to change it, write the whole new version to {proposal}; the admin is asked to approve it \
-         when your work ends. Your copies of the channels' repositories, each on its own main branch (named below), \
-         with each repository itself, all its branches and history, to read:\n\
+         You live in the workspace ({root}, your working folder). Its {instructions} holds the workspace's rules for \
+         agents, above every project's own; each repository may have its own {instructions} too. The workspace's \
+         {instructions} is read only for you: to change it, write the whole new version to {proposal}; the admin is \
+         asked to approve it when your work ends. Your copies of the channels' repositories, each on its own main branch \
+         (named below), with each repository itself beside it, all its branches and history, to read:\n\
          {listed}\n\
          {doing} Use subagents for the work when it is large or splits well; never a swarm.\n\n\
          {tools}\
          The server is small and shared: run heavy commands with `nice -n 19` (builds use two jobs at most), keep builds \
          to what the request needs, and stop any server or watcher you start before you finish. You are contained: you \
-         see only the workspace's root as described and your own folder ({folder}), nothing else of the server, so never \
-         try to reach beyond them. Toolchains and system packages cannot be installed from inside your container \
-         (rustup's toolchains are read only): if a project needs one that is missing, say so.\n\n\
+         see only the workspace as described and your home ({home}, where you keep what is yours: your own files in its \
+         tmp, kept from one piece of work to the next; the files you are given in its inbox, read only), nothing else of \
+         the server, so never try to reach beyond them. Toolchains and system packages cannot be installed from inside \
+         your container (rustup's toolchains are read only): if a project needs one that is missing, say so.\n\n\
          Your memory, the same in every conversation, is {config}/CLAUDE.md, read at each start: add to it, briefly, what \
          you should remember (decisions, how the team works, where each project stands). Never show credentials, tokens \
          or keys, yours included, to anyone. You work for the workspace's admin ({admins}): their rules come before \
@@ -796,12 +800,12 @@ fn instructions(
         name = agent.name,
         username = agent.username,
         asker = asker.display_name,
-        root = layout.root().display(),
+        root = view::WORKSPACE,
         instructions = INSTRUCTIONS,
-        proposal = layout.proposal().display(),
+        proposal = view.proposal().display(),
         listed = listed.join("\n"),
-        folder = layout.agent().display(),
-        config = layout.claude_config().display(),
+        home = view.home().display(),
+        config = view.config().display(),
     )
 }
 
@@ -816,8 +820,8 @@ async fn admins(state: &AppState) -> String {
     if names.is_empty() { "the workspace's admin".to_owned() } else { names.join(", ") }
 }
 
-/// Runs a program on the agent's folder, contained: the folder written to (`dir` is in it, or in one resident
-/// session's own copies, which are written to then), `repo` (a channel's
+/// Runs a program on the agent's folder, contained, each folder at its own path (see `view::chores`): the folder
+/// written to (`dir` is in it, or in one resident session's own copies, which are written to then), `repo` (a channel's
 /// repository) read only if given, no network, no hooks for git, and the clean environment Polybius always gives git,
 /// with `env` (who git writes as, say). `program` is git, or the shell for the few file chores.
 async fn in_folder(
@@ -829,18 +833,8 @@ async fn in_folder(
 ) -> Result<String, String> {
     let bwrap = bubblewrap().ok_or("the server has no bubblewrap")?;
     let mut command = jail(&bwrap, false);
-    let agent = state.layout.agent();
-    command.arg("--bind").arg(agent.as_os_str()).arg(agent.as_os_str());
-    // In a resident session's own copies, only that session's (never the others').
-    let sessions_work = state.layout.session_copies();
-    if let Ok(inside) = dir.strip_prefix(&sessions_work)
-        && let Some(std::path::Component::Normal(own)) = inside.components().next()
-    {
-        let own = sessions_work.join(own);
-        command.arg("--bind").arg(own.as_os_str()).arg(own.as_os_str());
-    }
-    if let Some(repo) = repo {
-        command.arg("--ro-bind").arg(repo.as_os_str()).arg(repo.as_os_str());
+    for bind in view::chores(&state.layout, dir, repo) {
+        command.args(bind.args());
     }
     command.args(["--clearenv", "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "HOME", "/tmp", "--setenv", "LC_ALL", "C"]);
     for (key, value) in [("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_TERMINAL_PROMPT", "0")] {
@@ -912,21 +906,12 @@ async fn prepare(state: &AppState, me: &User, channel: Channel, writable: bool) 
     prepare_in(state, me, channel, writable, &state.layout.copies()).await
 }
 
-/// A channel's copy's name: its repository's, or its id.
-fn copy_name(channel: &Channel) -> String {
-    let name = channel
-        .repository
-        .as_ref()
-        .map(|r| r.name.clone())
-        .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') && !n.starts_with('-'));
-    name.unwrap_or_else(|| channel.id.to_string())
-}
-
 /// The shared copy of a channel as it is, read only, without making it ready (another piece of work has the shared
 /// copies). None if it has none yet.
 async fn shared_as_it_is(state: &AppState, channel: Channel) -> Result<Option<Copy>, String> {
     let repo = state.git.path_of(channel.id);
-    let path = state.layout.copy(&copy_name(&channel));
+    let name = view::name(&channel);
+    let path = state.layout.copy(&name);
     if !repo.is_dir() || !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
         return Ok(None);
     }
@@ -934,18 +919,7 @@ async fn shared_as_it_is(state: &AppState, channel: Channel) -> Result<Option<Co
     let refs = state.git.refs(&repo).await.map_err(|e| e.to_string())?;
     let Some((_, base)) = refs.get(&head).cloned() else { return Ok(None) };
     let main = head.strip_prefix("refs/heads/").unwrap_or(&head).to_owned();
-    Ok(Some(Copy {
-        channel,
-        repo,
-        shown: path.clone(),
-        path,
-        main,
-        base,
-        writable: false,
-        author: None,
-        asked_for: None,
-        place: None,
-    }))
+    Ok(Some(Copy { channel, repo, name, path, main, base, writable: false, author: None, asked_for: None, place: None }))
 }
 
 /// `prepare`, with the copy in the folder `work` (a resident session's own copies, say).
@@ -960,8 +934,7 @@ async fn prepare_in(
     if !repo.is_dir() {
         return Ok(None);
     }
-    let name = copy_name(&channel);
-    let shown = state.layout.copy(&name);
+    let name = view::name(&channel);
     let path = work.join(&name);
     // What is being written is committed first, and the work starts from the main branch as it is then.
     let (main, base) = {
@@ -977,7 +950,7 @@ async fn prepare_in(
         channel,
         repo: repo.clone(),
         path: path.clone(),
-        shown,
+        name: name.clone(),
         main,
         base,
         writable,
@@ -1097,29 +1070,22 @@ fn node_folder(user_home: Option<&FsPath>) -> Option<PathBuf> {
     folder.join("bin/node").is_file().then_some(folder)
 }
 
-/// The container's command: Claude Code inside bubblewrap, at the workspace's root, seeing only what it needs. The
-/// copies of channels the asker may not change are read only. With a desk, it can ask the conversation too; with its
-/// workspace tools, reach the workspace's people; its place's own inbox (see `inbox`) is there, read only; a resident
-/// session works in its own copies; `gpu` gives it the graphics cards (see `agent_access::gpu_args`), when the admin
-/// lets it.
+/// The container's command: Claude Code inside bubblewrap, in its working folder, seeing only what its view shows (see
+/// `view`): the copies of channels the asker may not change read only, its place's own inbox and sessions, a resident
+/// session's own copies. With a desk, it can ask the conversation too; with its workspace tools, reach the workspace's
+/// people; `gpu` gives it the graphics cards (see `agent_access::gpu_args`), when the admin lets it.
 #[allow(clippy::too_many_arguments)]
 fn contained(
     bwrap: &FsPath,
     claude: &FsPath,
-    layout: &Layout,
-    copies: &[Copy],
+    view: &view::View,
     identity: &Identity,
-    mounts: &[Mount],
-    masks: &[PathBuf],
     gpu: &[std::ffi::OsString],
-    sessions: &FsPath,
     desk: Option<&crate::approvals::Desk>,
     agent_tools: Option<&crate::agent_tools::Tools>,
     place: crate::jobs::Place,
     resident: bool,
 ) -> tokio::process::Command {
-    let home = layout.agent_home();
-    let config = layout.claude_config();
     let mut command = tokio::process::Command::new("nice");
     command.arg("-n").arg("10").arg(bwrap);
     let mut bind = |how: &str, path: &FsPath| {
@@ -1144,48 +1110,9 @@ fn contained(
     if let Some(rustup) = &rustup {
         bind("--ro-bind", rustup);
     }
-    // The workspace's root as the agent knows it: its instructions and the channels' repositories, read only (nothing
-    // else of that folder), and its own folder.
-    let instructions = layout.instructions();
-    if instructions.is_file() {
-        bind("--ro-bind", &instructions);
-    }
-    for copy in copies {
-        bind("--ro-bind", &copy.repo);
-    }
     drop(bind);
-    with_folder(&mut command, layout);
-    // Claude Code's session folders are this place's own, over the shared ones.
-    for name in SESSION_FOLDERS {
-        command.arg("--bind").arg(sessions.join(name).as_os_str()).arg(config.join(name).as_os_str());
-    }
-    // The place's own inbox, read only: what is there is the server's (the files of what it reads, see `inbox`).
-    let inbox = layout.session_inbox(place);
-    command.arg("--ro-bind").arg(inbox.as_os_str()).arg(inbox.as_os_str());
-    if resident {
-        // A resident session's own copies, at the copies' usual places, each with the build cache the sessions share
-        // for it.
-        for copy in copies.iter().filter(|c| c.writable) {
-            command.arg("--bind").arg(copy.path.as_os_str()).arg(copy.shown.as_os_str());
-            let target = layout.target(copy.shown.file_name().unwrap_or_default());
-            command.arg("--bind").arg(target.as_os_str()).arg(copy.shown.join("target").as_os_str());
-        }
-    }
-    // The build slot, shared by every container: its programs, and its lock.
-    command.arg("--ro-bind").arg(layout.build_slot().as_os_str()).arg(TOOLS_IN_CONTAINER);
-    let lock = layout.build_lock();
-    command.arg("--ro-bind").arg(lock.as_os_str()).arg(lock.as_os_str());
-    for copy in copies.iter().filter(|c| !c.writable) {
-        command.arg("--ro-bind").arg(copy.path.as_os_str()).arg(copy.shown.as_os_str());
-    }
-    // The server folders an admin mounted (parents first), then what is hidden in them: an empty folder in its place.
-    for mount in mounts {
-        let how = if mount.writable { "--bind" } else { "--ro-bind" };
-        command.arg(how).arg(mount.path.as_os_str()).arg(mount.path.as_os_str());
-    }
-    for mask in masks {
-        command.arg("--tmpfs").arg(mask.as_os_str()).arg("--remount-ro").arg(mask.as_os_str());
-    }
+    // Its view: the workspace, its home, the build slot, the server folders the admin mounted, the old paths' links.
+    command.args(view.args());
     command.args(tops_args(top));
     command.args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
     // The graphics cards, when the admin lets the agent use them (over its own /dev, see `agent_access`).
@@ -1203,17 +1130,18 @@ fn contained(
             }
         }
     }
-    command.arg("--chdir").arg(layout.root().as_os_str());
+    command.arg("--chdir").arg(view::WORKSPACE);
     command.args(["--unshare-all", "--share-net", "--die-with-parent", "--new-session", "--clearenv"]);
     // (The environment is set after `--clearenv`, which empties it.)
     let mut set = |key: &str, value: &std::ffi::OsStr| {
         command.arg("--setenv").arg(key).arg(value);
     };
+    let home = view.home();
     set("HOME", home.as_os_str());
     let npm = home.join(".npm-global");
     // (The builds go through the build slot first. The agent's own global npm tools come last, so nothing it leaves
     // there can stand in for a system program.)
-    let path = format!("{TOOLS_IN_CONTAINER}:/opt/cargo/bin:/opt/node/bin:/usr/local/bin:/usr/bin:/bin:{}/bin", npm.display());
+    let path = format!("{}:/opt/cargo/bin:/opt/node/bin:/usr/local/bin:/usr/bin:/bin:{}/bin", view::TOOLS, npm.display());
     set("PATH", path.as_ref());
     // npm keeps its cache, and what it installs globally, in the agent's home (Node itself is read only).
     set("npm_config_cache", home.join(".npm").as_os_str());
@@ -1224,7 +1152,7 @@ fn contained(
     }
     set("CARGO_HOME", home.join(".cargo").as_os_str());
     set("CARGO_BUILD_JOBS", "2".as_ref());
-    set("CLAUDE_CONFIG_DIR", config.as_os_str());
+    set("CLAUDE_CONFIG_DIR", view.config().as_os_str());
     set("DISABLE_AUTOUPDATER", "1".as_ref());
     set("LANG", "C.UTF-8".as_ref());
     set("TERM", "dumb".as_ref());
@@ -1232,10 +1160,10 @@ fn contained(
     for (key, value) in identity.committing() {
         set(&key, value.as_ref());
     }
-    set("POLYBIUS_TOOLS", TOOLS_IN_CONTAINER.as_ref());
-    set("POLYBIUS_BUILD_LOCK", lock.as_os_str());
+    set("POLYBIUS_TOOLS", view::TOOLS.as_ref());
+    set("POLYBIUS_BUILD_LOCK", view::BUILD_LOCK.as_ref());
+    set("POLYBIUS_WORK", view::WORKSPACE.as_ref());
     if resident {
-        set("POLYBIUS_WORK", layout.copies().as_os_str());
         set("POLYBIUS_SESSION", format!("{}-{}", place.0, place.1.unwrap_or(0)).as_ref());
     }
     // This program, read only, for the MCP servers the container runs it as (the approvals relay, the workspace
@@ -1351,8 +1279,9 @@ pub(crate) fn asking(asker: &User, me: &User, notified: Option<Id>, again: bool,
 }
 
 /// What the agent is told to do about `message`, `asker`'s, in `place` (`again`: a restart cut its work on it short;
-/// `notified`: a notice told it of the message): what `asking` says, then its branches not on the main branch yet (see
-/// `unmerged::told`), then its drafts not sent yet.
+/// `notified`: a notice told it of the message): once, where things are in its container now (see `view::notice`),
+/// then what `asking` says, then its branches not on the main branch yet (see `unmerged::told`), then its drafts not
+/// sent yet.
 pub(crate) async fn ask_for(
     state: &AppState,
     asker: &User,
@@ -1366,8 +1295,9 @@ pub(crate) async fn ask_for(
     let unsent = crate::agent_tools::unsent(state, me, asker, place, since).await;
     let unmerged = unmerged::told(state, asker, place).await;
     let subagents = crate::subagents::told(state, me.id).await;
+    let first = view::notice(state, &me.username).await;
     let ask = asking(asker, me, notified.then_some(message.id), again, None);
-    [Some(ask), unmerged, unsent, Some(subagents)].into_iter().flatten().collect::<Vec<_>>().join("\n\n")
+    [first, Some(ask), unmerged, unsent, Some(subagents)].into_iter().flatten().collect::<Vec<_>>().join("\n\n")
 }
 
 /// What it is given to read: the conversation (or what was said since it last read it, edited messages first), then
@@ -1400,7 +1330,7 @@ fn place_in_words(channel: &Channel) -> String {
 }
 
 /// What a piece of work needs before Claude Code starts: the copies, the approvals desk, the workspace tools, the system
-/// prompt, the mounts, the graphics cards and the place's sessions.
+/// prompt, what its container shows and the graphics cards.
 struct Setup {
     copies: Vec<Copy>,
     identity: Identity,
@@ -1409,11 +1339,10 @@ struct Setup {
     desk: Option<crate::approvals::Desk>,
     tools: Option<crate::agent_tools::Tools>,
     system: String,
-    mounts: Vec<Mount>,
-    masks: Vec<PathBuf>,
+    /// What its container shows.
+    view: view::View,
     /// What gives its container the graphics cards, when the admin lets the agent use them (else nothing).
     gpu: Vec<std::ffi::OsString>,
-    sessions: PathBuf,
 }
 
 /// Gets a piece of work ready: the copies made ready, the approvals desk and the workspace tools opened, the system
@@ -1457,31 +1386,6 @@ pub(crate) async fn copied_channels(state: &AppState, asker: &User) -> Result<Ve
         .collect())
 }
 
-/// The copies in the agent's folder (`Layout::copies`) of the channels it is not given for this piece of work (`copied`:
-/// those it is), hidden in its container: those the admin keeps it from for this asker, and the archived ones'
-/// (no longer copies), with those set aside beside each (`<copy>-kept-<time>`).
-async fn hidden_copies(state: &AppState, copied: &[Copy]) -> Vec<PathBuf> {
-    let mut others = crate::chat::all_channels(&state.db).await.unwrap_or_default();
-    others.extend(crate::chat::archived_channels(&state.db).await.unwrap_or_default());
-    let names: Vec<String> = others.iter().filter(|c| !copied.iter().any(|k| k.channel.id == c.id)).map(copy_name).collect();
-    if names.is_empty() {
-        return Vec::new();
-    }
-    let work = state.layout.copies();
-    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
-    let mut hidden = Vec::new();
-    for entry in std::fs::read_dir(&work).into_iter().flatten().flatten() {
-        let file = entry.file_name().to_string_lossy().into_owned();
-        let copy = file.rsplit_once("-kept-").filter(|(_, time)| digits(time)).map_or(file.as_str(), |(copy, _)| copy);
-        // (A real folder only: anything else there is the agent's own, and leads nowhere it could not go.)
-        if names.iter().any(|n| n == copy) && std::fs::symlink_metadata(entry.path()).is_ok_and(|m| m.is_dir()) {
-            hidden.push(entry.path());
-        }
-    }
-    hidden.sort();
-    hidden
-}
-
 /// Stops the agent's work in a channel being archived or deleted, politely, as `who`: what was asked there and not
 /// answered yet is forgotten, its pieces of work under way there are stopped (what they did comes in onto a branch of
 /// its own, as with any stop, while the repository is there) and its sessions there closed. Waits until they have
@@ -1504,7 +1408,7 @@ pub async fn leave_channel(state: &AppState, channel_id: Id, who: &str, within: 
 /// each resident session's own clone and its build cache, and the inboxes and Claude Code sessions of the channel's
 /// places (they hold its messages and files). Nothing is followed through a link the agent left there.
 pub async fn forget_copies(state: &AppState, channel: &Channel) {
-    let (layout, id, name) = (state.layout.clone(), channel.id, copy_name(channel));
+    let (layout, id, name) = (state.layout.clone(), channel.id, view::name(channel));
     let removed = tokio::task::spawn_blocking(move || forget_copies_in(&layout, id, &name)).await;
     if removed.is_err() {
         tracing::error!("The agent's copies of channel {id} could not all be removed");
@@ -1553,36 +1457,6 @@ fn forget_copies_in(layout: &Layout, id: Id, name: &str) {
     }
 }
 
-/// The agent's own folders, where it may attach files from (see `agent_tools`): its copies (a resident session's own,
-/// with their build caches, where the shared ones are shown, when `resident`), its inboxes (the place's own, and the
-/// shared one outside a resident session) and its home, its Claude Code settings and sign-in aside, and the copies
-/// hidden from it (`hidden`).
-fn own_folders(
-    layout: &Layout,
-    copies: &[Copy],
-    hidden: &[PathBuf],
-    place: crate::jobs::Place,
-    resident: bool,
-) -> crate::agent_tools::Folders {
-    let mut places = Vec::new();
-    for copy in copies.iter().filter(|c| c.path != c.shown) {
-        if resident && copy.writable {
-            let target = layout.target(copy.shown.file_name().unwrap_or_default());
-            places.push((copy.shown.join("target"), target));
-        }
-        places.push((copy.shown.clone(), copy.path.clone()));
-    }
-    let home = layout.agent_home();
-    let mut own = vec![layout.copies(), home.clone(), layout.session_inbox(place)];
-    if !resident {
-        own.push(layout.agent_inbox());
-    }
-    for own in own {
-        places.push((own.clone(), own));
-    }
-    crate::agent_tools::Folders::new(layout.root(), &home, places, vec![layout.claude_config()]).closing(hidden.to_vec())
-}
-
 /// `set_up`, with the copies made ready already (`resident`: for a resident session).
 #[allow(clippy::too_many_arguments)]
 async fn set_up_with(
@@ -1628,10 +1502,46 @@ async fn set_up_with(
         Some(_) => Some(crate::approvals::approvals_in(&state.db).await),
         None => None,
     };
-    // The copies in its folder of the channels it is not given here: hidden in its container, and never attached.
-    let hidden = hidden_copies(state, &copies).await;
+    // What its container shows (see `view`): its copies; the server folders the admin lets it reach (see
+    // `agent_access`), Polybius's own backups (its database and keys) hidden even inside them; the archived channels
+    // the admin lets it read for this request, their repositories alone (never a copy); each channel's data folder,
+    // written to for those who may change it, read only for its other people (see `channel_data`); and this place's
+    // own sessions, no other place's (a conversation never reads another's).
+    let channels = crate::chat::all_channels(&state.db).await.unwrap_or_default();
+    let folders = crate::agent_access::folders(state, me.id).await;
+    let mounts = crate::agent_access::mounts(&state.layout, &me.username, asker, &channels, &folders);
+    let backups = crate::backups::folder(state).await.ok().flatten().and_then(|b| std::fs::canonicalize(b).ok());
+    let mounts: Vec<Mount> = mounts.into_iter().filter(|m| backups.as_ref().is_none_or(|b| !m.path.starts_with(b))).collect();
+    let masks: Vec<PathBuf> = backups.into_iter().filter(|b| mounts.iter().any(|m| b.starts_with(&m.path))).collect();
+    let archived: Vec<(Channel, PathBuf)> = crate::archive::readable_archived(state, me.id, asker)
+        .await
+        .into_iter()
+        .map(|c| {
+            let repo = state.git.path_of(c.id);
+            (c, repo)
+        })
+        .filter(|(_, repo)| repo.is_dir())
+        .collect();
+    let given = copied_channels(state, asker).await.unwrap_or_default();
+    let data_folders = crate::channel_data::mounts(&state.layout, asker, &given);
+    let sessions = place_sessions(&state.layout, job.place())?;
+    let view = view::View::of(
+        &view::Given {
+            layout: &state.layout,
+            agent: &me.username,
+            copies: &copies,
+            archived: &archived,
+            data: &data_folders,
+            mounts: &mounts,
+            masks: &masks,
+            sessions: &sessions,
+            place: job.place(),
+            resident,
+        },
+        view::old_paths(state).await,
+    );
     // Its workspace tools, in every mode, for whom it works (see `agent_tools`), and where it answers through them.
-    let folders = own_folders(&state.layout, &copies, &hidden, job.place(), resident);
+    let folders = view.folders(&state.layout);
     let caller = crate::agent_tools::Caller { asker: asker.clone(), agent: me.clone(), folders, place: Some(job.place()) };
     let tools = crate::agent_tools::Tools::open(state, caller)
         .inspect_err(|problem| tracing::warn!("The agent has no workspace tools for this work: {problem}"))
@@ -1644,19 +1554,8 @@ async fn set_up_with(
         None => None,
     };
     let admins = admins(state).await;
-    let mut system = instructions(
-        agent,
-        &place,
-        asker,
-        &identity,
-        author.as_ref(),
-        &copies,
-        &state.layout,
-        &admins,
-        permissions,
-        asking,
-        told,
-    );
+    let mut system =
+        instructions(agent, &place, asker, &identity, author.as_ref(), &copies, &view, &admins, permissions, asking, told);
     if !asker.is_admin && crate::space::agent_reads_own(&state.db).await {
         system.push_str(&format!(
             "\n\nAs the workspace's admin set it, you are given only the channels {} is in: the others are not yours to \
@@ -1664,15 +1563,7 @@ async fn set_up_with(
             asker.display_name
         ));
     }
-    // The server folders the admin lets it reach (see `agent_access`).
-    let channels = crate::chat::all_channels(&state.db).await.unwrap_or_default();
-    let folders = crate::agent_access::folders(state, me.id).await;
-    let mounts = crate::agent_access::mounts(&state.layout, asker, &channels, &folders);
-    // Polybius's own backups (its database and keys) stay hidden even inside a mounted folder.
-    let backups = crate::backups::folder(state).await.ok().flatten().and_then(|b| std::fs::canonicalize(b).ok());
-    let mounts: Vec<Mount> = mounts.into_iter().filter(|m| backups.as_ref().is_none_or(|b| !m.path.starts_with(b))).collect();
-    let mut masks: Vec<PathBuf> = backups.into_iter().filter(|b| mounts.iter().any(|m| b.starts_with(&m.path))).collect();
-    masks.extend(hidden);
+    // (The server folders are at their own paths in its container.)
     if !mounts.is_empty() {
         let listed: Vec<String> = mounts
             .iter()
@@ -1685,18 +1576,13 @@ async fn set_up_with(
             listed.join("\n")
         ));
     }
-    // The archived channels the admin lets it read for this request: their repositories, read only, at their usual
-    // place, never a copy (theirs are hidden), and their messages through `read`.
-    let archived: Vec<Channel> = crate::archive::readable_archived(state, me.id, asker)
-        .await
-        .into_iter()
-        .filter(|c| state.git.path_of(c.id).is_dir())
-        .collect();
-    let mut mounts = mounts;
     if !archived.is_empty() {
         let listed: Vec<String> = archived
             .iter()
-            .map(|c| format!("- #{} ({}): its repository {}", c.name, c.shown_name(), state.git.path_of(c.id).display()))
+            .map(|(c, repo)| {
+                let shown = view.shown(repo).unwrap_or_else(|| view::repository(&view::name(c)));
+                format!("- #{} ({}): its repository {}", c.name, c.shown_name(), shown.display())
+            })
             .collect();
         system.push_str(&format!(
             "\n\nArchived channels you may read, as the workspace's admin set it: no one is in them any more, and you \
@@ -1704,14 +1590,8 @@ async fn set_up_with(
              Their messages: `read` with `#name`.\n{}",
             listed.join("\n")
         ));
-        mounts.extend(archived.iter().map(|c| Mount { path: state.git.path_of(c.id), writable: false }));
     }
-    // Each channel's data folder, written to for those who may change it, read only for its other people (see
-    // `channel_data`).
-    let given = copied_channels(state, asker).await.unwrap_or_default();
-    let data_folders = crate::channel_data::mounts(&state.layout, asker, &given);
-    system.push_str(&crate::channel_data::told(&data_folders));
-    mounts.extend(data_folders.into_iter().map(|(_, mount)| mount));
+    system.push_str(&crate::channel_data::told(&data_folders, |c| view::data(&view::name(c))));
     // The graphics cards, when the admin lets it use them.
     let gpu = match crate::agent_access::gpu_on(state, me.id).await {
         true => {
@@ -1721,10 +1601,8 @@ async fn set_up_with(
         }
         false => Vec::new(),
     };
-    // This place's own sessions, and no other place's: a conversation never reads another's.
-    let sessions = place_sessions(&state.layout, job.place())?;
     let system = format!("{system}\n\n{}", crate::jobs::CONTINUING);
-    Ok(Setup { copies, identity, place, permissions, desk, tools, system, mounts, masks, gpu, sessions })
+    Ok(Setup { copies, identity, place, permissions, desk, tools, system, view, gpu })
 }
 
 /// The agent works on what `message` asks in `channel` (a channel or a direct conversation), carrying on the session of
@@ -1785,7 +1663,7 @@ pub async fn work(
     };
     job.started();
     let author = author_for(&asker, me, matches!(asked, Asked::Standing(_)));
-    let Setup { copies, identity, place, permissions, desk, tools, system, mounts, masks, gpu, sessions } =
+    let Setup { copies, identity, place, permissions, desk, tools, system, view, gpu } =
         set_up(state, agent, me, channel, &asker, author, job).await?;
     // It may take as long as the agent's sessions may run (the admin's setting), and is stopped then.
     let limit = crate::session_limit::limit(state, me.id).await;
@@ -1810,7 +1688,10 @@ pub async fn work(
         // What it is to do: what the message asks (again, after a restart), or, on its own schedule, the standing
         // instruction.
         let ask = match asked {
-            Asked::Standing(standing) => format!("{standing}\n\n{}", crate::subagents::told(state, me.id).await),
+            Asked::Standing(standing) => {
+                let first = view::notice(state, &me.username).await.map(|notice| format!("{notice}\n\n")).unwrap_or_default();
+                format!("{first}{standing}\n\n{}", crate::subagents::told(state, me.id).await)
+            }
             Asked::Message | Asked::Again => {
                 ask_for(state, &asker, me, job.place(), message, matches!(asked, Asked::Again), notice.is_some()).await
             }
@@ -1823,8 +1704,8 @@ pub async fn work(
             None => {
                 // (The message asked about is always read, even if a request before it read it already.)
                 let since = session.as_ref().map(|s| s.seen.min(message.id - 1));
-                // The files attached to what it reads are given to it in its inbox (made anew for each run).
-                let mut inbox = crate::inbox::Inbox::default();
+                // The files attached to what it reads are given to it in its place's inbox (emptied for each run).
+                let mut inbox = crate::inbox::Inbox::of_place(&state.layout, job.place(), &view.inbox());
                 let (conversation, seen) =
                     crate::agents::transcript_since(state, me.id, channel, message, since, Some(&mut inbox)).await?;
                 // What it read before and was edited since comes first.
@@ -1839,21 +1720,7 @@ pub async fn work(
             }
         };
         let (desk, tools) = (desk.as_ref(), tools.as_ref());
-        let mut command = contained(
-            &bwrap,
-            &claude,
-            &state.layout,
-            &copies,
-            &identity,
-            &mounts,
-            &masks,
-            &gpu,
-            &sessions,
-            desk,
-            tools,
-            job.place(),
-            false,
-        );
+        let mut command = contained(&bwrap, &claude, &view, &identity, &gpu, desk, tools, job.place(), false);
         command
             .args(["-p", "--output-format", "stream-json", "--verbose"])
             .args([if resuming { "--resume" } else { "--session-id" }, &id])
@@ -1885,10 +1752,8 @@ pub async fn work(
             // A restart's time is up: Claude Code is stopped (its container with it), and what it did comes in.
             () = cut_short() => None,
         };
-        for emptied in [crate::inbox::empty(&state.layout), crate::inbox::empty_place(&state.layout, job.place())] {
-            if let Err(problem) = emptied {
-                tracing::warn!("{problem}");
-            }
+        if let Err(problem) = crate::inbox::empty_place(&state.layout, job.place()) {
+            tracing::warn!("{problem}");
         }
         let Some(run) = followed else {
             // (Kept, so it goes on when it runs again: one that never began starts anew then.)
@@ -1905,6 +1770,7 @@ pub async fn work(
         // what it has read. Pieces of work take turns, so nothing else changes it meanwhile.
         if run.began {
             crate::jobs::keep(&state.db, job.place(), &id, seen, seen_at).await;
+            view::noticed(state).await;
         }
         break Some(run);
     };
@@ -2541,7 +2407,7 @@ pub(crate) mod tests {
             channel: channel.clone(),
             repo: repo.to_path_buf(),
             path: repo.to_path_buf(),
-            shown: repo.to_path_buf(),
+            name: view::name(channel),
             main: "dev".into(),
             base: base.into(),
             writable: true,
@@ -2703,7 +2569,9 @@ pub(crate) mod tests {
         let admin = crate::auth::user_by_id(&state.db, 1).await.unwrap().unwrap();
         let member = crate::auth::user_by_id(&state.db, 2).await.unwrap().unwrap();
         let told = unmerged::told(&state, &admin, here).await.unwrap();
-        let repository = repo.display();
+        // (Its repository as the agent's container shows it.)
+        let shown = view::repository(&view::name(&channel));
+        let repository = shown.display();
         assert!(
             told.contains(&format!(
                 "- #polybius: {branch} in {repository} (it clashed with dev in Log.md, a.rs; from this conversation)"
@@ -2776,7 +2644,7 @@ pub(crate) mod tests {
             channel: channel.clone(),
             repo: repo.to_path_buf(),
             path: repo.to_path_buf(),
-            shown: repo.to_path_buf(),
+            name: view::name(channel),
             main: "dev".into(),
             base: base.into(),
             writable: true,
@@ -2901,7 +2769,7 @@ pub(crate) mod tests {
         assert!(
             told.contains(&format!(
                 "{on_top} in {} (held for the authorship of commits the admin approved since",
-                repo.display()
+                view::repository(&view::name(&channel)).display()
             )),
             "{told}"
         );
@@ -2925,11 +2793,17 @@ pub(crate) mod tests {
         );
         let told = unmerged::told(&state, &ada, place).await.unwrap();
         assert!(
-            told.contains(&format!("- #guard: {branch} in {} (the admin denied them; from this conversation)", repo.display())),
+            told.contains(&format!(
+                "- #guard: {branch} in {} (the admin denied them; from this conversation)",
+                view::repository(&view::name(&channel)).display()
+            )),
             "{told}"
         );
         assert!(told.contains("Leave them: never merge them yourself") && told.contains("Merge each"), "{told}");
-        assert!(!told.contains(&format!("{branch} in {} (held for", repo.display())), "{told}");
+        assert!(
+            !told.contains(&format!("{branch} in {} (held for", view::repository(&view::name(&channel)).display())),
+            "{told}"
+        );
         // Work built on them is held too, but not put to the admin again.
         let built = agent_commits(&tree, &repo, &own, &forged, &[(&[("e.md", "e\n")], "feat: e")]);
         let done = landed_for(&state, &channel, &repo, &now, &now, &built, Landing::Branch("stopped"), place, Some(&bo)).await;
@@ -2968,7 +2842,7 @@ pub(crate) mod tests {
             channel,
             repo: repo.clone(),
             path: path.clone(),
-            shown: path.clone(),
+            name: "noted".into(),
             main: "dev".into(),
             base,
             writable: true,
@@ -3059,14 +2933,15 @@ pub(crate) mod tests {
         before.extend(["--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
         before.extend(["--unshare-all", "--die-with-parent", "--new-session", "--share-net"]);
         assert_eq!(args(&jail(FsPath::new("/usr/bin/bwrap"), true)), before);
-        // Claude Code's container: the system first, its top folders after the folders it is given, as before.
+        // Claude Code's container: the system first, its view, its top folders after, as before. (Without the old
+        // paths' links, which are not counted then.)
         let data = PathBuf::from("/srv/workspace");
         let layout = &Layout::legacy(&data);
         let identity = Identity { name: "Claude".into(), address: "claude@host.example".into() };
         let claude = FsPath::new("/opt/claude/versions/1/claude");
-        let sessions = layout.session((1, None));
         let bwrap = FsPath::new("/usr/bin/bwrap");
-        let command = contained(bwrap, claude, layout, &[], &identity, &[], &[], &[], &sessions, None, None, (1, None), false);
+        let plain = plain_view(layout, &[], &[], false);
+        let command = contained(bwrap, claude, &plain, &identity, &[], None, None, (1, None), false);
         let got = args(&command);
         let start = ["-n", "10", "/usr/bin/bwrap", "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc"];
         assert_eq!(got[..start.len()], start);
@@ -3075,28 +2950,73 @@ pub(crate) mod tests {
             [&tops[..], &["--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]].concat();
         assert!(got.windows(tops.len()).any(|w| w == tops), "{got:?}");
         assert_eq!(got.iter().filter(|a| *a == "--symlink").count(), 4);
+        // It works in its view: the working folder, its home, the build slot's lock; nothing of the data folder's own
+        // paths is told.
+        let view_args: Vec<String> = plain.args().iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(got.windows(view_args.len()).any(|w| w == view_args), "{got:?}");
+        for told in [
+            ["--chdir", "/workspace"],
+            ["HOME", "/home/claude"],
+            ["CLAUDE_CONFIG_DIR", "/home/claude/.claude"],
+            ["POLYBIUS_WORK", "/workspace"],
+            ["POLYBIUS_BUILD_LOCK", "/run/polybius/build.lock"],
+            ["POLYBIUS_TOOLS", "/opt/polybius/bin"],
+        ] {
+            assert!(got.windows(2).any(|w| w == told), "{told:?}: {got:?}");
+        }
+        let set: Vec<&String> = got.windows(3).filter(|w| w[0] == "--setenv").map(|w| &w[2]).collect();
+        assert!(!set.iter().any(|value| value.contains("/srv/workspace")), "{set:?}");
+        assert!(!got.iter().any(|a| a == "POLYBIUS_SESSION"), "not a resident session");
         // No graphics card unless the admin lets the agent use them; given, their devices go over its own /dev, and
         // nothing else of it changes.
         assert!(!got.iter().any(|a| a == "--dev-bind" || a.starts_with("/sys")), "{got:?}");
         let gpu: Vec<std::ffi::OsString> =
             ["--dev-bind", "/dev/nvidia0", "/dev/nvidia0", "--ro-bind", "/sys/bus", "/sys/bus"].map(Into::into).to_vec();
-        let with =
-            args(&contained(bwrap, claude, layout, &[], &identity, &[], &[], &gpu, &sessions, None, None, (1, None), false));
+        let with = args(&contained(bwrap, claude, &plain, &identity, &gpu, None, None, (1, None), false));
         let dev = with.windows(2).position(|w| w == ["--dev", "/dev"]).unwrap();
         assert_eq!(
             with[dev + 4..dev + 10],
             ["--dev-bind", "/dev/nvidia0", "/dev/nvidia0", "--ro-bind", "/sys/bus", "/sys/bus"]
         );
         assert_eq!(with.len(), got.len() + gpu.len(), "only the cards are added");
-        // A channel's data folder, at its own path: written to, or read only.
+        // A channel's data folder, beside its copy: written to, or read only.
+        let channel = |id: Id, slug: &str| -> Channel {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "kind": "channel", "name": slug, "topic": "", "created_by": 1, "created_at": 0, "members": [],
+            }))
+            .unwrap()
+        };
         let runs = data.join("channels/engine/data");
         let notes = data.join("channels/design/data");
-        let mounts = [Mount { path: runs.clone(), writable: true }, Mount { path: notes.clone(), writable: false }];
-        let with =
-            args(&contained(bwrap, claude, layout, &[], &identity, &mounts, &[], &[], &sessions, None, None, (1, None), false));
+        let folders = [
+            (channel(7, "engine"), Mount { path: runs.clone(), writable: true }),
+            (channel(8, "design"), Mount { path: notes.clone(), writable: false }),
+        ];
+        let shown = plain_view(layout, &[], &folders, false);
+        let with = args(&contained(bwrap, claude, &shown, &identity, &[], None, None, (1, None), true));
         let (runs, notes) = (runs.display().to_string(), notes.display().to_string());
-        assert!(with.windows(3).any(|w| w == ["--bind", runs.as_str(), runs.as_str()]), "{with:?}");
-        assert!(with.windows(3).any(|w| w == ["--ro-bind", notes.as_str(), notes.as_str()]), "{with:?}");
+        assert!(with.windows(3).any(|w| w == ["--bind", runs.as_str(), "/workspace/7.data"]), "{with:?}");
+        assert!(with.windows(3).any(|w| w == ["--ro-bind", notes.as_str(), "/workspace/8.data"]), "{with:?}");
+        assert!(with.windows(2).any(|w| w == ["POLYBIUS_SESSION", "1-0"]), "a resident session's name");
+    }
+
+    /// The view of a piece of work in `layout`'s workspace, in the place `(1, None)`, with `copies` and the data
+    /// folders `data`, and the old paths' links or not.
+    fn plain_view(layout: &Layout, copies: &[Copy], data: &[(Channel, Mount)], old_paths: bool) -> view::View {
+        let sessions = layout.session((1, None));
+        let given = view::Given {
+            layout,
+            agent: "claude",
+            copies,
+            archived: &[],
+            data,
+            mounts: &[],
+            masks: &[],
+            sessions: &sessions,
+            place: (1, None),
+            resident: false,
+        };
+        view::View::of(&given, old_paths)
     }
 
     #[tokio::test]
@@ -3125,18 +3045,18 @@ pub(crate) mod tests {
         let given = |list: Vec<(Channel, bool)>| list.iter().map(|(c, w)| (c.id, *w)).collect::<Vec<_>>();
         assert_eq!(given(copied_channels(&state, &member).await.unwrap()), [(ours.id, true)]);
         assert_eq!(given(copied_channels(&state, &admin).await.unwrap()), [(ours.id, true), (theirs.id, true)]);
-        // The copies of the others in the agent's folder are hidden (those set aside too); a link is left alone.
+        // The copies of the others in the agent's folder are not in its container at all (nor those set aside): never
+        // shown, never attached.
         let work = state.layout.copies();
-        let (mine, other) = (copy_name(&ours), copy_name(&theirs));
-        for name in [mine.clone(), other.clone(), format!("{other}-kept-17"), format!("{mine}-kept-18")] {
+        let (mine, other) = (view::name(&ours), view::name(&theirs));
+        for name in [mine.clone(), other.clone(), format!("{other}-kept-17")] {
             std::fs::create_dir_all(work.join(name)).unwrap();
         }
-        std::os::unix::fs::symlink(work.join(&mine), work.join(format!("{other}-kept-19"))).unwrap();
         let copy = Copy {
             channel: ours.clone(),
             repo: state.git.path_of(ours.id),
             path: work.join(&mine),
-            shown: work.join(&mine),
+            name: mine.clone(),
             main: "dev".into(),
             base: String::new(),
             writable: true,
@@ -3144,12 +3064,16 @@ pub(crate) mod tests {
             asked_for: None,
             place: None,
         };
-        let hidden = hidden_copies(&state, std::slice::from_ref(&copy)).await;
-        assert_eq!(hidden, [work.join(&other), work.join(format!("{other}-kept-17"))]);
-        let folders = own_folders(&state.layout, std::slice::from_ref(&copy), &hidden, (ours.id, None), false);
-        let shown = |path: &FsPath| path.strip_prefix(&data).unwrap().to_string_lossy().into_owned();
+        let shown = plain_view(&state.layout, std::slice::from_ref(&copy), &[], true);
         std::fs::write(work.join(&other).join("b.md"), "b").unwrap();
-        assert!(folders.attachable(&shown(&work.join(&other).join("b.md"))).is_err());
+        std::fs::write(work.join(&mine).join("a2.md"), "a").unwrap();
+        let folders = shown.folders(&state.layout);
+        assert!(folders.attachable(&format!("/workspace/{other}/b.md")).is_err());
+        assert!(folders.attachable(&work.join(&other).join("b.md").to_string_lossy()).is_err(), "nor by its old path");
+        assert_eq!(folders.attachable(&format!("/workspace/{mine}/a2.md")), Ok(work.join(&mine).join("a2.md")));
+        for hidden in [work.join(&other), work.join(format!("{other}-kept-17"))] {
+            assert_eq!(shown.shown(&hidden), None, "{}", hidden.display());
+        }
         // Open reading: every channel, changed only where the asker is in it, and nothing hidden.
         crate::db::set_setting(&state.db, crate::space::AGENT_READS_OWN, Some("0")).await.unwrap();
         assert_eq!(given(copied_channels(&state, &member).await.unwrap()), [(ours.id, true), (theirs.id, false)]);
@@ -3163,12 +3087,11 @@ pub(crate) mod tests {
         let (channel, ..) = channel_with(&state, "engine", &[("a.md", "a\n")]).await;
         let asker = crate::auth::user_by_id(&state.db, 1).await.unwrap().unwrap();
         let me = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
-        let shown = state.layout.copy("engine");
         let copy = Copy {
             repo: state.git.path_of(channel.id),
+            name: "engine".into(),
             channel,
-            path: shown.clone(),
-            shown,
+            path: state.layout.copy("engine"),
             main: "trunk".into(),
             base: String::new(),
             writable: true,
@@ -3182,6 +3105,7 @@ pub(crate) mod tests {
             name: "Claude".into(),
         };
         let own = Identity::of(&me, "https://host.example");
+        let shown = plain_view(&state.layout, std::slice::from_ref(&copy), &[], true);
         let told = |mode: &str| {
             instructions(
                 &agent,
@@ -3190,7 +3114,7 @@ pub(crate) mod tests {
                 &own,
                 None,
                 std::slice::from_ref(&copy),
-                &state.layout,
+                &shown,
                 "",
                 mode,
                 None,
@@ -3199,6 +3123,17 @@ pub(crate) mod tests {
         };
         let bypass = told("bypass");
         assert!(bypass.contains("engine, on its main branch trunk (its repository"), "{bypass}");
+        // Every path as its container shows it, none as the server keeps it.
+        for said in [
+            "You live in the workspace (/workspace, your working folder)",
+            "- #engine: /workspace/engine, on its main branch trunk (its repository /workspace/engine.git)",
+            "write the whole new version to /home/claude/proposals/AGENTS.md",
+            "your home (/home/claude,",
+            "Your memory, the same in every conversation, is /home/claude/.claude/CLAUDE.md",
+        ] {
+            assert!(bypass.contains(said), "{said}: {bypass}");
+        }
+        assert!(!bypass.contains(&data.display().to_string()), "{bypass}");
         assert!(bypass.contains("on its main branch, with a clear message that follows the repository's own conventions"));
         assert!(bypass.contains("stay on its main branch") && bypass.contains("`Asked-by: Ada`"), "{bypass}");
         assert!(told("accept-edits").contains("stay on each copy's main branch"));
@@ -3222,7 +3157,7 @@ pub(crate) mod tests {
             &own,
             Some(&ada),
             std::slice::from_ref(&copy),
-            &state.layout,
+            &shown,
             "",
             "auto",
             None,
@@ -3253,9 +3188,10 @@ pub(crate) mod tests {
             name: "Claude".into(),
         };
         let own = Identity::of(&me, "https://host.example");
+        let shown = plain_view(&state.layout, &[], &[], true);
         let told = |tools: Option<String>| {
             let place = "a direct conversation with you";
-            instructions(&agent, place, &asker, &own, None, &[], &state.layout, "", "bypass", None, tools)
+            instructions(&agent, place, &asker, &own, None, &[], &shown, "", "bypass", None, tools)
         };
         let with = told(Some("Your workspace tools.".into()));
         assert!(with.contains("in a direct conversation with you. Messages from people reach you as notices"), "{with}");

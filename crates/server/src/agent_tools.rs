@@ -759,8 +759,9 @@ async fn given(state: &AppState, caller: &Caller, messages: &[Message]) -> Optio
     if messages.iter().all(|m| m.attachments.iter().all(|a| a.kind == AttachmentKind::Voice)) {
         return None;
     }
-    let mut inbox = crate::inbox::Inbox::of_place(&state.layout, place);
-    inbox.replan(&state.layout, messages);
+    let shown = crate::work::view::home(&state.layout, &caller.agent.username).join("inbox");
+    let mut inbox = crate::inbox::Inbox::of_place(&state.layout, place, &shown);
+    inbox.replan(messages);
     match inbox.fill(state).await {
         Ok(()) => Some(inbox),
         Err(problem) => {
@@ -912,7 +913,7 @@ fn listing() -> Value {
                 "type": "object",
                 "properties": {
                     "to": { "type": "string", "description": format!("Where: {place}.") },
-                    "path": { "type": "string", "description": "The file's path: absolute, or from the workspace's root." },
+                    "path": { "type": "string", "description": "The file's path: absolute, or from `/workspace` or `~`." },
                     "thread": thread,
                 },
                 "required": ["to", "path"],
@@ -1406,12 +1407,14 @@ pub(crate) mod tests {
         };
         let got = read(json!({ "from": "@ada", "new": true })).await.unwrap();
         let inbox = state.layout.session_inbox(place).join(looked.id.to_string()).join("plan.png");
+        // (Told where its container shows it.)
+        let shown = crate::work::view::home(&state.layout, &users[3].username).join(format!("inbox/{}/plan.png", looked.id));
         assert_eq!((got["new"].as_bool(), got["older"].as_bool()), (Some(true), Some(false)));
         let messages = got["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0]["text"], "Hello.");
-        assert_eq!(messages[1]["text"], format!("Look at [attached: plan.png, at {}] please.", inbox.display()));
-        assert_eq!(messages[1]["attachments"], json!([format!("plan.png, at {}", inbox.display()), "voice message: Call me."]));
+        assert_eq!(messages[1]["text"], format!("Look at [attached: plan.png, at {}] please.", shown.display()));
+        assert_eq!(messages[1]["attachments"], json!([format!("plan.png, at {}", shown.display()), "voice message: Call me."]));
         assert_eq!(std::fs::read_to_string(&inbox).unwrap(), "png");
         // Its mark moved there (its read receipt): nothing is new any more.
         let read_up_to = |state: AppState| async move {

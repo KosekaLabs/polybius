@@ -3,8 +3,8 @@
 # What builds takes the slot, a lock every container shares, so only one build runs at a time; everything else (what
 # runs, serves or watches) runs outside it, as it is.
 #
-# POLYBIUS_TOOLS is this folder and POLYBIUS_BUILD_LOCK the lock. In a resident session, POLYBIUS_WORK is the folder of
-# the copies and POLYBIUS_SESSION the session's name.
+# POLYBIUS_TOOLS is this folder, POLYBIUS_BUILD_LOCK the lock and POLYBIUS_WORK the folder of the copies (the agent's
+# working folder). In a resident session, POLYBIUS_SESSION is the session's name.
 
 name=${0##*/}
 
