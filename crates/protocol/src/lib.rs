@@ -481,6 +481,17 @@ pub const SESSION_HOURS: [u32; 6] = [1, 2, 3, 6, 12, 24];
 pub const DEFAULT_SESSION_HOURS: u32 = 3;
 pub const MAX_SESSION_HOURS: u32 = 24;
 
+/// Whether an agent is told when someone comes back online (`GET` and `PUT /api/agents/{id}/wake`, those who manage the
+/// agents; on until turned off): a person back after `WAKE_AWAY_MINUTES` or more offline, at most once an hour each, in
+/// its direct conversation with them, for the agent alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentWake {
+    pub on: bool,
+}
+
+/// How long a person must have been offline for their return to be told to the agents, in minutes.
+pub const WAKE_AWAY_MINUTES: i64 = 10;
+
 /// Whether an agent's commands may use the server's graphics cards (`GET` and `PUT /api/agents/{id}/gpu`, the admin
 /// only; off until the admin turns it on): its container then has the cards' devices, and runs CUDA, Vulkan or wgpu
 /// programs on them. `found` is only said, never taken: whether the server has a card the container could be given.

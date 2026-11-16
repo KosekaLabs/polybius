@@ -682,8 +682,7 @@ pub(crate) async fn look_in(state: &AppState, channel_id: Id, minutes: i64) -> R
     // (Its members' progress line goes away even when the look was quiet and nothing is posted.)
     state.live.send(crate::chat::audience(&channel), thinking(false));
     let done = done?;
-    let words = done.answer.trim().trim_matches(|c: char| !c.is_alphanumeric());
-    let quiet = words.is_empty() || words.eq_ignore_ascii_case("quiet");
+    let quiet = quiet(&done.answer);
     // (A look a restart cut short does not run again: the next one comes on time, so it is said only when it left
     // changes. A quiet look says nothing, and only where its changes went is said, as when the agent sent what it had
     // to say itself.)
@@ -696,6 +695,13 @@ pub(crate) async fn look_in(state: &AppState, channel_id: Id, minutes: i64) -> R
     let ending = Ending::of(answer, done.sent_here, notice, &done.changes);
     crate::ended::post(state, &channel, &agent, Some(root), None, ending).await;
     Ok(())
+}
+
+/// Whether the agent's answer says nothing: empty, or only the word quiet (on its scheduled looks, or when told someone
+/// came back, it answers so when nothing needs a person, and nothing is posted).
+pub(crate) fn quiet(answer: &str) -> bool {
+    let words = answer.trim().trim_matches(|c: char| !c.is_alphanumeric());
+    words.is_empty() || words.eq_ignore_ascii_case("quiet")
 }
 
 /// The message once its voice recordings are transcribed, when a transcription command is configured (it runs in the
