@@ -86,7 +86,8 @@ pub fn take(marks: &mut Vec<ReadMark>, mark: ReadMark) {
 }
 
 /// Where the person stands in each of their conversations, outside threads: the newest message they read there, and
-/// the newest someone else wrote there. A conversation is unread while the second is past the first. Both only move
+/// the newest there that is not their own doing (`Message::is_own`: someone else's, a change someone else made even in
+/// their name, a notice of Polybius's). A conversation is unread while the second is past the first. Both only move
 /// forward, whatever brings them (the server's word, a live event, the page itself as the person reads), so what
 /// arrives late never undoes what came before it; only a message deleted takes one back, and the server is asked again
 /// then.
@@ -126,13 +127,13 @@ impl Standing {
         self.read.get(&channel).is_some_and(|read| *read >= message)
     }
 
-    /// Someone else wrote `message` in `channel`, outside threads.
+    /// Something not the person's own doing came to `channel` outside threads: `message`.
     fn wrote(&mut self, channel: Id, message: Id) {
         let newest = self.newest.entry(channel).or_insert(message);
         *newest = (*newest).max(message);
     }
 
-    /// Whether someone else wrote in `channel` past what the person read there.
+    /// Whether something not the person's own doing came to `channel` past what they read there.
     pub fn is_unread(&self, channel: Id) -> bool {
         self.newest.get(&channel).is_some_and(|newest| !self.has_read(channel, *newest))
     }
@@ -147,13 +148,13 @@ impl Standing {
         matches!(event, Event::MessagePosted { .. } | Event::MessageDeleted { .. } | Event::Read(_) | Event::ChannelLeft { .. })
     }
 
-    /// Takes in a live event, for the person `me`: someone else's message outside threads, the person's own read mark
-    /// outside threads (read on this device or another), a message deleted, a conversation left. Says whether the
-    /// server must be asked again: the newest message someone else wrote was deleted, and what came before it may
-    /// still be new.
+    /// Takes in a live event, for the person `me`: a message outside threads that is not their own doing (the agent's
+    /// commits landed in their name are not), the person's own read mark outside threads (read on this device or
+    /// another), a message deleted, a conversation left. Says whether the server must be asked again: the newest
+    /// message new to them was deleted, and what came before it may still be new.
     pub fn hear(&mut self, me: Id, event: &Event) -> bool {
         match event {
-            Event::MessagePosted { message, root: None } if message.author_id != me && message.thread_root.is_none() => {
+            Event::MessagePosted { message, root: None } if !message.is_own(me) && message.thread_root.is_none() => {
                 self.wrote(message.channel_id, message.id);
             }
             Event::Read(mark) if mark.user_id == me && mark.thread_root.is_none() => {
@@ -347,7 +348,9 @@ fn listen(store: Store) {
 
 /// Tells the server how far the person reads, as long as the conversation view lives: where the page shows the
 /// conversation's messages or a thread while it is in front of them (on a phone, not under the menu), up to the newest
-/// message there. A place whose newest message is the person's own is read already: posting it read up to it.
+/// message there. A place whose newest message is the person's own doing (`Message::is_own`) is read already: posting
+/// it read up to it, and nothing of one's own is ever new. The agent's commits in their name are not their doing: read
+/// here, they are read.
 pub fn follow(store: Store) {
     listen(store);
     create_effect(move || {
@@ -357,21 +360,17 @@ pub fn follow(store: Store) {
         }
         let Some(channel) = store.current.get() else { return };
         let me = store.me_id();
-        let newest = store.messages.with(|m| m.last().filter(|m| m.channel_id == channel).map(|m| (m.id, m.author_id)));
-        if let Some((newest, author)) = newest
-            && author != me
-        {
+        let newest = store.messages.with(|m| m.last().filter(|m| m.channel_id == channel).map(|m| (m.id, m.is_own(me))));
+        if let Some((newest, false)) = newest {
             want(store, (channel, None), newest);
         }
         let thread = store.thread.with(|t| {
             t.as_ref().filter(|t| t.root.channel_id == channel).map(|t| {
                 let newest = t.replies.last().unwrap_or(&t.root);
-                (t.root.id, newest.id, newest.author_id)
+                (t.root.id, newest.id, newest.is_own(me))
             })
         });
-        if let Some((root, newest, author)) = thread
-            && author != me
-        {
+        if let Some((root, newest, false)) = thread {
             want(store, (channel, Some(root)), newest);
         }
     });
@@ -496,6 +495,47 @@ mod tests {
             .unwrap()
         });
         Event::MessagePosted { message, root }
+    }
+
+    /// A message outside threads posted in #7 as from `author_id`, with these fields besides (a push's record, a notice
+    /// of Polybius's).
+    fn posted_with(id: Id, author_id: Id, fields: serde_json::Value) -> Event {
+        let mut message = serde_json::json!({
+            "id": id, "channel_id": 7, "author_id": author_id, "thread_root": null, "body": "",
+            "created_at": 0, "edited_at": null, "reply_count": 0,
+        });
+        message.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        Event::MessagePosted { message: serde_json::from_value(message).unwrap(), root: None }
+    }
+
+    /// The record of a change to the repository that `made_by` made (none: a record from before that was kept).
+    fn record(made_by: Option<Id>) -> serde_json::Value {
+        serde_json::json!({ "push": { "repository": "polybius", "refs": [], "made_by": made_by } })
+    }
+
+    #[test]
+    fn what_the_agent_landed_in_ones_name_is_new_and_ones_own_push_is_not() {
+        let mut standing = Standing::default();
+        standing.take(&[state(Some(5), None)]);
+        // One's own push, from one's own git, told as from oneself: not new. Nor a record from before.
+        standing.hear(ME, &posted_with(6, ME, record(Some(ME))));
+        standing.hear(ME, &posted_with(7, ME, record(None)));
+        assert!(!standing.is_unread(7));
+        // The agent's commits in one's name, landed by Polybius: told as from oneself, still new.
+        standing.hear(ME, &posted_with(8, ME, record(Some(CLAUDE))));
+        assert!(standing.is_unread(7));
+        // Read here: the page reads it (`follow`), and it is read.
+        standing.read_to(7, 8);
+        assert!(!standing.is_unread(7));
+        // Someone else's commits merged by oneself: one's own doing.
+        standing.hear(ME, &posted_with(9, BO, record(Some(ME))));
+        assert!(!standing.is_unread(7));
+        // A notice of Polybius's: new to every person there, even told as from them.
+        standing.hear(ME, &posted_with(10, CLAUDE, serde_json::json!({ "by_polybius": true })));
+        assert!(standing.is_unread(7));
+        standing.read_to(7, 10);
+        standing.hear(ME, &posted_with(11, ME, serde_json::json!({ "by_polybius": true })));
+        assert!(standing.is_unread(7));
     }
 
     fn state(read: Option<Id>, newest: Option<Id>) -> ReadState {
