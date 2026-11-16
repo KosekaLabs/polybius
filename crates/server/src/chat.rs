@@ -300,6 +300,7 @@ pub async fn workspace(State(state): State<AppState>, CurrentUser(me): CurrentUs
     let live_drafts = crate::drafts::shares(&state.db, me.id).await;
     let version = crate::deploy::running().to_owned();
     let update_available = crate::updates::mark_for(&me);
+    let read_states = crate::reads::states(&state.db, me.id).await?;
     Ok(Json(Workspace {
         me,
         users,
@@ -314,6 +315,7 @@ pub async fn workspace(State(state): State<AppState>, CurrentUser(me): CurrentUs
         live_drafts,
         version,
         update_available,
+        read_states,
     }))
 }
 

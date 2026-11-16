@@ -4,21 +4,30 @@
 //! to read: a scheduled look's thread), never up to what it is only told of (a notice, see `notices`). A mark only
 //! moves forward; each move is told to the conversation's members (`Event::Read`), who load the marks with the
 //! conversation (`GET /api/channels/{id}/reads`).
+//!
+//! The same marks say what is unread for a person, so it is theirs and not a device's: a conversation is unread while
+//! someone else wrote there, outside threads, past their mark (`ReadState`, with the workspace and from
+//! `GET /api/reads`). The reader is among the members told of each move, on every connection they have open, so what
+//! they read on one device stops being unread on the others at once.
 
 use axum::{
     Json,
     extract::{Path, State},
     http::StatusCode,
 };
-use polybius_protocol::{Channel, Event, Id, MarkRead, ReadMark, User};
+use polybius_protocol::{Channel, Event, Id, MarkRead, ReadMark, ReadState, User};
 
 use crate::{
     AppState,
     auth::CurrentUser,
     chat::{accessible_channel, audience},
-    db::{Db, now},
+    db::{Db, now, set_setting, setting},
     error::{ApiError, ApiResult},
 };
+
+/// The setting that says from when messages are new to a person in a conversation where they have no mark yet (a
+/// time, in milliseconds): set at the first start that keeps what is unread on the server.
+const UNREAD_SINCE: &str = "unread_since";
 
 /// `user_id` has read `channel` (the thread `thread_root` in it, if given) up to `message_id`: their mark moves there
 /// if that is further than it was, and the conversation's members are told. Only a member of the conversation reads
@@ -143,6 +152,59 @@ pub async fn marks(db: &Db, channel_id: Id) -> ApiResult<Vec<ReadMark>> {
     Ok(marks)
 }
 
+/// Sets from when messages are new to people who have no mark in a conversation, at the first start with none: from
+/// the beginning in a new workspace (no one has an account yet); from now in one from before, where people read before
+/// their marks were kept, so what they read then does not all turn unread at once.
+pub async fn settle_unread_since(db: &Db) {
+    if !matches!(setting(db, UNREAD_SINCE).await, Ok(None)) {
+        return;
+    }
+    let existing = match crate::auth::all_users(db).await {
+        Ok(users) => !users.is_empty(),
+        Err(e) => {
+            tracing::error!("Could not tell whether the workspace is new: {e:?}");
+            return;
+        }
+    };
+    let since = if existing { now() } else { 0 };
+    if let Err(e) = set_setting(db, UNREAD_SINCE, Some(&since.to_string())).await {
+        tracing::error!("Could not keep from when messages are unread: {e:?}");
+    }
+}
+
+/// From when messages are new to a person with no mark in a conversation (the beginning, if it was never set).
+async fn unread_since(db: &Db) -> i64 {
+    setting(db, UNREAD_SINCE).await.ok().flatten().and_then(|since| since.parse().ok()).unwrap_or(0)
+}
+
+/// Where `user_id` stands in each conversation they are in (an archived channel aside), outside threads: their mark,
+/// and the newest message someone else wrote there that is new to them: past their mark, or with none, since they
+/// joined (and since the server keeps what is unread). A thread's replies do not count: a thread is a place of its own.
+pub async fn states(db: &Db, user_id: Id) -> ApiResult<Vec<ReadState>> {
+    let since = unread_since(db).await;
+    let conn = db.conn().await;
+    let mut rows = conn
+        .query(
+            "SELECT mb.channel_id, r.message_id,
+                    (SELECT MAX(m.id) FROM messages m
+                     WHERE m.channel_id = mb.channel_id AND m.thread_root IS NULL AND m.author_id <> mb.user_id
+                       AND m.id > COALESCE(r.message_id, 0)
+                       AND (r.message_id IS NOT NULL OR m.created_at >= MAX(mb.joined_at, ?2)))
+             FROM members mb
+             JOIN channels c ON c.id = mb.channel_id
+             LEFT JOIN reads r ON r.user_id = mb.user_id AND r.channel_id = mb.channel_id AND r.thread_root = 0
+             WHERE mb.user_id = ?1 AND c.archived_at IS NULL
+             ORDER BY mb.channel_id",
+            (user_id, since),
+        )
+        .await?;
+    let mut states = Vec::new();
+    while let Some(row) = rows.next().await? {
+        states.push(ReadState { channel_id: row.get(0)?, read: row.get(1)?, newest: row.get(2)? });
+    }
+    Ok(states)
+}
+
 /// Whether a message (in `channel`, in the thread `root` or outside threads) is in the place `channel_id` and
 /// `thread_root`: a thread holds its first message and its replies.
 fn in_place(message_id: Id, (channel, root): (Id, Option<Id>), channel_id: Id, thread_root: Option<Id>) -> bool {
@@ -171,6 +233,12 @@ pub async fn list(
 ) -> ApiResult<Json<Vec<ReadMark>>> {
     accessible_channel(&state.db, id, &me).await?;
     Ok(Json(marks(&state.db, id).await?))
+}
+
+/// `GET /api/reads`: where the person stands in each of their conversations, so a page that was away (a phone in the
+/// background) catches up with what they read elsewhere meanwhile.
+pub async fn mine(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Vec<ReadState>>> {
+    Ok(Json(states(&state.db, me.id).await?))
 }
 
 /// `POST /api/channels/{id}/reads`: the person has read the conversation (or a thread in it) up to a message there.
@@ -291,6 +359,90 @@ mod tests {
         state.db.conn().await.execute("DELETE FROM members WHERE channel_id = 1 AND user_id = 2", ()).await.unwrap();
         let kept = super::marks(&state.db, 1).await.unwrap();
         assert_eq!(kept.iter().map(|m| m.user_id).collect::<Vec<_>>(), [ada.id]);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// Where a person stands in a conversation: their mark there, and the newest message new to them.
+    async fn standing(state: &AppState, who: &User, channel_id: Id) -> Option<(Option<Id>, Option<Id>)> {
+        let states = states(&state.db, who.id).await.unwrap();
+        states.iter().find(|s| s.channel_id == channel_id).map(|s| (s.read, s.newest))
+    }
+
+    #[tokio::test]
+    async fn what_is_unread_is_the_persons_and_reaches_all_their_devices() {
+        let (state, data, users) = workspace("unread").await;
+        let (ada, bo, cy) = (&users[0], &users[1], &users[2]);
+        // Unread: someone else wrote outside threads past one's mark (none yet: since one joined). Neither one's own
+        // messages nor a thread's replies count; only one's own conversations are listed.
+        assert_eq!(standing(&state, bo, 1).await, Some((None, Some(1))));
+        assert_eq!(standing(&state, ada, 1).await, Some((None, Some(3))));
+        assert_eq!(standing(&state, cy, 2).await, Some((None, None)));
+        assert_eq!(standing(&state, cy, 1).await, None);
+
+        // Ada has Polybius open on her computer and her phone; Cy on his. She reads #general on her computer: both her
+        // devices are told, and Cy, who is not in it, is not.
+        let (mut computer, mut phone, mut theirs) =
+            (state.live.connect_as(ada.id), state.live.connect_as(ada.id), state.live.connect_as(cy.id));
+        post(&state, ada, MarkRead { thread_root: None, message_id: 3 }).await.unwrap();
+        for device in [&mut computer, &mut phone] {
+            let told = device.drain();
+            let [Event::Read(mark)] = told.as_slice() else { panic!("{told:?}") };
+            assert_eq!((mark.user_id, mark.channel_id, mark.thread_root, mark.message_id), (ada.id, 1, None, 3));
+        }
+        assert!(theirs.drain().is_empty());
+        // Read for her, wherever she asks from (a page that was away catches up so).
+        assert_eq!(standing(&state, ada, 1).await, Some((Some(3), None)));
+        let Json(asked) = mine(State(state.clone()), CurrentUser(ada.clone())).await.unwrap();
+        assert_eq!(asked, states(&state.db, ada.id).await.unwrap());
+
+        // Bo writes: unread for her again, and read for him (posting reads up to one's message), on all his devices.
+        let mut his = state.live.connect_as(bo.id);
+        let form = NewMessage { body: "Here.".into(), thread_root: None, attachments: Vec::new(), anchor: None };
+        let (here, _) = crate::chat::post_as(&state, 1, bo, form).await.unwrap();
+        assert_eq!(standing(&state, ada, 1).await, Some((Some(3), Some(here.id))));
+        assert_eq!(standing(&state, bo, 1).await, Some((Some(here.id), None)));
+        assert!(his.drain().iter().any(|e| matches!(e, Event::Read(m) if m.user_id == bo.id && m.message_id == here.id)));
+        // A reply in a thread leaves the conversation as it was.
+        let form = NewMessage { body: "Fine.".into(), thread_root: Some(1), attachments: Vec::new(), anchor: None };
+        crate::chat::post_as(&state, 1, bo, form).await.unwrap();
+        assert_eq!(standing(&state, ada, 1).await, Some((Some(3), Some(here.id))));
+
+        // Joining a conversation, what was written before is not new; what comes after is.
+        let conn = state.db.conn().await;
+        conn.execute("INSERT INTO members (channel_id, user_id, joined_at) VALUES (2, 1, 5000)", ()).await.unwrap();
+        drop(conn);
+        assert_eq!(standing(&state, ada, 2).await, Some((None, None)));
+        let conn = state.db.conn().await;
+        conn.execute("INSERT INTO messages (channel_id, author_id, body, created_at) VALUES (2, 3, 'Welcome.', 6000)", ())
+            .await
+            .unwrap();
+        drop(conn);
+        let welcome = standing(&state, ada, 2).await.and_then(|(_, newest)| newest);
+        assert!(welcome.is_some());
+        // Nor is what came before the server kept what is unread, where one has no mark.
+        set_setting(&state.db, UNREAD_SINCE, Some("7000")).await.unwrap();
+        assert_eq!(standing(&state, ada, 2).await, Some((None, None)));
+        // An archived channel is no one's.
+        state.db.conn().await.execute("UPDATE channels SET archived_at = 1 WHERE id = 2", ()).await.unwrap();
+        assert_eq!(standing(&state, ada, 2).await, None);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn unread_counts_from_the_start_in_a_new_workspace_and_from_now_in_an_older_one() {
+        let (state, data, _) = workspace("since").await;
+        // (The workspace was opened before it had anyone: from the beginning.)
+        assert_eq!(unread_since(&state.db).await, 0);
+        // Set once, it stays.
+        settle_unread_since(&state.db).await;
+        assert_eq!(unread_since(&state.db).await, 0);
+        // A workspace from before, with people in it: from now.
+        set_setting(&state.db, UNREAD_SINCE, None).await.unwrap();
+        let before = now();
+        settle_unread_since(&state.db).await;
+        assert!(unread_since(&state.db).await >= before);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
