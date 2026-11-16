@@ -111,6 +111,7 @@ fn kept_path(raw: &str) -> String {
 /// `reserved`: where the agent's container has something of its own).
 fn cleaned(
     folders: Vec<AgentFolder>,
+    already: &[AgentFolder],
     channels: &[Channel],
     layout: &Layout,
     home: Option<&FsPath>,
@@ -123,7 +124,16 @@ fn cleaned(
     let mut kept = Vec::new();
     for folder in folders {
         let path = kept_path(&folder.path);
-        let real = checked(&path, layout, home, reserved)?;
+        let real = match checked(&path, layout, home, reserved) {
+            Ok(real) => real,
+            // A folder given before that may no longer be given (it moved, went, or now leads into the workspace) is
+            // let go rather than refusing the whole list: the admin saving it may be removing it, or another.
+            Err(why) if already.iter().any(|f| kept_path(&f.path) == path) => {
+                tracing::warn!("{why} It was given before, and is no longer");
+                continue;
+            }
+            Err(why) => return Err(why),
+        };
         if seen.contains(&real) {
             return Err(format!("{path} is listed twice."));
         }
@@ -295,7 +305,7 @@ pub async fn view_folders(
 }
 
 /// `PUT /api/agents/{id}/folders`: the admin sets the server folders an agent reaches, from its next piece of work.
-/// Refused whole if one of them may not be given to an agent.
+/// Refused whole if a folder newly listed may not be given to an agent; one given before that may no longer be is let go.
 pub async fn edit_folders(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -306,10 +316,10 @@ pub async fn edit_folders(
     let layout = state.layout.resolved().unwrap_or_else(|_| state.layout.clone());
     let channels = crate::chat::all_channels(&state.db).await?;
     let reserved = crate::work::view::reserved(&layout, &agent.username);
-    let folders =
-        cleaned(form.folders, &channels, &layout, server_home().as_deref(), &reserved).map_err(ApiError::BadRequest)?;
     // (Read first, so the variable never gives a first value over what the admin sets.)
-    folders_with(&state, agent.id, None).await?;
+    let already = folders_with(&state, agent.id, None).await?;
+    let folders = cleaned(form.folders, &already, &channels, &layout, server_home().as_deref(), &reserved)
+        .map_err(ApiError::BadRequest)?;
     store_folders(&state, agent.id, &folders).await?;
     tracing::info!("{} set the server folders {} reaches ({} of them)", me.username, agent.username, folders.len());
     Ok(Json(AgentFolders { folders }))
@@ -550,16 +560,24 @@ mod tests {
             folder(&root.join("srv/tools"), true, None),
             folder(&root.join("home/projects"), false, Some(design)),
         ];
-        let kept = cleaned(given.clone(), &channels, &state.layout, Some(&home), &[]).unwrap();
+        let kept = cleaned(given.clone(), &[], &channels, &state.layout, Some(&home), &[]).unwrap();
         assert_eq!(kept[1].path, root.join("srv/runs").display().to_string());
         assert_eq!(kept[3].channel, None, "read only, it needs no channel");
         let twice = vec![folder(&root.join("srv/runs"), false, None), folder(&root.join("srv/latest"), true, None)];
-        assert!(cleaned(twice, &channels, &state.layout, Some(&home), &[]).unwrap_err().contains("twice"));
+        assert!(cleaned(twice, &[], &channels, &state.layout, Some(&home), &[]).unwrap_err().contains("twice"));
         let nowhere = vec![folder(&root.join("srv/runs"), true, Some(4))];
-        assert!(cleaned(nowhere, &channels, &state.layout, Some(&home), &[]).is_err(), "a direct conversation is no channel");
-        assert!(cleaned(vec![folder(&data, false, None)], &channels, &state.layout, Some(&home), &[]).is_err());
+        assert!(cleaned(nowhere, &[], &channels, &state.layout, Some(&home), &[]).is_err(), "a direct conversation is no channel");
+        assert!(cleaned(vec![folder(&data, false, None)], &[], &channels, &state.layout, Some(&home), &[]).is_err());
+        // A folder given before that may no longer be given (here the workspace's own, as a folder that moved into it
+        // would be) is let go when the list is saved again, not refused with the rest; a new one is still refused.
+        let before = vec![folder(&data, false, None), folder(&root.join("srv/tools"), true, None)];
+        let again = cleaned(before.clone(), &before, &channels, &state.layout, Some(&home), &[]).unwrap();
+        assert_eq!(again.iter().map(|f| f.path.clone()).collect::<Vec<_>>(), vec![root.join("srv/tools").display().to_string()]);
+        let gone = vec![folder(&root.join("srv/nowhere-now"), false, None)];
+        assert!(cleaned(gone.clone(), &gone, &channels, &state.layout, Some(&home), &[]).unwrap().is_empty());
+        assert!(cleaned(gone, &[], &channels, &state.layout, Some(&home), &[]).is_err());
         let many = vec![folder(&root.join("srv/runs"), false, None); MAX_AGENT_FOLDERS + 1];
-        assert!(cleaned(many, &channels, &state.layout, Some(&home), &[]).is_err());
+        assert!(cleaned(many, &[], &channels, &state.layout, Some(&home), &[]).is_err());
         // Each request: the admin writes where the admin may; Bo, in #general, writes in its folder; Cy writes nowhere.
         // Parents first, whatever the order they were listed in.
         let rights = |asker: &User| -> Vec<(PathBuf, bool)> {
