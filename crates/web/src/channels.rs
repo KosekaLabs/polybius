@@ -1,7 +1,7 @@
 //! Channels as projects: creating one (its display name, its icon, the people invited from the start), and its
 //! settings, a dialog over the whole app: its display name, picture or icon and topic, who manages it, its people
-//! (inviting, removing, leaving), its files and its repository. Whoever manages it changes them (the admin, and the
-//! members the admin lets); the others see them. The admin never leaves a channel, nor is removed from one: the admin
+//! (inviting, removing, leaving), its files, its data folder and its repository. Whoever manages it changes them (the
+//! admin, and the members the admin lets); the others see them. The admin never leaves a channel, nor is removed from one: the admin
 //! archives or deletes it instead (`archive.rs`). A channel keeps its slug, its fixed name, whatever its display name
 //! becomes. A direct conversation opens from its party in the sidebar, or from the parties' + (`parties.rs`).
 
@@ -474,6 +474,7 @@ fn channel_settings(store: Store, id: Id) -> View {
                 }
                 button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| { store.pane.set(Pane::Folder); store.dialog.set(None); }) { "Open" }
             }
+            (crate::data_folder::settings_row(store, id))
             (if importing.get() {
                 untrack(|| crate::code::import_form(store, id, None))
             } else {
