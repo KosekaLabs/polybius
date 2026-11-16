@@ -112,8 +112,12 @@ pub fn data(name: &str) -> PathBuf {
     Path::new(WORKSPACE).join(format!("{name}.data"))
 }
 
-/// The server's home, if it has one.
+/// The server's home, if it has one. (Not in tests: their answers must not depend on the home of whoever runs them,
+/// which inside an agent's own container is that agent's `/home/<agent>`; `home_with` is tested with homes given.)
 fn server_home() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
     std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from)
 }
 
