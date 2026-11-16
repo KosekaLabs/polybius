@@ -338,7 +338,11 @@ pub fn menu<T: Clone + PartialEq + 'static>(
             let described = move || active.get().map(&option_id).unwrap_or_default();
             // The list lives at the end of the page, over everything: no pane's edge or blur clips or holds it.
             let floating = view! {
-                div(class="menu-veil", aria-hidden="true", on:click=move |_| close(true))
+                div(
+                    class=move || if state.get() == State::Closing { "menu-veil closing" } else { "menu-veil" },
+                    aria-hidden="true",
+                    on:click=move |_| close(true),
+                )
                 div(
                     r#ref=list,
                     id=id,
