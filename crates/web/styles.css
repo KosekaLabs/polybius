@@ -1568,6 +1568,13 @@
 		box-shadow: none;
 	}
 
+	/* The Server view's header while its stats can't be reached: red, as the server button's dot. */
+	.dot.down {
+		background: rgb(var(--record));
+		box-shadow: none;
+		animation: blink 2s ease-in-out infinite;
+	}
+
 	.dot.recording {
 		background: rgb(var(--record));
 		box-shadow: 0 0 0 3px rgb(var(--record) / 0.22);
@@ -2291,8 +2298,8 @@
 
 	.code-actions {
 		position: absolute;
-		top: var(--space-1-2);
-		right: var(--space-1-2);
+		top: var(--space);
+		right: var(--space);
 		display: flex;
 		gap: var(--space-1-5);
 	}

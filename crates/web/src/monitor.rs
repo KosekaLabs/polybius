@@ -452,7 +452,7 @@ pub fn header_line(monitor: Monitor) -> View {
         let state = match status.get_clone() {
             Status::Live => Some(("dot live h-1.5 w-1.5", tr("Live"))),
             Status::Connecting => Some(("dot h-1.5 w-1.5 opacity-60", tr("Connecting…"))),
-            Status::Lost => Some(("dot h-1.5 w-1.5 opacity-60", tr("Reconnecting…"))),
+            Status::Lost => Some(("dot down h-1.5 w-1.5", tr("Reconnecting…"))),
             Status::Unavailable(_) | Status::Refused(_) => None,
         };
         let about = about.get_clone().filter(|a| !a.is_empty());
