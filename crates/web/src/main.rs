@@ -30,6 +30,7 @@ mod menu;
 mod monitor;
 mod notes;
 mod notify;
+mod open_folders;
 mod page;
 mod parties;
 mod player;

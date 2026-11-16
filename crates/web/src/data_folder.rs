@@ -1,8 +1,9 @@
 //! A channel's data folder, read only: the place for its large, changing files that do not belong in git (training
 //! runs, model binaries, logs, datasets), outside its repository. Its settings say what it holds (and, to the admin,
 //! where it is on the server); its Files show it as a Data section under the documents, closed at first, its folders
-//! opened one by one and its files downloaded with a click. Nothing is changed from here: the agent writes there for
-//! those who may change the channel, and the server's own programs at its path.
+//! opened one by one (and open again as this device left them, `open_folders`), its files downloaded with a click.
+//! Nothing is changed from here: the agent writes there for those who may change the channel, and the server's own
+//! programs at its path.
 
 use std::collections::{HashMap, HashSet};
 
@@ -56,6 +57,72 @@ fn visible(listings: &HashMap<String, DataListing>, opened: &HashSet<String>) ->
     out
 }
 
+/// The folders open under `at` that its listing no longer holds (deleted, renamed, moved), with those inside them. A
+/// listing that leaves some out says nothing of them.
+fn gone_under(opened: &HashSet<String>, at: &str, listing: &DataListing) -> Vec<String> {
+    if listing.left_out > 0 {
+        return Vec::new();
+    }
+    let held: HashSet<&str> = listing.entries.iter().filter(|e| e.folder).map(|e| e.name.as_str()).collect();
+    opened
+        .iter()
+        .filter(|path| {
+            let below =
+                if at.is_empty() { Some(path.as_str()) } else { path.strip_prefix(at).and_then(|r| r.strip_prefix('/')) };
+            below.is_some_and(|below| !held.contains(below.split('/').next().unwrap_or(below)))
+        })
+        .cloned()
+        .collect()
+}
+
+/// The folders right under `at` that are open but not listed yet: listed in turn, so that what was left open shows.
+fn open_unlisted(
+    opened: &HashSet<String>,
+    at: &str,
+    listing: &DataListing,
+    listings: &HashMap<String, DataListing>,
+) -> Vec<String> {
+    listing
+        .entries
+        .iter()
+        .filter(|e| e.folder)
+        .map(|e| joined(at, &e.name))
+        .filter(|path| opened.contains(path) && !listings.contains_key(path))
+        .collect()
+}
+
+/// Asks what a folder of the data folder holds, and keeps it: the folders open in it that it no longer holds are
+/// forgotten, and those still there and not listed yet are asked for in turn.
+fn list(
+    store: Store,
+    channel_id: Id,
+    listings: Signal<HashMap<String, DataListing>>,
+    opened: Signal<HashSet<String>>,
+    path: String,
+) {
+    spawn_local(async move {
+        let url = format!("/api/channels/{channel_id}/data/list?path={}", markdown::encode(&path));
+        match api::get::<DataListing>(&url).await {
+            Ok(listing) if listings.is_alive() => {
+                // (Read first, written after: a signal is never written inside another's reading.)
+                let gone = opened.with_untracked(|o| gone_under(o, &path, &listing));
+                if !gone.is_empty() {
+                    opened.update(|o| o.retain(|p| !gone.contains(p)));
+                }
+                let next = opened.with_untracked(|o| listings.with_untracked(|all| open_unlisted(o, &path, &listing, all)));
+                listings.update(|all| {
+                    all.insert(path, listing);
+                });
+                for folder in next {
+                    list(store, channel_id, listings, opened, folder);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => store.fail(e),
+        }
+    });
+}
+
 /// Asks what a channel's data folder holds.
 fn ask(store: Store, channel_id: Id, then: impl FnOnce(DataFolder) + 'static) {
     spawn_local(async move {
@@ -101,27 +168,28 @@ pub fn section(store: Store, channel_id: Id) -> View {
         return view! {};
     }
     let folder = create_signal(None::<DataFolder>);
-    let open = create_signal(false);
+    // Open, and its folders open, as this device left them in this channel (closed the first time).
+    let (was_open, was_opened) = crate::open_folders::data(channel_id);
+    let open = create_signal(was_open);
     let listings = create_signal(HashMap::<String, DataListing>::new());
-    let opened = create_signal(HashSet::<String>::new());
-    ask(store, channel_id, move |got| {
-        if folder.is_alive() {
-            folder.set(Some(got));
-        }
-    });
+    let opened = create_signal(was_opened);
     // What a folder holds, asked each time it opens (the agent may have written there meanwhile).
-    let load = move |path: String| {
-        spawn_local(async move {
-            let url = format!("/api/channels/{channel_id}/data/list?path={}", markdown::encode(&path));
-            match api::get::<DataListing>(&url).await {
-                Ok(listing) if listings.is_alive() => listings.update(|all| {
-                    all.insert(path, listing);
-                }),
-                Ok(_) => {}
-                Err(e) => store.fail(e),
-            }
-        });
-    };
+    let load = move |path: String| list(store, channel_id, listings, opened, path);
+    ask(store, channel_id, move |got| {
+        if !folder.is_alive() {
+            return;
+        }
+        // Left open: what it holds shows again, once it is known to hold anything.
+        if open.get_untracked() && got.exists && got.files > 0 {
+            load(String::new());
+        }
+        folder.set(Some(got));
+    });
+    create_effect(move || {
+        let now_open = open.get();
+        let folders = opened.get_clone();
+        crate::open_folders::keep_data(channel_id, now_open, &folders);
+    });
     let toggle = move |_| {
         let now = !open.get_untracked();
         open.set(now);
@@ -252,6 +320,29 @@ mod tests {
         // (A folder inside one closed stays hidden, even if opened before.)
         assert_eq!(shown(&["runs/b3"]), [("runs".into(), 0), ("a.bin".into(), 0)]);
         assert_eq!(shown(&["runs", "runs/b3"]).len(), 5);
+    }
+
+    #[test]
+    fn folders_left_open_are_listed_again_or_forgotten() {
+        let set = |paths: &[&str]| paths.iter().map(|p| (*p).to_owned()).collect::<HashSet<_>>();
+        let root = DataListing { entries: vec![entry("runs", true), entry("logs", true), entry("a.bin", false)], left_out: 0 };
+        let opened = set(&["runs", "runs/b3", "old", "old/x", "a.bin", "logs"]);
+        // At the top: "old" is gone, with what was open in it ("a.bin" is a file now: gone too).
+        let mut gone = gone_under(&opened, "", &root);
+        gone.sort();
+        assert_eq!(gone, ["a.bin", "old", "old/x"]);
+        // Under "runs": "b3" is gone, the rest is not its business.
+        let runs = DataListing { entries: vec![entry("b4", true)], left_out: 0 };
+        assert_eq!(gone_under(&opened, "runs", &runs), ["runs/b3"]);
+        assert!(gone_under(&set(&["runsx/b3"]), "runs", &runs).is_empty());
+        // A listing that leaves some out forgets nothing.
+        assert!(gone_under(&opened, "", &DataListing { entries: vec![], left_out: 3 }).is_empty());
+        // The open folders not listed yet are asked for, the others not.
+        let mut listings = HashMap::new();
+        listings.insert("logs".to_owned(), DataListing { entries: vec![], left_out: 0 });
+        assert_eq!(open_unlisted(&opened, "", &root, &listings), ["runs"]);
+        let runs = DataListing { entries: vec![entry("b3", true), entry("b4", true)], left_out: 0 };
+        assert_eq!(open_unlisted(&opened, "runs", &runs, &listings), ["runs/b3"]);
     }
 
     #[test]

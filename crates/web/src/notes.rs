@@ -210,6 +210,14 @@ fn in_open_folders(path: &str, opened: &std::collections::HashSet<String>) -> bo
     folders_above(path).all(|folder| opened.contains(folder))
 }
 
+/// The folders of a conversation's tree, by their paths; none while the tree is empty (not loaded yet).
+fn existing_folders(entries: &[Entry]) -> Option<std::collections::HashSet<String>> {
+    if entries.is_empty() {
+        return None;
+    }
+    Some(entries.iter().filter(|e| e.kind == EntryKind::Folder).map(|e| e.path.clone()).collect())
+}
+
 /// Opens the folders holding a path, so that it shows in the tree.
 fn open_folders_of(opened: Signal<std::collections::HashSet<String>>, path: &str) {
     // (Read first, written after: a signal is never written inside another's reading.)
@@ -332,9 +340,11 @@ fn load_tree(store: Store, channel_id: Id) {
 pub fn Folder() -> View {
     let store = use_context::<Store>();
     let current = create_selector(move || store.current.get());
-    // The folders opened, by their paths: every folder starts closed. (The pane is made again for each conversation, so
-    // nothing opened in one stays open in another.)
-    let opened = create_signal(std::collections::HashSet::<String>::new());
+    // The folders opened, by their paths: those this device left open in this conversation, or none the first time.
+    // (The pane is made again for each conversation, so nothing opened in one stays open in another; each one's are
+    // remembered as they change, `open_folders`.)
+    let made_for = store.current.get_untracked();
+    let opened = create_signal(made_for.map(crate::open_folders::tree).unwrap_or_default());
     // Only documents show at first (notes, whiteboards, PDFs, and the folders holding them); the rest (code, images)
     // is there for whoever asks.
     let show_all = create_signal(false);
@@ -386,6 +396,21 @@ pub fn Folder() -> View {
     create_effect(move || {
         if let Some(path) = open_item.get_clone() {
             open_folders_of(opened, &path);
+        }
+    });
+    create_effect(move || {
+        let folders = opened.get_clone();
+        if let Some(id) = made_for {
+            crate::open_folders::keep_tree(id, &folders);
+        }
+    });
+    // A folder no longer there (deleted, renamed, moved, here or elsewhere) is forgotten once the tree says so. (Read
+    // first, written after; and an empty tree is one not loaded yet, as when another conversation opens.)
+    create_effect(move || {
+        let Some(folders) = store.tree.with(|entries| existing_folders(entries)) else { return };
+        let gone = opened.with_untracked(|o| o.iter().any(|path| !folders.contains(path)));
+        if gone {
+            opened.update(|o| o.retain(|path| folders.contains(path)));
         }
     });
 
@@ -703,8 +728,9 @@ pub fn Folder() -> View {
                 }
                 div(class="under-bars from-top absolute inset-0 space-y-1/5 overflow-y-auto overscroll-contain px-1 pb-1", data-scroll-edges="fade") {
                     Keyed(list=visible, view=row, key=|e| (e.path.clone(), e.kind, e.icon.clone()))
-                    // The channel's data folder, read only, under its documents.
-                    (move || current.get().map(|id| crate::data_folder::section(store, id)))
+                    // The channel's data folder, read only, under its documents. (Made again only for another
+                    // conversation, never when the list of channels changes, so it stays as it was left.)
+                    (move || current.get().map(|id| untrack(|| crate::data_folder::section(store, id))))
                 }
                 div(class="pane-blur upper", data-blur="to top", aria-hidden="true")
             }
@@ -1414,6 +1440,18 @@ mod tests {
         opened.remove("docs");
         opened.insert("docs/old".to_owned());
         assert!(!in_open_folders("docs/old/Plan.md", &opened));
+    }
+
+    #[test]
+    fn folders_remembered_are_checked_against_the_tree() {
+        let entry = |path: &str, kind| Entry { path: path.into(), kind, size: 0, icon: None };
+        assert_eq!(existing_folders(&[]), None);
+        let entries =
+            [entry("docs", EntryKind::Folder), entry("docs/old", EntryKind::Folder), entry("docs/Plan.md", EntryKind::Note)];
+        let folders = existing_folders(&entries).unwrap();
+        assert_eq!(folders, HashSet::from(["docs".to_owned(), "docs/old".to_owned()]));
+        // A tree with files but no folder left: every folder remembered is gone.
+        assert_eq!(existing_folders(&[entry("Base.md", EntryKind::Note)]), Some(HashSet::new()));
     }
 
     #[test]
