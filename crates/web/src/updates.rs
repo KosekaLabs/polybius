@@ -86,8 +86,8 @@ fn updaters(store: Store) -> View {
                 let handle = format!(" @{username}{}", if is_agent { " · agent" } else { "" });
                 let switch = update_switch(store, id);
                 view! {
-                    li(class="flex flex-wrap items-center justify-between gap-x-1 gap-y-1/2 py-1/2") {
-                        span(class="min-w-0 flex-1 truncate") {
+                    li(class="setting-row py-1/2") {
+                        span(class="truncate") {
                             (display_name)
                             span(class="text-faint") { (handle) }
                         }

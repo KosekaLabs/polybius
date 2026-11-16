@@ -133,8 +133,8 @@ pub fn section(store: Store, agent: Id) -> View {
     let works = create_selector(move || plan.with(|p| p.as_ref().is_none_or(|p| p.works)));
     view! {
         div(class="space-y-1") {
-            div(class="flex flex-wrap items-center justify-between gap-x-1 gap-y-1/2 text-sm") {
-                span(class="min-w-0 flex-1") {
+            div(class="setting-row text-sm") {
+                span {
                     span(class="block") { "Looks in on its own" }
                     span(class="block text-xs text-faint") {
                         "In a thread of its own in each channel, with your rights. It posts only when something needs a person."

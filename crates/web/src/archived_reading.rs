@@ -110,8 +110,8 @@ pub fn section(store: Store, agent: Id) -> View {
     };
     view! {
         div(class="space-y-1") {
-            div(class="flex flex-wrap items-center justify-between gap-x-1 gap-y-1/2 text-sm") {
-                span(class="min-w-0 flex-1") {
+            div(class="setting-row text-sm") {
+                span {
                     span(class="block") { "Archived channels it reads" }
                     span(class="block text-xs text-faint") {
                         "Their repositories, read only, and their messages: never a copy, never a change. When it reads only the channels of the person asking, only your requests get them."
