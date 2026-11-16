@@ -18,6 +18,7 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 use crate::{
     api,
     highlight::{self, Lang},
+    i18n::{decimal, plural, tr, trf},
     markdown,
     menu::{Choice, Look},
     store::{CodeView, Pane, Store},
@@ -58,13 +59,49 @@ pub(crate) fn escape(text: &str) -> String {
     out
 }
 
+/// A file's size, as the language shown writes it (`1.5 kB`; `1,5 ko` in French).
 #[allow(clippy::cast_precision_loss)]
 pub(crate) fn size_text(bytes: i64) -> String {
     match bytes {
-        b if b < 1024 => format!("{b} B"),
-        b if b < 1024 * 1024 => format!("{:.1} kB", b as f64 / 1024.0),
-        b => format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)),
+        b if b < 1024 => trf("{n} B", &[("n", &b)]),
+        b if b < 1024 * 1024 => trf("{n} kB", &[("n", &decimal(b as f64 / 1024.0, 1))]),
+        b => trf("{n} MB", &[("n", &decimal(b as f64 / (1024.0 * 1024.0), 1))]),
     }
+}
+
+/// A short word that means another thing elsewhere (the state "Open" of a pull request, and the button "Open"), which
+/// another language says each its own way: its sentence names what it is said of before a `|` (`"pull request|Open"`),
+/// so each has its own translation. Given the word in the language shown (`tr`), it returns the word alone.
+pub(crate) fn in_context(words: &'static str) -> &'static str {
+    words.split_once('|').map_or(words, |(_, word)| word)
+}
+
+/// A sentence of the interface with views in it (a branch's name, a menu): `sentence`, in the language shown, cut at
+/// each `{name}` of `slots`, so that each language orders them its own way. The words between are text (a line that
+/// lays its pieces out with a gap drops the spaces at their ends); a slot the sentence does not name is left out.
+pub(crate) fn sentence_with(sentence: &str, slots: Vec<(&'static str, View)>) -> View {
+    let mut slots: Vec<(String, Option<View>)> =
+        slots.into_iter().map(|(name, view)| (format!("{{{name}}}"), Some(view))).collect();
+    let mut pieces: Vec<View> = Vec::new();
+    let mut rest = sentence;
+    // The first slot named in what is left, each time.
+    while let Some((at, index)) =
+        slots.iter().enumerate().filter_map(|(index, (mark, _))| rest.find(mark.as_str()).map(|at| (at, index))).min()
+    {
+        if at > 0 {
+            let words = rest[..at].to_owned();
+            pieces.push(view! { (words) });
+        }
+        rest = &rest[at + slots[index].0.len()..];
+        if let Some(view) = slots[index].1.take() {
+            pieces.push(view);
+        }
+    }
+    if !rest.is_empty() {
+        let words = rest.to_owned();
+        pieces.push(view! { (words) });
+    }
+    view! { (pieces) }
 }
 
 /// When something happened: the time today, else the day and the time.
@@ -124,13 +161,13 @@ fn copy_by_selection(text: &str) -> bool {
     copied
 }
 
-/// Copies text, and says so.
-pub fn copy(store: Store, text: String, what: &'static str) {
-    copy_then(text, move |copied: bool| {
-        store.notice.set(Some(if copied {
-            format!("{what} copied.")
+/// Copies text, and says so (`copied`: the sentence that says it was, in the language shown).
+pub fn copy(store: Store, text: String, copied: &'static str) {
+    copy_then(text, move |done: bool| {
+        store.notice.set(Some(if done {
+            copied.to_owned()
         } else {
-            "This browser would not copy it: select it and copy it instead.".to_owned()
+            tr("This browser would not copy it: select it and copy it instead.").to_owned()
         }));
     });
 }
@@ -161,7 +198,7 @@ pub fn copy_then(text: String, said: impl FnOnce(bool) + 'static) {
 /// push's card outlives the repository it was made in.
 pub(crate) fn open_code(store: Store, view: CodeView, rev: Option<String>) {
     if !hosts_code(store) {
-        store.notice.set(Some("This channel's repository was removed.".into()));
+        store.notice.set(Some(tr("This channel's repository was removed.").into()));
         return;
     }
     if rev.is_some() {
@@ -282,17 +319,17 @@ pub fn repository(store: Store) -> View {
         }),
     });
     let body = move || match shape.get_clone() {
-        Shape::None => notice("No repository yet", "It is being made: open the channel again in a moment."),
+        Shape::None => notice(tr("No repository yet"), tr("It is being made: open the channel again in a moment.")),
         Shape::Linked(repository) => untrack(|| linked(repository)),
-        Shape::Loading => view! { p(class="m-auto p-3 text-sm text-faint") { "Opening the repository…" } },
-        Shape::Failed(message) => notice("The repository could not be opened", &message),
+        Shape::Loading => view! { p(class="m-auto p-3 text-sm text-faint") { (tr("Opening the repository…")) } },
+        Shape::Failed(message) => notice(tr("The repository could not be opened"), &message),
         Shape::Empty => untrack(|| empty(store, channel, info)),
         Shape::Browse => untrack(|| browser(store, channel, info)),
     };
     view! {
         div(class="flex min-h-0 flex-1 flex-col") {
             button(r#type="button", class="btn btn-small m-1 mb-0 w-fit md:hidden", on:click=move |_| store.files_repo.set(false)) {
-                (icon("alt-arrow-left", "h-4 w-4")) "Files"
+                (icon("alt-arrow-left", "h-4 w-4")) (tr("Files"))
             }
             (body())
         }
@@ -318,11 +355,11 @@ fn linked(repository: Repository) -> View {
             div(class="space-y-1/3") {
                 p(class="text-lg font-semibold tracking-tight") { (name) }
                 p(class="text-sm text-muted") {
-                    "This channel's code is on GitHub, where it stays. Reading its files and commits here comes with signing in with GitHub."
+                    (tr("This channel's code is on GitHub, where it stays. Reading its files and commits here comes with signing in with GitHub."))
                 }
             }
             a(class="btn btn-primary mx-auto w-fit", href=remote, target="_blank", rel="noopener noreferrer") {
-                (icon("square-share-line", "h-[18px] w-[18px]")) "Open on GitHub"
+                (icon("square-share-line", "h-[18px] w-[18px]")) (tr("Open on GitHub"))
             }
         }
     }
@@ -350,13 +387,13 @@ fn empty(store: Store, channel: Id, info: Signal<Load<RepositoryView>>) -> View 
         view! {
             div(class="mx-auto max-w-xl space-y-2") {
                 div(class="space-y-1/3") {
-                    h2(class="text-xl font-semibold tracking-tight") { "An empty repository" }
+                    h2(class="text-xl font-semibold tracking-tight") { (tr("An empty repository")) }
                     p(class="text-sm text-muted") {
-                        "Write its first file here, or bring in a project kept elsewhere. It lives on this server only, and every change is said in the channel."
+                        (tr("Write its first file here, or bring in a project kept elsewhere. It lives on this server only, and every change is said in the channel."))
                     }
                 }
                 button(r#type="button", class="btn btn-primary", on:click=move |_| store.code.set(CodeView::Edit { branch: main(), path: None, folder: String::new() })) {
-                    (icon("file-add", "h-[18px] w-[18px]")) "Write the first file"
+                    (icon("file-add", "h-[18px] w-[18px]")) (tr("Write the first file"))
                 }
                 (import)
             }
@@ -394,7 +431,7 @@ pub(crate) fn import_form(store: Store, channel: Id, info: Option<Signal<Load<Re
             match done {
                 Ok(()) => {
                     token.set(String::new());
-                    store.notice.set(Some("Imported: what it brought is said in the channel.".into()));
+                    store.notice.set(Some(tr("Imported: what it brought is said in the channel.").into()));
                     // The branches it brought: the repository is read again.
                     if let Some(info) = info
                         && let Ok(view) = api::get::<RepositoryView>(&format!("/api/channels/{channel}/repository")).await
@@ -414,17 +451,17 @@ pub(crate) fn import_form(store: Store, channel: Id, info: Option<Signal<Load<Re
     view! {
         form(class="space-y-1 rounded bg-[var(--hover)] p-2", on:submit=import) {
             div(class="space-y-1/3") {
-                h3(class="text-sm font-semibold") { "Import a project" }
-                p(class="text-xs text-muted") { "Its branches and their history come in once, from its address, with a token if it is private (used for this import only, never kept), beside what the channel already holds. From then on it lives here, not there." }
+                h3(class="text-sm font-semibold") { (tr("Import a project")) }
+                p(class="text-xs text-muted") { (tr("Its branches and their history come in once, from its address, with a token if it is private (used for this import only, never kept), beside what the channel already holds. From then on it lives here, not there.")) }
             }
-            input(class="field", r#type="url", inputmode="url", autocapitalize="off", autocomplete="off", "spellcheck"="false", placeholder="https://github.com/team/project", aria-label="The repository's address", bind:value=url)
-            input(class="field", r#type="password", autocomplete="off", placeholder="Token (a private one only)", aria-label="A token for a private repository", bind:value=token)
+            input(class="field", r#type="url", inputmode="url", autocapitalize="off", autocomplete="off", "spellcheck"="false", placeholder="https://github.com/team/project", aria-label=tr("The repository's address"), bind:value=url)
+            input(class="field", r#type="password", autocomplete="off", placeholder=tr("Token (a private one only)"), aria-label=tr("A token for a private repository"), bind:value=token)
             (error_line)
             div(class="flex flex-wrap items-center gap-1") {
                 button(r#type="submit", class="btn btn-primary", disabled=move || busy.get() || url.with(|u| u.trim().is_empty())) {
-                    (icon("import", "h-[18px] w-[18px]")) (move || if busy.get() { "Importing…" } else { "Import" })
+                    (icon("import", "h-[18px] w-[18px]")) (move || if busy.get() { tr("Importing…") } else { tr("Import") })
                 }
-                (move || if busy.get() { view! { span(class="text-xs text-muted") { "A large repository takes a while." } } } else { view! {} })
+                (move || if busy.get() { view! { span(class="text-xs text-muted") { (tr("A large repository takes a while.")) } } } else { view! {} })
             }
         }
     }
@@ -480,12 +517,12 @@ fn browser(store: Store, channel: Id, info: Signal<Load<RepositoryView>>) -> Vie
             .into_iter()
             .map(|(name, _)| {
                 let choice = Choice::new(name.clone(), name).with_icon("git-branch");
-                if both { choice.under("Branches") } else { choice }
+                if both { choice.under(tr("Branches")) } else { choice }
             })
             .collect();
         choices.extend(tags.into_iter().map(|(name, _)| {
             let choice = Choice::new(name.clone(), name).with_icon("tag");
-            if both { choice.under("Tags") } else { choice }
+            if both { choice.under(tr("Tags")) } else { choice }
         }));
         crate::menu::menu(
             choices,
@@ -503,9 +540,9 @@ fn browser(store: Store, channel: Id, info: Signal<Load<RepositoryView>>) -> Vie
                 }
             },
             Look {
-                name: "Branch or tag",
+                name: tr("Branch or tag"),
                 icon: Some("git-branch"),
-                placeholder: "No branches yet",
+                placeholder: tr("No branches yet"),
                 class: "min-w-0 flex-1 sm:flex-none",
             },
         )
@@ -524,9 +561,9 @@ fn browser(store: Store, channel: Id, info: Signal<Load<RepositoryView>>) -> Vie
     // The three sections of the code: its files, its history and its pull requests (0, 1, 2).
     let sections = move || {
         let segments = [
-            ("folder", "Files", "code-label"),
-            ("history", "History", "code-label"),
-            ("git-pull-request", "Pull requests", "code-label wide"),
+            ("folder", tr("Files"), "code-label"),
+            ("history", tr("History"), "code-label"),
+            ("git-pull-request", tr("Pull requests"), "code-label wide"),
         ]
         .into_iter()
         .enumerate()
@@ -548,7 +585,7 @@ fn browser(store: Store, channel: Id, info: Signal<Load<RepositoryView>>) -> Vie
             2 => store.code.set(CodeView::Pulls),
             _ => store.code.set(CodeView::Files { path: String::new() }),
         };
-        segmented(segments, section, open, "glass-chip shrink-0", "Sections")
+        segmented(segments, section, open, "glass-chip shrink-0", tr("Sections"))
     };
     // A push to the branch shown brings the files and the history up to date; the other views read what they show on
     // their own.
@@ -625,7 +662,7 @@ fn breadcrumb(store: Store, name: &str, path: &str) -> View {
             }
         });
     }
-    view! { nav(class="flex min-w-0 flex-wrap items-center gap-1/5 px-1/3", aria-label="Where") { (crumbs) } }
+    view! { nav(class="flex min-w-0 flex-wrap items-center gap-1/5 px-1/3", aria-label=tr("Where")) { (crumbs) } }
 }
 
 /// The name a party goes by now, else the name git recorded.
@@ -644,7 +681,10 @@ pub(crate) fn made_by(
 ) -> String {
     let author = party_name(store, author_id, author);
     match committer {
-        Some(committer) => format!("{author}, with {}", party_name(store, committer_id, committer)),
+        Some(committer) => trf(
+            "{author}, with {committer}",
+            &[("author", &author), ("committer", &party_name(store, committer_id, committer))],
+        ),
         None => author,
     }
 }
@@ -698,7 +738,7 @@ fn entry_row(store: Store, folder: &str, entry: &TreeEntry) -> View {
     };
     let size = match (entry.kind, entry.size) {
         (TreeEntryKind::File, Some(size)) => size_text(size),
-        (TreeEntryKind::Submodule, _) => "another repository".to_owned(),
+        (TreeEntryKind::Submodule, _) => tr("another repository").to_owned(),
         _ => String::new(),
     };
     let name_class = if entry.kind == TreeEntryKind::Folder {
@@ -782,14 +822,14 @@ fn folder(store: Store, channel: Id, info: Signal<Load<RepositoryView>>, name: S
             let folder_path = path.clone();
             view! {
                 div(class="flex shrink-0 items-center gap-1/2") {
-                    button(r#type="button", class="btn btn-small btn-glass", aria-label="New file", title="New file", on:click=move |_| {
+                    button(r#type="button", class="btn btn-small btn-glass", aria-label=tr("New file"), title=tr("New file"), on:click=move |_| {
                         store.code.set(CodeView::Edit { branch: branch.clone(), path: None, folder: folder_path.clone() });
                     }) {
-                        (icon("file-add", "h-4 w-4")) span(class="hidden sm:inline") { "New file" }
+                        (icon("file-add", "h-4 w-4")) span(class="hidden sm:inline") { (tr("New file")) }
                     }
-                    label(class="btn btn-small btn-glass cursor-pointer focus-within:bg-[var(--hover)]", title="Upload files") {
-                        (icon("upload-minimalistic", "h-4 w-4")) span(class="hidden sm:inline") { "Upload" }
-                        input(r#type="file", multiple=true, class="sr-only", aria-label="Upload files", on:change=move |e: web_sys::Event| {
+                    label(class="btn btn-small btn-glass cursor-pointer focus-within:bg-[var(--hover)]", title=tr("Upload files")) {
+                        (icon("upload-minimalistic", "h-4 w-4")) span(class="hidden sm:inline") { (tr("Upload")) }
+                        input(r#type="file", multiple=true, class="sr-only", aria-label=tr("Upload files"), on:change=move |e: web_sys::Event| {
                             let Some(input) = e.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()) else { return };
                             let names = tree.with_untracked(|t| match t {
                                 Load::Ready(t) => t.entries.iter().filter(|e| e.kind != TreeEntryKind::Folder).map(|e| e.name.clone()).collect(),
@@ -818,7 +858,7 @@ fn folder(store: Store, channel: Id, info: Signal<Load<RepositoryView>>, name: S
         }
     };
     let listing = move || match tree.get_clone() {
-        Load::Loading => view! { p(class="px-1 py-2 text-sm text-faint") { "Loading…" } },
+        Load::Loading => view! { p(class="px-1 py-2 text-sm text-faint") { (tr("Loading…")) } },
         Load::Failed(message) => view! { p(class="px-1 py-2 text-sm text-muted") { (message) } },
         Load::Ready(tree) => {
             let last = match tree.last {
@@ -895,13 +935,13 @@ fn file(store: Store, channel: Id, info: Signal<Load<RepositoryView>>, name: Str
                         let folder = crate::edit::parent(&path);
                         store.code.set(CodeView::Edit { branch: branch.clone(), path: Some(path.clone()), folder });
                     }) {
-                        (icon("pen", "h-4 w-4")) (if has_draft.get() { "Continue editing" } else { "Edit" })
+                        (icon("pen", "h-4 w-4")) (if has_draft.get() { tr("Continue editing") } else { tr("Edit") })
                     }
                 }
             };
             view! {
                 (edit())
-                button(r#type="button", class="btn btn-small btn-icon btn-glass", aria-label="Delete", title="Delete", aria-pressed=move || asking.get().to_string(), on:click=move |_| asking.set(!asking.get())) {
+                button(r#type="button", class="btn btn-small btn-icon btn-glass", aria-label=tr("Delete"), title=tr("Delete"), aria-pressed=move || asking.get().to_string(), on:click=move |_| asking.set(!asking.get())) {
                     (icon("trash-bin-minimalistic", "h-4 w-4"))
                 }
             }
@@ -916,7 +956,7 @@ fn file(store: Store, channel: Id, info: Signal<Load<RepositoryView>>, name: Str
                 (icon("file-text", "h-5 w-5 opacity-70"))
                 h2(class="min-w-0 flex-1 truncate text-base font-semibold tracking-tight") { (file_name) }
                 (actions)
-                a(class="btn btn-small btn-icon btn-glass", href=download, download="", aria-label="Download", title="Download") {
+                a(class="btn btn-small btn-icon btn-glass", href=download, download="", aria-label=tr("Download"), title=tr("Download")) {
                     (icon("download-minimalistic", "h-4 w-4"))
                 }
             }
@@ -988,16 +1028,16 @@ fn file(store: Store, channel: Id, info: Signal<Load<RepositoryView>>, name: Str
     let lang = Lang::from_path(&file_name);
     let toggle = if markdown_file {
         view! {
-            (segmented(vec![Segment::new(true, "Rendered"), Segment::new(false, "Source")], move || Some(rendered.get()), move |r| rendered.set(r), "glass-chip", "Show"))
+            (segmented(vec![Segment::new(true, tr("Rendered")), Segment::new(false, tr("Source"))], move || Some(rendered.get()), move |r| rendered.set(r), "glass-chip", tr("Show")))
         }
     } else {
         view! {}
     };
     let body = move || match content.get_clone() {
-        Load::Loading => view! { p(class="px-1 py-2 text-sm text-faint") { "Loading…" } },
+        Load::Loading => view! { p(class="px-1 py-2 text-sm text-faint") { (tr("Loading…")) } },
         Load::Failed(message) => view! { p(class="px-1 py-2 text-sm text-muted") { (message) } },
         Load::Ready(Content::Binary) => view! {
-            p(class="px-1 py-2 text-sm text-muted") { "A binary file: download it to open it." }
+            p(class="px-1 py-2 text-sm text-muted") { (tr("A binary file: download it to open it.")) }
         },
         Load::Ready(Content::Text(text)) if markdown_file && rendered.get() => {
             let folder = path.rsplit_once('/').map(|(folder, _)| folder).unwrap_or_default();
@@ -1021,7 +1061,7 @@ fn file(store: Store, channel: Id, info: Signal<Load<RepositoryView>>, name: Str
 fn source(text: &str, lang: Option<Lang>) -> View {
     let lines: Vec<&str> = text.lines().collect();
     if lines.len() > MAX_LINES {
-        return view! { p(class="px-1 py-2 text-sm text-muted") { "This file is too long to show here: download it to read it." } };
+        return view! { p(class="px-1 py-2 text-sm text-muted") { (tr("This file is too long to show here: download it to read it.")) } };
     }
     let numbers = (1..=lines.len().max(1)).map(|n| n.to_string()).collect::<Vec<_>>().join("\n");
     let code = highlight::to_html(&lines.join("\n"), lang);
@@ -1070,14 +1110,14 @@ fn history(store: Store, channel: Id, rev: String) -> View {
         rows
     };
     let footer = move || match state.get_clone() {
-        Load::Loading => view! { p(class="py-2 text-center text-sm text-faint") { "Loading…" } },
+        Load::Loading => view! { p(class="py-2 text-center text-sm text-faint") { (tr("Loading…")) } },
         Load::Failed(message) => view! { p(class="py-2 text-center text-sm text-muted") { (message) } },
         Load::Ready(()) if more.get() => {
             let rev = rev.clone();
             view! {
                 div(class="flex justify-center py-1") {
                     button(r#type="button", class="btn btn-glass btn-small", on:click=move |_| load(commits.with_untracked(Vec::len), rev.clone())) {
-                        "Older commits"
+                        (tr("Older commits"))
                     }
                 }
             }
@@ -1113,14 +1153,14 @@ fn commit(store: Store, channel: Id, id: String) -> View {
         }) {
             (icon("alt-arrow-left", "h-4 w-4"))
             (match store.code_return.get_clone_untracked() {
-                Some(CodeView::Pull { .. }) => "Pull request",
-                Some(CodeView::Files { .. } | CodeView::File { .. }) => "Files",
-                _ => "History",
+                Some(CodeView::Pull { .. }) => tr("Pull request"),
+                Some(CodeView::Files { .. } | CodeView::File { .. }) => tr("Files"),
+                _ => tr("History"),
             })
         }
     };
     let body = move || match detail.get_clone() {
-        Load::Loading => view! { p(class="px-1 py-2 text-sm text-faint") { "Loading…" } },
+        Load::Loading => view! { p(class="px-1 py-2 text-sm text-faint") { (tr("Loading…")) } },
         Load::Failed(message) => view! { p(class="px-1 py-2 text-sm text-muted") { (message) } },
         Load::Ready(commit) => untrack(|| commit_body(store, commit)),
     };
@@ -1136,7 +1176,7 @@ fn commit_body(store: Store, commit: CommitDetail) -> View {
     let added: i64 = commit.files.iter().filter_map(|f| f.additions).sum();
     let removed: i64 = commit.files.iter().filter_map(|f| f.deletions).sum();
     let count = commit.files.len();
-    let stats = format!("{} {} changed", count, if count == 1 { "file" } else { "files" });
+    let stats = plural(count, "{n} file changed", "{n} files changed");
     let meta = byline(
         store,
         &CommitSummary {
@@ -1164,16 +1204,17 @@ fn commit_body(store: Store, commit: CommitDetail) -> View {
         .iter()
         .map(|parent| {
             let (target, label) = (parent.clone(), short(parent));
-            view! { button(r#type="button", class="sha", title="Its parent", on:click=move |_| store.code.set(CodeView::Commit { id: target.clone() })) { (label) } }
+            view! { button(r#type="button", class="sha", title=tr("Its parent"), on:click=move |_| store.code.set(CodeView::Commit { id: target.clone() })) { (label) } }
         })
         .collect::<Vec<_>>();
     let parents_view = if parents.is_empty() {
-        view! { span(class="text-xs text-faint") { "The first commit" } }
+        view! { span(class="text-xs text-faint") { (tr("The first commit")) } }
     } else {
-        view! { span(class="flex items-center gap-1/3 text-xs text-faint") { "after" (parents) } }
+        let after = sentence_with(tr("after {commits}"), vec![("commits", view! { (parents) })]);
+        view! { span(class="flex items-center gap-1/3 text-xs text-faint") { (after) } }
     };
     let truncated = if commit.truncated {
-        view! { p(class="hint mt-0") { "Some changes are too long to show here: clone the repository to see them all." } }
+        view! { p(class="hint mt-0") { (tr("Some changes are too long to show here: clone the repository to see them all.")) } }
     } else {
         view! {}
     };
@@ -1185,7 +1226,7 @@ fn commit_body(store: Store, commit: CommitDetail) -> View {
             (message)
             div(class="flex flex-wrap items-center gap-x-1 gap-y-1/2") {
                 (meta)
-                button(r#type="button", class="sha", title="Copy the commit's id", on:click=move |_| copy(store, id.clone(), "The commit's id was")) {
+                button(r#type="button", class="sha", title=tr("Copy the commit's id"), on:click=move |_| copy(store, id.clone(), tr("The commit's id was copied."))) {
                     (sha) (icon("copy", "h-3 w-3"))
                 }
                 (parents_view)
@@ -1201,15 +1242,16 @@ fn commit_body(store: Store, commit: CommitDetail) -> View {
     }
 }
 
+/// How a file changed, in a word (said of a file: the words mean other things elsewhere).
 fn change_label(kind: ChangeKind) -> &'static str {
-    match kind {
-        ChangeKind::Added => "Added",
-        ChangeKind::Modified => "Changed",
-        ChangeKind::Deleted => "Deleted",
-        ChangeKind::Renamed => "Moved",
-        ChangeKind::Copied => "Copied",
-        ChangeKind::Retyped => "Retyped",
-    }
+    in_context(match kind {
+        ChangeKind::Added => tr("file|Added"),
+        ChangeKind::Modified => tr("file|Changed"),
+        ChangeKind::Deleted => tr("file|Deleted"),
+        ChangeKind::Renamed => tr("file|Moved"),
+        ChangeKind::Copied => tr("file|Copied"),
+        ChangeKind::Retyped => tr("file|Retyped"),
+    })
 }
 
 /// A file a commit changed: its name, how, its counts, and its patch (long ones folded).
@@ -1248,7 +1290,7 @@ pub(crate) fn file_head(change: &FileChange, open: Signal<bool>, has_patch: bool
             span(class="diff-count add") { "+" (a.to_string()) }
             span(class="diff-count del") { "−" (d.to_string()) }
         },
-        _ => view! { span(class="text-xs text-faint") { "binary" } },
+        _ => view! { span(class="text-xs text-faint") { (tr("binary")) } },
     };
     let toggle = move |_| {
         if has_patch {
@@ -1270,21 +1312,23 @@ pub(crate) fn file_head(change: &FileChange, open: Signal<bool>, has_patch: bool
     }
 }
 
-/// What one branch or tag of a push did, in words: what comes before its name, and after.
-fn update_words(update: &RefUpdate) -> (String, String) {
-    let commits = |n: i64| if n == 1 { "1 commit".to_owned() } else { format!("{n} commits") };
-    let (before, after) = match (&update.before, &update.after, update.tag) {
-        (_, None, true) => ("Deleted the tag".to_owned(), String::new()),
-        (_, None, false) => ("Deleted the branch".to_owned(), String::new()),
-        (_, Some(_), true) => ("Tagged".to_owned(), "at".to_owned()),
-        (None, Some(_), false) if update.total == 0 => ("Created the branch".to_owned(), String::new()),
-        (None, Some(_), false) => ("Created".to_owned(), format!("with {}", commits(update.total))),
-        (Some(_), Some(_), false) if update.forced && update.total == 0 => ("Force-pushed".to_owned(), "back to".to_owned()),
-        (Some(_), Some(_), false) if update.total == 0 => ("Moved".to_owned(), "to".to_owned()),
-        (Some(_), Some(_), false) if update.forced => (format!("Force-pushed {} to", commits(update.total)), String::new()),
-        (Some(_), Some(_), false) => (format!("Pushed {} to", commits(update.total)), String::new()),
-    };
-    (before, after)
+/// What one branch or tag of a push did, in a sentence in the language shown: `{name}` stands for the branch or the
+/// tag, and `{commit}` for the commit it now points to, when that is said.
+fn update_words(update: &RefUpdate) -> String {
+    let n = update.total;
+    match (&update.before, &update.after, update.tag) {
+        (_, None, true) => tr("Deleted the tag {name}").to_owned(),
+        (_, None, false) => tr("Deleted the branch {name}").to_owned(),
+        (_, Some(_), true) => tr("Tagged {name} at {commit}").to_owned(),
+        (None, Some(_), false) if n == 0 => tr("Created the branch {name}").to_owned(),
+        (None, Some(_), false) => plural(n, "Created {name} with {n} commit", "Created {name} with {n} commits"),
+        (Some(_), Some(_), false) if update.forced && n == 0 => tr("Force-pushed {name} back to {commit}").to_owned(),
+        (Some(_), Some(_), false) if n == 0 => tr("Moved {name} to {commit}").to_owned(),
+        (Some(_), Some(_), false) if update.forced => {
+            plural(n, "Force-pushed {n} commit to {name}", "Force-pushed {n} commits to {name}")
+        }
+        (Some(_), Some(_), false) => plural(n, "Pushed {n} commit to {name}", "Pushed {n} commits to {name}"),
+    }
 }
 
 /// How many of a push's commits its card lists (the rest are a tap away, in the history).
@@ -1298,11 +1342,10 @@ pub fn push_card(store: Store, push: &Push, poster: Id) -> View {
         .refs
         .iter()
         .map(|update| {
-            let (before, after) = match &push.merged {
-                Some(_) => ("Merged into".to_owned(), String::new()),
+            let words = match &push.merged {
+                Some(_) => tr("Merged into {name}").to_owned(),
                 None => update_words(update),
             };
-            let after = if after.is_empty() { view! {} } else { view! { span { (after) } } };
             // A merge made in Polybius names its pull request, a way to it.
             let merged = match &push.merged {
                 Some(pull) => {
@@ -1327,7 +1370,7 @@ pub fn push_card(store: Store, push: &Push, poster: Id) -> View {
                     .committer
                     .as_deref()
                     .filter(|_| commit.author_id == Some(poster))
-                    .map(|committer| format!("with {}", party_name(store, commit.committer_id, committer)))
+                    .map(|committer| trf("with {name}", &[("name", &party_name(store, commit.committer_id, committer))]))
             };
             let withs: Vec<Option<String>> = shown.iter().map(with).collect();
             let common = match withs.first() {
@@ -1374,7 +1417,7 @@ pub fn push_card(store: Store, push: &Push, poster: Id) -> View {
                 .collect::<Vec<_>>();
             let hidden = update.total - update.commits.len().min(CARD_COMMITS) as i64;
             let more = if hidden > 0 && rev.is_some() {
-                let label = format!("and {hidden} more");
+                let label = plural(hidden, "and {n} more commit", "and {n} more commits");
                 view! {
                     li {
                         button(r#type="button", class="push-commit text-muted", on:click=move |_| open_code(store, CodeView::History, rev.clone())) {
@@ -1390,15 +1433,20 @@ pub fn push_card(store: Store, push: &Push, poster: Id) -> View {
             } else {
                 view! { ul(class="space-y-1/5") { (commits) (more) } }
             };
+            // The sentence, with the branch's name in it, and the commit it points to where it says so (else after it).
+            let name = view! { span(class="ref-name") { (name) } };
+            let sentence = if words.contains("{commit}") {
+                sentence_with(&words, vec![("name", name), ("commit", at)])
+            } else {
+                let said = sentence_with(&words, vec![("name", name)]);
+                view! { (said) (at) }
+            };
             view! {
                 div(class="space-y-1/2") {
                     (merged)
                     p(class="flex flex-wrap items-center gap-1/2 text-sm text-text") {
                         (icon(glyph, "h-4 w-4 opacity-70"))
-                        span { (before) }
-                        span(class="ref-name") { (name) }
-                        (after)
-                        (at)
+                        (sentence)
                         (with_all)
                     }
                     (list)
@@ -1407,7 +1455,7 @@ pub fn push_card(store: Store, push: &Push, poster: Id) -> View {
         })
         .collect::<Vec<_>>();
     let more = if push.more > 0 {
-        let label = format!("and {} more branches and tags", push.more);
+        let label = plural(push.more, "and {n} more branch or tag", "and {n} more branches and tags");
         view! { p(class="text-sm text-muted") { (label) } }
     } else {
         view! {}
