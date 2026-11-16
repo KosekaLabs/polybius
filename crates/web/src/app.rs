@@ -345,7 +345,11 @@ pub fn App() -> View {
     let settings_left = create_signal(0u32);
     create_effect(move || {
         if screen.get() == Screen::Settings {
-            settings_made.set(true);
+            // (Only if let go: a signal set tells its views even when its value stays, and they would make the settings
+            // afresh each time they open.)
+            if !settings_made.get_untracked() {
+                settings_made.set(true);
+            }
             return;
         }
         if !settings_made.get_untracked() {
