@@ -1,4 +1,5 @@
-//! A conversation's project folder: its tree of notes, whiteboards and files beside the note or the whiteboard open.
+//! A conversation's project folder: its tree of notes, whiteboards and files beside the note or the whiteboard open, and
+//! under them its data folder, read only (`data_folder`).
 //! Notes are Markdown, shown rendered and edited in place (saved as you type); whiteboards are Excalidraw, loaded the
 //! first time one opens (`/whiteboard/excalidraw.js`, built from `crates/web/whiteboard`).
 
@@ -702,6 +703,8 @@ pub fn Folder() -> View {
                 }
                 div(class="under-bars from-top absolute inset-0 space-y-1/5 overflow-y-auto overscroll-contain px-1 pb-1", data-scroll-edges="fade") {
                     Keyed(list=visible, view=row, key=|e| (e.path.clone(), e.kind, e.icon.clone()))
+                    // The channel's data folder, read only, under its documents.
+                    (move || current.get().map(|id| crate::data_folder::section(store, id)))
                 }
                 div(class="pane-blur upper", data-blur="to top", aria-hidden="true")
             }

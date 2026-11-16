@@ -14,6 +14,7 @@ mod chat;
 mod code;
 mod composer;
 mod crash;
+mod data_folder;
 mod devices;
 mod drafts;
 mod edit;
