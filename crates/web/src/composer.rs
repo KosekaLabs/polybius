@@ -31,6 +31,7 @@ use wasm_bindgen_futures::spawn_local;
 use crate::{
     api,
     attachments::Recorder,
+    i18n::{tr, trf},
     store::{Draft, DraftFile, DraftKey, Store, Upload},
     ui::icon,
 };
@@ -228,7 +229,7 @@ struct Party {
 
 impl Party {
     fn of(user: &User) -> Self {
-        let role = polybius_protocol::access::workspace_role(user).label();
+        let role = role_badge(polybius_protocol::access::workspace_role(user));
         Self {
             username: user.username.clone(),
             name: user.display_name.clone(),
@@ -238,6 +239,17 @@ impl Party {
             tone: user.id.rem_euclid(3),
             agent: user.is_agent,
         }
+    }
+}
+
+/// A role's word, small beside a name in the list an `@` opens.
+fn role_badge(role: polybius_protocol::access::Role) -> &'static str {
+    use polybius_protocol::access::Role;
+    match role {
+        Role::Head => tr("head"),
+        Role::Lead => tr("lead"),
+        Role::Member => tr("member"),
+        Role::Agent => tr("agent"),
     }
 }
 
@@ -482,9 +494,10 @@ pub fn resume(store: Store, uploads: Vec<(DraftKey, Upload)>) {
                 Some(blob) => upload_into(store, key, upload, blob, false),
                 None => {
                     settle(store, key, &upload.key, None);
-                    store
-                        .notice
-                        .set(Some(format!("{} was still uploading and could not be kept. Attach it again.", upload.name)));
+                    store.notice.set(Some(trf(
+                        "{name} was still uploading and could not be kept. Attach it again.",
+                        &[("name", &upload.name)],
+                    )));
                 }
             }
         }
@@ -522,7 +535,7 @@ async fn island(store: Store, alive: impl Fn() -> bool) -> Option<(JsValue, js_s
     let mount =
         js_sys::Reflect::get(&api_object, &JsValue::from_str("mount")).ok().and_then(|f| f.dyn_into::<js_sys::Function>().ok());
     if mount.is_none() && alive() {
-        store.notice.set(Some("The message box could not load. Reload the page.".into()));
+        store.notice.set(Some(tr("The message box could not load. Reload the page.").into()));
     }
     Some((api_object, mount?))
 }
@@ -553,11 +566,11 @@ pub fn edit_box(
             let set = |name: &str, value: &JsValue| {
                 let _ = js_sys::Reflect::set(&options, &JsValue::from_str(name), value);
             };
-            set("placeholder", &JsValue::from_str("Edit the message"));
+            set("placeholder", &JsValue::from_str(tr("Edit the message")));
             set("tools", &JsValue::FALSE);
             // Saving, not sending: a check in place of the arrow (on a phone, Enter goes to a new line and this saves).
             set("submitIcon", &JsValue::from_str("check"));
-            set("labels", &to_js(&serde_json::json!({ "send": "Save", "parties": "Parties to mention" })));
+            set("labels", &to_js(&serde_json::json!({ "send": tr("Save"), "parties": tr("Parties to mention") })));
             set("initial", &to_js(&initial));
             let on_change = {
                 let callbacks = callbacks.clone();
@@ -600,7 +613,7 @@ pub fn edit_box(
                 Ok(prompt) => {
                     call(&prompt, "destroy", &[]);
                 }
-                Err(_) => store.notice.set(Some("The message box could not load. Reload the page.".into())),
+                Err(_) => store.notice.set(Some(tr("The message box could not load. Reload the page.").into())),
             }
         });
     });
@@ -665,7 +678,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             return;
         }
         if written.files.iter().any(|f| f.pending || f.id.is_none()) {
-            store.notice.set(Some("A file is still uploading. Send again once it is in.".into()));
+            store.notice.set(Some(tr("A file is still uploading. Send again once it is in.").into()));
             return;
         }
         if let Some(prompt) = handle.get_clone_untracked() {
@@ -712,9 +725,9 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             let written = WITH_VOICE.with_borrow_mut(|w| w.remove(&key)).unwrap_or_default();
             spawn_local(async move {
                 let waits = if written.is_empty() {
-                    "The voice message could not be sent. It waits in the message box: send it again."
+                    tr("The voice message could not be sent. It waits in the message box: send it again.")
                 } else {
-                    "The message could not be sent. It waits in the message box: send it again."
+                    tr("The message could not be sent. It waits in the message box: send it again.")
                 };
                 let body = written.marked();
                 let files: Vec<Id> = written.files.iter().filter_map(|f| f.id).collect();
@@ -771,9 +784,9 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             set(
                 "labels",
                 &to_js(&serde_json::json!({
-                    "attach": "Attach a file", "record": "Record a voice message", "recording": "Recording", "send": "Send",
-                    "pause": "Pause", "resume": "Resume",
-                    "parties": "Parties to mention"
+                    "attach": tr("Attach a file"), "record": tr("Record a voice message"),
+                    "recording": tr("Recording {time}"), "send": tr("Send"), "pause": tr("Pause"), "resume": tr("Resume"),
+                    "parties": tr("Parties to mention")
                 })),
             );
             set("initial", &to_js(&content_of(&draft)));
@@ -822,7 +835,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                 Ok(prompt) => {
                     call(&prompt, "destroy", &[]);
                 }
-                Err(_) => store.notice.set(Some("The message box could not load. Reload the page.".into())),
+                Err(_) => store.notice.set(Some(tr("The message box could not load. Reload the page.").into())),
             }
         });
     });
@@ -917,7 +930,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                 div(class="draft-bubble px-1 pt-1") {
                     div(class="min-w-0") {
                         (if watched.get() {
-                            view! { p(class="text-xs text-faint", title="The others here see your draft as you write it (Settings, Profile)") { "shown as you write" } }
+                            view! { p(class="text-xs text-faint", title=tr("The others here see your draft as you write it (Settings, Profile)")) { (tr("shown as you write")) } }
                         } else {
                             view! {}
                         })
@@ -925,27 +938,27 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                             view! {
                                 div(class="spawn mt-1/3 flex flex-wrap items-center gap-1", role="status") {
                                     span(class=move || if recorder.paused.get() { "dot opacity-70" } else { "dot recording" })
-                                    span(class="text-sm font-medium") { (if recorder.paused.get() { "Paused" } else { "Recording" }) }
+                                    span(class="text-sm font-medium") { (if recorder.paused.get() { tr("Paused") } else { tr("Recording") }) }
                                     span(class="flex-1 text-sm tabular-nums text-muted") { (recorder.elapsed_text()) }
                                     button(
                                         r#type="button",
                                         class="btn btn-small btn-danger",
-                                        aria-label="Throw the recording away",
+                                        aria-label=tr("Throw the recording away"),
                                         on:click=move |_| recorder.stop(true),
-                                    ) { (icon("trash-bin-minimalistic", "h-4 w-4")) span(class="hidden sm:inline") { "Discard" } }
+                                    ) { (icon("trash-bin-minimalistic", "h-4 w-4")) span(class="hidden sm:inline") { (tr("Discard")) } }
                                     button(
                                         r#type="button",
                                         class="btn btn-small",
                                         on:click=move |_| recorder.toggle_pause(),
                                     ) {
                                         (if recorder.paused.get() { icon("bold/play", "h-4 w-4") } else { icon("bold/pause", "h-4 w-4") })
-                                        (if recorder.paused.get() { "Resume" } else { "Pause" })
+                                        (if recorder.paused.get() { tr("Resume") } else { tr("Pause") })
                                     }
                                     button(
                                         r#type="button",
                                         class="btn btn-small btn-primary",
                                         on:click=move |_| send(handle.get_clone_untracked().map(|p| content(&p)).unwrap_or_default()),
-                                    ) { (icon("arrow-up", "h-4 w-4")) "Send" }
+                                    ) { (icon("arrow-up", "h-4 w-4")) (tr("Send")) }
                                 }
                             }
                         } else {

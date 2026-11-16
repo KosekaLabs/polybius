@@ -42,14 +42,21 @@ const ICONS = new URL("../icons/solar/linear/", import.meta.url).href
 
 window.polybiusPrompt = {mount}
 
-const DEFAULT_LABELS = {
-	attach: "Attach a file",
-	record: "Record a voice message",
-	recording: "Recording",
-	send: "Send",
-	pause: "Pause",
-	resume: "Resume",
-	parties: "Mention",
+// The interface's words in the language shown (the app's translations, `i18n.rs`; English until the app has started).
+const tr = (words) => window.polybiusStrings?.[words] ?? words
+
+// The buttons' names unless the composer gives its own, in the language shown when a box mounts. `recording` names the
+// recording's pill with its length, `{time}`.
+function defaultLabels() {
+	return {
+		attach: tr("Attach a file"),
+		record: tr("Record a voice message"),
+		recording: tr("Recording {time}"),
+		send: tr("Send"),
+		pause: tr("Pause"),
+		resume: tr("Resume"),
+		parties: tr("Mention"),
+	}
 }
 
 // Where a chip keeps the description of its file.
@@ -181,11 +188,18 @@ function fileAsText(file) {
 	return file && typeof file.name === "string" ? file.name : ""
 }
 
+// A file's size, in the language shown (its units and its decimal mark: "1,5 Mo" in French).
 function formatSize(size) {
 	if (typeof size !== "number" || !Number.isFinite(size) || size < 0) return ""
-	if (size >= 1048576) return `${(size / 1048576).toFixed(1)} MB`
-	if (size >= 1024) return `${Math.round(size / 1024)} KB`
-	return `${size} B`
+	const number = (value, places) =>
+		value.toLocaleString(window.polybiusLanguage || "en", {
+			minimumFractionDigits: places,
+			maximumFractionDigits: places,
+			useGrouping: false,
+		})
+	if (size >= 1048576) return tr("{n} MB").replace("{n}", number(size / 1048576, 1))
+	if (size >= 1024) return tr("{n} KB").replace("{n}", number(size / 1024, 0))
+	return tr("{n} B").replace("{n}", number(size, 0))
 }
 
 function isImage(file) {
@@ -225,8 +239,8 @@ function typeOf(file) {
 	if (FORMATS[mime]) return FORMATS[mime]
 	const extension = extensionOf(file)
 	if (extension && extension.length <= 5) return EXTENSIONS[extension] || extension.toUpperCase()
-	if (isImage(file)) return "Image"
-	return "File"
+	if (isImage(file)) return tr("Image")
+	return tr("File")
 }
 
 function iconFor(file) {
@@ -676,7 +690,7 @@ function drawChip(chip, file) {
 	const [face, type] = chip.children
 	const label = typeof file.name === "string" ? file.name : ""
 	chip.dataset.key = String(file.key ?? "")
-	chip.setAttribute("aria-label", label || "File")
+	chip.setAttribute("aria-label", label || tr("File"))
 	type.setAttribute("data-type", typeOf(file))
 	chip.toggleAttribute("data-pending", !!file.pending)
 	if (file.pending) chip.setAttribute("aria-busy", "true")
@@ -704,7 +718,7 @@ function drawChip(chip, file) {
 function drawPreview(preview, file, placed) {
 	const name = element("div", "pbx-preview-name")
 	const label = element("span")
-	label.textContent = typeof file.name === "string" && file.name ? file.name : "File"
+	label.textContent = typeof file.name === "string" && file.name ? file.name : tr("File")
 	name.append(label)
 	const size = formatSize(file.size)
 	if (size) {
@@ -1055,7 +1069,7 @@ function paintRamp(band, state, direction, reach, style) {
 
 function mount(host, options) {
 	options = options && typeof options === "object" ? options : {}
-	const labels = {...DEFAULT_LABELS, ...(options.labels && typeof options.labels === "object" ? options.labels : {})}
+	const labels = {...defaultLabels(), ...(options.labels && typeof options.labels === "object" ? options.labels : {})}
 	const placeholderText = typeof options.placeholder === "string" ? options.placeholder : ""
 	const EDITABLE = PLAIN_ONLY ? "plaintext-only" : "true"
 
@@ -1115,7 +1129,7 @@ function mount(host, options) {
 	editor.contentEditable = EDITABLE
 	editor.setAttribute("role", "textbox")
 	editor.setAttribute("aria-multiline", "true")
-	editor.setAttribute("aria-label", placeholderText || "Message")
+	editor.setAttribute("aria-label", placeholderText || tr("Message"))
 	editor.setAttribute("aria-placeholder", placeholderText)
 	editor.setAttribute("autocapitalize", "sentences")
 	editor.setAttribute("enterkeyhint", isTouch() ? "enter" : "send")
@@ -2621,7 +2635,7 @@ function mount(host, options) {
 		}
 		const action = state === "recording" ? labels.pause : labels.resume
 		recording.title = action
-		recording.setAttribute("aria-label", label ? `${action} (${labels.recording} ${label})` : action)
+		recording.setAttribute("aria-label", label ? `${action} (${String(labels.recording).replace("{time}", label)})` : action)
 	}
 
 	function setDisabled(flag) {
