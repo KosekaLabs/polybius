@@ -1911,6 +1911,69 @@ pub struct EditBackups {
     pub keep: Option<i64>,
 }
 
+/// One of the build folders Polybius cleans (only those it builds in itself, each a Cargo target folder): its name (the
+/// copy it builds, or `updates` for the folder updates build Polybius in), whether it is the updates' one, where it is
+/// on the server (in the workspace's folder if it is there, `agent-targets/notes`, else in full), what it holds now,
+/// and when it was last built in (none if it holds nothing).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildFolder {
+    pub name: String,
+    pub updates: bool,
+    pub path: String,
+    pub size: i64,
+    #[serde(default)]
+    pub used_at: Option<Timestamp>,
+}
+
+/// A clean of the build folders: when it was, how much it freed, how many pieces it removed, whether it cleaned the
+/// folder updates build in (the next update then takes longer), and whether someone asked for it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildClean {
+    pub at: Timestamp,
+    pub freed: i64,
+    pub removed: u32,
+    #[serde(default)]
+    pub updates: bool,
+    #[serde(default)]
+    pub asked: bool,
+}
+
+/// What `GET /api/builds` answers (the admin only): whether Polybius cleans its build folders by itself (once a day at
+/// a quiet moment, and after each update), what it removes (what was not used for `unused_days`) and how large it lets
+/// each folder grow (`limit_gb`), what the folders hold now (and in all), the last clean, and whether one is under way.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Builds {
+    pub on: bool,
+    pub unused_days: u32,
+    pub limit_gb: u32,
+    pub size: i64,
+    pub folders: Vec<BuildFolder>,
+    #[serde(default)]
+    pub last: Option<BuildClean>,
+    #[serde(default)]
+    pub cleaning: bool,
+}
+
+/// What `PUT /api/builds` takes (the admin only): each setting given.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EditBuilds {
+    #[serde(default)]
+    pub on: Option<bool>,
+    #[serde(default)]
+    pub unused_days: Option<u32>,
+    #[serde(default)]
+    pub limit_gb: Option<u32>,
+}
+
+/// What the settings offer for the build folders: how many days unused before a piece goes, and how large a folder may
+/// grow, in gigabytes (1,024³ bytes, as sizes are shown). The server takes any value within the bounds.
+pub const BUILD_UNUSED_DAYS: [u32; 5] = [3, 7, 14, 30, 90];
+pub const DEFAULT_BUILD_UNUSED_DAYS: u32 = 14;
+pub const MAX_BUILD_UNUSED_DAYS: u32 = 365;
+pub const BUILD_LIMITS_GB: [u32; 5] = [5, 10, 20, 50, 100];
+pub const DEFAULT_BUILD_LIMIT_GB: u32 = 20;
+pub const MAX_BUILD_LIMIT_GB: u32 = 10_000;
+
 /// A commit of Polybius's source, as the Updates section shows it: its id, its message's first line, its author and
 /// when it was made (empty, or none, when they are not known yet).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
