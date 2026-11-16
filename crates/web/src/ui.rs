@@ -139,11 +139,11 @@ pub fn dialog(close: impl Fn() + Copy + 'static, title: &'static str, wide: bool
         }
     });
     view! {
-        div(class="fixed inset-x-0 top-0 z-[70] flex h-[var(--app-height,100dvh)] items-end justify-center p-[var(--space)] sm:items-center", on:keydown=on_key) {
+        div(class="dialog-frame fixed inset-x-0 top-0 z-[70] flex h-[var(--app-height,100dvh)] items-end justify-center sm:items-center", on:keydown=on_key) {
             div(class="backdrop", on:click=move |_| close())
             div(
                 r#ref=pane,
-                class=format!("glass pane layered spawn relative flex max-h-[min(44rem,calc(var(--app-height,100dvh)-2*var(--space)))] w-full {width} flex-col overflow-hidden outline-none"),
+                class=format!("glass pane layered spawn relative flex max-h-[min(44rem,100%)] w-full {width} flex-col overflow-hidden outline-none"),
                 role="dialog",
                 aria-modal="true",
                 aria-label=title,
