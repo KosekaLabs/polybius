@@ -70,6 +70,14 @@ impl Language {
         Some(TABLES.with(|tables| *tables.borrow_mut().entry(self).or_insert_with(|| read_table(source))))
     }
 
+    /// The mark between a number's whole part and its decimals: a point in English, a comma in French.
+    fn decimal_mark(self) -> char {
+        match self {
+            Language::English => '.',
+            Language::French => ',',
+        }
+    }
+
     /// Whether a count takes the sentence for one: 1 in English; 0 and 1 in French.
     fn singular(self, count: u64) -> bool {
         match self {
@@ -146,6 +154,17 @@ pub fn pluralf<N: TryInto<u64> + Display + Copy>(
     let mut all: Vec<(&str, &dyn Display)> = vec![("n", &count)];
     all.extend_from_slice(values);
     fill(words, &all)
+}
+
+/// A number with `places` decimals, written with the language's decimal mark: `1.5` in English, `1,5` in French (for
+/// sizes, rates, temperatures; counts need no decimals).
+#[allow(dead_code)] // (Until the first size or rate is translated, in the areas that follow.)
+pub fn decimal(value: f64, places: usize) -> String {
+    let written = format!("{value:.places$}");
+    match current().decimal_mark() {
+        '.' => written,
+        mark => written.replace('.', &mark.to_string()),
+    }
 }
 
 /// `words` with each `{name}` replaced by its value (an unknown name stays as written).
@@ -547,11 +566,15 @@ mod tests {
             assert_eq!(plural(1_usize, "{n} file", "{n} files"), "1 file");
             assert_eq!(plural(2_i64, "{n} file", "{n} files"), "2 files");
             assert_eq!(tr("Save"), "Save");
+            assert_eq!(decimal(1.25, 1), "1.2");
+            assert_eq!(decimal(7.0, 0), "7");
         });
         with_language(Language::French, || {
             // French counts 0 and 1 as one.
             assert!(Language::French.singular(0) && Language::French.singular(1) && !Language::French.singular(2));
             assert_eq!(pluralf(-1, "{n} {what}", "{n} {what}s", &[("what", &"x")]), "-1 xs");
+            assert_eq!(decimal(1.5, 1), "1,5");
+            assert_eq!(decimal(-0.04, 2), "-0,04");
         });
     }
 
