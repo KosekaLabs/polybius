@@ -14,7 +14,12 @@
 //!
 //! Running a command (a code block's Run, `POST …/run`) types it into the terminal and presses Enter: pasted whole
 //! (bracketed paste) when the shell asked for that, so a block of several lines runs as one and a password prompt on
-//! its first line does not swallow the next.
+//! its first line does not swallow the next. It is typed only once the shell is ready: a terminal just opened waits
+//! for its first prompt, one already open for its shell to settle at its prompt. And it never goes over what someone
+//! typed and has not run, nor into a program running in the terminal: the shell's line is followed from what it prints
+//! (a shell with a line editor asks for bracketed paste exactly while it reads a line) and what is typed into it, and
+//! from who is in front of the terminal (its foreground process group). At a prompt whose line is empty, or only
+//! spaces (deleted first), the command is typed there; else it runs in a new terminal, and the answer names that one.
 //!
 //! Only the admin reaches any of it, with their session's cookie alone (a live connection whose session ends, or whose
 //! person stops being the admin, closes within seconds), and a live connection must come from Polybius's own page (its
@@ -75,8 +80,17 @@ const MAX_COMMAND: usize = 64 * 1024;
 const GRACE: Duration = Duration::from_secs(2);
 /// How often a live connection checks that its person is still the signed-in admin.
 const CHECK_EVERY: Duration = Duration::from_secs(10);
-/// How long a command run in a terminal just opened waits for its shell to be ready (to ask for bracketed paste).
+/// How long a terminal just opened is given to ask for bracketed paste before its shell is taken for one that never
+/// does (a plain `sh`, read while it is in front of the terminal and quiet).
 const READY_WAIT: Duration = Duration::from_secs(3);
+/// How long a Run waits for a terminal just opened to show its first prompt (then it types anyway, into a terminal
+/// nobody has used yet), and for one already open to settle at its prompt (then it decides as the terminal stands).
+const FIRST_PROMPT_WAIT: Duration = Duration::from_secs(10);
+const SETTLE_WAIT: Duration = Duration::from_secs(1);
+/// How long a shell must have printed nothing, and been typed nothing, to count as settled.
+const QUIET: Duration = Duration::from_millis(200);
+/// What the Backspace key sends (a Run deletes the spaces typed at a prompt with it).
+const DELETE: u8 = 0x7f;
 /// What a shell prints to ask for bracketed paste, and to stop.
 const PASTE_ON: &[u8] = b"\x1b[?2004h";
 const PASTE_OFF: &[u8] = b"\x1b[?2004l";
@@ -283,19 +297,149 @@ struct PasteMode {
 }
 
 impl PasteMode {
-    fn feed(&mut self, bytes: &[u8]) {
+    /// Follows what the shell printed (`bytes`). When this turned bracketed paste on (a line editor starting to read a
+    /// new line), where in `bytes` that request ends.
+    fn feed(&mut self, bytes: &[u8]) -> Option<usize> {
+        let was = self.on;
         let mut seen = std::mem::take(&mut self.tail);
+        let held = seen.len();
         seen.extend_from_slice(bytes);
         let last = |sequence: &[u8]| seen.windows(sequence.len()).rposition(|w| w == sequence);
+        let mut turned = None;
         match (last(PASTE_ON), last(PASTE_OFF)) {
-            (Some(on), Some(off)) => self.on = on > off,
-            (Some(_), None) => self.on = true,
+            (Some(on), Some(off)) => {
+                self.on = on > off;
+                turned = (on > off).then_some(on);
+            }
+            (Some(on), None) => {
+                self.on = true;
+                turned = (!was).then_some(on);
+            }
             (None, Some(_)) => self.on = false,
             (None, None) => {}
         }
         // (Shorter than a sequence, so a whole one is never counted twice.)
         self.tail = seen[seen.len().saturating_sub(PASTE_ON.len() - 1)..].to_vec();
+        // (A whole sequence never lies in the tail alone.)
+        turned.map(|at| (at + PASTE_ON.len()).saturating_sub(held))
     }
+}
+
+/// The shell's line, as a Run needs it: where it began in what the terminal printed, and what was typed in it since,
+/// followed from what the shell prints and what is typed into the terminal.
+struct Line {
+    /// How many bytes the terminal printed in all (where things are in what it printed).
+    printed: u64,
+    /// When it last printed something, or was typed into.
+    stirred: Option<Instant>,
+    /// Whether the shell has asked for bracketed paste: then it reads a line exactly while it asks for it; else it is
+    /// taken to read one while it is in front of the terminal, each Enter starting the next.
+    paste_seen: bool,
+    /// Where the line being read began (none while none is, or once a Run typed its own in, until the next).
+    began: Option<u64>,
+    /// Where someone first typed in it: before that, the prompt alone was printed.
+    typed_at: Option<u64>,
+    /// How many spaces were typed in it, while nothing else was.
+    spaces: usize,
+    /// Whether anything but spaces was typed in it.
+    other: bool,
+    /// Whether the terminal was ever used: typed into, run in, or its shell seen reading a line.
+    used: bool,
+}
+
+impl Default for Line {
+    fn default() -> Self {
+        // (A shell without a line editor reads its first line from the start.)
+        Self {
+            printed: 0,
+            stirred: None,
+            paste_seen: false,
+            began: Some(0),
+            typed_at: None,
+            spaces: 0,
+            other: false,
+            used: false,
+        }
+    }
+}
+
+impl Line {
+    /// The shell starts reading a line, which begins at `at`.
+    fn begin(&mut self, at: u64) {
+        self.began = Some(at);
+        self.typed_at = None;
+        self.spaces = 0;
+        self.other = false;
+    }
+
+    /// The line was taken (Enter, or a Run's command), or the shell stopped reading one: with bracketed paste, the
+    /// next begins when the shell asks for it again; without, at once.
+    fn end(&mut self) {
+        self.began = None;
+        self.typed_at = None;
+        self.spaces = 0;
+        self.other = false;
+        if !self.paste_seen {
+            self.begin(self.printed);
+        }
+    }
+
+    /// Takes what the shell printed (`len` bytes), and whether it turned bracketed paste on (`turned`, where in those
+    /// bytes) or off.
+    fn printed(&mut self, len: usize, turned: Option<usize>, off: bool) {
+        let before = self.printed;
+        self.printed += len as u64;
+        self.stirred = Some(Instant::now());
+        if let Some(at) = turned {
+            self.paste_seen = true;
+            self.used = true;
+            self.begin(before + at as u64);
+        } else if off {
+            self.end();
+        }
+    }
+
+    /// Takes what was typed into the terminal.
+    fn typed(&mut self, bytes: &[u8]) {
+        self.stirred = Some(Instant::now());
+        self.used = true;
+        let mut rest = bytes;
+        // An Enter takes the line; what follows it is typed in the next. (A plain shell takes Ctrl-C for a new line
+        // too; a line editor asks for bracketed paste again, or the line shows what happened.)
+        while let Some(at) = rest.iter().position(|b| *b == b'\r' || *b == b'\n' || (*b == 0x03 && !self.paste_seen)) {
+            self.note(&rest[..at]);
+            self.end();
+            rest = &rest[at + 1..];
+        }
+        self.note(rest);
+    }
+
+    fn note(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() || self.began.is_none() {
+            return;
+        }
+        self.typed_at.get_or_insert(self.printed);
+        if !self.other && bytes.iter().all(|b| *b == b' ') {
+            self.spaces += bytes.len();
+        } else {
+            self.other = true;
+        }
+    }
+}
+
+/// Where a Run's command goes, as the terminal stands.
+#[derive(Debug, PartialEq, Eq)]
+enum Fits {
+    /// At the shell's prompt, its line empty but for `spaces` spaces typed (deleted first).
+    Here { spaces: usize },
+    /// Not there: a program runs in front of the shell, or something is typed at its prompt and not run.
+    Elsewhere,
+}
+
+/// Whether the line `bytes` show, from where it began, is as it was before anything was typed in it (`before`, from
+/// the same start): as plain text, so spaces and erased characters do not count.
+fn looks_untyped(bytes: &[u8], before: usize) -> bool {
+    before <= bytes.len() && plain_lines(&bytes[..before]).0 == plain_lines(bytes).0
 }
 
 /// How many of a terminal's last lines the agent reads when it does not say, and at most.
@@ -331,12 +475,54 @@ enum Output {
     Ended,
 }
 
-/// What a terminal printed, and whether its shell asked for bracketed paste or ended.
+/// What a terminal printed, whether its shell asked for bracketed paste or ended, and where its line stands.
 #[derive(Default)]
 struct Screen {
     scrollback: Scrollback,
     paste: PasteMode,
+    line: Line,
     ended: bool,
+}
+
+impl Screen {
+    /// Takes what the shell printed: kept, and followed for bracketed paste and the shell's line.
+    fn take(&mut self, bytes: &[u8]) {
+        self.scrollback.push(bytes);
+        let was = self.paste.on;
+        let turned = self.paste.feed(bytes);
+        let off = was && !self.paste.on;
+        self.line.printed(bytes.len(), turned, off);
+    }
+
+    /// The bytes printed from `at` on, if they are all still kept.
+    fn since(&self, at: u64) -> Option<Vec<u8>> {
+        let kept = self.scrollback.bytes.len() as u64;
+        let start = at.checked_sub(self.line.printed - kept)?;
+        Some(self.scrollback.bytes.iter().skip(usize::try_from(start).ok()?).copied().collect())
+    }
+
+    /// Whether the shell reads a line (`in_front`: no program is in front of it), whether it is settled there, and
+    /// where a Run's command goes.
+    fn standing(&self, in_front: bool, started: Instant) -> (bool, Fits) {
+        let line = &self.line;
+        let reading = in_front
+            && line.began.is_some()
+            && if line.paste_seen { self.paste.on } else { line.printed > 0 && started.elapsed() >= READY_WAIT };
+        let settled = reading && line.stirred.is_none_or(|t| t.elapsed() >= QUIET);
+        let fits = if !reading {
+            Fits::Elsewhere
+        } else if !line.other {
+            Fits::Here { spaces: line.spaces }
+        } else {
+            // Typed in, and maybe erased again: compared with the prompt alone.
+            let erased = line.began.zip(line.typed_at).and_then(|(began, typed)| {
+                let bytes = self.since(began)?;
+                Some(looks_untyped(&bytes, usize::try_from(typed - began).ok()?))
+            });
+            if erased == Some(true) { Fits::Here { spaces: 0 } } else { Fits::Elsewhere }
+        };
+        (settled, fits)
+    }
 }
 
 /// One terminal: a shell in a pseudo-terminal, and what it printed.
@@ -373,11 +559,10 @@ impl Terminal {
         lock(&self.screen).ended
     }
 
-    /// Takes what the shell printed: kept, followed for bracketed paste, and sent to the viewers.
+    /// Takes what the shell printed: kept, followed for bracketed paste and the shell's line, and sent to the viewers.
     fn printed(&self, bytes: &[u8]) {
         let mut screen = lock(&self.screen);
-        screen.scrollback.push(bytes);
-        screen.paste.feed(bytes);
+        screen.take(bytes);
         let _ = self.output.send(Output::Bytes(Bytes::copy_from_slice(bytes)));
     }
 
@@ -426,18 +611,49 @@ impl Terminal {
     /// Types what a viewer typed (dropped if the terminal takes nothing in for a long while).
     fn type_in(&self, bytes: Vec<u8>) {
         self.touch();
+        lock(&self.screen).line.typed(&bytes);
         let _ = self.input.try_send(bytes);
     }
 
-    /// Runs a command, typed in whole.
-    async fn run(&self, command: &str) -> ApiResult<()> {
-        // A terminal just opened gives its shell a moment to start and ask for bracketed paste.
-        while self.started.elapsed() < READY_WAIT && !lock(&self.screen).paste.on && !self.ended() {
+    /// Whether the shell is in front of its terminal: no program it started runs there (unknown: taken as so).
+    fn shell_in_front(&self) -> bool {
+        // SAFETY: this only reads the descriptor.
+        let front = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
+        front <= 0 || front == self.pid
+    }
+
+    /// Runs a command, typed in whole, once the shell is ready, at its prompt: true. False, typing nothing, if a
+    /// program runs in front of the shell, or something is typed at its prompt and not run (it is then run elsewhere).
+    async fn run(&self, command: &str) -> ApiResult<bool> {
+        let fresh = !lock(&self.screen).line.used;
+        let deadline = Instant::now() + if fresh { FIRST_PROMPT_WAIT } else { SETTLE_WAIT };
+        let fits = loop {
+            if self.ended() {
+                return Err(ended());
+            }
+            let in_front = self.shell_in_front();
+            let (settled, fits) = lock(&self.screen).standing(in_front, self.started);
+            if settled {
+                break fits;
+            }
+            if Instant::now() >= deadline {
+                // A terminal nobody has used yet, whose shell never said it was ready: typed in anyway.
+                break if fresh { Fits::Here { spaces: 0 } } else { fits };
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let Fits::Here { spaces } = fits else { return Ok(false) };
+        let mut bytes = vec![DELETE; spaces];
+        {
+            let mut screen = lock(&self.screen);
+            bytes.extend(typed(command, screen.paste.on));
+            screen.line.stirred = Some(Instant::now());
+            screen.line.used = true;
+            screen.line.end();
         }
-        let bracketed = lock(&self.screen).paste.on;
         self.touch();
-        self.input.send(typed(command, bracketed)).await.map_err(|_| ended())
+        self.input.send(bytes).await.map_err(|_| ended())?;
+        Ok(true)
     }
 }
 
@@ -830,7 +1046,7 @@ impl Terminals {
     /// Opens a terminal and runs `command` in it, until it printed `wanted`: its id.
     pub(crate) async fn open_running(self: &Arc<Self>, command: &str, wanted: &str) -> Id {
         let terminal = self.open("ada").unwrap();
-        terminal.run(command).await.unwrap();
+        assert!(terminal.run(command).await.unwrap());
         let deadline = Instant::now() + Duration::from_secs(15);
         while !String::from_utf8_lossy(&lock(&terminal.screen).scrollback.contents()).contains(wanted) {
             assert!(Instant::now() < deadline, "timed out waiting for {wanted}");
@@ -934,9 +1150,17 @@ async fn run(
     if form.command.trim().is_empty() {
         return Err(ApiError::BadRequest("There is nothing to run.".into()));
     }
-    terminal.run(&form.command).await?;
+    let terminal = if terminal.run(&form.command).await? {
+        terminal
+    } else {
+        // Something typed at its prompt and not run, or a program running in it: never typed over nor into. A new one.
+        tracing::info!("{} was in use (terminal {id}): the command goes to a new one.", terminal.name());
+        let other = terminals.open(&me.username)?;
+        other.run(&form.command).await?;
+        other
+    };
     // (Never what it said: it may hold a secret.)
-    tracing::info!("@{} ran a command in {} (terminal {id}).", me.username, terminal.name());
+    tracing::info!("@{} ran a command in {} (terminal {}).", me.username, terminal.name(), terminal.id);
     Ok(Json(terminal.summary()))
 }
 
@@ -1172,6 +1396,104 @@ mod tests {
         assert_eq!(typed("a\x1b[201~b\x1b[20\x1b[201~1~c", true), b"\x1b[200~abc\x1b[201~\r");
         // Without bracketed paste: each line typed, then Enter.
         assert_eq!(typed("a\r\nb\n\n", false), b"a\rb\r");
+    }
+
+    #[test]
+    fn a_shells_line_is_followed() {
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(10)).unwrap();
+        let fits = |screen: &Screen| screen.standing(true, long_ago).1;
+        // A line editor: a line begins when it asks for bracketed paste, and ends when it stops.
+        let mut screen = Screen::default();
+        screen.take(b"motd\r\n\x1b[?2004h$ ");
+        assert_eq!(fits(&screen), Fits::Here { spaces: 0 });
+        // Spaces alone leave it empty (to delete first).
+        screen.line.typed(b"  ");
+        screen.take(b"  ");
+        assert_eq!(fits(&screen), Fits::Here { spaces: 2 });
+        // Anything else typed, and not run: not there.
+        screen.line.typed(b"l");
+        screen.take(b"l");
+        assert_eq!(fits(&screen), Fits::Elsewhere);
+        // Erased again (as the line shows it), the line is empty.
+        screen.line.typed(&[DELETE]);
+        screen.take(b"\x08 \x08");
+        assert_eq!(fits(&screen), Fits::Here { spaces: 0 });
+        // A program in front of the shell: not there.
+        assert_eq!(screen.standing(false, long_ago).1, Fits::Elsewhere);
+        // Enter takes the line; the shell stops reading one while the command runs, then reads the next.
+        screen.line.typed(b"\r");
+        screen.take(b"\r\n\x1b[?2004l\rrunning\r\n");
+        assert_eq!(fits(&screen), Fits::Elsewhere);
+        screen.take(b"done\r\n\x1b[?2004h$ ");
+        assert_eq!(fits(&screen), Fits::Here { spaces: 0 });
+        // A line that begins and is taken in one read, then the next.
+        screen.line.typed(b"\r");
+        screen.take(b"\r\n\x1b[?2004l\r\x1b[?2004h$ ");
+        assert_eq!(fits(&screen), Fits::Here { spaces: 0 });
+        // Not settled while it prints, or was just typed into.
+        assert!(!screen.standing(true, long_ago).0);
+
+        // A plain shell: read while it is in front, each Enter starting the next line.
+        let mut plain = Screen::default();
+        assert_eq!(fits(&plain), Fits::Elsewhere);
+        plain.take(b"$ ");
+        assert_eq!(fits(&plain), Fits::Here { spaces: 0 });
+        // (Not before it had its moment to ask for bracketed paste.)
+        assert_eq!(plain.standing(true, Instant::now()).1, Fits::Elsewhere);
+        plain.line.typed(b"ec");
+        plain.take(b"ec");
+        assert_eq!(fits(&plain), Fits::Elsewhere);
+        plain.line.typed(b"ho hi\r");
+        plain.take(b"ho hi\r\nhi\r\n$ ");
+        assert_eq!(fits(&plain), Fits::Here { spaces: 0 });
+        // Ctrl-C drops the line too.
+        plain.line.typed(b"oops\x03");
+        plain.take(b"oops^C\r\n$ ");
+        assert_eq!(fits(&plain), Fits::Here { spaces: 0 });
+    }
+
+    #[tokio::test]
+    async fn a_run_waits_its_turn_and_never_goes_over_a_typed_line_nor_into_a_program() {
+        if !FsPath::new("/bin/bash").is_file() {
+            return;
+        }
+        let shell = Shell {
+            program: "/bin/bash".into(),
+            args: vec!["--noprofile".into(), "--norc".into(), "-i".into()],
+            home: std::env::temp_dir(),
+            user: "polybius".into(),
+        };
+        let terminals = Arc::new(Terminals::new(true, shell));
+        let terminal = terminals.open("ada").unwrap();
+        let reading = |terminal: &Terminal| {
+            let screen = lock(&terminal.screen);
+            screen.line.began.is_some() && (screen.paste.on || !screen.line.paste_seen)
+        };
+        // Typed once the shell is ready, at its prompt.
+        assert!(terminal.run("echo first-$((1 + 1))").await.unwrap());
+        until("the first", || printed(&terminal).contains("first-2")).await;
+        until("the prompt", || reading(&terminal)).await;
+        // Half a line typed and not run: left as it is.
+        terminal.type_in(b"echo half".to_vec());
+        until("its echo", || printed(&terminal).contains("echo half")).await;
+        assert!(!terminal.run("echo second").await.unwrap());
+        // Erased again: the line is empty, and the command runs there.
+        terminal.type_in(vec![DELETE; 9]);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(terminal.run("echo third-$((1 + 2))").await.unwrap());
+        until("the third", || printed(&terminal).contains("third-3")).await;
+        until("the prompt", || reading(&terminal)).await;
+        // Spaces only: deleted, then the command.
+        terminal.type_in(b"   ".to_vec());
+        assert!(terminal.run("echo fourth-$((2 + 2))").await.unwrap());
+        until("the fourth", || printed(&terminal).contains("fourth-4")).await;
+        // A program running in front of the shell: never typed into.
+        assert!(terminal.run("sleep 30").await.unwrap());
+        until("the sleep in front", || !terminal.shell_in_front()).await;
+        assert!(!terminal.run("echo fifth").await.unwrap());
+        assert!(!printed(&terminal).contains("fifth"));
+        terminal.hang_up();
+        until("the hang-up", || terminal.ended()).await;
     }
 
     #[test]

@@ -8,7 +8,9 @@
 //!
 //! Also the buttons of code blocks (markdown.rs draws them): Copy, for everyone; Run, for the admin with a terminal,
 //! which types the block into the terminal in front (a new one if none is open), opens the Server view on it and puts
-//! the keyboard there (for a password); and its chevron, to choose the terminal.
+//! the keyboard there (for a password); and its chevron, to choose the terminal. A Run waits for its terminal to be
+//! drawn and connected, and the server for its shell to be ready at its prompt; if something is typed there and not
+//! run, or a program runs in it, the server runs the block in a new terminal instead, which comes in front.
 
 use std::{cell::RefCell, collections::HashMap};
 
@@ -681,10 +683,20 @@ impl Terminals {
             };
             let Some(id) = id else { return };
             self.reveal();
-            // In front (drawn and connected if it is not yet), with the keyboard in it once the view shows.
+            // In front (drawn and connected if it is not yet), with the keyboard in it once the view shows; typed once
+            // it shows what it prints (the server waits for its shell's prompt).
             self.activate(id, true);
+            connected(id).await;
             match api::post::<TerminalSession>(&format!("/api/terminal/sessions/{id}/run"), &RunCommand { command }).await {
                 Ok(session) => {
+                    // (Something typed there and not run, or a program running in it: the server ran it in a new one.)
+                    if session.id != id {
+                        let busy = self.tabs.with_untracked(|tabs| tabs.iter().find(|t| t.id == id).map(|t| t.name.clone()));
+                        self.refresh().await;
+                        self.activate(session.id, true);
+                        let busy = busy.unwrap_or_else(|| "That terminal".to_owned());
+                        self.store.notice.set(Some(elsewhere_words(&busy, &session.name)));
+                    }
                     if let Some(block) = block {
                         say_where_it_ran(&block, &session);
                     }
@@ -707,6 +719,25 @@ impl Terminals {
         self.reveal();
         self.activate(id, true);
     }
+}
+
+/// Waits until a terminal drawn in the page is connected (at most a few seconds: the server replays to it whatever it
+/// misses meanwhile).
+async fn connected(id: Id) {
+    for _ in 0..100 {
+        let open = LIVE.with_borrow(|live| {
+            live.get(&id).and_then(|l| l.socket.as_ref()).is_some_and(|s| s.ready_state() == web_sys::WebSocket::OPEN)
+        });
+        if open {
+            return;
+        }
+        TimeoutFuture::new(50).await;
+    }
+}
+
+/// What a Run says when it ran in a new terminal, not the one it was sent to.
+fn elsewhere_words(busy: &str, new: &str) -> String {
+    format!("{busy} had something typed or running, so it ran in a new one, {new}.")
 }
 
 /// Says in a terminal that it ended.
@@ -1017,4 +1048,17 @@ pub fn TerminalPane() -> View {
 #[component]
 pub fn RunMenu() -> View {
     run_menu(use_context::<Terminals>())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_says_where_it_went_instead() {
+        assert_eq!(
+            elsewhere_words("Terminal 2", "Terminal 3"),
+            "Terminal 2 had something typed or running, so it ran in a new one, Terminal 3."
+        );
+    }
 }
