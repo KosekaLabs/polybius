@@ -970,10 +970,13 @@ fn agent_card(store: Store) -> View {
             }
         });
     };
-    // One segment per choice, the current one chosen; `make` says what choosing one changes.
-    let chips = move |choices: Vec<polybius_protocol::Choice>, current: Option<String>, make: fn(String) -> EditAgent| {
-        let segments = choices.into_iter().map(|choice| crate::ui::Segment::new(choice.id, choice.label)).collect();
-        crate::ui::segmented(segments, move || current.clone(), move |id| choose(make(id)), "", None::<&str>)
+    // One segment per choice (a menu on a phone), the current one chosen; `make` says what choosing one changes.
+    let chips = move |choices: Vec<polybius_protocol::Choice>,
+                      current: Option<String>,
+                      make: fn(String) -> EditAgent,
+                      name: &'static str| {
+        let options = choices.into_iter().map(|choice| (choice.id, choice.label)).collect();
+        crate::ui::choice(options, move || current.clone(), move |id| choose(make(id)), "", name, name)
     };
     let body = move || match info.get_clone() {
         None => {
@@ -1004,19 +1007,23 @@ fn agent_card(store: Store) -> View {
                     }
                 }
             } else {
-                let list = chips(setup.models.clone(), setup.model.clone(), |id| EditAgent {
-                    model: Some(id),
-                    ..EditAgent::default()
-                });
+                let list = chips(
+                    setup.models.clone(),
+                    setup.model.clone(),
+                    |id| EditAgent { model: Some(id), ..EditAgent::default() },
+                    "Model",
+                );
                 view! { div(class="flex flex-wrap gap-1/2") { (list) } }
             };
             let efforts = if setup.efforts.is_empty() {
                 view! {}
             } else {
-                let list = chips(setup.efforts.clone(), setup.effort.clone(), |id| EditAgent {
-                    effort: Some(id),
-                    ..EditAgent::default()
-                });
+                let list = chips(
+                    setup.efforts.clone(),
+                    setup.effort.clone(),
+                    |id| EditAgent { effort: Some(id), ..EditAgent::default() },
+                    "Intelligence",
+                );
                 view! {
                     div {
                         span(class="label") { "Intelligence" }
@@ -1028,10 +1035,12 @@ fn agent_card(store: Store) -> View {
             let permissions = if setup.permission_modes.is_empty() {
                 view! {}
             } else {
-                let list = chips(setup.permission_modes.clone(), Some(setup.permissions.clone()), |id| EditAgent {
-                    permissions: Some(id),
-                    ..EditAgent::default()
-                });
+                let list = chips(
+                    setup.permission_modes.clone(),
+                    Some(setup.permissions.clone()),
+                    |id| EditAgent { permissions: Some(id), ..EditAgent::default() },
+                    "Permissions",
+                );
                 let hint = match setup.permissions.as_str() {
                     "plan" => "It reads and proposes a plan, and carries it out once the plan is approved in the conversation.",
                     "accept-edits" => {
@@ -1054,10 +1063,12 @@ fn agent_card(store: Store) -> View {
             let approvals = if setup.approval_choices.is_empty() || setup.permissions == "bypass" {
                 view! {}
             } else {
-                let list = chips(setup.approval_choices.clone(), Some(setup.approvals.clone()), |id| EditAgent {
-                    approvals: Some(id),
-                    ..EditAgent::default()
-                });
+                let list = chips(
+                    setup.approval_choices.clone(),
+                    Some(setup.approvals.clone()),
+                    |id| EditAgent { approvals: Some(id), ..EditAgent::default() },
+                    "Approvals",
+                );
                 let hint = if setup.approvals == "admins" {
                     "What it asks to do appears in the conversation, and only the admin can approve it."
                 } else {

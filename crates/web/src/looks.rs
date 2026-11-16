@@ -9,7 +9,7 @@ use crate::{
     api,
     store::Store,
     time,
-    ui::{Segment, channel_face, icon, segmented},
+    ui::{channel_face, icon},
 };
 
 /// The intervals offered, in minutes, with their words. Any other number of minutes is typed.
@@ -196,9 +196,9 @@ fn look_row(
     };
     // One control: the intervals offered, then Other (the typed one, named when it is the interval).
     let other_words = if offered { "Other".to_owned() } else { interval(current) };
-    let mut segments: Vec<Segment<Option<i64>>> =
-        CHOICES.iter().map(|&(minutes, words)| Segment::new(Some(minutes), words)).collect();
-    segments.push(Segment::new(None, other_words));
+    let mut options: Vec<(Option<i64>, String)> =
+        CHOICES.iter().map(|&(minutes, words)| (Some(minutes), words.to_owned())).collect();
+    options.push((None, other_words));
     let chosen = move || Some(if typing.get() { None } else { Some(current) });
     let pick = move |choice: Option<i64>| match choice {
         Some(minutes) => {
@@ -207,7 +207,15 @@ fn look_row(
         }
         None => typing.set(true),
     };
-    let every = segmented(segments, chosen, pick, "glass-chip", format!("How often it looks in on {name}"));
+    // (Eight intervals: a menu on a phone.)
+    let every = crate::ui::choice(
+        options,
+        chosen,
+        pick,
+        "glass-chip",
+        format!("How often it looks in on {name}"),
+        "How often it looks in",
+    );
     let problem = create_selector(move || {
         typed.with(|t| match t.trim().parse::<i64>() {
             Ok(m) if (MIN_LOOK_MINUTES..=MAX_LOOK_MINUTES).contains(&m) => None,

@@ -204,6 +204,26 @@ pub fn segmented<T: Clone + PartialEq + 'static>(
     segmented_with(segments, chosen, pick, format!("segmented {class}"), label)
 }
 
+/// A choice among options that may be too many, or too long, for a phone's width: the segmented control from a small
+/// tablet's width up (`sm`), and below it a menu, which never scrolls sideways. `label` names the control, `name` the
+/// menu (for screen readers).
+pub fn choice<T: Clone + PartialEq + 'static>(
+    options: Vec<(T, String)>,
+    chosen: impl Fn() -> Option<T> + Clone + 'static,
+    pick: impl Fn(T) + Clone + 'static,
+    class: &'static str,
+    label: impl Into<StringAttribute>,
+    name: &'static str,
+) -> View {
+    let segments = options.iter().map(|(value, words)| Segment::new(value.clone(), words.clone())).collect();
+    let tray =
+        segmented_with(segments, chosen.clone(), pick.clone(), format!("segmented hidden sm:inline-flex {class}"), label);
+    let choices = options.into_iter().map(|(value, words)| crate::menu::Choice::new(value, words)).collect();
+    let look = crate::menu::Look { name, icon: None, placeholder: "Choose", class: "max-w-full sm:hidden" };
+    let list = crate::menu::menu(choices, chosen, pick, look);
+    view! { (tray) (list) }
+}
+
 /// An On and Off switch: a segmented control whose pill takes the accent's tint while it is on.
 pub fn switch(on: impl Fn() -> bool + 'static, set: impl Fn(bool) + 'static, label: impl Into<StringAttribute>) -> View {
     let on = create_memo(on);
