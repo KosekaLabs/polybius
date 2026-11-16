@@ -1267,6 +1267,8 @@ pub fn Settings() -> View {
                     }
                 }
             }
+            // (On a phone, the cards pass under a blur at the window's bottom, to the home indicator.)
+            div(class="menu-blur edge-blur", data-blur="to bottom", aria-hidden="true")
         }
     }
 }
