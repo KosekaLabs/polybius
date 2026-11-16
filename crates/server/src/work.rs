@@ -1678,6 +1678,12 @@ async fn set_up_with(
         ));
         mounts.extend(archived.iter().map(|c| Mount { path: state.git.path_of(c.id), writable: false }));
     }
+    // Each channel's data folder, written to for those who may change it, read only for its other people (see
+    // `channel_data`).
+    let given = copied_channels(state, asker).await.unwrap_or_default();
+    let data_folders = crate::channel_data::mounts(&state.data, asker, &given);
+    system.push_str(&crate::channel_data::told(&data_folders));
+    mounts.extend(data_folders.into_iter().map(|(_, mount)| mount));
     // The graphics cards, when the admin lets it use them.
     let gpu = match crate::agent_access::gpu_on(state, me.id).await {
         true => {
@@ -2740,6 +2746,15 @@ pub(crate) mod tests {
             ["--dev-bind", "/dev/nvidia0", "/dev/nvidia0", "--ro-bind", "/sys/bus", "/sys/bus"]
         );
         assert_eq!(with.len(), got.len() + gpu.len(), "only the cards are added");
+        // A channel's data folder, at its own path: written to, or read only.
+        let runs = data.join("channels/engine/data");
+        let notes = data.join("channels/design/data");
+        let mounts = [Mount { path: runs.clone(), writable: true }, Mount { path: notes.clone(), writable: false }];
+        let with =
+            args(&contained(bwrap, claude, &data, &[], &identity, &mounts, &[], &[], &sessions, None, None, (1, None), false));
+        let (runs, notes) = (runs.display().to_string(), notes.display().to_string());
+        assert!(with.windows(3).any(|w| w == ["--bind", runs.as_str(), runs.as_str()]), "{with:?}");
+        assert!(with.windows(3).any(|w| w == ["--ro-bind", notes.as_str(), notes.as_str()]), "{with:?}");
     }
 
     #[tokio::test]

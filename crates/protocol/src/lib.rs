@@ -1194,6 +1194,43 @@ pub enum Event {
     },
 }
 
+/// A channel's data folder (`GET /api/channels/{id}/data`, its people only): the place for its large, changing files
+/// that do not belong in git (training runs, model binaries, logs, datasets), outside its repository and never
+/// committed. Its people read it (`DataListing`); the agent writes there for those who may change the channel, and the
+/// server's own programs at its path. Made when it is first used.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataFolder {
+    /// Where it is on the server, which is where the agent sees it too: said to the admin only (empty for others).
+    #[serde(default)]
+    pub path: String,
+    pub exists: bool,
+    /// What its files weigh together, in bytes, and how many there are.
+    pub size: u64,
+    pub files: u64,
+}
+
+/// One entry of a folder in a channel's data folder: a folder or a file (links and the like are not listed).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataEntry {
+    pub name: String,
+    pub folder: bool,
+    /// A file's size in bytes (a folder's: 0).
+    pub size: u64,
+    pub modified: Timestamp,
+}
+
+/// What a folder of a channel's data folder holds (`GET /api/channels/{id}/data/list?path=`, `path` relative to the
+/// data folder, empty for its top): its folders, then its files, by name, `MAX_DATA_ENTRIES` at most, with how many
+/// more were left out. A file downloads from `GET /api/channels/{id}/data/file?path=`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataListing {
+    pub entries: Vec<DataEntry>,
+    #[serde(default)]
+    pub left_out: u64,
+}
+
+pub const MAX_DATA_ENTRIES: usize = 2000;
+
 /// What an entry of a conversation's files is, which decides how it opens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

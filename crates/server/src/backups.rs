@@ -1,13 +1,16 @@
 //! Backups of the whole workspace: its database, the channels' repositories (with their drafts and icons beside them),
-//! the attachments, the profile pictures, the key that signs notifications and the settings file, copied into a folder
+//! the channels' data folders, the attachments, the profile pictures, the key that signs notifications and the settings
+//! file, copied into a folder
 //! of their own, named by the moment it was made (in UTC), in the backups' place (`/var/backups/polybius/`, say).
 //! Polybius makes one a day by itself once a place is set (by `POLYBIUS_BACKUPS`, set at installation, or by an admin
 //! in the settings), and one whenever it is asked (the settings, or `polybius backup`); it keeps the last few, fourteen
 //! unless told otherwise.
 //!
 //! Each backup is whole, yet costs only what changed: a file the last backup has, unchanged, is linked to it rather
-//! than copied (git's objects and the attachments never change). The database is copied while it is held, so the copy
-//! is one moment of it; each repository is copied under its lock. A backup is written as `{name}.partial` and renamed
+//! than copied (git's objects and the attachments never change, and a data folder's large files seldom do). The database
+//! is copied while it is held, so the copy is one moment of it; each repository is copied under its lock. A data
+//! folder, which the agent writes in, is read without ever following a link, and what in it cannot be read is left out
+//! (said in the log) rather than fail the backup. A backup is written as `{name}.partial` and renamed
 //! once complete, so a half-made one is never taken for a backup.
 
 use std::{
@@ -134,6 +137,66 @@ fn copy_tree(from: &FsPath, to: &FsPath, last: Option<&FsPath>, copied: &mut Cop
             done => done?,
         }
     }
+    Ok(())
+}
+
+/// Copies a channel's data folder, opened (`from`), into a backup, as `copy_tree` does, but never through a link: each
+/// folder and file is opened from the one holding it (see `channel_data`). What cannot be opened is left out, with a
+/// warning; only writing the backup fails it. `depth`: how deep it is.
+fn copy_data(
+    from: &std::fs::File,
+    to: &FsPath,
+    last: Option<&FsPath>,
+    copied: &mut Copied,
+    depth: usize,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    let listed = match crate::channel_data::entries(from) {
+        Ok(listed) => listed,
+        Err(e) => {
+            tracing::warn!("A backup left out what {} holds: {e}", to.display());
+            return Ok(());
+        }
+    };
+    for (name, kind) in listed {
+        let (target, last) = (to.join(&name), last.map(|l| l.join(&name)));
+        if kind.is_dir() && depth < 64 {
+            match crate::channel_data::child_folder(from, &name) {
+                Ok(child) => copy_data(&child, &target, last.as_deref().filter(|l| l.is_dir()), copied, depth + 1)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => tracing::warn!("A backup left out {}: {e}", target.display()),
+            }
+        } else if kind.is_file() {
+            match crate::channel_data::child_file(from, &name) {
+                Ok(file) => copy_opened(file, &target, last.as_deref(), copied)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => tracing::warn!("A backup left out {}: {e}", target.display()),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Copies a file opened (`file`) into a backup: linked to the last backup's (`last`) when that has it unchanged (same
+/// size, same time), else copied with its time kept.
+fn copy_opened(mut file: std::fs::File, target: &FsPath, last: Option<&FsPath>, copied: &mut Copied) -> std::io::Result<()> {
+    let meta = file.metadata()?;
+    let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+    copied.size += size;
+    let modified = meta.modified()?;
+    if let Some(last) = last
+        && let Ok(previous) = std::fs::symlink_metadata(last)
+        && previous.is_file()
+        && previous.len() == meta.len()
+        && previous.modified().ok() == Some(modified)
+        && std::fs::hard_link(last, target).is_ok()
+    {
+        return Ok(());
+    }
+    let mut out = std::fs::File::create(target)?;
+    std::io::copy(&mut file, &mut out)?;
+    out.set_modified(modified)?;
+    copied.new += size;
     Ok(())
 }
 
@@ -271,6 +334,17 @@ async fn copy_workspace(state: &AppState, folder: &FsPath, started: &mut Option<
                 let last = last_folder.as_ref().map(|l| l.join(name));
                 copy_tree(&from, &target_folder.join(name), last.as_deref().filter(|l| l.is_dir()), &mut copied)?;
             }
+        }
+        // Each channel's data folder (`channels/<channel>/data`), never through a link.
+        let channels = data.join(crate::channel_data::CHANNELS);
+        for entry in std::fs::read_dir(&channels).into_iter().flatten().flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let part = FsPath::new(crate::channel_data::CHANNELS).join(entry.file_name()).join("data");
+            let Ok(from) = crate::channel_data::open_folder(&data.join(&part), &[]) else { continue };
+            let last = last_folder.as_ref().map(|l| l.join(&part)).filter(|l| l.is_dir());
+            copy_data(&from, &target_folder.join(&part), last.as_deref(), &mut copied, 0)?;
         }
         for name in ["push.key", "env"] {
             let from = data.join(name);
@@ -457,8 +531,18 @@ pub async fn backup_now(State(state): State<AppState>, CurrentUser(me): CurrentU
 
 /// What a restore replaces in the workspace's folder. Anything else in a backup is left out (an older backup's
 /// `fonts/`, from when a workspace could upload its own), and anything else in the folder stays as it is.
-const RESTORED: [&str; 9] =
-    ["polybius.db", "polybius.db-wal", "polybius.db-shm", "repositories", "files", "avatars", "folders", "push.key", "env"];
+const RESTORED: [&str; 10] = [
+    "polybius.db",
+    "polybius.db-wal",
+    "polybius.db-shm",
+    "repositories",
+    "channels",
+    "files",
+    "avatars",
+    "folders",
+    "push.key",
+    "env",
+];
 
 /// Puts a backup back in place of the workspace's data (`polybius restore`, the server stopped). The backup is first
 /// copied whole beside the data (`.restoring-{moment}/`; never linked: the database changes in place), and only then
@@ -580,6 +664,46 @@ mod tests {
         assert!(!data.join("fonts/2").exists());
         assert_eq!(std::fs::read(data.join("fonts/1")).unwrap(), b"left");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_channels_data_is_backed_up_without_following_links() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let (state, data, _) = crate::agent_tools::tests::workspace("backup-data").await;
+        let place = data.with_extension("backups");
+        std::fs::create_dir_all(&place).unwrap();
+        let folder = data.join("channels/general/data");
+        std::fs::create_dir_all(folder.join("runs")).unwrap();
+        std::fs::write(folder.join("runs/loss.log"), b"0.5\n").unwrap();
+        std::fs::write(folder.join("model.bin"), vec![1u8; 4096]).unwrap();
+        std::fs::write(data.join("secret"), b"keys").unwrap();
+        std::os::unix::fs::symlink(data.join("secret"), folder.join("runs/secret")).unwrap();
+        std::os::unix::fs::symlink(&data, folder.join("everything")).unwrap();
+        // What cannot be read is left out, and the backup is made all the same.
+        std::fs::write(folder.join("locked"), b"x").unwrap();
+        std::fs::set_permissions(folder.join("locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = std::fs::File::open(folder.join("locked")).is_ok();
+        let first = make(&state, &place).await.unwrap();
+        let copy = place.join(&first.name).join("channels/general/data");
+        assert_eq!(std::fs::read(copy.join("runs/loss.log")).unwrap(), b"0.5\n");
+        assert_eq!(std::fs::read(copy.join("model.bin")).unwrap().len(), 4096);
+        assert!(std::fs::symlink_metadata(copy.join("runs/secret")).is_err());
+        assert!(std::fs::symlink_metadata(copy.join("everything")).is_err());
+        assert_eq!(copy.join("locked").exists(), readable);
+        // The next backup links what did not change, and copies what did.
+        std::fs::write(folder.join("runs/loss.log"), b"0.5\n0.4\n").unwrap();
+        let second = make(&state, &place).await.unwrap();
+        let again = place.join(&second.name).join("channels/general/data");
+        let inode = |path: &FsPath| std::fs::metadata(path).unwrap().ino();
+        assert_eq!(inode(&copy.join("model.bin")), inode(&again.join("model.bin")));
+        assert_eq!(std::fs::read(again.join("runs/loss.log")).unwrap(), b"0.5\n0.4\n");
+        // A restore brings the channels' data back with the rest.
+        std::fs::remove_dir_all(data.join("channels")).unwrap();
+        restore(&data, &place.join(&second.name)).unwrap();
+        assert_eq!(std::fs::read(folder.join("model.bin")).unwrap().len(), 4096);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&place);
     }
 
     #[test]
