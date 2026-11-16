@@ -53,15 +53,19 @@ pub async fn said_in_channel(state: &AppState, user: &User, channel_id: Id, name
         };
         refs.push(RefUpdate { name: short.to_owned(), tag, before: was, after: now, forced, commits, total });
     }
-    let push = Push { repository: name.to_owned(), refs, more: i64::try_from(more).unwrap_or(i64::MAX), merged: None };
+    let more = i64::try_from(more).unwrap_or(i64::MAX);
+    let push = Push { repository: name.to_owned(), refs, more, merged: None, made_by: Some(user.id) };
     post(state, channel_id, user, push).await;
     state.git.settle_head(path, &after).await;
     crate::pulls::settle_after_push(state, user, channel_id, path, before, &after).await;
 }
 
 /// Says a change in its channel: each author's commits in a notice of their own, in order, as from them when they are
-/// a party of the conversation, else as from `made_by` (who made the change), as is all that holds no commit.
+/// a party of the conversation, else as from `made_by` (who made the change), as is all that holds no commit. Each
+/// notice keeps who made the change: told as from someone else (the agent's work in their name), it is new to them
+/// too (`Message::is_own`).
 pub async fn post(state: &AppState, channel_id: Id, made_by: &User, push: Push) {
+    let push = Push { made_by: Some(made_by.id), ..push };
     let channel = crate::chat::channel_by_id(&state.db, channel_id).await.ok().flatten();
     let members = channel.map(|c| c.members).unwrap_or_default();
     let users = crate::auth::all_users(&state.db).await.unwrap_or_default();
@@ -79,7 +83,7 @@ pub async fn post(state: &AppState, channel_id: Id, made_by: &User, push: Push) 
 /// moving from where the run before left it; branches and tags without commits go with the notice of the one poster
 /// of all the commits when there is one, else as from `made_by`; neighbouring parts by one poster make one notice.
 fn by_author(push: Push, made_by: Id, poster: impl Fn(&CommitSummary) -> Id) -> Vec<(Id, Push)> {
-    let Push { repository, refs, more, merged } = push;
+    let Push { repository, refs, more, merged, made_by: changed_by } = push;
     let mut posters: Vec<Id> = refs.iter().flat_map(|u| u.commits.iter().map(&poster)).collect();
     posters.sort_unstable();
     posters.dedup();
@@ -125,7 +129,13 @@ fn by_author(push: Push, made_by: Id, poster: impl Fn(&CommitSummary) -> Id) -> 
             from = tip;
         }
     }
-    let notice = |refs: Vec<RefUpdate>| Push { repository: repository.clone(), refs, more: 0, merged: merged.clone() };
+    let notice = |refs: Vec<RefUpdate>| Push {
+        repository: repository.clone(),
+        refs,
+        more: 0,
+        merged: merged.clone(),
+        made_by: changed_by,
+    };
     let mut notices: Vec<(Id, Push)> = Vec::new();
     for (by, update) in parts {
         match notices.last_mut() {
@@ -236,7 +246,7 @@ mod tests {
             commits: vec![commit("a", "feat: the engine", Some("Claude")), commit("b", "docs: the notes", None)],
             total: 2,
         };
-        let push = Push { repository: "engine".into(), refs: vec![update], more: 0, merged: None };
+        let push = Push { repository: "engine".into(), refs: vec![update], more: 0, merged: None, made_by: None };
         assert_eq!(
             describe(&push),
             "Pushed 2 commits to dev in engine:\n- aaaaaaa feat: the engine (Ada, with Claude)\n- bbbbbbb docs: the notes (Ada)"
@@ -269,7 +279,7 @@ mod tests {
     }
 
     fn split(refs: Vec<RefUpdate>, made_by: Id) -> Vec<(Id, Push)> {
-        let push = Push { repository: "engine".into(), refs, more: 3, merged: None };
+        let push = Push { repository: "engine".into(), refs, more: 3, merged: None, made_by: Some(made_by) };
         by_author(push, made_by, |c| c.author_id.unwrap_or(made_by))
     }
 
@@ -389,6 +399,15 @@ mod tests {
         // What no party of the conversation wrote is said as from whoever made the change, as before.
         assert_eq!(commits(2).iter().map(|c| c.summary.as_str()).collect::<Vec<_>>(), ["Theirs", "Cy's"]);
         assert_eq!(commits(2)[1].author_id, Some(cy.id));
+        // Each keeps that the agent made the change: what it did in Ada's or Bo's name is new to them, not to it.
+        assert!(said.iter().all(|m| m.push.as_ref().and_then(|p| p.made_by) == Some(claude.id)));
+        assert!(!said[0].is_own(ada.id) && !said[1].is_own(bo.id));
+        assert!(said.iter().all(|m| m.is_own(claude.id)));
+        for who in [ada, bo] {
+            let standing = crate::reads::states(&state.db, who.id).await.unwrap();
+            let newest = standing.iter().find(|s| s.channel_id == channel).and_then(|s| s.newest);
+            assert_eq!(newest, Some(said[2].id));
+        }
 
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
