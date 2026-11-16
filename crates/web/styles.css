@@ -2343,6 +2343,11 @@
 		z-index: 89;
 	}
 
+	/* (Closing, it lets the next click through at once.) */
+	.menu-veil.closing {
+		pointer-events: none;
+	}
+
 	.menu-list {
 		position: fixed;
 		z-index: 90;
