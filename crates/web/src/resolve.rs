@@ -6,7 +6,7 @@
 //! What is chosen, and what is being written, outlives the view (`store.resolve_drafts`) and the pushes meanwhile: a
 //! file that conflicts as it did keeps everything, one whose conflicts changed keeps the choices of those that did not.
 
-use std::{collections::BTreeMap, rc::Rc};
+use std::{collections::BTreeMap, fmt::Display, rc::Rc};
 
 use polybius_protocol::{
     Committed, ConflictFile, FileVersion, Id, MergePiece, PullConflicts, PullState, PullView, Resolution, ResolvePull, Resolved,
@@ -17,7 +17,8 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     api,
-    code::{Load, size_text},
+    code::{Load, in_context, size_text},
+    i18n::{plural, pluralf, tr, trf},
     store::{CodeView, FileChoice, FileDraft, PieceChoice, Store},
     ui::icon,
 };
@@ -153,6 +154,27 @@ struct Names {
     target: String,
 }
 
+/// Which conflict of a file a sentence names, for those who hear the page: in its file (`path`), the only one, or one
+/// of several by its number. Each sentence is written for both cases, so that each language says them its own way.
+#[derive(Clone)]
+struct Place {
+    path: String,
+    /// Its number among the file's conflicts, from 1 (when it has several).
+    number: Option<usize>,
+}
+
+impl Place {
+    /// What its sentences are given: `{path}`, and `{n}` for its number.
+    fn values(&self) -> [(&'static str, &dyn Display); 2] {
+        [("path", &self.path), ("n", self.number.as_ref().map_or(&0 as &dyn Display, |n| n as &dyn Display))]
+    }
+
+    /// The sentence that names it: `only` (for a file's one conflict) or `numbered`.
+    fn pick(&self, only: String, numbered: String) -> String {
+        if self.number.is_none() { only } else { numbered }
+    }
+}
+
 /// What the view shows of the pull request: its number, whether it is open, its branches.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Brief {
@@ -164,8 +186,8 @@ struct Brief {
 /// A version of a file in words: a link, another repository, or its size.
 fn version_text(version: &FileVersion) -> String {
     match version.mode.as_str() {
-        "120000" => "a link".into(),
-        "160000" => "another repository".into(),
+        "120000" => tr("a link").into(),
+        "160000" => tr("another repository").into(),
         _ => size_text(version.size),
     }
 }
@@ -176,14 +198,23 @@ fn what_happened(file: &ConflictFile, names: &Names) -> String {
     // Git's own words, when the versions alone do not tell (a rename, a file where a folder is).
     let mut said = match (&file.note, &file.base, &file.target, &file.source) {
         (Some(note), ..) => note.clone(),
-        (None, Some(_), Some(_), Some(_)) => format!("Changed on both {source} and {target}."),
-        (None, None, Some(_), Some(_)) => format!("Added on both {source} and {target}."),
-        (None, Some(_), None, Some(_)) => format!("Changed on {source}, deleted on {target}."),
-        (None, Some(_), Some(_), None) => format!("Deleted on {source}, changed on {target}."),
-        _ => "Git could not merge it.".into(),
+        (None, Some(_), Some(_), Some(_)) => {
+            trf("Changed on both {source} and {target}.", &[("source", source), ("target", target)])
+        }
+        (None, None, Some(_), Some(_)) => {
+            trf("Added on both {source} and {target}.", &[("source", source), ("target", target)])
+        }
+        (None, Some(_), None, Some(_)) => {
+            trf("Changed on {source}, deleted on {target}.", &[("source", source), ("target", target)])
+        }
+        (None, Some(_), Some(_), None) => {
+            trf("Deleted on {source}, changed on {target}.", &[("source", source), ("target", target)])
+        }
+        _ => tr("Git could not merge it.").into(),
     };
     if file.pieces.is_none() && file.target.is_some() && file.source.is_some() {
-        said.push_str(" It is not text Polybius merges line by line here: keep one of its versions.");
+        said.push(' ');
+        said.push_str(tr("It is not text Polybius merges line by line here: keep one of its versions."));
     }
     said
 }
@@ -193,19 +224,21 @@ fn what_happened(file: &ConflictFile, names: &Names) -> String {
 fn whole_options(file: &ConflictFile, names: &Names) -> Vec<(Resolved, String)> {
     let mut options = Vec::new();
     if let Some(version) = &file.source {
-        options.push((Resolved::Source, format!("Keep the {} version ({})", names.source, version_text(version))));
+        let words = trf("Keep the {branch} version ({size})", &[("branch", &names.source), ("size", &version_text(version))]);
+        options.push((Resolved::Source, words));
     }
     if let Some(version) = &file.target {
-        options.push((Resolved::Target, format!("Keep the {} version ({})", names.target, version_text(version))));
+        let words = trf("Keep the {branch} version ({size})", &[("branch", &names.target), ("size", &version_text(version))]);
+        options.push((Resolved::Target, words));
     }
     if file.source.is_none()
         && file.target.is_none()
         && let Some(version) = &file.base
     {
-        options.push((Resolved::Base, format!("Keep it as it was ({})", version_text(version))));
+        options.push((Resolved::Base, trf("Keep it as it was ({size})", &[("size", &version_text(version))])));
     }
     if file.source.is_none() || file.target.is_none() {
-        options.push((Resolved::Deleted, "Delete it".into()));
+        options.push((Resolved::Deleted, tr("Delete it").into()));
     }
     options
 }
@@ -285,12 +318,12 @@ pub fn resolver(store: Store, id: Id) -> View {
     let body = move || match shown.get_clone() {
         Some(Ok((brief, files, notes))) => untrack(|| resolving(store, id, brief, files, notes, commits)),
         Some(Err(message)) => view! { p(class="py-2 text-sm text-muted") { (message) } },
-        None => view! { p(class="py-2 text-sm text-faint") { "Loading…" } },
+        None => view! { p(class="py-2 text-sm text-faint") { (tr("Loading…")) } },
     };
     view! {
         div(class="space-y-2 px-1 pb-3 sm:px-2") {
             button(r#type="button", class="btn btn-small", on:click=move |_| store.code.set(CodeView::Pull { id })) {
-                (icon("alt-arrow-left", "h-4 w-4")) "Pull request"
+                (icon("alt-arrow-left", "h-4 w-4")) (tr("Pull request"))
             }
             (body)
         }
@@ -311,16 +344,16 @@ fn resolving(
             drafts.remove(&id);
         });
         let said = if open {
-            "Nothing is left to resolve: it merges cleanly now."
+            tr("Nothing is left to resolve: it merges cleanly now.")
         } else {
-            "This pull request is not open any more: nothing is left to resolve."
+            tr("This pull request is not open any more: nothing is left to resolve.")
         };
         return view! {
             div(class="merge-box") {
                 span(class="merge-note clean") { (icon("check-circle", "h-4 w-4")) (said) }
                 div(class="flex") {
                     button(r#type="button", class="btn btn-small btn-primary", on:click=move |_| store.code.set(CodeView::Pull { id })) {
-                        "Back to the pull request"
+                        (tr("Back to the pull request"))
                     }
                 }
             }
@@ -348,9 +381,11 @@ fn resolving(
         })
         .collect();
     if !changed.is_empty() {
-        store.notice.set(Some(format!(
-            "{} changed meanwhile: choose again where it did (the rest of what you chose is kept).",
-            changed.join(", ")
+        store.notice.set(Some(pluralf(
+            changed.len(),
+            "{files} changed meanwhile: choose again where it did (the rest of what you chose is kept).",
+            "{files} changed meanwhile: choose again where they did (the rest of what you chose is kept).",
+            &[("files", &changed.join(", "))],
         )));
     }
     store.resolve_drafts.update(|drafts| {
@@ -434,7 +469,10 @@ fn resolving(
                         store.resolve_drafts.update(|drafts| {
                             drafts.remove(&id);
                         });
-                        store.notice.set(Some(format!("Resolved in a commit to {}: it merges cleanly now.", committed.branch)));
+                        store.notice.set(Some(trf(
+                            "Resolved in a commit to {branch}: it merges cleanly now.",
+                            &[("branch", &committed.branch)],
+                        )));
                         if store.code.with_untracked(|v| *v == CodeView::Resolve { id }) {
                             store.code.set(CodeView::Pull { id });
                         }
@@ -452,18 +490,21 @@ fn resolving(
     };
 
     let Names { source: source_name, target: target_name } = names.clone();
+    let branches: [(&str, &dyn Display); 3] = [("source", &source_name), ("target", &target_name), ("number", &number)];
     let intro = if files.is_empty() {
-        format!(
-            "Git could not merge {target_name} into {source_name} on its own, though no file conflicts. It can be \
-             committed to {source_name} as git leaves it, by you; look at the result afterwards."
+        trf(
+            "Git could not merge {target} into {source} on its own, though no file conflicts. It can be committed to \
+             {source} as git leaves it, by you; look at the result afterwards.",
+            &branches,
         )
     } else {
-        format!(
-            "Where {source_name} and {target_name} disagree, choose what each file keeps. It is committed to \
-             {source_name}, as a merge of {target_name} into it, by you; #{number} then merges cleanly."
+        trf(
+            "Where {source} and {target} disagree, choose what each file keeps. It is committed to {source}, as a merge \
+             of {target} into it, by you; #{number} then merges cleanly.",
+            &branches,
         )
     };
-    let heading = format!("Resolve the conflicts of #{number}");
+    let heading = trf("Resolve the conflicts of #{number}", &[("number", &number)]);
     let notes_view = notes
         .into_iter()
         .map(|note| view! { p(class="merge-note conflict") { (icon("danger-triangle", "h-4 w-4 shrink-0")) (note) } })
@@ -472,13 +513,13 @@ fn resolving(
     let progress = move || {
         let (done, writing) = (resolved.get(), editing.get());
         if writing > 0 {
-            "Use the lines you are writing, or cancel them, to commit.".to_owned()
+            tr("Use the lines you are writing, or cancel them, to commit.").to_owned()
         } else if total == 0 {
-            "Nothing to choose.".to_owned()
+            tr("Nothing to choose.").to_owned()
         } else if done == total {
-            if total == 1 { "The file is resolved.".to_owned() } else { format!("All {total} files are resolved.") }
+            plural(total, "The file is resolved.", "All {n} files are resolved.")
         } else {
-            format!("{done} of {total} files resolved.")
+            trf("{done} of {total} files resolved.", &[("done", &done), ("total", &total)])
         }
     };
     let error_line = move || match error.get_clone() {
@@ -501,7 +542,7 @@ fn resolving(
                     (error_line)
                 }
                 button(r#type="button", class="btn btn-primary", disabled=move || busy.get() || editing.get() > 0 || resolved.get() < total, on:click=commit) {
-                    (icon("git-commit", "h-[18px] w-[18px]")) (move || if busy.get() { "Committing…" } else { "Commit the merge" })
+                    (icon("git-commit", "h-[18px] w-[18px]")) (move || if busy.get() { tr("Committing…") } else { tr("Commit the merge") })
                 }
             }
         }
@@ -515,15 +556,13 @@ fn file_view(file: Rc<ConflictFile>, state: FileState, names: Names) -> View {
     let pieces = file.pieces.clone();
     let count = pieces.as_deref().map_or(0, conflicts_in);
     let status = move || match choice.get_clone() {
-        Some(FileChoice::Whole(_)) => ("resolve-status done", "Resolved".to_owned()),
+        Some(FileChoice::Whole(_)) => ("resolve-status done", tr("Resolved").to_owned()),
         Some(FileChoice::Pieces(choices)) => match choices.iter().filter(|c| c.is_none()).count() {
-            0 => ("resolve-status done", "Resolved".to_owned()),
-            1 if count == 1 => ("resolve-status", "1 conflict".to_owned()),
-            1 => ("resolve-status", "1 conflict left".to_owned()),
-            left if left == count => ("resolve-status", format!("{left} conflicts")),
-            left => ("resolve-status", format!("{left} conflicts left")),
+            0 => ("resolve-status done", tr("Resolved").to_owned()),
+            left if left == count => ("resolve-status", plural(left, "{n} conflict", "{n} conflicts")),
+            left => ("resolve-status", plural(left, "{n} conflict left", "{n} conflicts left")),
         },
-        None => ("resolve-status", "To choose".to_owned()),
+        None => ("resolve-status", tr("To choose").to_owned()),
     };
     let status_view = move || {
         let (class, text) = status();
@@ -543,12 +582,12 @@ fn file_view(file: Rc<ConflictFile>, state: FileState, names: Names) -> View {
                 Some(_) if whole.get() => {
                     let kept = choice.with_untracked(|c| match c {
                         Some(FileChoice::Whole(Resolved::Source)) => {
-                            format!("Kept the {} version of the whole file.", names.source)
+                            trf("Kept the {branch} version of the whole file.", &[("branch", &names.source)])
                         }
                         Some(FileChoice::Whole(Resolved::Target)) => {
-                            format!("Kept the {} version of the whole file.", names.target)
+                            trf("Kept the {branch} version of the whole file.", &[("branch", &names.target)])
                         }
-                        _ => "Kept whole.".into(),
+                        _ => tr("Kept whole.").into(),
                     });
                     view! {
                         div(class="flex flex-wrap items-center gap-1 text-sm") {
@@ -557,7 +596,7 @@ fn file_view(file: Rc<ConflictFile>, state: FileState, names: Names) -> View {
                                 let before = aside.get_clone_untracked().filter(|c| c.len() == count).unwrap_or_else(|| vec![None; count]);
                                 choice.set(Some(FileChoice::Pieces(before)));
                             }) {
-                                "Choose conflict by conflict"
+                                (tr("Choose conflict by conflict"))
                             }
                         }
                     }
@@ -589,7 +628,7 @@ fn whole_view(choice: Signal<Option<FileChoice>>, options: Vec<(Resolved, String
                 let resolved = resolved.clone();
                 move || choice.with(|c| matches!(c, Some(FileChoice::Whole(r)) if *r == resolved)).to_string()
             };
-            let described = format!("{label}, for {path}");
+            let described = trf("{choice}, for {path}", &[("choice", &label), ("path", &path)]);
             view! {
                 button(r#type="button", class="btn btn-small btn-glass resolve-option", aria-pressed=pressed, aria-label=described, on:click=move |_| choice.set(Some(FileChoice::Whole(resolved.clone())))) {
                     (label)
@@ -615,7 +654,7 @@ fn pieces_view(
         .into_iter()
         .filter(|(resolved, _)| matches!(resolved, Resolved::Source | Resolved::Target))
         .map(|(resolved, label)| {
-            let described = format!("{label}, the whole of {path}");
+            let described = trf("{choice}, the whole of {path}", &[("choice", &label), ("path", &path)]);
             view! {
                 button(r#type="button", class="btn btn-small resolve-shortcut", aria-label=described, on:click=move |_| {
                     if let Some(FileChoice::Pieces(choices)) = state.choice.get_clone_untracked() {
@@ -637,20 +676,19 @@ fn pieces_view(
             MergePiece::Conflict { target, source, base } => {
                 let k = index;
                 index += 1;
-                let place =
-                    if count == 1 { format!("the conflict in {path}") } else { format!("conflict {} in {path}", k + 1) };
+                let place = Place { path: path.clone(), number: (count > 1).then_some(k + 1) };
                 conflict_view(k, count, place, target, source, base, state, names.clone())
             }
         })
         .collect::<Vec<_>>();
     let merged_note = if count == 0 {
-        view! { p(class="text-sm text-muted") { "Their lines merge without conflict: nothing to choose here." } }
+        view! { p(class="text-sm text-muted") { (tr("Their lines merge without conflict: nothing to choose here.")) } }
     } else {
         view! {}
     };
     view! {
         div(class="space-y-1") {
-            div(class="flex flex-wrap items-center gap-1 text-xs text-muted") { span { "Whole file:" } (shortcuts) }
+            div(class="flex flex-wrap items-center gap-1 text-xs text-muted") { span { (tr("Whole file:")) } (shortcuts) }
             (merged_note)
             div(class="resolve-pieces") { (shown) }
         }
@@ -668,7 +706,8 @@ fn same_view(text: String, first: bool, last: bool) -> View {
     let folded = lines.len() - head - tail;
     let (top, bottom) = (displayed(&lines[..head].concat()), displayed(&lines[lines.len() - tail..].concat()));
     let all = displayed(&text);
-    let label = if folded == 1 { "1 unchanged line".to_owned() } else { format!("{folded} unchanged lines") };
+    let label = plural(folded, "{n} unchanged line", "{n} unchanged lines");
+    let described = plural(folded, "Show {n} unchanged line", "Show {n} unchanged lines");
     let open = create_signal(false);
     let shown = move || {
         if open.get() {
@@ -687,8 +726,7 @@ fn same_view(text: String, first: bool, last: bool) -> View {
         } else {
             view! {}
         };
-        let label = label.clone();
-        let described = format!("Show {label}");
+        let (label, described) = (label.clone(), described.clone());
         view! {
             (top_view)
             button(r#type="button", class="resolve-fold", aria-label=described, on:click=move |_| open.set(true)) {
@@ -706,7 +744,7 @@ fn same_view(text: String, first: bool, last: bool) -> View {
 fn conflict_view(
     k: usize,
     count: usize,
-    place: String,
+    place: Place,
     target: String,
     source: String,
     base: String,
@@ -745,17 +783,23 @@ fn conflict_view(
     };
     // After a choice, the conflict keeps the focus (the buttons that made it are gone).
     let boxed = create_node_ref();
-    let title = if count == 1 { "Conflict".to_owned() } else { format!("Conflict {} of {count}", k + 1) };
+    let title = if count == 1 {
+        tr("Conflict").to_owned()
+    } else {
+        trf("Conflict {n} of {count}", &[("n", &(k + 1)), ("count", &count)])
+    };
     let body = move || {
         let (target, source, base, names, title, place) =
             (target.clone(), source.clone(), base.clone(), names.clone(), title.clone(), place.clone());
         if writing.get() {
             let field = create_node_ref();
             on_mount(move || focus(field));
-            let described = format!("The lines {place} keeps");
+            let v = place.values();
+            let described = place
+                .pick(trf("The lines the conflict in {path} keeps", &v), trf("The lines conflict {n} in {path} keeps", &v));
             return view! {
                 div(class="space-y-1") {
-                    p(class="conflict-title") { (title) " · your lines" }
+                    p(class="conflict-title") { (title) " · " (tr("your lines")) }
                     textarea(
                         r#ref=field,
                         class="code-editor conflict-editor",
@@ -771,12 +815,12 @@ fn conflict_view(
                         button(r#type="button", class="btn btn-small", on:click=move |_| {
                             stop_writing();
                             focus(boxed);
-                        }) { "Cancel" }
+                        }) { (tr("Cancel")) }
                         button(r#type="button", class="btn btn-small btn-primary", on:click=move |_| {
                             set(Some(PieceChoice::Written(draft.get_clone())));
                             stop_writing();
                             focus(boxed);
-                        }) { "Use these lines" }
+                        }) { (tr("Use these lines")) }
                     }
                 }
             };
@@ -796,15 +840,23 @@ fn conflict_view(
         match mine.get_clone() {
             Some(picked) => {
                 let label = match &picked {
-                    PieceChoice::Source => format!("Kept the {} lines", names.source),
-                    PieceChoice::Target => format!("Kept the {} lines", names.target),
-                    PieceChoice::Both => format!("Kept both, the {} lines first", names.source),
-                    PieceChoice::Written(_) => "Your lines".to_owned(),
+                    PieceChoice::Source => trf("Kept the {branch} lines", &[("branch", &names.source)]),
+                    PieceChoice::Target => trf("Kept the {branch} lines", &[("branch", &names.target)]),
+                    PieceChoice::Both => trf("Kept both, the {branch} lines first", &[("branch", &names.source)]),
+                    PieceChoice::Written(_) => tr("Your lines").to_owned(),
                 };
                 let lines = chosen(&picked, &target, &source);
-                let (edit_label, change_label) = (format!("Edit the lines of {place}"), format!("Choose again for {place}"));
+                let v = place.values();
+                let edit_label = place.pick(
+                    trf("Edit the lines of the conflict in {path}", &v),
+                    trf("Edit the lines of conflict {n} in {path}", &v),
+                );
+                let change_label = place.pick(
+                    trf("Choose again for the conflict in {path}", &v),
+                    trf("Choose again for conflict {n} in {path}", &v),
+                );
                 let lines_view = if lines.is_empty() {
-                    view! { p(class="conflict-empty") { "No lines: they are removed." } }
+                    view! { p(class="conflict-empty") { (tr("No lines: they are removed.")) } }
                 } else {
                     let shown = displayed(&lines);
                     view! { pre(class="resolve-lines") { (shown) } }
@@ -815,11 +867,11 @@ fn conflict_view(
                             (icon("check-circle", "h-4 w-4 shrink-0"))
                             span(class="conflict-label") { (title) " · " (label) }
                             div(class="ml-auto flex shrink-0 gap-1/3") {
-                                button(r#type="button", class="btn btn-small", aria-label=edit_label, on:click=start_writing) { "Edit" }
+                                button(r#type="button", class="btn btn-small", aria-label=edit_label, on:click=start_writing) { (tr("Edit")) }
                                 button(r#type="button", class="btn btn-small", aria-label=change_label, on:click=move |_| {
                                     set(None);
                                     focus(boxed);
-                                }) { "Change" }
+                                }) { (in_context(tr("conflict|Change"))) }
                             }
                         }
                         (lines_view)
@@ -830,13 +882,18 @@ fn conflict_view(
                 let side_place = place.clone();
                 let side = move |name: String, whose: &'static str, lines: String, picked: PieceChoice| {
                     let lines_view = if lines.is_empty() {
-                        view! { p(class="conflict-empty") { "No lines here." } }
+                        view! { p(class="conflict-empty") { (tr("No lines here.")) } }
                     } else {
                         let shown = displayed(&lines);
                         view! { pre(class="resolve-lines") { (shown) } }
                     };
                     let class = format!("conflict-side {whose}");
-                    let described = format!("Keep the {name} lines of {side_place}");
+                    let v = side_place.values();
+                    let named = [v[0], v[1], ("name", &name as &dyn Display)];
+                    let described = side_place.pick(
+                        trf("Keep the {name} lines of the conflict in {path}", &named),
+                        trf("Keep the {name} lines of conflict {n} in {path}", &named),
+                    );
                     view! {
                         div(class=class) {
                             div(class="conflict-head") {
@@ -844,7 +901,7 @@ fn conflict_view(
                                 button(r#type="button", class="btn btn-small", aria-label=described, on:click=move |_| {
                                     set(Some(picked.clone()));
                                     focus(boxed);
-                                }) { "Keep" }
+                                }) { (tr("Keep")) }
                             }
                             (lines_view)
                         }
@@ -858,13 +915,20 @@ fn conflict_view(
                     let lines = displayed(&base);
                     view! {
                         details(class="conflict-base") {
-                            summary { "How it was before either changed it" }
+                            summary { (tr("How it was before either changed it")) }
                             pre(class="resolve-lines") { (lines) }
                         }
                     }
                 };
-                let (both_label, own_label) =
-                    (format!("Keep both sides of {place}"), format!("Write your own lines for {place}"));
+                let v = place.values();
+                let both_label = place.pick(
+                    trf("Keep both sides of the conflict in {path}", &v),
+                    trf("Keep both sides of conflict {n} in {path}", &v),
+                );
+                let own_label = place.pick(
+                    trf("Write your own lines for the conflict in {path}", &v),
+                    trf("Write your own lines for conflict {n} in {path}", &v),
+                );
                 view! {
                     div(class="conflict-choices") {
                         p(class="conflict-title") { (title) }
@@ -875,9 +939,9 @@ fn conflict_view(
                             button(r#type="button", class="btn btn-small", aria-label=both_label, on:click=move |_| {
                                 set(Some(PieceChoice::Both));
                                 focus(boxed);
-                            }) { "Keep both" }
+                            }) { (tr("Keep both")) }
                             button(r#type="button", class="btn btn-small", aria-label=own_label, on:click=start_writing) {
-                                (icon("pen", "h-4 w-4")) "Write your own"
+                                (icon("pen", "h-4 w-4")) (tr("Write your own"))
                             }
                         }
                     }

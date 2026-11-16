@@ -14,6 +14,7 @@ use crate::{
     api,
     code::{escape, file_head, when},
     highlight::{self, Highlighter, Lang},
+    i18n::{plural, tr, trf},
     store::Store,
     ui::{avatar, icon},
 };
@@ -144,10 +145,10 @@ pub fn row_html(index: usize, row: &Row, commentable: bool, cell: &str) -> Strin
     let number_cell = |side: Side, n: Option<i64>| match spot {
         Some((s, line)) if s == side => {
             let label = match side {
-                Side::New => format!("Comment on line {line}"),
-                Side::Old => format!("Comment on line {line}, before the changes"),
+                Side::New => trf("Comment on line {line}", &[("line", &line)]),
+                Side::Old => trf("Comment on line {line}, before the changes", &[("line", &line)]),
             };
-            format!("<span role=\"button\" tabindex=\"0\" aria-label=\"{label}\">{}</span>", number(n))
+            format!("<span role=\"button\" tabindex=\"0\" aria-label=\"{}\">{}</span>", escape(&label), number(n))
         }
         _ => format!("<span>{}</span>", number(n)),
     };
@@ -185,8 +186,8 @@ fn quoted_rows(excerpt: &[PatchLine], path: &str) -> String {
 /// Where a comment is, in words: "line 12 of src/main.rs" (and "before the changes" for a line removed).
 pub fn place_words(anchor: &LineAnchor) -> String {
     match anchor.side {
-        Side::New => format!("line {}", anchor.line),
-        Side::Old => format!("line {}, before the changes", anchor.line),
+        Side::New => trf("line {line}", &[("line", &anchor.line)]),
+        Side::Old => trf("line {line}, before the changes", &[("line", &anchor.line)]),
     }
 }
 
@@ -203,7 +204,7 @@ pub fn quote(anchor: &LineAnchor, open: Option<Rc<dyn Fn()>>) -> View {
     };
     let head = match open {
         Some(open) => view! {
-            button(r#type="button", class="quote-head", title="Show it in the changes", on:click=move |_| open()) { (head) }
+            button(r#type="button", class="quote-head", title=tr("Show it in the changes"), on:click=move |_| open()) { (head) }
         },
         None => view! { div(class="quote-head") { (head) } },
     };
@@ -357,7 +358,7 @@ pub fn reviewed_change(review: Review, change: FileChange) -> View {
         (if count.get() > 0 {
             let n = count.get();
             view! {
-                span(class="comment-count", title=if n == 1 { "1 comment".to_owned() } else { format!("{n} comments") }) {
+                span(class="comment-count", title=plural(n, "{n} comment", "{n} comments")) {
                     (icon("chat-round-line", "h-3.5 w-3.5")) (n.to_string())
                 }
             }
@@ -436,12 +437,10 @@ pub fn reviewed_change(review: Review, change: FileChange) -> View {
         }
         let n = found.len();
         let unshown = found.iter().filter(|(_, known)| *known).count();
-        let label = match (n, unshown) {
-            (1, 0) => "1 comment on an earlier version".to_owned(),
-            (n, 0) => format!("{n} comments on an earlier version"),
-            (1, _) => "1 comment on a line not shown here".to_owned(),
-            (n, u) if u == n => format!("{n} comments on lines not shown here"),
-            (n, _) => format!("{n} comments not on the lines shown"),
+        let label = match unshown {
+            0 => plural(n, "{n} comment on an earlier version", "{n} comments on an earlier version"),
+            u if u == n => plural(n, "{n} comment on a line not shown here", "{n} comments on lines not shown here"),
+            _ => plural(n, "{n} comment not on the lines shown", "{n} comments not on the lines shown"),
         };
         let ids: Vec<Id> = found.iter().map(|(id, _)| *id).collect();
         view! {
@@ -494,7 +493,7 @@ fn talk(
         let file = path.clone();
         view! {
             button(r#type="button", class="btn btn-small reply-line", on:click=move |_| writing.set(Some((file.clone(), side, line)))) {
-                (icon("reply", "h-4 w-4")) "Reply"
+                (icon("reply", "h-4 w-4")) (tr("Reply"))
             }
         }
     };
@@ -514,9 +513,9 @@ fn comment_view(review: Review, id: Id, quoted: bool) -> View {
     let usernames: Vec<String> = store.users.with_untracked(|users| users.iter().map(|u| u.username.clone()).collect());
     let shown = move || {
         let Some(message) = message.get_clone() else { return view! {} };
-        let name = store.user(message.author_id).map_or_else(|| "Someone".to_owned(), |u| u.display_name);
+        let name = store.user(message.author_id).map_or_else(|| tr("Someone").to_owned(), |u| u.display_name);
         let at = when(message.created_at);
-        let edited = if message.edited_at.is_some() { " (edited)" } else { "" };
+        let at = if message.edited_at.is_some() { trf("{time} (edited)", &[("time", &at)]) } else { at };
         // (Its files show as chips, those it placed where they sit and the others after its text.)
         let (mut html, placed) = crate::markdown::render_message(&message.body, &usernames, &message.attachments);
         let left: Vec<_> = message
@@ -543,7 +542,7 @@ fn comment_view(review: Review, id: Id, quoted: bool) -> View {
                             span(class="text-[13px] font-semibold text-text") { (name) }
                             (tag)
                         }
-                        span(class="text-xs text-faint") { (at) (edited) }
+                        span(class="text-xs text-faint") { (at) }
                     }
                     (quote_view)
                     div(class="message-body break-words text-[14px] leading-relaxed text-text", dangerously_set_inner_html=html, on:click=crate::notes::follow_link)
@@ -625,8 +624,8 @@ fn composer(review: Review, path: String, old_path: String, side: Side, line: i6
         }
     });
     let placeholder = match side {
-        Side::New => format!("Comment on line {line}…"),
-        Side::Old => format!("Comment on line {line}, before the changes…"),
+        Side::New => trf("Comment on line {line}…", &[("line", &line)]),
+        Side::Old => trf("Comment on line {line}, before the changes…", &[("line", &line)]),
     };
     let cancel = move |_| {
         writing.set(None);
@@ -634,12 +633,12 @@ fn composer(review: Review, path: String, old_path: String, side: Side, line: i6
     };
     view! {
         div(class="line-composer") {
-            textarea(r#ref=field, class="field text-[14px]", rows="3", placeholder=placeholder, aria-label="Comment", bind:value=draft, on:keydown=on_key)
+            textarea(r#ref=field, class="field text-[14px]", rows="3", placeholder=placeholder, aria-label=tr("Your comment"), bind:value=draft, on:keydown=on_key)
             div(class="flex items-center justify-end gap-1") {
-                span(class="mr-auto hidden text-xs text-faint sm:inline") { "⌘ or Ctrl + Enter sends" }
-                button(r#type="button", class="btn btn-small", on:click=cancel) { "Cancel" }
+                span(class="mr-auto hidden text-xs text-faint sm:inline") { (tr("⌘ or Ctrl + Enter sends")) }
+                button(r#type="button", class="btn btn-small", on:click=cancel) { (tr("Cancel")) }
                 button(r#type="button", class="btn btn-small btn-primary", disabled=move || sending.get() || draft.with(|d| d.trim().is_empty()), on:click=move |_| send()) {
-                    "Comment"
+                    (tr("Comment"))
                 }
             }
         }
