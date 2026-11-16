@@ -665,7 +665,7 @@ fn message_view(
         },
         None if initial.permission.is_some() => view! {
             (match permission.get_clone() {
-                Some(request) => crate::approvals::card(store, request),
+                Some(request) => crate::approvals::card(store, request, author),
                 None => view! {},
             })
         },

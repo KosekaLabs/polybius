@@ -215,7 +215,7 @@ pub fn catch_up(store: Store) {
 }
 
 /// When someone read, as it ends a sentence: `at 14:05`, `yesterday at 14:05`, `on Monday 9 November at 14:05`.
-fn when(at: Timestamp) -> String {
+pub(crate) fn when(at: Timestamp) -> String {
     let clock = time::clock(at);
     #[allow(clippy::cast_possible_truncation)]
     let now = js_sys::Date::now() as Timestamp;
