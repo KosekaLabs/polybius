@@ -40,6 +40,7 @@ mod store;
 mod subagents;
 mod terminal;
 mod time;
+mod transition;
 mod ui;
 mod updates;
 mod version;

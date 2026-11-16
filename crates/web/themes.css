@@ -143,6 +143,12 @@
 	animation-duration: var(--mid);
 }
 
+/* The picture a transition lays over the page never takes a click: one made meanwhile reaches the page under it (whose
+   new state is what fades in), and a transition the browser were to leave hanging could not freeze the page. */
+::view-transition {
+	pointer-events: none;
+}
+
 /* ------------------------------------------------------------------------------------------------------------------
  * Mono: black on white, white on black. The default, also for no theme or an unknown one.
  * ---------------------------------------------------------------------------------------------------------------- */
