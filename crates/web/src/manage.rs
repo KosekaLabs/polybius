@@ -396,6 +396,41 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
     } else {
         view! {}
     };
+    // Reading the server and the terminals, and for whom, with its latest reads below (an admin's to grant).
+    let reading = may_give_server.then(|| crate::server_read::ServerRead::follow(store, id));
+    let reading_rights = match reading {
+        Some(read) => view! {
+            (right(
+                "Read the server",
+                "Lists folders, reads text files and runs programs that only read, on the whole server beyond its container, as the server's user. Never a file of secrets, and secret-looking values are hidden. For an admin's requests.",
+                read.read_switch(),
+            ))
+            (right(
+                "Read terminals without asking",
+                "Its terminal tool then reads an admin's terminal at once, with no card, secret-looking values hidden. For an admin's requests.",
+                read.terminals_switch(),
+            ))
+            (if read.anyone_matters() {
+                right(
+                    "Anyone may ask it to read the server",
+                    "Lets it read the server and the terminals for anyone's requests, not only an admin's.",
+                    read.anyone_switch(),
+                )
+            } else {
+                view! {}
+            })
+        },
+        None => view! {},
+    };
+    let reads = match reading {
+        Some(read) => view! {
+            div {
+                span(class="label") { "Server reads" }
+                (read.calls())
+            }
+        },
+        None => view! {},
+    };
     let wake = right(
         "Tell it when someone comes back online",
         "After 10 minutes or more offline, once an hour at most for each person. It is told in its direct conversation with them, for it alone, and answers there only if it has something for them.",
@@ -474,7 +509,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
             }
             div {
                 span(class="label mb-0") { "Rights" }
-                ul(class="divide-y divide-border text-sm") { (updates) (monitors) (subagents) (session) (gpu) (wake) }
+                ul(class="divide-y divide-border text-sm") { (updates) (monitors) (subagents) (session) (gpu) (reading_rights) (wake) }
             }
             div {
                 span(class="label") { "Scheduled looks" }
@@ -485,6 +520,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
                 (archived)
             }
             (folders)
+            (reads)
             button(r#type="button", class="btn btn-small btn-glass", on:click=open_settings) {
                 (icon("settings", "h-4 w-4")) "Model, effort and sign-in"
             }
