@@ -11,7 +11,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     api,
-    code::{Load, commit_row, in_context, open_code, sentence_with, short, when},
+    code::{Load, commit_row, open_code, sentence_with, short, when},
     i18n::{plural, pluralf, tr, trf},
     markdown,
     menu::{Choice, Look, menu},
@@ -22,7 +22,7 @@ use crate::{
 
 /// A pull request's state, in a word (said of a pull request: "Open" is a button elsewhere).
 fn state_label(state: PullState) -> &'static str {
-    in_context(match state {
+    crate::i18n::in_context(match state {
         PullState::Open => tr("pull request|Open"),
         PullState::Merged => tr("pull request|Merged"),
         PullState::Closed => tr("pull request|Closed"),
