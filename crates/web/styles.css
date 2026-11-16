@@ -2228,8 +2228,15 @@
 		border-radius: var(--radius);
 	}
 
+	/* A table as wide as its columns, and never wider than its message or note: a wide one scrolls sideways in its own
+	   place (a phone), rather than push the conversation sideways. */
 	.message-body table,
 	.note-body table {
+		display: block;
+		width: max-content;
+		max-width: 100%;
+		overflow-x: auto;
+		overscroll-behavior-x: contain;
 		border-collapse: separate;
 		border-spacing: 0;
 		font-size: 0.875rem;
