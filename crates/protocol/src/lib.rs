@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 pub mod access;
 pub mod marks;
 pub mod memory;
+pub mod mirror;
 pub mod monitor;
 pub mod suggest;
 pub mod words;
