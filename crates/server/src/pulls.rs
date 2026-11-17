@@ -455,18 +455,21 @@ pub async fn edit(
 
 /// Tells someone's devices about their pull request (when Polybius is not open in front of them, and they are still in
 /// its channel).
-fn tell_author(state: &AppState, pull: &PullRequest, channel: &Channel, me: &User, what: &str) {
+fn tell_author(state: &AppState, pull: &PullRequest, channel: &Channel, me: &User, what: polybius_protocol::words::Words) {
     if pull.author_id == me.id || !channel.members.contains(&pull.author_id) {
         return;
     }
-    let payload = serde_json::json!({
-        "title": format!("{} {what}", me.display_name),
-        "body": format!("#{} {}", pull.number, pull.title),
-        "channel": channel.id,
-        "thread": pull.message_id,
-        "tag": format!("t{}", pull.message_id),
+    let (title, body) = (what.with("name", &me.display_name), format!("#{} {}", pull.number, pull.title));
+    let (channel_id, thread) = (channel.id, pull.message_id);
+    crate::push::tell(state, vec![pull.author_id], move |language| {
+        serde_json::json!({
+            "title": title.render(language),
+            "body": body,
+            "channel": channel_id,
+            "thread": thread,
+            "tag": format!("t{thread}"),
+        })
     });
-    crate::push::tell(state, vec![pull.author_id], payload);
 }
 
 /// `POST /api/pulls/{id}/reviews`: a member (not its author) approves an open pull request, or asks for changes; a
@@ -500,8 +503,8 @@ pub async fn review(
         let pull = pull_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?;
         retell(&state, pull.message_id).await?;
         let what = match form.verdict {
-            Verdict::Approved => "approved your pull request",
-            Verdict::ChangesRequested => "asked for changes to your pull request",
+            Verdict::Approved => polybius_protocol::words::words("{name} approved your pull request"),
+            Verdict::ChangesRequested => polybius_protocol::words::words("{name} asked for changes to your pull request"),
         };
         tell_author(&state, &pull, &channel, &me, what);
         Ok(Json(pull))
@@ -633,7 +636,7 @@ pub async fn merge(
         // Each author's commits in a notice of their own, as for any change.
         crate::announce::post(&state, channel.id, &me, push).await;
         retell(&state, pull.message_id).await?;
-        tell_author(&state, &pull, &channel, &me, "merged your pull request");
+        tell_author(&state, &pull, &channel, &me, polybius_protocol::words::words("{name} merged your pull request"));
         // A pull request this merge brought along (one whose branch the merged one was built on) is merged too.
         if let Ok(after) = state.git.refs(&repo).await {
             settle_after_push(&state, &me, channel.id, &repo, &before, &after).await;

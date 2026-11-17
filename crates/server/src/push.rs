@@ -24,7 +24,10 @@ use p256::{
     ecdsa::{Signature, SigningKey, VerifyingKey, signature::Signer},
     elliptic_curve::sec1::ToEncodedPoint,
 };
-use polybius_protocol::{Channel, ChannelKind, Id, Message, PushEndpoint, PushKey, PushSubscription, User};
+use polybius_protocol::{
+    Channel, ChannelKind, Id, Message, PushEndpoint, PushKey, PushSubscription, User,
+    words::{Language, words},
+};
 use serde_json::json;
 use sha2_hkdf::Sha256;
 
@@ -33,6 +36,7 @@ use crate::{
     auth::{CurrentUser, all_users},
     db::now,
     error::{ApiError, ApiResult},
+    languages::Spoken,
 };
 
 /// How long a push service keeps a notification for a device that is offline: a day.
@@ -247,21 +251,21 @@ async fn subscriptions_of(state: &AppState, user_ids: &[Id]) -> ApiResult<Vec<Pu
     Ok(subscriptions)
 }
 
-/// A message's text as a notification shows it: on one line, its Markdown marks dropped, each file placed in it by its
-/// name, at most 180 characters.
-fn preview(message: &Message) -> String {
-    let body = polybius_protocol::marks::replace(&message.body, |id| {
-        message.attachments.iter().find(|a| a.id == id).map(|a| a.name.clone())
-    });
-    let words: Vec<&str> = body.split_whitespace().collect();
+/// A message's text as a notification shows it, in `language`: on one line, its Markdown marks dropped, each file
+/// placed in it by its name, at most 180 characters (a notice of Polybius's in that language).
+fn preview(message: &Message, language: &impl Language) -> String {
+    let text = message.notice.as_ref().map_or_else(|| message.body.clone(), |notice| notice.render(language));
+    let body =
+        polybius_protocol::marks::replace(&text, |id| message.attachments.iter().find(|a| a.id == id).map(|a| a.name.clone()));
+    let parts: Vec<&str> = body.split_whitespace().collect();
     let text: String =
-        words.join(" ").chars().filter(|c| !matches!(c, '*' | '_' | '`' | '#' | '>' | '~' | '\u{FFFC}')).collect();
+        parts.join(" ").chars().filter(|c| !matches!(c, '*' | '_' | '`' | '#' | '>' | '~' | '\u{FFFC}')).collect();
     let text = text.trim();
     if text.is_empty() {
         return match message.attachments.first().map(|a| a.kind) {
-            Some(polybius_protocol::AttachmentKind::Voice) => "Sent a voice message".to_owned(),
-            Some(polybius_protocol::AttachmentKind::Image) => "Sent a picture".to_owned(),
-            Some(polybius_protocol::AttachmentKind::File) => "Sent a file".to_owned(),
+            Some(polybius_protocol::AttachmentKind::Voice) => words("Sent a voice message").render(language),
+            Some(polybius_protocol::AttachmentKind::Image) => words("Sent a picture").render(language),
+            Some(polybius_protocol::AttachmentKind::File) => words("Sent a file").render(language),
             None => String::new(),
         };
     }
@@ -305,30 +309,47 @@ pub fn notify(state: &AppState, channel: &Channel, message: &Message, author: &U
             (ChannelKind::Channel, Some(_)) if message.anchor.is_some() => {
                 let path = message.anchor.as_ref().map_or("", |a| a.path.as_str());
                 let file = path.rsplit('/').next().unwrap_or(path);
-                format!("{} commented on {file} in {}", author.display_name, channel.shown_name())
+                words("{name} commented on {file} in {channel}").with("file", file)
             }
-            (ChannelKind::Direct, _) => author.display_name.clone(),
-            (ChannelKind::Channel, None) => format!("{} in {}", author.display_name, channel.shown_name()),
-            (ChannelKind::Channel, Some(_)) => format!("{} replied in {}", author.display_name, channel.shown_name()),
+            (ChannelKind::Direct, _) => words("{name}"),
+            (ChannelKind::Channel, None) => words("{name} in {channel}"),
+            (ChannelKind::Channel, Some(_)) => words("{name} replied in {channel}"),
         };
+        let title = title.with("name", &author.display_name).with("channel", channel.shown_name());
         let tag = match message.thread_root {
             Some(root) => format!("t{root}"),
             None => format!("c{}", channel.id),
         };
-        let payload = json!({
-            "title": title,
-            "body": preview(&message),
-            "channel": channel.id,
-            "thread": message.thread_root,
-            "tag": tag,
-        });
-        send(&state, &recipients, &payload).await;
+        // Each in their own language.
+        for (language, recipients) in by_language(&state, recipients).await {
+            let payload = json!({
+                "title": title.render(&language),
+                "body": preview(&message, &language),
+                "channel": channel.id,
+                "thread": message.thread_root,
+                "tag": tag,
+            });
+            send(&state, &recipients, &payload).await;
+        }
     });
 }
 
+/// People by the language they read Polybius in.
+async fn by_language(state: &AppState, people: Vec<Id>) -> Vec<(Spoken, Vec<Id>)> {
+    let mut grouped: Vec<(Spoken, Vec<Id>)> = Vec::new();
+    for id in people {
+        let language = Spoken::of(&state.db, id).await;
+        match grouped.iter_mut().find(|(l, _)| *l == language) {
+            Some((_, ids)) => ids.push(id),
+            None => grouped.push((language, vec![id])),
+        }
+    }
+    grouped
+}
+
 /// Tells some people's devices something (a review of their pull request, say), unless Polybius is open in front of
-/// them.
-pub fn tell(state: &AppState, recipients: Vec<Id>, payload: serde_json::Value) {
+/// them: `payload` makes what each language says.
+pub fn tell(state: &AppState, recipients: Vec<Id>, payload: impl Fn(&Spoken) -> serde_json::Value + Send + 'static) {
     if state.push.is_none() {
         return;
     }
@@ -336,8 +357,8 @@ pub fn tell(state: &AppState, recipients: Vec<Id>, payload: serde_json::Value) {
     tokio::spawn(async move {
         let present = state.live.present();
         let recipients: Vec<Id> = recipients.into_iter().filter(|id| !present.contains(id)).collect();
-        if !recipients.is_empty() {
-            send(&state, &recipients, &payload).await;
+        for (language, recipients) in by_language(&state, recipients).await {
+            send(&state, &recipients, &payload(&language)).await;
         }
     });
 }
@@ -393,9 +414,10 @@ pub async fn test(State(state): State<AppState>, CurrentUser(me): CurrentUser) -
     if state.push.is_none() {
         return Err(ApiError::NotFound("Notifications are not available.".into()));
     }
+    let language = Spoken::of(&state.db, me.id).await;
     let payload = json!({
         "title": "Polybius",
-        "body": "Notifications work on this device.",
+        "body": words("Notifications work on this device.").render(&language),
         "tag": "test",
     });
     let state = state.clone();
@@ -422,6 +444,32 @@ mod tests {
         assert_eq!(
             URL_SAFE_NO_PAD.encode(body),
             "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN"
+        );
+    }
+
+    #[test]
+    fn a_notification_says_a_notice_in_its_readers_language() {
+        use polybius_protocol::words::Notice;
+        let message = |notice: Option<Notice>, attachments: serde_json::Value| -> Message {
+            serde_json::from_value(serde_json::json!({
+                "id": 1, "channel_id": 1, "author_id": 1, "thread_root": null, "body": "Ada stopped Claude before it finished.",
+                "created_at": 0, "edited_at": null, "reply_count": 0, "attachments": attachments,
+                "notice": notice,
+            }))
+            .unwrap()
+        };
+        let stopped = words("{who} stopped {agent} before it finished.").with("who", "Ada").with("agent", "Claude");
+        let notice = message(Some(stopped.into()), serde_json::json!([]));
+        let french = Spoken::Translated("fr");
+        assert_eq!(preview(&notice, &Spoken::English), "Ada stopped Claude before it finished.");
+        assert_eq!(preview(&notice, &french), "Ada a arrêté Claude avant la fin.");
+        // A message with only a picture says so, in the language too.
+        let picture = serde_json::json!([{ "id": 2, "name": "a.png", "mime": "image/png", "size": 1, "kind": "image" }]);
+        let mut only = message(None, picture);
+        only.body = String::new();
+        assert_eq!(
+            (preview(&only, &Spoken::English), preview(&only, &french)),
+            ("Sent a picture".into(), "A envoyé une image".into())
         );
     }
 
