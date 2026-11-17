@@ -940,6 +940,11 @@
 	display: none;
 }
 
+/* (In a conversation, a voice message under way has its own centred controls above the box: no pill here.) */
+.pbx[data-look="bubble"] .pbx-rec {
+	display: none;
+}
+
 @keyframes pbx-swap {
 	from {
 		opacity: 0;

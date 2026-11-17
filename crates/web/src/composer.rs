@@ -1031,31 +1031,36 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                         } else {
                             view! {}
                         })
+                        // A voice message under way, its controls centred: throw it away, its sound bars and length
+                        // (a tap pauses it, another resumes it), and send it (with what is written beside it).
                         (if recorder.busy() {
                             view! {
-                                div(class="spawn mt-1/3 flex flex-wrap items-center gap-1", role="status") {
-                                    span(class=move || if recorder.paused.get() { "dot opacity-70" } else { "dot recording" })
-                                    span(class="text-sm font-medium") { (if recorder.paused.get() { tr("Paused") } else { tr("Recording") }) }
-                                    span(class="flex-1 text-sm tabular-nums text-muted") { (recorder.elapsed_text()) }
+                                div(class="rec-row", role="group", aria-label=move || trf("Recording {time}", &[("time", &recorder.elapsed_text())])) {
                                     button(
                                         r#type="button",
-                                        class="btn btn-small btn-danger",
+                                        class="rec-round rec-cancel",
                                         aria-label=tr("Throw the recording away"),
+                                        title=tr("Throw the recording away"),
                                         on:click=move |_| recorder.stop(true),
-                                    ) { (icon("trash-bin-minimalistic", "h-4 w-4")) span(class="hidden sm:inline") { (tr("Discard")) } }
+                                    ) { (icon("close", "h-5 w-5")) }
                                     button(
                                         r#type="button",
-                                        class="btn btn-small",
+                                        class=move || if recorder.paused.get() { "rec-pill paused" } else { "rec-pill" },
+                                        aria-pressed=move || if recorder.paused.get() { "true" } else { "false" },
+                                        aria-label=move || if recorder.paused.get() { tr("Resume") } else { tr("Pause") },
+                                        title=move || if recorder.paused.get() { tr("Resume") } else { tr("Pause") },
                                         on:click=move |_| recorder.toggle_pause(),
                                     ) {
-                                        (if recorder.paused.get() { icon("bold/play", "h-4 w-4") } else { icon("bold/pause", "h-4 w-4") })
-                                        (if recorder.paused.get() { tr("Resume") } else { tr("Pause") })
+                                        span(class="rec-bars", aria-hidden="true") { span {} span {} span {} span {} span {} }
+                                        span(class="rec-time") { (recorder.elapsed_text()) }
                                     }
                                     button(
                                         r#type="button",
-                                        class="btn btn-small btn-primary",
+                                        class="rec-round rec-send",
+                                        aria-label=tr("Send"),
+                                        title=tr("Send"),
                                         on:click=move |_| send(handle.get_clone_untracked().map(|p| content(&p)).unwrap_or_default()),
-                                    ) { (icon("arrow-up", "h-4 w-4")) (tr("Send")) }
+                                    ) { (icon("arrow-up", "h-5 w-5")) }
                                 }
                             }
                         } else {
