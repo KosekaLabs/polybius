@@ -172,10 +172,15 @@ impl Live {
 }
 
 /// What a client says as it opens its live connection: the kind of device it is on (`phone`, `laptop` or `desktop`;
-/// `computer` from an older page), and from a page that keeps one, its device's id, a name for it, and how it shows
-/// Polybius (theme, mode, dark).
+/// `computer` from an older page), and from a page that keeps one, its device's id, a name for it, how it shows
+/// Polybius (theme, mode, dark), its screen (`1470x956@2`: its size in points and its pixel ratio) and whether it runs
+/// added to the home screen.
 #[derive(serde::Deserialize)]
 pub struct Opening {
+    #[serde(default)]
+    screen: Option<String>,
+    #[serde(default)]
+    app: bool,
     #[serde(default)]
     device: Option<String>,
     #[serde(default)]
@@ -210,7 +215,12 @@ pub async fn connect(
         opening.mode.as_deref(),
         opening.dark,
     )
-    .filter(|_| !me.is_agent);
+    .filter(|_| !me.is_agent)
+    .map(|seen| {
+        // (What the browser says of the device behind it, to know it again from another browser.)
+        let agent = headers.get(axum::http::header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
+        seen.looked_at(agent, &crate::devices::Hints::of(&headers), opening.screen.as_deref(), opening.app)
+    });
     let on = match seen {
         Some(seen) => match crate::devices::seen(&state.accounts, me.id, &seen, crate::db::now()).await {
             Ok(on) => on,

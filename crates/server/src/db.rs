@@ -604,6 +604,12 @@ impl Db {
         Self::open_at(path, MIGRATIONS, version - 1).await
     }
 
+    /// A database of `migrations` as it was before migration `version` (a test's older installation).
+    #[cfg(test)]
+    pub async fn open_with_before(path: &str, migrations: &'static [&'static str], version: usize) -> Result<Self> {
+        Self::open_at(path, migrations, version - 1).await
+    }
+
     /// The connection, for one request's statements.
     pub async fn conn(&self) -> MutexGuard<'_, turso::Connection> {
         self.conn.lock().await
