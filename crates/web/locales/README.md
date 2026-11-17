@@ -33,7 +33,7 @@ The whiteboard (Excalidraw) has its own strings: `crates/web/whiteboard/src/inde
 
 ## French (`fr.json`)
 
-Plain, short French, as the English is: "vous" for the person, a capital on the word opening a phrase, the ellipsis as one character ("Envoi…") for what is under way. A non-breaking space (U+00A0) goes before `:`, `;`, `?` and `!`, and inside « ». The apostrophe is the typographic one (’). Sentences addressed to the person avoid gendered forms (rephrase rather than write "connecté(e)"). Dates and times come from the browser (`Intl`) in French, so the clock is 24-hour.
+Plain, short French, as the English is: "vous" for the person, a capital on the word opening a phrase, the ellipsis as one character ("Envoi…") for what is under way. A non-breaking space (U+00A0) goes before `:`, `;`, `?` and `!`, and inside « ». The apostrophe is the typographic one (’). Sentences addressed to the person avoid gendered forms (rephrase rather than write "connecté(e)"). Dates and times come from the browser (`Intl`) in French, so the clock is 24-hour. Large counts said shortly (`i18n::compact`: a context window, tokens used) take the SI symbols after a narrow no-break space (U+202F): "200 k", "1,5 M" (English "200K", "1.5M").
 
 The words Polybius uses, and their French:
 
@@ -68,6 +68,6 @@ The words Polybius uses, and their French:
 | save | enregistrer |
 | unread | non lu |
 
-Common words, the same everywhere: Cancel "Annuler", Save "Enregistrer", Close "Fermer", Done "Terminé", Back "Retour", Open "Ouvrir", Add "Ajouter", Remove (from a list, a channel) "Retirer", Delete (for good) "Supprimer", Edit and Change "Modifier", Rename "Renommer", Copy "Copier", Copied "Copié", Send "Envoyer", Reply "Répondre", Search "Rechercher", Try again "Réessayer", Loading… "Chargement…", Saving… "Enregistrement…", Uploading… "Envoi…", On and Off (a switch) "Oui" and "Non", Choose "Choisir", More "Plus", Show "Afficher", Hide "Masquer", Stop "Arrêter", Allow "Autoriser", Deny "Refuser", Approve "Approuver", None "Aucun".
+Common words, the same everywhere: Cancel "Annuler", Save "Enregistrer", Close "Fermer", Done "Terminé", Back "Retour", Open "Ouvrir", Add "Ajouter", Remove (from a list, a channel) "Retirer", Delete (for good) "Supprimer", Edit and Change "Modifier", Rename "Renommer", Copy "Copier", Copied "Copié", Send "Envoyer", Reply "Répondre", Search "Rechercher", Try again "Réessayer", Loading… "Chargement…", Saving… "Enregistrement…", Uploading… "Envoi…", Choose "Choisir", More "Plus", Show "Afficher", Hide "Masquer", Stop "Arrêter", Allow "Autoriser", Deny "Refuser", Approve "Approuver", None "Aucun".
 
 Activity words, in the third person, as they show beside a name: Writing… "Écrit…", Recording… "Enregistre…", Thinking… "Réfléchit…", Using tools… "Utilise des outils…", Chatting… "Discute…", Grinding… "Bûche…". Presence: "Idle for 5 min" is "Inactif depuis 5 min", "Last online 3 h ago" is "En ligne il y a 3 h".

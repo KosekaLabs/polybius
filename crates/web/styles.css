@@ -978,13 +978,74 @@
 			opacity var(--fast) var(--ease);
 	}
 
-	/* An On and Off switch: while it is on, its pill takes the accent's tint. */
-	.segmented.switch.on .segment-pill {
-		background-color: color-mix(in srgb, rgb(var(--accent)) 22%, rgb(var(--surface)));
+	/* An on and off switch (ui.rs, `switch`): a soft track, as a choice's tray is, and a knob of glass that slides from
+	   its left (off) to its right (on), where the track fills with the accent. Pressed, the knob stretches a little
+	   toward where it will go. */
+	.toggle {
+		--toggle-pad: 3px;
+		--knob: 1.25rem;
+		position: relative;
+		display: inline-block;
+		flex: none;
+		width: calc(var(--knob) * 2 + var(--toggle-pad) * 2 - 2px);
+		height: calc(var(--knob) + var(--toggle-pad) * 2);
+		border-radius: 9999px;
+		background-color: color-mix(in srgb, rgb(var(--text)) 12%, transparent);
+		box-shadow: inset 0 0 0 1px var(--glass-edge);
+		vertical-align: middle;
+		cursor: pointer;
+		transition:
+			background-color var(--mid) var(--ease),
+			box-shadow var(--mid) var(--ease);
 	}
 
-	.segmented.switch.on .segment[aria-pressed="true"] {
-		color: var(--accent-strong);
+	.toggle:hover {
+		background-color: color-mix(in srgb, rgb(var(--text)) 18%, transparent);
+	}
+
+	.toggle.on {
+		background-color: rgb(var(--accent));
+		background-image: var(--glass-sheen);
+		box-shadow: inset 0 0 0 1px rgb(0 0 0 / 0.06);
+	}
+
+	.toggle.on:hover {
+		background-color: var(--accent-strong);
+	}
+
+	.toggle-knob {
+		position: absolute;
+		top: var(--toggle-pad);
+		left: var(--toggle-pad);
+		width: var(--knob);
+		height: var(--knob);
+		border-radius: 9999px;
+		background-color: rgb(var(--surface));
+		background-image: var(--glass-sheen);
+		box-shadow:
+			inset 0 0 0 1px var(--glass-edge),
+			0 1px 3px rgb(0 0 0 / 0.18),
+			var(--glass-lift);
+		transition:
+			left var(--mid) var(--ease-out),
+			width var(--fast) var(--ease);
+	}
+
+	/* (In a dark mode, a knob of the surface's colour would read as a hole: it takes the light of the text instead.) */
+	:root[data-mode="dark"] .toggle-knob {
+		background-color: color-mix(in srgb, rgb(var(--text)) 88%, rgb(var(--surface)));
+	}
+
+	.toggle.on .toggle-knob {
+		left: calc(100% - var(--knob) - var(--toggle-pad));
+	}
+
+	.toggle:active .toggle-knob {
+		width: calc(var(--knob) + 4px);
+	}
+
+	.toggle.on:active .toggle-knob {
+		left: calc(100% - var(--knob) - 4px - var(--toggle-pad));
 	}
 
 	.segment {

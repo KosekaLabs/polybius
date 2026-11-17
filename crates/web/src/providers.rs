@@ -18,16 +18,6 @@ use crate::{
     ui::icon,
 };
 
-/// A count of tokens, short (`1.2M`, `34k`, `850`).
-pub fn tokens(n: u64) -> String {
-    match n {
-        n if n >= 1_000_000 => format!("{:.1}M", n as f64 / 1_000_000.0),
-        n if n >= 10_000 => format!("{}k", n / 1000),
-        n if n >= 1000 => format!("{:.1}k", n as f64 / 1000.0),
-        n => n.to_string(),
-    }
-}
-
 /// A kind's name, as the server lists it.
 fn kind_label(kinds: &[ProviderKind], id: &str) -> String {
     kinds.iter().find(|k| k.id == id).map_or_else(|| id.to_owned(), |k| k.label.clone())
@@ -259,8 +249,8 @@ pub fn providers_card(store: Store) -> View {
                             ("agent", &u.agent),
                             ("provider", &provider),
                             ("requests", &requests),
-                            ("input", &tokens(u.input_tokens)),
-                            ("output", &tokens(u.output_tokens)),
+                            ("input", &crate::i18n::compact(u.input_tokens)),
+                            ("output", &crate::i18n::compact(u.output_tokens)),
                         ],
                     );
                     view! { li(class="text-sm text-muted") { (line) } }
@@ -295,17 +285,4 @@ pub fn providers_card(store: Store) -> View {
         tr("Where agents working through OpenCode get their models: an API, or a server on this machine."),
         content,
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tokens_read_short() {
-        assert_eq!(tokens(850), "850");
-        assert_eq!(tokens(1234), "1.2k");
-        assert_eq!(tokens(34_567), "34k");
-        assert_eq!(tokens(1_250_000), "1.2M");
-    }
 }

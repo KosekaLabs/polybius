@@ -224,13 +224,23 @@ pub fn choice<T: Clone + PartialEq + 'static>(
     view! { (tray) (list) }
 }
 
-/// An On and Off switch: a segmented control whose pill takes the accent's tint while it is on.
+/// An on and off switch: a track with a knob, the knob on the left while off and on the right, the track in the
+/// accent, while on (styles.css, `.toggle`). No words: its label names it for screen readers (`role="switch"`, with
+/// `aria-checked`), and it takes the keyboard as any button does (Space or Enter).
 pub fn switch(on: impl Fn() -> bool + 'static, set: impl Fn(bool) + 'static, label: impl Into<StringAttribute>) -> View {
     let on = create_memo(on);
-    let segments = vec![Segment::new(true, tr("On")), Segment::new(false, tr("Off"))];
-    let class =
-        move || if on.get() { "segmented switch on glass-chip shrink-0" } else { "segmented switch glass-chip shrink-0" };
-    segmented_with(segments, move || Some(on.get()), set, class, label)
+    view! {
+        button(
+            r#type="button",
+            class=move || if on.get() { "toggle on" } else { "toggle" },
+            role="switch",
+            aria-checked=move || on.get().to_string(),
+            aria-label=label,
+            on:click=move |_| set(!on.get_untracked()),
+        ) {
+            span(class="toggle-knob", aria-hidden="true")
+        }
+    }
 }
 
 fn segmented_with<T: Clone + PartialEq + 'static>(

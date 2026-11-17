@@ -1,6 +1,7 @@
 //! How large an agent's context window is, in its row of the Agents card (the heads only): automatic (what Claude Code
-//! says for its model, else what the model's name says), or 200,000, 500,000 or 1,000,000 tokens, picked from a menu and
-//! saved at once. The server rolls the agent's sessions over before the window is full, and applies a change at once.
+//! says for its model, else what the model's name says), or 200K, 500K or 1M tokens (said shortly, `i18n::compact`),
+//! picked from a menu and saved at once. The server rolls the agent's sessions over before the window is full, and
+//! applies a change at once.
 
 use polybius_protocol::{CONTEXT_WINDOWS, ContextWindow, Id};
 use sycamore::prelude::*;
@@ -8,38 +9,19 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     api,
-    i18n::{decimal, tr, trf},
+    i18n::{compact, tr, trf},
     menu::{Choice, Look, menu},
     store::Store,
 };
-
-/// A number of tokens with the language's thousands separator: `1,000,000` in English, `1 000 000` in French.
-fn grouped(tokens: u64) -> String {
-    // (A language that writes decimals with a comma groups thousands with a narrow space.)
-    let separator = if decimal(0.5, 1).contains(',') { '\u{202F}' } else { ',' };
-    let digits = tokens.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(separator);
-        }
-        out.push(c);
-    }
-    out
-}
 
 /// The choices: automatic (what it means now, once known), then each window offered.
 fn choices(automatic: u64) -> Vec<Choice<Option<u64>>> {
     let automatic = match automatic {
         0 => tr("Automatic").to_owned(),
-        tokens => trf("Automatic ({tokens})", &[("tokens", &grouped(tokens))]),
+        tokens => trf("Automatic ({tokens})", &[("tokens", &compact(tokens))]),
     };
     std::iter::once(Choice::new(None, automatic))
-        .chain(
-            CONTEXT_WINDOWS
-                .iter()
-                .map(|tokens| Choice::new(Some(*tokens), trf("{tokens} tokens", &[("tokens", &grouped(*tokens))]))),
-        )
+        .chain(CONTEXT_WINDOWS.iter().map(|tokens| Choice::new(Some(*tokens), compact(*tokens))))
         .collect()
 }
 
@@ -94,8 +76,8 @@ mod tests {
     #[test]
     fn every_window_offered_has_its_words() {
         let words: Vec<String> = choices(0).into_iter().map(|c| c.label).collect();
-        assert_eq!(words, ["Automatic", "200,000 tokens", "500,000 tokens", "1,000,000 tokens"]);
-        assert_eq!(choices(1_000_000)[0].label, "Automatic (1,000,000)");
+        assert_eq!(words, ["Automatic", "200K", "500K", "1M"]);
+        assert_eq!(choices(1_000_000)[0].label, "Automatic (1M)");
         assert_eq!(choices(0)[0].value, None);
     }
 }
