@@ -303,7 +303,8 @@ fn span(ms: i64) -> String {
 
 /// `session`: where the agent's session (or piece of work run once) stands: since when it runs, its limit and the time
 /// left (it is told twenty minutes before to round things up, and has ten minutes of grace at it), its subagents (here,
-/// in all, and the most it may run), its background tasks, how full its context is, and an update under way.
+/// in all, and the most it may run), its background tasks, how full its context is, when it next wakes up on its own,
+/// and an update under way.
 pub(super) async fn session(state: &AppState, caller: &Caller) -> Result<Value, String> {
     let agent = caller.agent.id;
     let place = caller.place;
@@ -344,6 +345,11 @@ pub(super) async fn session(state: &AppState, caller: &Caller) -> Result<Value, 
     if let Some(context) = place.and_then(crate::rollover::status) {
         answer["context"] = context;
     }
+    // When it next wakes up on its own (see `wakeups`), if its wake-ups are on.
+    answer["next_wake_up"] = match crate::wakeups::next(state, agent).await {
+        Some((at, minutes)) => json!(format!("{}, {}", time(at, false), crate::wakeups::every(minutes))),
+        None => json!("None: your scheduled wake-ups are off."),
+    };
     if let polybius_protocol::UpdateState::Running { step, .. } = crate::deploy::phase() {
         answer["update"] = json!(format!("Under way: {step}. Polybius restarts once your work ends."));
     } else if crate::work::paused() {
@@ -400,7 +406,7 @@ fn parse_time(given: &str) -> Option<i64> {
     Some(((days * 86_400) + hour * 3600 + minute * 60 + second) * 1000)
 }
 
-/// `notices`: what Polybius told the agent on its own lately (people's messages' notices, its scheduled looks, what it
+/// `notices`: what Polybius told the agent on its own lately (people's messages' notices, its scheduled wake-ups, what it
 /// was told for it alone, the notes of a restart or of its session's limit, and the reminders that came with them),
 /// oldest first: the newest `limit`, after a notice (`since` its number) or from a time (`since` a time, in UTC). Only
 /// those of work asked by whom it works for now, where they can still see (all of them, for a head).

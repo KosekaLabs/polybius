@@ -2,7 +2,7 @@
 //! and text). It only ever holds what the agent reads, so it gets no file of a message it does not read anyway. Each
 //! place where the agent is asked has an inbox of its own, outside the agent's folder (`agent-inbox/<channel>-<thread,
 //! or 0>` in the data folder), given read only to the work there, where its container shows it as its home's `inbox`
-//! (see `work::view`): what it reads, with its `read` tool or given with a request (a scheduled look's thread; the
+//! (see `work::view`): what it reads, with its `read` tool or given with a request (a scheduled wake-up's thread; the
 //! conversation, when it has no tools), brings the files there (`<message id>/<name>`), wherever it read them, and the
 //! inbox is emptied when a piece of work there begins and ends (a resident session's when it has nothing left to do,
 //! and when it closes), so nothing of one conversation is left for the next. Voice messages are read by their

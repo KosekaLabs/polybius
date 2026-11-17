@@ -1,0 +1,499 @@
+//! The agent's scheduled wake-ups: every so often it starts on its own, tied to no channel, and does what is due by its
+//! memory and the workspace's instructions (`agents::wake_up`). A head turns them on in the settings, for each agent,
+//! and sets how often; they have the rights of the head who turned them on, and happen in a thread of the agent's direct
+//! conversation with that head, which only the two of them see. The agent says something only through its tools;
+//! nothing else is posted, but where its changes went.
+//!
+//! They are kept in the settings (`agent_wake_{agent}`). At the first start with none kept, they come from the per-channel
+//! looks of the releases before (`agent_looks_{agent}`: on if any channel was looked in on, as often as the most frequent),
+//! else from `POLYBIUS_AGENT_WAKE` (minutes, or `on` for every 30 minutes), else from the older `POLYBIUS_AGENT_SCHEDULE`
+//! (entries `CHANNEL:MINUTES`: on if any, as often as the most frequent), and from then on the settings rule. A change
+//! applies at once. When each wake-up starts is kept too, so the rhythm goes on across restarts and changes: the next one
+//! comes one interval after the last one started, or soon when that is past.
+
+use polybius_protocol::words::words;
+use std::{
+    sync::{LazyLock, Mutex, PoisonError},
+    time::Duration,
+};
+
+use axum::{
+    Json,
+    extract::{Path, State},
+};
+use polybius_protocol::{AgentWakeUps, DEFAULT_WAKE_MINUTES, Id, MAX_WAKE_MINUTES, MIN_WAKE_MINUTES, User};
+use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+
+use crate::{
+    AppState,
+    auth::CurrentUser,
+    db::now,
+    error::{ApiError, ApiResult},
+};
+
+/// How long an overdue wake-up waits after a start or a change, so a server that keeps restarting doesn't wake the agent
+/// each time.
+const WAKE_GRACE: Duration = Duration::from_secs(60);
+
+/// An agent's wake-ups, as the settings keep them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Plan {
+    on: bool,
+    minutes: i64,
+    /// The head who turned them on.
+    #[serde(default)]
+    by: Option<Id>,
+}
+
+impl Default for Plan {
+    fn default() -> Self {
+        Self { on: false, minutes: DEFAULT_WAKE_MINUTES, by: None }
+    }
+}
+
+/// The per-channel looks of the releases before, as the settings kept them (`agent_looks_{agent}`).
+#[derive(Debug, Deserialize)]
+struct OldPlan {
+    on: bool,
+    looks: Vec<OldLook>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OldLook {
+    channel: Id,
+    minutes: i64,
+}
+
+fn sensible(minutes: i64) -> bool {
+    (MIN_WAKE_MINUTES..=MAX_WAKE_MINUTES).contains(&minutes)
+}
+
+impl Plan {
+    /// The wake-ups the per-channel looks of before become: on if any channel was looked in on, as often as the most
+    /// frequent of them.
+    fn from_looks(old: &OldPlan) -> Self {
+        let minutes = old.looks.iter().map(|l| l.minutes).filter(|m| sensible(*m)).min();
+        Self { on: old.on && minutes.is_some(), minutes: minutes.unwrap_or(DEFAULT_WAKE_MINUTES), by: None }
+    }
+
+    /// The wake-ups the environment sets: `POLYBIUS_AGENT_WAKE` (`wake`: minutes, `on` for the usual interval, `off`),
+    /// else `POLYBIUS_AGENT_SCHEDULE` (`schedule`: entries `CHANNEL:MINUTES`, or `CHANNEL` for every 30 minutes,
+    /// separated by commas; the channels no longer matter), on if it names any, as often as the most frequent. None
+    /// when neither says anything usable.
+    fn from_env(wake: Option<&str>, schedule: Option<&str>) -> Option<Self> {
+        if let Some(wake) = wake.map(str::trim) {
+            match wake.to_ascii_lowercase().as_str() {
+                "" | "on" | "yes" | "true" => return Some(Self { on: true, ..Self::default() }),
+                "off" | "no" | "false" | "0" => return Some(Self::default()),
+                number => match number.parse::<i64>() {
+                    Ok(minutes) if sensible(minutes) => return Some(Self { on: true, minutes, by: None }),
+                    _ => tracing::warn!("POLYBIUS_AGENT_WAKE needs from 5 minutes to a week (10080), or on or off"),
+                },
+            }
+        }
+        let schedule = schedule?;
+        let minutes = schedule
+            .split(',')
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .filter_map(|entry| match entry.split_once(':') {
+                Some((_, minutes)) => minutes.trim().parse::<i64>().ok().filter(|m| sensible(*m)),
+                None => Some(DEFAULT_WAKE_MINUTES),
+            })
+            .min()?;
+        Some(Self { on: true, minutes, by: None })
+    }
+}
+
+fn key(agent: Id) -> String {
+    format!("agent_wake_{agent}")
+}
+
+/// The setting that keeps when the agent's last wake-up started.
+fn last_key(agent: Id) -> String {
+    format!("agent_wake_last_{agent}")
+}
+
+/// The setting that keeps where the agent's wake-ups happen: its direct conversation and the thread there
+/// (`CHANNEL ROOT`).
+pub(crate) fn place_key(agent: Id) -> String {
+    format!("agent_wake_place_{agent}")
+}
+
+async fn stored(state: &AppState, agent: Id) -> ApiResult<Option<Plan>> {
+    let kept = crate::db::setting(&state.db, &key(agent)).await?;
+    Ok(kept.map(|json| {
+        serde_json::from_str(&json).unwrap_or_else(|e| {
+            tracing::warn!("The wake-ups kept for agent {agent} cannot be read ({e}): none come");
+            Plan::default()
+        })
+    }))
+}
+
+async fn store(state: &AppState, agent: Id, plan: &Plan) -> ApiResult<()> {
+    let json = serde_json::to_string(plan).map_err(|_| ApiError::Internal)?;
+    crate::db::set_setting(&state.db, &key(agent), Some(&json)).await
+}
+
+/// When the agent's last wake-up started, if one did.
+async fn last_wake(state: &AppState, agent: Id) -> Option<i64> {
+    crate::db::setting(&state.db, &last_key(agent)).await.ok().flatten().and_then(|at| at.parse().ok())
+}
+
+/// The account of the agent that works in this workspace (the one configured), if there is one.
+async fn working_agent(state: &AppState) -> Option<User> {
+    let config = crate::agents::configured_in(&state.db).await?;
+    let found = crate::auth::user_where(&state.db, "username = ?1 AND is_agent = 1", config.username.as_str()).await;
+    found.ok().flatten().map(|(user, _)| user)
+}
+
+/// Gives the agent's wake-ups their first value when none is kept yet: from the per-channel looks of before (whose
+/// settings go, the latest look's time kept as the last wake-up's), else from the environment, else off. From then on
+/// the settings rule.
+async fn seed(state: &AppState, agent: Id) -> ApiResult<Plan> {
+    if let Some(plan) = stored(state, agent).await? {
+        return Ok(plan);
+    }
+    let old_key = format!("agent_looks_{agent}");
+    let old = crate::db::setting(&state.db, &old_key).await?.and_then(|json| serde_json::from_str::<OldPlan>(&json).ok());
+    let plan = if let Some(old) = old {
+        let plan = Plan::from_looks(&old);
+        let mut latest = None;
+        for look in &old.looks {
+            let look_key = format!("agent_schedule_look_{}", look.channel);
+            let at = crate::db::setting(&state.db, &look_key).await?.and_then(|at| at.parse::<i64>().ok());
+            latest = latest.max(at);
+            crate::db::set_setting(&state.db, &look_key, None).await?;
+        }
+        if let Some(at) = latest {
+            crate::db::set_setting(&state.db, &last_key(agent), Some(&at.to_string())).await?;
+        }
+        crate::db::set_setting(&state.db, &old_key, None).await?;
+        tracing::info!("The agent's looks at channels become wake-ups: on {}, every {} minutes", plan.on, plan.minutes);
+        plan
+    } else {
+        let wake = std::env::var("POLYBIUS_AGENT_WAKE").ok();
+        let schedule = std::env::var("POLYBIUS_AGENT_SCHEDULE").ok();
+        match Plan::from_env(wake.as_deref(), schedule.as_deref()) {
+            Some(plan) => {
+                tracing::info!("The agent's wake-ups start from the environment; the settings set them from now on");
+                plan
+            }
+            None => Plan::default(),
+        }
+    };
+    store(state, agent, &plan).await?;
+    Ok(plan)
+}
+
+/// The wake-ups the working agent is to have, as they change: sent by the settings to the task that wakes it.
+/// Each workspace's (by its number: each has its own agent).
+static PLANS: LazyLock<Mutex<std::collections::HashMap<Id, watch::Sender<Plan>>>> = LazyLock::new(Default::default);
+
+/// Starts the working agent's wake-ups, and follows the settings as they change. A wake-up under way always finishes;
+/// a change meanwhile applies from the next.
+pub fn start(state: &AppState) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        let Some(agent) = working_agent(&state).await else { return };
+        let plan = match seed(&state, agent.id).await {
+            Ok(plan) => plan,
+            Err(e) => {
+                tracing::warn!("The agent's wake-ups could not be read: {e}");
+                return;
+            }
+        };
+        let (tx, mut rx) = watch::channel(plan);
+        {
+            let mut plans = PLANS.lock().unwrap_or_else(PoisonError::into_inner);
+            if plans.contains_key(&state.workspace.id) {
+                return;
+            }
+            plans.insert(state.workspace.id, tx);
+        }
+        loop {
+            let plan = rx.borrow_and_update().clone();
+            if !plan.on {
+                if rx.changed().await.is_err() {
+                    return;
+                }
+                continue;
+            }
+            let last = last_wake(&state, agent.id).await;
+            tokio::select! {
+                () = tokio::time::sleep(until_next_wake(last, now(), period(plan.minutes))) => {}
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+            }
+            // (Kept before the wake-up, so a restart during it doesn't start it again at once.)
+            let started = now();
+            if let Err(problem) = crate::db::set_setting(&state.db, &last_key(agent.id), Some(&started.to_string())).await {
+                tracing::warn!("The agent could not note its wake-up: {problem}");
+            }
+            if let Err(problem) = crate::agents::wake_up(&state, plan.minutes, plan.by).await {
+                tracing::warn!("The agent's scheduled wake-up failed: {problem}");
+            }
+        }
+    });
+}
+
+fn period(minutes: i64) -> Duration {
+    Duration::from_secs(u64::try_from(minutes).unwrap_or(1).max(1) * 60)
+}
+
+/// How long to wait, at `now`, for the next wake-up, when the last one started at `last` (both in milliseconds since
+/// the Unix epoch) and they come every `period`. With none yet, one full period; when it is overdue, the grace; never
+/// more than one period, even when the clock has gone back.
+fn until_next_wake(last: Option<i64>, now: i64, period: Duration) -> Duration {
+    let Some(last) = last else { return period };
+    let period_ms = i64::try_from(period.as_millis()).unwrap_or(i64::MAX);
+    match u64::try_from(last.saturating_add(period_ms).saturating_sub(now)) {
+        Ok(left) if left > 0 => Duration::from_millis(left).min(period),
+        _ => WAKE_GRACE,
+    }
+}
+
+/// When the agent `agent` next wakes up (milliseconds since the Unix epoch) and every how many minutes, while its
+/// wake-ups are on and it is the agent working here.
+pub async fn next(state: &AppState, agent: Id) -> Option<(i64, i64)> {
+    let plan = stored(state, agent).await.ok().flatten()?;
+    if !plan.on || !working_agent(state).await.is_some_and(|u| u.id == agent) {
+        return None;
+    }
+    let now = now();
+    let wait = until_next_wake(last_wake(state, agent).await, now, period(plan.minutes));
+    Some((now.saturating_add(i64::try_from(wait.as_millis()).unwrap_or(i64::MAX)), plan.minutes))
+}
+
+/// The agent `id`, for a head: refused to anyone else, not found if it is not an agent.
+async fn agent_for(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
+    crate::access::require_role(me, polybius_protocol::access::Act::ManageAgent)?;
+    crate::auth::user_by_id(&state.db, id)
+        .await?
+        .filter(|u| u.is_agent)
+        .ok_or_else(|| ApiError::NotFound("There is no such agent.".into()))
+}
+
+/// An agent's wake-ups as the settings show them.
+async fn shown(state: &AppState, agent: Id) -> ApiResult<AgentWakeUps> {
+    let plan = stored(state, agent).await?.unwrap_or_default();
+    let works = working_agent(state).await.is_some_and(|u| u.id == agent);
+    Ok(AgentWakeUps {
+        on: plan.on,
+        minutes: plan.minutes,
+        last: last_wake(state, agent).await,
+        next: next(state, agent).await.map(|(at, _)| at),
+        by: plan.by,
+        works,
+    })
+}
+
+/// `GET /api/agents/{id}/wake-ups`: an agent's scheduled wake-ups (a head only).
+pub async fn view(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+) -> ApiResult<Json<AgentWakeUps>> {
+    let agent = agent_for(&state, &me, id).await?;
+    Ok(Json(shown(&state, agent.id).await?))
+}
+
+/// The wake-ups a head sets, `before` them: every 5 minutes to a week, with the rights of whoever turns them on (kept
+/// while they stay on, whoever changes how often).
+fn check(form: &AgentWakeUps, before: &Plan, me: Id) -> ApiResult<Plan> {
+    if !sensible(form.minutes) {
+        return Err(ApiError::BadRequest("A wake-up comes every 5 minutes at least, and every week at most.".into()));
+    }
+    let by = if form.on && (!before.on || before.by.is_none()) { Some(me) } else { before.by };
+    Ok(Plan { on: form.on, minutes: form.minutes, by })
+}
+
+/// `PUT /api/agents/{id}/wake-ups`: a head sets whether an agent wakes up on its own, and how often. It applies at once.
+pub async fn edit(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+    Json(form): Json<AgentWakeUps>,
+) -> ApiResult<Json<AgentWakeUps>> {
+    let agent = agent_for(&state, &me, id).await?;
+    let before = stored(&state, agent.id).await?.unwrap_or_default();
+    let plan = check(&form, &before, me.id)?;
+    store(&state, agent.id, &plan).await?;
+    let tx = PLANS.lock().unwrap_or_else(PoisonError::into_inner).get(&state.workspace.id).cloned();
+    if let Some(tx) = tx
+        && working_agent(&state).await.is_some_and(|u| u.id == agent.id)
+    {
+        tx.send_replace(plan);
+    }
+    Ok(Json(shown(&state, agent.id).await?))
+}
+
+/// How often, for each reader's language: "every hour", "every 2 hours", "every 30 minutes".
+pub fn every_words(minutes: i64) -> polybius_protocol::words::Words {
+    use polybius_protocol::words::counted;
+    match minutes {
+        m if m > 0 && m % 60 == 0 => counted(m / 60, "every hour", "every {n} hours"),
+        m => counted(m, "every minute", "every {n} minutes"),
+    }
+}
+
+/// An interval in words, as the agent is told it: `every hour`, `every 2 hours`, `every 90 minutes`.
+pub fn every(minutes: i64) -> String {
+    match minutes {
+        60 => "every hour".to_owned(),
+        m if m % 60 == 0 => format!("every {} hours", m / 60),
+        m => format!("every {m} minutes"),
+    }
+}
+
+/// The notice that opens the thread of the agent's wake-ups, in its conversation with the head they are for.
+pub fn opening_words(agent: &str, head: &str, minutes: i64) -> polybius_protocol::words::Words {
+    words(
+        "{agent} wakes up here {every}, on its own, with {head}'s rights: it does what is due, and writes only when something needs a person.",
+    )
+    .with("agent", agent)
+    .with("head", head)
+    .with("every", every_words(minutes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wake_ups_keep_their_rhythm() {
+        let period = Duration::from_secs(30 * 60);
+        let minute = 60_000;
+        let now = 1_000 * minute;
+        // Never woken: one full period, as on a first start.
+        assert_eq!(until_next_wake(None, now, period), period);
+        // Woken 10 minutes ago: the 20 minutes left.
+        assert_eq!(until_next_wake(Some(now - 10 * minute), now, period), Duration::from_secs(20 * 60));
+        // Just woken: one full period.
+        assert_eq!(until_next_wake(Some(now), now, period), period);
+        // Due right now, or overdue after a restart: the grace, however long ago.
+        assert_eq!(until_next_wake(Some(now - 30 * minute), now, period), WAKE_GRACE);
+        assert_eq!(until_next_wake(Some(now - 45 * minute), now, period), WAKE_GRACE);
+        assert_eq!(until_next_wake(Some(0), now, period), WAKE_GRACE);
+        // The clock went back 10 minutes since the last one: still one period at most.
+        assert_eq!(until_next_wake(Some(now + 10 * minute), now, period), period);
+        assert_eq!(until_next_wake(Some(i64::MAX), now, period), period);
+        // The interval changed from 30 minutes to an hour, 10 minutes after a wake-up: 50 minutes left; to 5 minutes,
+        // overdue: soon.
+        assert_eq!(until_next_wake(Some(now - 10 * minute), now, period * 2), Duration::from_secs(50 * 60));
+        assert_eq!(until_next_wake(Some(now - 10 * minute), now, Duration::from_secs(5 * 60)), WAKE_GRACE);
+    }
+
+    #[test]
+    fn the_looks_at_channels_become_one_wake_up() {
+        let old = |on, looks: &[(Id, i64)]| OldPlan {
+            on,
+            looks: looks.iter().map(|&(channel, minutes)| OldLook { channel, minutes }).collect(),
+        };
+        // On if any channel was looked in on, as often as the most frequent.
+        assert_eq!(Plan::from_looks(&old(true, &[(3, 60), (4, 15), (5, 120)])), Plan { on: true, minutes: 15, by: None });
+        // Off stays off, the interval kept.
+        assert_eq!(Plan::from_looks(&old(false, &[(3, 60)])), Plan { on: false, minutes: 60, by: None });
+        // On with no channel: off.
+        assert_eq!(Plan::from_looks(&old(true, &[])), Plan::default());
+        // A senseless interval is not taken.
+        assert_eq!(Plan::from_looks(&old(true, &[(3, 2), (4, 45)])).minutes, 45);
+    }
+
+    #[test]
+    fn the_environment_gives_the_first_wake_ups() {
+        let on = |minutes| Some(Plan { on: true, minutes, by: None });
+        assert_eq!(Plan::from_env(Some("45"), None), on(45));
+        assert_eq!(Plan::from_env(Some("on"), None), on(DEFAULT_WAKE_MINUTES));
+        assert_eq!(Plan::from_env(Some(""), None), on(DEFAULT_WAKE_MINUTES));
+        assert_eq!(Plan::from_env(Some("off"), Some("design:15")), Some(Plan::default()));
+        // The older per-channel variable: as often as its most frequent entry, the channels aside.
+        assert_eq!(Plan::from_env(None, Some("design:60, #engine:120, bad:2, engine")), on(30));
+        assert_eq!(Plan::from_env(None, Some("design:60, #engine:120")), on(60));
+        // A senseless value falls back to the older variable, then to nothing.
+        assert_eq!(Plan::from_env(Some("2"), Some("design:90")), on(90));
+        assert_eq!(Plan::from_env(Some("2"), None), None);
+        assert_eq!(Plan::from_env(None, Some("x:1")), None);
+        assert_eq!(Plan::from_env(None, None), None);
+    }
+
+    #[test]
+    fn whoever_turns_them_on_lends_them_their_rights() {
+        let form = |on, minutes| AgentWakeUps { on, minutes, ..AgentWakeUps::default() };
+        let off = Plan::default();
+        // Turned on by Ada (2): hers.
+        let ada = check(&form(true, 60), &off, 2).unwrap();
+        assert_eq!(ada, Plan { on: true, minutes: 60, by: Some(2) });
+        // Bo (3) changes only how often: still Ada's.
+        assert_eq!(check(&form(true, 15), &ada, 3).unwrap().by, Some(2));
+        // Turned off, then on by Bo: his.
+        let off_again = check(&form(false, 15), &ada, 3).unwrap();
+        assert_eq!(check(&form(true, 15), &off_again, 3).unwrap().by, Some(3));
+        // Every 5 minutes to a week.
+        assert!(check(&form(true, 4), &off, 2).is_err());
+        assert!(check(&form(true, MAX_WAKE_MINUTES + 1), &off, 2).is_err());
+    }
+
+    #[test]
+    fn intervals_in_words() {
+        assert_eq!(every(30), "every 30 minutes");
+        assert_eq!(every(60), "every hour");
+        assert_eq!(every(120), "every 2 hours");
+        assert_eq!(every(90), "every 90 minutes");
+    }
+
+    #[tokio::test]
+    async fn only_a_head_sets_an_agent_s_wake_ups() {
+        let (state, data, users) = crate::deploy::tests::people("wakeups").await;
+        let (ada, bo, claude) = (&users[0], &users[1], &users[3]);
+        let me = |u: &User| CurrentUser(u.clone());
+        let form = AgentWakeUps { on: true, minutes: 60, ..AgentWakeUps::default() };
+        let refused = edit(State(state.clone()), me(bo), Path(claude.id), Json(form.clone())).await;
+        assert!(matches!(refused, Err(ApiError::Forbidden(_))));
+        assert!(matches!(view(State(state.clone()), me(bo), Path(claude.id)).await, Err(ApiError::Forbidden(_))));
+        // Not an agent.
+        let wrong = edit(State(state.clone()), me(ada), Path(bo.id), Json(form.clone())).await;
+        assert!(matches!(wrong, Err(ApiError::NotFound(_))));
+        // None kept yet: off.
+        let Json(shown) = view(State(state.clone()), me(ada), Path(claude.id)).await.unwrap();
+        assert!(!shown.on && shown.minutes == DEFAULT_WAKE_MINUTES);
+        let Json(shown) = edit(State(state.clone()), me(ada), Path(claude.id), Json(form)).await.unwrap();
+        assert!(shown.on);
+        assert_eq!((shown.minutes, shown.by), (60, Some(ada.id)));
+        // Once kept, nothing else is read again.
+        assert_eq!(seed(&state, claude.id).await.unwrap(), Plan { on: true, minutes: 60, by: Some(ada.id) });
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn the_looks_kept_before_are_taken_over_once() {
+        let (state, data, users) = crate::deploy::tests::people("wakeups-old").await;
+        let claude = &users[3];
+        let set = |key: String, value: &str| {
+            let state = state.clone();
+            let value = value.to_owned();
+            async move { crate::db::set_setting(&state.db, &key, Some(&value)).await.unwrap() }
+        };
+        set(
+            format!("agent_looks_{}", claude.id),
+            r#"{"on":true,"looks":[{"channel":7,"minutes":60},{"channel":8,"minutes":20}]}"#,
+        )
+        .await;
+        set("agent_schedule_look_7".into(), "1000").await;
+        set("agent_schedule_look_8".into(), "5000").await;
+        assert_eq!(seed(&state, claude.id).await.unwrap(), Plan { on: true, minutes: 20, by: None });
+        // The latest look is the last wake-up; the old settings are gone.
+        assert_eq!(last_wake(&state, claude.id).await, Some(5000));
+        for key in [format!("agent_looks_{}", claude.id), "agent_schedule_look_7".into(), "agent_schedule_look_8".into()] {
+            assert_eq!(crate::db::setting(&state.db, &key).await.unwrap(), None);
+        }
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+}

@@ -1,7 +1,7 @@
 //! What Polybius tells an agent on its own. Two things live here: the way it tells the agent something for it alone,
 //! in a place and for a person (someone came back online, see `wake`; someone downloaded a file it sent, see
 //! `downloads`; someone started writing, see `writing`), without a message there; and the log of everything it so
-//! tells it (those, the notices of people's messages, its scheduled looks, the notes of a restart or of its session's
+//! tells it (those, the notices of people's messages, its scheduled wake-ups, the notes of a restart or of its session's
 //! limit, the reminders that come with each turn), which the agent looks up with its `notices` tool, so a notice it
 //! missed or forgot is never lost to it.
 //!
@@ -128,7 +128,7 @@ pub struct Logged {
     /// Whom the work it came with was for.
     pub asker: Id,
     pub place: Place,
-    /// What kind it is: `message`, `look`, `told`, `note`, `restart`.
+    /// What kind it is: `message`, `wake-up`, `told`, `note`, `restart`.
     pub kind: String,
     pub words: String,
     pub at: i64,

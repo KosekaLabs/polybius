@@ -13,7 +13,7 @@
 //! only into the container), beside the approvals relay: each call goes over a socket the server opens for that piece
 //! of work only, outside the agent's folder, and is answered there. They are there in every permission mode. What a
 //! call may do is checked here, never taken from the container: the socket stands for its piece of work, and so for
-//! who asked it (a lead of the channel, or a head, for a scheduled look).
+//! who asked it (the head who turned them on, for a scheduled wake-up).
 //!
 //! - The agent writes to any party (in its direct conversation with them), and in a channel only if the asker is in it
 //!   (the agent joins it, as a mention would have it). At most 10 messages a minute in a piece of work (posted or
@@ -1230,8 +1230,8 @@ fn workspace_listing() -> Value {
                 once, when it started, its limit (the admin's setting), when it ends and the time left (you are told \
                 twenty minutes before to round things up), your subagents running (here, in all, and the most you may \
                 run), your background tasks, how full your context is (its tokens, its window, where you are noticed \
-                and where Polybius rolls over by itself, and whether a rollover is due), and an update or restart under \
-                way.",
+                and where Polybius rolls over by itself, and whether a rollover is due), when you next wake up on your \
+                own (your scheduled wake-ups), and an update or restart under way.",
             "inputSchema": { "type": "object", "properties": {} },
         },
         {
@@ -1264,7 +1264,7 @@ fn workspace_listing() -> Value {
         {
             "name": "notices",
             "description": "What Polybius told you on its own lately, oldest first: the notices of people's messages, \
-                your scheduled looks, what it told you for you alone (someone back online, a download), the notes of a \
+                your scheduled wake-ups, what it told you for you alone (someone back online, a download), the notes of a \
                 restart or of your session's limit, and the reminders that came with them. Each with its number, time, \
                 place, kind and words. Only those of work asked by the person you work for (all, for a head).",
             "inputSchema": {

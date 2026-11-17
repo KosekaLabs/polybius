@@ -42,7 +42,6 @@ mod joined;
 mod languages;
 mod layout;
 mod live;
-mod looks;
 mod memory;
 mod message_edits;
 mod mirror;
@@ -75,6 +74,7 @@ mod told;
 mod updates;
 mod voice;
 mod wake;
+mod wakeups;
 mod work;
 mod workspaces;
 mod writing;
@@ -355,7 +355,7 @@ fn api() -> Router<AppState> {
         .route("/agent/requests/{id}", post(approvals::decide))
         .route("/agents/work", get(jobs::work))
         .route("/agents/{id}/stop", post(jobs::stop_agent))
-        .route("/agents/{id}/looks", get(looks::view).put(looks::edit))
+        .route("/agents/{id}/wake-ups", get(wakeups::view).put(wakeups::edit))
         .route("/agents/{id}/subagents", get(subagents::view).put(subagents::edit))
         .route("/agents/{id}/session-limit", get(session_limit::view).put(session_limit::edit))
         .route("/agents/{id}/context-window", get(rollover::view).put(rollover::edit))

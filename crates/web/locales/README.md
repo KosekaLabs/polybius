@@ -52,7 +52,7 @@ The words Polybius uses, and their French:
 | agent, subagent | agent, sous-agent |
 | admin (access to the server) | administrateur |
 | online, idle, offline | en ligne, inactif, hors ligne |
-| look (an agent's scheduled visit to a channel) | passage |
+| wake-up (an agent's scheduled start on its own) | réveil |
 | notes, files, folder | notes, fichiers, dossier |
 | canvas (whiteboard) | canevas |
 | page | page |

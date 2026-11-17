@@ -61,7 +61,7 @@
 //! | `access.rs` grant or take back the lead | `GrantLead` | its leads, heads |
 //! | `archive.rs` archive | `ArchiveChannel` | its leads, heads |
 //! | `chat.rs` delete someone's message (pushes included); `files.rs` correct someone's transcript; `pulls.rs` edit someone's pull request | `Moderate` | its leads, heads |
-//! | `agents.rs` `look_in` (whom a scheduled look is for) | (a lead of the channel, else a head) | |
+//! | `agents.rs` `wake_up` (whom a scheduled wake-up is for) | (the head who turned them on, else the first head) | |
 //! | `cli.rs` the person a command acts as | (the first head) | |
 
 use serde::{Deserialize, Serialize};
