@@ -197,7 +197,12 @@ mod tests {
     async fn the_agent_is_told_in_their_direct_conversation_for_it_alone() {
         let (state, data, users) = crate::agent_tools::tests::workspace("wake-tell").await;
         let (bo, agent) = (&users[1], &users[3]);
+        // (A place of its own: the jobs and the live sessions are the process's, and other tests work at the same time in
+        // the direct conversation their workspace opens first, channel 5. So its conversation is channel 9401.)
+        let wake_place = "INSERT INTO channels (id, kind, name, created_by, created_at) VALUES (9400, 'channel', 'wake', 1, 0)";
+        state.db.conn().await.execute(wake_place, ()).await.unwrap();
         let (direct, _) = crate::chat::direct_between(&state, agent.id, bo.id).await.unwrap();
+        assert_eq!(direct.id, 9401);
         let mut bos_page = state.live.connect_as(bo.id);
         let now = crate::db::now();
         let away = back(bo.id, now - 100 * MINUTE, now);
@@ -257,7 +262,7 @@ mod tests {
         };
         let gave_way =
             tokio::time::timeout(Duration::from_secs(5), tell(&state, agent, bo, &away, Duration::ZERO, waits)).await;
-        assert!(matches!(gave_way, Ok(Ok(Delivered::Ran))));
+        assert!(matches!(gave_way, Ok(Ok(Delivered::Ran))), "{gave_way:?}");
         // Other work under way there already: it waits for it, and here, waiting no longer, is not told.
         let theirs = Job::begin(&state, &direct, (direct.id, None), agent.id, bo.id);
         let never = async |_: &Channel, _: &Message, _: &Job, _: &str| -> Result<Done, String> { panic!("it ran") };
