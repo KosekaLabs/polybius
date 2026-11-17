@@ -171,7 +171,26 @@ pub fn guess_name(agent: &str, touch_points: i32, kind: Device) -> String {
     name.to_owned()
 }
 
-/// What the page says of its device as it connects: its kind, and with its id, a name for it and how it shows Polybius.
+/// This device's screen as the page measures it: its width and height in points and its pixel ratio (`1470x956@2`),
+/// the same whatever the browser, which tells one computer from another of the same system.
+fn screen_words(window: &web_sys::Window) -> Option<String> {
+    let screen = js_sys::Reflect::get(window, &"screen".into()).ok().filter(wasm_bindgen::JsValue::is_object)?;
+    let side = |name: &str| js_sys::Reflect::get(&screen, &name.into()).ok().and_then(|v| v.as_f64());
+    let (width, height) = (side("width")?, side("height")?);
+    Some(format!("{width:.0}x{height:.0}@{:.2}", window.device_pixel_ratio()))
+}
+
+/// Whether the page runs added to the home screen (its own window, without the browser's bars).
+fn on_home_screen(window: &web_sys::Window) -> bool {
+    let standalone = window.match_media("(display-mode: standalone)").ok().flatten().is_some_and(|query| query.matches());
+    // (Safari on an iPhone says so its own way.)
+    standalone
+        || js_sys::Reflect::get(&window.navigator(), &"standalone".into()).ok().and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+/// What the page says of its device as it connects: its kind, and with its id, a name for it, how it shows Polybius,
+/// its screen and whether it runs added to the home screen (so a browser new to Polybius on a known device is known as
+/// that device, see the server's `devices`).
 fn device_query() -> String {
     let kind = device();
     let mut query = format!("device={}", kind.as_str());
@@ -187,6 +206,12 @@ fn device_query() -> String {
             shown.mode.id(),
             shown.dark
         ));
+        if let Some(screen) = screen_words(&window) {
+            query.push_str(&format!("&screen={screen}"));
+        }
+        if on_home_screen(&window) {
+            query.push_str("&app=true");
+        }
     }
     query
 }
