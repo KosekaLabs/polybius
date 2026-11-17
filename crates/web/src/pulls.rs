@@ -886,7 +886,7 @@ pub fn card(store: Store, pull: PullRequest) -> View {
     view! {
         div(class="pull-card") {
             div(class="flex flex-wrap items-center gap-1") {
-                span(class="min-w-0 flex-1 text-[15px] font-semibold leading-snug") { (title) }
+                span(class="card-title min-w-0 flex-1 text-[15px] font-semibold leading-snug") { (title) }
                 (pill)
             }
             p(class="flex flex-wrap items-center gap-1/2 text-sm text-muted") {

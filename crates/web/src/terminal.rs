@@ -1122,7 +1122,7 @@ pub fn TerminalPane() -> View {
                 }
                 button(
                     r#type="button",
-                    class="btn btn-icon btn-small",
+                    class="btn btn-icon terminal-new",
                     aria-label=tr("New terminal"),
                     title=tr("New terminal"),
                     on:click=move |_| spawn_local(async move {
