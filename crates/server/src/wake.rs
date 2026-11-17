@@ -7,10 +7,9 @@
 //! conversation with them, with their rights (so it may write to them there, and reads only what they may read), as
 //! Polybius tells it something for it alone (see `told`). It is how Polybius works: no setting turns it off, and no
 //! count holds it back. Nothing of it shows in that conversation: the notice is no message, and the work is not shown
-//! there (`jobs::Job::unseen`); the agent's status says it is at work, never where. The agent may answer nothing: an
-//! answer that is only the word quiet, or none, posts nothing, and Polybius says nothing of the work unless it changed
-//! something (where the changes went). What it writes there with its tools, or answers otherwise, is posted as its own
-//! words, as usual. A session of its at work there takes it into its turn; other work under way there goes first (the
+//! there (`jobs::Job::unseen`); the agent's status says it is at work, never where. The agent may answer nothing, and
+//! Polybius says nothing of the work unless it changed something (where the changes went). What it writes there with
+//! its tools is posted as its own words, as usual; nothing else it writes is (see `speaking`). A session of its at work there takes it into its turn; other work under way there goes first (the
 //! notice waits for it, ten minutes at most); otherwise it runs as a scheduled look does (one run, going on from that
 //! conversation's session), and what they ask of the agent there meanwhile goes first: the run gives way (stopped, as
 //! from the settings), so their message never waits on it, and the session goes on with it.
@@ -81,8 +80,8 @@ fn words(person: &User, back: &Back, joined: bool) -> String {
     format!(
         "{said} Polybius tells you so here, in your direct conversation with {name}, for you alone: they see nothing of \
          it. If you meant to do something for them when they came back (pass a message on, ask them something: see your \
-         memory), do it now, here. Your final answer is posted here, for them, unless it is only the word quiet: when \
-         there is nothing for them, answer only quiet.",
+         memory), do it now, here, with your tools: nothing you write outside a tool call reaches them. When there is \
+         nothing for them, send nothing, and answer only quiet.",
         name = person.display_name,
     )
 }

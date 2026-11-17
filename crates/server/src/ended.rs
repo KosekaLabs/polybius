@@ -1,5 +1,6 @@
-//! How a piece of the agent's work ends in its place: the agent's own answer, posted as the agent's, then what Polybius
-//! itself has to say, posted as a notice of Polybius's own (see `chat::post_notice`): that the work was stopped, failed,
+//! How a piece of the agent's work ends in its place: the agent's own answer, posted as the agent's (only when it has no
+//! tools to speak through: one that has them sends what it says itself, and its final text reaches no one, see
+//! `speaking`), then what Polybius itself has to say, posted as a notice of Polybius's own (see `chat::post_notice`): that the work was stopped, failed,
 //! or was cut short by a restart or by the session's limit, and where its changes went. Polybius never speaks as the
 //! agent: what it says, it says in its own name, of the agent in the third person ("Claude's session reached its
 //! 3-hour limit…"), and the agents read it as Polybius's too.

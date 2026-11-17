@@ -11,8 +11,8 @@
 //! tells it something for it alone (see `told`): where the file was sent, with that person's rights, or in its direct
 //! conversation with them if they are no longer there. It is how Polybius works: no setting turns it off. A session of
 //! its at work there takes it into its turn; other work under way there goes first (the notice waits for it, ten
-//! minutes at most); otherwise it works on it as it does when someone comes back online (`wake`), and may answer only
-//! the word quiet, so nothing is posted. Its `downloads` tool looks up the same.
+//! minutes at most); otherwise it works on it as it does when someone comes back online (`wake`), and may send nothing
+//! (only what it sends with its tools is ever posted). Its `downloads` tool looks up the same.
 
 use polybius_protocol::{Attachment, Channel, Id, Message, User};
 
@@ -207,8 +207,8 @@ fn words(person: &User, file: &str, message: Id, here: bool, from: &str, at: i64
     };
     format!(
         "{said} {here}, for you alone: no one sees it. If it matters to what you are doing for them (they now have what \
-         you meant them to get, say), do what follows from it, here. Your final answer is posted here unless it is only \
-         the word quiet: when there is nothing to do, answer only quiet. {lookup}"
+         you meant them to get, say), do what follows from it, here, with your tools: nothing you write outside a tool \
+         call reaches anyone. When there is nothing to do, send nothing, and answer only quiet. {lookup}"
     )
 }
 

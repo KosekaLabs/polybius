@@ -370,7 +370,7 @@ async fn deliver(
         let session = crate::jobs::session(&state.db, at).await.ok_or("the place's session is not kept")?;
         let (prompt, seen, seen_at) =
             read_in(state, me, asker, channel, message, again, at, Some(&session), handle.notices).await?;
-        resident::send(at, &prompt).await.map_err(|refused| match refused {
+        send_noted(at, &prompt, true).await.map_err(|refused| match refused {
             Refused::Ending => "it is ending".to_owned(),
             refused => refused.to_string(),
         })?;
@@ -491,7 +491,7 @@ async fn start(
     }
     // (The session works for one person: a message from anyone else starts another session.)
     let author = super::author_for(asker, me, false);
-    let Setup { copies, identity, permissions, desk, tools, system, view, gpu, .. } =
+    let Setup { copies, identity, permissions, desk, tools, system, view, gpu, speaks, .. } =
         set_up_with(state, agent, me, channel, asker, author, job, copies, true).await?;
     // Its inbox is its own, outside the agent's folder, and given to it read only.
     crate::inbox::empty_place(&state.layout, at)?;
@@ -547,12 +547,13 @@ async fn start(
         marked: Default::default(),
         desk,
         tools,
+        speaks,
         handle: handle.clone(),
     };
     tokio::spawn(task.follow(happenings, noted, finished));
     // Its first message (written in time, or not at all); then it begins, or cannot (a session that cannot be
     // resumed, say).
-    let began = match resident::send(at, &prompt).await {
+    let began = match send_noted(at, &prompt, resuming).await {
         Ok(()) => tokio::time::timeout(BEGINNING, resident::began(at)).await.unwrap_or(false),
         Err(_) => false,
     };
@@ -565,6 +566,18 @@ async fn start(
     crate::jobs::keep(&state.db, at, &id, seen, seen_at).await;
     super::view::noticed(state).await;
     Ok(Sent::In)
+}
+
+/// Sends an input into the place's session, after Polybius's note if its last turn ended with text outside a tool call
+/// (see `speaking`): only into a session that goes on (`goes_on`; a new one has no such turn behind it, and the note is
+/// dropped). If it cannot be sent, the note waits for the next input.
+async fn send_noted(at: Place, input: &str, goes_on: bool) -> Result<(), Refused> {
+    let noted = crate::speaking::take(at) && goes_on;
+    let sent = resident::send(at, &crate::speaking::with_note(noted, input)).await;
+    if sent.is_err() && noted {
+        crate::speaking::keep(at);
+    }
+    sent
 }
 
 /// Waits until a place's session task has finished (its last changes in), if it has one.
@@ -670,7 +683,12 @@ async fn tell(at: Place, text: &str, ask: Ask) -> bool {
         shared.pending += 1;
         shared.asks.push_back(ask.clone());
     }
-    let sent = resident::tell(at, text).await;
+    // (After Polybius's note, if the last turn ended with text outside a tool call.)
+    let noted = crate::speaking::take(at);
+    let sent = resident::tell(at, &crate::speaking::with_note(noted, text)).await;
+    if sent.is_err() && noted {
+        crate::speaking::keep(at);
+    }
     if let (Err(problem), Some(handle)) = (&sent, &handle) {
         tracing::warn!("The agent's session in channel {} could not be told something of Polybius's: {problem}", at.0);
         let mut shared = handle.shared();
@@ -754,6 +772,8 @@ struct Task {
     desk: Option<crate::approvals::Desk>,
     /// Its workspace tools, open while it lives.
     tools: Option<crate::agent_tools::Tools>,
+    /// It speaks only through its tools: its final text is never posted (see `speaking`).
+    speaks: bool,
     handle: Arc<Handle>,
 }
 
@@ -956,9 +976,11 @@ impl Task {
         shared.slot.is_none() && !shared.idle()
     }
 
-    /// A turn's end: the changes come in, and its answer is posted where the first message it took asked (where it is,
-    /// for a turn it began by itself), unless the agent sent it there itself, through its draft; then Polybius says what
-    /// went wrong, if anything, and where its changes went (see `ended`).
+    /// A turn's end: the changes come in, then Polybius says what went wrong, if anything, and where its changes went
+    /// (see `ended`), where the first message it took asked (where it is, for a turn it began by itself). The agent
+    /// speaks through its tools: its final text is posted to no one, and if it wrote some, its next input says so (see
+    /// `speaking`); nothing is sent for it now. (Without its tools, its final text is its answer, posted there unless it
+    /// sent it itself.)
     async fn answered(&mut self, job: Option<&Job>, text: String, is_error: bool, stopped: bool) {
         let (pending, background, answered) = {
             let mut shared = self.handle.shared();
@@ -986,6 +1008,11 @@ impl Task {
             let said = if text.is_empty() { "unknown".to_owned() } else { text };
             let problem = format!("Claude Code answered with an error: {said}");
             (String::new(), Some(crate::ended::failed(&self.me.display_name, &problem, !changes.is_empty())))
+        } else if self.speaks {
+            if !stopped {
+                crate::speaking::turn_ended(self.at, &text);
+            }
+            (String::new(), None)
         } else {
             (text, None)
         };
@@ -1216,6 +1243,86 @@ mod tests {
              who asked where you stand and what is left, and start nothing long."
         );
         assert_eq!(REACHED_NOTE, "Your session has reached its limit: finish now and say where you stopped.");
+    }
+
+    /// The task of a session of `agent` for `asker` in `at`, with no copies, as `start` makes it.
+    fn task_for(state: &AppState, agent: &User, asker: &User, channel: &Channel, at: Place, speaks: bool) -> Task {
+        let (notes, _) = mpsc::unbounded_channel();
+        let (_, done) = watch::channel(false);
+        let shared = Shared { slot: None, pending: 0, running: true, background: false, asks: VecDeque::new(), taken: 0 };
+        let handle =
+            Arc::new(Handle { agent: agent.id, state: state.clone(), notes, notices: true, shared: Mutex::new(shared), done });
+        Task {
+            state: state.clone(),
+            me: agent.clone(),
+            asker: asker.clone(),
+            channel: channel.clone(),
+            at,
+            copies: Vec::new(),
+            own: std::env::temp_dir().join(format!("polybius-no-copies-{}", std::process::id())),
+            kept: false,
+            restarting: false,
+            marked: Default::default(),
+            desk: None,
+            tools: None,
+            speaks,
+            handle,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_turns_free_text_is_posted_to_no_one_and_starts_nothing() {
+        use crate::resident::tests::{QUICK, data, fake_claude, folder, next};
+        let (state, root, users) = crate::agent_tools::tests::workspace("session-free-text").await;
+        let (ada, agent) = (&users[0], &users[3]);
+        let (direct, _) = crate::chat::direct_between(&state, agent.id, ada.id).await.unwrap();
+        let place = (direct.id, None);
+        let posted = async || crate::chat::messages_after(&state.db, direct.id, None, 0, 50).await.unwrap();
+        // A live session there, its turn just ended with words written outside a tool call.
+        let (sender, mut events) = mpsc::unbounded_channel();
+        resident::spawn_with(place, ada.id, fake_claude("free-text"), data(), sender, QUICK).unwrap();
+        resident::send(place, "hello").await.unwrap();
+        while !matches!(next(&mut events).await, Happening::Result { .. }) {}
+        let mut task = task_for(&state, agent, ada, &direct, place, true);
+        task.answered(None, "Done: here is the logo.".into(), false, false).await;
+        // Posted to no one, and nobody is told it did not answer.
+        assert!(posted().await.is_empty());
+        // Nothing is sent into the session for it: no turn begins.
+        let quiet_for = tokio::time::Instant::now() + Duration::from_millis(400);
+        while let Ok(Some((_, happening))) = tokio::time::timeout_at(quiet_for, events.recv()).await {
+            assert!(!matches!(happening, Happening::Turn | Happening::Taken), "{happening:?}");
+        }
+        assert!(!resident::at_work(place));
+        // The next input carries the note, and only that one.
+        assert!(crate::speaking::take(place));
+        crate::speaking::keep(place);
+        if resident::is_live(place) {
+            send_noted(place, "Ada wrote to you.", true).await.unwrap();
+            assert!(!crate::speaking::take(place), "told once");
+        }
+        resident::close(place).await;
+        let _ = std::fs::remove_dir_all(folder("free-text"));
+        // An input that cannot go in (no session any more) leaves the note for the next one.
+        crate::speaking::turn_ended(place, "Again words.");
+        assert!(send_noted(place, "Bo wrote to you.", true).await.is_err());
+        assert!(crate::speaking::take(place));
+        // A turn that ends quiet, or with nothing, leaves no note; one that failed is said by Polybius, and leaves none.
+        task.answered(None, "quiet".into(), false, false).await;
+        task.answered(None, String::new(), false, false).await;
+        assert!(!crate::speaking::take(place));
+        task.answered(None, "it broke".into(), true, false).await;
+        assert!(!crate::speaking::take(place));
+        let said = posted().await;
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].by_polybius && said[0].body.contains("could not do it just now"), "{said:?}");
+        // Without its tools, its final text is its answer, posted as its own.
+        let mut without = task_for(&state, agent, ada, &direct, place, false);
+        without.answered(None, "Here it is.".into(), false, false).await;
+        let last = posted().await.pop().unwrap();
+        assert_eq!((last.author_id, last.by_polybius, last.body.as_str()), (agent.id, false, "Here it is."));
+        assert!(!crate::speaking::take(place));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

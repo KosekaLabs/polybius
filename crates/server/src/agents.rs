@@ -671,8 +671,8 @@ pub(crate) async fn look_in(state: &AppState, channel_id: Id, minutes: i64) -> R
         "No one has written: this is your scheduled look at #{name}, {every}, set up by the workspace's heads, for \
          {admin}. Do what the workspace's {instructions} says to do on these looks for this channel: follow what \
          is under way and act on what is due. If nothing needs a person, send nothing and answer only the word quiet; \
-         otherwise say briefly, here, what they should know or decide (what is for someone in particular may go to \
-         them directly, with your workspace tools).",
+         otherwise send here, with your workspace tools, a short message saying what they should know or decide (what \
+         is for someone in particular may go to them directly).",
         admin = admin.display_name,
         instructions = crate::work::INSTRUCTIONS
     );
@@ -688,7 +688,7 @@ pub(crate) async fn look_in(state: &AppState, channel_id: Id, minutes: i64) -> R
     let quiet = quiet(&done.answer);
     // (A look a restart cut short does not run again: the next one comes on time, so it is said only when it left
     // changes. A quiet look says nothing, and only where its changes went is said, as when the agent sent what it had
-    // to say itself.)
+    // to say itself, through its tools: its final text has nothing to post then, see `speaking`.)
     let answer = if quiet || done.resumes { String::new() } else { done.answer };
     let notice = match (done.resumes, done.notice) {
         (true, _) if done.changes.is_empty() => None,
@@ -701,7 +701,8 @@ pub(crate) async fn look_in(state: &AppState, channel_id: Id, minutes: i64) -> R
 }
 
 /// Whether the agent's answer says nothing: empty, or only the word quiet (on its scheduled looks, or when told someone
-/// came back, it answers so when nothing needs a person, and nothing is posted).
+/// came back, it answers so when nothing needs a person, and nothing is posted; nor is a turn that ends so text written
+/// outside a tool call, see `speaking`).
 pub(crate) fn quiet(answer: &str) -> bool {
     let words = answer.trim().trim_matches(|c: char| !c.is_alphanumeric());
     words.is_empty() || words.eq_ignore_ascii_case("quiet")
