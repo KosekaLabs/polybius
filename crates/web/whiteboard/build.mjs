@@ -23,9 +23,10 @@ const out = join(here, "..", "public", "whiteboard")
 const pkg = join(here, "node_modules", "@excalidraw", "excalidraw", "dist", "prod")
 const skipCjk = process.env.WHITEBOARD_WITH_CJK !== "1"
 
-// Only the English strings are kept (Excalidraw falls back to them for any language); the other 55 locales
-// would otherwise all be inlined, since an IIFE cannot load chunks lazily.
-const KEPT_LOCALES = /^\.\/locales\/(en|percentages)-[A-Z0-9]+\.js$/
+// Only the strings of the interface's languages are kept, English and French (Excalidraw falls back to English for
+// any other); the other 54 locales would otherwise all be inlined, since an IIFE cannot load chunks lazily. A language
+// added to the web client (`crates/web/src/i18n.rs`) is added here and in `src/index.jsx`'s `LANGUAGES`.
+const KEPT_LOCALES = /^\.\/locales\/(en|fr-FR|percentages)-[A-Z0-9]+\.js$/
 
 const selfHosting = {
 	name: "polybius-self-hosting",

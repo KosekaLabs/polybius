@@ -44,6 +44,13 @@ const MENU = (
 
 const boards = new Map()
 
+// The interface's language, as the web client set it before any board mounts (`window.polybiusLanguage`), named as
+// Excalidraw names it; English for any other (its strings are the only others built in, see build.mjs).
+const LANGUAGES = {fr: "fr-FR"}
+function languageCode() {
+	return LANGUAGES[window.polybiusLanguage] || "en"
+}
+
 // What a board may hold: no embedded page (an "iframe" element renders its own HTML, an "embeddable" one a web page),
 // and no image whose data is a link to elsewhere rather than the image itself, so opening a board never loads or runs
 // anything from another host.
@@ -128,7 +135,7 @@ class Board {
 				onChange={this.handleChange}
 				theme={this.dark ? "dark" : "light"}
 				UIOptions={UI_OPTIONS}
-				langCode="en"
+				langCode={languageCode()}
 				autoFocus={false}
 				handleKeyboardGlobally={false}
 				aiEnabled={false}
