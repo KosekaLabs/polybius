@@ -219,6 +219,13 @@ pub async fn workspace_for_layout(accounts: &Db, layout: &Layout) -> ApiResult<O
     if let Some(found) = all.iter().find(|w| w.folder == folder) {
         return Ok(Some(found.clone()));
     }
+    // (The legacy data folder is always the installation's first workspace, the one adopted: back in it after it moved,
+    // by `polybius layout undo` or a restore, its folder is noted as none again, or the server could not start.)
+    if folder.is_empty() {
+        let Some(first) = all.iter().find(|w| w.id_base == 0) else { return Ok(None) };
+        accounts.conn().await.execute("UPDATE workspaces SET folder = '' WHERE id = ?1", [first.id]).await?;
+        return Ok(Some(WorkspaceRow { folder, ..first.clone() }));
+    }
     // (The first workspace, adopted in the legacy layout, then moved to the new one: its folder is noted now.)
     if let Some(first) = all.iter().find(|w| w.folder.is_empty()) {
         if !folder.is_empty() {
@@ -1035,6 +1042,36 @@ mod tests {
         assert_eq!(count(&state.accounts, "SELECT COUNT(*) FROM workspaces").await, 1);
         assert_eq!(count(&state.accounts, "SELECT COUNT(*) FROM workspace_members").await, 4);
         drop(state);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[tokio::test]
+    async fn the_legacy_folder_finds_the_first_workspace_after_a_move_undone() {
+        let folder = std::env::temp_dir().join(format!("polybius-undone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let accounts = Db::open_with(&folder.join(FILE).to_string_lossy(), ACCOUNT_MIGRATIONS).await.unwrap();
+        accounts
+            .conn()
+            .await
+            .execute_batch(
+                "INSERT INTO workspaces (id, slug, name, folder, id_base, created_at) VALUES (1, 'atlas', 'Atlas', '', 0, 1);
+                 INSERT INTO workspaces (id, slug, name, folder, id_base, created_at)
+                 VALUES (2, 'second', 'Second', 'second', 1099511627776, 2);",
+            )
+            .await
+            .unwrap();
+        let legacy = Layout::legacy(folder.join("polybius-data"));
+        let moved = Layout::v2(folder.join(".polybius"), folder.join("polybius"), "atlas", "claude", None);
+        // Moved: its folder is noted.
+        assert_eq!(workspace_for_layout(&accounts, &moved).await.unwrap().map(|w| (w.id, w.folder)), Some((1, "atlas".into())));
+        // Put back (`polybius layout undo`): the legacy folder is still the first workspace, and noted so again.
+        let back = workspace_for_layout(&accounts, &legacy).await.unwrap().unwrap();
+        assert_eq!((back.id, back.folder.as_str()), (1, ""));
+        assert_eq!(workspaces(&accounts).await.unwrap()[0].folder, "");
+        // And moved again.
+        assert_eq!(workspace_for_layout(&accounts, &moved).await.unwrap().map(|w| w.id), Some(1));
+        drop(accounts);
         let _ = std::fs::remove_dir_all(&folder);
     }
 
