@@ -778,7 +778,11 @@ fn instructions(
          anyone else, re-attributing them or rewriting history is the workspace's heads' decision: if someone asks you \
          for it, say so. Polybius checks every commit it brings in: one attributed to anyone else waits on a branch of \
          its own, on a card, until a head approves or denies it (so when a head asks you for such commits, make them, and \
-         say they wait for that card). It only ever adds to a channel's history, never rewrites it. As your commits come \
+         say they wait for that card). When the work carries someone else's idea or request (not the asker's own), \
+         credit them with a trailer line `Author: @username` (their handle) beside `Asked-by`: Polybius makes them the \
+         commit's author as it comes in, by their own name, address and key, so you never write anyone's address; asked \
+         by a head it comes in at once, else it waits for a head's card. It only ever adds to a channel's history, never \
+         rewrites it. As your commits come \
          in, Polybius signs them (committed by whom they are for), which gives each a new id with the same files, author \
          and message: the ids in the channel are those, so cite the channel's, and your copy follows them. "
     );
@@ -1703,7 +1707,11 @@ async fn set_up_with(
     let remembered = memory.as_ref().map(|_| {
         let core = view.config().join(crate::memory::session::FILE);
         let told = crate::memory::tools::told(&core.display().to_string());
-        if tools.is_some() { told } else { format!("Your memory is kept by Polybius: its core for this session is {}, read only.", core.display()) }
+        if tools.is_some() {
+            told
+        } else {
+            format!("Your memory is kept by Polybius: its core for this session is {}, read only.", core.display())
+        }
     });
     let mut system = instructions(
         agent,
@@ -3344,6 +3352,104 @@ pub(crate) mod tests {
         assert!(done.onto_main, "{}", done.said.english());
         assert_eq!(made_by(&state, &repo, "dev"), claude_signs);
         assert!(message_of(&repo, "dev").ends_with("Asked-by: Bo"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn an_author_line_credits_whom_it_names_at_once_when_a_head_asked() {
+        use axum::{
+            Json,
+            extract::{Path, State},
+        };
+        let (state, data) = landing_workspace("credit").await;
+        let added = "INSERT INTO users (username, display_name, password_hash, role, is_agent, created_at)
+                     VALUES ('cy', 'Cy', '!', 'member', 0, 0)";
+        state.db.conn().await.execute(added, ()).await.unwrap();
+        let (channel, repo, tree, base) = channel_with(&state, "credit", &[("a.rs", "fn a() {}\n")]).await;
+        for user in [2, 4] {
+            let joined = "INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, ?2, 0)";
+            state.db.conn().await.execute(joined, (channel.id, user)).await.unwrap();
+        }
+        let channel = crate::chat::channel_by_id(&state.db, channel.id).await.unwrap().unwrap();
+        let users = crate::auth::all_users(&state.db).await.unwrap();
+        let (ada, bo, claude, cy) = (users[0].clone(), users[1].clone(), users[2].clone(), users[3].clone());
+        let place = (channel.id, None);
+        let named = |u: &User| Identity::of(u, &state.public_origin);
+        let cy_at = named(&cy);
+        let cy_signs = format!("Cy|{a}|Cy|{a}|G", a = cy_at.address);
+        let as_ada = crate::signing::author_for(&state, &ada).await;
+        let as_bo = crate::signing::author_for(&state, &bo).await;
+
+        // Asked by Ada, a head, for Cy's idea: authored and committed by Cy, signed with Cy's key, the lines kept, and
+        // no card; the commit's notice is Cy's.
+        let message = "feat: c, Cy's idea\n\nAuthor: @cy\nAsked-by: Ada\nCo-Authored-By: Claude <noreply@example.com>";
+        let tip =
+            agent_commits(&tree, &repo, &agent_as(&state, as_ada.as_ref()).await, &base, &[(&[("c.md", "c\n")], message)]);
+        let before = state.git.refs(&repo).await.unwrap();
+        let done = landed_for(&state, &channel, &repo, &base, &base, &tip, Landing::Main, place, Some(&ada)).await;
+        assert!(done.onto_main && !done.held, "{}", done.said.english());
+        assert_eq!(made_by(&state, &repo, "dev"), cy_signs);
+        assert_eq!(message_of(&repo, "dev"), message);
+        assert!(newest_held_card(&state).await.is_none());
+        crate::announce::said_in_channel(&state, &claude, channel.id, &channel.name, &repo, &before).await;
+        let said = crate::chat::recent_messages(&state.db, channel.id, 1).await.unwrap();
+        assert_eq!(said[0].author_id, cy.id);
+        let push = said[0].push.clone().unwrap();
+        let commit = &push.refs[0].commits[0];
+        assert_eq!((commit.author_id, commit.committer_id), (Some(cy.id), Some(claude.id)));
+        let now = tip;
+
+        // Crediting whom it worked for, or itself: no card either, whoever asked.
+        let message = "docs: d\n\nAuthor: @bo\nAsked-by: Bo";
+        let tip = agent_commits(&tree, &repo, &agent_as(&state, as_bo.as_ref()).await, &now, &[(&[("d.md", "d\n")], message)]);
+        let done = landed_for(&state, &channel, &repo, &now, &now, &tip, Landing::Main, place, Some(&bo)).await;
+        assert!(done.onto_main && !done.held, "{}", done.said.english());
+        assert_eq!(made_by(&state, &repo, "dev"), format!("Bo|{a}|Bo|{a}|G", a = named(&bo).address));
+        let now = tip;
+        let message = "docs: e\n\nAuthor: @claude\nAsked-by: Bo";
+        let tip = agent_commits(&tree, &repo, &agent_as(&state, as_bo.as_ref()).await, &now, &[(&[("e.md", "e\n")], message)]);
+        let done = landed_for(&state, &channel, &repo, &now, &now, &tip, Landing::Main, place, Some(&bo)).await;
+        assert!(done.onto_main && !done.held, "{}", done.said.english());
+        assert_eq!(made_by(&state, &repo, "dev"), format!("Claude|{a}|Claude|{a}|G", a = named(&claude).address));
+        assert!(newest_held_card(&state).await.is_none());
+        let now = tip;
+
+        // Asked by Bo, a member, for Cy's idea: held for a head, the card naming Cy; approved, it comes in as Cy's.
+        let message = "feat: f, Cy's idea\n\nAuthor: @cy\nAsked-by: Bo";
+        let tip = agent_commits(&tree, &repo, &agent_as(&state, as_bo.as_ref()).await, &now, &[(&[("f.md", "f\n")], message)]);
+        let done = landed_for(&state, &channel, &repo, &now, &now, &tip, Landing::Main, place, Some(&bo)).await;
+        assert!(done.held && !done.onto_main, "{}", done.said.english());
+        // (Polybius's own words never mention anyone: the handle shows with a full-width ＠.)
+        assert!(done.said.english().contains("is attributed to Cy (\u{FF20}cy), so it is on"), "{}", done.said.english());
+        let id = newest_held_card(&state).await.unwrap();
+        let card = crate::chat::message_by_id(&state.db, id).await.unwrap().unwrap();
+        assert!(card.body.contains(&format!("- `{}` feat: f, Cy's idea, by Cy (\u{FF20}cy)", &tip[..7])), "{}", card.body);
+        let me = crate::auth::CurrentUser(ada.clone());
+        let decide = Json(polybius_protocol::Decide { allow: true });
+        let decided = crate::approvals::decide(State(state.clone()), me, Path(id), decide).await.unwrap().0;
+        assert_eq!(decided.state, "allowed");
+        assert_eq!(state.git.branch(&repo, "dev").await.unwrap(), became(&state, &channel, &tip).await);
+        assert_eq!(made_by(&state, &repo, "dev"), cy_signs);
+        let now = tip;
+
+        // A line naming no party (or several): held, the notice and the card saying so.
+        let lines = [
+            ("docs: g\n\nAuthor: @nobody\nAsked-by: Ada", "\u{FF20}nobody"),
+            ("docs: g\n\nAuthor: Cy <cy@example.com>\nAsked-by: Ada", "Author: Cy <cy@example.com>"),
+        ];
+        for (message, named) in lines {
+            let tip =
+                agent_commits(&tree, &repo, &agent_as(&state, as_ada.as_ref()).await, &now, &[(&[("g.md", "g\n")], message)]);
+            let done = landed_for(&state, &channel, &repo, &now, &now, &tip, Landing::Main, place, Some(&ada)).await;
+            assert!(done.held, "{}", done.said.english());
+            let line = format!("An `Author:` line names {named}: no party of the workspace goes by that.");
+            assert!(done.said.english().ends_with(&line), "{}", done.said.english());
+            assert!(done.notice.unwrap().english().ends_with(&line));
+            let card = crate::chat::message_by_id(&state.db, newest_held_card(&state).await.unwrap()).await.unwrap().unwrap();
+            assert!(card.body.contains(&line), "{}", card.body);
+            assert_eq!(state.git.branch(&repo, "dev").await.unwrap(), became(&state, &channel, &now).await);
+        }
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
