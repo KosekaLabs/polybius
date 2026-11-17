@@ -368,7 +368,8 @@ fn github_field(
     }
 }
 
-/// Whether one's drafts show live to the others in a conversation: on or off, saved at once.
+/// Whether the agents in a conversation read one's drafts before they are sent (other people never see them): on or
+/// off, saved at once.
 fn live_drafts_switch(store: Store) -> View {
     let choose = move |on: bool| {
         if store.live_drafts.get_untracked() == on {
@@ -386,11 +387,11 @@ fn live_drafts_switch(store: Store) -> View {
     view! {
         div(class="space-y-1/2") {
             div(class="flex flex-wrap items-center justify-between gap-1") {
-                span(class="label mb-0") { (tr("Show my drafts live")) }
-                (crate::ui::switch(move || store.live_drafts.get(), choose, tr("Show my drafts live")))
+                span(class="label mb-0") { (tr("Let agents read my drafts")) }
+                (crate::ui::switch(move || store.live_drafts.get(), choose, tr("Let agents read my drafts")))
             }
             p(class="hint") {
-                (tr("The others in a conversation see what you write as you write it, with the files you add and while you record. Off, they see only that you are typing."))
+                (tr("The agents in a conversation can read what you write before you send it, with the files you add, to get their answer ready. Other people never see it. Off, the agents see only that you are writing."))
             }
         }
     }

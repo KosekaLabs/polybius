@@ -911,13 +911,14 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
     // What the others are doing here, when their drafts do not show.
     let here = crate::parties::here(store, channel_id, thread_root);
 
-    // No picture, name or role: one knows who is writing. Only, while one writes where others would see it, that they do.
+    // No picture, name or role: one knows who is writing. Only, while one writes where an agent can read it before it is
+    // sent, that it can (other people never see it).
     let me = store.me_id();
     let watched = create_selector(move || {
-        let others = store
+        let agents = store
             .channel(channel_id)
-            .is_some_and(|c| c.members.iter().any(|m| *m != me && store.user(*m).is_some_and(|u| !u.is_agent)));
-        others && store.live_drafts.get() && store.drafts.with(|d| d.contains_key(&key))
+            .is_some_and(|c| c.members.iter().any(|m| *m != me && store.user(*m).is_some_and(|u| u.is_agent)));
+        agents && store.live_drafts.get() && store.drafts.with(|d| d.contains_key(&key))
     });
 
     view! {
@@ -930,7 +931,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                 div(class="draft-bubble px-1 pt-1") {
                     div(class="min-w-0") {
                         (if watched.get() {
-                            view! { p(class="text-xs text-faint", title=tr("The others here see your draft as you write it (Settings, Profile)")) { (tr("shown as you write")) } }
+                            view! { p(class="text-xs text-faint", title=tr("You can turn this off in Settings, Profile.")) { (tr("Agents here can read what you write before you send it.")) } }
                         } else {
                             view! {}
                         })
