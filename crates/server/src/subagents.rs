@@ -19,7 +19,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use polybius_protocol::{DEFAULT_SUBAGENTS, Id, MAX_SUBAGENTS, SubagentLimit, User};
+use polybius_protocol::{DEFAULT_SUBAGENTS, Id, SubagentLimit, User};
 use serde_json::{Value, json};
 
 use crate::{
@@ -47,7 +47,7 @@ fn key(agent: Id) -> String {
 /// How many subagents `agent` may run at once.
 pub async fn limit(state: &AppState, agent: Id) -> u32 {
     let kept = crate::db::setting(&state.db, &key(agent)).await.ok().flatten();
-    kept.and_then(|n| n.parse::<u32>().ok()).map_or(DEFAULT_SUBAGENTS, |n| n.min(MAX_SUBAGENTS))
+    kept.and_then(|n| n.parse::<u32>().ok()).unwrap_or(DEFAULT_SUBAGENTS)
 }
 
 /// Where a subagent stands: seen asked for, let in by the gate (or seen running without it), or running in the
