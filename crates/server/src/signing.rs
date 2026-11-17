@@ -19,7 +19,10 @@
 //! committed in the agent's own name, signed with its key, and says who asked).
 //!
 //! Polybius never signs or rewrites a history: there is no command, setting or right for it, and none must be added.
-//! Only the commits coming in from an agent's work are signed, once, as they come in.
+//! Only the commits coming in from an agent's work are signed, once, as they come in. The one other place a key of
+//! theirs signs is a channel's published copy (see `mirror`): another repository, made from the channel's, whose
+//! commits (each the twin of one of the channel's, without the notes) are signed once as they are made, with the key
+//! of whoever committed the one they copy, when it was signed; the channel's own history is never touched.
 
 use std::path::{Path, PathBuf};
 
@@ -94,12 +97,12 @@ pub async fn author_for(state: &AppState, user: &User) -> Option<Identity> {
 static KEYS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The system's `ssh-keygen`.
-fn program() -> PathBuf {
+pub(crate) fn program() -> PathBuf {
     std::env::var_os("POLYBIUS_SSH_KEYGEN").filter(|p| !p.is_empty()).map_or_else(|| PathBuf::from("ssh-keygen"), PathBuf::from)
 }
 
 /// `ssh-keygen` with a clean environment.
-fn keygen() -> tokio::process::Command {
+pub(crate) fn keygen() -> tokio::process::Command {
     let mut command = tokio::process::Command::new(program());
     command.env_clear();
     if let Some(path) = std::env::var_os("PATH") {
@@ -135,7 +138,7 @@ pub fn allowed_signers_file(layout: &Layout) -> PathBuf {
 }
 
 /// Makes a folder only the server's user may open (the keys' folders).
-fn private_folder(path: &Path) -> std::io::Result<()> {
+pub(crate) fn private_folder(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(path)?;
     #[cfg(unix)]
     {
@@ -153,7 +156,7 @@ fn keys_folder(layout: &Layout) -> std::io::Result<PathBuf> {
 }
 
 /// Sets a file's mode.
-fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+pub(crate) fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

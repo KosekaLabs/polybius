@@ -338,7 +338,7 @@ pub async fn edit_admin(
 
 /// Tells some people something of Polybius's own, each in their conversation with the workspace's agent (if it has
 /// one), as Polybius's notice.
-async fn tell_people(state: &AppState, people: &[Id], said: &Notice) {
+pub(crate) async fn tell_people(state: &AppState, people: &[Id], said: &Notice) {
     let Ok(users) = all_users(&state.db).await else { return };
     let Some(agent) = users.iter().find(|u| u.is_agent) else { return };
     for id in people {

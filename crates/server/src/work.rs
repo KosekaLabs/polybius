@@ -53,7 +53,7 @@ use crate::{
 
 pub(crate) mod authorship;
 mod session;
-mod signed;
+pub(crate) mod signed;
 pub(crate) mod unmerged;
 pub(crate) mod view;
 

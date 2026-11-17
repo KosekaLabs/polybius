@@ -53,6 +53,7 @@
 	"No suggestions": "Aucune suggestion",
 	"Notifications work on this device.": "Les notifications fonctionnent sur cet appareil.",
 	"On this device.": "Sur cet appareil.",
+	"Polybius did not publish {channel}'s code: {problem}": "Polybius n’a pas publié le code de {channel} : {problem}",
 	"Polybius keyboard (phones)": "Clavier Polybius (téléphones)",
 	"Sent a file": "A envoyé un fichier",
 	"Sent a picture": "A envoyé une image",

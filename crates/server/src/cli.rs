@@ -55,6 +55,16 @@ Commands:
   conduct reset                Gives them Polybius's default again (the text given before is forgotten).
   port [N]                     Shows the address and its port, or moves Polybius to port N.
   export CHANNEL FILE          Writes a channel's repository, its branches and tags, to a git bundle.
+  mirror                       Lists the channels whose code is published (to a public repository, without the
+                               team's notes), and where each stands. Each is set in its channel's settings.
+  mirror show CHANNEL          Says how a channel's code is published, and prints its deploy key's public half (to
+                               add to the repository, with write access), made first if it has none.
+  mirror dry-run CHANNEL       Says exactly what publishing now would push (the commits, the files at the tip) and
+                               what the scan before any push finds. Nothing leaves the server.
+  mirror publish CHANNEL [--confirm N]
+                               Publishes it now (refused while it is off, or if the scan finds anything). The first
+                               publication to a repository needs --confirm with the number of commits it pushes, as
+                               the dry run says.
   keys                         Lists everyone's public signing keys: Polybius signs the commits it brings in from
                                an agent's work, each person's with their own key, the agent's own with its key.
   keys show USERNAME           Prints one person's or agent's public signing key (to add to GitHub as a signing
@@ -452,6 +462,24 @@ async fn execute(state: &AppState, words: &[String], serving: bool) -> std::resu
         }
         ("memory", []) => memory_summary(state).await,
         ("memory", ["import", rest @ ..]) => memory_import(state, rest, serving).await,
+        ("mirror", [] | ["list"]) => crate::mirror::listing(state).await,
+        ("mirror", ["show", channel]) => {
+            let (id, _) = channel_for(state, None, channel).await?;
+            crate::mirror::shown(state, id).await
+        }
+        ("mirror", ["dry-run", channel]) => {
+            let (id, _) = channel_for(state, None, channel).await?;
+            crate::mirror::dry_run_words(state, id).await
+        }
+        ("mirror", ["publish", channel]) => {
+            let (id, _) = channel_for(state, None, channel).await?;
+            crate::mirror::publish_words(state, id, None).await
+        }
+        ("mirror", ["publish", channel, "--confirm", count] | ["publish", "--confirm", count, channel]) => {
+            let count = count.parse::<u64>().map_err(|_| format!("{count} is not a number of commits."))?;
+            let (id, _) = channel_for(state, None, channel).await?;
+            crate::mirror::publish_words(state, id, Some(count)).await
+        }
         ("keys", []) => crate::signing::listing(state).await,
         ("keys", ["show", username]) => crate::signing::shown(state, username).await,
         ("channels", []) => {
