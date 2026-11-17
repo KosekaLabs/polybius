@@ -1634,8 +1634,16 @@ async fn set_up_with(
         }
         false => Vec::new(),
     };
-    let system = format!("{system}\n\n{}", crate::jobs::CONTINUING);
+    let system = system_prompt(state, system).await;
     Ok(Setup { copies, identity, place, permissions, desk, tools, system, view, gpu })
+}
+
+/// The system prompt the agent is given, after its harness's own: the agents' conduct first, as the admins set it (see
+/// `conduct`), then what Polybius tells it of the workspace and of this piece of work (`told`), then how its sessions go
+/// on. (Read as a session starts: a change to the conduct applies from the next one.)
+async fn system_prompt(state: &AppState, told: String) -> String {
+    let told = format!("{told}\n\n{}", crate::jobs::CONTINUING);
+    crate::conduct::first(crate::conduct::text(&state.db).await.as_deref(), &told)
 }
 
 /// The agent works on what `message` asks in `channel` (a channel or a direct conversation), carrying on the session of
@@ -3473,6 +3481,52 @@ pub(crate) mod tests {
         assert!(without.contains("you see that conversation as a transcript"), "{without}");
         assert!(!without.contains("reach you as notices"), "{without}");
         assert!(crate::jobs::CONTINUING.contains("comes as a notice"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn the_agents_conduct_comes_first_and_the_rest_follows() {
+        let (state, data) = landing_workspace("conduct").await;
+        let asker = crate::auth::user_by_id(&state.db, 1).await.unwrap().unwrap();
+        let me = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
+        let agent = Agent {
+            backend: Backend::ClaudeCode { bin: "claude".into(), model: None, effort: None },
+            username: "claude".into(),
+            name: "Claude".into(),
+        };
+        let own = Identity::of(&me, "https://host.example");
+        let shown = plain_view(&state.layout, &[], &[], true);
+        let tools = crate::agent_tools::told(&asker, Some("`to` @ada"));
+        let told = instructions(
+            &agent,
+            "a direct conversation with you",
+            &asker,
+            &own,
+            None,
+            &[],
+            &shown,
+            "",
+            "bypass",
+            None,
+            Some(tools),
+        );
+        // The default, first, under its heading; then what Polybius tells it, its tools included; then how it goes on.
+        let system = system_prompt(&state, told.clone()).await;
+        assert!(system.starts_with("# Agents' conduct\n\n"), "{system}");
+        let conduct = system.find(crate::conduct::DEFAULT.lines().next().unwrap()).unwrap();
+        let rest = system.find("You are Claude, the agent of this team's workspace").unwrap();
+        let tools = system.find("Your workspace tools (`mcp__polybius-workspace__…`)").unwrap();
+        assert!(conduct < rest && rest < tools, "{system}");
+        assert!(system.ends_with(crate::jobs::CONTINUING), "{system}");
+        // The admins' own, in its place; none at all when it is off.
+        let mine = polybius_protocol::EditConduct { mode: None, text: Some("Sing your answers.".into()) };
+        crate::conduct::set(&state.db, &mine).await.unwrap();
+        let system = system_prompt(&state, told.clone()).await;
+        assert!(system.contains("Sing your answers.") && !system.contains("# How you work here"), "{system}");
+        let off = polybius_protocol::EditConduct { mode: Some(polybius_protocol::ConductMode::Off), text: None };
+        crate::conduct::set(&state.db, &off).await.unwrap();
+        assert_eq!(system_prompt(&state, told.clone()).await, format!("{told}\n\n{}", crate::jobs::CONTINUING));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

@@ -17,6 +17,7 @@ mod channel_data;
 mod chat;
 mod cli;
 mod comments;
+mod conduct;
 mod conflicts;
 mod contributions;
 mod db;
@@ -293,6 +294,7 @@ fn api() -> Router<AppState> {
         .route("/pulls/{id}/reviews", post(pulls::review))
         .route("/backups", get(backups::view).put(backups::edit).post(backups::backup_now))
         .route("/builds", get(builds::view).put(builds::edit).post(builds::clean_now))
+        .route("/conduct", get(conduct::view).put(conduct::edit).delete(conduct::reset_to_default))
         .route("/address", get(address::view).put(address::edit))
         .route("/updates", get(updates::view).put(updates::edit).post(updates::update_now))
         .route("/updates/check", post(updates::check_now))

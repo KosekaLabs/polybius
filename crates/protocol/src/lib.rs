@@ -2248,6 +2248,41 @@ pub const BUILD_LIMITS_GB: [u32; 5] = [5, 10, 20, 50, 100];
 pub const DEFAULT_BUILD_LIMIT_GB: u32 = 20;
 pub const MAX_BUILD_LIMIT_GB: u32 = 10_000;
 
+/// Which conduct text the agents are given, first of their instructions: Polybius's own default, the one the admins
+/// wrote, or none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConductMode {
+    #[default]
+    Default,
+    Edited,
+    Off,
+}
+
+/// What `GET /api/conduct` answers (the admins only): the agents' conduct, for every workspace of this installation,
+/// which comes first in each agent's instructions, before the workspace's own: which text is given (`mode`), the
+/// admins' own text (the default's, until they write one), and Polybius's default. It applies from each agent's next
+/// session.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentConduct {
+    pub mode: ConductMode,
+    pub text: String,
+    pub default: String,
+}
+
+/// What `PUT /api/conduct` takes (the admins only): which text is given, and the admins' own text, each if given.
+/// (`DELETE /api/conduct` resets it to the default, forgetting the admins' text.)
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EditConduct {
+    #[serde(default)]
+    pub mode: Option<ConductMode>,
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
+/// The longest conduct text, in characters.
+pub const MAX_CONDUCT: usize = 32_000;
+
 /// A commit of Polybius's source, as the Updates section shows it: its id, its message's first line, its author and
 /// when it was made (empty, or none, when they are not known yet).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
