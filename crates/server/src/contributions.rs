@@ -89,6 +89,15 @@ impl Whom {
         Self { addresses, names, agent: user.is_agent }
     }
 
+    /// The same party, known by `address` too (the one they chose for their commits, see `signing`).
+    pub fn with_address(mut self, address: &str) -> Self {
+        let address = address.trim().to_lowercase();
+        if !address.is_empty() && !self.addresses.contains(&address) {
+            self.addresses.push(address);
+        }
+        self
+    }
+
     /// Whether `commit` counts for them: an agent's when it committed or wrote it, a person's when they wrote it or
     /// asked for it.
     pub fn counts(&self, commit: &Commit) -> bool {
@@ -117,10 +126,18 @@ impl Authors {
         Self(map)
     }
 
-    /// The workspace's parties, as they are now.
+    /// The workspace's parties, as they are now, each known by the address they chose for their commits too (see
+    /// `signing`).
     pub async fn load(state: &AppState) -> Self {
         match crate::auth::all_users(&state.db).await {
-            Ok(users) => Self::of(&users, &state.public_origin),
+            Ok(users) => {
+                let mut authors = Self::of(&users, &state.public_origin);
+                for user in users.iter().filter(|u| !u.is_agent) {
+                    let chosen = crate::signing::choices(state, user).await.identity.address.to_lowercase();
+                    authors.0.entry(chosen).and_modify(|id| *id = id.filter(|id| *id == user.id)).or_insert(Some(user.id));
+                }
+                authors
+            }
             Err(e) => {
                 tracing::warn!("Could not read the parties, to tell who wrote the commits: {e}");
                 Self::default()

@@ -51,6 +51,10 @@ Commands:
                                limit, goes in whole pieces (--dry-run: only says what would go).
   port [N]                     Shows the address and its port, or moves Polybius to port N.
   export CHANNEL FILE          Writes a channel's repository, its branches and tags, to a git bundle.
+  keys                         Lists everyone's public signing keys: Polybius signs the commits it brings in from
+                               an agent's work, each person's with their own key, the agent's own with its key.
+  keys show USERNAME           Prints one person's or agent's public signing key (to add to GitHub as a signing
+                               key), made first if they sign and have none yet.
   monitor allow USERNAME       Lets a member, or an agent, watch the server's resources in the web app (an admin
                                always may).
   monitor deny USERNAME        Takes that back.
@@ -359,6 +363,8 @@ async fn execute(state: &AppState, words: &[String], serving: bool) -> std::resu
             let now = if on { "is a head of the workspace now" } else { "is no longer a head of the workspace" };
             Ok(format!("{} (@{}) {now}.", person.display_name, person.username))
         }
+        ("keys", []) => crate::signing::listing(state).await,
+        ("keys", ["show", username]) => crate::signing::shown(state, username).await,
         ("channels", []) => {
             let conn = state.db.conn().await;
             let mut rows = conn

@@ -3,9 +3,10 @@
 //! `sign`), but the agent could still commit as anyone (`--author`, a history rewritten in its copy). So as its work
 //! comes in, every commit that would be new to the channel's repository (on none of its branches yet, but those that
 //! hold commits for this very reason) is checked: its author must be the person who asked for that work, by either of
-//! their addresses (their username at the server's host, or GitHub's for them if they linked their account), or the
-//! agent itself, for what it did on its own initiative; and its committer must be the agent. A scheduled look, which no
-//! one asked for, may only author as the agent.
+//! their addresses (their username at the server's host, or GitHub's for them if they linked their account, or the one
+//! they chose for their commits, see `signing`), or the agent itself, for what it did on its own initiative; and its
+//! committer must be the agent, or that person when Polybius commits for them what it signs (see `signed`). A scheduled
+//! look, which no one asked for, may only author as the agent.
 //!
 //! Anything else does not land, wherever it was going: the commits go onto a branch of their own
 //! (`claude/authorship-…`), kept in the list of the agent's unmerged branches, said where the work was asked and in the
@@ -66,8 +67,20 @@ impl Person {
         Person { names, addresses }
     }
 
+    /// The same person, known by the name and address on their commits too (those they chose, see `signing`).
+    pub(crate) fn also(mut self, identity: &Identity) -> Self {
+        let (name, address) = (bare(&identity.name).to_owned(), bare(&identity.address).to_ascii_lowercase());
+        if !self.names.contains(&name) {
+            self.names.push(name);
+        }
+        if !self.addresses.contains(&address) {
+            self.addresses.push(address);
+        }
+        self
+    }
+
     /// Whether `name` and `address` (as a commit gives them) are this person's.
-    fn is(&self, name: &str, address: &str) -> bool {
+    pub(crate) fn is(&self, name: &str, address: &str) -> bool {
         self.names.iter().any(|n| n == bare(name)) && self.addresses.iter().any(|a| a.eq_ignore_ascii_case(bare(address)))
     }
 }
@@ -120,11 +133,24 @@ fn known(refs: &Refs, held: &HashSet<String>) -> String {
         .collect()
 }
 
-/// The commits of `tip` that bringing it into the repository would add: those on none of its branches, but the
-/// branches holding commits for their authorship (`held`), newest first.
-async fn new_commits(state: &AppState, repo: &FsPath, tip: &str, held: &HashSet<String>) -> Result<Vec<Commit>, String> {
+/// What a revision list leaves out besides (`known`): the agent's commits of the channel `channel` that came in
+/// before, signed, as the copy still holds them as it made them (see `signed`).
+async fn came_in(state: &AppState, channel: Id) -> String {
+    super::signed::brought(state, channel).await.into_iter().map(|id| format!("^{id}\n")).collect()
+}
+
+/// The commits of `tip` that bringing it into the repository of `channel` would add: those on none of its branches,
+/// but the branches holding commits for their authorship (`held`), and that did not come in before, signed; newest
+/// first.
+async fn new_commits(
+    state: &AppState,
+    repo: &FsPath,
+    channel: Id,
+    tip: &str,
+    held: &HashSet<String>,
+) -> Result<Vec<Commit>, String> {
     let refs = state.git.refs(repo).await.map_err(|e| e.to_string())?;
-    let revs = format!("{tip}\n{}", known(&refs, held));
+    let revs = format!("{tip}\n{}{}", known(&refs, held), came_in(state, channel).await);
     let ran =
         state.git.run(repo, &["log", "--stdin", FORMAT], Some(revs.into_bytes()), MAX_LOG).await.map_err(|e| e.to_string())?;
     if !ran.ok {
@@ -137,14 +163,21 @@ async fn new_commits(state: &AppState, repo: &FsPath, tip: &str, held: &HashSet<
 }
 
 /// Which of the commits `ids` none of the repository's branches holds, but those holding commits for their authorship
-/// (`held`).
-async fn unknown(state: &AppState, repo: &FsPath, ids: &[String], held: &HashSet<String>) -> Result<Vec<String>, String> {
+/// (`held`), nor came in made again, signed, as what they became (see `signed`).
+async fn unknown(
+    state: &AppState,
+    repo: &FsPath,
+    channel: Id,
+    ids: &[String],
+    held: &HashSet<String>,
+) -> Result<Vec<String>, String> {
     let refs = state.git.refs(repo).await.map_err(|e| e.to_string())?;
     let mut revs: String = ids.iter().filter(|id| is_object_id(id)).map(|id| format!("{id}\n")).collect();
     if revs.is_empty() {
         return Ok(Vec::new());
     }
     revs.push_str(&known(&refs, held));
+    revs.push_str(&came_in(state, channel).await);
     let ran =
         state.git.run(repo, &["rev-list", "--stdin"], Some(revs.into_bytes()), MAX_LOG).await.map_err(|e| e.to_string())?;
     if !ran.ok || ran.truncated {
@@ -173,14 +206,25 @@ pub(super) struct Hold {
 /// attributed otherwise.
 pub(super) async fn check(state: &AppState, repo: &FsPath, copy: &Copy, me: &User, tip: &str) -> Result<Option<Hold>, String> {
     let held: HashSet<String> = unmerged::held(state, copy.channel.id).await.into_iter().map(|u| u.branch).collect();
-    let commits = new_commits(state, repo, tip, &held).await?;
+    let commits = new_commits(state, repo, copy.channel.id, tip, &held).await?;
     let agent = Person::of(me, &state.public_origin);
-    let asked_for = copy.asked_for.as_ref().map(|u| Person::of(u, &state.public_origin));
+    // Whom the work was for, and whether Polybius commits it for them (they sign, and let the agents commit for them).
+    let (asked_for, commits_for) = match copy.asked_for.as_ref() {
+        Some(user) => {
+            let chosen = crate::signing::choices(state, user).await;
+            (Some(Person::of(user, &state.public_origin).also(&chosen.identity)), chosen.sign && chosen.agents_commit)
+        }
+        None => (None, false),
+    };
     let mut hold = Hold::default();
     for commit in commits {
         let (name, address) = &commit.author;
-        let author_fits = agent.is(name, address) || asked_for.as_ref().is_some_and(|p| p.is(name, address));
-        let committer_fits = agent.is(&commit.committer.0, &commit.committer.1);
+        let is_asker = |name: &str, address: &str| asked_for.as_ref().is_some_and(|p| p.is(name, address));
+        let author_fits = agent.is(name, address) || is_asker(name, address);
+        // (Committed by the agent, or by whom it worked for, as Polybius commits what it signs for them.)
+        let (committer_name, committer_address) = (&commit.committer.0, &commit.committer.1);
+        let committer_fits =
+            agent.is(committer_name, committer_address) || (commits_for && is_asker(committer_name, committer_address));
         if author_fits && committer_fits {
             hold.others += 1;
             continue;
@@ -411,6 +455,7 @@ pub(super) async fn hold(
         onto_main: false,
         notice: Some(format!("**Not on {main}:** {a}'s {there}{then}: it is not on {main}.")),
         held: true,
+        tip: tip.to_owned(),
     };
     if again {
         return Ok(landed);
@@ -495,13 +540,16 @@ pub(crate) async fn approve(state: &AppState, held: &Held) -> Result<Approved, S
         main: main.clone(),
         base: held.base.clone(),
         writable: true,
-        author: author.as_ref().map(|a| Identity::of(a, &state.public_origin)),
+        author: match &author {
+            Some(user) => crate::signing::author_for(state, user).await,
+            None => None,
+        },
         asked_for: author,
         place: held.place,
     };
     let landed = if state.git.contains(&repo, &held.tip, &now).await == Some(true) {
         let already = format!("{}'s commits were on {main} already.", agent.display_name);
-        Ok(Landed { said: already, onto_main: true, notice: None, held: false })
+        Ok(Landed { said: already, onto_main: true, notice: None, held: false, tip: held.tip.clone() })
     } else {
         land_checked(state, &repo, &copy, &agent, &held.asked_by, &identity, &now, &held.tip, held.landing()).await
     };
@@ -538,7 +586,7 @@ async fn release(state: &AppState, repo: &FsPath, channel: Id) {
     let held = unmerged::held(state, channel).await;
     let names: HashSet<String> = held.iter().map(|u| u.branch.clone()).collect();
     for branch in held.iter().filter(|u| u.why == HELD && !carded.contains(&u.branch)) {
-        match unknown(state, repo, &branch.files, &names).await {
+        match unknown(state, repo, channel, &branch.files, &names).await {
             Ok(left) if left.is_empty() => unmerged::set_why(state, channel, &branch.branch, RELEASED).await,
             Ok(_) => {}
             Err(problem) => tracing::warn!("Could not tell whether {} may be let go: {problem}", branch.branch),

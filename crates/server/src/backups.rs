@@ -343,6 +343,11 @@ async fn copy_workspace(state: &AppState, folder: &FsPath, started: &mut Option<
             let last = last_folder.as_ref().map(|l| l.join(&part)).filter(|l| l.is_dir());
             copy_data(&from, &target_folder.join(&part), last.as_deref(), &mut copied, 0)?;
         }
+        // Polybius's other keys (the commits' signing keys), as they are: private, like the push key.
+        if layout.keys().is_dir() {
+            let last = last_folder.as_ref().map(|l| l.join("keys"));
+            copy_tree(&layout.keys(), &target_folder.join("keys"), last.as_deref().filter(|l| l.is_dir()), &mut copied)?;
+        }
         for (from, name) in [(layout.push_key(), "push.key"), (layout.environment(), "env")] {
             if let Ok(meta) = std::fs::metadata(&from)
                 && meta.is_file()
@@ -529,7 +534,7 @@ pub async fn backup_now(State(state): State<AppState>, CurrentUser(me): CurrentU
 /// What a restore replaces in the workspace: each by its name in a backup, and where it goes. Anything else in a backup
 /// is left out (an older backup's `fonts/`, from when a workspace could upload its own), and anything else in the
 /// workspace stays as it is.
-fn restored(layout: &Layout) -> [(&'static str, PathBuf); 10] {
+fn restored(layout: &Layout) -> [(&'static str, PathBuf); 11] {
     [
         ("polybius.db", layout.database()),
         ("polybius.db-wal", layout.database_log()),
@@ -540,6 +545,7 @@ fn restored(layout: &Layout) -> [(&'static str, PathBuf); 10] {
         ("avatars", layout.avatars()),
         ("folders", layout.folders()),
         ("push.key", layout.push_key()),
+        ("keys", layout.keys()),
         ("env", layout.environment()),
     ]
 }

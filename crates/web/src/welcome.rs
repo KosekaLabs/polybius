@@ -56,6 +56,11 @@ pub fn Welcome() -> View {
                         username: username.get_clone(),
                         display_name: display_name.get_clone(),
                         password: password.get_clone(),
+                        commit_name: String::new(),
+                        commit_email: String::new(),
+                        sign_commits: true,
+                        agents_commit: true,
+                        language: String::new(),
                     };
                     api::post::<User>("/api/users", &form).await
                 }

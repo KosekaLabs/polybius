@@ -275,11 +275,11 @@ pub async fn sign_out(State(state): State<AppState>, jar: CookieJar) -> ApiResul
 
 /// `POST /api/users`: creates an account with an invite, and signs it in. The first account is the workspace's head and
 /// an admin. An account joins no channel (heads and leads add people to channels), and gets a direct conversation with
-/// the agent.
+/// the agent. What it chose about its commits and its language is kept with it (see `signing`).
 pub async fn sign_up(
     State(state): State<AppState>,
     jar: CookieJar,
-    Json(form): Json<SignUp>,
+    Json(mut form): Json<SignUp>,
 ) -> ApiResult<(CookieJar, Json<User>)> {
     to_completion(async move {
         let username = clean_username(&form.username)?;
@@ -290,6 +290,9 @@ pub async fn sign_up(
         if !invite_valid(&state.db, &token_hash(form.invite.trim())).await? {
             return Err(ApiError::Forbidden("This invite is not valid: it was used, or it expired.".into()));
         }
+        crate::signing::check_sign_up(&form)?;
+        let language =
+            polybius_protocol::clean_language(&form.language).map_err(|problem| ApiError::BadRequest(problem.into()))?;
         let display_name = match form.display_name.trim() {
             "" => username.clone(),
             name if name.chars().count() > 64 || name.chars().any(char::is_control) => {
@@ -297,9 +300,14 @@ pub async fn sign_up(
             }
             name => name.to_owned(),
         };
-        let password_hash = hash_password(form.password).await?;
+        let password_hash = hash_password(std::mem::take(&mut form.password)).await?;
         let invite_hash = token_hash(form.invite.trim());
         let user = create_account(&state.db, &username, &display_name, &password_hash, &invite_hash).await?;
+        // What it chose besides: its language, and how its commits are made (its signing key made if it signs).
+        if !language.is_empty() {
+            crate::db::set_setting(&state.db, &crate::profile::language_key(user.id), Some(&language)).await?;
+        }
+        crate::signing::signed_up(&state, &user, &form).await;
         let cookie = open_session(&state.db, user.id, state.secure_cookies).await?;
         state.live.send_all(Event::UserJoined(user.clone()));
         crate::agents::open_direct_with(&state, user.id).await;
@@ -507,6 +515,66 @@ mod tests {
         assert!(matches!(taken, Err(ApiError::Conflict(_))));
         drop(db);
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_sign_up_keeps_how_its_commits_are_made_and_its_language() {
+        use axum::{Json, extract::State};
+        let data = std::env::temp_dir().join(format!("polybius-signup-commits-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let state = crate::open_workspace(crate::layout::Layout::legacy(&data)).await.unwrap();
+        let invite = create_invite(&state.db, None).await.unwrap();
+        // A client from before these were asked: the defaults (signed, the agents committing in one's name).
+        let older: SignUp = serde_json::from_value(serde_json::json!({
+            "invite": invite.token, "username": "ada", "display_name": "Ada", "password": "a long password",
+        }))
+        .unwrap();
+        assert!(older.sign_commits && older.agents_commit && older.commit_name.is_empty() && older.language.is_empty());
+        let (_, Json(ada)) = sign_up(State(state.clone()), CookieJar::new(), Json(older)).await.unwrap();
+        let settings = crate::signing::get(State(state.clone()), CurrentUser(ada.clone())).await.unwrap().0;
+        let derived = crate::repos::Identity::of(&ada, &state.public_origin);
+        assert_eq!((settings.name, settings.email), (derived.name, derived.address));
+        assert!(settings.sign && settings.agents_commit && settings.public_key.is_some());
+        assert!(crate::db::setting(&state.db, &crate::profile::language_key(ada.id)).await.unwrap().is_none());
+
+        // One who chose: their name and address on commits, unsigned, the agents in their own names, in French.
+        let invite = create_invite(&state.db, Some(ada.id)).await.unwrap();
+        let form = SignUp {
+            invite: invite.token,
+            username: "bo".into(),
+            display_name: "Bo".into(),
+            password: "another long password".into(),
+            commit_name: "Bo B.".into(),
+            commit_email: "bo@example.com".into(),
+            sign_commits: false,
+            agents_commit: false,
+            language: "fr".into(),
+        };
+        let (_, Json(bo)) = sign_up(State(state.clone()), CookieJar::new(), Json(form)).await.unwrap();
+        let settings = crate::signing::get(State(state.clone()), CurrentUser(bo.clone())).await.unwrap().0;
+        assert_eq!((settings.name.as_str(), settings.email.as_str()), ("Bo B.", "bo@example.com"));
+        assert!(!settings.sign && !settings.agents_commit && settings.public_key.is_none());
+        assert_eq!(crate::db::setting(&state.db, &crate::profile::language_key(bo.id)).await.unwrap().as_deref(), Some("fr"));
+        // Signing turned on later makes the key; a bad address is refused, at sign-up too.
+        let on = polybius_protocol::EditCommits { sign: Some(true), ..Default::default() };
+        let settings = crate::signing::edit(State(state.clone()), CurrentUser(bo.clone()), Json(on)).await.unwrap().0;
+        assert!(settings.sign && settings.public_key.is_some());
+        let bad = polybius_protocol::EditCommits { email: Some("nope".into()), ..Default::default() };
+        assert!(crate::signing::edit(State(state.clone()), CurrentUser(bo.clone()), Json(bad)).await.is_err());
+        let rotated = crate::signing::rotate(State(state.clone()), CurrentUser(bo.clone())).await.unwrap().0;
+        assert_ne!(rotated.public_key, settings.public_key);
+        assert_eq!(rotated.retired_keys.len(), 1);
+        let invite = create_invite(&state.db, Some(ada.id)).await.unwrap();
+        let refused: SignUp = serde_json::from_value(serde_json::json!({
+            "invite": invite.token, "username": "cy", "display_name": "Cy", "password": "a third long password",
+            "commit_email": "not an address",
+        }))
+        .unwrap();
+        assert!(matches!(sign_up(State(state.clone()), CookieJar::new(), Json(refused)).await, Err(ApiError::BadRequest(_))));
+        assert!(user_where(&state.db, "username = ?1", "cy").await.unwrap().is_none());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[tokio::test]

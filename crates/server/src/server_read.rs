@@ -370,7 +370,7 @@ impl Guarded {
     async fn of(state: &AppState) -> Self {
         let layout = &state.layout;
         let mut workspace = both(layout.root());
-        for file in [layout.environment(), layout.push_key(), layout.database()] {
+        for file in [layout.environment(), layout.push_key(), layout.keys(), layout.database()] {
             workspace.extend(both(&file));
         }
         let backups = crate::backups::folder(state).await.ok().flatten().map(|b| both(&b)).unwrap_or_default();

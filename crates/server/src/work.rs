@@ -50,6 +50,7 @@ use crate::{
 
 pub(crate) mod authorship;
 mod session;
+mod signed;
 pub(crate) mod unmerged;
 pub(crate) mod view;
 
@@ -706,10 +707,9 @@ fn instructions(
              commit on your own initiative, commit in your own name (`--author=\"{} <{}>\"`). ",
             author.name, own.name, own.address
         ),
-        None => format!(
-            "Your commits are your own: git is set so that they are authored by you ({} <{}>), as no person asked. ",
-            own.name, own.address
-        ),
+        None => {
+            format!("Your commits are your own: git is set so that they are authored by you ({} <{}>). ", own.name, own.address)
+        }
     };
     let authored = format!(
         "{authored}Never set another author or committer, and never change who a commit is by. Attributing commits to \
@@ -967,7 +967,10 @@ async fn prepare_in(
     // whom that work was, as its set-up noted it); if it cannot be, the copy is set aside as it is, and a new one made.
     let earlier = if sound && changed(state, &copy, &repo).await.unwrap_or(false) {
         let asker = asked_for_earlier(state, &copy.path).await;
-        copy.author = asker.as_ref().map(|asker| Identity::of(asker, &state.public_origin));
+        copy.author = match &asker {
+            Some(asker) => crate::signing::author_for(state, asker).await,
+            None => None,
+        };
         copy.asked_for = asker.clone();
         Some(asker)
     } else {
@@ -1479,9 +1482,13 @@ async fn set_up_with(
 ) -> Result<Setup, String> {
     ready_tools(&state.layout)?;
     let identity = Identity::of(me, &state.public_origin);
-    // What it commits in the copies it may change is by whoever asked (if anyone did), the agent the committer.
+    // What it commits in the copies it may change is by whoever asked (if anyone did), by the name and address they
+    // chose, the agent the committer; unless they would rather the agents commit in their own names (see `signing`).
     let asked_for = author.cloned();
-    let author = author.map(|author| Identity::of(author, &state.public_origin));
+    let author = match author {
+        Some(author) => crate::signing::author_for(state, author).await,
+        None => None,
+    };
     for copy in copies.iter_mut().filter(|c| c.writable) {
         copy.author = author.clone();
         copy.asked_for = asked_for.clone();
@@ -1898,7 +1905,12 @@ async fn changed(state: &AppState, copy: &Copy, repo: &FsPath) -> Result<bool, S
         return Ok(true);
     }
     let tip = copy_git(state, &copy.path, None, &["rev-parse", "HEAD"], &[]).await?;
-    if !is_object_id(&tip) || tip == copy.base {
+    if !is_object_id(&tip) {
+        return Ok(false);
+    }
+    // (Its commits as they came in, signed, if they did.)
+    let tip = signed::translate(state, copy.channel.id, &tip).await;
+    if tip == copy.base {
         return Ok(false);
     }
     let refs = state.git.refs(repo).await.map_err(|e| e.to_string())?;
@@ -1972,13 +1984,18 @@ async fn bring_in_as(
     if tip == base {
         return Ok(Brought { said: None, tip: Some(tip), branched: false });
     }
-    // Nothing new either when the main branch has it already (it came in earlier, from the same copy).
+    // Nothing new either when the main branch has it already (it came in earlier, from the same copy, perhaps signed:
+    // then the copy is brought level with it).
     let repo = state.git.path_of(channel.id);
+    let came_in = signed::translate(state, channel.id, &tip).await;
     let main_now = state.git.refs(&repo).await.ok().and_then(|refs| refs.get(&format!("refs/heads/{main}")).cloned());
-    if let Some((_, now)) = main_now
-        && state.git.contains(&repo, &tip, &now).await == Some(true)
-    {
-        return Ok(Brought { said: None, tip: Some(tip), branched: false });
+    let on_main = match &main_now {
+        Some((_, now)) => state.git.contains(&repo, &came_in, now).await == Some(true),
+        None => false,
+    };
+    if came_in == base || on_main {
+        signed::level(state, copy, &repo, &tip, &came_in).await;
+        return Ok(Brought { said: None, tip: Some(came_in), branched: false });
     }
     // The commits leave the container as a bundle (written there, a link in its place never followed), so the
     // repository never reads the copy's own files, which the agent controls.
@@ -2033,8 +2050,14 @@ async fn bring_in_as(
         if landed.onto_main {
             unmerged::sweep(state, Some(channel.id)).await;
         }
+        // The copy holds its commits as it made them: it is brought level with what they became, signed.
+        signed::level(state, copy, &repo, &tip, &landed.tip).await;
     }
-    result.map(|landed| Brought { said: Some(landed.said), tip: landed.onto_main.then_some(tip), branched: !landed.onto_main })
+    result.map(|landed| Brought {
+        said: Some(landed.said),
+        tip: landed.onto_main.then_some(landed.tip),
+        branched: !landed.onto_main,
+    })
 }
 
 /// Where the agent's commits went.
@@ -2047,6 +2070,8 @@ struct Landed {
     notice: Option<String>,
     /// They are held on a branch of their own for their authorship, until a head decides (see `authorship`).
     held: bool,
+    /// The agent's commit as it came in: signed (see `signed`), or as it was made (held, or nothing signed).
+    tip: String,
 }
 
 /// Moves the channel's refs to take the agent's commits (`tip`, fetched), as `landing` says, once their authorship is
@@ -2089,6 +2114,20 @@ async fn land_checked(
     landing: Landing,
 ) -> Result<Landed, String> {
     let (channel, main, base) = (&copy.channel, copy.main.as_str(), copy.base.as_str());
+    // The commits coming in are signed first (see `signed`): what lands, wherever, is what they became. A signature
+    // that cannot be made leaves them as they were made.
+    let signer = signed::signer(state, me, copy.asked_for.as_ref()).await;
+    let signed_tip = match &signer {
+        Some(signer) => signed::sign_new(state, repo, channel.id, signer, tip).await.unwrap_or_else(|problem| {
+            tracing::error!("The agent's commits in channel {} come in unsigned: {problem}", channel.id);
+            tip.to_owned()
+        }),
+        None => tip.to_owned(),
+    };
+    let tip = signed_tip.as_str();
+    // (Where the work started, as it came in too: the copy may hold commits of it as they were made.)
+    let base_now = signed::translate(state, channel.id, base).await;
+    let base = base_now.as_str();
     let range = format!("{now}..{tip}");
     let commits = state
         .git
@@ -2140,6 +2179,7 @@ async fn land_checked(
                 "**Not on {main}:** {a}'s {said} (asked by {asked_by}) {there}: it is not on {main}. {reminded}"
             )),
             held: false,
+            tip: tip.to_owned(),
         })
     };
     // Onto the main branch only what builds on where the work started; anything else (a rewritten history, another
@@ -2163,6 +2203,7 @@ async fn land_checked(
                 onto_main: true,
                 notice: None,
                 held: false,
+                tip: tip.to_owned(),
             })
         }
         Landing::Main => {
@@ -2192,6 +2233,14 @@ async fn land_checked(
             if !made.ok || !is_object_id(&commit) {
                 return Err(format!("git commit-tree failed: {}", made.stderr.trim()));
             }
+            // Signed as the commits it merges are: by whom the work was for, else by the agent.
+            let commit = match &signer {
+                Some(signer) => signed::sign_one(state, repo, signer, &commit).await.unwrap_or_else(|problem| {
+                    tracing::error!("The merge of the agent's work in channel {} comes in unsigned: {problem}", channel.id);
+                    commit.clone()
+                }),
+                None => commit,
+            };
             let full = format!("refs/heads/{main}");
             let moved = state
                 .git
@@ -2211,6 +2260,7 @@ async fn land_checked(
                 onto_main: true,
                 notice: None,
                 held: false,
+                tip: tip.to_owned(),
             })
         }
     }
@@ -2452,7 +2502,21 @@ pub(crate) mod tests {
             place: Some(place),
         };
         let identity = Identity::of(&me, &state.public_origin);
+        let now = &dev_as_it_is(state, channel, repo, now).await;
         land(state, repo, &copy, &me, "Ada", &identity, now, tip, landing).await.unwrap()
+    }
+
+    /// Where dev is in the channel's repository, which a test knows as `now` (the agent's commit, as it made it, if
+    /// dev is at what it became, signed).
+    async fn dev_as_it_is(state: &AppState, channel: &Channel, repo: &FsPath, now: &str) -> String {
+        let dev = state.git.branch(repo, "dev").await.unwrap();
+        assert_eq!(signed::translate(state, channel.id, now).await, dev);
+        dev
+    }
+
+    /// What the agent's commit `id` became as it came into `channel`, signed (itself if it was not made again).
+    async fn became(state: &AppState, channel: &Channel, id: &str) -> String {
+        signed::translate(state, channel.id, id).await
     }
 
     fn message_of(repo: &FsPath, commit: &str) -> String {
@@ -2478,7 +2542,8 @@ pub(crate) mod tests {
         let done = landed(&state, &channel, &repo, &base, &base, &tip, Landing::Main, place).await;
         assert!(done.onto_main && done.notice.is_none());
         assert_eq!(done.said, "Claude's 1 commit went onto dev in #forward.");
-        assert_eq!(state.git.branch(&repo, "dev").await.unwrap(), tip);
+        assert_eq!(state.git.branch(&repo, "dev").await.unwrap(), done.tip);
+        assert_eq!(became(&state, &channel, &tip).await, done.tip);
 
         // Dev moved elsewhere: a merge, named for what it brings.
         let (channel, repo, tree, base) = channel_with(&state, "clean", &start).await;
@@ -2495,7 +2560,7 @@ pub(crate) mod tests {
         assert_eq!(done.said, "dev in #clean moved while Claude worked, so its 1 commit came in with a merge.");
         let merge = state.git.branch(&repo, "dev").await.unwrap();
         assert_eq!(git_in(&repo, &["--git-dir", &repo.to_string_lossy(), "rev-parse", &format!("{merge}^1")]), now);
-        assert_eq!(git_in(&repo, &["--git-dir", &repo.to_string_lossy(), "rev-parse", &format!("{merge}^2")]), tip);
+        assert_eq!(git_in(&repo, &["--git-dir", &repo.to_string_lossy(), "rev-parse", &format!("{merge}^2")]), done.tip);
         let message = message_of(&repo, &merge);
         assert_eq!(message, "Merge \"fix(server): the answer is one\" into dev\n\nAsked-by: Ada");
         assert_eq!(file_at(&repo, "dev:b.md"), "b, better");
@@ -2569,7 +2634,7 @@ pub(crate) mod tests {
         let (clash, main) = &listed[0];
         assert_eq!(main, "dev");
         assert!(clash.branch.starts_with("claude/clashing-"), "{}", clash.branch);
-        assert_eq!(state.git.branch(&repo, &clash.branch).await.unwrap(), tip);
+        assert_eq!(state.git.branch(&repo, &clash.branch).await.unwrap(), done.tip);
         assert_eq!(
             (clash.why.as_str(), clash.files.clone(), clash.place),
             ("clashing", vec!["Log.md".into(), "a.rs".into()], Some(here))
@@ -2684,12 +2749,16 @@ pub(crate) mod tests {
             main: "dev".into(),
             base: base.into(),
             writable: true,
-            author: asked_for.map(|u| Identity::of(u, &state.public_origin)),
+            author: match asked_for {
+                Some(user) => crate::signing::author_for(state, user).await,
+                None => None,
+            },
             asked_for: asked_for.cloned(),
             place: Some(place),
         };
         let identity = Identity::of(&me, &state.public_origin);
         let asked_by = asked_for.map_or("Ada", |u| u.display_name.as_str());
+        let now = &dev_as_it_is(state, channel, repo, now).await;
         land(state, repo, &copy, &me, asked_by, &identity, now, tip, landing).await.unwrap()
     }
 
@@ -2741,7 +2810,7 @@ pub(crate) mod tests {
         let forged = agent_commits(&tree, &repo, &as_ada, &now, &[(&[("c.md", "c\n")], "feat: c, said to be Ada's")]);
         let done = landed_for(&state, &channel, &repo, &now, &now, &forged, Landing::Main, place, Some(&bo)).await;
         assert!(!done.onto_main && done.held);
-        assert_eq!(dev().await, now);
+        assert_eq!(dev().await, became(&state, &channel, &now).await);
         let held = unmerged::held(&state, channel.id).await;
         assert_eq!(held.len(), 1);
         let branch = held[0].branch.clone();
@@ -2796,7 +2865,7 @@ pub(crate) mod tests {
         assert_eq!((decided.state.as_str(), decided.decided_by.as_deref()), ("allowed", Some("Ada")));
         let went = "Claude's 1 commit went onto dev in #guard.";
         assert_eq!(decided.authorship.unwrap().outcome.as_deref(), Some(went));
-        assert_eq!(dev().await, forged);
+        assert_eq!(dev().await, became(&state, &channel, &forged).await);
         assert!(state.git.branch(&repo, &branch).await.is_err());
         assert!(card_of(id).await.body.ends_with(&format!("\n\nApproved by Ada. {went}")));
         // What was built on it is let go: the agent is told to merge it, as its other branches.
@@ -2820,7 +2889,7 @@ pub(crate) mod tests {
         let id = newest_held_card(&state).await.unwrap();
         let branch = unmerged::held(&state, channel.id).await[0].branch.clone();
         assert_eq!(decide_as(&ada, id, false).await.unwrap().0.state, "denied");
-        assert_eq!(dev().await, now);
+        assert_eq!(dev().await, became(&state, &channel, &now).await);
         assert_eq!(state.git.branch(&repo, &branch).await.unwrap(), forged);
         let held = unmerged::held(&state, channel.id).await;
         assert_eq!((held.len(), held[0].why.as_str()), (1, "authorship-denied"));
@@ -2849,7 +2918,7 @@ pub(crate) mod tests {
             done.said
         );
         assert_eq!(newest_held_card(&state).await, Some(id));
-        assert_eq!(dev().await, now);
+        assert_eq!(dev().await, became(&state, &channel, &now).await);
 
         // A scheduled look, which no one asked for, authors only as the agent: Bo's name on its commit is held.
         let looked = agent_commits(&tree, &repo, &as_bo, &now, &[(&[("f.md", "f\n")], "docs: f")]);
@@ -2857,14 +2926,176 @@ pub(crate) mod tests {
         assert!(done.held && done.notice.as_deref().is_some_and(|n| n.contains("(on its own)")), "{:?}", done.notice);
         let id = newest_held_card(&state).await.unwrap();
         assert!(card_of(id).await.body.contains("in #guard (on its own): approve to bring it in, or deny."));
-        assert_eq!(dev().await, now);
+        assert_eq!(dev().await, became(&state, &channel, &now).await);
 
         // The channel's history only grows: work that does not build on dev goes onto a branch of its own.
         let rewritten = agent_commits(&tree, &repo, &own, &base, &[(&[("a.rs", "fn a() { 9 }\n")], "fix: a, again")]);
         let done = landed_for(&state, &channel, &repo, &now, &now, &rewritten, Landing::Main, place, Some(&bo)).await;
         assert!(!done.onto_main && !done.held && done.said.contains("did not build on dev"), "{}", done.said);
-        assert_eq!(dev().await, now);
+        assert_eq!(dev().await, became(&state, &channel, &now).await);
         drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// Who made a commit in the repository, and its signature as git verifies it with Polybius's signers' list:
+    /// `author name|author address|committer name|committer address|G` (`G`: a good signature, `N`: none).
+    fn made_by(state: &AppState, repo: &FsPath, commit: &str) -> String {
+        let signers = format!("gpg.ssh.allowedSignersFile={}", crate::signing::allowed_signers_file(&state.layout).display());
+        let repo_text = repo.to_string_lossy();
+        git_in(repo, &["--git-dir", &repo_text, "-c", &signers, "log", "-1", "--format=%an|%ae|%cn|%ce|%G?", commit])
+    }
+
+    #[tokio::test]
+    async fn the_agents_commits_come_in_signed_by_whom_they_are_for_or_by_itself() {
+        let (state, data) = landing_workspace("signed").await;
+        let (channel, repo, tree, base) = channel_with(&state, "signed", &[("a.rs", "fn a() {}\n")]).await;
+        let joined = "INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, 2, 0)";
+        state.db.conn().await.execute(joined, [channel.id]).await.unwrap();
+        let channel = crate::chat::channel_by_id(&state.db, channel.id).await.unwrap().unwrap();
+        let (bo, claude) = (
+            crate::auth::user_by_id(&state.db, 2).await.unwrap().unwrap(),
+            crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap(),
+        );
+        let place = (channel.id, None);
+        let repo_text = repo.to_string_lossy().into_owned();
+        let rev = |what: &str| git_in(&repo, &["--git-dir", &repo_text, "rev-parse", what]);
+        let (bo_at, claude_at) = (Identity::of(&bo, &state.public_origin), Identity::of(&claude, &state.public_origin));
+        let bo_signs = format!("Bo|{a}|Bo|{a}|G", a = bo_at.address);
+        let claude_signs = format!("Claude|{a}|Claude|{a}|G", a = claude_at.address);
+
+        // For Bo, who signs and lets the agents commit for him (the default): authored and committed by him, signed with
+        // his key, with the same files, dates and message.
+        let for_bo = crate::signing::author_for(&state, &bo).await;
+        assert_eq!(for_bo.as_ref(), Some(&bo_at));
+        let message = "fix: a, for Bo\n\nAsked-by: Bo\nCo-Authored-By: Claude <noreply@example.com>";
+        let tip = agent_commits(
+            &tree,
+            &repo,
+            &agent_as(&state, for_bo.as_ref()).await,
+            &base,
+            &[(&[("a.rs", "fn a() { 1 }\n")], message)],
+        );
+        assert_eq!(made_by(&state, &repo, &tip), format!("Bo|{}|Claude|{}|N", bo_at.address, claude_at.address));
+        let done = landed_for(&state, &channel, &repo, &base, &base, &tip, Landing::Main, place, Some(&bo)).await;
+        assert!(done.onto_main && done.tip != tip, "{}", done.said);
+        assert_eq!(rev("dev"), done.tip);
+        assert_eq!(made_by(&state, &repo, "dev"), bo_signs);
+        assert_eq!(rev("dev^{tree}"), rev(&format!("{tip}^{{tree}}")));
+        assert_eq!(message_of(&repo, "dev"), message);
+        let dates = |c: &str| git_in(&repo, &["--git-dir", &repo_text, "log", "-1", "--format=%ad|%cd", c]);
+        assert_eq!(dates("dev"), dates(&tip));
+        let signers = format!("gpg.ssh.allowedSignersFile={}", crate::signing::allowed_signers_file(&state.layout).display());
+        git_in(&repo, &["--git-dir", &repo_text, "-c", &signers, "verify-commit", "dev"]);
+
+        // Its own, on top of the commit as it made it (its copy not brought level yet): committed and signed by the
+        // agent, onto what the first became, which comes in only once.
+        let own = agent_commits(&tree, &repo, &agent_as(&state, None).await, &tip, &[(&[("b.md", "b\n")], "docs: b")]);
+        let done = landed_for(&state, &channel, &repo, &tip, &tip, &own, Landing::Main, place, Some(&bo)).await;
+        assert!(done.onto_main && done.said == "Claude's 1 commit went onto dev in #signed.", "{}", done.said);
+        assert_eq!(made_by(&state, &repo, "dev"), claude_signs);
+        assert_eq!(rev("dev^"), became(&state, &channel, &tip).await);
+        assert_eq!(git_in(&repo, &["--git-dir", &repo_text, "rev-list", "--count", &format!("{base}..dev")]), "2");
+
+        // Dev moved meanwhile: the merge is Bo's too, signed.
+        git_in(&tree, &["fetch", "--quiet", &repo_text, "dev"]);
+        git_in(&tree, &["checkout", "--quiet", "-B", "dev", "FETCH_HEAD"]);
+        let dev_now = dev_moves(&tree, &repo, &[("c.md", "c\n")], "docs: c");
+        let before =
+            agent_commits(&tree, &repo, &agent_as(&state, for_bo.as_ref()).await, &own, &[(&[("d.md", "d\n")], "feat: d")]);
+        let copy = Copy {
+            channel: channel.clone(),
+            repo: repo.clone(),
+            path: repo.clone(),
+            name: view::name(&channel),
+            main: "dev".into(),
+            base: own.clone(),
+            writable: true,
+            author: for_bo.clone(),
+            asked_for: Some(bo.clone()),
+            place: Some(place),
+        };
+        let identity = Identity::of(&claude, &state.public_origin);
+        let done = land(&state, &repo, &copy, &claude, "Bo", &identity, &dev_now, &before, Landing::Main).await.unwrap();
+        assert!(done.onto_main && done.said.contains("came in with a merge"), "{}", done.said);
+        assert_eq!(made_by(&state, &repo, "dev"), bo_signs);
+        assert_eq!(made_by(&state, &repo, "dev^2"), bo_signs);
+        assert_eq!(rev("dev^2"), done.tip);
+
+        // Bo turns signing off: his commits come in as the agent made them (by him, committed by the agent), nothing
+        // signed or made again, the trailers kept.
+        let off = polybius_protocol::EditCommits { sign: Some(false), ..Default::default() };
+        crate::signing::tests::keep_for_tests(&state, &bo, &off).await;
+        git_in(&tree, &["fetch", "--quiet", &repo_text, "dev"]);
+        let dev_now = rev("dev");
+        let unsigned =
+            agent_commits(&tree, &repo, &agent_as(&state, for_bo.as_ref()).await, &dev_now, &[(&[("e.md", "e\n")], message)]);
+        let done = landed_for(&state, &channel, &repo, &dev_now, &dev_now, &unsigned, Landing::Main, place, Some(&bo)).await;
+        assert!(done.onto_main && done.tip == unsigned, "{}", done.said);
+        assert_eq!(made_by(&state, &repo, "dev"), format!("Bo|{}|Claude|{}|N", bo_at.address, claude_at.address));
+        assert_eq!(message_of(&repo, "dev"), message);
+        // The guard holds what claims Bo committed it now that Polybius does not commit for him.
+        let as_bo_committing = bo_at.env();
+        let claimed = agent_commits(&tree, &repo, &as_bo_committing, &unsigned, &[(&[("f.md", "f\n")], "feat: f")]);
+        let done = landed_for(&state, &channel, &repo, &unsigned, &unsigned, &claimed, Landing::Main, place, Some(&bo)).await;
+        assert!(done.held, "{}", done.said);
+
+        // Bo would rather the agents commit in their own names: its work for him is its own then, signed with its key,
+        // and says who asked.
+        let own_names = polybius_protocol::EditCommits { sign: Some(true), agents_commit: Some(false), ..Default::default() };
+        crate::signing::tests::keep_for_tests(&state, &bo, &own_names).await;
+        assert!(crate::signing::author_for(&state, &bo).await.is_none());
+        let theirs = agent_commits(
+            &tree,
+            &repo,
+            &agent_as(&state, None).await,
+            &unsigned,
+            &[(&[("g.md", "g\n")], "docs: g\n\nAsked-by: Bo")],
+        );
+        let done = landed_for(&state, &channel, &repo, &unsigned, &unsigned, &theirs, Landing::Main, place, Some(&bo)).await;
+        assert!(done.onto_main, "{}", done.said);
+        assert_eq!(made_by(&state, &repo, "dev"), claude_signs);
+        assert!(message_of(&repo, "dev").ends_with("Asked-by: Bo"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_copy_is_brought_level_with_its_commits_as_they_came_in() {
+        let data = std::env::temp_dir().join(format!("polybius-level-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let (repo, copy) = (data.join("repo.git"), data.join("copy"));
+        std::fs::create_dir_all(&copy).unwrap();
+        git_in(&data, &["init", "--quiet", "--bare", &repo.to_string_lossy()]);
+        git_in(&copy, &["init", "--quiet"]);
+        let base = commit(&copy, &[("a.rs", "a\n")], "start");
+        let made = commit(&copy, &[("a.rs", "b\n")], "the agent's");
+        // In the repository, what it became (the same files, another commit), with dev moved on past it by a merge.
+        git_in(&copy, &["push", "--quiet", &repo.to_string_lossy(), &format!("{base}:refs/heads/dev")]);
+        let tree = git_in(&copy, &["rev-parse", &format!("{made}^{{tree}}")]);
+        let repo_text = repo.to_string_lossy().into_owned();
+        git_in(&copy, &["push", "--quiet", &repo_text, &format!("{made}:refs/heads/scratch")]);
+        let became = git_with(
+            &data,
+            &["--git-dir", &repo_text, "commit-tree", &tree, "-p", &base, "-m", "the agent's"],
+            &Identity { name: "Bo".into(), address: "bo@example.com".into() }.env(),
+        );
+        let merge = git_in(&data, &["--git-dir", &repo_text, "commit-tree", &tree, "-p", &base, "-p", &became, "-m", "merge"]);
+        git_in(&data, &["--git-dir", &repo_text, "update-ref", "refs/heads/dev", &merge]);
+        git_in(&data, &["--git-dir", &repo_text, "update-ref", "-d", "refs/heads/scratch"]);
+        // Brought level: its branch is at what it became, nothing to commit.
+        let branch = git_in(&copy, &["symbolic-ref", "--short", "HEAD"]);
+        for step in signed::level_steps(&repo, &branch, &made, &became) {
+            git_in(&copy, &step.iter().map(String::as_str).collect::<Vec<_>>());
+        }
+        assert_eq!(git_in(&copy, &["rev-parse", "HEAD"]), became);
+        assert_eq!(git_in(&copy, &["status", "--porcelain"]), "");
+        // Once it went on (its branch elsewhere), it stays where it is.
+        let later = commit(&copy, &[("c.md", "c\n")], "more");
+        let [fetch, update] = signed::level_steps(&repo, &branch, &made, &became);
+        git_in(&copy, &fetch.iter().map(String::as_str).collect::<Vec<_>>());
+        let refused = std::process::Command::new("git").current_dir(&copy).args(&update).output().unwrap();
+        assert!(!refused.status.success());
+        assert_eq!(git_in(&copy, &["rev-parse", "HEAD"]), later);
         let _ = std::fs::remove_dir_all(&data);
     }
 

@@ -224,6 +224,18 @@ impl Layout {
         }
     }
 
+    /// The folder of Polybius's own keys besides the push key (kept in the backups, never shown to an agent).
+    pub fn keys(&self) -> PathBuf {
+        match self {
+            Self::Legacy { data } => data.join("keys"),
+        }
+    }
+
+    /// The keys that sign the commits Polybius brings in, one per person and per agent (see `signing`).
+    pub fn signing_keys(&self) -> PathBuf {
+        self.keys().join("signing")
+    }
+
     /// The server's environment file, which its service reads (kept in the backups).
     pub fn environment(&self) -> PathBuf {
         match self {
@@ -530,6 +542,8 @@ mod tests {
             (layout.instructions(), at("AGENTS.md")),
             (layout.instructions_history(), at("instructions-history")),
             (layout.push_key(), at("push.key")),
+            (layout.keys(), at("keys")),
+            (layout.signing_keys(), at("keys/signing")),
             (layout.environment(), at("env")),
             (layout.command_socket(), at("polybius.sock")),
             (layout.update_record(), at("update.json")),
