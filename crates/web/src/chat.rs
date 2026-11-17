@@ -437,6 +437,14 @@ fn message_view(
     let edited_tip =
         create_selector(move || current.with(|m| m.as_ref().map(crate::message_history::edited_tip).unwrap_or_default()));
     let replies = create_selector(move || current.with(|m| m.as_ref().map_or(0, |m| m.reply_count)));
+    // Who is writing in its thread (an agent answering it, mostly): the thread shows under it at once, with what is
+    // being written, before its first reply as after.
+    let thread_writers = create_selector(move || {
+        if in_thread {
+            return Vec::new();
+        }
+        store.shared_drafts.with(|all| crate::drafts::writers_in(all, channel_id, Some(id), store.me_id()))
+    });
     let name = create_selector(move || store.user(author).map_or_else(|| tr("Someone").to_owned(), |u| u.display_name));
     let mine = author == store.me.with_untracked(|me| me.as_ref().map_or(0, |u| u.id));
     // A push is said by a card, and is not edited.
@@ -791,6 +799,11 @@ fn message_view(
                     } else {
                         view! {}
                     })
+                    Keyed(
+                        list=thread_writers,
+                        view=move |writer| crate::drafts::thread_preview(store, channel_id, id, writer),
+                        key=|writer| *writer,
+                    )
                 }
             }
             // (Who read it sits on its corner, out of its blocks' flow: `.receipts`.)

@@ -24,7 +24,7 @@ use crate::{
     keep::{self, Winner},
     parties::role_tag_in,
     store::{Draft, DraftFile, DraftKey, Store},
-    ui::avatar,
+    ui::{avatar, icon},
 };
 
 /// The shortest time between two updates of one draft.
@@ -404,6 +404,45 @@ fn bubble(store: Store, channel_id: Id, thread_root: Option<Id>, user_id: Id) ->
                     (crate::attachments::chips_view(&shown.with(|(_, left)| left.clone())))
                 }
             }
+        }
+    }
+}
+
+/// Someone's draft in the thread of the message `root`, under that message in the conversation: their picture and
+/// name, "Writing…" (or "Recording…"), the start of what they write, faded; pressed, it opens the thread. It shows from
+/// the draft's first word, so an answer starting a thread is seen, and its thread opened, before it is sent.
+pub fn thread_preview(store: Store, channel_id: Id, root: Id, user_id: Id) -> View {
+    let current = create_selector(move || {
+        store.shared_drafts.with(|all| {
+            all.iter()
+                .find(|d| d.user_id == user_id && d.channel_id == channel_id && d.thread_root == Some(root))
+                .map(|d| (readable(&d.body, &d.attachments), d.recording))
+        })
+    });
+    let name = create_selector(move || store.user(user_id).map_or_else(|| tr("Someone").to_owned(), |u| u.display_name));
+    let picture = avatar(store, user_id, "h-5 w-5 text-[8px]");
+    let label = move || crate::i18n::trf("Open the thread {name} is writing in", &[("name", &name.get_clone())]);
+    view! {
+        button(
+            r#type="button",
+            class="thread-preview spawn -ml-1 self-start",
+            aria-label=label,
+            on:click=move |_| store.open_thread(root),
+        ) {
+            span(class="flex items-center gap-1/2 text-xs") {
+                (icon("chat-round-line", "h-4 w-4 shrink-0 text-[var(--accent-strong)]"))
+                (picture)
+                span(class="font-semibold text-text") { (name.get_clone()) }
+                (if current.with(|c| c.as_ref().is_some_and(|c| c.1)) {
+                    view! { span(class="text-faint") { (tr("Recording…")) } }
+                } else {
+                    view! { span(class="text-faint") { (tr("Writing…")) } }
+                })
+            }
+            (match current.with(|c| c.as_ref().map(|c| c.0.clone()).filter(|t| !t.is_empty())) {
+                Some(text) => view! { span(class="thread-preview-text") { (text) } },
+                None => view! {},
+            })
         }
     }
 }
