@@ -1492,5 +1492,8 @@
 	"The agents get no conduct text.": "Les agents ne reçoivent aucun texte de conduite.",
 	"Polybius's default conduct": "La conduite par défaut de Polybius",
 	"The agents' conduct": "La conduite des agents",
-	"It applies from each agent's next session.": "Elle s’applique à partir de la prochaine session de chaque agent."
+	"It applies from each agent's next session.": "Elle s’applique à partir de la prochaine session de chaque agent.",
+	"Harness": "Harnais",
+	"coming": "bientôt",
+	"What it works through on the server. OpenCode, for models through an API and local ones, is coming.": "Ce par quoi il travaille sur le serveur. OpenCode, pour les modèles par une API et les modèles locaux, arrive bientôt."
 }

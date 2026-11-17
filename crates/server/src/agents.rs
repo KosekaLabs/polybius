@@ -15,17 +15,17 @@
 //!   needs one.
 //!
 //! `POLYBIUS_AGENT_MODEL` picks the model (required for `openai`), `POLYBIUS_AGENT_EFFORT` the effort (Claude only), and
-//! `POLYBIUS_AGENT_USERNAME` and `POLYBIUS_AGENT_NAME` the agent's handle and name (`claude`, `Claude`). An admin
-//! chooses the model and the effort in the settings too (over the environment's), and what the agent may do on its own
-//! as it works (its permission mode). Without
+//! `POLYBIUS_AGENT_USERNAME` and `POLYBIUS_AGENT_NAME` the agent's handle and name (`claude`, `Claude`). The heads
+//! choose in the settings, for each agent, the harness it works through, the model and the effort (over the
+//! environment's), and what it may do on its own as it works (its permission mode): see `harness::setting`. Without
 //! `POLYBIUS_AGENT` (and without an `ANTHROPIC_API_KEY`, which then means `anthropic`), there is no agent.
 
 use std::process::Stdio;
 
 use axum::{Json, extract::State};
 use polybius_protocol::{
-    AgentCode, AgentSetup, AgentSignIn, Channel, ChannelKind, Choice, EditAgent, Event, Id, LineAnchor, Message, NewMessage,
-    User, words::words,
+    AgentCode, AgentSetup, AgentSignIn, Channel, ChannelKind, Choice, EditAgent, Event, HarnessChoice, Id, LineAnchor, Message,
+    NewMessage, User, words::words,
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -36,6 +36,7 @@ use crate::{
     db::now,
     ended::Ending,
     error::{ApiError, ApiResult},
+    harness::Kind,
 };
 
 /// The Claude models an admin chooses from, newest first in each line, and how each is shown.
@@ -136,15 +137,14 @@ fn configured_from(var: impl Fn(&str) -> Option<String>) -> Option<Agent> {
 /// environment's.
 pub const NAME_SETTING: &str = "agent_name";
 
-/// The agent as configured, with the name, the model and the effort an admin chose in the settings (`agent_name`,
-/// `agent_model`, `agent_effort`) in place of the environment's.
+/// The agent as configured, with the name an admin chose in the settings (`agent_name`), and the model and the effort
+/// the heads chose for it (its harness's setting, see `harness::setting`), in place of the environment's.
 pub async fn configured_in(db: &crate::db::Db) -> Option<Agent> {
     let mut agent = configured()?;
     if let Some(name) = crate::db::setting(db, NAME_SETTING).await.ok().flatten().filter(|n| !n.is_empty()) {
         agent.name = name;
     }
-    let model = crate::db::setting(db, "agent_model").await.ok().flatten().filter(|m| !m.is_empty());
-    let effort = crate::db::setting(db, "agent_effort").await.ok().flatten().filter(|e| !e.is_empty());
+    let crate::harness::setting::Choice { model, effort, .. } = crate::harness::setting::of_agent(db, &agent.username).await;
     match &mut agent.backend {
         Backend::ClaudeCode { model: m, effort: e, .. } => {
             if model.is_some() {
@@ -256,9 +256,11 @@ async fn join_space(state: &AppState) -> bool {
     }
 }
 
-/// The agent's permission mode, as an admin chose it in the settings (`agent_permissions`), or the default.
+/// The agent's permission mode, as the heads chose it in the settings (its harness's setting, see `harness::setting`),
+/// or the default.
 pub async fn permissions_in(db: &crate::db::Db) -> &'static str {
-    let chosen = crate::db::setting(db, "agent_permissions").await.ok().flatten().unwrap_or_default();
+    let username = configured().map_or_else(|| USERNAME.to_owned(), |agent| agent.username);
+    let chosen = crate::harness::setting::of_agent(db, &username).await.permissions.unwrap_or_default();
     PERMISSIONS.iter().map(|(id, _)| *id).find(|id| *id == chosen).unwrap_or(DEFAULT_PERMISSIONS)
 }
 
@@ -289,6 +291,13 @@ pub async fn setup(state: &AppState) -> ApiResult<Option<AgentSetup>> {
     let problem = crate::work::unable(state, &agent).await;
     // (Only Claude Code works in the workspace, so only it has permissions.)
     let works_with_tools = matches!(agent.backend, Backend::ClaudeCode { .. });
+    // (The harnesses are for an agent that works in the workspace: OpenCode is listed, as coming.)
+    let harness = crate::harness::setting::of_agent(&state.db, &agent.username).await.kind();
+    let harnesses = Kind::ALL
+        .into_iter()
+        .filter(|_| works_with_tools)
+        .map(|kind| HarnessChoice { id: kind.id().to_owned(), label: kind.name().to_owned(), ready: kind.ready() })
+        .collect();
     let (signed_in, can_sign_in) = match &agent.backend {
         Backend::ClaudeCode { bin, .. } => {
             let signed = crate::work::signed_in(bin, &state.layout).await;
@@ -300,6 +309,8 @@ pub async fn setup(state: &AppState) -> ApiResult<Option<AgentSetup>> {
         name: agent.name.clone(),
         username: agent.username.clone(),
         backend: kind_name(&agent.backend).to_owned(),
+        harness: harness.id().to_owned(),
+        harnesses,
         model,
         effort,
         models: if claude { choices(&MODELS) } else { Vec::new() },
@@ -360,9 +371,10 @@ pub async fn sign_out(State(state): State<AppState>, CurrentUser(me): CurrentUse
     setup(&state).await?.map(Json).ok_or_else(|| ApiError::NotFound("There is no agent in this workspace.".into()))
 }
 
-/// Sets the agent's model, effort and permission mode, each if given (empty: back to the default). A Claude backend
-/// takes a Claude model (one of `MODELS`, or another by its full name) and one of `EFFORTS`; another backend, any model
-/// it names. Only Claude Code, which works in the workspace, takes a permission mode (one of `PERMISSIONS`).
+/// Sets the agent's model, effort and permission mode, each if given (empty: back to the default), in its harness's
+/// setting (see `harness::setting`). A Claude backend takes a Claude model (one of `MODELS`, or another by its full
+/// name) and one of `EFFORTS`; another backend, any model it names. Only Claude Code, which works in the workspace,
+/// takes a permission mode (one of `PERMISSIONS`).
 pub async fn choose(state: &AppState, model: Option<&str>, effort: Option<&str>, permissions: Option<&str>) -> ApiResult<()> {
     let agent = configured().ok_or_else(|| ApiError::NotFound("There is no agent (POLYBIUS_AGENT is not set).".into()))?;
     let claude = !matches!(agent.backend, Backend::OpenAi { .. });
@@ -372,24 +384,62 @@ pub async fn choose(state: &AppState, model: Option<&str>, effort: Option<&str>,
         if !model.is_empty() && !(sane && fits) {
             return Err(ApiError::BadRequest(format!("{model} is not a model the agent can use.")));
         }
-        crate::db::set_setting(&state.db, "agent_model", Some(model)).await?;
     }
-    if let Some(effort) = effort.map(str::trim) {
-        if !effort.is_empty() && !(claude && EFFORTS.iter().any(|(id, _)| *id == effort)) {
-            return Err(ApiError::BadRequest("The effort is low, medium, high, xhigh (extra) or max.".into()));
+    if let Some(effort) = effort.map(str::trim)
+        && !effort.is_empty()
+        && !(claude && EFFORTS.iter().any(|(id, _)| *id == effort))
+    {
+        return Err(ApiError::BadRequest("The effort is low, medium, high, xhigh (extra) or max.".into()));
+    }
+    let mode = match permissions.map(str::trim) {
+        Some(permissions) => {
+            let mode = if permissions.is_empty() { Some("") } else { permission_mode(permissions) };
+            let Some(mode) = mode.filter(|_| matches!(agent.backend, Backend::ClaudeCode { .. })) else {
+                return Err(ApiError::BadRequest(
+                    "The permission mode is plan, accept-edits, auto or bypass (and only Claude Code has one).".into(),
+                ));
+            };
+            Some(mode)
         }
-        crate::db::set_setting(&state.db, "agent_effort", Some(effort)).await?;
+        None => None,
+    };
+    if model.is_none() && effort.is_none() && mode.is_none() {
+        return Ok(());
     }
-    if let Some(permissions) = permissions.map(str::trim) {
-        let mode = if permissions.is_empty() { Some("") } else { permission_mode(permissions) };
-        let Some(mode) = mode.filter(|_| matches!(agent.backend, Backend::ClaudeCode { .. })) else {
-            return Err(ApiError::BadRequest(
-                "The permission mode is plan, accept-edits, auto or bypass (and only Claude Code has one).".into(),
-            ));
-        };
-        crate::db::set_setting(&state.db, "agent_permissions", Some(mode)).await?;
+    crate::harness::setting::change(&state.db, &agent.username, |choice| {
+        if let Some(model) = model {
+            choice.model = Some(model.trim().to_owned());
+        }
+        if let Some(effort) = effort {
+            choice.effort = Some(effort.trim().to_owned());
+        }
+        if let Some(mode) = mode {
+            choice.permissions = Some(mode.to_owned());
+        }
+    })
+    .await
+}
+
+/// Sets the harness the agent works through (one of `harness::Kind::ALL` that Polybius can run: Claude Code, for now),
+/// in its harness's setting. Only an agent that works in the workspace (on Claude Code) has one.
+pub async fn choose_harness(state: &AppState, harness: &str) -> ApiResult<()> {
+    let agent = configured().ok_or_else(|| ApiError::NotFound("There is no agent (POLYBIUS_AGENT is not set).".into()))?;
+    let kind = harness_for(&agent.backend, harness)?;
+    crate::harness::setting::change(&state.db, &agent.username, |choice| choice.harness = Some(kind.id().to_owned())).await
+}
+
+/// The harness `harness` names, if an agent answering through `backend` can work through it now.
+fn harness_for(backend: &Backend, harness: &str) -> ApiResult<Kind> {
+    if !matches!(backend, Backend::ClaudeCode { .. }) {
+        return Err(ApiError::BadRequest("The agent answers through an API: it works through no harness.".into()));
     }
-    Ok(())
+    let Some(kind) = Kind::of(harness) else {
+        return Err(ApiError::BadRequest(format!("{} is not a harness Polybius knows.", harness.trim())));
+    };
+    if !kind.ready() {
+        return Err(ApiError::BadRequest(format!("{} is not available yet.", kind.name())));
+    }
+    Ok(kind)
 }
 
 /// `GET /api/agent`: the agent, as a head sees it.
@@ -398,14 +448,17 @@ pub async fn view(State(state): State<AppState>, CurrentUser(me): CurrentUser) -
     setup(&state).await?.map(Json).ok_or_else(|| ApiError::NotFound("There is no agent in this workspace.".into()))
 }
 
-/// `PUT /api/agent`: a head chooses the agent's model, how hard it thinks, what it may do on its own and who approves
-/// what it asks.
+/// `PUT /api/agent`: a head chooses the agent's harness, its model, how hard it thinks, what it may do on its own and who
+/// approves what it asks.
 pub async fn edit(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
     Json(form): Json<EditAgent>,
 ) -> ApiResult<Json<AgentSetup>> {
     crate::access::require_role(&me, polybius_protocol::access::Act::ManageAgent)?;
+    if let Some(harness) = form.harness.as_deref() {
+        choose_harness(&state, harness).await?;
+    }
     choose(&state, form.model.as_deref(), form.effort.as_deref(), form.permissions.as_deref()).await?;
     if let Some(approvals) = form.approvals.as_deref() {
         crate::approvals::choose(&state, approvals).await?;
@@ -1246,5 +1299,16 @@ mod tests {
         assert!(!edited(&message(5, None), 5, 2_000));
         // A newer message is in the transcript itself.
         assert!(!edited(&message(6, Some(2_001)), 5, 2_000));
+    }
+
+    #[test]
+    fn only_claude_code_can_be_chosen_yet() {
+        let code = Backend::ClaudeCode { bin: "claude".into(), model: None, effort: None };
+        assert_eq!(harness_for(&code, "claude-code").unwrap(), Kind::ClaudeCode);
+        let coming = harness_for(&code, "opencode").unwrap_err();
+        assert!(matches!(&coming, ApiError::BadRequest(said) if said == "OpenCode is not available yet."), "{coming:?}");
+        assert!(matches!(harness_for(&code, "codex"), Err(ApiError::BadRequest(_))));
+        let api = Backend::Anthropic { key: "k".into(), model: "claude-opus-5-5".into(), effort: None };
+        assert!(matches!(harness_for(&api, "claude-code"), Err(ApiError::BadRequest(_))));
     }
 }

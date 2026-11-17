@@ -1792,8 +1792,8 @@ pub async fn work(
     job: &crate::jobs::Job,
     asked: Asked<'_>,
 ) -> Result<Done, String> {
-    // The harness the agent works through (see `harness`), with the model and effort chosen for it.
-    let harness = crate::harness::driver(crate::harness::Kind::ClaudeCode, agent)?;
+    // The harness the agent works through (its setting, see `harness`), with the model and effort chosen for it.
+    let harness = crate::harness::driver(crate::harness::setting::of(&state.db, Some(me.id)).await.kind(), agent)?;
     let (model, effort) = agent.backend.chosen();
     let bwrap = bubblewrap().ok_or("no bubblewrap")?;
     let asker =
@@ -3633,6 +3633,9 @@ pub(crate) mod tests {
         let at = args.iter().position(|a| a == "/opt/claude/versions/1/claude").unwrap();
         assert_eq!(args[at + 1..], expected);
         assert!(args.windows(3).any(|w| w == ["--ro-bind", "/opt/claude/versions/1", "/opt/claude/versions/1"]));
+        // OpenCode is not available yet: an agent set to it cannot start.
+        let not_yet = crate::harness::opencode::OpenCode.launch(&spec(true, false));
+        assert_eq!(not_yet.err().as_deref(), Some(crate::harness::opencode::NOT_YET));
     }
 
     /// The view of a piece of work in `layout`'s workspace, in the place `(1, None)`, with `copies` and the data

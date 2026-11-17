@@ -2426,15 +2426,29 @@ pub struct Choice {
     pub label: String,
 }
 
-/// What `GET /api/agent` answers (heads only): the agent, what it answers through, the model it uses and how hard it
-/// thinks (its effort: none means the backend's own default), the choices for both (no models: any model the backend
-/// knows, written out), what it may do on its own as it works (its permission mode, and the modes: none when it does
-/// not work in the workspace), and whether it can work in the workspace (if not, why).
+/// A harness an agent can work through (see `AgentSetup`): what is stored, what people read, and whether it can be
+/// chosen yet (one that cannot is shown as coming).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessChoice {
+    pub id: String,
+    pub label: String,
+    pub ready: bool,
+}
+
+/// What `GET /api/agent` answers (heads only): the agent, what it answers through, the harness it works through and
+/// the harnesses (none when it does not work in the workspace), the model it uses and how hard it thinks (its effort:
+/// none means the backend's own default), the choices for both (no models: any model the backend knows, written out),
+/// what it may do on its own as it works (its permission mode, and the modes: none when it does not work in the
+/// workspace), and whether it can work in the workspace (if not, why).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSetup {
     pub name: String,
     pub username: String,
     pub backend: String,
+    #[serde(default)]
+    pub harness: String,
+    #[serde(default)]
+    pub harnesses: Vec<HarnessChoice>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub models: Vec<Choice>,
@@ -2512,10 +2526,12 @@ pub struct StoppedWork {
     pub places: u32,
 }
 
-/// What `PUT /api/agent` takes: the model, the effort, the permission mode and who approves its requests, each only if
-/// given (an empty one: back to the default).
+/// What `PUT /api/agent` takes: the harness, the model, the effort, the permission mode and who approves its requests,
+/// each only if given (an empty one: back to the default).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EditAgent {
+    #[serde(default)]
+    pub harness: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]

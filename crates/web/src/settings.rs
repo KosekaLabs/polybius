@@ -958,8 +958,9 @@ fn backups_card(store: Store) -> View {
     card(tr("Backups"), "", content)
 }
 
-/// The agent (heads; signing it in, admins): the model it answers with and how hard it thinks, chosen among the
-/// backend's, and whether it can work in the workspace.
+/// The agent (heads; signing it in, admins): the harness it works through (Claude Code; OpenCode is shown as coming),
+/// the model it answers with and how hard it thinks, chosen among the backend's, and whether it can work in the
+/// workspace.
 fn agent_card(store: Store) -> View {
     let info = create_signal(None::<AgentSetup>);
     let model_text = create_signal(String::new());
@@ -1114,6 +1115,43 @@ fn agent_card(store: Store) -> View {
                 );
                 view! { div(class="flex flex-wrap gap-1/2") { (list) } }
             };
+            // The harnesses it can work through, and those still to come (shown, not chosen).
+            let harnesses = if setup.harnesses.is_empty() {
+                view! {}
+            } else {
+                let ready = setup
+                    .harnesses
+                    .iter()
+                    .filter(|h| h.ready)
+                    .map(|h| polybius_protocol::Choice { id: h.id.clone(), label: h.label.clone() })
+                    .collect();
+                let list = chips(
+                    ready,
+                    Some(setup.harness.clone()),
+                    |id| EditAgent { harness: Some(id), ..EditAgent::default() },
+                    tr("Harness"),
+                );
+                let coming = setup
+                    .harnesses
+                    .iter()
+                    .filter(|h| !h.ready)
+                    .map(|h| {
+                        let label = h.label.clone();
+                        view! {
+                            span(class="inline-flex items-center gap-1/2 text-sm text-muted") {
+                                (label) span(class="role-tag") { (tr("coming")) }
+                            }
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                view! {
+                    div {
+                        span(class="label") { (tr("Harness")) }
+                        div(class="flex flex-wrap items-center gap-1/2") { (list) (coming) }
+                        p(class="hint") { (tr("What it works through on the server. OpenCode, for models through an API and local ones, is coming.")) }
+                    }
+                }
+            };
             let efforts = if setup.efforts.is_empty() {
                 view! {}
             } else {
@@ -1215,6 +1253,7 @@ fn agent_card(store: Store) -> View {
             view! {
                 p(class="text-sm text-muted") { (status) }
                 (account)
+                (harnesses)
                 div {
                     span(class="label") { (tr("Model")) }
                     (models)

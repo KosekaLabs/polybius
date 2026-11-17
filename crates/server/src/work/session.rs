@@ -546,8 +546,8 @@ async fn start(
 ) -> Result<Sent, String> {
     // (Held until the session is at work, so a restart that begins meanwhile waits for it.)
     let Some(_starting) = super::starting() else { return Ok(Sent::Paused) };
-    // The harness the agent works through (see `crate::harness`), with the model and effort chosen for it.
-    let harness = crate::harness::driver(crate::harness::Kind::ClaudeCode, agent)?;
+    // The harness the agent works through (its setting, see `crate::harness`), with the model and effort chosen for it.
+    let harness = crate::harness::driver(crate::harness::setting::of(&state.db, Some(me.id)).await.kind(), agent)?;
     let (model, effort) = agent.backend.chosen();
     let bwrap = bubblewrap().ok_or("no bubblewrap")?;
     let at = job.place();
