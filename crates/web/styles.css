@@ -2125,6 +2125,37 @@
 		border-radius: var(--radius);
 	}
 
+	/* Someone writing in a message's thread, under that message (drafts.rs, `thread_preview`): a quiet button, the
+	   start of what they write on two lines at most, faded as a draft is. */
+	.thread-preview {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-1-4);
+		max-width: min(100%, 36rem);
+		padding: var(--space-1-2) var(--space);
+		border-radius: calc(var(--radius) - var(--space));
+		text-align: left;
+		transition: background-color var(--fast) var(--ease);
+	}
+
+	.thread-preview:hover,
+	.thread-preview:focus-visible {
+		background-color: var(--hover);
+	}
+
+	.thread-preview-text {
+		display: -webkit-box;
+		overflow: hidden;
+		color: rgb(var(--muted));
+		font-size: 0.8125rem;
+		line-height: 1.45;
+		opacity: 0.72;
+		-webkit-box-orient: vertical;
+		-webkit-line-clamp: 2;
+		line-clamp: 2;
+		white-space: pre-line;
+	}
+
 	/* Someone else's draft, live: a message still being written, slightly faded (its parts, so that the bubble's
 	   entrance still ends fully shown). */
 	.draft-live > * {
