@@ -56,8 +56,8 @@ pub async fn working_agent(state: &AppState, what: &str) -> Option<(Agent, User)
 
 /// Tells `agent` something for it alone (`words`, given whether it comes into a turn under way) in `channel` (the
 /// thread `thread_root` in it), for `person`, at the time `at`: into the turn of its session at work there, if one is;
-/// otherwise as `tell_in` does with `run`, once no other work is under way there, waiting `wait` at most for it (not at
-/// all if it is zero).
+/// otherwise as `tell_in` does with `run`, once no other work is under way there (a session live there, even idle, is
+/// some: it is never retired for a notice), waiting `wait` at most for it (not at all if it is zero).
 #[allow(clippy::too_many_arguments)]
 pub async fn deliver<R>(
     state: &AppState,
@@ -79,7 +79,11 @@ where
         if crate::resident::at_work(place) && crate::work::tell_session(place, &words(true)).await {
             return Ok(Delivered::Joined);
         }
-        if !crate::jobs::snapshot().iter().any(|job| (job.channel_id, job.thread_root) == place) {
+        // (A session live there, even idle, is work under way too: work of its own would retire it, and the person's
+        // message, likely right behind, would then start a session cold again.)
+        let under_way = crate::resident::is_live(place)
+            || crate::jobs::snapshot().iter().any(|job| (job.channel_id, job.thread_root) == place);
+        if !under_way {
             break;
         }
         if std::time::Instant::now() >= until {
