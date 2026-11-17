@@ -187,6 +187,39 @@ async fn the_copy_leaves_the_notes_out_and_rewrites_addresses() {
 }
 
 #[tokio::test]
+async fn what_a_later_internal_names_is_left_out_of_the_commits_before_it_too() {
+    let (state, data, users, channel, host) = workspace("internal-later").await;
+    let ada = ("Ada", format!("ada@{host}"));
+    let work = clone(&state, &data);
+    commit(
+        &work,
+        &[("src/a.rs", Some("fn a() {}\n")), ("HANDOFF.md", Some("Internal: never public.\n"))],
+        "feat: start",
+        (ada.0, &ada.1),
+        None,
+    );
+    commit(
+        &work,
+        &[(".internal", Some("HANDOFF.md\n")), ("src/a.rs", Some("fn a() { }\n"))],
+        "chore: a",
+        (ada.0, &ada.1),
+        None,
+    );
+    push_in(&work, &["dev"]);
+    let public = remote(&data);
+    aim(&state, &users[0], &public).await;
+    dry_run(&state, &channel).await.unwrap();
+    let copy = state.layout.mirror_repository(&channel).unwrap();
+    // Neither commit goes out with it, the one made before `.internal` named it included.
+    let files = run(&copy, &["log", "--format=", "--name-only", "dev"]);
+    assert!(!files.contains("HANDOFF.md"), "{files}");
+    assert_eq!(run(&copy, &["rev-list", "--count", "dev"]), "2");
+    drop(state);
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&public);
+}
+
+#[tokio::test]
 async fn the_first_publication_is_confirmed_by_an_admin_then_it_goes_on_by_itself() {
     let (state, data, users, channel, host) = workspace("publish").await;
     let ada = &users[0];
