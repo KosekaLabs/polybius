@@ -1352,6 +1352,7 @@ pub fn Settings() -> View {
         (shown(may(Act::GrantAdmin), &|| crate::manage::admins_card(store)))
         (shown(may(Act::SetBackups), &|| backups_card(store)))
         (shown(may(Act::CleanBuilds), &|| crate::builds::builds_card(store)))
+        (shown(may(Act::SetAgentConduct), &|| crate::conduct::conduct_card(store)))
         (shown(may(Act::SetAddress), &|| address_card(store)))
     };
     // One's handle, as it reads in a message: kept current when the username changes.
