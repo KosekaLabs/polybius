@@ -5,6 +5,10 @@
 //! - authored by whom the work was for, when that person signs and lets the agents commit in their name: committed by
 //!   them (their name and address on commits), signed with their key;
 //! - authored by the agent: committed by the agent, signed with its key;
+//! - crediting a party by its `Author:` line (see `authorship::credit`), checked or approved: authored by that party,
+//!   by the name and address they chose for their commits, and committed and signed as their own commits are (by
+//!   them, with their key, when they sign and let the agents commit in their name; by the agent, with its key, when
+//!   they would rather the agents commit in their own names; as it was, unsigned, when they do not sign);
 //! - anything else (a person who does not sign, a commit a head approved in someone else's name): as it was, made again
 //!   only if a parent was, without a signature.
 //!
@@ -19,11 +23,19 @@
 //! again or rewritten, and nothing may be added that would (no setting, right or command). (A channel's published
 //! copy, `mirror`, is another repository: each of its commits is made once, beside the channel's, from it.)
 
-use std::{collections::HashMap, path::Path as FsPath};
+use std::{
+    collections::HashMap,
+    path::Path as FsPath,
+    sync::{Mutex, PoisonError},
+};
 
 use polybius_protocol::{Id, User};
 
-use super::{Copy, authorship::Person, copy_git};
+use super::{
+    Copy,
+    authorship::{Credit, Person, credit},
+    copy_git,
+};
 use crate::{AppState, repos::Identity};
 
 /// The setting remembering what the agent's commits became in a channel, as `old new` lines, newest last.
@@ -38,17 +50,30 @@ const REMEMBERED: usize = 4096;
 const MAX_LIST: usize = 16 << 20;
 
 /// Who signs which commits as they come in: the agent its own, and the person the work was for theirs, if they sign
-/// and let the agents commit in their name.
+/// and let the agents commit in their name; and the parties the commits credit by their `Author:` lines, as found.
 pub(super) struct Signer {
     agent: Signs,
+    /// The agent's account.
+    agent_id: Id,
     person: Option<Signs>,
+    /// The parties `Author:` lines credited so far, by handle (none: no party goes by it).
+    credited: Mutex<HashMap<String, Option<Credited>>>,
 }
 
 /// Someone who signs: whose commits they are (by name and address), who commits them, with which key.
+#[derive(Clone)]
 struct Signs {
     who: Person,
     identity: Identity,
     key: std::path::PathBuf,
+}
+
+/// How a commit crediting a party by its `Author:` line is made: authored by `author`, and committed and signed by
+/// `signs` (none: its committer as it was, unsigned).
+#[derive(Clone)]
+struct Credited {
+    author: Identity,
+    signs: Option<Signs>,
 }
 
 impl Signer {
@@ -58,6 +83,51 @@ impl Signer {
             return Some(&self.agent);
         }
         self.person.as_ref().filter(|p| p.who.is(name, address))
+    }
+
+    /// How a commit crediting the party `handle` is made (none: no party goes by it, and it comes in as it was).
+    async fn credited(&self, state: &AppState, handle: &str) -> Option<Credited> {
+        let known = self.credited.lock().unwrap_or_else(PoisonError::into_inner).get(handle).cloned();
+        if let Some(known) = known {
+            return known;
+        }
+        let found = self.find(state, handle).await;
+        self.credited.lock().unwrap_or_else(PoisonError::into_inner).insert(handle.to_owned(), found.clone());
+        found
+    }
+
+    /// `credited`, read from the workspace: the agent itself, another agent (by its own name, with its key), or a
+    /// person, as they chose for their commits.
+    async fn find(&self, state: &AppState, handle: &str) -> Option<Credited> {
+        let users = crate::auth::all_users(&state.db).await.ok()?;
+        let user = users.into_iter().find(|u| u.username == handle)?;
+        let agent = Credited { author: self.agent.identity.clone(), signs: Some(self.agent.clone()) };
+        if user.id == self.agent_id {
+            return Some(agent);
+        }
+        let (identity, who, sign) = if user.is_agent {
+            (Identity::of(&user, &state.public_origin), Person::of(&user, &state.public_origin), true)
+        } else {
+            let choices = crate::signing::choices(state, &user).await;
+            if !choices.agents_commit {
+                // (They would rather the agents commit in their own names: the agent's then, the line crediting them.)
+                return Some(agent);
+            }
+            let who = Person::of(&user, &state.public_origin).also(&choices.identity);
+            (choices.identity, who, choices.sign)
+        };
+        let signs = if sign {
+            match crate::signing::ensure_key(state, &user).await {
+                Ok(key) => Some(Signs { who, identity: identity.clone(), key }),
+                Err(problem) => {
+                    tracing::error!("Commits crediting @{handle} come in unsigned: their key could not be made ({problem})");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        Some(Credited { author: identity, signs })
     }
 }
 
@@ -96,7 +166,7 @@ pub(super) async fn signer(state: &AppState, me: &User, asked_for: Option<&User>
         }
         None => None,
     };
-    Some(Signer { agent, person })
+    Some(Signer { agent, agent_id: me.id, person, credited: Mutex::default() })
 }
 
 /// What the agent's commits became in `channel`, as remembered.
@@ -169,9 +239,9 @@ impl Raw {
         self.fields.iter().find(|(k, _)| k == key).map(|(_, v)| String::from_utf8_lossy(v).into_owned())
     }
 
-    /// The commit again, with `parents`, its committer `committer` if given (else as it was), and no signature (one
-    /// made for the commit as it was holds no more).
-    fn again(&self, parents: &[String], committer: Option<&str>) -> Vec<u8> {
+    /// The commit again, with `parents`, its author `author` and committer `committer` if given (else as they were),
+    /// and no signature (one made for the commit as it was holds no more).
+    fn again(&self, parents: &[String], author: Option<&str>, committer: Option<&str>) -> Vec<u8> {
         let mut out = Vec::new();
         let mut parents_written = false;
         for (key, value) in &self.fields {
@@ -187,13 +257,15 @@ impl Raw {
                     }
                     continue;
                 }
-                "author" if !parents_written => {
+                "author" => {
                     // (A root commit, or one whose parents all went: none written yet.)
-                    for parent in parents {
-                        out.extend_from_slice(format!("parent {parent}\n").as_bytes());
+                    if !parents_written {
+                        for parent in parents {
+                            out.extend_from_slice(format!("parent {parent}\n").as_bytes());
+                        }
+                        parents_written = true;
                     }
-                    parents_written = true;
-                    value
+                    author.map_or(value.as_slice(), str::as_bytes)
                 }
                 "committer" => committer.map_or(value.as_slice(), str::as_bytes),
                 _ => value,
@@ -249,9 +321,20 @@ async fn again(state: &AppState, repo: &FsPath, signer: &Signer, id: &str, paren
     let was: Vec<String> =
         raw.fields.iter().filter(|(k, _)| k == "parent").map(|(_, v)| String::from_utf8_lossy(v).into_owned()).collect();
     let author = raw.field("author").unwrap_or_default();
-    let (name, address, _) = person_in(&author).ok_or("a commit's author could not be read")?;
-    let signs = signer.of_author(name, address);
-    if signs.is_none() && was == parents {
+    let (name, address, written) = person_in(&author).ok_or("a commit's author could not be read")?;
+    // Crediting a party by its `Author:` line: theirs (the guard checked it, or a head approved it). Else by its author.
+    let credited = match credit(&String::from_utf8_lossy(&raw.message)) {
+        Credit::Named(handle) => signer.credited(state, &handle).await,
+        Credit::Nobody | Credit::Unclear(_) => None,
+    };
+    let (author, signs) = match &credited {
+        Some(credited) => {
+            let line = format!("{} <{}> {written}", credited.author.name, credited.author.address);
+            (Some(line).filter(|line| *line != author), credited.signs.as_ref())
+        }
+        None => (None, signer.of_author(name, address)),
+    };
+    if signs.is_none() && author.is_none() && was == parents {
         return Ok(id.to_owned());
     }
     let committer = match signs {
@@ -262,7 +345,7 @@ async fn again(state: &AppState, repo: &FsPath, signer: &Signer, id: &str, paren
         }
         None => None,
     };
-    let payload = raw.again(parents, committer.as_deref());
+    let payload = raw.again(parents, author.as_deref(), committer.as_deref());
     let object = match signs {
         Some(signs) => with_signature(&payload, &crate::signing::sign(&signs.key, &payload).await?, id.len() == 64),
         None => payload,
@@ -392,17 +475,18 @@ mod tests {
         assert_eq!(raw.message, b"feat: one\n\nAsked-by: Ada\n");
         // Unchanged but for its signature, which goes.
         let parents = ["2".repeat(40), "3".repeat(40)];
-        let same = String::from_utf8(raw.again(&parents, None)).unwrap();
+        let same = String::from_utf8(raw.again(&parents, None, None)).unwrap();
         assert_eq!(same, bytes.replace(&format!("gpgsig {continued}\n"), ""));
         // Other parents, another committer.
-        let other = String::from_utf8(raw.again(&["4".repeat(40)], Some("Ada <ada@example.com> 1700000001 +0000"))).unwrap();
+        let other =
+            String::from_utf8(raw.again(&["4".repeat(40)], None, Some("Ada <ada@example.com> 1700000001 +0000"))).unwrap();
         assert!(other.contains(&format!("tree {}\nparent {}\nauthor Ada", "1".repeat(40), "4".repeat(40))), "{other}");
         assert!(other.contains("\ncommitter Ada <ada@example.com> 1700000001 +0000\nencoding ISO-8859-1\n\nfeat: one"));
         // A root commit gets its parents before its author.
         let root =
             Raw::parse(format!("tree {}\nauthor A <a@x> 1 +0000\ncommitter A <a@x> 1 +0000\n\nm", "1".repeat(40)).as_bytes())
                 .unwrap();
-        let rooted = String::from_utf8(root.again(&["5".repeat(40)], None)).unwrap();
+        let rooted = String::from_utf8(root.again(&["5".repeat(40)], None, None)).unwrap();
         assert!(rooted.starts_with(&format!("tree {}\nparent {}\nauthor A", "1".repeat(40), "5".repeat(40))), "{rooted}");
         // A signature goes at the end of the header, its lines continued.
         let signed = String::from_utf8(with_signature(b"tree x\nauthor a\n\nmsg\n", "L1\nL2\n", false)).unwrap();
