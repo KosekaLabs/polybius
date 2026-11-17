@@ -359,7 +359,7 @@ mod tests {
 
     #[test]
     fn a_short_name_is_made_from_a_name() {
-        assert_eq!(slug_from("Koseka Labs"), "koseka-labs");
+        assert_eq!(slug_from("Atlas Labs"), "atlas-labs");
         assert_eq!(slug_from("  Équipe 2 — R&D!  "), "quipe-2-r-d");
         assert_eq!(slug_from("---"), "");
         assert!(clean_workspace_slug(&slug_from("A team with a very long name indeed, longer than that")).is_ok());
