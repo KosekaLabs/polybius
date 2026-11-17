@@ -1208,7 +1208,8 @@ fn page_view(store: Store, channel_id: Id, path: String) -> View {
             // (A frame is no box that stretches between its top and bottom: its height is said.)
             style="top: var(--bar-top, 0px); height: calc(100% - var(--bar-top, 0px))",
             title=frame_title,
-            "sandbox"="allow-scripts",
+            // (Popups only for its web links, opened apart from it: see `page.rs`.)
+            "sandbox"="allow-scripts allow-popups allow-popups-to-escape-sandbox",
             referrerpolicy="no-referrer",
             srcdoc=srcdoc,
         )

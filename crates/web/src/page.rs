@@ -1,6 +1,7 @@
 //! A channel's pages (HTML files, `.html`): what the frame showing one is given. A page shows in a frame of its own,
-//! sandboxed with only `allow-scripts`: its scripts run there, in an origin of their own, so they reach neither
-//! Polybius's cookies nor its API. It follows Polybius's theme: the frame's document gets the theme's tokens as CSS
+//! sandboxed with only `allow-scripts` and the popups its web links open (`allow-popups`, and
+//! `allow-popups-to-escape-sandbox` so the site opened works as in any tab): its scripts run there, in an origin of
+//! their own, so they reach neither Polybius's cookies nor its API. It follows Polybius's theme: the frame's document gets the theme's tokens as CSS
 //! variables on its root (with `color-scheme`, and the root's `data-theme` and `data-mode`), and gets them again,
 //! through a message, whenever the theme or the mode changes. A page written with those variables matches every theme.
 //!
@@ -10,6 +11,12 @@
 //! frame's own origin reaches no route itself, and its requests carry a mark only the page Polybius gave it knows, so
 //! anything else shown in its frame later is not answered. Nothing is ever written, and nothing outside the data folder
 //! of the channel the page is in is read.
+//!
+//! A page's links are its own: the frame's document has no address of its own to go to (a link resolves against
+//! Polybius's), so a script given with the theme takes their clicks. A link to a place in the page (`#section`) scrolls
+//! there, a link to the web (`http://`, `https://`) opens in a new tab, apart from the page and from Polybius
+//! (`noopener`, `noreferrer`), and any other link goes nowhere: none ever loads Polybius inside the frame. A page that
+//! handles a click itself (cancelling it, or stopping it from going further) keeps it.
 
 use std::{cell::Cell, rc::Rc};
 
@@ -164,30 +171,61 @@ const data=Object.freeze({read:(path)=>ask(\"read\",path),\
 json:(path)=>ask(\"read\",path).then((text)=>JSON.parse(text)),list:(path)=>ask(\"list\",path)});\
 window.polybius=Object.freeze({data})})()";
 
+/// What takes a page's link clicks (see the module's notes). Taken first, as the click begins: a link to the web gets
+/// `target="_blank"` and `rel="noopener noreferrer"` for that click only (its own back after), and the browser opens it
+/// unless the page cancels the click; a `javascript:` link is left to run in the page. Any other link is followed to
+/// the click's end: if no handler of the page cancelled it, it is cancelled then, and a link to a place in the page
+/// scrolls there (the element with that id, else the link named so, else the top for `#` and `#top`). A handler that
+/// stops the click from going further cancels it as well, and scrolls nowhere: it handled it.
+const LINKS_HELPER: &str = "(()=>{const web=/^https?:\\/\\//i;let clicked=null;\
+const linkOf=(event)=>{const at=event.target,element=at instanceof Element?at:at&&at.parentElement;\
+const link=element&&element.closest(\"a[href],area[href]\");if(!link)return null;\
+const href=(link.getAttribute(\"href\")||\"\").trim();return/^javascript:/i.test(href)?null:{link,href}};\
+const go=(raw)=>{let name=raw;try{name=decodeURIComponent(raw)}catch(error){}\
+const target=document.getElementById(name)||document.getElementById(raw)||\
+Array.from(document.getElementsByName(name)).find((element)=>element.localName===\"a\");\
+if(target)target.scrollIntoView();else if(name===\"\"||name.toLowerCase()===\"top\")window.scrollTo(0,0)};\
+const restore=(link,name,value)=>{if(value===null)link.removeAttribute(name);else link.setAttribute(name,value)};\
+addEventListener(\"click\",(event)=>{const found=linkOf(event);if(!found)return;const{link,href}=found;\
+if(web.test(href)){const target=link.getAttribute(\"target\"),rel=link.getAttribute(\"rel\");\
+link.setAttribute(\"target\",\"_blank\");link.setAttribute(\"rel\",\"noopener noreferrer\");\
+setTimeout(()=>{restore(link,\"target\",target);restore(link,\"rel\",rel)});return}\
+clicked={event,href};const cancel=()=>Event.prototype.preventDefault.call(event);\
+for(const name of[\"stopPropagation\",\"stopImmediatePropagation\"]){const own=event[name];\
+event[name]=function(){cancel();return own.call(event)}}\
+const bubble=Object.getOwnPropertyDescriptor(Event.prototype,\"cancelBubble\");\
+if(bubble)Object.defineProperty(event,\"cancelBubble\",{configurable:true,get:()=>bubble.get.call(event),\
+set:(value)=>{if(value)cancel();bubble.set.call(event,value)}})},true);\
+addEventListener(\"click\",(event)=>{if(!clicked||clicked.event!==event)return;const href=clicked.href;clicked=null;\
+if(event.defaultPrevented)return;event.preventDefault();if(href.startsWith(\"#\"))go(href.slice(1))});\
+addEventListener(\"auxclick\",(event)=>{const found=linkOf(event);if(found&&!web.test(found.href))event.preventDefault()},true)})()";
+
 /// A new mark for a page's frame (see `serve_data`): not a secret from the page, only from anything else.
 pub fn token() -> String {
     let part = || format!("{:013x}", (js_sys::Math::random() * (1u64 << 52) as f64) as u64);
     format!("{}{}", part(), part())
 }
 
-/// The page as its frame is given it: with the theme shown now, and what takes the next one, and the means to read its
-/// channel's data folder, its requests marked with `token`.
+/// The page as its frame is given it: with the theme shown now, and what takes the next one, what takes its links'
+/// clicks, and the means to read its channel's data folder, its requests marked with `token`.
 pub fn srcdoc(html: &str, token: &str) -> String {
     let (theme, mode, css) = theme();
-    let helper = DATA_HELPER.replacen("TOKEN", &script_string(token), 1).replacen(
-        "SLOW",
-        &script_string(tr("Polybius did not answer in time.")),
-        1,
-    );
+    given(html, &theme, &mode, &css, token, tr("Polybius did not answer in time."))
+}
+
+/// `html` as its frame is given it (see `srcdoc`), with the theme `theme` in the mode `mode` (its stylesheet `css`),
+/// the frame's mark `token`, and what a reading Polybius does not answer in time says (`slow`).
+fn given(html: &str, theme: &str, mode: &str, css: &str, token: &str, slow: &str) -> String {
+    let helper = DATA_HELPER.replacen("TOKEN", &script_string(token), 1).replacen("SLOW", &script_string(slow), 1);
     let block = format!(
         "<style data-polybius-theme>{css}</style><script>(()=>{{const root=document.documentElement;\
          root.dataset.theme={theme};root.dataset.mode={mode};addEventListener(\"message\",(event)=>{{\
          const data=event.data;if(event.source!==parent||!data||data.polybius!==\"theme\")return;\
          root.dataset.theme=data.theme;root.dataset.mode=data.mode;\
          const sheet=document.querySelector(\"style[data-polybius-theme]\");if(sheet)sheet.textContent=data.css}})}})();\
-         {helper}</script>",
-        theme = script_string(&theme),
-        mode = script_string(&mode),
+         {LINKS_HELPER};{helper}</script>",
+        theme = script_string(theme),
+        mode = script_string(mode),
     );
     let at = theme_place(html);
     format!("{}{block}{}", &html[..at], &html[at..])
@@ -490,6 +528,40 @@ mod tests {
         assert!(!helper.contains('<'));
         assert!(!helper.contains("TOKEN") && !helper.contains("SLOW"));
         assert!(helper.contains("window.polybius=Object.freeze({data})"));
+    }
+
+    #[test]
+    fn a_page_is_given_what_takes_its_links_before_its_own_scripts() {
+        let page = "<!doctype html><html><head><script>mine()</script></head><body><a href=\"#end\">End</a></body></html>";
+        let given = given(page, "sand", "dark", ":root{}", "t0k", "Slow.");
+        let (before, after) = given.split_once("<head>").unwrap();
+        assert_eq!(before, "<!doctype html><html>");
+        // One script of Polybius's, first in the head: the theme, the links, then the data folder; the page after it.
+        let ours = after.split_once("<script>mine()").unwrap().0;
+        assert_eq!(ours.matches("<script>").count(), 1);
+        assert_eq!(ours.matches("</script>").count(), 1);
+        assert!(ours.contains(LINKS_HELPER) && ours.contains("window.polybius=Object.freeze({data})"));
+        assert!(ours.find(LINKS_HELPER) < ours.find("window.polybius"));
+        assert!(ours.contains("root.dataset.theme=\"sand\"") && ours.contains("\"t0k\"") && ours.contains("\"Slow.\""));
+        assert!(given.ends_with("<a href=\"#end\">End</a></body></html>"), "the page itself is untouched");
+    }
+
+    #[test]
+    fn links_go_to_their_place_in_the_page_or_a_new_tab_and_never_load_polybius() {
+        // Nothing in it may close its <script> element.
+        assert!(!LINKS_HELPER.contains('<'));
+        // Clicks are taken first, as they begin; middle clicks too.
+        assert!(LINKS_HELPER.contains("addEventListener(\"click\",(event)=>{const found=linkOf(event)"));
+        assert!(LINKS_HELPER.contains("},true);") && LINKS_HELPER.contains("addEventListener(\"auxclick\""));
+        // Web links (http and https only) open in a new tab, apart from the page; others are cancelled.
+        assert!(LINKS_HELPER.starts_with("(()=>{const web=/^https?:\\/\\//i;"));
+        assert!(LINKS_HELPER.contains("\"target\",\"_blank\"") && LINKS_HELPER.contains("\"noopener noreferrer\""));
+        assert!(LINKS_HELPER.contains("event.preventDefault();if(href.startsWith(\"#\"))go(href.slice(1))"));
+        // A page that handles the click itself keeps it.
+        assert!(LINKS_HELPER.contains("if(event.defaultPrevented)return;"));
+        assert!(
+            LINKS_HELPER.contains("\"stopPropagation\",\"stopImmediatePropagation\"") && LINKS_HELPER.contains("cancelBubble")
+        );
     }
 
     #[test]
