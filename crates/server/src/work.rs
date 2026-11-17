@@ -716,7 +716,9 @@ fn instructions(
          anyone else, re-attributing them or rewriting history is the workspace's heads' decision: if someone asks you \
          for it, say so. Polybius checks every commit it brings in: one attributed to anyone else waits on a branch of \
          its own, on a card, until a head approves or denies it (so when a head asks you for such commits, make them, and \
-         say they wait for that card). It only ever adds to a channel's history, never rewrites it. "
+         say they wait for that card). It only ever adds to a channel's history, never rewrites it. As your commits come \
+         in, Polybius signs them (committed by whom they are for), which gives each a new id with the same files, author \
+         and message: the ids in the channel are those, so cite the channel's, and your copy follows them. "
     );
     let commit = format!(
         "When you change something, commit it in its copy, on its main branch, with a clear message that follows the \
