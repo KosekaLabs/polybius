@@ -4,6 +4,7 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import vm from "node:vm"
 import {fileURLToPath} from "node:url"
+import {FakeElement, document as fakeDocument} from "./fakedom.mjs"
 
 const file = process.argv[2] || fileURLToPath(new URL("../../public/prompt/keyboard.js", import.meta.url))
 
@@ -61,13 +62,19 @@ const {K, window, heard} = load()
 let checks = 0
 let failures = 0
 
+const queue = []
 function test(name, body) {
-	try {
-		body()
-		checks++
-	} catch (error) {
-		failures++
-		console.error(`FAIL ${name}\n  ${error.message.split("\n").join("\n  ")}`)
+	queue.push([name, body])
+}
+async function run() {
+	for (const [name, body] of queue) {
+		try {
+			await body()
+			checks++
+		} catch (error) {
+			failures++
+			console.error(`FAIL ${name}\n  ${error.message.split("\n").join("\n  ")}`)
+		}
 	}
 }
 
@@ -270,5 +277,239 @@ test("this device's suggestions and the server's, by turns, each once", () => {
 	assert.deepEqual(plain(K.mergeSuggestions(["déjà"], ["deja", "demain"])), ["déjà", "demain"])
 })
 
+// ====================================================================================================================
+// The keyboard on a phone, driven: keys pressed with synthetic pointer events in the fake DOM, typing into a fake box.
+// ====================================================================================================================
+
+// Selectors such as `.pkb-key[data-kind="char"]`, read from the elements' data (the fake DOM keeps it apart).
+const allOf = FakeElement.prototype._all
+FakeElement.prototype._all = function (selector) {
+	const found = /^\.([\w-]+)\[data-([\w-]+)="([^"]*)"\]$/.exec(selector)
+	if (!found) return allOf.call(this, selector)
+	const [, cls, name, value] = found
+	const key = name.replace(/-(\w)/g, (_, c) => c.toUpperCase())
+	const out = []
+	const walk = (node) => {
+		for (const kid of node.childNodes) {
+			if (kid.nodeType !== 1) continue
+			if (kid.classList.contains(cls) && kid.dataset[key] === value) out.push(kid)
+			walk(kid)
+		}
+	}
+	walk(this)
+	return out
+}
+
+// The island on a phone, turned on, with frames and timers run by hand.
+function phone() {
+	let source = fs.readFileSync(file, "utf8")
+	source = source.replaceAll("import.meta.url", JSON.stringify("http://test/prompt/keyboard.js"))
+	const frames = []
+	const timers = []
+	const buzzes = []
+	const listeners = new Map()
+	const window = {
+		innerHeight: 800,
+		addEventListener: (type, handler) => listeners.set(type, [...(listeners.get(type) || []), handler]),
+		removeEventListener() {},
+		dispatchEvent: (event) => (listeners.get(event.type) || []).forEach((handler) => handler(event)),
+	}
+	const context = vm.createContext({
+		window,
+		document: Object.assign(fakeDocument, {documentElement: {lang: "en"}, elementFromPoint: () => null}),
+		localStorage: {getItem: () => JSON.stringify({on: true, layout: "auto", suggestions: "smart", haptics: true})},
+		matchMedia: (query) => ({matches: /coarse|reduce/.test(query), addEventListener() {}}),
+		screen: {width: 390, height: 844},
+		navigator: {vibrate: (ms) => buzzes.push(ms)},
+		performance: {now: () => Date.now()},
+		requestAnimationFrame: (callback) => frames.push(callback),
+		cancelAnimationFrame() {},
+		setTimeout: (callback) => {
+			const timer = () => callback()
+			timers.push(timer)
+			return timer
+		},
+		clearTimeout: (timer) => {
+			const at = timers.indexOf(timer)
+			if (at >= 0) timers.splice(at, 1)
+		},
+		CustomEvent: class {
+			constructor(type) {
+				this.type = type
+			}
+		},
+		URL,
+		Promise,
+		console,
+	})
+	vm.runInContext(source, context, {filename: file})
+	const flush = () => {
+		for (let round = 0; round < 50 && frames.length; round++) for (const frame of frames.splice(0)) frame(Date.now())
+	}
+	return {keyboard: window.polybiusKeyboard, window, flush, timers, buzzes}
+}
+
+// A message box as the keyboard sees it: its text and caret.
+function box() {
+	const editor = new FakeElement("div")
+	const root = new FakeElement("div")
+	root.append(editor)
+	const state = {text: "", caret: 0, entered: 0, asked: []}
+	const write = (start, end, words) => {
+		state.text = state.text.slice(0, start) + words + state.text.slice(end)
+		state.caret = start + words.length
+	}
+	const hooks = {
+		root,
+		editor,
+		text: () => ({before: state.text.slice(0, state.caret), after: state.text.slice(state.caret), code: false}),
+		insert: (words) => write(state.caret, state.caret, words),
+		backspace: (byWord) => {
+			if (!state.caret) return
+			const from = byWord ? state.text.slice(0, state.caret).replace(/\S+\s*$/, "").length : state.caret - 1
+			write(from, state.caret, "")
+		},
+		enter: () => state.entered++,
+		replace: (before, after, words) => write(state.caret - before, state.caret + after, words),
+		move: (steps) => {
+			state.caret = Math.max(0, Math.min(state.text.length, state.caret + steps))
+			return true
+		},
+		corpus: (known) => (known === "v1" ? null : {version: "v1", items: [{text: "See you tomorrow. See you tomorrow.", mine: true}]}),
+		suggest: (before) => {
+			state.asked.push(before)
+			return Promise.resolve(["tonight"])
+		},
+		blur() {},
+	}
+	return {hooks, state, editor}
+}
+
+const {keyboard, window: page, flush, timers, buzzes} = phone()
+const {hooks, state, editor} = box()
+fakeDocument.activeElement = editor
+keyboard.show(hooks)
+// (Its stylesheet loads: the keyboard is made.)
+for (const link of fakeDocument.head.childNodes) link.dispatch?.("load")
+flush()
+const panel = fakeDocument.body.childNodes.find((node) => node.className === "pkb")
+const keys = panel?.childNodes.find((node) => node.className === "pkb-keys")
+const bar = panel?.childNodes.find((node) => node.className === "pkb-bar")
+const keyOf = (label) => keys.querySelectorAll(".pkb-key").find((button) => button.getAttribute("aria-label") === label || button.firstChild.textContent === label)
+let pointer = 1
+// A finger down and up on a key (`hold` first: its timers run, as when it is held).
+function tap(label, {hold = false, moveTo = null} = {}) {
+	const button = keyOf(label)
+	assert.ok(button, `no key ${label}`)
+	const id = pointer++
+	keys.dispatch("pointerdown", {target: button, pointerId: id, clientX: 0, clientY: 0})
+	if (hold) for (const timer of timers.splice(0)) timer()
+	if (moveTo !== null) keys.dispatch("pointermove", {target: keys, pointerId: id, clientX: moveTo, clientY: 0})
+	keys.dispatch("pointerup", {target: keys, pointerId: id, clientX: 0, clientY: 0})
+	flush()
+}
+
+test("on a phone, turned on, it shows and leaves the app its room", () => {
+	assert.equal(keyboard.wanted(), true)
+	assert.ok(panel, "the keyboard is in the page")
+	assert.equal(panel.hidden, false)
+	assert.equal(panel.getAttribute("aria-label"), "Keyboard")
+	assert.ok(page.polybiusOwnKeyboard > 0, "the app stands above it")
+	assert.equal(keys.dataset.layer, "letters")
+})
+
+test("a sentence starts with a capital, then letters are small", () => {
+	assert.equal(keys.querySelector('.pkb-key[data-kind="shift"]').dataset.state, "once")
+	tap("H")
+	tap("i")
+	assert.equal(state.text, "Hi")
+	assert.ok(buzzes.length >= 2, "a light tap at each key")
+})
+
+test("two spaces end a sentence, and the next starts with a capital", () => {
+	tap("Space")
+	tap("Space")
+	assert.equal(state.text, "Hi. ")
+	tap("O")
+	tap("k")
+	assert.equal(state.text, "Hi. Ok")
+})
+
+test("delete takes a character away as the finger comes down", () => {
+	const button = keyOf("Delete")
+	keys.dispatch("pointerdown", {target: button, pointerId: 99, clientX: 0, clientY: 0})
+	assert.equal(state.text, "Hi. O")
+	keys.dispatch("pointerup", {target: keys, pointerId: 99, clientX: 0, clientY: 0})
+	flush()
+	tap("Delete")
+	assert.equal(state.text, "Hi. ")
+})
+
+test("Shift twice quickly locks capitals, once more frees them", () => {
+	assert.equal(keys.querySelector('.pkb-key[data-kind="shift"]').dataset.state, "once", "on by itself after a sentence")
+	tap("Shift")
+	assert.equal(keys.querySelector('.pkb-key[data-kind="shift"]').dataset.state, "off")
+	tap("Shift")
+	assert.equal(keys.querySelector('.pkb-key[data-kind="shift"]').dataset.state, "lock")
+	tap("A")
+	tap("B")
+	assert.equal(state.text, "Hi. AB")
+	tap("Capitals on")
+	tap("c")
+	assert.equal(state.text, "Hi. ABc")
+})
+
+test("a letter held offers its accents, one chosen as the finger slides", () => {
+	tap("e", {hold: true, moveTo: 50})
+	assert.equal(state.text, "Hi. ABcè")
+})
+
+test("the digits' layer, and back to the letters after a space", () => {
+	tap("Digits and punctuation")
+	assert.equal(keys.dataset.layer, "digits")
+	tap("4")
+	tap("Space")
+	assert.equal(keys.dataset.layer, "letters")
+	assert.equal(state.text, "Hi. ABcè4 ")
+})
+
+test("return breaks the line through the box", () => {
+	tap("New line")
+	assert.equal(state.entered, 1)
+})
+
+test("suggestions: the conversation's words at once, the server's once typing pauses", async () => {
+	state.text = "See you "
+	state.caret = state.text.length
+	state.asked = []
+	tap("t")
+	tap("o")
+	const slots = bar.childNodes.filter((node) => node.className === "pkb-suggestion")
+	assert.equal(slots[1].textContent, "tomorrow", "the best in the middle")
+	// The server is asked once typing pauses, and its words join this device's.
+	for (const timer of timers.splice(0)) timer()
+	assert.deepEqual(state.asked, ["See you to"])
+	await Promise.resolve()
+	await Promise.resolve()
+	assert.deepEqual(
+		slots.map((slot) => slot.textContent),
+		["tonight", "tomorrow", ""]
+	)
+	// Chosen, a suggestion takes the word under way's place, with a space.
+	bar.dispatch("pointerdown", {target: slots[1], pointerId: 50})
+	bar.dispatch("pointerup", {target: slots[1], pointerId: 50})
+	assert.equal(state.text, "See you tomorrow ")
+})
+
+test("it goes when the box loses the focus, and gives the app its room back", () => {
+	fakeDocument.activeElement = null
+	keyboard.hide(hooks)
+	flush()
+	assert.equal(page.polybiusOwnKeyboard, 0)
+	assert.equal(panel.hidden, true)
+	// (Turned off, it is not wanted any more.)
+})
+
+await run()
 console.log(`${checks} passed, ${failures} failed`)
 process.exit(failures ? 1 : 0)
