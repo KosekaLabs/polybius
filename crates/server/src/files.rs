@@ -463,9 +463,10 @@ pub(crate) async fn attachment_by_id(db: &Db, id: Id) -> ApiResult<Option<(Attac
     })
 }
 
-/// Whether the attachment `id`, not sent yet, is in a draft `uploader` shares in a place `reader` is in.
+/// Whether the attachment `id`, not sent yet, is in a draft of `uploader`'s that `reader` sees, in a place `reader` is
+/// in (an agent's draft, or for an agent, a draft its writer shares: see `drafts`).
 pub async fn in_draft_for(state: &AppState, uploader: Id, id: Id, reader: Id) -> ApiResult<bool> {
-    for channel_id in state.live.drafts(|d| d.showing(uploader, id)) {
+    for channel_id in state.live.drafts(|d| d.showing(uploader, id, reader)) {
         let channel = crate::chat::channel_by_id(&state.db, channel_id).await?;
         if channel.is_some_and(|c| c.members.contains(&reader)) {
             return Ok(true);
@@ -475,7 +476,8 @@ pub async fn in_draft_for(state: &AppState, uploader: Id, id: Id, reader: Id) ->
 }
 
 /// `GET /api/files/{id}`: an attachment's bytes, for whoever may read its message. Before it is sent, for its uploader,
-/// and for the members of a place where a draft they share holds it (they see it as they will once it is sent).
+/// and for the members of a place where a draft they see holds it (they see it as they will once it is sent): an
+/// agent's draft, which everyone there sees; a person's, only the agents there.
 pub async fn serve(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,

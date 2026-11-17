@@ -454,6 +454,8 @@ pub async fn ensure(state: &AppState) -> bool {
     if !join_space(state).await {
         return false;
     }
+    // (Its drafts show to everyone, and it reads the people's.)
+    crate::drafts::know_agents(state).await;
     let people = match crate::auth::all_users(&state.db).await {
         Ok(users) => users.into_iter().filter(|u| !u.is_agent).collect::<Vec<_>>(),
         Err(e) => {
