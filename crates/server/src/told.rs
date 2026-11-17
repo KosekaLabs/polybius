@@ -229,6 +229,7 @@ where
         body: String::new(),
         created_at: at,
         edited_at: None,
+        edits: 0,
         reply_count: 0,
         attachments: Vec::new(),
         push: None,

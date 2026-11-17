@@ -230,6 +230,7 @@ pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
                      WHERE request_id IN (SELECT request_id FROM agent_requests WHERE message_id IN ({in_channel}))"
                 ),
                 format!("DELETE FROM agent_requests WHERE message_id IN ({in_channel})"),
+                format!("DELETE FROM message_edits WHERE message_id IN ({in_channel})"),
                 format!("DELETE FROM line_comments WHERE pull_id IN ({pulls})"),
                 format!("DELETE FROM reviews WHERE pull_id IN ({pulls})"),
                 "DELETE FROM pull_requests WHERE channel_id = ?1".into(),

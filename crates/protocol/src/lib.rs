@@ -1073,6 +1073,10 @@ pub struct Message {
     pub body: String,
     pub created_at: Timestamp,
     pub edited_at: Option<Timestamp>,
+    /// How many times it was edited, as Polybius keeps its edits (`MessageHistory`). One edited before Polybius kept
+    /// them counts only those made since, none perhaps, though `edited_at` says it was edited.
+    #[serde(default)]
+    pub edits: i64,
     /// How many replies its thread holds (always 0 for a reply).
     pub reply_count: i64,
     /// The files, images and voice recordings sent with it.
@@ -1106,6 +1110,25 @@ impl Message {
     pub fn is_own(&self, me: Id) -> bool {
         !self.by_polybius && self.push.as_ref().and_then(|p| p.made_by).unwrap_or(self.author_id) == me
     }
+}
+
+/// What `GET /api/messages/{id}/edits` answers: a message's versions as Polybius kept them, oldest first. The first is
+/// its text as posted, or, for a message edited before Polybius kept edits (`from_posting` false), as it was then; each
+/// one after it is its text after an edit, dated by that edit. The last is its text now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageHistory {
+    pub message_id: Id,
+    pub posted_at: Timestamp,
+    /// Whether the first version is the text as posted.
+    pub from_posting: bool,
+    pub versions: Vec<MessageVersion>,
+}
+
+/// One version of a message's text: what it said, and since when.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageVersion {
+    pub at: Timestamp,
+    pub body: String,
 }
 
 /// Something the agent asks to be allowed to do as it works (a command, a change to a file, carrying out its plan),

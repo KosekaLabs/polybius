@@ -27,9 +27,10 @@ const MAX_PAGE: i64 = 200;
 /// The icon styles of the Solar set the app ships (`crates/web/public/icons/solar/`).
 const ICON_STYLES: &[&str] = &["linear", "bold", "bold-duotone", "line-duotone", "broken", "outline"];
 
-/// The columns `message_from` reads, in order, with the thread's reply count.
+/// The columns `message_from` reads, in order, with the thread's reply count and how many edits are kept.
 const MESSAGE_COLUMNS: &str = "m.id, m.channel_id, m.author_id, m.thread_root, m.body, m.created_at, m.edited_at,
-     (SELECT COUNT(*) FROM messages r WHERE r.thread_root = m.id), m.push";
+     (SELECT COUNT(*) FROM messages r WHERE r.thread_root = m.id), m.push,
+     (SELECT COUNT(*) FROM message_edits e WHERE e.message_id = m.id AND e.n > 0)";
 
 /// What the `push` column of a notice of Polybius's own holds (see `post_notice`), instead of a push.
 pub(crate) const BY_POLYBIUS: &str = r#"{"by":"polybius"}"#;
@@ -45,6 +46,7 @@ fn message_from(row: &turso::Row) -> turso::Result<Message> {
         body: row.get(4)?,
         created_at: row.get(5)?,
         edited_at: row.get(6)?,
+        edits: row.get(9)?,
         reply_count: row.get(7)?,
         attachments: Vec::new(),
         push: record.filter(|_| !by_polybius).and_then(|json| serde_json::from_str(&json).ok()),
@@ -1101,17 +1103,39 @@ pub async fn edit_message(
         if message.pull.is_some() {
             return Err(ApiError::BadRequest("A pull request is edited in the repository, not here.".into()));
         }
-        state
-            .db
-            .conn()
-            .await
-            .execute("UPDATE messages SET body = ?1, edited_at = ?2 WHERE id = ?3", (body.as_str(), now(), id))
-            .await?;
-        let before = message.body;
+        // The text it had and the edit are kept (see `message_edits`), with the new text, as one change, read and
+        // written under the gate so no other edit comes between. An edit that changes nothing is none.
+        let before = {
+            let _gate = state.writes.lock().await;
+            let gone = || ApiError::NotFound("This message does not exist.".into());
+            let current = message_by_id(&state.db, id).await?.ok_or_else(gone)?;
+            if current.body == body {
+                return Ok(Json(current));
+            }
+            let at = now();
+            let conn = state.db.conn().await;
+            conn.execute("BEGIN", ()).await?;
+            let done = async {
+                crate::message_edits::record(&conn, &current, &current.body, &body, at).await?;
+                conn.execute("UPDATE messages SET body = ?1, edited_at = ?2 WHERE id = ?3", (body.as_str(), at, id)).await?;
+                Ok::<(), turso::Error>(())
+            }
+            .await;
+            match done {
+                Ok(()) => conn.execute("COMMIT", ()).await.map(drop)?,
+                Err(e) => {
+                    let _ = conn.execute("ROLLBACK", ()).await;
+                    return Err(e.into());
+                }
+            }
+            current.body
+        };
         let message = message_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?;
         state.live.send(audience(&channel), Event::MessageEdited(message.clone()));
-        // An edit that newly mentions the agent asks it, as a new message would.
+        // An edit that newly mentions the agent asks it, as a new message would; an edit of a message addressed to it
+        // that it had read is told to it (once for edits close together).
         crate::agents::consider_edit(&state, &channel, &before, &message, &me);
+        crate::message_edits::notice::edited(&state, &channel, &message, &before, &me);
         Ok(Json(message))
     })
     .await
@@ -1153,6 +1177,7 @@ pub async fn delete_message(
         }
         crate::files::delete_for(&state.db, &state.layout.files(), &doomed).await?;
         crate::comments::forget(&state.db, &doomed).await?;
+        crate::message_edits::forget(&state.db, &doomed).await?;
         {
             let conn = state.db.conn().await;
             conn.execute("DELETE FROM messages WHERE thread_root = ?1", [id]).await?;

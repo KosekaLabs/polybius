@@ -504,6 +504,18 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX agent_notices_by_agent ON agent_notices(agent_id, id);
     ",
+    // 33: each message's edits, kept as git keeps a file's history (see `message_edits`): its text before its first edit
+    // (`n` 0, `change` the text whole, `at` when it was posted, or last edited before edits were kept), then each edit
+    // (`n` 1, 2…, `change` its delta from the version before, `at` when it was made).
+    "
+    CREATE TABLE message_edits (
+        message_id INTEGER NOT NULL,
+        n INTEGER NOT NULL,
+        at INTEGER NOT NULL,
+        change TEXT NOT NULL,
+        PRIMARY KEY (message_id, n)
+    );
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:

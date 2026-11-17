@@ -35,6 +35,7 @@ mod jobs;
 mod layout;
 mod live;
 mod looks;
+mod message_edits;
 mod monitor;
 mod notices;
 mod order;
@@ -324,6 +325,7 @@ fn api() -> Router<AppState> {
         .route("/directs", post(chat::open_direct))
         .route("/messages/{id}", patch(chat::edit_message).delete(chat::delete_message))
         .route("/messages/{id}/thread", get(chat::thread))
+        .route("/messages/{id}/edits", get(message_edits::versions))
         .route("/uploads", post(files::upload).layer(DefaultBodyLimit::max(files::MAX_UPLOAD)))
         .route("/files/{id}", get(files::serve))
         .route("/attachments/{id}", patch(files::edit_transcript))

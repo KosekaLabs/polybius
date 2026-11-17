@@ -1619,10 +1619,12 @@ async fn set_up_with(
         ));
     }
     system.push_str(&crate::channel_data::told(&data_folders, |c| view::data(&view::name(c))));
-    // That it is told when someone comes back online, downloads a file it sent or starts writing near it.
+    // That it is told when someone comes back online, downloads a file it sent, starts writing near it or edits a
+    // message addressed to it.
     system.push_str(crate::wake::TOLD);
     system.push_str(crate::downloads::TOLD);
     system.push_str(crate::writing::TOLD);
+    system.push_str(crate::message_edits::notice::TOLD);
     // The graphics cards, when the admin lets it use them.
     let gpu = match crate::agent_access::gpu_on(state, me.id).await {
         true => {
