@@ -13,6 +13,7 @@ mod builds;
 mod channels;
 mod chat;
 mod code;
+mod commits;
 mod composer;
 mod crash;
 mod data_folder;

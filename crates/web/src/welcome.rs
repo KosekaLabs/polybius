@@ -1,11 +1,19 @@
 //! The screen before signing in: sign in, or create an account with an invite (a link `/?invite=...` opens the
-//! sign-up form).
+//! sign-up form). Signing up asks the account (name, username, password) and how the agents' commits for the person
+//! are made (the name and address on them, signed or not, in their name or the agent's: see `commits.rs`); and, if they
+//! like, their language, theme, picture and GitHub account, each with what it would be anyway. All of it changes in
+//! the settings later.
 
-use polybius_protocol::{SignIn, SignUp, User};
+use polybius_protocol::{LinkGithub, SignIn, SignUp, Theme, User};
 use sycamore::prelude::*;
+use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::{api, i18n::tr, store::Store};
+use crate::{
+    api, appearance,
+    i18n::{self, Choice, Language, tr, trf},
+    store::Store,
+};
 
 /// The invite in the address (`?invite=...`), if any.
 fn invite_in_url() -> Option<String> {
@@ -29,6 +37,57 @@ fn field(label: &'static str, kind: &'static str, value: Signal<String>, autocom
     }
 }
 
+/// A field the person may leave empty, with what it would be then shown in it (`placeholder`, kept current).
+fn field_or(
+    label: &'static str,
+    kind: &'static str,
+    value: Signal<String>,
+    autocomplete: &'static str,
+    placeholder: impl Fn() -> String + 'static,
+) -> View {
+    view! {
+        label(class="block") {
+            span(class="label") { (label) }
+            input(class="field", r#type=kind, autocomplete=autocomplete, autocapitalize="off", placeholder=placeholder, bind:value=value)
+        }
+    }
+}
+
+/// A switch with its words beside it and a hint under them.
+fn switch_row(label: &'static str, hint: &'static str, on: Signal<bool>) -> View {
+    view! {
+        div(class="space-y-1/2") {
+            div(class="flex flex-wrap items-center justify-between gap-1") {
+                span(class="label mb-0") { (label) }
+                (crate::ui::switch(move || on.get(), move |now| on.set(now), label))
+            }
+            p(class="hint") { (hint) }
+        }
+    }
+}
+
+/// The host people open Polybius at, which the address Polybius gives a person's commits ends with.
+fn host() -> String {
+    web_sys::window().and_then(|w| w.location().hostname().ok()).filter(|h| !h.is_empty()).unwrap_or_else(|| "polybius".into())
+}
+
+/// What a new account chose besides itself, done once it is made (signed in): its picture and its GitHub account. What
+/// fails is said, and the account stays: the settings can do it again.
+async fn after_sign_up(store: Store, picture: Option<web_sys::File>, github: String) {
+    if let Some(file) = picture {
+        let square = crate::settings::square_picture(&file).await;
+        if let Err(e) = api::send_blob::<User>("PUT", "/api/me/avatar", &square).await {
+            store.fail(e);
+        }
+    }
+    let login = github.trim().trim_start_matches('@').to_owned();
+    if !login.is_empty()
+        && let Err(e) = api::put::<User>("/api/me/github", &LinkGithub { login }).await
+    {
+        store.fail(e);
+    }
+}
+
 #[component]
 pub fn Welcome() -> View {
     let store = use_context::<Store>();
@@ -37,6 +96,16 @@ pub fn Welcome() -> View {
     let username = create_signal(String::new());
     let display_name = create_signal(String::new());
     let password = create_signal(String::new());
+    // How the agents' commits for the person are made.
+    let commit_name = create_signal(String::new());
+    let commit_email = create_signal(String::new());
+    let sign_commits = create_signal(true);
+    let agents_commit = create_signal(true);
+    // What they may choose besides, each as it would be anyway.
+    let language = create_signal(i18n::chosen());
+    let theme = create_signal(appearance::remembered().0);
+    let picture = create_signal(None::<web_sys::File>);
+    let github = create_signal(String::new());
     let busy = create_signal(false);
     let problem = create_signal(None::<String>);
 
@@ -56,13 +125,18 @@ pub fn Welcome() -> View {
                         username: username.get_clone(),
                         display_name: display_name.get_clone(),
                         password: password.get_clone(),
-                        commit_name: String::new(),
-                        commit_email: String::new(),
-                        sign_commits: true,
-                        agents_commit: true,
-                        language: String::new(),
+                        commit_name: commit_name.get_clone(),
+                        commit_email: commit_email.get_clone(),
+                        sign_commits: sign_commits.get(),
+                        agents_commit: agents_commit.get(),
+                        language: language.get().code().to_owned(),
                     };
-                    api::post::<User>("/api/users", &form).await
+                    let made = api::post::<User>("/api/users", &form).await;
+                    if made.is_ok() {
+                        i18n::keep(language.get());
+                        after_sign_up(store, picture.get_clone(), github.get_clone()).await;
+                    }
+                    made
                 }
                 _ => {
                     let form = SignIn { username: username.get_clone(), password: password.get_clone() };
@@ -143,6 +217,12 @@ pub fn Welcome() -> View {
                         view! {}
                     })
                 }
+                (if signing_up.get() {
+                    commits_part(display_name, username, commit_name, commit_email, sign_commits, agents_commit)
+                } else {
+                    view! {}
+                })
+                (if signing_up.get() { more_part(language, theme, picture, github) } else { view! {} })
                 (match problem.get_clone() {
                     Some(text) => view! { p(class="rounded bg-[var(--record-soft)] px-2 py-1 text-sm text-record") { (text) } },
                     None => view! {},
@@ -167,6 +247,117 @@ pub fn Welcome() -> View {
                 } else {
                     view! {}
                 })
+            }
+        }
+    }
+}
+
+/// The sign-up's part on the agents' commits for the person: by whom, signed, in whose name.
+fn commits_part(
+    display_name: Signal<String>,
+    username: Signal<String>,
+    commit_name: Signal<String>,
+    commit_email: Signal<String>,
+    sign_commits: Signal<bool>,
+    agents_commit: Signal<bool>,
+) -> View {
+    // What each field is when left empty: the name shown, and the username at this host.
+    let name_then = move || {
+        let shown = display_name.get_clone();
+        if shown.trim().is_empty() { username.get_clone() } else { shown.trim().to_owned() }
+    };
+    let email_then = move || {
+        let user = username.get_clone();
+        let user = if user.trim().is_empty() { tr("username").to_owned() } else { user.trim().to_lowercase() };
+        format!("{user}@{}", host())
+    };
+    view! {
+        div(class="space-y-2") {
+            div(class="space-y-1/3") {
+                h2(class="text-base font-semibold tracking-tight") { (tr("Your commits")) }
+                p(class="text-sm text-muted") { (tr("The commits the agents make for you carry these.")) }
+            }
+            (field_or(tr("Name on commits"), "text", commit_name, "name", name_then))
+            (field_or(tr("Address on commits"), "email", commit_email, "email", email_then))
+            p(class="hint") {
+                (tr("Empty, it is the one shown, or GitHub's own address for you once you link your GitHub account. GitHub verifies a signed commit only if its address is your GitHub account's."))
+            }
+            (switch_row(
+                tr("Sign my commits"),
+                tr("Polybius signs them with a key of your own, which you add to GitHub, so GitHub shows them as Verified."),
+                sign_commits,
+            ))
+            (switch_row(
+                tr("Let agents commit for me"),
+                tr("Off, an agent commits in its own name for you, signed with its own key, and says you asked."),
+                agents_commit,
+            ))
+        }
+    }
+}
+
+/// The sign-up's part the person may leave as it is: their language (the browser's), their theme (this device's), a
+/// picture and their GitHub account (none).
+fn more_part(
+    language: Signal<Choice>,
+    theme: Signal<Theme>,
+    picture: Signal<Option<web_sys::File>>,
+    github: Signal<String>,
+) -> View {
+    let mut languages = vec![(Choice::Automatic, tr("Automatic").to_owned())];
+    languages.extend(Language::ALL.map(|l| (Choice::Chosen(l), l.name().to_owned())));
+    let pick_language = move |choice: Choice| language.set(choice);
+    let language_control =
+        crate::ui::choice(languages, move || Some(language.get()), pick_language, "", tr("Language"), tr("Language"));
+    let themes: Vec<(Theme, String)> = Theme::ALL.iter().map(|t| (*t, crate::settings::theme_name(*t).to_owned())).collect();
+    let pick_theme = move |t: Theme| {
+        theme.set(t);
+        appearance::change(t, appearance::remembered().1);
+    };
+    let theme_control = crate::ui::choice(themes, move || Some(theme.get()), pick_theme, "", tr("Theme"), tr("Theme"));
+    let picker = create_node_ref();
+    let on_picture = move |e: web_sys::Event| {
+        if let Some(file) = crate::settings::picked_file(&e) {
+            picture.set(Some(file));
+        }
+    };
+    let browser = i18n::browser_language().name();
+    view! {
+        details(class="group space-y-2") {
+            summary(class="cursor-pointer select-none text-sm text-muted hover:text-text") { (tr("More, if you like")) }
+            div(class="space-y-2 pt-1") {
+                div(class="space-y-1/2") {
+                    div(class="flex flex-wrap items-center justify-between gap-1") {
+                        span(class="label mb-0") { (tr("Language")) }
+                        (language_control)
+                    }
+                    p(class="hint") {
+                        (trf("Automatic follows the browser's language ({language} here).", &[("language", &browser)]))
+                    }
+                }
+                div(class="flex flex-wrap items-center justify-between gap-1") {
+                    span(class="label mb-0") { (tr("Theme")) }
+                    (theme_control)
+                }
+                div(class="flex flex-wrap items-center justify-between gap-1") {
+                    span(class="label mb-0") { (tr("Picture")) }
+                    div(class="flex flex-wrap items-center gap-1") {
+                        input(r#ref=picker, r#type="file", accept="image/png,image/jpeg,image/gif,image/webp,image/*", class="hidden", on:change=on_picture)
+                        (move || match picture.with(|p| p.as_ref().map(web_sys::File::name)) {
+                            Some(name) => view! {
+                                span(class="max-w-40 truncate text-sm text-muted") { (name) }
+                                button(r#type="button", class="btn", on:click=move |_| picture.set(None)) { (tr("Remove")) }
+                            },
+                            None => view! {},
+                        })
+                        button(r#type="button", class="btn btn-glass", on:click=move |_| {
+                            if let Some(input) = picker.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) { input.click(); }
+                        }) {
+                            (crate::ui::icon("camera-add", "h-[18px] w-[18px]")) (tr("Choose"))
+                        }
+                    }
+                }
+                (field_or(tr("GitHub username"), "text", github, "off", || tr("None").to_owned()))
             }
         }
     }
