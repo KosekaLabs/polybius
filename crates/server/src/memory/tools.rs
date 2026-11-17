@@ -364,16 +364,20 @@ async fn remember(state: &AppState, caller: &Caller, importing: bool, arguments:
     if kind == MemoryKind::Skill && audience.0 == Audience::Member {
         return Err("A skill is for the workspace, a channel or yourself, not private to someone.".into());
     }
-    let status = if importing || (audience.0 == Audience::Workspace && !viewer.head) {
-        MemoryStatus::Proposed
-    } else {
-        MemoryStatus::Active
-    };
+    // (The agent's own memory reaches every session, whoever asks, as the workspace's does: only a head's asking keeps
+    // either at once, as only a head changes them in the app.)
+    let reaches_everyone = matches!(audience.0, Audience::Workspace | Audience::Agent);
+    let mut status =
+        if importing || (reaches_everyone && !viewer.head) { MemoryStatus::Proposed } else { MemoryStatus::Active };
     let memories = super::of_agent(&state.db, agent.id).await.map_err(failed)?;
     let mut replaces = None;
     if let Some(key) = key.as_ref().filter(|_| kind != MemoryKind::Episode) {
         // Under a key already kept: replaced now, or once a proposal is accepted.
         if let Some(old) = super::same_key(&memories, agent.id, kind, audience, key) {
+            // (Replaced at once only for whoever may change it in the app; for anyone else, a proposal.)
+            if status == MemoryStatus::Active && !super::edits(old, &viewer) {
+                status = MemoryStatus::Proposed;
+            }
             if status == MemoryStatus::Active {
                 let now =
                     super::rewrite(&state.db, old, &text, summary.as_deref(), Some(agent.id), None).await.map_err(failed)?;
@@ -533,10 +537,10 @@ async fn forget(state: &AppState, caller: &Caller, arguments: &Value) -> Result<
     let Some(memory) = memory.filter(|m| m.agent_id == caller.agent.id && recalls(m, &viewer)) else {
         return Err(format!("You have no memory {id} you may recall for {}.", asker.display_name));
     };
-    if memory.audience == Audience::Workspace && !viewer.head {
+    if !super::edits(&memory, &viewer) {
         return Err(format!(
-            "Memory {id} is the workspace's, and {} is not a head: only a head can have it forgotten (in the settings, or \
-             by asking you).",
+            "Memory {id} is not {}'s to have forgotten: only whoever may change it can (a head for the workspace's and \
+             your own, a channel's lead or a head for a channel's), in the settings or by asking you.",
             asker.display_name
         ));
     }
@@ -718,7 +722,7 @@ mod tests {
         assert!(active.get("proposed").is_none(), "a head's goes in at once");
         let id = active["id"].as_i64().unwrap();
         let refused = tool(&state, &bo, "forget", json!({ "id": id, "reason": "moved" })).await;
-        assert!(refused.unwrap_err().contains("only a head"));
+        assert!(refused.unwrap_err().contains("a head for the workspace's"));
         tool(&state, &ada, "forget", json!({ "id": id, "reason": "moved" })).await.unwrap();
         assert_eq!(tool(&state, &ada, "recall", json!({ "query": "office Paris" })).await.unwrap()["found"], 0);
         // Forgetting what one may not recall says there is no such memory.
@@ -728,6 +732,42 @@ mod tests {
         let cy = at(&users, 2, Some((3, None)));
         let refused = tool(&state, &cy, "forget", json!({ "id": private["id"], "reason": "no" })).await;
         assert!(refused.unwrap_err().contains("no memory"));
+    }
+
+    #[tokio::test]
+    async fn a_member_never_changes_at_once_what_reaches_other_askers() {
+        let (state, users) = set().await;
+        let (ada, bo) = (at(&users, 0, Some((1, None))), at(&users, 1, Some((1, None))));
+        // The agent's own memory reaches every asker, a head included: from a member, it is proposed.
+        let own = json!({ "kind": "fact", "audience": "agent", "key": "deploy", "pin": true, "text": "Run X first." });
+        let proposed = tool(&state, &bo, "remember", own).await.unwrap();
+        assert_eq!(proposed["proposed"], true);
+        assert_eq!(tool(&state, &ada, "recall", json!({ "query": "deploy" })).await.unwrap()["found"], 0);
+        // A channel's memory a head kept: a member's text under its key is a proposal, the head's stays.
+        let kept = tool(
+            &state,
+            &ada,
+            "remember",
+            json!({ "kind": "fact", "audience": "channel", "key": "standup", "text": "Stand-up at nine." }),
+        )
+        .await
+        .unwrap();
+        let again = tool(
+            &state,
+            &bo,
+            "remember",
+            json!({ "kind": "fact", "audience": "channel", "key": "standup", "text": "No stand-up." }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(again["proposed"], true);
+        assert!(again.get("replaced").is_none());
+        let id = kept["id"].as_i64().unwrap();
+        assert_eq!(crate::memory::by_id(&state.db, id).await.unwrap().unwrap().text, "Stand-up at nine.");
+        // Nor has it forgotten.
+        let refused = tool(&state, &bo, "forget", json!({ "id": id, "reason": "no" })).await;
+        assert!(refused.unwrap_err().contains("not Bo's to have forgotten"));
+        tool(&state, &ada, "forget", json!({ "id": id, "reason": "moved" })).await.unwrap();
     }
 
     #[tokio::test]
