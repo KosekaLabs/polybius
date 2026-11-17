@@ -79,12 +79,20 @@ impl From<Arc<[Id]>> for Audience {
     }
 }
 
-/// In a direct conversation between `writer` and one other party, that party (and whether it is an agent). None in a
-/// channel, in notes to self, or for someone not in it.
+/// In a direct conversation between `writer` and one other party, that party (and whether it is an agent); in the
+/// writer's notes to self, the writer. None in a channel, or for someone not in it.
 pub async fn other_party(db: &Db, channel: &Channel, writer: Id) -> Option<Party> {
+    if own_notes(channel, writer) {
+        return Some(Party { id: writer, agent: false });
+    }
     let other = other_member(channel, writer)?;
     let agent = crate::auth::user_by_id(db, other).await.ok().flatten()?.is_agent;
     Some(Party { id: other, agent })
+}
+
+/// Whether `channel` is `writer`'s notes to self: a direct conversation with no one else in it.
+fn own_notes(channel: &Channel, writer: Id) -> bool {
+    channel.kind == ChannelKind::Direct && channel.members[..] == [writer]
 }
 
 /// The other member of a direct conversation between `writer` and one other party.
@@ -122,19 +130,20 @@ impl Status {
     pub fn seen_by(&self, viewer: Id) -> PartyStatus {
         let mut status = self.shown.clone();
         if status.activity == Some(Activity::Typing) {
-            status.writing_to = Some(writing_to(&self.with, viewer));
+            status.writing_to = Some(writing_to(&self.with, viewer, self.shown.user_id));
         }
         status
     }
 }
 
-/// To whom someone writes, for `viewer`, from the other party of each direct conversation they write in: to the viewer,
-/// else to an agent (not the viewer), else to others (a person who is not the viewer, or a channel). Where they write
-/// in several places, the first of these wins.
-pub fn writing_to(with: &[Party], viewer: Id) -> WritingTo {
+/// To whom `writer` writes, for `viewer`, from the other party of each direct conversation they write in: to the
+/// viewer, else to an agent (not the viewer) or to themselves (their notes: grinding too, for anyone else), else to
+/// others (a person who is not the viewer, or a channel). Where they write in several places, the first of these wins.
+pub fn writing_to(with: &[Party], viewer: Id, writer: Id) -> WritingTo {
     let each = with.iter().map(|party| match party {
         Party { id, .. } if *id == viewer => WritingTo::You,
         Party { agent: true, .. } => WritingTo::Agent,
+        Party { id, .. } if *id == writer => WritingTo::Agent,
         Party { .. } => WritingTo::Others,
     });
     each.max().unwrap_or(WritingTo::Others)
@@ -1081,21 +1090,25 @@ mod tests {
     #[test]
     fn to_whom_someone_writes_for_each_viewer() {
         // To the viewer, in their direct conversation; to an agent who is not the viewer; else to others.
-        assert_eq!(writing_to(&[person(ADA)], ADA), WritingTo::You);
-        assert_eq!(writing_to(&[person(ADA)], BO), WritingTo::Others);
-        assert_eq!(writing_to(&[agent(AGENT)], ADA), WritingTo::Agent);
+        assert_eq!(writing_to(&[person(ADA)], ADA, CY), WritingTo::You);
+        assert_eq!(writing_to(&[person(ADA)], BO, CY), WritingTo::Others);
+        assert_eq!(writing_to(&[agent(AGENT)], ADA, CY), WritingTo::Agent);
         // In a channel (no other party).
-        assert_eq!(writing_to(&[], ADA), WritingTo::Others);
+        assert_eq!(writing_to(&[], ADA, CY), WritingTo::Others);
         // An agent looking, written to.
-        assert_eq!(writing_to(&[agent(AGENT)], AGENT), WritingTo::You);
-        assert_eq!(writing_to(&[person(ADA)], AGENT), WritingTo::Others);
+        assert_eq!(writing_to(&[agent(AGENT)], AGENT, CY), WritingTo::You);
+        assert_eq!(writing_to(&[person(ADA)], AGENT, CY), WritingTo::Others);
         // In several places at once: to you first, then to an agent, then to others.
         let both = [person(ADA), agent(AGENT)];
-        assert_eq!(writing_to(&both, ADA), WritingTo::You);
-        assert_eq!(writing_to(&both, AGENT), WritingTo::You);
-        assert_eq!(writing_to(&both, BO), WritingTo::Agent);
-        assert_eq!(writing_to(&[person(BO), person(ADA)], ADA), WritingTo::You);
-        assert_eq!(writing_to(&[person(BO), agent(ROBOT), agent(AGENT)], AGENT), WritingTo::You);
+        assert_eq!(writing_to(&both, ADA, CY), WritingTo::You);
+        assert_eq!(writing_to(&both, AGENT, CY), WritingTo::You);
+        assert_eq!(writing_to(&both, BO, CY), WritingTo::Agent);
+        assert_eq!(writing_to(&[person(BO), person(ADA)], ADA, CY), WritingTo::You);
+        assert_eq!(writing_to(&[person(BO), agent(ROBOT), agent(AGENT)], AGENT, CY), WritingTo::You);
+        // In their notes to self: grinding for everyone else, writing for themselves.
+        assert_eq!(writing_to(&[person(CY)], ADA, CY), WritingTo::Agent);
+        assert_eq!(writing_to(&[person(CY)], AGENT, CY), WritingTo::Agent);
+        assert_eq!(writing_to(&[person(CY)], CY, CY), WritingTo::You);
     }
 
     fn conversation(kind: &str, members: &[Id]) -> Channel {
@@ -1111,6 +1124,11 @@ mod tests {
         assert_eq!(other_member(&conversation("direct", &[CY]), CY), None);
         assert_eq!(other_member(&conversation("channel", &[CY, ADA]), CY), None);
         assert_eq!(other_member(&conversation("direct", &[CY, ADA]), BO), None);
+        // Notes to self are the writer's own, and no one else's.
+        assert!(own_notes(&conversation("direct", &[CY]), CY));
+        assert!(!own_notes(&conversation("direct", &[CY]), ADA));
+        assert!(!own_notes(&conversation("direct", &[CY, ADA]), CY));
+        assert!(!own_notes(&conversation("channel", &[CY]), CY));
     }
 
     /// Typing in place `channel_id`, with its other party if it is a direct conversation.
