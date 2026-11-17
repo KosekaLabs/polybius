@@ -76,25 +76,7 @@ pub(crate) async fn record(
     after: &str,
     at: i64,
 ) -> turso::Result<()> {
-    let last: Option<i64> = {
-        let mut rows = conn.query("SELECT MAX(n) FROM message_edits WHERE message_id = ?1", [message.id]).await?;
-        match rows.next().await? {
-            Some(row) => row.get(0)?,
-            None => None,
-        }
-    };
-    let n = match last {
-        Some(last) => last + 1,
-        None => {
-            let since = message.edited_at.unwrap_or(message.created_at);
-            conn.execute(
-                "INSERT INTO message_edits (message_id, n, at, change) VALUES (?1, 0, ?2, ?3)",
-                (message.id, since, before),
-            )
-            .await?;
-            1
-        }
-    };
+    let n = first_kept(conn, message, before).await? + 1;
     let change = delta::to_json(&delta::between(before, after));
     conn.execute(
         "INSERT INTO message_edits (message_id, n, at, change) VALUES (?1, ?2, ?3, ?4)",
@@ -102,6 +84,31 @@ pub(crate) async fn record(
     )
     .await?;
     Ok(())
+}
+
+/// Keeps the text of `message` as it is now as its first version, if its history has not begun (files are added to
+/// it, its text unchanged, and it is dated anew: its history still says it was posted with that text).
+pub(crate) async fn keep_first(conn: &turso::Connection, message: &Message) -> turso::Result<()> {
+    first_kept(conn, message, &message.body).await.map(drop)
+}
+
+/// The number of the last version kept of `message`, after keeping `before` (its text before an edit) as its first
+/// if its history has not begun.
+async fn first_kept(conn: &turso::Connection, message: &Message, before: &str) -> turso::Result<i64> {
+    let last: Option<i64> = {
+        let mut rows = conn.query("SELECT MAX(n) FROM message_edits WHERE message_id = ?1", [message.id]).await?;
+        match rows.next().await? {
+            Some(row) => row.get(0)?,
+            None => None,
+        }
+    };
+    if let Some(last) = last {
+        return Ok(last);
+    }
+    let since = message.edited_at.unwrap_or(message.created_at);
+    conn.execute("INSERT INTO message_edits (message_id, n, at, change) VALUES (?1, 0, ?2, ?3)", (message.id, since, before))
+        .await?;
+    Ok(0)
 }
 
 /// The history of `message`: as kept, or, for one never edited since Polybius kept edits, its text as it is (dated by
@@ -231,7 +238,7 @@ mod tests {
                 State(state.clone()),
                 CurrentUser(ada.clone()),
                 Path(posted.id),
-                Json(EditMessage { body: body.into() }),
+                Json(EditMessage { body: body.into(), attachments: Vec::new() }),
             )
         };
         // Never edited: its one version is its text, from its posting.
@@ -311,7 +318,7 @@ mod tests {
             State(state.clone()),
             CurrentUser(ada.clone()),
             Path(posted.id),
-            Json(EditMessage { body: "Third.".into() }),
+            Json(EditMessage { body: "Third.".into(), attachments: Vec::new() }),
         )
         .await
         .unwrap()
