@@ -1143,6 +1143,12 @@ impl Task {
         drop(held);
         self.offer().await;
         crate::jobs::ended(&self.state.db, self.at, is_error && !stopped).await;
+        // (A turn that failed with its context near full may have failed for want of room, Claude Code's compaction
+        // being off: every next one would too, in this session. It rolls over: the next input starts a fresh one.)
+        if is_error && !stopped && crate::rollover::near_full(self.at) {
+            tracing::warn!("The agent's session in channel {} failed with its context near full: it rolls over", self.at.0);
+            roll(self.at);
+        }
         // (Its own answer, sent through its draft, is not posted again; a failure is said, by Polybius.)
         let sent_here = self.rested() && !is_error;
         let (answer, notice) = if is_error {

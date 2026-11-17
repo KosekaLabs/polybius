@@ -366,6 +366,13 @@ pub fn measured(place: Place, tokens: u64) -> Due {
     Due::Nothing
 }
 
+/// Whether `place`'s session was last measured at its notice or past it (its context near full). Claude Code's own
+/// compaction is off, so a turn that then fails may have failed for want of room, and would fail again in it: the
+/// session rolls over (see `work::session`).
+pub fn near_full(place: Place) -> bool {
+    trackers().get(&place).is_some_and(|tracker| tracker.tokens.is_some_and(|tokens| tokens >= notice_at(tracker.window().0)))
+}
+
 /// The harness said `place`'s session works in a window of `window` tokens.
 pub fn reported(place: Place, window: u64) {
     if let Some(tracker) = trackers().get_mut(&place) {
@@ -623,9 +630,13 @@ mod tests {
     async fn the_notice_comes_once_then_the_safety_net() {
         let (state, data, _users) = crate::agent_tools::tests::workspace("rollover-notice").await;
         let place = (77_001, None);
-        begin(&state, place, "s1", 4, Some("claude-opus-5-5")).await;
+        // (An agent of its own: the trackers are the process's, and another test reads what its agent's sessions report.)
+        let agent = 77_004;
+        begin(&state, place, "s1", agent, Some("claude-opus-5-5")).await;
         assert_eq!(measured(place, 100_000), Due::Nothing);
+        assert!(!near_full(place), "a turn failing now is no matter of room");
         let Due::Notice(words) = measured(place, 873_400) else { panic!("the notice") };
+        assert!(near_full(place), "a turn failing now may be for want of room: the session rolls over");
         assert!(words.starts_with("Your context holds about 873,000 of 1,000,000 tokens."), "{words}");
         assert!(words.contains("key `handoff`") && words.contains("call `rollover`") && words.contains("at 984,000"));
         assert_eq!(measured(place, 900_000), Due::Nothing, "told once");
@@ -638,16 +649,16 @@ mod tests {
         assert!(ask(place, true));
         assert_eq!(rolling(place), Some(Rolling::Asked { go_on: true }));
         // The same session resumed keeps what it was told; another starts anew, measured against its own window.
-        begin(&state, place, "s1", 4, Some("claude-opus-5-5")).await;
+        begin(&state, place, "s1", agent, Some("claude-opus-5-5")).await;
         assert_eq!(measured(place, 996_000), Due::Nothing);
-        begin(&state, place, "s2", 4, Some("claude-haiku-4-5")).await;
+        begin(&state, place, "s2", agent, Some("claude-haiku-4-5")).await;
         assert_eq!(rolling(place), None);
         assert!(matches!(measured(place, 170_000), Due::Notice(words) if words.contains("of 200,000 tokens")));
         // What the harness says beats the name; the heads' setting beats both.
         reported(place, 400_000);
         assert_eq!(status(place).unwrap()["rolls_over_at"], 384_000);
-        crate::db::set_setting(&state.db, &key(4), Some("300000")).await.unwrap();
-        begin(&state, place, "s2", 4, None).await;
+        crate::db::set_setting(&state.db, &key(agent), Some("300000")).await.unwrap();
+        begin(&state, place, "s2", agent, None).await;
         assert_eq!(status(place).unwrap()["window"], 300_000);
         assert_eq!(status(place).unwrap()["notice"], "given");
         drop(state);
