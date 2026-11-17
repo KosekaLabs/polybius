@@ -329,6 +329,10 @@ fn not_there(path: &str, e: &std::io::Error) -> ApiError {
 pub struct DataQuery {
     #[serde(default)]
     path: String,
+    /// For a file: the most it may weigh, in bytes, to be sent (a channel's page reading it asks no more than it can
+    /// hold); a larger file is refused. None: any size.
+    #[serde(default)]
+    largest: Option<u64>,
 }
 
 /// `GET /api/channels/{id}/data`: a channel's data folder: whether it is there, what its files weigh and how many there
@@ -363,8 +367,8 @@ pub async fn list(
     listed.map(Json).map_err(|e| not_there(&query.path, &e))
 }
 
-/// `GET /api/channels/{id}/data/file?path=`: a file of a channel's data folder, downloaded as it is then, however
-/// large.
+/// `GET /api/channels/{id}/data/file?path=&largest=`: a file of a channel's data folder, downloaded as it is then,
+/// however large, unless `largest` says the most it may weigh.
 pub async fn file(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -381,6 +385,15 @@ pub async fn file(
             .map_err(|_| ApiError::Internal)?
     };
     let file = opened.map_err(|e| not_there(&query.path, &e))?;
+    if let Some(largest) = query.largest {
+        let size = file.metadata().map_err(|e| not_there(&query.path, &e))?.len();
+        if size > largest {
+            return Err(ApiError::BadRequest(format!(
+                "{} is too large to read here: {size} bytes, more than {largest}.",
+                query.path
+            )));
+        }
+    }
     // Read in pieces as it is sent, never whole in memory.
     let chunks = futures_util::stream::unfold(Some(file), |file| async move {
         let mut file = file?;
@@ -534,13 +547,14 @@ mod tests {
         let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
         let get = |who: &User| view(State(state.clone()), CurrentUser(who.clone()), Path(general.id));
         let list_at = |who: &User, path: &str| {
-            let query = Query(DataQuery { path: path.to_owned() });
+            let query = Query(DataQuery { path: path.to_owned(), largest: None });
             list(State(state.clone()), CurrentUser(who.clone()), Path(general.id), query)
         };
-        let download = |who: &User, path: &str| {
-            let query = Query(DataQuery { path: path.to_owned() });
+        let download_at_most = |who: &User, path: &str, largest: Option<u64>| {
+            let query = Query(DataQuery { path: path.to_owned(), largest });
             file(State(state.clone()), CurrentUser(who.clone()), Path(general.id), query)
         };
+        let download = |who: &User, path: &str| download_at_most(who, path, None);
         // Not there yet: nothing in it, and nothing to list.
         let none = get(bo).await.unwrap().0;
         assert!(!none.exists && none.size == 0 && none.path.is_empty());
@@ -566,6 +580,16 @@ mod tests {
         assert!(matches!(download(bo, "runs/secret").await, Err(ApiError::NotFound(_))));
         assert!(matches!(download(bo, "away/secret").await, Err(ApiError::NotFound(_))));
         assert!(matches!(download(bo, "runs").await, Err(ApiError::NotFound(_))));
+        // Asked for no more than it can hold (a page reading it), a file larger is refused, one as large is sent.
+        let refused = download_at_most(bo, "Models/unit.genes", Some(999)).await;
+        assert!(
+            matches!(&refused, Err(ApiError::BadRequest(e)) if e.contains("1000 bytes")),
+            "{:?}",
+            refused.as_ref().err().map(ToString::to_string)
+        );
+        let sent = download_at_most(bo, "Models/unit.genes", Some(1000)).await.unwrap();
+        assert_eq!(axum::body::to_bytes(sent.into_body(), usize::MAX).await.unwrap().len(), 1000);
+        assert!(matches!(download_at_most(cy, "notes.txt", Some(10)).await, Err(ApiError::NotFound(_))));
         // Archived, it stays; deleted, it goes, and its channel's own folder with it.
         crate::archive::archive(&state, ada, general.id).await.unwrap();
         assert!(folder.is_dir());
