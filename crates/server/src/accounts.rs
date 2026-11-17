@@ -278,7 +278,7 @@ pub fn role_of(id: &str) -> Role {
 // The adoption.
 
 /// The first workspace's slug, for the workspace laid out as `layout` whose database is `db`: its folder's name in the
-/// new layout; in the legacy one its name's (`koseka` for "Koseka"), else `main`.
+/// new layout; in the legacy one its name's (`atlas` for "Atlas"), else `main`.
 async fn first_slug(db: &Db, layout: &Layout) -> ApiResult<String> {
     if let Layout::V2 { workspace, .. } = layout {
         return Ok(workspace.clone());
@@ -922,8 +922,8 @@ mod tests {
         rows.next().await.unwrap().unwrap().get(0).unwrap()
     }
 
-    /// A workspace's database shaped like one from before the accounts: Amon (head, admin), Qwent (a member who may
-    /// update and watch the server, passed on by Amon), Kai (a member who left no session), the agent; their sessions
+    /// A workspace's database shaped like one from before the accounts: Ada (head, admin), Bo (a member who may
+    /// update and watch the server, passed on by Ada), Cy (a member who left no session), the agent; their sessions
     /// (one ended), invites (one open, one used, one past), devices, notification subscriptions, settings of the
     /// installation and of each person, channels, messages.
     async fn workspace_from_before(folder: &std::path::Path) {
@@ -935,25 +935,25 @@ mod tests {
             .execute_batch(&format!(
                 "INSERT INTO users (username, display_name, password_hash, role, is_agent, avatar, github_login, github_id,
                                     bio, created_at)
-                 VALUES ('amon', 'Amon', 'hash-amon', 'head', 0, 5, 'AmonR', 77, 'Runs it.', 1),
-                        ('qwent', 'Qwent', 'hash-qwent', 'member', 0, NULL, NULL, NULL, '', 2),
+                 VALUES ('ada', 'Ada', 'hash-ada', 'head', 0, 5, 'AdaR', 77, 'Runs it.', 1),
+                        ('bo', 'Bo', 'hash-bo', 'member', 0, NULL, NULL, NULL, '', 2),
                         ('claude', 'Claude', '!', 'agent', 1, 9, NULL, NULL, 'The agent.', 3),
-                        ('kai', 'Kai', 'hash-kai', 'member', 0, NULL, NULL, NULL, '', 4);
+                        ('cy', 'Cy', 'hash-cy', 'member', 0, NULL, NULL, NULL, '', 4);
                  INSERT INTO grants (user_id, power, granted_by, granted_at)
                  VALUES (1, 'admin', NULL, 1), (2, 'update', 1, 2), (2, 'monitor_passed', 1, 3);
                  INSERT INTO sessions (token_hash, user_id, created_at, expires_at)
-                 VALUES ('s-amon', 1, 1, {far}), ('s-qwent', 2, 1, {far}), ('s-old', 4, 1, 2);
+                 VALUES ('s-ada', 1, 1, {far}), ('s-bo', 2, 1, {far}), ('s-old', 4, 1, 2);
                  INSERT INTO invites (token_hash, created_by, created_at, expires_at, used_by)
                  VALUES ('i-open', 1, 1, {far}, NULL), ('i-used', 1, 1, {far}, 2), ('i-past', 1, 1, 2, NULL);
                  INSERT INTO devices (user_id, key, name, kind, theme, mode, dark, first_seen, last_active)
-                 VALUES (1, 'amon-phone-key', 'iPhone', 'phone', 'clay', 'dark', 1, 1, 5),
-                        (2, 'qwent-laptop-key', 'Mac', 'laptop', 'mono', 'system', 0, 1, 6);
+                 VALUES (1, 'ada-phone-key', 'iPhone', 'phone', 'clay', 'dark', 1, 1, 5),
+                        (2, 'bo-laptop-key', 'Mac', 'laptop', 'mono', 'system', 0, 1, 6);
                  INSERT INTO push_subscriptions (endpoint, user_id, p256dh, auth, created_at)
-                 VALUES ('https://push.example/amon', 1, 'p', 'a', 1);
+                 VALUES ('https://push.example/ada', 1, 'p', 'a', 1);
                  INSERT INTO settings (key, value)
-                 VALUES ('space_name', 'Koseka'), ('update_source', '/srv/polybius.git'), ('update_follows', 'dev'),
+                 VALUES ('space_name', 'Atlas'), ('update_source', '/srv/polybius.git'), ('update_follows', 'dev'),
                         ('backup_folder', '/backup'), ('port', '4444'), ('builds_on', '1'), ('language:2', 'fr'),
-                        ('commit_name:1', 'Amon R.'), ('agent_name', 'Claude'), ('agent_reads_own_channels', '0');
+                        ('commit_name:1', 'Ada R.'), ('agent_name', 'Claude'), ('agent_reads_own_channels', '0');
                  INSERT INTO channels (kind, name, display_name, created_by, created_at)
                  VALUES ('channel', 'polybius', 'Polybius', 1, 10), ('direct', '', '', 1, 11);
                  INSERT INTO members (channel_id, user_id, joined_at, role)
@@ -978,18 +978,18 @@ mod tests {
             workspaces(accounts).await.unwrap(),
             [WorkspaceRow {
                 id: 1,
-                slug: "koseka".into(),
-                name: "Koseka".into(),
+                slug: "atlas".into(),
+                name: "Atlas".into(),
                 folder: String::new(),
                 id_base: 0,
                 archived_at: None
             }]
         );
-        assert_eq!(*state.workspace, crate::workspaces::Here { id: 1, slug: "koseka".into(), id_base: 0 });
+        assert_eq!(*state.workspace, crate::workspaces::Here { id: 1, slug: "atlas".into(), id_base: 0 });
         // Everyone kept their id, their password, their picture and their GitHub link; the agent is the workspace's.
-        let amon = user(accounts, Some(1), 1).await.unwrap().unwrap();
-        assert_eq!((amon.username.as_str(), amon.role, amon.avatar, amon.github_id), ("amon", Role::Head, Some(5), Some(77)));
-        assert_eq!(person_by_username(accounts, "amon").await.unwrap(), Some((1, "hash-amon".into())));
+        let ada = user(accounts, Some(1), 1).await.unwrap().unwrap();
+        assert_eq!((ada.username.as_str(), ada.role, ada.avatar, ada.github_id), ("ada", Role::Head, Some(5), Some(77)));
+        assert_eq!(person_by_username(accounts, "ada").await.unwrap(), Some((1, "hash-ada".into())));
         assert_eq!(person_by_username(accounts, "claude").await.unwrap(), None, "an agent never signs in");
         assert_eq!(agents_of(accounts, 1).await.unwrap(), [3]);
         let roles: Vec<(Id, Role)> = {
@@ -1007,11 +1007,11 @@ mod tests {
             crate::access::powers(&state.db, &crate::auth::user_by_id(&state.db, 2).await.unwrap().unwrap()).await.unwrap();
         assert!(powers.may_update && powers.may_monitor && !powers.admin);
         // The sessions still open, the invite still open, the devices and subscriptions.
-        assert_eq!(session_user(accounts, "s-amon").await.unwrap(), Some(1));
+        assert_eq!(session_user(accounts, "s-ada").await.unwrap(), Some(1));
         assert_eq!(session_user(accounts, "s-old").await.unwrap(), None);
         assert_eq!(open_invite(accounts, "i-open").await.unwrap(), Some(1));
         assert_eq!(count(accounts, "SELECT COUNT(*) FROM invites").await, 1);
-        assert_eq!(count(accounts, "SELECT COUNT(*) FROM devices WHERE user_id = 1 AND key = 'amon-phone-key'").await, 1);
+        assert_eq!(count(accounts, "SELECT COUNT(*) FROM devices WHERE user_id = 1 AND key = 'ada-phone-key'").await, 1);
         assert_eq!(count(accounts, "SELECT COUNT(*) FROM push_subscriptions").await, 1);
         // The installation's settings and each person's own, not the workspace's.
         let setting = |key: &'static str| async move { crate::db::setting(accounts, key).await.unwrap() };
@@ -1019,16 +1019,16 @@ mod tests {
         assert_eq!(setting("port").await.as_deref(), Some("4444"));
         assert_eq!(setting("backup_folder").await.as_deref(), Some("/backup"));
         assert_eq!(setting("language:2").await.as_deref(), Some("fr"));
-        assert_eq!(setting("commit_name:1").await.as_deref(), Some("Amon R."));
+        assert_eq!(setting("commit_name:1").await.as_deref(), Some("Ada R."));
         assert_eq!(setting("agent_name").await, None);
         assert_eq!(setting("space_name").await, None);
         // The workspace's database keeps its own (a version rolled back to reads it), its parties as they were.
         assert_eq!(crate::db::setting(&state.db, "update_source").await.unwrap().as_deref(), Some("/srv/polybius.git"));
         let kept = crate::auth::user_where(&state.db, "id = ?1", 2).await.unwrap().unwrap();
-        assert_eq!(kept.1, "hash-qwent");
+        assert_eq!(kept.1, "hash-bo");
         assert_eq!(crate::auth::all_users(&state.db).await.unwrap().len(), 4);
         // A session opens the workspace for its person; a second start adopts nothing again.
-        assert_eq!(crate::auth::session_person(&state, "s-qwent").await.unwrap().map(|u| u.id), Some(2));
+        assert_eq!(crate::auth::session_person(&state, "s-bo").await.unwrap().map(|u| u.id), Some(2));
         drop(state);
         let state = crate::open_workspace(Layout::legacy(&folder)).await.unwrap();
         assert_eq!(count(&state.accounts, "SELECT COUNT(*) FROM users").await, 4);
