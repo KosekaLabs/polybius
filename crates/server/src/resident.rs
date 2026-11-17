@@ -987,6 +987,7 @@ step() { echo "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"too
 started() { echo "{\"type\":\"system\",\"subtype\":\"background_tasks_changed\",\"tasks\":[{\"task_id\":\"$1\",\"task_type\":\"$2\"}]}"; echo "{\"type\":\"system\",\"subtype\":\"task_started\",\"task_id\":\"$1\",\"is_backgrounded\":true}"; }
 ended() { echo "{\"type\":\"system\",\"subtype\":\"task_notification\",\"task_id\":\"$1\",\"status\":\"completed\"}"; echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'; }
 while IFS= read -r line; do
+  printf '%s\n' "$line" >> "${0%/*}/input.jsonl"
   case "$line" in
     *exit*) exit 0 ;;
   esac
@@ -1017,6 +1018,7 @@ while IFS= read -r line; do
       news=$held
       if [ "$held" = 1 ]; then ended b2; held=0; fi
       IFS= read -r more
+      printf '%s\n' "$more" >> "${0%/*}/input.jsonl"
       echo_it
       echo '{"type":"system","subtype":"task_notification","task_id":"f1","status":"completed"}'
       if [ "$news" = 1 ]; then echo '{"type":"user","message":{"role":"user","content":"<task-notification>"},"isReplay":true,"origin":{"kind":"task-notification"}}'; fi

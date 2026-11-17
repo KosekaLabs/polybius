@@ -1161,6 +1161,8 @@ async fn decide_proposal(state: &AppState, id: Id, me: &User, allow: bool) -> Ap
         }
         return Err(decided_already(&state.db, id).await);
     }
+    // (Whether there was no file before: no session under way shows one then.)
+    let new = base.is_none();
     let outcome = if allow {
         let layout = state.layout.clone();
         let written =
@@ -1193,6 +1195,11 @@ async fn decide_proposal(state: &AppState, id: Id, me: &User, allow: bool) -> Ap
         // (Polybius's word, as a notice of its own, not the agent's.)
         let body = format!("{} updated, approved by {}.", crate::work::INSTRUCTIONS, me.display_name);
         crate::ended::notice(state, &channel, &agent, thread_root, &body).await;
+    }
+    if outcome == "allowed" {
+        // Each session under way is told: its container shows the new text already (written in place).
+        let reached = crate::work::tell_every_session(&crate::instructions::changed(&me.display_name, new)).await;
+        tracing::info!("{reached} session(s) of the agent told that {} changed", crate::work::INSTRUCTIONS);
     }
     let card = crate::chat::message_by_id(&state.db, id).await?;
     card.and_then(|m| m.permission).map(Json).ok_or(ApiError::Internal)

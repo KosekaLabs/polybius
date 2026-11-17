@@ -69,6 +69,13 @@ pub async fn tell_session(at: crate::jobs::Place, text: &str) -> bool {
     session::note(at, text).await
 }
 
+/// Tells every live session something of Polybius's own that concerns them all (the workspace's instructions changed,
+/// or the agents' conduct): those at work at once, the others with their next input (see `session::tell_all`).
+/// Answers how many sessions it reaches.
+pub async fn tell_every_session(text: &str) -> usize {
+    session::tell_all(text).await
+}
+
 /// The workspace's instructions for agents, at its root.
 pub const INSTRUCTIONS: &str = "AGENTS.md";
 

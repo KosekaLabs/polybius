@@ -478,6 +478,8 @@ pub async fn serve(layout: Layout) -> Result<()> {
     // (A version just installed that already failed to start is rolled back here, before it opens the workspace.)
     deploy::recover(&layout);
     let state = open_workspace(layout.clone()).await?;
+    // (A change of the workspace's instructions the server stopped in the middle of is finished first.)
+    instructions::recover(&state.layout);
     // The invite printed at the last start is withdrawn, and a new one printed while there is no account (those made
     // with `polybius invite` stay).
     auth::forget_startup_invite(&state.db).await.context("Could not withdraw the earlier invite.")?;

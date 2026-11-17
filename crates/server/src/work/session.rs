@@ -158,8 +158,73 @@ static HANDLES: LazyLock<Mutex<HashMap<Place, Arc<Handle>>>> = LazyLock::new(Def
 /// a place while other work is under way there.
 static PLACES: LazyLock<Mutex<HashMap<Place, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
 
+/// What Polybius told every session that its idle ones hear with their next input (see `tell_all`), by place.
+static WAITING: LazyLock<Mutex<HashMap<Place, Vec<String>>>> = LazyLock::new(Default::default);
+
 fn handles() -> MutexGuard<'static, HashMap<Place, Arc<Handle>>> {
     HANDLES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn waiting() -> MutexGuard<'static, HashMap<Place, Vec<String>>> {
+    WAITING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What waits for the next input of the session in `at` (see `tell_all`), taken (see `keep_waiting` if that input
+/// could not be sent).
+fn take_waiting(at: Place) -> Vec<String> {
+    waiting().remove(&at).unwrap_or_default()
+}
+
+/// The input that was to carry `words` to the session in `at` could not be sent: the next one carries them, first.
+fn keep_waiting(at: Place, mut words: Vec<String>) {
+    if words.is_empty() {
+        return;
+    }
+    let mut all = waiting();
+    let later = all.entry(at).or_default();
+    words.append(later);
+    *later = words;
+}
+
+/// `input` as the session receives it: after what waits for it (`words`), each as a note from Polybius.
+fn with_waiting(words: &[String], input: &str) -> String {
+    let mut text = String::new();
+    for said in words {
+        text.push_str("A note from Polybius: ");
+        text.push_str(said);
+        text.push_str("\n\n");
+    }
+    text.push_str(input);
+    text
+}
+
+/// Tells every live session something of Polybius's own that concerns them all (`text`: the workspace's instructions
+/// changed, or the agents' conduct): a session at work takes it into its turn under way (see `tell`); an idle one with
+/// the next input it receives anyway (a notice, a look, a note), so no turn begins for it alone. A session that closes
+/// before then is never told: the next one begins with what changed. Answers how many sessions it reaches.
+pub(super) async fn tell_all(text: &str) -> usize {
+    tell_among(|_| true, text).await
+}
+
+/// `tell_all`, among the places `among` takes.
+async fn tell_among(among: impl Fn(Place) -> bool, text: &str) -> usize {
+    let mut reached = 0;
+    for at in resident::live_places().into_iter().filter(|at| among(*at)) {
+        if tell(at, text, Ask::Note).await {
+            reached += 1;
+            continue;
+        }
+        if !resident::is_live(at) {
+            continue;
+        }
+        // (Kept now, for its `notices` tool, as `tell` keeps what it sends.)
+        if let (Some(handle), Some(asker)) = (handle(at), resident::asker(at)) {
+            crate::told::log(&handle.state, handle.agent, asker, at, "note", text).await;
+        }
+        waiting().entry(at).or_default().push(text.to_owned());
+        reached += 1;
+    }
+    reached
 }
 
 fn handle(at: Place) -> Option<Arc<Handle>> {
@@ -529,6 +594,9 @@ async fn start(
     let handle = Arc::new(Handle { agent: me.id, state: state.clone(), notes, notices, shared: Mutex::new(shared), done });
     // (Its limit is the admin's setting for the agent.)
     let limits = resident::Limits { limit: crate::session_limit::limit(state, me.id).await, ..resident::LIMITS };
+    // (A new session begins with the workspace's instructions and the conduct as they are: what waited to tell the one
+    // before of their change is said to no one.)
+    take_waiting(at);
     resident::spawn_with(at, asker.id, command, state.layout.clone(), events, limits)
         .map_err(|e| format!("Claude Code could not be started: {e}"))?;
     handle.shared().slot = slot.take();
@@ -571,9 +639,13 @@ async fn start(
 /// dropped). If it cannot be sent, the note waits for the next input.
 async fn send_noted(at: Place, input: &str, goes_on: bool) -> Result<(), Refused> {
     let noted = crate::speaking::take(at) && goes_on;
-    let sent = resident::send(at, &crate::speaking::with_note(noted, input)).await;
-    if sent.is_err() && noted {
-        crate::speaking::keep(at);
+    let words = take_waiting(at);
+    let sent = resident::send(at, &with_waiting(&words, &crate::speaking::with_note(noted, input))).await;
+    if sent.is_err() {
+        if noted {
+            crate::speaking::keep(at);
+        }
+        keep_waiting(at, words);
     }
     sent
 }
@@ -681,11 +753,15 @@ async fn tell(at: Place, text: &str, ask: Ask) -> bool {
         shared.pending += 1;
         shared.asks.push_back(ask.clone());
     }
-    // (After Polybius's note, if the last turn ended with text outside a tool call.)
+    // (After what waits for its next input, and Polybius's note if the last turn ended with text outside a tool call.)
     let noted = crate::speaking::take(at);
-    let sent = resident::tell(at, &crate::speaking::with_note(noted, text)).await;
-    if sent.is_err() && noted {
-        crate::speaking::keep(at);
+    let words = take_waiting(at);
+    let sent = resident::tell(at, &with_waiting(&words, &crate::speaking::with_note(noted, text))).await;
+    if sent.is_err() {
+        if noted {
+            crate::speaking::keep(at);
+        }
+        keep_waiting(at, words);
     }
     if let (Err(problem), Some(handle)) = (&sent, &handle) {
         tracing::warn!("The agent's session in channel {} could not be told something of Polybius's: {problem}", at.0);
@@ -1239,6 +1315,69 @@ mod tests {
              who asked where you stand and what is left, and start nothing long."
         );
         assert_eq!(REACHED_NOTE, "Your session has reached its limit: finish now and say where you stopped.");
+    }
+
+    #[test]
+    fn what_waits_comes_before_the_next_input_in_order() {
+        let at = (93_201, None);
+        assert_eq!(with_waiting(&[], "Ada wrote to you."), "Ada wrote to you.");
+        waiting().entry(at).or_default().push("Two.".into());
+        // An input that could not carry what it took leaves it for the next one, before what came since.
+        keep_waiting(at, vec!["One.".into()]);
+        let words = take_waiting(at);
+        assert_eq!(words, ["One.", "Two."]);
+        assert!(take_waiting(at).is_empty(), "taken once");
+        assert_eq!(
+            with_waiting(&words, "Ada wrote to you."),
+            "A note from Polybius: One.\n\nA note from Polybius: Two.\n\nAda wrote to you."
+        );
+    }
+
+    #[tokio::test]
+    async fn every_session_is_told_at_once_when_at_work_and_else_with_its_next_input() {
+        use crate::resident::tests::{QUICK, data, fake_claude, folder, next};
+        let place = (93_202, Some(4));
+        let ours = move |at: Place| at == place;
+        let input = folder("tell-all").join("input.jsonl");
+        let said = || -> Vec<String> {
+            let lines = std::fs::read_to_string(&input).unwrap_or_default();
+            let content = |line: &str| serde_json::from_str::<serde_json::Value>(line).unwrap()["message"]["content"].clone();
+            lines.lines().map(|line| content(line).as_str().unwrap().to_owned()).collect()
+        };
+        let changed = crate::instructions::changed("Ada", false);
+        // An idle session: nothing goes in now, and no turn begins for it.
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let limits = resident::Limits { idle: Duration::from_secs(20), ..QUICK };
+        resident::spawn_with(place, 7, fake_claude("tell-all"), data(), sender, limits).unwrap();
+        resident::send(place, "hello").await.unwrap();
+        while !matches!(next(&mut events).await, Happening::Result { .. }) {}
+        assert_eq!(tell_among(ours, &changed).await, 1);
+        let quiet_for = tokio::time::Instant::now() + Duration::from_millis(300);
+        while let Ok(Some((_, happening))) = tokio::time::timeout_at(quiet_for, events.recv()).await {
+            assert!(!matches!(happening, Happening::Turn | Happening::Taken), "{happening:?}");
+        }
+        assert_eq!(said(), ["hello"]);
+        // Its next input carries it, first, once.
+        send_noted(place, "Ada wrote to you.", true).await.unwrap();
+        while !matches!(next(&mut events).await, Happening::Result { .. }) {}
+        assert_eq!(said()[1], format!("A note from Polybius: {changed}\n\nAda wrote to you."));
+        send_noted(place, "Bo wrote to you.", true).await.unwrap();
+        while !matches!(next(&mut events).await, Happening::Result { .. }) {}
+        assert_eq!(said()[2], "Bo wrote to you.");
+        // A session at work takes it into its turn under way, at once.
+        send_noted(place, "slow", true).await.unwrap();
+        while !resident::at_work(place) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(tell_among(ours, crate::conduct::CHANGED).await, 1);
+        while !matches!(next(&mut events).await, Happening::Result { .. }) {}
+        assert_eq!(said()[3..], ["slow".to_owned(), crate::conduct::CHANGED.to_owned()]);
+        assert!(take_waiting(place).is_empty());
+        // A session that closed hears nothing, and a new one begins with nothing waiting.
+        resident::close(place).await;
+        assert_eq!(tell_among(ours, &changed).await, 0);
+        assert!(take_waiting(place).is_empty());
+        let _ = std::fs::remove_dir_all(folder("tell-all"));
     }
 
     /// The task of a session of `agent` for `asker` in `at`, with no copies, as `start` makes it.
