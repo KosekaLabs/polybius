@@ -18,6 +18,14 @@
 //! Commits held again while a card holds them already, or after a head denied them (the agent built on them, or
 //! merged their branch in its copy), go onto a branch of their own without another card.
 //!
+//! A commit may credit someone else with the work, by a line `Author: @username` among its trailers (see `credit`):
+//! the idea or the request was theirs, though someone else asked the agent for it. Asked by a head, the commit comes in
+//! as that party's (a person or an agent of the workspace): authored and committed by them, by the name and address they
+//! chose for their commits, and signed with their key (see `signed`), the line and `Asked-by` kept; so the agent never
+//! types anyone's address. Asked by anyone else (or by no one), the line is an attribution like any other: the commit
+//! waits for a head's card, and comes in as that party's once approved. A line that names no party of the workspace
+//! (or several) is held the same way, and the notice says so.
+//!
 //! The guard is for the agent's work only: people's pushes, imports, merges from the web and pull requests keep their
 //! own rules (people push their own commits).
 
@@ -25,6 +33,7 @@ use std::{collections::HashSet, path::Path as FsPath};
 
 use polybius_protocol::{
     HeldCommit, HeldCommits, Id, User,
+    access::{Role, workspace_role},
     words::{Words, counted, words},
 };
 use serde::{Deserialize, Serialize};
@@ -41,8 +50,8 @@ pub(crate) const DENIED: &str = "authorship-denied";
 /// A branch held only for commits another card held, which a head approved since: the agent merges it as any other.
 const RELEASED: &str = "approved";
 
-/// How the commits are read: id, author, committer, subject, one record each.
-const FORMAT: &str = "--format=%H%x00%an%x00%ae%x00%cn%x00%ce%x00%s%x1e";
+/// How the commits are read: id, author, committer, subject, whole message (for its trailers), one record each.
+const FORMAT: &str = "--format=%H%x00%an%x00%ae%x00%cn%x00%ce%x00%s%x00%B%x1e";
 /// The most git may say of the new commits, in bytes (more and the work does not come in).
 const MAX_LOG: usize = 16 << 20;
 /// How many held commits a card's text names (the others are counted).
@@ -88,6 +97,47 @@ impl Person {
     }
 }
 
+/// Whom a commit credits with the work, by the `Author:` line among its trailers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Credit {
+    /// No such line: the commit is by whom git says.
+    Nobody,
+    /// `Author: @username`: that party, by their handle (lowercase).
+    Named(String),
+    /// A line that names no one plainly (no `@handle`, or several different ones), as written.
+    Unclear(String),
+}
+
+/// Reads whom a commit's message credits with the work: the `Author:` lines (the key in any case) of its trailers,
+/// its last paragraph (never its first: a subject alone holds no trailer). Both the guard and the signing read it here,
+/// so what one honours the other checked.
+pub(crate) fn credit(message: &str) -> Credit {
+    let lines: Vec<&str> = message.trim_end().lines().collect();
+    let Some(blank) = lines.iter().rposition(|line| line.trim().is_empty()) else { return Credit::Nobody };
+    let mut named: Vec<String> = Vec::new();
+    for line in &lines[blank + 1..] {
+        let Some((key, value)) = line.split_once(':') else { continue };
+        if !key.trim().eq_ignore_ascii_case("author") {
+            continue;
+        }
+        let value = value.trim();
+        let handle = value.strip_prefix('@').map(str::to_ascii_lowercase).filter(|h| {
+            (2..=32).contains(&h.chars().count())
+                && h.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c))
+        });
+        match handle {
+            Some(handle) if !named.contains(&handle) => named.push(handle),
+            Some(_) => {}
+            None => return Credit::Unclear(format!("Author: {value}")),
+        }
+    }
+    match named.len() {
+        0 => Credit::Nobody,
+        1 => Credit::Named(named.remove(0)),
+        _ => Credit::Unclear(named.iter().map(|h| format!("@{h}")).collect::<Vec<_>>().join(", ")),
+    }
+}
+
 /// A name or an address as git keeps it: without what it drops at either end (spaces and `.,:;<>"\'`).
 fn bare(text: &str) -> &str {
     text.trim_matches(|c: char| c <= ' ' || ".,:;<>\"\\'".contains(c))
@@ -100,6 +150,8 @@ struct Commit {
     author: (String, String),
     committer: (String, String),
     subject: String,
+    /// Whom its message credits with the work.
+    credit: Credit,
 }
 
 /// Reads git's list of commits (see `FORMAT`). Anything it cannot read is an error: no commit goes unchecked.
@@ -110,8 +162,8 @@ fn parse(text: &str) -> Result<Vec<Commit>, String> {
         if record.trim().is_empty() {
             continue;
         }
-        let fields: Vec<&str> = record.splitn(6, '\0').collect();
-        let &[id, author_name, author_address, committer_name, committer_address, subject] = fields.as_slice() else {
+        let fields: Vec<&str> = record.splitn(7, '\0').collect();
+        let &[id, author_name, author_address, committer_name, committer_address, subject, message] = fields.as_slice() else {
             return Err("git's list of the new commits could not be read".into());
         };
         if !is_object_id(id) {
@@ -122,6 +174,7 @@ fn parse(text: &str) -> Result<Vec<Commit>, String> {
             author: (author_name.to_owned(), author_address.to_owned()),
             committer: (committer_name.to_owned(), committer_address.to_owned()),
             subject: subject.trim_end().to_owned(),
+            credit: credit(message),
         });
     }
     Ok(commits)
@@ -202,11 +255,19 @@ pub(super) struct Hold {
     commits: Vec<HeldCommit>,
     attributed_to: Vec<String>,
     others: usize,
+    /// What `Author:` lines name that is no party of the workspace (a handle no one has, or several), as written.
+    unknown: Vec<String>,
+}
+
+/// Someone an `Author:` line credits, as a card names them: `Name (@username)`.
+fn credited_as(user: &User) -> String {
+    format!("{} (@{})", user.display_name, user.username)
 }
 
 /// Checks whom the commits that bringing `tip` in from `copy` would add are attributed to (`me`: the agent): their
-/// author must be whom the work was for, or the agent, and their committer the agent. What was found, if anything is
-/// attributed otherwise.
+/// author must be whom the work was for, or the agent, and their committer the agent; a commit crediting someone else
+/// by its `Author:` line (see `credit`) must have been asked for by a head, or credit whom it was for or the agent.
+/// What was found, if anything is attributed otherwise.
 pub(super) async fn check(state: &AppState, repo: &FsPath, copy: &Copy, me: &User, tip: &str) -> Result<Option<Hold>, String> {
     let held: HashSet<String> = unmerged::held(state, copy.channel.id).await.into_iter().map(|u| u.branch).collect();
     let commits = new_commits(state, repo, copy.channel.id, tip, &held).await?;
@@ -219,26 +280,70 @@ pub(super) async fn check(state: &AppState, repo: &FsPath, copy: &Copy, me: &Use
         }
         None => (None, false),
     };
+    // The parties an `Author:` line may name, read only when one does; and whether a head asked (their role as it is
+    // now, not as when the work began).
+    let parties = if commits.iter().any(|c| c.credit != Credit::Nobody) {
+        crate::auth::all_users(&state.db).await.map_err(|e| e.to_string())?
+    } else {
+        Vec::new()
+    };
+    let asker = copy.asked_for.as_ref().map(|user| parties.iter().find(|p| p.id == user.id).unwrap_or(user));
+    let asked_by_head = asker.is_some_and(|user| workspace_role(user) == Role::Head);
     let mut hold = Hold::default();
     for commit in commits {
+        // Whom it credits, if anyone: the party (and how their commits name them), or what names no one, as written.
+        let credited: Result<Option<(&User, Person)>, String> = match &commit.credit {
+            Credit::Nobody => Ok(None),
+            Credit::Named(handle) => match parties.iter().find(|p| p.username == *handle) {
+                Some(user) => {
+                    let chosen = crate::signing::choices(state, user).await;
+                    Ok(Some((user, Person::of(user, &state.public_origin).also(&chosen.identity))))
+                }
+                None => Err(format!("@{handle}")),
+            },
+            Credit::Unclear(written) => Err(written.clone()),
+        };
+        // (A head asked, or it credits whom the work was for or the agent itself: it stands without a card.)
+        let credit_fits = match &credited {
+            Ok(None) => true,
+            Ok(Some((user, _))) => asked_by_head || user.id == me.id || asker.is_some_and(|a| a.id == user.id),
+            Err(_) => false,
+        };
         let (name, address) = &commit.author;
         let is_asker = |name: &str, address: &str| asked_for.as_ref().is_some_and(|p| p.is(name, address));
-        let author_fits = agent.is(name, address) || is_asker(name, address);
+        let is_credited =
+            |name: &str, address: &str| credit_fits && matches!(&credited, Ok(Some((_, p))) if p.is(name, address));
+        let author_fits = agent.is(name, address) || is_asker(name, address) || is_credited(name, address);
         // (Committed by the agent, or by whom it worked for, as Polybius commits what it signs for them.)
         let (committer_name, committer_address) = (&commit.committer.0, &commit.committer.1);
         let committer_fits =
             agent.is(committer_name, committer_address) || (commits_for && is_asker(committer_name, committer_address));
-        if author_fits && committer_fits {
+        if author_fits && committer_fits && credit_fits {
             hold.others += 1;
             continue;
         }
+        let credit = match &credited {
+            Ok(Some((user, _))) => Some(credited_as(user)),
+            Ok(None) => None,
+            Err(written) => {
+                if !hold.unknown.contains(written) {
+                    hold.unknown.push(written.clone());
+                }
+                Some(written.clone())
+            }
+        };
+        let credit = credit.filter(|_| !credit_fits);
         let (author, committer) = (written(&commit.author), written(&commit.committer));
-        for (fits, who) in [(author_fits, &author), (committer_fits, &committer)] {
-            if !fits && !hold.attributed_to.contains(who) {
+        for (fits, who) in
+            [(credit.is_none(), credit.as_ref()), (author_fits, Some(&author)), (committer_fits, Some(&committer))]
+        {
+            if let Some(who) = who.filter(|who| !fits && !hold.attributed_to.contains(who)) {
                 hold.attributed_to.push(who.clone());
             }
         }
         let subject: String = commit.subject.chars().take(SUBJECT).collect();
+        // (Shown as by whom it credits, when that is what holds it.)
+        let author = credit.unwrap_or(author);
         hold.commits.push(HeldCommit { id: commit.id, subject, author, committer: (!committer_fits).then_some(committer) });
     }
     Ok((!hold.commits.is_empty()).then_some(hold))
@@ -269,6 +374,9 @@ pub(crate) struct Held {
     pub commits: Vec<HeldCommit>,
     /// How many other commits of the same work wait with them.
     pub others: usize,
+    /// What their `Author:` lines name that is no party of the workspace, as written.
+    #[serde(default)]
+    pub unknown: Vec<String>,
     /// Once approved, where they went.
     #[serde(default)]
     pub outcome: Option<String>,
@@ -341,6 +449,10 @@ impl Held {
             0 => {}
             1 => text.push_str(&format!("\n1 more commit of the same work waits with {them}.")),
             more => text.push_str(&format!("\n{more} more commits of the same work wait with {them}.")),
+        }
+        if !self.unknown.is_empty() {
+            let named = names_in_words(&self.unknown);
+            text.push_str(&format!("\nAn `Author:` line names {named}: no party of the workspace goes by that."));
         }
         let wait = if n + self.others == 1 { "It waits" } else { "They wait" };
         text.push_str(&format!("\n{wait} on the branch {}.", self.branch));
@@ -453,6 +565,7 @@ pub(super) async fn hold(
         attributed_to: hold.attributed_to,
         commits: hold.commits,
         others: hold.others,
+        unknown: hold.unknown,
         outcome: None,
     };
     // Said where the work was asked and in the channel, in Polybius's words, of the agent in the third person.
@@ -494,11 +607,17 @@ pub(super) async fn hold(
     let then = then.with("branch", branch);
     let here = what(words("in #{channel}").with("channel", &copy.channel.name));
     let there = what(words("({asked})").with("asked", held.asked_said()));
+    // (An `Author:` line naming no party is said plainly, for the agent to correct it.)
     let not_on = |what: Words| {
-        words("**Not on {main}:** {what}{then}: it is not on {main}.")
-            .with("main", main)
-            .with("what", what)
-            .with("then", then.clone())
+        let said = match held.unknown.as_slice() {
+            [] => words("**Not on {main}:** {what}{then}: it is not on {main}."),
+            names => words(
+                "**Not on {main}:** {what}{then}: it is not on {main}. An `Author:` line names {names}: no party of the \
+                 workspace goes by that.",
+            )
+            .with("names", names_said(names)),
+        };
+        said.with("main", main).with("what", what).with("then", then.clone())
     };
     let landed = Landed { said: not_on(here), onto_main: false, notice: Some(not_on(there)), held: true, tip: tip.to_owned() };
     if again {
@@ -690,15 +809,32 @@ mod tests {
     #[test]
     fn git_s_list_is_read_whole_or_not_at_all() {
         let id = "a".repeat(40);
-        let text = format!("{id}\0Ada\0ada@x\0Claude\0claude@x\0fix: one\x1e\n{id}\0Bo\0bo@x\0Claude\0claude@x\0\x1e\n");
+        let text = format!(
+            "{id}\0Ada\0ada@x\0Claude\0claude@x\0fix: one\0fix: one\n\nAuthor: @bo\n\x1e\n{id}\0Bo\0bo@x\0Claude\0claude@x\0\0\x1e\n"
+        );
         let commits = parse(&text).unwrap();
         assert_eq!(commits.len(), 2);
         assert_eq!(commits[0].author, ("Ada".to_owned(), "ada@x".to_owned()));
         assert_eq!(commits[0].committer, ("Claude".to_owned(), "claude@x".to_owned()));
         assert_eq!((commits[0].subject.as_str(), commits[1].subject.as_str()), ("fix: one", ""));
+        assert_eq!((commits[0].credit.clone(), commits[1].credit.clone()), (Credit::Named("bo".into()), Credit::Nobody));
         assert!(parse("").unwrap().is_empty());
         assert!(parse(&format!("{id}\0Ada\0ada@x\x1e\n")).is_err());
-        assert!(parse("nope\0Ada\0ada@x\0Claude\0claude@x\0s\x1e").is_err());
+        assert!(parse("nope\0Ada\0ada@x\0Claude\0claude@x\0s\0s\x1e").is_err());
+    }
+
+    #[test]
+    fn an_author_line_among_the_trailers_credits_whom_it_names() {
+        assert_eq!(credit("feat: a\n\nBody.\n\nAuthor: @Kai\nAsked-by: Ada\n"), Credit::Named("kai".into()));
+        assert_eq!(credit("feat: a\n\nauthor:@bo\nAuthor: @bo"), Credit::Named("bo".into()));
+        // Only among the trailers (the last paragraph), never in the subject or the body.
+        assert_eq!(credit("Author: @bo"), Credit::Nobody);
+        assert_eq!(credit("feat: a\n\nAuthor: @bo\n\nAsked-by: Ada"), Credit::Nobody);
+        assert_eq!(credit("feat: a\n\nCo-Authored-By: Claude <c@example.com>"), Credit::Nobody);
+        // Naming no one plainly.
+        assert_eq!(credit("feat: a\n\nAuthor: Bo <bo@x>"), Credit::Unclear("Author: Bo <bo@x>".into()));
+        assert_eq!(credit("feat: a\n\nAuthor: @bo\nAuthor: @cy"), Credit::Unclear("@bo, @cy".into()));
+        assert_eq!(credit("feat: a\n\nAuthor: @b"), Credit::Unclear("Author: @b".into()));
     }
 
     #[test]

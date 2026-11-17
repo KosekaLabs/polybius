@@ -6,6 +6,7 @@
 	"({asked})": "({asked})",
 	"**Not on {main}:** {what}: it is not on {main}. {reminded}": "**Pas sur {main} :** {what} : ce travail n’est pas sur {main}. {reminded}",
 	"**Not on {main}:** {what}{then}: it is not on {main}.": "**Pas sur {main} :** {what}{then} : ce travail n’est pas sur {main}.",
+	"**Not on {main}:** {what}{then}: it is not on {main}. An `Author:` line names {names}: no party of the workspace goes by that.": "**Pas sur {main} :** {what}{then} : ce travail n’est pas sur {main}. Une ligne `Author` nomme {names} : aucun participant de l’espace de travail ne porte ce nom.",
 	", both sides' entries kept in {files}": ", les entrées des deux côtés gardées dans {files}",
 	", so it is on the branch {branch} until a head approves or denies it": ", il reste donc sur la branche {branch} jusqu’à ce qu’un responsable l’approuve ou le refuse",
 	", so they are on the branch {branch} until a head approves or denies them": ", ils restent donc sur la branche {branch} jusqu’à ce qu’un responsable les approuve ou les refuse",
