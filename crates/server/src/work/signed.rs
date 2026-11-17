@@ -12,7 +12,8 @@
 //! channel, which commit each one became (`signed_commits:<channel>` in the settings, the newest few thousand), and
 //! when the copy brings them again (work it went on with on top of them, before its copy was brought level) they are
 //! taken as what they became, not brought in twice; and the copy is brought level with what came in as soon as it can
-//! be (its branch moved to the commits as they came in, which hold the same files, while it is where the work left it).
+//! be (its branch moved to the commits as they came in, which hold the same files, once nothing is at work in it and
+//! while it is where the work left it).
 //!
 //! What is signed here is only ever what comes in now, once: a history already in a repository is never signed, made
 //! again or rewritten, and nothing may be added that would (no setting, right or command).
@@ -336,10 +337,12 @@ pub(super) async fn sign_one(state: &AppState, repo: &FsPath, signer: &Signer, i
     again(state, repo, signer, id, &parents).await
 }
 
-/// Brings a copy level with what its work became as it came in: its main branch moves from `was` (the commit it made)
-/// to `now` (the same files, signed), if it is still at `was`. Work it went on with meanwhile is left as it is (it
-/// comes in later, taken as what it became).
-pub(super) async fn level(state: &AppState, copy: &Copy, repo: &FsPath, was: &str, now: &str) {
+/// Brings a copy level with what its work became as it came in: it takes the commits as they came in (`now`) from the
+/// repository, so what comes in next from it builds on them; and, once nothing is at work in it (`idle`), its main
+/// branch moves from `was` (the commit it made) to `now` (the same files, signed), if it is still at `was`. While the
+/// agent may still be at work there, its branch is left where it is (moving it then could fail a commit of its own
+/// under way); its commits as it made them are taken as what they became when they come again.
+pub(super) async fn level(state: &AppState, copy: &Copy, repo: &FsPath, was: &str, now: &str, idle: bool) {
     if was == now {
         return;
     }
@@ -348,7 +351,8 @@ pub(super) async fn level(state: &AppState, copy: &Copy, repo: &FsPath, was: &st
         (fetch.iter().map(String::as_str).collect(), update.iter().map(String::as_str).collect());
     let fetched = copy_git(state, &copy.path, Some(repo), &fetch, &[]).await;
     let moved = match fetched {
-        Ok(_) => copy_git(state, &copy.path, None, &update, &[]).await.map(|_| ()),
+        Ok(_) if idle => copy_git(state, &copy.path, None, &update, &[]).await.map(|_| ()),
+        Ok(_) => Ok(()),
         Err(problem) => Err(problem),
     };
     if let Err(problem) = moved {
