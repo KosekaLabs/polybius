@@ -4,8 +4,12 @@
 //! - only the branches chosen (`dev` and the version branches by default): no other branch, no tag;
 //! - each commit's twin (see `export`): without the team's notes and anything else the settings or the branch's
 //!   `.internal` leave out, its private addresses rewritten (the server's own, by default, become GitHub's address for
-//!   the person, or a neutral one), signed again with the key of whoever committed it when it was signed;
-//! - only after a scan of everything the push would send (see `scan`) found nothing that must not go out;
+//!   the person, or a neutral one), the texts the settings replace replaced in its files and message, signed again
+//!   with the key of whoever committed it when it was signed;
+//! - only after a scan of everything the push would send (see `scan`) found nothing that must not go out (but what the
+//!   settings and the branches' `.mirror-exempt` let through); a publication by itself also waits for an admin to
+//!   publish by hand once whenever that file changed (`mirror_exempt:<channel>` keeps what an admin last published
+//!   with);
 //! - over SSH, with a deploy key Polybius makes for the channel and keeps with its other keys (`Layout::mirror_keys`,
 //!   mode 600, never shown: only its public half, to add to the repository with write access), trusting only the host
 //!   key it knows (GitHub's, pinned here) or the one an admin gave;
@@ -13,10 +17,10 @@
 //!
 //! It is off until an admin turns it on for the channel, and the first publication to a repository is never made by
 //! itself: an admin confirms it, with the number of commits a dry run said would go out. The heads set the rest
-//! (where to, which branches, what is left out, how addresses are rewritten, the words that must not go out); a change
-//! of the repository turns it off again. Everything is in the settings table (`mirror:<channel>`,
-//! `mirror_published:<channel>`, `mirror_last:<channel>`); the twins are made in a repository of the channel's own
-//! (`Layout::mirror_repository`), which remembers what each commit became.
+//! (where to, which branches, what is left out, how addresses are rewritten, the texts replaced, the words that must not
+//! go out); a change of the repository turns it off again. Everything is in the settings table (`mirror:<channel>`,
+//! `mirror_published:<channel>`, `mirror_last:<channel>`, `mirror_exempt:<channel>`); the twins are made in a
+//! repository of the channel's own (`Layout::mirror_repository`), which remembers what each commit became.
 
 mod export;
 mod rules;
@@ -37,14 +41,14 @@ use polybius_protocol::{
     Channel, ChannelKind, Id, RepositoryKind,
     access::{self, Act, Standing},
     mirror::{
-        AddressRewrite, DEFAULT_BRANCHES, DEFAULT_EXCLUDE, DEFAULT_FALLBACK, EditMirror, Finding, FindingKind, GITHUB,
-        INTERNAL_FILE, Mirror, MirrorPlan, MirrorRun, MirrorSettings, PlannedBranch, PlannedCommit, PublishMirror, Published,
-        PublishedBranch,
+        AddressRewrite, DEFAULT_BRANCHES, DEFAULT_EXCLUDE, DEFAULT_FALLBACK, EXEMPT_FILE, EditMirror, Finding, FindingKind,
+        GITHUB, INTERNAL_FILE, Mirror, MirrorPlan, MirrorRun, MirrorSettings, PlannedBranch, PlannedCommit, PublishMirror,
+        Published, PublishedBranch,
     },
     words::words,
 };
 
-use self::rules::{Owner, Patterns, Rewriter};
+use self::rules::{Exempt, Owner, Patterns, Replacer, Rewriter};
 use crate::{
     AppState,
     access::Access,
@@ -80,6 +84,10 @@ fn last_key(channel: Id) -> String {
     format!("mirror_last:{channel}")
 }
 
+fn exempt_key(channel: Id) -> String {
+    format!("mirror_exempt:{channel}")
+}
+
 /// The server's host, from the address people open (`host.example`).
 fn host_of(origin: &str) -> String {
     let host = origin.split_once("://").map_or(origin, |(_, rest)| rest);
@@ -96,6 +104,7 @@ pub fn defaults(state: &AppState) -> MirrorSettings {
         exclude: owned(&DEFAULT_EXCLUDE),
         rewrites: vec![AddressRewrite { from: format!("*@{}", host_of(&state.public_origin)), to: GITHUB.to_owned() }],
         fallback: DEFAULT_FALLBACK.to_owned(),
+        replacements: Vec::new(),
         words: Vec::new(),
         allow: Vec::new(),
         host_key: String::new(),
@@ -336,8 +345,8 @@ async fn git(state: &AppState, repo: &FsPath, args: &[&str], input: Option<Vec<u
     Ok(ran.text())
 }
 
-/// What the twins are made from, in short: what is left out, how addresses are rewritten, whose each address is and
-/// which key signs for it.
+/// What the twins are made from, in short: what is left out, how addresses are rewritten, the texts replaced, whose
+/// each address is and which key signs for it.
 fn fingerprint(settings: &MirrorSettings, owners: &HashMap<String, Owner>, signers: &HashMap<String, PathBuf>) -> String {
     use sha2::{Digest, Sha256};
     let mut owned: Vec<String> = owners.iter().map(|(a, o)| format!("{a} {} {:?}", o.username, o.github)).collect();
@@ -347,14 +356,20 @@ fn fingerprint(settings: &MirrorSettings, owners: &HashMap<String, Owner>, signe
         .map(|(a, key)| format!("{a} {}", std::fs::read_to_string(key.with_extension("pub")).unwrap_or_default().trim()))
         .collect();
     keys.sort();
-    let given = serde_json::json!([settings.exclude, settings.rewrites, settings.fallback, owned, keys]);
+    let mut given = serde_json::json!([settings.exclude, settings.rewrites, settings.fallback, owned, keys]);
+    // (Without replacements, what it was before there were any.)
+    if !settings.replacements.is_empty() {
+        given.as_array_mut().into_iter().for_each(|a| a.push(serde_json::json!(settings.replacements)));
+    }
     Sha256::digest(given.to_string().as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The copy made, ready to push: its repository, and each branch published with its tip there.
+/// The copy made, ready to push: its repository, each branch published with its tip there, and with its tip in the
+/// channel's repository.
 struct Made {
     repo: PathBuf,
     branches: Vec<(String, String)>,
+    sources: Vec<(String, String)>,
 }
 
 /// Whether what was published went to the repository the settings name now.
@@ -403,6 +418,7 @@ async fn make(
         return Err(format!("No branch of the repository is among those published ({}).", settings.branches.join(", ")));
     }
     let exclude = Patterns::parse(&settings.exclude)?;
+    let replacer = Replacer::new(&settings.replacements)?;
     let (owners, signers) = people(state).await;
     // What the twins are made from: published, they stand whatever changes (the new rules apply to what comes next);
     // until then, they are made again whenever it changed.
@@ -416,7 +432,7 @@ async fn make(
     let rewriter = Rewriter::new(settings.rewrites.clone(), settings.fallback.clone(), owners);
     let tips: Vec<String> = chosen.iter().map(|(_, id)| id.clone()).collect();
     let sha256 = tips.first().is_some_and(|t| t.len() == 64);
-    let mut exporter = export::Exporter::start(&state.git, &repo, &exclude, &rewriter, &signers, twins, sha256)?;
+    let mut exporter = export::Exporter::start(&state.git, &repo, &exclude, &rewriter, &replacer, &signers, twins, sha256)?;
     for (id, _) in export::in_order(&state.git, &repo, &tips).await? {
         if !exporter.twins.contains_key(&id) {
             exporter.export(&id).await?;
@@ -426,6 +442,7 @@ async fn make(
     std::fs::write(repo.join("polybius-made-from"), &made_from).map_err(|e| format!("could not remember the twins: {e}"))?;
     let mut branches = Vec::new();
     let mut updates = String::new();
+    let sources = chosen.clone();
     for (name, tip) in chosen {
         if let Some(Some(twin)) = exporter.twins.get(&tip) {
             updates.push_str(&format!("update refs/heads/{name} {twin}\n"));
@@ -439,7 +456,30 @@ async fn make(
         updates.push_str(&format!("delete {gone}\n"));
     }
     git(state, &repo, &["update-ref", "--stdin"], Some(updates.into_bytes())).await?;
-    Ok(Made { repo, branches })
+    Ok(Made { repo, branches, sources })
+}
+
+/// What the branches published let through the scan: the rules of their `.mirror-exempt` at their tips in the
+/// channel's repository, together (see `rules::Exempt::rules`).
+async fn exempt_rules(state: &AppState, made: &Made) -> Vec<String> {
+    let mut text = String::new();
+    for (_, tip) in &made.sources {
+        let at = format!("{tip}:{EXEMPT_FILE}");
+        if let Ok(ran) = state.git.run(&made.repo, &["cat-file", "blob", &at], None, 1 << 20).await
+            && ran.ok
+            && !ran.truncated
+        {
+            text.push_str(&ran.text());
+            text.push('\n');
+        }
+    }
+    Exempt::rules(&text)
+}
+
+/// The rules let through, in short (what an admin publishing by hand stands for).
+fn exempt_print(rules: &[String]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(rules.join("\n").as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// What publishing now would do, and the copy made for it.
@@ -502,11 +542,15 @@ async fn plan(state: &AppState, channel: &Channel, settings: &MirrorSettings) ->
         None => (Vec::new(), 0),
     };
     let (owners, _) = people(state).await;
+    let exempt = exempt_rules(state, &made).await;
+    let exempt_new = !exempt.is_empty()
+        && crate::db::setting(&state.db, &exempt_key(channel.id)).await.ok().flatten() != Some(exempt_print(&exempt));
     let rules = scan::Rules {
         exclude: Patterns::parse(&settings.exclude)?,
         allow: Patterns::parse(&settings.allow)?,
         words: settings.words.clone(),
         rewriter: Rewriter::new(settings.rewrites.clone(), settings.fallback.clone(), owners),
+        exempt: Exempt::parse(&exempt),
     };
     let found = if moving.is_empty() {
         scan::Found::default()
@@ -523,6 +567,8 @@ async fn plan(state: &AppState, channel: &Channel, settings: &MirrorSettings) ->
         files_total,
         findings: found.shown,
         findings_total: found.total,
+        exempt,
+        exempt_new,
     };
     Ok((plan, made))
 }
@@ -651,11 +697,27 @@ async fn publish_now(state: &AppState, channel: &Channel, admin: bool, confirmed
             plan.findings_total
         ));
     }
+    if plan.exempt_new && !admin {
+        return Err(format!(
+            "Nothing was published: what a branch's {EXEMPT_FILE} lets through the scan changed, and an admin publishes \
+             by hand once after a dry run."
+        ));
+    }
+    // (What an admin published with, they let through.)
+    let approve = async || {
+        if !admin {
+            return Ok(());
+        }
+        let print = exempt_print(&plan.exempt);
+        crate::db::set_setting(&state.db, &exempt_key(channel.id), Some(&print)).await.map_err(|e| e.to_string())
+    };
     if plan.branches.is_empty() {
+        approve().await?;
         return Ok(format!("Nothing new to publish to {}.", settings.remote));
     }
     let moving: Vec<String> = plan.branches.iter().map(|b| b.name.clone()).collect();
     push(state, channel.id, &settings, &made, &moving).await?;
+    approve().await?;
     let mut branches: Vec<PublishedBranch> = published_here(published.as_ref(), &settings)
         .map(|p| p.branches.iter().filter(|b| !moving.contains(&b.name)).cloned().collect())
         .unwrap_or_default();
@@ -757,6 +819,7 @@ async fn change(state: &AppState, id: Id, standing: &Standing, form: &EditMirror
         || form.exclude.is_some()
         || form.rewrites.is_some()
         || form.fallback.is_some()
+        || form.replacements.is_some()
         || form.words.is_some();
     let admins = form.on.is_some() || form.allow.is_some() || form.host_key.is_some();
     if heads {
@@ -789,6 +852,9 @@ async fn change(state: &AppState, id: Id, standing: &Standing, form: &EditMirror
     }
     if let Some(fallback) = &form.fallback {
         settings.fallback = rules::clean_fallback(fallback).map_err(bad)?;
+    }
+    if let Some(replacements) = &form.replacements {
+        settings.replacements = rules::clean_replacements(replacements).map_err(bad)?;
     }
     if let Some(words) = &form.words {
         settings.words = rules::clean_words(words).map_err(bad)?;
@@ -921,14 +987,17 @@ pub async fn shown(state: &AppState, id: Id) -> Result<String, String> {
         None => make_key(state, &channel).await?,
     };
     let rewrites: Vec<String> = settings.rewrites.iter().map(|r| format!("{} → {}", r.from, r.to)).collect();
+    let replacements: Vec<String> =
+        settings.replacements.iter().map(|r| format!("{}{} → {}", if r.regex { "re:" } else { "" }, r.from, r.to)).collect();
     let none = |list: &[String]| if list.is_empty() { "none".to_owned() } else { list.join(", ") };
     let mut lines = vec![
         format!("{}: {}.", channel.name, standing_words(&settings, published_of(state, id).await.as_ref())),
         format!("Branches: {}.", none(&settings.branches)),
         format!("Left out: {} (and what a branch's {INTERNAL_FILE} names).", none(&settings.exclude)),
         format!("Addresses: {} (else {}).", none(&rewrites), settings.fallback),
+        format!("Replaced: {}.", none(&replacements)),
         format!("Words that must not go out: {}.", none(&settings.words)),
-        format!("Not searched for secrets: {}.", none(&settings.allow)),
+        format!("Not searched for secrets: {} (and what a branch's {EXEMPT_FILE} names).", none(&settings.allow)),
         format!("Deploy key (add it to the repository, with write access): {key}"),
     ];
     if let Some(last) = read::<MirrorRun>(state, &last_key(id)).await {
@@ -968,6 +1037,13 @@ fn plan_words(channel: &Channel, plan: &MirrorPlan) -> String {
         lines.extend(plan.files.iter().map(|f| format!("  {f}")));
         if plan.files_total > plan.files.len() as u64 {
             lines.push(format!("  … and {} more.", plan.files_total - plan.files.len() as u64));
+        }
+    }
+    if !plan.exempt.is_empty() {
+        lines.push(format!("Let through the scan by the branches' {EXEMPT_FILE}:"));
+        lines.extend(plan.exempt.iter().map(|r| format!("  {r}")));
+        if plan.exempt_new {
+            lines.push("  (Changed since an admin last published: an admin publishes by hand once.)".into());
         }
     }
     if plan.findings_total == 0 {

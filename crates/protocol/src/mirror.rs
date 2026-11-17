@@ -24,21 +24,47 @@ pub const DEFAULT_EXCLUDE: [&str; 5] = ["Base.md", "Blueprint.md", "Log.md", "De
 /// it names is left out of what is published, from the commit that names it on, and the file itself is never published.
 pub const INTERNAL_FILE: &str = ".internal";
 
+/// A file at the top of a branch that says what the scan lets through, one rule a line (`#` starts a comment): a
+/// pattern alone, files not searched for secrets (test data, bundles of other projects' code); `text: pattern`, files
+/// that may hold that text though it must not go out elsewhere (a word the heads listed, an internal address or host),
+/// whatever its case (the text may be a pattern, as a rewrite's address is: `ada@*`). The rules of the branches published, at their tips, apply to everything a publication sends; the
+/// file itself is never published. Until an admin publishes by hand once after it changed, nothing goes out by itself.
+pub const EXEMPT_FILE: &str = ".mirror-exempt";
+
 /// An address rewrite's target meaning: the address GitHub gives the person whose address it is, if they linked their
 /// GitHub account (`{number}+{login}@users.noreply.github.com`), else the fallback address.
 pub const GITHUB: &str = "github";
+
+/// An address rewrite's target meaning the address GitHub gives the person named after it (`github:ada`, by their
+/// username), else the fallback address with their username: for addresses Polybius does not know as theirs (one
+/// they used before, say).
+pub const GITHUB_OF: &str = "github:";
 
 /// The address an internal one becomes when its person has no GitHub account linked (or is no one known), unless a head
 /// chooses another: `{user}` is their username (or what is before the `@`). `.invalid` is a name no host ever has.
 pub const DEFAULT_FALLBACK: &str = "{user}@users.noreply.invalid";
 
 /// An address rewrite: the addresses matching `from` (a pattern, `*` for any run of characters, `?` for one: say
-/// `*@host.example`), in each commit's author, committer and message, become `to`: `github` (see `GITHUB`), or an
-/// address, where `{user}` is the person's username (or what is before the `@`).
+/// `*@host.example`), in each commit's author, committer and message, become `to`: `github` (see `GITHUB`),
+/// `github:username` (see `GITHUB_OF`), or an address, where `{user}` is the person's username (or what is before the
+/// `@`). The scan takes the addresses a rewrite names, and their hosts, as internal: no file may hold one, unless a
+/// branch's `.mirror-exempt` lets it (see `EXEMPT_FILE`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddressRewrite {
     pub from: String,
     pub to: String,
+}
+
+/// A text replaced in what is published: wherever `from` is in a file's text or a commit's message, it becomes `to`.
+/// `from` is the text itself, as it is written (its case too), or with `regex` a regular expression (the `regex`
+/// crate's syntax: `(?i)` for any case, `\b` for a word's edge), whose `to` may name its groups (`$1`, `${name}`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Replacement {
+    pub from: String,
+    #[serde(default)]
+    pub to: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub regex: bool,
 }
 
 /// How a channel's code is published.
@@ -56,6 +82,11 @@ pub struct MirrorSettings {
     pub rewrites: Vec<AddressRewrite>,
     /// What an address rewritten to `github` becomes for someone with no GitHub account linked (`{user}` their name).
     pub fallback: String,
+    /// The texts replaced, in order, each in what those before it left: in every text file of each commit published
+    /// (not in paths, nor in binary files) and in its message (after its addresses are rewritten), once what is left out
+    /// is taken out and before the scan. None by default.
+    #[serde(default)]
+    pub replacements: Vec<Replacement>,
     /// Words that must never go out (a project's internal names): the scan refuses what holds one, in a file, a path or
     /// a message, whatever its case, as a whole word.
     #[serde(default)]
@@ -130,6 +161,8 @@ pub struct EditMirror {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacements: Option<Vec<Replacement>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub words: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow: Option<Vec<String>>,
@@ -200,6 +233,12 @@ pub struct MirrorPlan {
     /// What the scan found (the first two hundred), and how many in all: anything found refuses the publication.
     pub findings: Vec<Finding>,
     pub findings_total: u64,
+    /// What the branches' `.mirror-exempt` lets through the scan, one rule each as written there (see `EXEMPT_FILE`).
+    #[serde(default)]
+    pub exempt: Vec<String>,
+    /// Whether that changed since an admin last published: nothing goes out by itself until an admin publishes by hand.
+    #[serde(default)]
+    pub exempt_new: bool,
 }
 
 /// What `POST /api/channels/{id}/mirror/publish` takes: for the first publication to a repository, how many commits the

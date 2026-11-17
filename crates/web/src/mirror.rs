@@ -1,14 +1,17 @@
 //! A channel's publication, in its settings: its code, without the team's notes, pushed to a public repository (see
 //! the server's `mirror`). The workspace's heads see it and set where it goes, which branches, what is left out, how
-//! addresses are rewritten and the words that must not go out; an admin turns it on, makes the deploy key (shown with
-//! Copy and the step on GitHub) and sets what the scan lets through. A dry run shows exactly what would go out (the
-//! commits, the files at the tip, the scan); the first publication to a repository is an admin's, confirmed with the
-//! number of commits it pushes.
+//! addresses are rewritten, the texts replaced and the words that must not go out; an admin turns it on, makes the
+//! deploy key (shown with Copy and the step on GitHub) and sets what the scan lets through. A dry run shows exactly what
+//! would go out (the commits, the files at the tip, what the branches' `.mirror-exempt` lets through, the scan); the
+//! first publication to a repository is an admin's, confirmed with the number of commits it pushes.
 
 use polybius_protocol::{
     ChannelKind, Id, RepositoryKind,
     access::Act,
-    mirror::{AddressRewrite, EditMirror, Finding, FindingKind, GITHUB, Mirror, MirrorPlan, MirrorSettings, PublishMirror},
+    mirror::{
+        AddressRewrite, EXEMPT_FILE, EditMirror, Finding, FindingKind, GITHUB, Mirror, MirrorPlan, MirrorSettings,
+        PublishMirror, Replacement,
+    },
 };
 use sycamore::prelude::*;
 use wasm_bindgen::JsCast;
@@ -48,6 +51,39 @@ fn rewrites_of(text: &str) -> Vec<AddressRewrite> {
         .collect()
 }
 
+/// What starts a replacement's line when it is a regular expression.
+const REGEX: &str = "re:";
+/// What stands between a replacement's text and what it becomes.
+const ARROW: &str = " => ";
+
+/// The replacements, one a line: the text (`re:` before a regular expression), `=>`, what it becomes.
+fn replacements_text(replacements: &[Replacement]) -> String {
+    let line = |r: &Replacement| {
+        let from = format!("{}{}", if r.regex { REGEX } else { "" }, r.from);
+        if r.to.is_empty() { format!("{from}{}", ARROW.trim_end()) } else { format!("{from}{ARROW}{}", r.to) }
+    };
+    replacements.iter().map(line).collect::<Vec<_>>().join("\n")
+}
+
+/// The replacements written one a line (with no `=>`, the text goes).
+fn replacements_of(text: &str) -> Vec<Replacement> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let (from, to) = match line.split_once(ARROW) {
+                Some((from, to)) => (from.trim(), to.trim()),
+                None => (line.strip_suffix(ARROW.trim_end()).unwrap_or(line).trim(), ""),
+            };
+            let (from, regex) = match from.strip_prefix(REGEX) {
+                Some(pattern) => (pattern, true),
+                None => (from, false),
+            };
+            Replacement { from: from.to_owned(), to: to.to_owned(), regex }
+        })
+        .collect()
+}
+
 /// A commit's short id.
 fn short(id: &str) -> &str {
     &id[..id.len().min(7)]
@@ -61,6 +97,7 @@ struct Form {
     exclude: Signal<String>,
     rewrites: Signal<String>,
     fallback: Signal<String>,
+    replacements: Signal<String>,
     words: Signal<String>,
     allow: Signal<String>,
     host_key: Signal<String>,
@@ -74,6 +111,7 @@ impl Form {
             exclude: create_signal(String::new()),
             rewrites: create_signal(String::new()),
             fallback: create_signal(String::new()),
+            replacements: create_signal(String::new()),
             words: create_signal(String::new()),
             allow: create_signal(String::new()),
             host_key: create_signal(String::new()),
@@ -87,6 +125,7 @@ impl Form {
         self.exclude.set(lines_of(&settings.exclude));
         self.rewrites.set(rewrites_text(&settings.rewrites));
         self.fallback.set(settings.fallback.clone());
+        self.replacements.set(replacements_text(&settings.replacements));
         self.words.set(lines_of(&settings.words));
         self.allow.set(lines_of(&settings.allow));
         self.host_key.set(settings.host_key.clone());
@@ -100,6 +139,8 @@ impl Form {
         let exclude = differs(self.exclude.get_clone(), lines_of(&saved.exclude)).map(|t| list_of(&t));
         let rewrites = differs(self.rewrites.get_clone(), rewrites_text(&saved.rewrites)).map(|t| rewrites_of(&t));
         let fallback = differs(self.fallback.get_clone(), saved.fallback.clone());
+        let replacements =
+            differs(self.replacements.get_clone(), replacements_text(&saved.replacements)).map(|t| replacements_of(&t));
         let words = differs(self.words.get_clone(), lines_of(&saved.words)).map(|t| list_of(&t));
         let (allow, host_key) = if admin {
             (
@@ -109,7 +150,7 @@ impl Form {
         } else {
             (None, None)
         };
-        EditMirror { remote, branches, exclude, rewrites, fallback, words, allow, host_key, on: None }
+        EditMirror { remote, branches, exclude, rewrites, fallback, replacements, words, allow, host_key, on: None }
     }
 }
 
@@ -241,6 +282,25 @@ fn plan_view(plan: MirrorPlan) -> View {
         }
         None => view! {},
     };
+    let exempt = if plan.exempt.is_empty() {
+        view! {}
+    } else {
+        let title = trf("Let through the scan by the branches' {file}", &[("file", &EXEMPT_FILE)]);
+        let rows: Vec<View> =
+            plan.exempt.into_iter().map(|r| view! { li(class="truncate font-mono text-xs") { (r) } }).collect();
+        let changed = if plan.exempt_new {
+            view! { p(class="hint mt-0") { (tr("It changed since an admin last published: nothing goes out by itself until an admin publishes by hand.")) } }
+        } else {
+            view! {}
+        };
+        view! {
+            div {
+                span(class="label") { (title) }
+                ul(class="max-h-32 overflow-y-auto rounded bg-[var(--hover)] p-1/2") { (rows) }
+                (changed)
+            }
+        }
+    };
     let scan = if plan.findings_total == 0 {
         view! {
             p(class="flex items-center gap-1/2 text-sm") {
@@ -267,6 +327,7 @@ fn plan_view(plan: MirrorPlan) -> View {
             (first)
             (branches)
             (files)
+            (exempt)
             (scan)
         }
     }
@@ -476,12 +537,19 @@ fn panel(store: Store, channel: Id, info: Signal<Option<Mirror>>) -> View {
         ))
         (field(
             tr("Addresses"),
-            tr("One a line: a pattern, then github (GitHub's address for the person, if they linked their account) or an address."),
+            tr("One a line: a pattern, then github (GitHub's address for the person, if they linked their account), github:username (that person's) or an address."),
             form.rewrites,
             Some("2"),
             locked,
         ))
         (field(tr("Otherwise"), tr("For someone with no GitHub account linked: {user} is their username."), form.fallback, None, locked))
+        (field(
+            tr("Replaced"),
+            tr("One a line: a text, then => and what it becomes (nothing: it goes), in every file and message published. re: before it makes it a regular expression."),
+            form.replacements,
+            Some("3"),
+            locked,
+        ))
         (field(
             tr("Words that must not go out"),
             tr("One a line: the scan refuses any file, path or message that holds one."),
@@ -644,5 +712,23 @@ mod tests {
         );
         assert_eq!(rewrites_text(&rewrites[..2]), "*@host.example github\nteam@* noreply@example.org");
         assert_eq!(short("0123456789abcdef"), "0123456");
+    }
+
+    #[test]
+    fn replacements_read_one_a_line() {
+        let replacement = |from: &str, to: &str, regex| Replacement { from: from.into(), to: to.into(), regex };
+        let read = replacements_of(" Garden => Orchard \n\nre:(?i)\\bgarden\\b => orchard\nsecret =>\nplan\na => b => c\n");
+        assert_eq!(
+            read,
+            [
+                replacement("Garden", "Orchard", false),
+                replacement(r"(?i)\bgarden\b", "orchard", true),
+                replacement("secret", "", false),
+                replacement("plan", "", false),
+                replacement("a", "b => c", false),
+            ]
+        );
+        assert_eq!(replacements_text(&read[..3]), "Garden => Orchard\nre:(?i)\\bgarden\\b => orchard\nsecret =>");
+        assert_eq!(replacements_of(&replacements_text(&read)), read, "written and read back, the same");
     }
 }

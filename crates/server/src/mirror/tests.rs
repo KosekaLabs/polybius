@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use polybius_protocol::{EditCommits, User};
+use polybius_protocol::{EditCommits, User, mirror::Replacement};
 
 use super::*;
 use crate::signing::tests::git;
@@ -440,4 +440,193 @@ async fn pushes_trust_only_the_known_host_key() {
     assert!(String::from_utf8_lossy(&print.stdout).contains("SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"));
     drop(state);
     let _ = std::fs::remove_dir_all(&data);
+}
+
+#[tokio::test]
+async fn texts_are_replaced_in_files_and_messages_and_the_unpublished_twins_follow() {
+    let (state, data, users, channel, host) = workspace("replace").await;
+    let ada = &users[0];
+    let work = clone(&state, &data);
+    let who = ("Ada", format!("ada@{host}"));
+    commit(
+        &work,
+        &[
+            ("README.md", Some("# Garden\n\nThe garden's code.\n")),
+            ("logo.bin", Some("Garden\0binary")),
+            ("src/main.rs", Some("fn main() {}\n")),
+        ],
+        "feat: the Garden starts",
+        (who.0, &who.1),
+        None,
+    );
+    commit(&work, &[("src/main.rs", Some("fn main() { garden(); }\n"))], "feat: call the garden", (who.0, &who.1), None);
+    push_in(&work, &["dev"]);
+    let public = remote(&data);
+    aim(&state, ada, &public).await;
+    let as_ada = standing(&state, ada).await;
+    let before = dry_run(&state, &channel).await.unwrap().branches[0].to.clone();
+    let replacements = vec![
+        Replacement { from: "Garden".into(), to: "Orchard".into(), regex: false },
+        Replacement { from: r"(?i)\bgarden\b".into(), to: "orchard".into(), regex: true },
+    ];
+    let form = EditMirror { replacements: Some(replacements), words: Some(vec!["garden".into()]), ..EditMirror::default() };
+    change(&state, 1, &as_ada, &form).await.unwrap();
+
+    let plan = dry_run(&state, &channel).await.unwrap();
+    assert_eq!(plan.findings_total, 0, "{:?}", plan.findings);
+    let copy = state.layout.mirror_repository(&channel).unwrap();
+    let tip = &plan.branches[0].to;
+    assert_ne!(tip, &before, "nothing was published: the twins are made again with the replacements");
+    assert_eq!(run(&copy, &["show", &format!("{tip}:README.md")]), "# Orchard\n\nThe orchard's code.");
+    assert_eq!(run(&copy, &["show", &format!("{tip}:src/main.rs")]), "fn main() { orchard(); }");
+    // A binary file is left as it is (and the scan does not read it either).
+    assert_eq!(run(&copy, &["show", &format!("{tip}:logo.bin")]), "Garden\0binary");
+    assert_eq!(run(&copy, &["log", "--format=%s", "dev"]), "feat: call the orchard\nfeat: the Orchard starts");
+    // The same again from nothing: the same commits.
+    std::fs::remove_dir_all(&copy).unwrap();
+    assert_eq!(&dry_run(&state, &channel).await.unwrap().branches[0].to, tip);
+    // What cannot be read is refused as it is set.
+    let bad = EditMirror {
+        replacements: Some(vec![Replacement { from: "(".into(), to: String::new(), regex: true }]),
+        ..EditMirror::default()
+    };
+    assert!(matches!(change(&state, 1, &as_ada, &bad).await, Err(ApiError::BadRequest(_))));
+    drop(state);
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&public);
+}
+
+#[tokio::test]
+async fn what_a_branch_lets_through_the_scan_waits_for_an_admin_when_it_changes() {
+    let (state, data, users, channel, host) = workspace("exempt").await;
+    let ada = &users[0];
+    state.db.conn().await.execute("UPDATE users SET role = 'head' WHERE id = 3", ()).await.unwrap();
+    let work = clone(&state, &data);
+    let who = ("Bo", "bo@example.com");
+    let token = format!("GITHUB_TOKEN=ghp_{}0123456789", "abcdefghij".repeat(2));
+    commit(
+        &work,
+        &[
+            ("NOTICE", Some("Copyright Garden Labs.\nWrite to ada@corp.example.\n")),
+            ("src/secrets_test.rs", Some(&format!("// {token}\n"))),
+            ("src/main.rs", Some("fn main() {}\n")),
+            (".mirror-exempt", Some("# Ours.\nsrc/secrets_test.rs\ngarden: NOTICE\nada@*: NOTICE\n")),
+        ],
+        "feat: start",
+        who,
+        None,
+    );
+    push_in(&work, &["dev"]);
+    let public = remote(&data);
+    aim(&state, ada, &public).await;
+    let admin = standing(&state, ada).await;
+    let rewrite = vec![
+        AddressRewrite { from: format!("*@{host}"), to: GITHUB.into() },
+        AddressRewrite { from: "ada@*".into(), to: "github:ada".into() },
+    ];
+    let form =
+        EditMirror { on: Some(true), words: Some(vec!["garden".into()]), rewrites: Some(rewrite), ..EditMirror::default() };
+    change(&state, 1, &admin, &form).await.unwrap();
+
+    let plan = dry_run(&state, &channel).await.unwrap();
+    assert_eq!(plan.findings_total, 0, "{:?}", plan.findings);
+    assert_eq!(plan.exempt, ["src/secrets_test.rs", "garden: NOTICE", "ada@*: NOTICE"]);
+    assert!(plan.exempt_new);
+    assert_eq!(plan.files, ["NOTICE", "src/main.rs", "src/secrets_test.rs"], "the file itself never goes out");
+    publish(&state, &channel, true, Some(1)).await.unwrap();
+    assert!(!dry_run(&state, &channel).await.unwrap().exempt_new, "an admin published with it");
+
+    // Elsewhere, the word and the address are still refused; and so is the token outside the files let through.
+    commit(
+        &work,
+        &[
+            ("README.md", Some(&format!("The garden. Ask ada@corp.example.\n{token}\n"))),
+            ("src/main.rs", Some("fn main() { }\n")),
+        ],
+        "docs: a readme",
+        who,
+        None,
+    );
+    push_in(&work, &["dev"]);
+    let kinds: Vec<FindingKind> = dry_run(&state, &channel).await.unwrap().findings.iter().map(|f| f.kind).collect();
+    assert_eq!(kinds, [FindingKind::Address, FindingKind::Word, FindingKind::Secret], "{kinds:?}");
+    run(&work, &["reset", "--quiet", "--hard", "HEAD~1"]);
+    commit(&work, &[("README.md", Some("Read me.\n"))], "docs: a plainer readme", who, None);
+    push_in(&work, &["dev"]);
+    by_itself(&state, 1).await;
+    let published = run(&public, &["rev-parse", "dev"]);
+    assert_eq!(run(&public, &["log", "-1", "--format=%s", "dev"]), "docs: a plainer readme");
+
+    // A branch lets more through: nothing goes out by itself, the heads are told, until an admin publishes by hand.
+    commit(
+        &work,
+        &[(".mirror-exempt", Some("src/\n")), ("src/main.rs", Some("fn main() { more(); }\n"))],
+        "chore: more",
+        who,
+        None,
+    );
+    push_in(&work, &["dev"]);
+    by_itself(&state, 1).await;
+    assert_eq!(run(&public, &["rev-parse", "dev"]), published);
+    let said = read::<MirrorRun>(&state, &last_key(1)).await.unwrap().said;
+    assert!(said.contains(".mirror-exempt") && said.contains("an admin"), "{said}");
+    let plan = dry_run(&state, &channel).await.unwrap();
+    assert_eq!((plan.exempt.as_slice(), plan.exempt_new), (&["src/".to_owned()][..], true));
+    let cy = crate::auth::user_by_id(&state.db, users[2].id).await.unwrap().unwrap();
+    assert!(publish(&state, &channel, access::may(&standing(&state, &cy).await, Act::AllowMirror, None), None).await.is_err());
+    publish(&state, &channel, true, None).await.unwrap();
+    assert_ne!(run(&public, &["rev-parse", "dev"]), published);
+    drop(state);
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&public);
+}
+
+/// A dry run of a repository given, never pushed, said as `polybius mirror dry-run` says it: the bare repository
+/// `POLYBIUS_MIRROR_REPOSITORY` (copied, never written), the settings in the JSON file `POLYBIUS_MIRROR_SETTINGS` (a
+/// channel's publication settings; their remote and switch are not used), the server's address
+/// `POLYBIUS_MIRROR_ORIGIN` (its host makes the people's addresses), and the people `POLYBIUS_MIRROR_PEOPLE`
+/// (`username:github_login:github_id`, separated by commas; the login and number may be left empty). What it says goes
+/// to the file `POLYBIUS_MIRROR_OUT`, or to the test's output.
+#[tokio::test]
+#[ignore = "run by hand, on a repository given"]
+async fn a_given_repository_dry_run() {
+    let given = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is needed"));
+    let (mut state, data, _, channel, _) = workspace("given").await;
+    state.public_origin = given("POLYBIUS_MIRROR_ORIGIN");
+    for person in given("POLYBIUS_MIRROR_PEOPLE").split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let mut parts = person.split(':');
+        let username = parts.next().unwrap_or_default().to_owned();
+        let login = parts.next().filter(|l| !l.is_empty()).map(str::to_owned);
+        let id = parts.next().and_then(|i| i.parse::<i64>().ok());
+        let conn = state.db.conn().await;
+        conn.execute(
+            "INSERT INTO users (username, display_name, password_hash, role, is_agent, created_at)
+             SELECT ?1, ?1, '!', 'member', 0, 0 WHERE NOT EXISTS (SELECT 1 FROM users WHERE username = ?1)",
+            [username.clone()],
+        )
+        .await
+        .unwrap();
+        conn.execute("UPDATE users SET github_login = ?2, github_id = ?3 WHERE username = ?1", (username, login, id))
+            .await
+            .unwrap();
+    }
+    let repository = state.git.path_of(1);
+    std::fs::remove_dir_all(&repository).unwrap();
+    let source = given("POLYBIUS_MIRROR_REPOSITORY");
+    run(&std::env::temp_dir(), &["clone", "--quiet", "--bare", &source, &repository.to_string_lossy()]);
+    let text = std::fs::read_to_string(given("POLYBIUS_MIRROR_SETTINGS")).unwrap();
+    let mut settings: MirrorSettings = serde_json::from_str(&text).unwrap();
+    let public = remote(&data);
+    settings.remote = public.to_string_lossy().into_owned();
+    settings.on = false;
+    write(&state, &settings_key(1), &settings).await.unwrap();
+    let plan = dry_run(&state, &channel).await.unwrap();
+    let said = plan_words(&channel, &plan);
+    match std::env::var("POLYBIUS_MIRROR_OUT") {
+        Ok(out) => std::fs::write(out, said + "\n").unwrap(),
+        Err(_) => println!("{said}"),
+    }
+    drop(state);
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&public);
 }
