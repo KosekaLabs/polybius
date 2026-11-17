@@ -1940,5 +1940,17 @@
 	"It applies from each agent's next session.": "Elle s’applique à partir de la prochaine session de chaque agent.",
 	"Harness": "Harnais",
 	"coming": "bientôt",
-	"What it works through on the server. OpenCode, for models through an API and local ones, is coming.": "Ce par quoi il travaille sur le serveur. OpenCode, pour les modèles par une API et les modèles locaux, arrive bientôt."
+	"What it works through on the server. OpenCode, for models through an API and local ones, is coming.": "Ce par quoi il travaille sur le serveur. OpenCode, pour les modèles par une API et les modèles locaux, arrive bientôt.",
+	"Add it to the note": "L’ajouter à la note",
+	"Back to your notes": "Retour à vos notes",
+	"Delete this note?": "Supprimer cette note ?",
+	"No notes yet": "Aucune note pour l’instant",
+	"Note": "Note",
+	"Notes": "Notes",
+	"Record a voice note": "Enregistrer une note vocale",
+	"Show older notes": "Afficher les notes plus anciennes",
+	"The note's actions": "Actions de la note",
+	"The voice note could not be added. It was kept as a note of its own.": "La note vocale n’a pas pu être ajoutée. Elle a été gardée comme une note à part.",
+	"Voice note": "Note vocale",
+	"{name}, {day}": "{name}, {day}"
 }
