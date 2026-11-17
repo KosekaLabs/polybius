@@ -303,7 +303,7 @@ fn span(ms: i64) -> String {
 
 /// `session`: where the agent's session (or piece of work run once) stands: since when it runs, its limit and the time
 /// left (it is told twenty minutes before to round things up, and has ten minutes of grace at it), its subagents (here,
-/// in all, and the most it may run), its background tasks, and an update under way.
+/// in all, and the most it may run), its background tasks, how full its context is, and an update under way.
 pub(super) async fn session(state: &AppState, caller: &Caller) -> Result<Value, String> {
     let agent = caller.agent.id;
     let place = caller.place;
@@ -340,6 +340,10 @@ pub(super) async fn session(state: &AppState, caller: &Caller) -> Result<Value, 
         "at_most": crate::subagents::limit(state, agent).await,
     });
     answer["background_tasks"] = json!(place.is_some_and(crate::resident::in_background));
+    // How full its context is, against which window, and where it is noticed and rolled over (see `rollover`).
+    if let Some(context) = place.and_then(crate::rollover::status) {
+        answer["context"] = context;
+    }
     if let polybius_protocol::UpdateState::Running { step, .. } = crate::deploy::phase() {
         answer["update"] = json!(format!("Under way: {step}. Polybius restarts once your work ends."));
     } else if crate::work::paused() {

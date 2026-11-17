@@ -41,7 +41,9 @@ pub const CONTINUING: &str = "Each place where you are asked (a channel's thread
      of yours that goes on: each new request there comes as a notice of what is new since you last read the place, which \
      you read with `read`, your own answers included as they were posted (when someone stopped your work, it failed, or it \
      was cut short, Polybius says so in a notice of its own, never in your name, as it says where your changes went); \
-     without your workspace tools, it brings what was said since instead. Carry on from where you left off.";
+     without your workspace tools, it brings what was said since instead. Carry on from where you left off. Polybius \
+     manages your context, not Claude Code: when it nears full you are told to save what matters and write a handoff, \
+     then to call `rollover` (it rolls over by itself just before full); `session` shows how full it is.";
 
 /// The longest step shown, in characters.
 const STEP_LENGTH: usize = 120;
@@ -110,13 +112,19 @@ pub async fn ended(db: &crate::db::Db, place: Place, failed: bool) {
     };
     if again {
         tracing::warn!("The agent's session in channel {} failed three times in a row: the next starts anew", place.0);
-        let conn = db.conn().await;
-        let forgotten = conn
-            .execute("DELETE FROM agent_sessions WHERE channel_id = ?1 AND thread_root = ?2", (place.0, place.1.unwrap_or(0)))
-            .await;
-        if let Err(e) = forgotten {
-            tracing::error!("Could not forget the agent's session in channel {}: {e}", place.0);
-        }
+        forget(db, place).await;
+    }
+}
+
+/// Forgets a place's session: the next piece of work there starts a fresh one (after three failures in a row, or a
+/// rollover, see `rollover`).
+pub async fn forget(db: &crate::db::Db, place: Place) {
+    let conn = db.conn().await;
+    let forgotten = conn
+        .execute("DELETE FROM agent_sessions WHERE channel_id = ?1 AND thread_root = ?2", (place.0, place.1.unwrap_or(0)))
+        .await;
+    if let Err(e) = forgotten {
+        tracing::error!("Could not forget the agent's session in channel {}: {e}", place.0);
     }
 }
 
@@ -513,6 +521,16 @@ pub async fn follow(mut child: tokio::process::Child, job: &Job, layout: &Layout
             // (Anything that is not an event, a warning say, is not part of the stream.)
             let Ok(event) = serde_json::from_slice::<Value>(&line) else { continue };
             crate::subagents::saw(job.place(), &event);
+            // Its context, measured (see `rollover`): a notice waits for its next input (this one has had its own);
+            // the safety net rolls it over once it ends.
+            if let Some(tokens) = crate::rollover::context_of(&event)
+                && let crate::rollover::Due::Notice(words) = crate::rollover::measured(job.place(), tokens)
+            {
+                crate::rollover::queue_note(job.place(), &words);
+            }
+            if let Some(window) = crate::rollover::window_of(&event) {
+                crate::rollover::reported(job.place(), window);
+            }
             let (uses, results) = own_tool_calls(&event);
             if uses + results > 0 {
                 job.tools(uses, results);

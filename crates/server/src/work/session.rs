@@ -569,6 +569,17 @@ async fn start(
         Some(session) => (session.id.clone(), true),
         None => (crate::jobs::new_session_id(), false),
     };
+    // Its context is measured from its first request (see `rollover`); a fresh session after a rollover is given the
+    // handoff first.
+    crate::rollover::begin(state, at, &id, me.id, model.as_deref()).await;
+    let seeded = !resuming && crate::rollover::take_seed(at);
+    let prompt = if seeded {
+        let seed = crate::rollover::seed(state, me, asker, at).await;
+        crate::told::log(state, me.id, asker.id, at, "note", &seed).await;
+        format!("{seed}\n\n{prompt}")
+    } else {
+        prompt
+    };
     let mut command = contained(&bwrap, &claude, &view, &identity, &gpu, desk.as_ref(), tools.as_ref(), at, true);
     command
         .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
@@ -624,7 +635,10 @@ async fn start(
         Err(_) => false,
     };
     if !began {
-        // The slot comes back, for the work to be done as before once the session has closed.
+        // The slot comes back, for the work to be done as before once the session has closed (with the handoff).
+        if seeded {
+            crate::rollover::put_seed(at);
+        }
         *slot = handle.shared().slot.take();
         close(at).await;
         return Err("its session did not begin".into());
@@ -721,6 +735,12 @@ pub(super) fn limit_changed(agent: Id, limit: Option<Duration>) {
     }
 }
 
+/// Asks a place's session to roll over (see `rollover`): it takes no more messages, and closes once its turn ends; the
+/// next input there starts a fresh one. Answers whether one was live.
+pub(super) fn roll(at: Place) -> bool {
+    resident::roll(at)
+}
+
 /// What a session at work is told twenty minutes before its limit (`ends_at`, a time in milliseconds).
 fn nearing_note(ends_at: i64) -> String {
     let seconds = ends_at / 1000;
@@ -742,12 +762,24 @@ async fn tell(at: Place, text: &str, ask: Ask) -> bool {
     if !resident::at_work(at) {
         return false;
     }
-    let handle = handle(at);
     // (Kept, for its `notices` tool.)
-    if let (Some(handle), Some(asker)) = (&handle, resident::asker(at)) {
+    if let (Some(handle), Some(asker)) = (handle(at), resident::asker(at)) {
         let kind = if matches!(ask, Ask::LastCall) { "restart" } else { "note" };
         crate::told::log(&handle.state, handle.agent, asker, at, kind, text).await;
     }
+    say(at, text, ask, false).await
+}
+
+/// Tells a place's session something of Polybius's own (a notice of its context, see `rollover`) only into the turn
+/// under way: never a turn of its own. Answers whether it went in (if not, the caller keeps it for the next input).
+async fn slip(at: Place, text: &str) -> bool {
+    say(at, text, Ask::Note, true).await
+}
+
+/// Writes Polybius's own word (`ask`, saying `text`) into a place's session, as `tell` and `slip` do (`turn_only`: only
+/// into the turn under way). Answers whether it was sent.
+async fn say(at: Place, text: &str, ask: Ask, turn_only: bool) -> bool {
+    let handle = handle(at);
     if let Some(handle) = &handle {
         let mut shared = handle.shared();
         shared.pending += 1;
@@ -756,7 +788,8 @@ async fn tell(at: Place, text: &str, ask: Ask) -> bool {
     // (After what waits for its next input, and Polybius's note if the last turn ended with text outside a tool call.)
     let noted = crate::speaking::take(at);
     let words = take_waiting(at);
-    let sent = resident::tell(at, &with_waiting(&words, &crate::speaking::with_note(noted, text))).await;
+    let input = with_waiting(&words, &crate::speaking::with_note(noted, text));
+    let sent = if turn_only { resident::slip(at, &input).await } else { resident::tell(at, &input).await };
     if sent.is_err() {
         if noted {
             crate::speaking::keep(at);
@@ -764,7 +797,9 @@ async fn tell(at: Place, text: &str, ask: Ask) -> bool {
         keep_waiting(at, words);
     }
     if let (Err(problem), Some(handle)) = (&sent, &handle) {
-        tracing::warn!("The agent's session in channel {} could not be told something of Polybius's: {problem}", at.0);
+        if *problem != Refused::NoTurn {
+            tracing::warn!("The agent's session in channel {} could not be told something of Polybius's: {problem}", at.0);
+        }
         let mut shared = handle.shared();
         shared.pending = shared.pending.saturating_sub(1);
         let kind = std::mem::discriminant(&ask);
@@ -973,6 +1008,9 @@ impl Task {
                 Wake::Happened(Some(Happening::Reached)) => {
                     tell(self.at, REACHED_NOTE, Ask::Note).await;
                 }
+                // Its context, measured: the notice, or the safety net, once each (see `rollover`).
+                Wake::Happened(Some(Happening::Context { tokens })) => self.measured(tokens).await,
+                Wake::Happened(Some(Happening::Window { tokens })) => crate::rollover::reported(self.at, tokens),
                 Wake::Happened(Some(Happening::Other)) => {}
                 // (Gone without saying it closed: its copies are kept, for the next session there to keep what they hold.)
                 Wake::Happened(None) => {
@@ -1048,6 +1086,24 @@ impl Task {
         shared.slot.is_none() && !shared.idle()
     }
 
+    /// Its context was measured at `tokens`: the notice goes into the turn under way (or before the next input, if none
+    /// runs: never a turn of its own); at the safety net, the turn is told so, and the session rolls over once it ends.
+    async fn measured(&self, tokens: u64) {
+        let (words, urgent) = match crate::rollover::measured(self.at, tokens) {
+            crate::rollover::Due::Nothing => return,
+            crate::rollover::Due::Notice(words) => (words, false),
+            crate::rollover::Due::Urgent(words) => (words, true),
+        };
+        crate::told::log(&self.state, self.me.id, self.asker.id, self.at, "note", &words).await;
+        if !slip(self.at, &words).await {
+            keep_waiting(self.at, vec![words]);
+        }
+        if urgent {
+            tracing::info!("The agent's session in channel {} reached its context's safety net: it rolls over", self.at.0);
+            roll(self.at);
+        }
+    }
+
     /// A turn's end: the changes come in, then Polybius says what went wrong, if anything, and where its changes went
     /// (see `ended`), where the first message it took asked (where it is, for a turn it began by itself). The agent
     /// speaks through its tools: its final text is posted to no one, and if it wrote some, its next input says so (see
@@ -1106,6 +1162,11 @@ impl Task {
     /// of its own, and what it was asked runs again after the restart.
     async fn closed(&mut self, why: Option<Why>, stopped: Option<(String, String)>) {
         self.rested();
+        // Rolled over (or asked to, whatever closed it): the next input here starts a fresh session, with the handoff.
+        let rolled = match crate::rollover::rolling(self.at) {
+            Some(_) => crate::rollover::rolled(&self.state, self.at).await,
+            None => None,
+        };
         let (working, answered) = {
             let mut shared = self.handle.shared();
             (!shared.idle(), shared.answer_all())
@@ -1149,6 +1210,11 @@ impl Task {
             None => {}
         }
         self.forget(&answered, restarting).await;
+        // Work in progress, as the agent said: a fresh session carries it on at once (not after a stop, nor a restart).
+        if rolled == Some(crate::rollover::Rolling::Asked { go_on: true }) && stopped.is_none() && !self.restarting {
+            let (state, me, asker, channel) = (self.state.clone(), self.me.clone(), self.asker.clone(), self.channel.clone());
+            tokio::spawn(crate::rollover::carry_on(state, me, asker, channel, self.at));
+        }
     }
 
     /// Forgets the requests an answer posted answers; or, when the server restarts (`again`), keeps them to run again
@@ -1455,6 +1521,100 @@ mod tests {
         let last = posted().await.pop().unwrap();
         assert_eq!((last.author_id, last.by_polybius, last.body.as_str()), (agent.id, false, "Here it is."));
         assert!(!crate::speaking::take(place));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn the_context_notice_never_starts_a_turn_and_the_safety_net_rolls_over() {
+        use crate::resident::tests::{QUICK, data, fake_claude, folder, next};
+        let (state, root, users) = crate::agent_tools::tests::workspace("session-context").await;
+        let (ada, agent) = (&users[0], &users[3]);
+        let (direct, _) = crate::chat::direct_between(&state, agent.id, ada.id).await.unwrap();
+        // (A place of its own: the sessions of the tests running beside it are in the same process.)
+        let place = (9420, None);
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let patient = resident::Limits { idle: Duration::from_secs(20), ..QUICK };
+        resident::spawn_with(place, ada.id, fake_claude("context"), data(), sender, patient).unwrap();
+        crate::rollover::begin(&state, place, "s1", agent.id, Some("claude-opus-5-5")).await;
+        let task = task_for(&state, agent, ada, &direct, place, true);
+        // Its notice, measured while no turn runs: nothing goes in, no turn begins; the next input carries it.
+        task.measured(880_000).await;
+        let quiet_for = tokio::time::Instant::now() + Duration::from_millis(400);
+        while let Ok(Some((_, happening))) = tokio::time::timeout_at(quiet_for, events.recv()).await {
+            assert!(!matches!(happening, Happening::Turn | Happening::Taken), "{happening:?}");
+        }
+        assert!(!resident::at_work(place));
+        let kept = take_waiting(place);
+        assert!(kept.len() == 1 && kept[0].starts_with("Your context holds about 880,000 of 1,000,000 tokens."), "{kept:?}");
+        keep_waiting(place, kept);
+        send_noted(place, "fill", true).await.unwrap();
+        assert!(take_waiting(place).is_empty(), "carried once");
+        assert_eq!(next(&mut events).await, Happening::Turn);
+        assert_eq!(next(&mut events).await, Happening::Taken);
+        assert!(matches!(next(&mut events).await, Happening::Context { .. }));
+        // Kept for its `notices` tool.
+        let told = crate::told::logged(&state, agent.id, None, None, 10).await;
+        assert!(told.iter().any(|t| t.kind == "note" && t.words.starts_with("Your context holds")), "{told:?}");
+        // The safety net, in a turn: the turn is told at once, and the session rolls over once it ends.
+        task.measured(990_000).await;
+        assert_eq!(next(&mut events).await, Happening::Taken, "told in the turn under way");
+        assert_eq!(crate::rollover::rolling(place), Some(crate::rollover::Rolling::Forced));
+        assert!(send_noted(place, "Bo wrote to you.", true).await.is_err(), "it takes no more messages");
+        let closed = loop {
+            if let Happening::Closed { why } = next(&mut events).await {
+                break why;
+            }
+        };
+        assert_eq!(closed, Some(Why::Rolled));
+        let _ = std::fs::remove_dir_all(folder("context"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_rollover_ends_the_session_and_the_next_starts_with_the_core_and_the_handoff() {
+        let (state, root, users) = crate::agent_tools::tests::workspace("session-rollover").await;
+        let (ada, agent) = (&users[0], &users[3]);
+        let (direct, _) = crate::chat::direct_between(&state, agent.id, ada.id).await.unwrap();
+        let place = (direct.id, Some(9461));
+        crate::jobs::keep(&state.db, place, "s1", 0, 0).await;
+        crate::rollover::begin(&state, place, "s1", agent.id, None).await;
+        // The agent calls `rollover` with its handoff (no session stays here: it rolls over once its work ends).
+        let caller = crate::agent_tools::Caller { place: Some(place), ..crate::agent_tools::tests::caller(&users, 0) };
+        let handoff = "The logo is half done: the SVG is in hq/brand, the PNG export is next.";
+        let answer = crate::rollover::tool(&state, &caller, &serde_json::json!({ "handoff": handoff })).await.unwrap();
+        assert_eq!(answer["then"], "a fresh session starts with the next input here");
+        assert!(answer["handoff"]["id"].is_i64(), "{answer}");
+        assert_eq!(crate::rollover::rolling(place), Some(crate::rollover::Rolling::Asked { go_on: false }));
+        // An episode may carry only the handoff key, kept as this place's.
+        let other = crate::memory::tools::call(
+            &state,
+            &caller,
+            false,
+            "remember",
+            &serde_json::json!({ "kind": "episode", "key": "release", "text": "x" }),
+        )
+        .await;
+        assert!(other.unwrap_err().contains("but a handoff"));
+        // The session ends: its kept session is forgotten, so the next one there is fresh.
+        let mut task = task_for(&state, agent, ada, &direct, place, true);
+        task.handle.shared().running = false;
+        task.closed(Some(Why::Rolled), None).await;
+        assert!(crate::jobs::session(&state.db, place).await.is_none());
+        assert_eq!(crate::rollover::rolling(place), None);
+        // The fresh session gets the core (written for it, with the handoff among what happened lately) and, first,
+        // the handoff whole.
+        assert!(crate::rollover::take_seed(place));
+        let seed = crate::rollover::seed(&state, agent, ada, place).await;
+        assert!(seed.starts_with("A note from Polybius: your session here rolled over"), "{seed}");
+        assert!(seed.contains("Your memory's core is in your instructions") && seed.ends_with(handoff), "{seed}");
+        let memory = crate::memory::session::for_session(&state, agent, ada, &direct, place).await.unwrap();
+        let core = std::fs::read_to_string(&memory.core).unwrap();
+        assert!(core.starts_with("# Your memory") && core.contains("The logo is half done"), "{core}");
+        // No handoff kept for another place: the seed says so.
+        let elsewhere = (direct.id, Some(99));
+        assert!(crate::rollover::seed(&state, agent, ada, elsewhere).await.contains("left no handoff"));
         drop(state);
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -51,6 +51,7 @@ mod push;
 mod reads;
 mod repos;
 mod resident;
+mod rollover;
 mod screentime;
 mod server_read;
 mod session_limit;
@@ -314,6 +315,7 @@ fn api() -> Router<AppState> {
         .route("/agents/{id}/looks", get(looks::view).put(looks::edit))
         .route("/agents/{id}/subagents", get(subagents::view).put(subagents::edit))
         .route("/agents/{id}/session-limit", get(session_limit::view).put(session_limit::edit))
+        .route("/agents/{id}/context-window", get(rollover::view).put(rollover::edit))
         .route("/agents/{id}/archived", get(archive::view_access).put(archive::edit_access))
         .route("/agents/{id}/folders", get(agent_access::view_folders).put(agent_access::edit_folders))
         .route("/agents/{id}/gpu", get(agent_access::view_gpu).put(agent_access::edit_gpu))

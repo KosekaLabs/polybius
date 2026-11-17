@@ -76,6 +76,12 @@ pub async fn tell_every_session(text: &str) -> usize {
     session::tell_all(text).await
 }
 
+/// Asks the live session in `at` to roll over (its agent called `rollover`, see `crate::rollover`): it takes no more
+/// messages, and closes once its turn ends. Answers whether one was live.
+pub fn roll_session(at: crate::jobs::Place) -> bool {
+    session::roll(at)
+}
+
 /// The workspace's instructions for agents, at its root.
 pub const INSTRUCTIONS: &str = "AGENTS.md";
 
@@ -1288,6 +1294,9 @@ fn contained(
     set("CARGO_BUILD_JOBS", "2".as_ref());
     set("CLAUDE_CONFIG_DIR", view.config().as_os_str());
     set("DISABLE_AUTOUPDATER", "1".as_ref());
+    // Claude Code's own compaction is off (automatic, when a request is too long, and while idle): Polybius rolls its
+    // sessions over instead, before their context is full (see `rollover`).
+    set("DISABLE_AUTO_COMPACT", "1".as_ref());
     set("LANG", "C.UTF-8".as_ref());
     set("TERM", "dumb".as_ref());
     // The agent commits, as whoever asked (named in each copy it may change) or as itself.
@@ -1934,6 +1943,18 @@ pub async fn work(
             }
         };
         let prompt = crate::speaking::with_note(noted && resuming, &prompt);
+        // Its context is measured (see `rollover`): a notice that came in its last run goes first; a fresh session after
+        // a rollover is given the handoff first.
+        crate::rollover::begin(state, job.place(), &id, me.id, model.as_deref()).await;
+        let context = crate::rollover::take_note(job.place()).filter(|_| resuming);
+        let prompt = crate::rollover::with_note(context.as_deref(), &prompt);
+        let prompt = if !resuming && crate::rollover::take_seed(job.place()) {
+            let seed = crate::rollover::seed(state, me, &asker, job.place()).await;
+            crate::told::log(state, me.id, asker.id, job.place(), "note", &seed).await;
+            format!("{seed}\n\n{prompt}")
+        } else {
+            prompt
+        };
         let (desk, tools) = (desk.as_ref(), tools.as_ref());
         let mut command = contained(&bwrap, &claude, &view, &identity, &gpu, desk, tools, job.place(), false);
         command
@@ -1992,6 +2013,17 @@ pub async fn work(
     // What still waits for an answer then is denied, and its card says it expired.
     if let Some(desk) = desk {
         desk.close(state).await;
+    }
+    // Its context nearly full (it asked, or the safety net): the next piece of work here starts a fresh session, or one
+    // carries the work on at once (see `rollover`).
+    if run.as_ref().is_some_and(|run| run.began) && crate::rollover::rolling(job.place()).is_some() {
+        let rolled = crate::rollover::rolled(state, job.place()).await;
+        if rolled == Some(crate::rollover::Rolling::Asked { go_on: true })
+            && run.as_ref().is_some_and(|r| r.stopped_by().is_none())
+        {
+            let (state, me, asker, channel) = (state.clone(), me.clone(), asker.clone(), channel.clone());
+            tokio::spawn(crate::rollover::carry_on(state, me, asker, channel, job.place()));
+        }
     }
     let Some(run) = run else { return Ok(cut(state, &copies, me, &asker, channel, job).await) };
     let answer = run.answer(&limit_words);
