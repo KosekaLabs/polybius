@@ -240,7 +240,13 @@ impl Job {
         ]
         .map(str::to_owned)
         .to_vec();
-        args.extend([crate::agent_tools::allowed(), "--mcp-config".into(), mcp, "--system-prompt".into(), system]);
+        args.extend([
+            crate::harness::claude_code::allowed_tools(),
+            "--mcp-config".into(),
+            mcp,
+            "--system-prompt".into(),
+            system,
+        ]);
         if let Some(model) = &self.model {
             args.extend(["--model".into(), model.clone()]);
         }

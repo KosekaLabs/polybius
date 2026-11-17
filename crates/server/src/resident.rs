@@ -1,7 +1,7 @@
-//! Resident agent sessions: one Claude Code process per place (a direct conversation, a thread), kept alive between
-//! messages. Messages go in on its input as JSON lines, its events come out on its output. A session works for one
-//! person (with their rights), and closes when idle, when stuck, at its limit, when retired (once idle), or when
-//! stopped.
+//! Resident agent sessions: one process of the agent's harness per place (a direct conversation, a thread), kept
+//! alive between messages. Messages go in on its input, its events come out on its output, both through the harness's
+//! protocol (see `harness`), so what follows holds whatever the harness. A session works for one person (with their
+//! rights), and closes when idle, when stuck, at its limit, when retired (once idle), or when stopped.
 //!
 //! Its limit is the admin's setting for the agent (see `session_limit`), none at all if the admin chose so. It is never
 //! cut off abruptly: twenty minutes before its limit, a session at work is told once (`Happening::Nearing`, which the
@@ -11,9 +11,9 @@
 //! has said nothing for half an hour while nothing of it is seen at work: no tool use of its own under way, no subagent
 //! (as `subagents` counts them), no background task.
 //!
-//! What Claude Code does, as it was seen: every turn starts with an `init` and ends with a `result`, one turn at a time.
-//! A message sent between turns begins one; a message sent while a turn runs is taken into it, and gets no turn of its
-//! own. It echoes each message as it takes it (`--replay-user-messages`). When one of its background tasks ends, the
+//! What a harness does, as Claude Code was seen to: every turn begins (`HarnessEvent::Began`) and ends with a result,
+//! one turn at a time. A message sent between turns begins one; a message sent while a turn runs is taken into it, and
+//! gets no turn of its own. It says when it takes each message (`Taken`). When one of its background tasks ends, the
 //! news goes into the turn under way, or begins a turn after it, or one by itself if none runs. So a session is at work
 //! while a message waits to be taken, while a turn runs, and while a background task runs; nothing is counted from the
 //! notifications or the steps, which also come from its subagents.
@@ -29,7 +29,6 @@ use std::{
 };
 
 use polybius_protocol::Id;
-use serde_json::Value;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines},
     process::{Child, ChildStdin, ChildStdout, Command},
@@ -37,6 +36,7 @@ use tokio::{
 };
 
 use crate::{
+    harness::{HarnessEvent, Protocol},
     jobs::{Place, step},
     layout::Layout,
 };
@@ -216,11 +216,17 @@ struct Session {
     stderr: Mutex<Vec<u8>>,
     /// How many of its own tool uses are under way in the turn that runs (read only by `activity`).
     tools: AtomicUsize,
+    /// Its harness's protocol: what goes in on its input, what its output means.
+    protocol: Mutex<Box<dyn Protocol>>,
 }
 
 impl Session {
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn protocol(&self) -> std::sync::MutexGuard<'_, Box<dyn Protocol>> {
+        self.protocol.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn limits(&self) -> Limits {
@@ -351,13 +357,15 @@ pub fn set_limit(place: Place, limit: Option<Duration>) -> bool {
     true
 }
 
-/// Spawns a session for a place, working for `asker`, from a command the caller built (sandboxed, with the
-/// stream-json flags), with its limits (`LIMITS`, with the agent's own `limit`). Its happenings go to `events`. A place
-/// has one session at most.
-pub fn spawn_with(
+/// Spawns a session for a place, working for `asker`, from a command the caller built (sandboxed, the harness's own
+/// for a resident session, see `harness::Harness::launch`), its input and output through the harness's `protocol`,
+/// with its limits (`LIMITS`, with the agent's own `limit`). Its happenings go to `events`. A place has one session at
+/// most.
+pub fn spawn(
     place: Place,
     asker: Id,
     mut command: Command,
+    protocol: Box<dyn Protocol>,
     layout: Layout,
     events: mpsc::UnboundedSender<(Place, Happening)>,
     limits: Limits,
@@ -385,6 +393,7 @@ pub fn spawn_with(
         phase: watch::Sender::new(Phase::Starting),
         stderr: Mutex::new(Vec::new()),
         tools: AtomicUsize::new(0),
+        protocol: Mutex::new(protocol),
     });
     // What it says on its error output is read alongside (so it never waits on a full pipe), its end kept.
     if let Some(mut stream) = child.stderr.take() {
@@ -409,15 +418,29 @@ pub fn spawn_with(
     Ok(())
 }
 
-/// Sends a message to a place's session, as one user message line. A session about to close (idle too long, stuck,
+/// Spawns a session as `spawn` does, with Claude Code's protocol (for the tests, which run a stand-in for it).
+#[cfg(test)]
+pub fn spawn_with(
+    place: Place,
+    asker: Id,
+    command: Command,
+    layout: Layout,
+    events: mpsc::UnboundedSender<(Place, Happening)>,
+    limits: Limits,
+) -> std::io::Result<()> {
+    use crate::harness::Harness;
+    let protocol = crate::harness::claude_code::ClaudeCode::at(std::path::Path::new("claude")).protocol(true);
+    spawn(place, asker, command, protocol, layout, events, limits)
+}
+
+/// Sends a message to a place's session, as its harness reads one. A session about to close (idle too long, stuck,
 /// retiring, rolling over, or near its limit) takes none: the message goes to a new session.
 pub async fn send(place: Place, text: &str) -> Result<(), Refused> {
     write(place, text, false, false).await
 }
 
-/// Tells a place's session something of Polybius's own (that a restart waits, that its limit nears), as one user
-/// message line. Unlike a message, it goes in even near the session's limit, or while it retires: only a session
-/// closing takes none.
+/// Tells a place's session something of Polybius's own (that a restart waits, that its limit nears), as a message.
+/// Unlike a message, it goes in even near the session's limit, or while it retires: only a session closing takes none.
 pub async fn tell(place: Place, text: &str) -> Result<(), Refused> {
     write(place, text, true, false).await
 }
@@ -437,13 +460,12 @@ pub fn roll(place: Place) -> bool {
     true
 }
 
-/// Writes one user message line to a place's session: a message (refused near its limit, while it retires, or while it
-/// rolls over), or Polybius's own word (`ours`), only into a turn under way (`turn_only`) or not.
+/// Writes one message to a place's session, as its harness reads it: a message (refused near its limit, while it
+/// retires, or while it rolls over), or Polybius's own word (`ours`), only into a turn under way (`turn_only`) or not.
 async fn write(place: Place, text: &str, ours: bool, turn_only: bool) -> Result<(), Refused> {
     let Some(session) = find(place) else { return Err(Refused::Gone) };
     let limits = session.limits();
-    let mut line = user_line(text);
-    line.push('\n');
+    let line = session.protocol().input(text);
     // (A write that hangs, its session no longer reading, is cut off in time, so neither waits for long.)
     let Ok(mut stdin) = tokio::time::timeout(limits.write, session.stdin.lock()).await else {
         return Err(Refused::Failed("another message is still being written".into()));
@@ -471,7 +493,7 @@ async fn write(place: Place, text: &str, ours: bool, turn_only: bool) -> Result<
         state.last = now;
     }
     let written = tokio::time::timeout(limits.write, async {
-        pipe.write_all(line.as_bytes()).await?;
+        pipe.write_all(&line).await?;
         pipe.flush().await
     })
     .await;
@@ -520,11 +542,6 @@ pub async fn began(place: Place) -> bool {
     let Some(session) = find(place) else { return false };
     let mut phase = session.phase.subscribe();
     matches!(phase.wait_for(|p| *p != Phase::Starting).await.map(|p| *p), Ok(Phase::Began))
-}
-
-/// A user message, as the line Claude Code reads on its input (without the line's end).
-fn user_line(text: &str) -> String {
-    serde_json::json!({ "type": "user", "message": { "role": "user", "content": text } }).to_string()
 }
 
 /// What a happening changes in a session's state: a turn runs from its `init` to its `result`, and a message waits
@@ -600,67 +617,46 @@ pub fn due(state: &State, now: Instant, limits: &Limits) -> Option<Due> {
     None
 }
 
-/// What an event line means. An assistant event may hold several tool uses, so one line may give several steps.
-pub fn parse(line: &str, layout: &Layout) -> Vec<Happening> {
-    // (Anything that is not an event, a warning say, is not part of the stream.)
-    let Ok(event) = serde_json::from_str::<Value>(line) else { return Vec::new() };
-    match event["type"].as_str() {
-        Some("assistant") => {
-            let blocks = event["message"]["content"].as_array().cloned().unwrap_or_default();
-            let steps = blocks
-                .iter()
-                .filter(|b| b["type"] == "tool_use")
-                .map(|b| Happening::Step(step(b["name"].as_str().unwrap_or_default(), &b["input"], layout)));
-            let context = crate::rollover::context_of(&event).map(|tokens| Happening::Context { tokens });
-            steps.chain(context).collect()
-        }
-        Some("result") => {
-            let is_error = event["is_error"].as_bool().unwrap_or(false);
-            // (A failed turn may say why in its errors rather than its result.)
-            let errors: Vec<&str> =
-                event["errors"].as_array().map(|e| e.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
-            let text = event["result"].as_str().map(str::to_owned).unwrap_or_else(|| errors.join("; "));
-            let window = crate::rollover::window_of(&event).map(|tokens| Happening::Window { tokens });
-            window.into_iter().chain([Happening::Result { text: text.trim().to_owned(), is_error }]).collect()
-        }
-        // (Its echo of a message sent in. The news of a background task taken into a turn is echoed too, and is not
-        // one.)
-        Some("user") if event["isReplay"] == true && event["origin"]["kind"] != "task-notification" => {
-            vec![Happening::Taken]
-        }
-        Some("system") => match event["subtype"].as_str() {
-            Some("init") => vec![Happening::Turn],
-            Some("background_tasks_changed") => vec![Happening::Background { running: any_running(&event) }],
-            _ => vec![Happening::Other],
-        },
-        _ => vec![Happening::Other],
-    }
+/// What a harness's events mean to a session: each one at most one happening (a tool use, its own or a subagent's,
+/// in words).
+pub fn happenings(events: Vec<HarnessEvent>, layout: &Layout) -> Vec<Happening> {
+    events
+        .into_iter()
+        .map(|event| match event {
+            HarnessEvent::Began => Happening::Turn,
+            HarnessEvent::Taken => Happening::Taken,
+            HarnessEvent::Tool { kind, .. } => Happening::Step(step(&kind, layout)),
+            HarnessEvent::Background { running } => Happening::Background { running },
+            HarnessEvent::Usage { context } => Happening::Context { tokens: context },
+            HarnessEvent::Window { tokens } => Happening::Window { tokens },
+            HarnessEvent::Result { text, is_error } => Happening::Result { text: text.trim().to_owned(), is_error },
+            HarnessEvent::ToolDone { .. } | HarnessEvent::Subagent(_) | HarnessEvent::Other => Happening::Other,
+        })
+        .collect()
 }
 
-/// Whether a `background_tasks_changed` event says any task is still running: it lists the tasks that run, and an
-/// empty list means none.
-fn any_running(event: &Value) -> bool {
-    event["tasks"].as_array().is_some_and(|tasks| !tasks.is_empty())
-}
-
-/// How many of its own tool uses a line begins and ends (none for a line that holds neither).
-fn tool_calls(line: &str) -> Option<(usize, usize)> {
-    if !line.contains("tool_use") && !line.contains("tool_result") {
-        return None;
-    }
-    let event = serde_json::from_str::<Value>(line).ok()?;
-    Some(crate::jobs::own_tool_calls(&event)).filter(|(began, ended)| began + ended > 0)
+/// How many of its own tool uses a session's events begin and end.
+fn own_tools(events: &[HarnessEvent]) -> (usize, usize) {
+    events.iter().fold((0, 0), |(began, ended), event| match event {
+        HarnessEvent::Tool { own: true, .. } => (began + 1, ended),
+        HarnessEvent::ToolDone { .. } => (began, ended + 1),
+        _ => (began, ended),
+    })
 }
 
 /// Takes one line of a session's output: its state follows, and what it means goes to `events`. Any line it writes
 /// shows it alive.
 fn take(session: &Session, place: Place, line: &str, layout: &Layout, events: &mpsc::UnboundedSender<(Place, Happening)>) {
     session.state().last = Instant::now();
-    crate::subagents::saw_line(place, line);
-    if let Some((began, ended)) = tool_calls(line) {
+    let said = session.protocol().read(line);
+    for event in &said {
+        crate::subagents::took(place, event);
+    }
+    let (began, ended) = own_tools(&said);
+    if began + ended > 0 {
         let _ = session.tools.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| Some(n.saturating_sub(ended) + began));
     }
-    for happening in parse(line, layout) {
+    for happening in happenings(said, layout) {
         // (A turn starts and ends with none of its tool uses under way, whatever was missed.)
         if matches!(happening, Happening::Turn | Happening::Result { .. }) {
             session.tools.store(0, Ordering::SeqCst);
@@ -786,6 +782,24 @@ async fn run(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use serde_json::Value;
+
+    /// What a line of Claude Code's means to a session (read through its driver, see `harness::claude_code`).
+    fn parse(line: &str, layout: &Layout) -> Vec<Happening> {
+        happenings(crate::harness::claude_code::tests::read(line), layout)
+    }
+
+    /// How many of its own tool uses a line of Claude Code's begins and ends (none for a line that holds neither).
+    fn tool_calls(line: &str) -> Option<(usize, usize)> {
+        Some(own_tools(&crate::harness::claude_code::tests::read(line))).filter(|(began, ended)| began + ended > 0)
+    }
+
+    /// A user message, as the line Claude Code reads on its input (without the line's end).
+    fn user_line(text: &str) -> String {
+        use crate::harness::Harness;
+        let code = crate::harness::claude_code::ClaudeCode::at(std::path::Path::new("claude"));
+        String::from_utf8(code.protocol(true).input(text)).unwrap().trim_end_matches('\n').to_owned()
+    }
 
     pub(crate) fn data() -> Layout {
         Layout::legacy("/srv/polybius")

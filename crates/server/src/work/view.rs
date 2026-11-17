@@ -33,7 +33,8 @@ use std::{
 
 use polybius_protocol::Channel;
 
-use super::{Copy, SESSION_FOLDERS};
+use super::Copy;
+use crate::harness::claude_code::SESSION_FOLDERS;
 use crate::{AppState, agent_access::Mount, agent_tools::Folders, jobs::Place, layout::Layout};
 
 /// The agent's working folder in its container.
