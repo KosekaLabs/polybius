@@ -46,6 +46,29 @@ fn notice_view(store: Store, text: Option<String>, leaving: ReadSignal<bool>) ->
 /// the rest of the way (a third of the way, or a quick flick) or back. Not where a swipe means something else: the
 /// message box, a field, a voice message's bar, a code block or a table (which scroll sideways), a chart (whose point
 /// follows the finger), the terminal; nor in Files, nor under a thread.
+/// How the sidebar settles once a finger lets it go: in how long, and how fast it starts (the curve's first control
+/// point's height, its first being at 0.22 of the time).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Settle {
+    ms: f64,
+    lift: f64,
+}
+
+/// The settle for `left` pixels still to go (of a `travel` in all), the finger leaving at `toward` px/ms toward where it
+/// goes (negative: the other way). The time grows with the way left (200ms to 420ms over the whole way), and is shorter
+/// when the finger was fast, so the sidebar goes on at its speed; the curve starts at that speed (from rest when the
+/// finger was still or going back) and comes to rest softly, as a spring with no bounce.
+fn settle(left: f64, toward: f64, travel: f64) -> Settle {
+    let share = (left / travel.max(1.0)).clamp(0.0, 1.0);
+    let mut ms = 200.0 + 220.0 * share;
+    if toward > 0.05 && left > 0.0 {
+        ms = ms.min((3.0 * left / toward).max(160.0));
+    }
+    // The start's slope, as the share of the way per share of the time: the finger's speed, scaled to the motion.
+    let start = if left > 0.5 { toward.max(0.0) * ms / left } else { 0.0 };
+    Settle { ms, lift: (start * 0.22).clamp(0.0, 1.0) }
+}
+
 fn swipe_for_sidebar(store: Store) {
     use std::{cell::RefCell, rc::Rc};
     use wasm_bindgen::{JsCast, JsValue, closure::Closure};
@@ -78,12 +101,35 @@ fn swipe_for_sidebar(store: Store) {
     fn pane() -> Option<web_sys::HtmlElement> {
         web_sys::window()?.document()?.query_selector(".sidebar-pane").ok()??.dyn_into().ok()
     }
-    /// Lets go of the sidebar: its own place (open or closed) and its transition take over again.
+    /// The veil behind the sidebar, whose blur and tint follow how far it is in (`--drawer`, 0 to 1: styles.css).
+    fn veil() -> Option<web_sys::HtmlElement> {
+        web_sys::window()?.document()?.query_selector(".sidebar-veil").ok()??.dyn_into().ok()
+    }
+    /// Lets go of the sidebar: its own place (open or closed) and its transition take over again, the veil with it.
     fn release() {
         if let Some(pane) = pane() {
             let _ = pane.style().remove_property("transform");
             let _ = pane.remove_attribute("data-dragging");
         }
+        if let Some(veil) = veil() {
+            let _ = veil.style().remove_property("--drawer");
+            let _ = veil.remove_attribute("data-dragging");
+        }
+    }
+    /// How the sidebar and its veil settle once the finger lifts (`--settle-time`, `--settle-curve` on the root, read
+    /// by both transitions), then forgets it, so a tap on the menu button glides as usual.
+    fn settle_with(motion: Settle) {
+        let Some(root) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.document_element()) else { return };
+        let Ok(root) = root.dyn_into::<web_sys::HtmlElement>() else { return };
+        let style = root.style();
+        let _ = style.set_property("--settle-time", &format!("{:.0}ms", motion.ms));
+        let _ = style.set_property("--settle-curve", &format!("cubic-bezier(0.22, {:.3}, 0.36, 1)", motion.lift));
+        let ms = motion.ms.ceil() as u32 + 50;
+        gloo_timers::callback::Timeout::new(ms, move || {
+            let _ = root.style().remove_property("--settle-time");
+            let _ = root.style().remove_property("--settle-curve");
+        })
+        .forget();
     }
     let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
     let swipe: Rc<RefCell<Option<Swipe>>> = Rc::default();
@@ -155,12 +201,19 @@ fn swipe_for_sidebar(store: Store) {
                 if let Some(pane) = pane() {
                     let _ = pane.set_attribute("data-dragging", "");
                 }
+                if let Some(veil) = veil() {
+                    let _ = veil.set_attribute("data-dragging", "");
+                }
             }
             s.before = s.last;
             s.last = (x, js_sys::Date::now());
             let shift = if s.open { dx.clamp(-s.travel, 0.0) } else { dx.clamp(0.0, s.travel) - s.travel };
             if let Some(pane) = pane() {
                 let _ = pane.style().set_property("transform", &format!("translateX({shift:.1}px)"));
+            }
+            // (How far in it is: the veil's blur and tint follow its edge.)
+            if let Some(veil) = veil() {
+                let _ = veil.style().set_property("--drawer", &format!("{:.3}", 1.0 + shift / s.travel));
             }
         })
     };
@@ -176,6 +229,10 @@ fn swipe_for_sidebar(store: Store) {
             let elapsed = (js_sys::Date::now() - s.before.1).max(1.0);
             let speed = if s.open { s.before.0 - x } else { x - s.before.0 } / elapsed;
             let done = way / s.travel > DECIDE_SHARE || (speed > FLICK_SPEED && way > READ_PX * 2.0);
+            // The rest of the way (to the other end, or back), at the speed the finger left it.
+            let moved = way.clamp(0.0, s.travel);
+            let (left, toward) = if done { (s.travel - moved, speed) } else { (moved, -speed) };
+            settle_with(settle(left, toward, s.travel));
             release();
             if done {
                 store.sidebar_open.set(!s.open);
@@ -328,9 +385,7 @@ pub fn App() -> View {
     let thread_open = create_selector(move || {
         store.thread.with(Option::is_some) && store.screen.get() == Screen::Chat && store.pane.get() == Pane::Chat
     });
-    // The veils behind the sidebar on a phone and behind the thread on a narrow window fade out as these go.
-    let (sidebar_veil, sidebar_veil_going) =
-        crate::ui::linger(move || sidebar_open.get().then_some(()), crate::ui::VEIL_LEAVING_MS);
+    // The veil behind the thread on a narrow window fades out as it goes.
     let (thread_veil, thread_veil_going) =
         crate::ui::linger(move || thread_open.get().then_some(()), crate::ui::VEIL_LEAVING_MS);
     // The admin's terminals: the Run buttons of code blocks (shown through the root's class), and their menu.
@@ -392,17 +447,13 @@ pub fn App() -> View {
             Phase::SignedOut => view! { Welcome() },
             Phase::Ready => view! {
                 div(class=move || if retracted.get() { "app-root sidebar-retracted" } else { "app-root" }) {
-                    // On a phone the sidebar slides in over the conversation, over a blur; from md up it stays.
-                    (if sidebar_veil.get().is_some() {
-                        view! {
-                            div(
-                                class=move || if sidebar_veil_going.get() { "backdrop leaving z-[39] md:hidden" } else { "backdrop z-[39] md:hidden" },
-                                on:click=move |_| store.sidebar_open.set(false),
-                            )
-                        }
-                    } else {
-                        view! {}
-                    })
+                    // On a phone the sidebar slides in over the conversation, over a blur that follows it in and out
+                    // (a finger dragging it included); from md up it stays.
+                    div(
+                        class=move || if sidebar_open.get() { "sidebar-veil open" } else { "sidebar-veil" },
+                        aria-hidden="true",
+                        on:click=move |_| store.sidebar_open.set(false),
+                    )
                     aside(class=move || {
                         let open = if sidebar_open.get() { "" } else { " closed" };
                         let retracted = if retracted.get() { " retracted" } else { "" };
@@ -456,5 +507,24 @@ mod tests {
         assert_eq!(tab_title("Team", None, 0), "Team");
         assert_eq!(tab_title("", Some("design"), 0), "design");
         assert_eq!(tab_title("", None, 1), "(1) Polybius");
+    }
+
+    #[test]
+    fn the_sidebar_settles_by_the_way_left_and_the_finger_s_speed() {
+        // Let go still, halfway: 310ms from rest.
+        assert_eq!(settle(150.0, 0.0, 300.0), Settle { ms: 310.0, lift: 0.0 });
+        // The whole way, still: the longest.
+        assert_eq!(settle(300.0, 0.0, 300.0).ms, 420.0);
+        // A flick (2 px/ms) with 150px left: sooner (225ms), and starting at the finger's speed.
+        let flick = settle(150.0, 2.0, 300.0);
+        assert_eq!(flick.ms, 225.0);
+        assert!((flick.lift - 0.66).abs() < 1e-9);
+        // A slow one (1 px/ms) would take longer than the usual settle: the usual settle.
+        assert_eq!(settle(150.0, 1.0, 300.0).ms, 310.0);
+        // Going back the other way: from rest, never faster than the curve allows.
+        assert_eq!(settle(100.0, -0.8, 300.0).lift, 0.0);
+        assert!(settle(10.0, 5.0, 300.0).lift <= 1.0);
+        // Nothing left: no start speed.
+        assert_eq!(settle(0.0, 2.0, 300.0).lift, 0.0);
     }
 }
