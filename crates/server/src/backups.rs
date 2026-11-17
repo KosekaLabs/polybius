@@ -9,7 +9,8 @@
 //! mirror of the program's folder and the data folder: `.polybius/` (its `env` and `keys/`) and `polybius/` (its
 //! `layout.json` and `workspaces/<ws>/`, as there, without the agent's copies, build caches or sessions). In the legacy
 //! layout the folder chosen holds them itself, each laid out as the data folder is. A restore reads either, into either
-//! layout.
+//! layout. In either, a build cache in a channel's data folder or the agent's home is left out: any folder that says
+//! it is one with a `CACHEDIR.TAG` (the cache directories' convention, which Cargo follows in every `target`).
 //!
 //! Each backup is whole, yet costs only what changed: a file the last backup has, unchanged, is linked to it rather
 //! than copied (git's objects and the attachments never change, and a data folder's large files seldom do), under its
@@ -161,10 +162,28 @@ fn copy_tree(from: &FsPath, to: &FsPath, last: Option<&FsPath>, copied: &mut Cop
     Ok(())
 }
 
+/// The file that marks a build cache's folder, and how it begins (the cache directories' convention:
+/// <https://bford.info/cachedir/>).
+const CACHE_TAG: &str = "CACHEDIR.TAG";
+const CACHE_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+
+/// Whether a folder opened (`dir`), listing `listed`, is a build cache: it holds a `CACHEDIR.TAG` file (not a link)
+/// that begins as the convention says.
+fn is_cache(dir: &std::fs::File, listed: &[(std::ffi::OsString, std::fs::Metadata)]) -> bool {
+    use std::io::Read as _;
+    if !listed.iter().any(|(name, kind)| name == CACHE_TAG && kind.is_file()) {
+        return false;
+    }
+    let Ok(file) = crate::channel_data::child_file(dir, std::ffi::OsStr::new(CACHE_TAG)) else { return false };
+    let mut start = Vec::with_capacity(CACHE_SIGNATURE.len());
+    file.take(CACHE_SIGNATURE.len() as u64).read_to_end(&mut start).is_ok() && start == CACHE_SIGNATURE
+}
+
 /// Copies a folder the agent writes in (a channel's data folder, the agent's home), opened (`from`), into a backup, as
 /// `copy_tree` does, but never through a link: each folder and file is opened from the one holding it (see
 /// `channel_data`). What cannot be opened is left out, with a warning; only writing the backup fails it. What `skip`
-/// names is left out at any depth. `depth`: how deep it is.
+/// names is left out at any depth, and so is a build cache (a folder with a `CACHEDIR.TAG`: see `is_cache`), made
+/// again when needed. `depth`: how deep it is.
 fn copy_data(
     from: &std::fs::File,
     to: &FsPath,
@@ -173,14 +192,18 @@ fn copy_data(
     depth: usize,
     skip: &dyn Fn(&std::ffi::OsStr) -> bool,
 ) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
     let listed = match crate::channel_data::entries(from) {
         Ok(listed) => listed,
         Err(e) => {
+            std::fs::create_dir_all(to)?;
             tracing::warn!("A backup left out what {} holds: {e}", to.display());
             return Ok(());
         }
     };
+    if is_cache(from, &listed) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(to)?;
     for (name, kind) in listed {
         if skip(&name) {
             continue;
@@ -982,6 +1005,15 @@ mod tests {
         std::fs::create_dir_all(folder.join("runs")).unwrap();
         std::fs::write(folder.join("runs/loss.log"), b"0.5\n").unwrap();
         std::fs::write(folder.join("model.bin"), vec![1u8; 4096]).unwrap();
+        // A build cache (Cargo's `target`, marked as the convention says) is left out; a file merely named so is not
+        // enough.
+        let cache = folder.join("builds/dev/target");
+        std::fs::create_dir_all(cache.join("release")).unwrap();
+        std::fs::write(cache.join("CACHEDIR.TAG"), b"Signature: 8a477f597d28d172789f06886806bc55\n# cargo\n").unwrap();
+        std::fs::write(cache.join("release/onyame"), vec![2u8; 4096]).unwrap();
+        std::fs::write(folder.join("builds/dev/notes.md"), b"kept").unwrap();
+        std::fs::create_dir_all(folder.join("runs/tagged")).unwrap();
+        std::fs::write(folder.join("runs/tagged/CACHEDIR.TAG"), b"not a signature").unwrap();
         std::fs::write(data.join("secret"), b"keys").unwrap();
         std::os::unix::fs::symlink(data.join("secret"), folder.join("runs/secret")).unwrap();
         std::os::unix::fs::symlink(&data, folder.join("everything")).unwrap();
@@ -993,6 +1025,9 @@ mod tests {
         let copy = place.join(&first.name).join("channels/general/data");
         assert_eq!(std::fs::read(copy.join("runs/loss.log")).unwrap(), b"0.5\n");
         assert_eq!(std::fs::read(copy.join("model.bin")).unwrap().len(), 4096);
+        assert!(std::fs::symlink_metadata(copy.join("builds/dev/target")).is_err(), "the build cache is left out");
+        assert_eq!(std::fs::read(copy.join("builds/dev/notes.md")).unwrap(), b"kept");
+        assert_eq!(std::fs::read(copy.join("runs/tagged/CACHEDIR.TAG")).unwrap(), b"not a signature");
         assert!(std::fs::symlink_metadata(copy.join("runs/secret")).is_err());
         assert!(std::fs::symlink_metadata(copy.join("everything")).is_err());
         assert_eq!(copy.join("locked").exists(), readable);
@@ -1071,6 +1106,11 @@ mod tests {
         let w = layout.root().to_owned();
         std::fs::create_dir_all(w.join("channels/general/data/runs")).unwrap();
         std::fs::write(w.join("channels/general/data/runs/loss.log"), b"0.5").unwrap();
+        // A build cache in the data folder, marked as Cargo marks its `target`.
+        let cache = w.join("channels/general/data/builds/dev/target");
+        std::fs::create_dir_all(cache.join("debug")).unwrap();
+        std::fs::write(cache.join("CACHEDIR.TAG"), b"Signature: 8a477f597d28d172789f06886806bc55").unwrap();
+        std::fs::write(cache.join("debug/onyame"), b"binary").unwrap();
         std::fs::create_dir_all(w.join("channels/general/copies/claude")).unwrap();
         std::fs::write(w.join("channels/general/copies/claude/work.rs"), b"wip").unwrap();
         std::fs::write(layout.instructions(), b"# Rules").unwrap();
@@ -1118,6 +1158,7 @@ mod tests {
             ws.join("channels/general/copies"),
             ws.join("agents/claude/home/.cache"),
             ws.join("agents/claude/home/tmp/wt/target"),
+            ws.join("channels/general/data/builds/dev/target"),
             ws.join("agents/claude/sessions"),
             backup.join("repositories"),
             backup.join("push.key"),
