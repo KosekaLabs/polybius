@@ -814,21 +814,31 @@ fn space_card(store: Store) -> View {
                 button(r#type="button", class="btn btn-glass", on:click=create_invite) { (icon("link", "h-[18px] w-[18px]")) (tr("Create an invite link")) }
             }
             (match invite_link.get_clone() {
-                Some(link) => view! {
-                    input(
-                        class="field mt-1 text-sm",
-                        readonly=true,
-                        value=link,
-                        on:focus=|e: web_sys::FocusEvent| {
-                            if let Some(input) = e.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()) {
-                                input.select();
-                            }
-                        },
-                    )
-                },
+                Some(link) => {
+                    let copied = link.clone();
+                    view! {
+                        div(class="mt-1 flex items-center gap-1") {
+                            input(
+                                class="field min-w-0 flex-1 text-sm",
+                                readonly=true,
+                                value=link,
+                                on:focus=|e: web_sys::FocusEvent| {
+                                    if let Some(input) = e.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()) {
+                                        input.select();
+                                    }
+                                },
+                            )
+                            button(
+                                r#type="button",
+                                class="btn btn-glass h-11 shrink-0",
+                                on:click=move |_| crate::code::copy(store, copied.clone(), tr("The invite link is copied.")),
+                            ) { (icon("copy", "h-[18px] w-[18px]")) (tr("Copy")) }
+                        }
+                    }
+                }
                 None => view! {},
             })
-            p(class="hint") { (tr("A link creates one account and expires after seven days. Newcomers join the workspace's first channel.")) }
+            p(class="hint") { (tr("A link creates one account and expires after seven days. A newcomer joins no channel: add them to the channels they need.")) }
         }
     };
     card(tr("Workspace"), tr("Only the heads see this."), content)
