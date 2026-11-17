@@ -529,14 +529,14 @@ pub const DEFAULT_LOOK_MINUTES: i64 = 30;
 pub const MAX_LOOK_MINUTES: i64 = 7 * 24 * 60;
 
 /// How many subagents an agent may run at once, for all its work together (`GET` and `PUT /api/agents/{id}/subagents`,
-/// the heads only): from 0 to `MAX_SUBAGENTS`, `DEFAULT_SUBAGENTS` until a head sets it. The agent is told it at each
+/// the heads only): from 0, with no upper limit (`MAX_SUBAGENTS` is only `u32::MAX`), `DEFAULT_SUBAGENTS` until a head sets it. The agent is told it at each
 /// turn, and Polybius refuses a subagent beyond it; a limit lowered stops none already running.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubagentLimit {
     pub max: u32,
 }
 
-pub const MAX_SUBAGENTS: u32 = 10;
+pub const MAX_SUBAGENTS: u32 = u32::MAX;
 pub const DEFAULT_SUBAGENTS: u32 = 4;
 
 /// How long each of an agent's sessions may run (`GET` and `PUT /api/agents/{id}/session-limit`, the heads only): a
