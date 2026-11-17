@@ -43,6 +43,7 @@ mod page;
 mod parties;
 mod player;
 mod profile;
+mod providers;
 mod pulls;
 mod reads;
 mod resolve;

@@ -964,6 +964,10 @@ fn backups_card(store: Store) -> View {
 fn agent_card(store: Store) -> View {
     let info = create_signal(None::<AgentSetup>);
     let model_text = create_signal(String::new());
+    // Through OpenCode: the models its provider lists (for the provider asked last), offered as the model is typed.
+    let listed = create_signal(Vec::<polybius_protocol::Choice>::new());
+    let listed_for = create_signal(None::<String>);
+    let listing_problem = create_signal(None::<String>);
     // Signing in: Claude's page once it is given, the code pasted from it, and whether a step is on its way.
     let page = create_signal(None::<String>);
     let code = create_signal(String::new());
@@ -1094,18 +1098,52 @@ fn agent_card(store: Store) -> View {
                     &[("name", name), ("username", username), ("backend", backend), ("problem", problem)],
                 ),
             };
+            let opencode = setup.harness == "opencode";
+            // Its provider's models, asked once for each provider chosen.
+            let unlisted = |p: &String| opencode && listed_for.get_clone_untracked().as_ref() != Some(p);
+            if let Some(provider) = setup.provider.clone().filter(unlisted) {
+                listed_for.set(Some(provider.clone()));
+                listed.set(Vec::new());
+                listing_problem.set(None);
+                spawn_local(async move {
+                    let path = format!("/api/providers/{provider}/models");
+                    let answer = api::get::<polybius_protocol::ProviderModels>(&path).await;
+                    if !listed.is_alive() || listed_for.get_clone_untracked().as_deref() != Some(provider.as_str()) {
+                        return;
+                    }
+                    match answer {
+                        Ok(models) => {
+                            listed.set(models.models);
+                            listing_problem.set(models.problem);
+                        }
+                        Err(e) => store.fail(e),
+                    }
+                });
+            }
             let models = if setup.models.is_empty() {
-                // Any model the backend knows, written out.
+                // Any model the backend (or the provider) knows, written out; a provider's own are offered as one types.
+                let offered = move || {
+                    listed.get_clone().into_iter().map(|m| view! { option(value=m.id) { (m.label) } }).collect::<Vec<_>>()
+                };
+                let problem = move || match listing_problem.get_clone() {
+                    Some(problem) if opencode => {
+                        let said = trf("Its models could not be listed: {problem}.", &[("problem", &problem)]);
+                        view! { p(class="hint") { (said) } }
+                    }
+                    _ => view! {},
+                };
                 view! {
                     form(class="flex items-end gap-1/2", on:submit=move |e: web_sys::SubmitEvent| {
                         e.prevent_default();
                         choose(EditAgent { model: Some(model_text.get_clone()), ..EditAgent::default() });
                     }) {
                         label(class="block min-w-0 flex-1") {
-                            input(class="field", placeholder=tr("The model's name"), bind:value=model_text)
+                            input(class="field", placeholder=tr("The model's name"), list="agent-models", autocomplete="off", bind:value=model_text)
+                            datalist(id="agent-models") { (offered) }
                         }
                         button(r#type="submit", class="btn btn-primary h-11") { (tr("Use this model")) }
                     }
+                    (problem)
                 }
             } else {
                 let list = chips(
@@ -1132,26 +1170,53 @@ fn agent_card(store: Store) -> View {
                     |id| EditAgent { harness: Some(id), ..EditAgent::default() },
                     tr("Harness"),
                 );
+                // (OpenCode waits for a provider.)
                 let coming = setup
                     .harnesses
                     .iter()
                     .filter(|h| !h.ready)
                     .map(|h| {
                         let label = h.label.clone();
+                        let why = if h.id == "opencode" { tr("needs a provider") } else { tr("coming") };
                         view! {
                             span(class="inline-flex items-center gap-1/2 text-sm text-muted") {
-                                (label) span(class="role-tag") { (tr("coming")) }
+                                (label) span(class="role-tag") { (why) }
                             }
                         }
                     })
                     .collect::<Vec<_>>();
+                let opencode_ready = setup.harnesses.iter().any(|h| h.id == "opencode" && h.ready);
+                let warning = if opencode_ready {
+                    view! { p(class="hint") { (tr("OpenCode is new in Polybius; Claude Code is the tested harness.")) } }
+                } else {
+                    view! {}
+                };
                 view! {
                     div {
                         span(class="label") { (tr("Harness")) }
                         div(class="flex flex-wrap items-center gap-1/2") { (list) (coming) }
-                        p(class="hint") { (tr("What it works through on the server. OpenCode, for models through an API and local ones, is coming.")) }
+                        p(class="hint") { (tr("What it works through on the server: Claude Code with its Claude account, or OpenCode with a model of the providers (Providers, below).")) }
+                        (warning)
                     }
                 }
+            };
+            // Through OpenCode, the provider of its model.
+            let provider = if opencode && !setup.providers.is_empty() {
+                let list = chips(
+                    setup.providers.clone(),
+                    setup.provider.clone(),
+                    |id| EditAgent { provider: Some(id), ..EditAgent::default() },
+                    tr("Provider"),
+                );
+                view! {
+                    div {
+                        span(class="label") { (tr("Provider")) }
+                        div(class="flex flex-wrap gap-1/2") { (list) }
+                        p(class="hint") { (tr("Its harness reaches the provider through Polybius: the key never enters its container.")) }
+                    }
+                }
+            } else {
+                view! {}
             };
             let efforts = if setup.efforts.is_empty() {
                 view! {}
@@ -1255,6 +1320,7 @@ fn agent_card(store: Store) -> View {
                 p(class="text-sm text-muted") { (status) }
                 (account)
                 (harnesses)
+                (provider)
                 div {
                     span(class="label") { (tr("Model")) }
                     (models)
@@ -1406,6 +1472,7 @@ pub fn Settings() -> View {
         }))
         (installation_title)
         (shown(may(Act::CreateWorkspace), &|| crate::workspaces::workspaces_card(store)))
+        (shown(may(Act::ManageProviders) || may(Act::ShareProviders), &|| crate::providers::providers_card(store)))
         (shown(may(Act::GrantAdmin), &|| crate::manage::admins_card(store)))
         (shown(may(Act::SetBackups), &|| backups_card(store)))
         (shown(may(Act::CleanBuilds), &|| crate::builds::builds_card(store)))
