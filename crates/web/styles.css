@@ -1484,11 +1484,13 @@
 	   the name's line, and the text sits in its middle with room for letters that rise (b, t) and fall (g, p). Centred
 	   on the name's line wherever it is, whatever its row aligns on. */
 	.role-tag {
+		--tag-height: 0.9375rem;
 		display: inline-flex;
 		flex: none;
 		align-items: center;
 		align-self: center;
-		height: 0.9375rem;
+		box-sizing: border-box;
+		height: var(--tag-height);
 		padding: 0 var(--space-1-2);
 		border-radius: 9999px;
 		background: rgb(var(--border));
@@ -1498,6 +1500,25 @@
 		letter-spacing: 0.02em;
 		line-height: 1;
 		white-space: nowrap;
+	}
+
+	/* Centred by the eye, not by the font's box: a word's lowercase letters (their x-height, the middle of a "c") on
+	   the tag's middle, and a number's digits (their cap height) on it. The line is trimmed to those letters (from the
+	   x-height, or the cap height, down to the baseline), and the tag's height shared equally above and below it. A
+	   browser without the trim keeps the font's box centred (within half a pixel: Geist's box is centred on the
+	   capitals). */
+	@supports (text-box: trim-both ex alphabetic) {
+		.role-tag {
+			display: inline-block;
+			padding-block: calc((var(--tag-height) - 1ex) / 2);
+			text-box: trim-both ex alphabetic;
+		}
+
+		.count-tag,
+		.device-tag {
+			padding-block: calc((var(--tag-height) - 1cap) / 2);
+			text-box: trim-both cap alphabetic;
+		}
 	}
 
 	/* How many subagents an agent has at work, a tag of its own after its role while any run: their number, then a
