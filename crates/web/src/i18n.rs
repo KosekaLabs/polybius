@@ -174,6 +174,24 @@ pub fn decimal(value: f64, places: usize) -> String {
     }
 }
 
+/// A large count, short: `850`, `1.2K`, `34K`, `200K`, `1M`, `1.5M` in English; `1,2 k`, `200 k`, `1 M` in French
+/// (`locales/README.md`). One decimal below ten thousands or ten millions where it is not whole, none above.
+pub fn compact(n: u64) -> String {
+    // (Rounded to a tenth first, so 999,960 says 1M, not 1000K.)
+    let short = |value: f64| {
+        let tenths = (value * 10.0).round() / 10.0;
+        if tenths >= 10.0 || tenths.fract() == 0.0 { decimal(tenths.round(), 0) } else { decimal(tenths, 1) }
+    };
+    let thousands = n as f64 / 1_000.0;
+    match n {
+        n if n < 1_000 => n.to_string(),
+        _ if (thousands * 10.0).round() / 10.0 < 1_000.0 && thousands.round() < 1_000.0 => {
+            trf("{n}K", &[("n", &short(thousands))])
+        }
+        n => trf("{n}M", &[("n", &short(n as f64 / 1_000_000.0))]),
+    }
+}
+
 /// How the language shown says Polybius's own sentences, those the server sends (see `polybius_protocol::words`): each
 /// found by its English, as `tr` finds the interface's.
 struct Shown;
@@ -737,6 +755,15 @@ mod tests {
             assert_eq!(in_context("Open"), "Open");
             assert_eq!(decimal(1.25, 1), "1.2");
             assert_eq!(decimal(7.0, 0), "7");
+            assert_eq!(compact(850), "850");
+            assert_eq!(compact(1_000), "1K");
+            assert_eq!(compact(1_234), "1.2K");
+            assert_eq!(compact(34_567), "35K");
+            assert_eq!(compact(200_000), "200K");
+            assert_eq!(compact(999_960), "1M");
+            assert_eq!(compact(1_000_000), "1M");
+            assert_eq!(compact(1_500_000), "1.5M");
+            assert_eq!(compact(12_400_000), "12M");
         });
         with_language(Language::French, || {
             // French counts 0 and 1 as one.
@@ -744,6 +771,8 @@ mod tests {
             assert_eq!(pluralf(-1, "{n} {what}", "{n} {what}s", &[("what", &"x")]), "-1 xs");
             assert_eq!(decimal(1.5, 1), "1,5");
             assert_eq!(decimal(-0.04, 2), "-0,04");
+            assert_eq!(compact(200_000), "200\u{202F}k");
+            assert_eq!(compact(1_500_000), "1,5\u{202F}M");
         });
     }
 
