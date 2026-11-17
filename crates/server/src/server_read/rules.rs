@@ -408,7 +408,9 @@ fn grep(args: &[String]) -> Result<Plan, String> {
             "binary-files",
         ],
         long_flags: &[],
-        long_refused: &["file", "exclude-from", "dereference-recursive"],
+        // (`include`, which would take back the files every search leaves out, as grep heeds the last of them; the
+        // pieces and colours that would cut a secret where hiding it cannot see it.)
+        long_refused: &["file", "exclude-from", "dereference-recursive", "include", "only-matching", "color", "colour"],
     };
     let mut plan = Plan::new("grep", args.to_vec());
     plan.grep = true;
@@ -423,6 +425,17 @@ fn grep(args: &[String]) -> Result<Plan, String> {
         match &arg {
             Arg::Short('f', _) => return Err(refuse("grep", "-f", "it would read patterns from a file")),
             Arg::Short('R', _) => return Err(refuse("grep", "-R", "it follows links into other folders: use -r")),
+            Arg::Long(name, _) if name == "include" => {
+                return Err(refuse(
+                    "grep",
+                    "--include",
+                    "it would search again the files every search leaves out (keys, passwords, sign-ins)",
+                ));
+            }
+            Arg::Short('o', _) => return Err(refuse("grep", "-o", PIECES)),
+            Arg::Long(name, _) if matches!(name.as_str(), "only-matching" | "color" | "colour") => {
+                return Err(refuse("grep", &shown_long(name), PIECES));
+            }
             Arg::Long(name, _) if syntax.long_refused.contains(&name.as_str()) => {
                 return Err(refuse(
                     "grep",
@@ -450,6 +463,12 @@ fn grep(args: &[String]) -> Result<Plan, String> {
     }
     Ok(plan)
 }
+
+/// Why grep and git show nothing in pieces or colours here.
+const PIECES: &str = "it would cut what it shows into pieces where a secret could no longer be told, and hidden";
+
+/// The options of `git log`, `show` and `diff` that cut lines into words (pieces, where a secret is no longer told).
+const WORD_SPLITTING: [&str; 3] = ["word-diff", "word-diff-regex", "color-words"];
 
 /// Whether `value` is one of `words`.
 fn one_of(value: &str, words: &[&str]) -> bool {
@@ -838,7 +857,8 @@ fn docker(args: &[String]) -> Result<Plan, String> {
             &["last", "format", "filter"],
         ),
         "images" => ("aqf", &["all", "quiet", "no-trunc", "digests", "format", "filter", "tree"], "f", &["format", "filter"]),
-        "inspect" => ("fs", &["format", "type", "size"], "f", &["format", "type"]),
+        // (No template: one could print what is hidden, a container's environment, in another form.)
+        "inspect" => ("s", &["type", "size"], "", &["type"]),
         "logs" => ("tn", &["tail", "since", "until", "timestamps", "details"], "n", &["tail", "since", "until"]),
         "version" | "info" => ("f", &["format"], "f", &["format"]),
         other => {
@@ -965,12 +985,12 @@ fn git(args: &[String]) -> Result<Plan, String> {
     // (Long options refused in every command, and short ones; added: what keeps it from running anything.)
     let (long_refused, short_refused, added): (&[&str], &str, &[&str]) = match command.as_str() {
         "log" | "show" => (
-            &["output", "ext-diff", "textconv", "open-files-in-pager"],
+            &["output", "ext-diff", "textconv", "open-files-in-pager", "word-diff", "word-diff-regex", "color-words"],
             "O",
             &["--no-ext-diff", "--no-textconv", "--ignore-submodules=all"],
         ),
         "diff" => (
-            &["output", "ext-diff", "textconv", "no-index"],
+            &["output", "ext-diff", "textconv", "no-index", "word-diff", "word-diff-regex", "color-words"],
             "O",
             &["--no-ext-diff", "--no-textconv", "--ignore-submodules=all"],
         ),
@@ -1001,6 +1021,9 @@ fn git(args: &[String]) -> Result<Plan, String> {
     let mut plain = 0;
     for arg in &read {
         match arg {
+            Arg::Long(name, _) if WORD_SPLITTING.contains(&name.as_str()) => {
+                return Err(refuse(&format!("git {command}"), &shown_long(name), PIECES));
+            }
             Arg::Long(name, _) if long_refused.contains(&name.as_str()) => {
                 return Err(refuse(
                     &format!("git {command}"),
@@ -1172,7 +1195,7 @@ mod tests {
             "grep -rn error /var/log",
             "grep -i -e warn -e error /var/log/syslog",
             "grep -C2 timeout /srv/app.log",
-            "grep --include=*.toml -r port /etc",
+            "grep --exclude=*.log -r port /etc",
         ]);
         refused(&[
             "grep -f /home/sam/.ssh/id_rsa /etc/passwd",
@@ -1181,6 +1204,16 @@ mod tests {
             "grep -R error /srv",
             "grep --dereference-recursive error /srv",
             "grep --exclude-from=/x error /srv",
+            // (What would take back the files every search leaves out, or cut lines where secrets are not seen.)
+            "grep --include=*.toml -r port /etc",
+            "grep -r --include=* -o .\\{1,8\\} /home/sam/.config",
+            "grep --incl=* -r x /etc",
+            "grep -ro x /srv",
+            "grep --only-matching x /srv/a",
+            "grep --only x /srv/a",
+            "grep --color=always x /srv/a",
+            "grep --colour=always x /srv/a",
+            "grep --col=always x /srv/a",
             "grep error",
             "grep",
         ]);
@@ -1368,7 +1401,7 @@ mod tests {
             "docker ps --format {{.Names}}",
             "docker images",
             "docker inspect web",
-            "docker inspect -f {{.State.Status}} web",
+            "docker inspect --type container web",
             "docker logs --tail 100 web",
             "docker logs -n 50 -t web",
             "docker version",
@@ -1385,6 +1418,9 @@ mod tests {
             "docker -H tcp://x ps",
             "docker ps --host=x",
             "docker compose down",
+            // (A template could print a container's environment in another form, where it is not hidden.)
+            "docker inspect -f {{.State.Status}} web",
+            "docker inspect --format={{printf \"%x\" .Config.Env}} web",
             "docker",
         ]);
     }
@@ -1457,6 +1493,10 @@ mod tests {
             "git -C /srv/repo diff --no-index /dev/null /home/sam/.ssh/id_rsa",
             "git -C /srv/repo diff /dev/null /etc/shadow",
             "git -C /srv/repo log -O /tmp/order",
+            "git -C /srv/repo log -p --word-diff=porcelain --word-diff-regex=.{1,8}",
+            "git -C /srv/repo show --color-words HEAD",
+            "git -C /srv/repo diff --word-diff HEAD~1",
+            "git -C /srv/repo log -p --word HEAD",
             "git -C /srv/repo branch new-branch",
             "git -C /srv/repo branch -d old",
             "git -C /srv/repo branch -D old",
