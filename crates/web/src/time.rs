@@ -67,3 +67,16 @@ pub fn same_day(a: Timestamp, b: Timestamp) -> bool {
     let (a, b) = (date(a), date(b));
     a.get_full_year() == b.get_full_year() && a.get_month() == b.get_month() && a.get_date() == b.get_date()
 }
+
+/// The day a moment fell on, short, for a note's card: `Today`, `Yesterday`, or `Thu, 4 May 23` (as the language shown
+/// writes it).
+pub fn short_day(at: Timestamp) -> String {
+    match day_of(at) {
+        Day::Today => crate::i18n::tr("Today").to_owned(),
+        Day::Yesterday => crate::i18n::tr("Yesterday").to_owned(),
+        Day::On(_) => {
+            let parts = [("weekday", "short"), ("day", "numeric"), ("month", "short"), ("year", "2-digit")];
+            date(at).to_locale_date_string(&crate::i18n::locale(), &options(&parts)).into()
+        }
+    }
+}
