@@ -147,7 +147,7 @@ pub fn empty_or_absent(path: &Path) -> bool {
 }
 
 /// The folder name a channel's slug gives (every slug made from a display name can), else its number.
-fn channel_folder_name(id: Id, slug: &str) -> String {
+pub fn channel_folder_name(id: Id, slug: &str) -> String {
     let fits = !slug.is_empty() && !slug.starts_with('.') && !slug.contains(['/', '\0']) && slug.len() <= 255;
     if fits { slug.to_owned() } else { id.to_string() }
 }

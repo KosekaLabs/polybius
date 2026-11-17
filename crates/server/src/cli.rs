@@ -829,21 +829,17 @@ async fn restore(layout: &Layout, words: &[String]) -> Result<()> {
         // The backups' folder is the workspace's setting (read, then the database closed before it is replaced), else
         // POLYBIUS_BACKUPS: a database too broken to open is often why one restores.
         let chosen = match crate::db::Db::open(&layout.database().to_string_lossy()).await {
-            Ok(db) => backups::folder_in(&db).await.ok().flatten(),
+            Ok(db) => backups::folder_in(&db, layout).await.ok().flatten(),
             Err(_) => None,
         };
-        let folder =
-            chosen.or_else(|| std::env::var("POLYBIUS_BACKUPS").ok().filter(|f| !f.trim().is_empty()).map(PathBuf::from));
+        let folder = chosen.or_else(|| {
+            let given = std::env::var("POLYBIUS_BACKUPS").ok().filter(|f| !f.trim().is_empty())?;
+            Some(backups::within(layout, Path::new(given.trim())))
+        });
         let Some(folder) = folder else { bail!("Where the backups are is not known: give the backup's path.") };
         folder.join(given)
     };
-    let aside = tokio::task::spawn_blocking({
-        let (layout, backup) = (layout.clone(), backup.clone());
-        move || backups::restore(&layout, &backup)
-    })
-    .await
-    .context("The restore stopped.")?
-    .context(format!("Could not restore {}", backup.display()))?;
+    let aside = backups::restore(layout, &backup).await.context(format!("Could not restore {}", backup.display()))?;
     println!("Restored {}. What was there is in {}.", backup.display(), aside.display());
     Ok(())
 }
