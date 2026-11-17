@@ -187,10 +187,14 @@ mod tests {
         assert!(DEFAULT.contains("`draft`, `send`") && DEFAULT.contains("(`post`)"));
         assert!(DEFAULT.contains("**Answer at once.**"));
         assert!(!DEFAULT.contains("never a swarm"));
-        // No team's or company's own names.
-        for name in ["Koseka", "Amon", "Quentin", "Onyame", "Mosaic", "mainframe"] {
-            assert!(!DEFAULT.contains(name), "{name}");
+        // No team's or company's own names: none of the repository's internal words (see `internal_words`), and in any
+        // copy, no address or link.
+        let lower = DEFAULT.to_lowercase();
+        for word in crate::internal_words::words() {
+            assert!(!crate::internal_words::holds(&lower, &word), "{word}");
         }
+        assert!(!DEFAULT.contains("://"));
+        assert!(DEFAULT.split_whitespace().all(|w| w.rsplit_once('@').is_none_or(|(_, domain)| !domain.contains('.'))));
     }
 
     #[test]
