@@ -6,6 +6,7 @@ pub mod access;
 pub mod marks;
 pub mod memory;
 pub mod monitor;
+pub mod suggest;
 pub mod words;
 
 pub use access::{Powers, Role};
