@@ -538,7 +538,7 @@ pub fn updates_card(store: Store) -> View {
         view! {
             div {
                 span(class="label") { (tr("Source")) }
-                p(class="break-all pl-1/3 font-mono text-sm") { (source_saved.get_clone()) }
+                p(class="break-all font-mono text-sm") { (source_saved.get_clone()) }
                 p(class="hint") { (tr("Only an admin changes where Polybius updates from.")) }
             }
         }

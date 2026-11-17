@@ -893,10 +893,11 @@
 		resize: none;
 	}
 
+	/* A field's label, or a part's title in a card: on the card's one left edge, as the rows, the fields and the hints
+	   under them are (no inset of its own). */
 	.label {
 		display: block;
 		margin-bottom: var(--space);
-		padding-left: var(--space-1-3);
 		color: rgb(var(--muted));
 		font-size: 0.8125rem;
 		font-weight: 500;
@@ -925,7 +926,6 @@
 
 	.hint {
 		margin-top: var(--space);
-		padding-left: var(--space-1-3);
 		color: rgb(var(--faint));
 		font-size: 0.75rem;
 		line-height: 1.45;
