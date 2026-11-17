@@ -505,6 +505,7 @@ fn channel_settings(store: Store, id: Id) -> View {
                 button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| { store.pane.set(Pane::Folder); store.dialog.set(None); }) { (tr("Open")) }
             }
             (crate::data_folder::settings_row(store, id))
+            (crate::memory::channel_section(store, id))
             (if importing.get() {
                 untrack(|| crate::code::import_form(store, id, None))
             } else {

@@ -1,6 +1,6 @@
 //! A party's profile, in a glass dialog over the app (from the button on their sidebar entry, a long press on it, or
-//! their direct conversation's header): their picture, name, role, handle, bio and GitHub account, and a person's
-//! devices (each with its theme, `devices.rs`); then, for all the projects one shares with them or for one of them, the
+//! their direct conversation's header): their picture, name, role, handle, bio and GitHub account; for an agent, what it
+//! knows of the one looking (`memory.rs`); a person's devices (each with its theme, `devices.rs`); then, for all the projects one shares with them or for one of them, the
 //! commits that count as theirs over the last 53 weeks (a calendar, as GitHub draws one); and the time they spent in
 //! Polybius (as a phone's screen time), over a period of its own filter (all time, a year, a quarter, a month or a
 //! week, each with arrows to the one before and after): its total and daily average, its bars (by day, week or month),
@@ -598,9 +598,16 @@ pub fn party_profile(store: Store, id: Id) -> View {
         Some(data) => footer(store, &data, since.get(), agent),
         None => view! {},
     };
+    // What an agent knows of the one looking.
+    let known = if agent {
+        crate::memory::about_you(store, id)
+    } else {
+        view! {}
+    };
     view! {
         div(class="space-y-2") {
             (header(store, id))
+            (known)
             (crate::devices::devices_section(store, id))
             (filter(project, profile))
             div(
