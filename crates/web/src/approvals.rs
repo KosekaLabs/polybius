@@ -111,7 +111,7 @@ pub fn card(store: Store, request: PermissionRequest, author: Id) -> View {
     view! {
         div(class="pull-card") {
             div(class="flex flex-wrap items-center gap-1") {
-                span(class="min-w-0 flex-1 text-[15px] font-semibold leading-snug") { (title) }
+                span(class="card-title min-w-0 flex-1 text-[15px] font-semibold leading-snug") { (title) }
                 (state_tag)
             }
             (what)
@@ -186,7 +186,7 @@ fn terminal_card(
     view! {
         div(class="pull-card") {
             div(class="flex flex-wrap items-center gap-1") {
-                span(class="min-w-0 flex-1 text-[15px] font-semibold leading-snug") { (title) }
+                span(class="card-title min-w-0 flex-1 text-[15px] font-semibold leading-snug") { (title) }
                 (state_tag)
             }
             p(class="whitespace-pre-wrap break-words text-sm text-text") { (reason) }
@@ -305,7 +305,7 @@ fn held_card(store: Store, request: &PermissionRequest, held: HeldCommits, autho
     view! {
         div(class="pull-card") {
             div(class="flex flex-wrap items-center gap-1") {
-                span(class="min-w-0 flex-1 text-[15px] font-semibold leading-snug") { (title) }
+                span(class="card-title min-w-0 flex-1 text-[15px] font-semibold leading-snug") { (title) }
                 (state_tag)
             }
             div(class="flex flex-wrap gap-1/2") {

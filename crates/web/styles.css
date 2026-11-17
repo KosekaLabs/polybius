@@ -3720,6 +3720,20 @@
 		box-shadow: inset 0 0 0 1px var(--glass-edge);
 	}
 
+	/* Words at a card's corners keep the same distance from its rounded corner as its state's tag does (a space): a
+	   line of text, which has no curve of its own, starts a space further in than the card's padding, where a
+	   button's words start, so its first and last letters stand a space from the corner's curve. Shapes (the tag,
+	   the buttons, code, the facts' pills) stay at the padding, their curves concentric with the card's. */
+	.pull-card .card-title,
+	.pull-card > :is(p, ul) {
+		padding-inline: var(--space);
+	}
+
+	/* (A code block in a card, a space inside it, is rounded concentrically: the card's corner less that space.) */
+	.pull-card > .message-body pre {
+		border-radius: calc(var(--radius) - var(--space));
+	}
+
 	.pull-state {
 		display: inline-flex;
 		flex-shrink: 0;
@@ -4472,13 +4486,24 @@
 		height: 2.25rem;
 	}
 
-	/* The terminals' tabs, above the one in front. */
+	/* The terminals' tabs, above the one in front. Everything in the pane keeps one gap from its edges and from each
+	   other (--term-gap): the tabs from its top and its side, the terminal from the tabs and from its sides and bottom.
+	   With a space, a tab (36px, a pill) and the terminal's corners are concentric with the pane's (themes.css,
+	   --radius); on a phone, the terminal's bottom corners with the pane's rounder ones (--radius-foot). */
+	.server-terminal {
+		--term-gap: var(--space);
+	}
 
 	.terminal-bar {
 		display: flex;
 		align-items: center;
 		gap: var(--space-1-2);
-		padding: var(--space-1-2) var(--space-1-2) 0;
+		padding: var(--term-gap) var(--term-gap) 0;
+	}
+
+	.terminal-new {
+		width: 2.25rem;
+		height: 2.25rem;
 	}
 
 	.terminal-tabs {
@@ -4518,17 +4543,18 @@
 		display: inline-flex;
 		align-items: center;
 		gap: var(--space-1-2);
-		height: 1.875rem;
+		height: 2.25rem;
 		padding: 0 var(--space-1-3) 0 var(--space);
 		white-space: nowrap;
 	}
 
+	/* (Concentric with the tab: 4px in from its end, 28px round inside its 36px.) */
 	.terminal-tab-close {
 		display: grid;
 		place-items: center;
-		width: 1.5rem;
-		height: 1.5rem;
-		margin-right: var(--space-1-4);
+		width: 1.75rem;
+		height: 1.75rem;
+		margin-right: 4px;
 		border-radius: 9999px;
 		color: rgb(var(--faint));
 		transition:
@@ -4542,15 +4568,23 @@
 		color: rgb(var(--text));
 	}
 
+	/* The terminal itself, clipped to its corners (xterm.js's screen inside it has the same surface behind it). */
 	.terminal-body {
 		position: relative;
 		flex: 1 1 0%;
 		min-height: 0;
-		margin: var(--space-1-2);
+		margin: var(--term-gap);
 		overflow: hidden;
-		border-radius: calc(var(--radius) - var(--space-1-2));
+		border-radius: calc(var(--radius) - var(--term-gap));
 		background-color: rgb(var(--surface));
 		box-shadow: inset 0 0 0 1px var(--glass-edge);
+	}
+
+	@media (max-width: 767px) {
+		.terminal-body {
+			border-bottom-right-radius: calc(var(--radius-foot) - var(--term-gap));
+			border-bottom-left-radius: calc(var(--radius-foot) - var(--term-gap));
+		}
 	}
 
 	.terminal-screens {
