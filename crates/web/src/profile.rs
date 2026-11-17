@@ -829,7 +829,7 @@ fn calendar_section(data: &PartyProfile, shown_tip: Signal<Option<Tip>>, frame: 
         .map(|row| {
             let name = weekday_short(row);
             let style = format!("grid-column:1;grid-row:{}", row + 2);
-            view! { span(class="heat-label pr-1/2", style=style, aria-hidden="true") { (name) } }
+            view! { span(class="heat-label heat-day pr-1/2", style=style, aria-hidden="true") { (name) } }
         })
         .collect();
     let legend: Vec<View> =
