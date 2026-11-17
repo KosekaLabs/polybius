@@ -4745,6 +4745,12 @@
 		white-space: nowrap;
 	}
 
+	/* A weekday's name beside its row takes no height of its own (its text overflows its line, centred on it), so the
+	 * rows it names are no taller than the others and the squares stay evenly spaced, as GitHub draws them. */
+	.heat-label.heat-day {
+		line-height: 0;
+	}
+
 	/* The hours of each day: columns on hairline gridlines, the axis's lengths on the right, the average as a line. */
 	.week-chart {
 		position: relative;
