@@ -546,6 +546,7 @@ pub(crate) async fn approve(state: &AppState, held: &Held) -> Result<Approved, S
         },
         asked_for: author,
         place: held.place,
+        own: None,
     };
     let landed = if state.git.contains(&repo, &held.tip, &now).await == Some(true) {
         let already = format!("{}'s commits were on {main} already.", agent.display_name);

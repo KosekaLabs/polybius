@@ -189,16 +189,6 @@ impl Git {
             tracing::error!("Repositories are off: could not create {}: {e}", root.display());
             return git;
         }
-        // What a commit or a merge left in a repository's folder when the server stopped (an index, versions to merge).
-        for (_, repo) in git.repositories() {
-            for entry in std::fs::read_dir(&repo).into_iter().flatten().flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with("polybius-") && name.ends_with(".part") {
-                    let path = entry.path();
-                    let _ = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
-                }
-            }
-        }
         match git.command().arg("--version").output().await {
             Ok(output) if output.status.success() => {
                 git.available = true;
@@ -256,9 +246,32 @@ impl Git {
         self.paths.write().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id, path);
     }
 
-    /// The hosted repositories on disk, each with its channel's id.
+    /// The hosted repositories on disk, each with its channel's id: those the layout finds by their names, and those
+    /// of the channels placed (see `place`) that are there.
     pub fn repositories(&self) -> Vec<(Id, PathBuf)> {
-        self.layout.repositories_on_disk()
+        let mut found = self.layout.repositories_on_disk();
+        let paths = self.paths.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (id, path) in paths.iter() {
+            if !found.iter().any(|(known, _)| known == id) && path.is_dir() {
+                found.push((*id, path.clone()));
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// Removes what a commit or a merge left in each repository's folder when the server stopped (an index, versions to
+    /// merge), once every channel's repository is placed (see `place_all`).
+    pub fn clear_leftovers(&self) {
+        for (_, repo) in self.repositories() {
+            for entry in std::fs::read_dir(&repo).into_iter().flatten().flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with("polybius-") && name.ends_with(".part") {
+                    let path = entry.path();
+                    let _ = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+                }
+            }
+        }
     }
 
     /// Where repositories that are no longer a channel's are set aside.

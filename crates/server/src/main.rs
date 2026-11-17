@@ -391,6 +391,11 @@ pub async fn open_workspace(layout: Layout) -> Result<AppState> {
     address::own_address()?;
     // Absolute, so the paths handed to other programs (the transcription command) work wherever they run.
     let layout = layout.resolved().context(format!("Could not resolve the data folder {}.", layout.root().display()))?;
+    layout.establish().context(format!("Could not make the workspace's folders in {}.", layout.data().display()))?;
+    // A workspace whose folder says it is there and whose database is not is never made anew, empty.
+    if let Err(problem) = crate::layout::guard(&layout) {
+        mabe::bail!("{problem}");
+    }
     let (files, folders, avatars) = (layout.files(), layout.folders(), layout.avatars());
     for dir in [&files, &folders, &avatars] {
         std::fs::create_dir_all(dir).context(format!("Could not create the data folder {}.", dir.display()))?;
@@ -414,12 +419,13 @@ pub async fn open_workspace(layout: Layout) -> Result<AppState> {
     remove_leftovers(&folders);
     let db_path = layout.database().to_string_lossy().into_owned();
     let db = Db::open(&db_path).await?;
+    crate::layout::note_established(&layout).context("Could not note the new layout in the data folder.")?;
     // What always holds of roles and powers: a head, a lead in each channel.
     access::settle(&db).await.context("Could not settle the workspace's roles.")?;
     // The address people open, with the port chosen (the origin checked against keeps the port the server started
     // with; a page from another port passes as the server's own host).
     let url = address::url_in(&db).await.context("Could not read the workspace's address.")?;
-    let push = match push::load_or_create(&layout) {
+    let push = match push::load_guarded(&db, &layout).await {
         Ok(keys) => Some(std::sync::Arc::new(keys)),
         Err(e) => {
             tracing::error!("Notifications are off: {e}");
@@ -432,6 +438,9 @@ pub async fn open_workspace(layout: Layout) -> Result<AppState> {
     if let Err(e) = repos::place_all(&db, &git).await {
         tracing::error!("Could not tell where the channels' repositories are: {e:?}");
     }
+    git.clear_leftovers();
+    // What earlier versions noted of the agent's copies by their paths, named by their channels.
+    work::settle_asked_for(&db).await;
     let state = AppState {
         db,
         layout,
@@ -459,8 +468,8 @@ pub async fn open_workspace(layout: Layout) -> Result<AppState> {
 /// and the command line's socket. It keeps serving when the port changes: the new port's listener comes in, and the
 /// old one stops taking connections (those open finish).
 pub async fn serve(layout: Layout) -> Result<()> {
-    let data = layout.root();
-    std::fs::create_dir_all(data).context(format!("Could not create the data folder {}.", data.display()))?;
+    let data = layout.data();
+    layout.establish().context(format!("Could not create the data folder {}.", data.display()))?;
     let _lock = lock_workspace(&layout)?;
     // (A version just installed that already failed to start is rolled back here, before it opens the workspace.)
     deploy::recover(&layout);
@@ -594,6 +603,8 @@ fn main() -> Result<()> {
         Some("subagent-gate") => return subagents::gate(args.get(1)),
         _ => {}
     }
+    // The program's environment file, for what the environment does not set (a command typed in a terminal).
+    layout::program::load_env();
     // The server says what it does; a command only what went wrong (it prints its own answer).
     let serving = cli::serves(&args);
     let quiet = if serving { "info,tower_http=info" } else { "warn" };

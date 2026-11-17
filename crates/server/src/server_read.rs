@@ -369,7 +369,7 @@ fn both(path: &FsPath) -> Vec<PathBuf> {
 impl Guarded {
     async fn of(state: &AppState) -> Self {
         let layout = &state.layout;
-        let mut workspace = both(layout.root());
+        let mut workspace: Vec<PathBuf> = layout.private_folders().iter().flat_map(|folder| both(folder)).collect();
         for file in [layout.environment(), layout.push_key(), layout.keys(), layout.database()] {
             workspace.extend(both(&file));
         }

@@ -67,6 +67,29 @@ pub fn load_or_create(layout: &crate::layout::Layout) -> Result<Keys> {
     Ok(Keys { signing, public })
 }
 
+/// The setting that notes a push key was made for the workspace: people's devices subscribed with it, so it is never
+/// made anew without a word.
+const MADE: &str = "push_key_made";
+
+/// The push key, as `load_or_create` gives it, but never made anew once one was made (moved or lost, the devices
+/// subscribed with it would stop getting notifications without anyone knowing why): then notifications are off until it
+/// is put back.
+pub async fn load_guarded(db: &crate::db::Db, layout: &crate::layout::Layout) -> Result<Keys> {
+    let made = crate::db::setting(db, MADE).await.ok().flatten().is_some();
+    let path = layout.push_key();
+    if made && std::fs::symlink_metadata(&path).is_err() {
+        mabe::bail!(
+            "the push key is not at {}, though one was made: put it back (from a backup) rather than make a new one",
+            path.display()
+        );
+    }
+    let keys = load_or_create(layout)?;
+    if !made && let Err(e) = crate::db::set_setting(db, MADE, Some("1")).await {
+        tracing::warn!("Could not note that the push key was made: {e:?}");
+    }
+    Ok(keys)
+}
+
 /// Writes a file only its owner may read.
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
