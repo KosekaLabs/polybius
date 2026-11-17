@@ -264,6 +264,8 @@ fn api() -> Router<AppState> {
         .route("/me/commits", get(signing::get).patch(signing::edit))
         .route("/me/commits/key", post(signing::rotate))
         .route("/me/devices/{id}", patch(devices::edit).delete(devices::forget))
+        .route("/me/devices/{id}/merge", post(devices::merge))
+        .route("/me/devices/{id}/split", post(devices::split))
         .route(
             "/me/avatar",
             put(profile::set_avatar).delete(profile::remove_avatar).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
