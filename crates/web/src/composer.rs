@@ -1008,7 +1008,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
     let here = crate::parties::here(store, channel_id, thread_root);
 
     // No picture, name or role: one knows who is writing. Only, while one writes where an agent can read it before it is
-    // sent, that it can (other people never see it).
+    // sent, that it can (other people never see it), on the line the others' "Writing…" starts at, over the box's +.
     let me = store.me_id();
     let watched = create_selector(move || {
         let agents = store
@@ -1029,7 +1029,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                     // record button hide; what is written in it stays, sent with the recording or back with the box).
                     div(class=move || if recorder.busy() { "min-w-0 recording" } else { "min-w-0" }) {
                         (if watched.get() {
-                            view! { p(class="text-xs text-faint", title=tr("You can turn this off in Settings, Profile.")) { (tr("Agents here can read what you write before you send it.")) } }
+                            view! { p(class="pl-1 text-xs text-faint", title=tr("You can turn this off in Settings, Profile.")) { (tr("Agents here can read what you write before you send it.")) } }
                         } else {
                             view! {}
                         })
