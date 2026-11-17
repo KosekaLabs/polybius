@@ -3,9 +3,11 @@
 //! (`proposals/AGENTS.md`). When its work ends, Polybius takes that proposal (moved aside, so it is never proposed
 //! twice) and, if it differs from the file, posts a card with the diff in the conversation, for a head to
 //! decide, whatever the approvals setting or the permission mode. The proposal is kept in the database as the card
-//! shows it, so what is written is exactly what the head approved. Approved, the new version is written atomically (a
-//! temporary file, then a rename), and the one before is kept in `instructions-history/` beside the database, out of
-//! the agent's reach. A card nobody decides expires after a week; one whose file changed meanwhile no longer applies.
+//! shows it, so what is written is exactly what the head approved. Approved, the new version is written over the old
+//! in place (see `write`), so the agent's sessions under way read it at once where their containers show the file, and
+//! each is told to read it again (see `changed`); the version before is kept in `instructions-history/` beside the
+//! database, out of the agent's reach. A card nobody decides expires after a week; one whose file changed meanwhile no
+//! longer applies.
 
 use std::{fmt::Write as _, io::Write as _, path::Path, time::Duration};
 
@@ -39,9 +41,25 @@ pub enum Unwritten {
     Failed(String),
 }
 
-/// Writes `content` as the workspace's instructions in place of `base` (none: there was no file), at `at`: the version
-/// before is kept in the history first, then the new one is written to a temporary file and renamed over the old, so
-/// the file is never half written. (If the file is a link an admin made, its target is written.)
+/// The new text beside the file while it is written over the old (see `write`): there whole, or not at all.
+fn pending_name() -> String {
+    format!(".{INSTRUCTIONS}.pending")
+}
+
+/// Writes `content` as the workspace's instructions in place of `base` (none: there was no file), at `at`. The version
+/// before is kept in the history first.
+///
+/// A file there already is written over in place, the same file (its inode) holding the new text, never a new file
+/// renamed over it: each agent's container shows the very file that was there when its session began (a file can be
+/// shown in a container only so, since the folder that holds it is the workspace's own and is never shown), so a
+/// session under way reads the new text at once, where a renamed file would leave it the old one until its next
+/// session. Written in place, but never left half written: the new text goes first, whole and synced, to a file beside
+/// it (written as a temporary file, then renamed), then over the old, synced, and only then is the copy beside it
+/// removed. Should writing fail, the old text is put back; should the server stop halfway, its next start finishes the
+/// change from that copy (see `recover`).
+///
+/// A new file is written to a temporary file and renamed into place: no container shows it yet. (If the file is a
+/// link an admin made, its target is written.)
 pub fn write(layout: &Layout, base: Option<&str>, content: &str, at: i64) -> Result<(), Unwritten> {
     let failed = |what: &str, e: std::io::Error| Unwritten::Failed(format!("{what}: {e}"));
     let before = current(layout).map_err(|e| failed("could not read it", e))?;
@@ -51,36 +69,117 @@ pub fn write(layout: &Layout, base: Option<&str>, content: &str, at: i64) -> Res
     let path = layout.instructions();
     let path = if before.is_some() { std::fs::canonicalize(&path).unwrap_or(path) } else { path };
     let folder = path.parent().map_or_else(|| layout.root().to_owned(), Path::to_owned);
-    if let Some(before) = &before {
-        let history = layout.instructions_history();
-        std::fs::create_dir_all(&history).map_err(|e| failed("could not make its history", e))?;
-        let stamp = crate::backups::stamp(at);
-        let mut kept = history.join(format!("{stamp}-{INSTRUCTIONS}"));
-        if kept.exists() {
-            kept = history.join(format!("{stamp}-{at}-{INSTRUCTIONS}"));
-        }
-        let mut file = std::fs::File::create_new(&kept).map_err(|e| failed("could not keep the version before", e))?;
-        file.write_all(before.as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(|e| failed("could not keep the version before", e))?;
-    }
     let temporary = folder.join(format!(".{INSTRUCTIONS}.{at}.tmp"));
-    let written = (|| {
-        let mut file = std::fs::File::create(&temporary)?;
-        file.write_all(content.as_bytes())?;
-        if let Ok(old) = std::fs::metadata(&path) {
-            file.set_permissions(old.permissions())?;
+    let Some(before) = before else {
+        let written = whole(&temporary, content).and_then(|()| std::fs::rename(&temporary, &path)).and_then(|()| sync(&folder));
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(failed("could not write it", e));
         }
-        file.sync_all()?;
-        std::fs::rename(&temporary, &path)?;
-        // (The rename itself lasts once the folder is written.)
-        std::fs::File::open(&folder).and_then(|f| f.sync_all())
-    })();
-    if let Err(e) = written {
+        return Ok(());
+    };
+    let history = layout.instructions_history();
+    std::fs::create_dir_all(&history).map_err(|e| failed("could not make its history", e))?;
+    let stamp = crate::backups::stamp(at);
+    let mut kept = history.join(format!("{stamp}-{INSTRUCTIONS}"));
+    if kept.exists() {
+        kept = history.join(format!("{stamp}-{at}-{INSTRUCTIONS}"));
+    }
+    let mut file = std::fs::File::create_new(&kept).map_err(|e| failed("could not keep the version before", e))?;
+    file.write_all(before.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|e| failed("could not keep the version before", e))?;
+    // The new text, whole, beside the file.
+    let pending = folder.join(pending_name());
+    let beside = whole(&temporary, content).and_then(|()| std::fs::rename(&temporary, &pending)).and_then(|()| sync(&folder));
+    if let Err(e) = beside {
         let _ = std::fs::remove_file(&temporary);
+        let _ = std::fs::remove_file(&pending);
         return Err(failed("could not write it", e));
     }
+    // Then over the old, in place.
+    if let Err(e) = overwrite(&path, content) {
+        return match overwrite(&path, &before) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&pending);
+                Err(failed("could not write it, so the version before was put back", e))
+            }
+            // (The new text stays beside it, whole: the next start writes it.)
+            Err(again) => Err(failed(
+                "could not write it, nor put the version before back",
+                std::io::Error::other(format!("{e}; {again}")),
+            )),
+        };
+    }
+    // (Written: a copy left beside it only holds the same text, written again at the next start.)
+    if let Err(e) = std::fs::remove_file(&pending).and_then(|()| sync(&folder)) {
+        tracing::warn!("The new {INSTRUCTIONS} is written, but its copy beside it could not be removed: {e}");
+    }
     Ok(())
+}
+
+/// Finishes, at start-up, a change of the workspace's instructions the server stopped in the middle of (see `write`):
+/// the new text, whole beside the file, goes over it in place, then the copy beside it goes; a temporary file left
+/// half written goes too. Nothing to do otherwise.
+pub fn recover(layout: &Layout) {
+    let path = layout.instructions();
+    let path = std::fs::canonicalize(&path).unwrap_or(path);
+    let folder = path.parent().map_or_else(|| layout.root().to_owned(), Path::to_owned);
+    let pending = folder.join(pending_name());
+    match std::fs::read_to_string(&pending) {
+        Ok(content) => match overwrite(&path, &content).and_then(|()| std::fs::remove_file(&pending)) {
+            Ok(()) => {
+                tracing::info!("The change of the workspace's {INSTRUCTIONS} the server stopped in the middle of is finished")
+            }
+            Err(e) => tracing::error!("The change of the workspace's {INSTRUCTIONS} could not be finished: {e}"),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::error!("The new {INSTRUCTIONS} waiting beside it could not be read: {e}"),
+    }
+    let prefix = format!(".{INSTRUCTIONS}.");
+    for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(&prefix) && name.ends_with(".tmp") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Writes `content` to a new file at `path`, whole and synced.
+fn whole(path: &Path, content: &str) -> std::io::Result<()> {
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(content.as_bytes())?;
+    file.sync_all()
+}
+
+/// Writes `content` over the file at `path`, in place: from its start, then cut where it ends, then synced. (Never
+/// emptied first, so whoever reads it meanwhile never finds it empty.)
+fn overwrite(path: &Path, content: &str) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
+    file.write_all(content.as_bytes())?;
+    file.set_len(content.len() as u64)?;
+    file.sync_all()
+}
+
+/// Makes what a folder holds last (a rename in it, a file made or removed).
+fn sync(folder: &Path) -> std::io::Result<()> {
+    std::fs::File::open(folder).and_then(|f| f.sync_all())
+}
+
+/// What each of the agent's sessions under way is told once the workspace's instructions changed, approved by
+/// `approver`: to read the file again, which its container shows changed already; or, when there was no file before
+/// (`new`), that it applies from its next session, the first whose container shows it.
+pub fn changed(approver: &str, new: bool) -> String {
+    let shown = Path::new(crate::work::view::WORKSPACE).join(INSTRUCTIONS);
+    if new {
+        format!(
+            "The workspace has an {INSTRUCTIONS} now (approved by {approver}): it applies from your next session, at {}.",
+            shown.display()
+        )
+    } else {
+        format!("The workspace's {INSTRUCTIONS} changed (approved by {approver}): read {} again.", shown.display())
+    }
 }
 
 /// A diff of two texts, line by line: its hunks (`@@ -1,4 +1,5 @@`, then each line marked ` `, `-` or `+`), and how
@@ -264,21 +363,82 @@ mod tests {
         write(&layout, None, "one\n", 1_000).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
         assert!(!history().exists());
-        // Replaced: the version before goes into the history, and no temporary file is left.
+        // Replaced: the version before goes into the history, and no temporary file is left. The file is the same one
+        // (as a container that shows it sees it: here, through a second name for it), with its permissions.
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let shown = data.join("shown-AGENTS.md");
+        std::fs::hard_link(&file, &shown).unwrap();
+        let inode = std::fs::metadata(&file).unwrap().ino();
         write(&layout, Some("one\n"), "two\n", 1_784_000_000_000).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "two\n");
+        assert_eq!(std::fs::read_to_string(&shown).unwrap(), "two\n");
+        assert_eq!(std::fs::metadata(&file).unwrap().ino(), inode);
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o640);
+        std::fs::remove_file(&shown).unwrap();
         let kept: Vec<String> =
             std::fs::read_dir(history()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(kept, [format!("{}-{INSTRUCTIONS}", crate::backups::stamp(1_784_000_000_000))]);
         assert_eq!(std::fs::read_to_string(history().join(&kept[0])).unwrap(), "one\n");
-        assert!(std::fs::read_dir(&data).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
-        // The same second again: kept under another name, never over the first.
-        write(&layout, Some("two\n"), "three\n", 1_784_000_000_500).unwrap();
-        assert_eq!(std::fs::read_dir(history()).unwrap().count(), 2);
+        let left = || -> Vec<String> {
+            let names = std::fs::read_dir(&data).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned());
+            names.filter(|name| name.starts_with('.')).collect()
+        };
+        assert_eq!(left(), Vec::<String>::new(), "nothing is left beside it");
+        // The same second again: kept under another name, never over the first. A shorter text leaves nothing of the
+        // longer one.
+        write(&layout, Some("two\n"), "three, longer\n", 1_784_000_000_500).unwrap();
+        write(&layout, Some("three, longer\n"), "three\n", 1_784_000_000_600).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "three\n");
+        assert_eq!(std::fs::read_dir(history()).unwrap().count(), 3);
+        assert_eq!(std::fs::metadata(&file).unwrap().ino(), inode);
+        assert_eq!(left(), Vec::<String>::new());
         // Proposed on a version that is no longer there: nothing is written.
         assert_eq!(write(&layout, Some("two\n"), "four\n", 1_784_000_001_000), Err(Unwritten::Changed));
         assert_eq!(write(&layout, None, "four\n", 1_784_000_001_000), Err(Unwritten::Changed));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "three\n");
         std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn a_change_the_server_stopped_in_the_middle_of_is_finished_at_its_next_start() {
+        use std::os::unix::fs::MetadataExt as _;
+        let data = std::env::temp_dir().join(format!("polybius-instructions-cut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let layout = Layout::legacy(&data);
+        let file = data.join(INSTRUCTIONS);
+        // Nothing to finish: nothing changes.
+        std::fs::write(&file, "the old text, long\n").unwrap();
+        let inode = std::fs::metadata(&file).unwrap().ino();
+        recover(&layout);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "the old text, long\n");
+        // Stopped while writing over the old: the new text, whole beside it, is written, in the same file.
+        std::fs::write(data.join(pending_name()), "new\n").unwrap();
+        std::fs::write(data.join(format!(".{INSTRUCTIONS}.1784000000000.tmp")), "ne").unwrap();
+        std::fs::OpenOptions::new().write(true).open(&file).unwrap().write_all(b"ne").unwrap();
+        recover(&layout);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new\n");
+        assert_eq!(std::fs::metadata(&file).unwrap().ino(), inode);
+        let left: Vec<_> = std::fs::read_dir(&data).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, [std::ffi::OsString::from(INSTRUCTIONS)]);
+        // And with no file at all, nothing happens.
+        std::fs::remove_file(&file).unwrap();
+        recover(&layout);
+        assert!(!file.exists());
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn sessions_are_told_to_read_it_again() {
+        assert_eq!(
+            changed("Ada", false),
+            "The workspace's AGENTS.md changed (approved by Ada): read /workspace/AGENTS.md again."
+        );
+        assert_eq!(
+            changed("Ada", true),
+            "The workspace has an AGENTS.md now (approved by Ada): it applies from your next session, at \
+             /workspace/AGENTS.md."
+        );
     }
 }

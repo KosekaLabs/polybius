@@ -3,7 +3,7 @@
 //! `AGENTS.md` and each project's. Polybius ships a default, the rules learned from working with a team, neutral to any
 //! one (`conduct/default.md`); the admins use it, write their own in its place (Settings, "Agents' conduct", or `polybius
 //! conduct edit FILE`), or give none. A change applies from each agent's next session: a session under way keeps the
-//! instructions it began with.
+//! instructions it began with, and is told the conduct changed (see `CHANGED`).
 //!
 //! Kept in the settings table: `agent_conduct`, which text is given (`edited`, `off`; none: the default), and
 //! `agent_conduct_text`, the admins' own text (kept when they go back to the default, until they reset it).
@@ -25,6 +25,17 @@ pub const DEFAULT: &str = include_str!("conduct/default.md");
 const MODE: &str = "agent_conduct";
 /// The admins' own text.
 const TEXT: &str = "agent_conduct_text";
+
+/// What each agent's session under way is told when the text given changes.
+pub const CHANGED: &str = "The agents' conduct changed; it applies from your next session.";
+
+/// Tells each session under way that the conduct changed (see `CHANGED`), if the text given is not `before` any more.
+async fn tell_if_changed(db: &Db, before: Option<String>) {
+    if text(db).await != before {
+        let reached = crate::work::tell_every_session(CHANGED).await;
+        tracing::info!("{reached} session(s) of the agents told that their conduct changed");
+    }
+}
 
 /// A mode as it is kept (none for the default).
 fn kept(mode: ConductMode) -> Option<&'static str> {
@@ -113,16 +124,20 @@ pub async fn edit(
     Json(form): Json<EditConduct>,
 ) -> ApiResult<Json<AgentConduct>> {
     access.require(Act::SetAgentConduct)?;
+    let before = text(&state.db).await;
     let conduct = set(&state.db, &form).await?;
     tracing::info!("{} set the agents' conduct ({:?})", access.me.username, conduct.mode);
+    tell_if_changed(&state.db, before).await;
     Ok(Json(conduct))
 }
 
 /// `DELETE /api/conduct`: the agents' conduct back to the default (admins only).
 pub async fn reset_to_default(State(state): State<AppState>, access: Access) -> ApiResult<Json<AgentConduct>> {
     access.require(Act::SetAgentConduct)?;
+    let before = text(&state.db).await;
     let conduct = reset(&state.db).await?;
     tracing::info!("{} reset the agents' conduct to the default", access.me.username);
+    tell_if_changed(&state.db, before).await;
     Ok(Json(conduct))
 }
 
@@ -140,7 +155,9 @@ pub async fn command(state: &AppState, words: &[&str]) -> Result<String, String>
             })
         }
         ["reset"] => {
+            let before = text(&state.db).await;
             reset(&state.db).await.map_err(said)?;
+            tell_if_changed(&state.db, before).await;
             Ok("The agents get Polybius's default conduct again, from each agent's next session.".to_owned())
         }
         ["edit", file] => {
@@ -148,7 +165,9 @@ pub async fn command(state: &AppState, words: &[&str]) -> Result<String, String>
             if text.trim().is_empty() {
                 return Err(format!("{file} is empty: `polybius conduct reset` goes back to the default."));
             }
+            let before = self::text(&state.db).await;
             set(&state.db, &EditConduct { mode: Some(ConductMode::Edited), text: Some(text) }).await.map_err(said)?;
+            tell_if_changed(&state.db, before).await;
             Ok(format!("The agents get the conduct in {file}, from each agent's next session."))
         }
         _ => Err("Use `polybius conduct show`, `polybius conduct reset` or `polybius conduct edit FILE`.".to_owned()),
