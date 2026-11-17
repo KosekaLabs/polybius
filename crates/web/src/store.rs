@@ -64,6 +64,8 @@ pub enum Dialog {
     EntryIcon(Id),
     /// A party's profile.
     Profile(Id),
+    /// The versions of an edited message.
+    History(Id),
 }
 
 /// What a conversation shows: its messages, or its files (its notes, and its repository's code, history and branches).
