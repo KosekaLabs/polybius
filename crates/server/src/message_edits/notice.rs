@@ -310,7 +310,7 @@ mod tests {
         let say =
             |body: &str, thread_root| NewMessage { body: body.into(), thread_root, attachments: Vec::new(), anchor: None };
         let edit = async |who: &User, id: Id, body: &str| {
-            let form = Json(EditMessage { body: body.into() });
+            let form = Json(EditMessage { body: body.into(), attachments: Vec::new() });
             let _ = crate::chat::edit_message(State(state.clone()), CurrentUser(who.clone()), Path(id), form).await.unwrap();
         };
         let read_all = async |channel: &Channel, thread_root: Option<Id>, up_to: Id| {
