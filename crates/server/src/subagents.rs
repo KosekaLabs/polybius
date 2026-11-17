@@ -283,9 +283,6 @@ pub async fn edit(
     Json(form): Json<SubagentLimit>,
 ) -> ApiResult<Json<SubagentLimit>> {
     let agent = agent_for(&state, &me, id).await?;
-    if form.max > MAX_SUBAGENTS {
-        return Err(ApiError::BadRequest(format!("An agent runs {MAX_SUBAGENTS} subagents at once at most.")));
-    }
     crate::db::set_setting(&state.db, &key(agent.id), Some(&form.max.to_string())).await?;
     Ok(Json(SubagentLimit { max: limit(&state, agent.id).await }))
 }
@@ -418,8 +415,9 @@ mod tests {
         assert_eq!(limit.max, DEFAULT_SUBAGENTS);
         let refused = edit(State(state.clone()), me(bo), Path(claude.id), Json(SubagentLimit { max: 2 })).await;
         assert!(matches!(refused, Err(ApiError::Forbidden(_))));
-        let too_many = edit(State(state.clone()), me(ada), Path(claude.id), Json(SubagentLimit { max: 11 })).await;
-        assert!(matches!(too_many, Err(ApiError::BadRequest(_))));
+        // No upper limit: a head may let an agent run as many as they like.
+        let Json(many) = edit(State(state.clone()), me(ada), Path(claude.id), Json(SubagentLimit { max: 64 })).await.unwrap();
+        assert_eq!(many.max, 64);
         let not_an_agent = edit(State(state.clone()), me(ada), Path(bo.id), Json(SubagentLimit { max: 2 })).await;
         assert!(matches!(not_an_agent, Err(ApiError::NotFound(_))));
         let Json(limit) = edit(State(state.clone()), me(ada), Path(claude.id), Json(SubagentLimit { max: 1 })).await.unwrap();
