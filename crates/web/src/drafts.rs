@@ -1,13 +1,14 @@
 //! Live drafts. What the person writes in a place streams to the server as it changes (its text, the files already
 //! uploaded for it, and whether a voice message is being recorded), about four times a second at most and the last
-//! change always. The server keeps it, so it comes back after a reload, and shows it to the place's other members while
-//! the person shares their drafts (Settings → Profile). What is written while the connection is down goes once it is
-//! back, and the server's copy, read again then, never replaces it. A change still waiting its turn goes at once when
-//! the page is hidden or about to go, and this device keeps a copy of each draft too (`keep.rs`), in case the server
-//! never got the last of it.
+//! change always. The server keeps it, so it comes back after a reload, and lets the agents in the place read it while
+//! the person lets them (Settings → Profile); other people never see it, only that the person is writing. What is
+//! written while the connection is down goes once it is back, and the server's copy, read again then, never replaces
+//! it. A change still waiting its turn goes at once when the page is hidden or about to go, and this device keeps a
+//! copy of each draft too (`keep.rs`), in case the server never got the last of it.
 //!
-//! The others' drafts show at the bottom of the conversation or thread, as faded bubbles in the order they began, each
-//! with its writer's picture and name, "Writing…" (or "Recording…"), its text as it will read once sent and its files.
+//! The agents' drafts show at the bottom of the conversation or thread, as faded bubbles in the order they began, each
+//! with its writer's picture and name, "Writing…", its text as it will read once sent and its files: that is how people
+//! watch an answer being written.
 
 use std::{
     cell::{Cell, RefCell},
