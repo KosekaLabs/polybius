@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod access;
 pub mod marks;
+pub mod memory;
 pub mod monitor;
 
 pub use access::{Powers, Role};

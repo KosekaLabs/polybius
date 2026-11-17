@@ -6,7 +6,8 @@
 //! own (see `lookups`): who read a message (`seen`), who downloaded a file it sent (`downloads`), who is here
 //! (`presence`), where its session stands (`session`), its branches not merged yet (`unmerged`), what Polybius told
 //! it lately (`notices`), and what changed in an edited message (`edits`, see `history`). Everyone in the workspace, person or agent, is a party, and each has a role: a head, a member
-//! or an agent (and in a channel, a lead).
+//! or an agent (and in a channel, a lead). When its memory is Polybius's, it keeps it with them too (`remember`,
+//! `recall`, `forget`, `memory_core`: see `memory::tools`).
 //!
 //! They reach Claude Code as an MCP server, which is this very program (`polybius mcp-workspace SOCKET`, bound read
 //! only into the container), beside the approvals relay: each call goes over a socket the server opens for that piece
@@ -94,6 +95,21 @@ pub struct Tools {
     calls: Arc<Calls>,
     /// Whether its tools to read the server are offered (see `server_read`).
     reads_server: bool,
+    /// Which tools are offered besides those to read the server: the workspace's, with the memory tools or not, or the
+    /// memory tools alone (an import, see `memory::import`).
+    offered: Offered,
+}
+
+/// Which of the tools a piece of work is offered (besides those that read the server).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Offered {
+    /// The workspace tools.
+    #[default]
+    Workspace,
+    /// The workspace tools and the memory tools (its memory is Polybius's).
+    WithMemory,
+    /// The memory tools alone (an import of its old memory file).
+    MemoryOnly,
 }
 
 /// What the calls of a piece of work share: when its latest messages were posted or sent, for the limit; where it
@@ -109,6 +125,9 @@ pub struct Calls {
     terminal_asks: Mutex<(usize, bool)>,
     /// How many times it read a terminal without asking (as an admin lets it).
     terminal_reads: Mutex<usize>,
+    /// Whether it is an import of the agent's old memory file: only the memory tools answer, and all it remembers is
+    /// proposed.
+    importing: std::sync::atomic::AtomicBool,
     /// Whether the piece of work ended, and the way a request still waiting is told.
     over: std::sync::atomic::AtomicBool,
     ended: tokio::sync::Notify,
@@ -119,6 +138,11 @@ fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Calls {
+    /// Whether it is an import of the agent's old memory file.
+    fn importing(&self) -> bool {
+        self.importing.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Counts a message about to go, unless the minute's are used up: when it was counted, to take it back if it fails.
     /// (Counted before it goes, so calls side by side never pass the limit together.)
     fn count(&self) -> Result<Instant, String> {
@@ -199,7 +223,25 @@ impl Tools {
                 }
             }
         });
-        Ok(Tools { socket, program, listening, state: state.clone(), agent, calls, reads_server: false })
+        Ok(Tools { socket, program, listening, state: state.clone(), agent, calls, reads_server: false, offered: Offered::Workspace })
+    }
+
+    /// The same tools, with the memory tools offered or not (the agent's memory is Polybius's).
+    pub fn remembering(mut self, on: bool) -> Self {
+        self.offered = if on { Offered::WithMemory } else { Offered::Workspace };
+        self
+    }
+
+    /// The same tools, for an import of the agent's old memory file: the memory tools alone, all it remembers proposed.
+    pub fn importing(mut self) -> Self {
+        self.offered = Offered::MemoryOnly;
+        self.calls.importing.store(true, std::sync::atomic::Ordering::SeqCst);
+        self
+    }
+
+    /// Which tools are offered (besides those that read the server).
+    pub fn offered(&self) -> Offered {
+        self.offered
     }
 
     /// The same tools, with those that read the server offered or not (see `server_read::offered`).
@@ -252,18 +294,26 @@ impl Drop for Tools {
 }
 
 /// The tools' MCP server, as Claude Code's `--mcp-config` names it and runs it (`reads_server`: with the tools that
-/// read the server listed).
-pub fn server(reads_server: bool) -> (&'static str, Value) {
+/// read the server listed; `offered`: with the memory tools, or those alone).
+pub fn server_with(reads_server: bool, offered: Offered) -> (&'static str, Value) {
     let command = crate::approvals::RELAY_IN_CONTAINER;
     let mut args = vec!["mcp-workspace", SOCKET_IN_CONTAINER];
     if reads_server {
         args.push(SERVER_FLAG);
+    }
+    match offered {
+        Offered::Workspace => {}
+        Offered::WithMemory => args.push(MEMORY_FLAG),
+        Offered::MemoryOnly => args.push(MEMORY_ONLY_FLAG),
     }
     (SERVER, json!({ "type": "stdio", "command": command, "args": args }))
 }
 
 /// What tells the tools' MCP server to list the tools that read the server.
 const SERVER_FLAG: &str = "--server";
+/// What tells it to list the memory tools too, or alone.
+const MEMORY_FLAG: &str = "--memory";
+const MEMORY_ONLY_FLAG: &str = "--memory-only";
 
 /// The rule that lets Claude Code use the tools without asking, in every permission mode.
 pub fn allowed() -> String {
@@ -368,6 +418,12 @@ async fn serve(state: &AppState, caller: &Caller, calls: &Calls, stream: tokio::
 
 /// Does what a tool is called for, for `caller`: what it answers, or why it cannot.
 pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, arguments: &Value) -> Result<Value, String> {
+    if crate::memory::tools::TOOLS.contains(&tool) {
+        return crate::memory::tools::call(state, caller, calls.importing(), tool, arguments).await;
+    }
+    if calls.importing() {
+        return Err("An import has only the memory tools.".into());
+    }
     match tool {
         "parties" => parties(state, caller).await,
         "channels" => channels(state, caller).await,
@@ -934,11 +990,20 @@ fn message(m: &Message, users: &[User], inbox: Option<&crate::inbox::Inbox>) -> 
     shown
 }
 
-/// The tools as the MCP server lists them (`reads_server`: with those that read the server).
-fn listing(reads_server: bool) -> Value {
+/// The tools as the MCP server lists them (`reads_server`: with those that read the server; `offered`: with the memory
+/// tools, or those alone).
+fn listing(reads_server: bool, offered: Offered) -> Value {
+    if offered == Offered::MemoryOnly {
+        return json!({ "tools": crate::memory::tools::listing() });
+    }
     let mut listed = workspace_listing();
-    if reads_server && let Some(tools) = listed["tools"].as_array_mut() {
-        tools.extend(crate::server_read::listing());
+    if let Some(tools) = listed["tools"].as_array_mut() {
+        if reads_server {
+            tools.extend(crate::server_read::listing());
+        }
+        if offered == Offered::WithMemory {
+            tools.extend(crate::memory::tools::listing());
+        }
     }
     listed
 }
@@ -1194,12 +1259,22 @@ fn workspace_listing() -> Value {
     ] })
 }
 
-/// `polybius mcp-workspace SOCKET [--server]`, run by Claude Code in the container: the MCP server (over its standard
-/// input and output) of the workspace tools (with `--server`, those that read the server too). Each call goes to
-/// Polybius through `SOCKET`, in a thread of its own, and its answer comes back as the tool's result.
-pub fn relay(socket: Option<&String>, flag: Option<&String>) -> mabe::Result<()> {
-    let Some(socket) = socket.cloned() else { mabe::bail!("Usage: polybius mcp-workspace SOCKET [--server]") };
-    let reads_server = flag.is_some_and(|f| f == SERVER_FLAG);
+/// `polybius mcp-workspace SOCKET [--server] [--memory|--memory-only]`, run by Claude Code in the container: the MCP
+/// server (over its standard input and output) of the workspace tools (with `--server`, those that read the server too;
+/// with `--memory`, the memory tools too; with `--memory-only`, those alone). Each call goes to Polybius through
+/// `SOCKET`, in a thread of its own, and its answer comes back as the tool's result.
+pub fn relay(socket: Option<&String>, flags: &[String]) -> mabe::Result<()> {
+    let Some(socket) = socket.cloned() else {
+        mabe::bail!("Usage: polybius mcp-workspace SOCKET [--server] [--memory|--memory-only]")
+    };
+    let reads_server = flags.iter().any(|f| f == SERVER_FLAG);
+    let offered = if flags.iter().any(|f| f == MEMORY_ONLY_FLAG) {
+        Offered::MemoryOnly
+    } else if flags.iter().any(|f| f == MEMORY_FLAG) {
+        Offered::WithMemory
+    } else {
+        Offered::Workspace
+    };
     let out = Arc::new(Mutex::new(std::io::stdout()));
     let say = |out: &Mutex<std::io::Stdout>, message: Value| {
         let mut out = held(out);
@@ -1216,7 +1291,7 @@ pub fn relay(socket: Option<&String>, flag: Option<&String>) -> mabe::Result<()>
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": SERVER, "version": env!("CARGO_PKG_VERSION") },
             }),
-            "tools/list" => listing(reads_server),
+            "tools/list" => listing(reads_server, offered),
             "tools/call" => {
                 let (out, socket, params) = (out.clone(), socket.clone(), message["params"].clone());
                 std::thread::spawn(move || {
@@ -1328,7 +1403,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_tools_are_listed() {
-        let listed = listing(false);
+        let listed = listing(false, Offered::Workspace);
         let names: Vec<&str> = listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(
             names,
@@ -1354,17 +1429,31 @@ pub(crate) mod tests {
         );
         assert_eq!(listed["tools"][16]["inputSchema"]["required"], json!(["message"]));
         // The tools that read the server, only when offered.
-        let with = listing(true);
+        let with = listing(true, Offered::Workspace);
         let names: Vec<&str> = with["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names[17..], ["server_list", "server_read", "server_run"]);
+        // The memory tools, when its memory is Polybius's; alone, in an import.
+        let named = |listed: Value| -> Vec<String> {
+            listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
+        };
+        assert_eq!(named(listing(true, Offered::WithMemory))[20..], ["remember", "recall", "forget", "memory_core"]);
+        assert_eq!(named(listing(false, Offered::MemoryOnly)), ["remember", "recall", "forget", "memory_core"]);
+        assert_eq!(
+            server_with(false, Offered::WithMemory).1["args"],
+            json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--memory"])
+        );
+        assert_eq!(
+            server_with(true, Offered::MemoryOnly).1["args"],
+            json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server", "--memory-only"])
+        );
         assert_eq!(with["tools"][19]["inputSchema"]["required"], json!(["command"]));
-        assert_eq!(server(true).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server"]));
-        assert_eq!(server(false).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER]));
+        assert_eq!(server_with(true, Offered::Workspace).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server"]));
+        assert_eq!(server_with(false, Offered::Workspace).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER]));
         assert_eq!(listed["tools"][5]["inputSchema"]["required"], json!(["to", "path"]));
         assert_eq!(listed["tools"][6]["inputSchema"]["required"], json!(["to"]));
         assert_eq!(listed["tools"][3]["inputSchema"]["required"], json!(["to", "text"]));
         assert_eq!(listed["tools"][2]["inputSchema"]["required"], json!(["from"]));
-        let (name, config) = server(false);
+        let (name, config) = server_with(false, Offered::Workspace);
         assert_eq!((name, config["args"][0].as_str()), ("polybius-workspace", Some("mcp-workspace")));
         assert_eq!(allowed(), "mcp__polybius-workspace");
         // Without Polybius to answer, a call says so, as an error.

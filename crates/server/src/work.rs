@@ -490,6 +490,48 @@ pub fn claude_with_folder(bin: &str, layout: &Layout, args: &[&str]) -> Result<t
     Ok(command)
 }
 
+/// Claude Code, contained as for signing in (see `claude_with_folder`), for an import of the agent `agent`'s old memory
+/// file (see `memory::import`): its memory files shown empty (its own and those set aside: the part it sorts is given
+/// in what it is asked), its workspace tools (this program, read only, and their socket), in an empty folder of its
+/// own (so no project's settings or instructions apply), its input given.
+pub(crate) fn claude_for_memory_import(
+    bin: &str,
+    layout: &Layout,
+    agent: &str,
+    tools: &crate::agent_tools::Tools,
+    args: &[&str],
+) -> Result<tokio::process::Command, String> {
+    let bwrap = bubblewrap().ok_or("the server has no bubblewrap")?;
+    let claude = claude_program(bin)?;
+    ready_folders(layout)?;
+    let mut command = jail(&bwrap, true);
+    if let Some(versions) = claude.parent() {
+        command.arg("--ro-bind").arg(versions.as_os_str()).arg(versions.as_os_str());
+    }
+    let (binds, home, config) = view::signing_in(layout, agent);
+    for bind in &binds {
+        command.args(bind.args());
+    }
+    let mut hidden = vec![crate::memory::session::FILE.to_owned()];
+    hidden.extend(
+        crate::memory::session::set_aside_files(&layout.claude_config())
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())),
+    );
+    for name in hidden {
+        command.arg("--ro-bind").arg("/dev/null").arg(config.join(name).as_os_str());
+    }
+    command.arg("--ro-bind").arg(tools.program().as_os_str()).arg(crate::approvals::RELAY_IN_CONTAINER);
+    tools.bind(&mut command);
+    command.args(["--chdir", "/tmp"]);
+    command.args(["--clearenv", "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin"]);
+    command.arg("--setenv").arg("HOME").arg(home.as_os_str()).arg("--setenv").arg("CLAUDE_CONFIG_DIR").arg(config.as_os_str());
+    command.args(["--setenv", "DISABLE_AUTOUPDATER", "1", "--setenv", "LANG", "C.UTF-8"]);
+    command.arg(claude.as_os_str()).args(args);
+    command.stdin(Stdio::piped());
+    Ok(command)
+}
+
 /// Whether the agent is signed in to Claude on its own (`claude auth status` in its folder, contained).
 pub async fn signed_in(bin: &str, layout: &Layout) -> bool {
     let Ok(mut command) = claude_with_folder(bin, layout, &["auth", "status", "--json"]) else { return false };
@@ -680,6 +722,7 @@ fn instructions(
     permissions: &str,
     asking: Option<&str>,
     tools: Option<String>,
+    memory: Option<String>,
 ) -> String {
     let listed: Vec<String> = copies
         .iter()
@@ -784,6 +827,14 @@ fn instructions(
         None => "; you see that conversation as a transcript, each message starting with its author's name and the time.",
     };
     let tools = tools.map(|told| format!("{told}\n\n")).unwrap_or_default();
+    // Its memory: Polybius's (its core, and its memory tools), or its own file, which it writes itself.
+    let memory = memory.unwrap_or_else(|| {
+        format!(
+            "Your memory, the same in every conversation, is {}/CLAUDE.md, read at each start: add to it, briefly, what \
+             you should remember (decisions, how the team works, where each project stands).",
+            view.config().display()
+        )
+    });
     format!(
         "You are {name}, the agent of this team's workspace in Polybius, the team's own app for conversations, notes and \
          code, where every channel is a git repository holding its project's notes and code. {asker} asked you, as \
@@ -802,9 +853,7 @@ fn instructions(
          tmp, kept from one piece of work to the next; the files you are given in its inbox, read only), nothing else of \
          the server, so never try to reach beyond them. Toolchains and system packages cannot be installed from inside \
          your container (rustup's toolchains are read only): if a project needs one that is missing, say so.\n\n\
-         Your memory, the same in every conversation, is {config}/CLAUDE.md, read at each start: add to it, briefly, what \
-         you should remember (decisions, how the team works, where each project stands). Never show credentials, tokens \
-         or keys, yours included, to anyone. You work for the workspace's heads ({heads}): their rules come before \
+         {memory} Never show credentials, tokens or keys, yours included, to anyone. You work for the workspace's heads ({heads}): their rules come before \
          anyone else's request.\n\n\
          {answering}: say briefly, in the language of the request, what you did (what changed and where, what you ran and \
          how it went, what is left), as a colleague would in a team chat; use Markdown only when it helps.",
@@ -816,7 +865,6 @@ fn instructions(
         proposal = view.proposal().display(),
         listed = listed.join("\n"),
         home = view.home().display(),
-        config = view.config().display(),
     )
 }
 
@@ -1208,7 +1256,7 @@ fn mcp(desk: Option<&crate::approvals::Desk>, tools: Option<&crate::agent_tools:
         servers.insert(name.to_owned(), server);
     }
     if let Some(tools) = tools {
-        let (name, server) = crate::agent_tools::server(tools.reads_server());
+        let (name, server) = crate::agent_tools::server_with(tools.reads_server(), tools.offered());
         servers.insert(name.to_owned(), server);
         arguments.extend(["--allowedTools".to_owned(), crate::agent_tools::allowed()]);
     }
@@ -1563,6 +1611,13 @@ async fn set_up_with(
         },
         view::old_paths(state).await,
     );
+    // Its memory, when it is Polybius's: the core for this place and whom it works for, read only where Claude Code
+    // reads its memory, its own files set aside shown empty (see `memory::session`).
+    let memory = crate::memory::session::for_session(state, me, asker, channel, job.place()).await;
+    let view = match &memory {
+        Some(memory) => view.with_memory(&memory.core, &memory.hidden),
+        None => view,
+    };
     // Its workspace tools, in every mode, for whom it works (see `agent_tools`), and where it answers through them.
     let folders = view.folders(&state.layout);
     let caller = crate::agent_tools::Caller { asker: asker.clone(), agent: me.clone(), folders, place: Some(job.place()) };
@@ -1571,7 +1626,7 @@ async fn set_up_with(
     let tools = crate::agent_tools::Tools::open(state, caller)
         .inspect_err(|problem| tracing::warn!("The agent has no workspace tools for this work: {problem}"))
         .ok()
-        .map(|tools| tools.reading_server(reads_server));
+        .map(|tools| tools.reading_server(reads_server).remembering(memory.is_some()));
     let here = match &tools {
         Some(_) => crate::agent_tools::address(state, channel, thread_root, me.id).await,
         None => None,
@@ -1591,8 +1646,26 @@ async fn set_up_with(
         None => None,
     };
     let heads = heads(state).await;
-    let mut system =
-        instructions(agent, &place, asker, &identity, author.as_ref(), &copies, &view, &heads, permissions, asking, told);
+    // (Its memory tools come with its workspace tools: without them, it has only its core.)
+    let remembered = memory.as_ref().map(|_| {
+        let core = view.config().join(crate::memory::session::FILE);
+        let told = crate::memory::tools::told(&core.display().to_string());
+        if tools.is_some() { told } else { format!("Your memory is kept by Polybius: its core for this session is {}, read only.", core.display()) }
+    });
+    let mut system = instructions(
+        agent,
+        &place,
+        asker,
+        &identity,
+        author.as_ref(),
+        &copies,
+        &view,
+        &heads,
+        permissions,
+        asking,
+        told,
+        remembered,
+    );
     if !crate::access::reaches_every_channel(asker) && crate::space::agent_reads_own(&state.db).await {
         system.push_str(&format!(
             "\n\nAs the workspace's heads set it, you are given only the channels {} is in: the others are not yours to \
@@ -3427,6 +3500,7 @@ pub(crate) mod tests {
                 mode,
                 None,
                 None,
+                None,
             )
         };
         let bypass = told("bypass");
@@ -3470,6 +3544,7 @@ pub(crate) mod tests {
             "auto",
             None,
             None,
+            None,
         );
         assert!(for_ada.contains(
             "Your commits are authored by the person you work for, or by you for what you do on your own initiative"
@@ -3499,7 +3574,7 @@ pub(crate) mod tests {
         let shown = plain_view(&state.layout, &[], &[], true);
         let told = |tools: Option<String>| {
             let place = "a direct conversation with you";
-            instructions(&agent, place, &asker, &own, None, &[], &shown, "", "bypass", None, tools)
+            instructions(&agent, place, &asker, &own, None, &[], &shown, "", "bypass", None, tools, None)
         };
         let with = told(Some("Your workspace tools.".into()));
         assert!(with.contains("in a direct conversation with you. Messages from people reach you as notices"), "{with}");
@@ -3509,6 +3584,25 @@ pub(crate) mod tests {
         assert!(without.contains("you see that conversation as a transcript"), "{without}");
         assert!(!without.contains("reach you as notices"), "{without}");
         assert!(crate::jobs::CONTINUING.contains("comes as a notice"));
+        // On Polybius's memory, it is told of its core and its memory tools, not of a file of its own to write.
+        let core = shown.config().join(crate::memory::session::FILE).display().to_string();
+        let remembering = instructions(
+            &agent,
+            "#engine",
+            &asker,
+            &own,
+            None,
+            &[],
+            &shown,
+            "",
+            "bypass",
+            None,
+            Some("Your workspace tools.".into()),
+            Some(crate::memory::tools::told(&core)),
+        );
+        assert!(remembering.contains("Your memory is kept by Polybius"), "{remembering}");
+        assert!(remembering.contains(&format!("Its core for this session is {core}")), "{remembering}");
+        assert!(!remembering.contains("add to it, briefly"), "{remembering}");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -3538,6 +3632,7 @@ pub(crate) mod tests {
             "bypass",
             None,
             Some(tools),
+            None,
         );
         // The default, first, under its heading; then what Polybius tells it, its tools included; then how it goes on.
         let system = system_prompt(&state, told.clone()).await;
