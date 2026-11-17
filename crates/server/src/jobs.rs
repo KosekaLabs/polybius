@@ -22,8 +22,8 @@ use axum::{
 };
 use polybius_protocol::{AgentJob, AgentWork, Channel, Event, Id, StopAgent, StoppedWork};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
-    sync::watch,
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    sync::{mpsc, watch},
 };
 
 use crate::{
@@ -417,6 +417,9 @@ pub fn under_way_in(channel_id: Id) -> bool {
     running().iter().any(|r| r.job.channel_id == channel_id)
 }
 
+/// How long a harness told to cancel its turn (see `harness::Protocol::cancel`) has to end before it is killed.
+const CANCEL_GRACE: Duration = Duration::from_secs(3);
+
 /// How a harness's run ended.
 pub enum Ended {
     /// It finished on its own (well or not).
@@ -475,14 +478,21 @@ impl Run {
     }
 }
 
-/// Follows a run of the harness `harness`, its output read through `protocol` (see `harness`): reads its events as they
-/// come, tells `job`'s members each step it takes, and keeps its result. It is killed if someone stops `job`, or after
+/// Follows a run of the harness `harness`, its input written and its output read through `protocol` (see `harness`):
+/// writes what it is asked (`input`, after what its protocol writes first), reads its events as they come, tells
+/// `job`'s members each step it takes, and keeps its result. A harness that speaks over its input too (`duplex`) keeps
+/// it open until its turn ends, for what its protocol writes back (the handshake's steps, the answers to its requests,
+/// decided through `answers`: refused without them); any other has its input closed once what it is asked is written.
+/// It is killed if someone stops `job` (a duplex harness is first told to cancel its turn, and given a moment), or after
 /// `timeout` (if any). `layout` says where the agent's container showed the workspace before its view (see
 /// `work::view`): the paths shown leave out its working folder, and that.
+#[allow(clippy::too_many_arguments)]
 pub async fn follow(
     mut child: tokio::process::Child,
     harness: crate::harness::Kind,
     mut protocol: Box<dyn Protocol>,
+    input: &str,
+    answers: Option<crate::harness::Answers>,
     job: &Job,
     layout: &Layout,
     timeout: Option<Duration>,
@@ -504,22 +514,34 @@ pub async fn follow(
             String::from_utf8_lossy(&kept).into_owned()
         })
     });
+    // Its input is written in order by a task of its own, and closed when `write` goes.
+    let (write, mut to_write) = mpsc::unbounded_channel::<Vec<u8>>();
+    if let Some(mut stdin) = child.stdin.take() {
+        tokio::spawn(async move {
+            while let Some(bytes) = to_write.recv().await {
+                if stdin.write_all(&bytes).await.is_err() || stdin.flush().await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    let mut first = protocol.opening();
+    first.extend(protocol.input(input));
+    let _ = write.send(first);
+    let duplex = protocol.duplex();
+    let mut write = duplex.then_some(write);
     let mut result = None;
     let mut began = false;
+    // The decisions on its requests, as they come.
+    let (decided, mut decisions) = mpsc::unbounded_channel::<(String, bool)>();
     let stdout = child.stdout.take();
     let reading = async {
         let Some(stdout) = stdout else { return };
         let mut lines = BufReader::new(stdout);
         let mut line = Vec::new();
+        let mut said = protocol.noted();
         loop {
-            line.clear();
-            match lines.read_until(b'\n', &mut line).await {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-            // (A line that is not text is no event, a warning's say.)
-            let Ok(line) = std::str::from_utf8(&line) else { continue };
-            for event in protocol.read(line) {
+            for event in said.drain(..) {
                 crate::subagents::took(job.place(), &event);
                 match event {
                     HarnessEvent::Began => began = true,
@@ -539,6 +561,17 @@ pub async fn follow(
                         }
                     }
                     HarnessEvent::Window { tokens } => crate::rollover::reported(job.place(), tokens),
+                    // Its own request: decided meanwhile (refused when nobody decides), and answered.
+                    HarnessEvent::Ask(ask) => {
+                        let (answers, decided) = (answers.clone(), decided.clone());
+                        tokio::spawn(async move {
+                            let allowed = match &answers {
+                                Some(answers) => answers.decide(&ask).await,
+                                None => false,
+                            };
+                            let _ = decided.send((ask.id, allowed));
+                        });
+                    }
                     // The result is the last event: what comes after it (a command it left running that holds the
                     // output open, say) is not waited for.
                     HarnessEvent::Result { text, is_error } => {
@@ -548,6 +581,32 @@ pub async fn follow(
                     // (The rest says nothing more to a run once.)
                     _ => {}
                 }
+            }
+            if protocol.ended() {
+                return;
+            }
+            line.clear();
+            tokio::select! {
+                read = lines.read_until(b'\n', &mut line) => {
+                    match read {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {}
+                    }
+                    // (A line that is not text is no event, a warning's say.)
+                    let Ok(text) = std::str::from_utf8(&line) else { continue };
+                    said = protocol.read(text);
+                }
+                Some((ask, allowed)) = decisions.recv() => {
+                    let answer = protocol.answer(&ask, allowed);
+                    if let Some(write) = &write {
+                        let _ = write.send(answer);
+                    }
+                    said = protocol.noted();
+                }
+            }
+            let outgoing = protocol.outgoing();
+            if let Some(write) = write.as_ref().filter(|_| !outgoing.is_empty()) {
+                let _ = write.send(outgoing);
             }
         }
     };
@@ -563,6 +622,15 @@ pub async fn follow(
     };
     // (Its subagents end with it.)
     crate::subagents::ended(job.place());
+    // Stopped, a harness that can cancel its turn is told so first, its input closed after, and given a moment to end
+    // cleanly (its session kept whole for the next piece of work).
+    let cancel = if matches!(ended, Ended::Stopped(_)) { protocol.cancel() } else { Vec::new() };
+    let cancelled = !cancel.is_empty() && write.as_ref().is_some_and(|sender| sender.send(cancel).is_ok());
+    // Its input closes: a duplex harness ends with it.
+    write.take();
+    if cancelled {
+        let _ = tokio::time::timeout(CANCEL_GRACE, child.wait()).await;
+    }
     if !matches!(ended, Ended::Exited) {
         let _ = child.start_kill();
     }

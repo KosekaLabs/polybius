@@ -186,6 +186,28 @@ pub struct Desk {
     program: PathBuf,
     listening: tokio::task::JoinHandle<()>,
     asked: Arc<Mutex<Vec<Id>>>,
+    asking: Asking,
+}
+
+/// How a piece of work asks the conversation directly, beside its socket: for a harness that asks over its own
+/// protocol (ACP's permission requests, see `harness::acp`), whose requests reach the server without the relay. The
+/// same cards, limits and expiry as the relay's.
+#[derive(Clone)]
+pub struct Asking {
+    state: AppState,
+    place: Place,
+    asked: Arc<Mutex<Vec<Id>>>,
+}
+
+impl Asking {
+    /// Asks the conversation about one action (`tool` and its `input`, in Claude Code's terms, see `describe`) and waits
+    /// for the answer: allowed, or why not.
+    pub async fn ask(&self, tool: &str, input: &Value) -> Result<(), String> {
+        match ask(&self.state, &self.place, &self.asked, tool, input).await {
+            Decision::Allow => Ok(()),
+            Decision::Deny(why) => Err(why),
+        }
+    }
 }
 
 /// This program, for the container to run as an MCP server, if it is still where it started from. (Replaced since, by
@@ -232,6 +254,7 @@ impl Desk {
         let program = own_program()?;
         let (listener, socket) = listen(state, "work")?;
         let asked = Arc::new(Mutex::new(Vec::new()));
+        let asking = Asking { state: state.clone(), place: place.clone(), asked: asked.clone() };
         let listening = tokio::spawn({
             let (state, asked) = (state.clone(), asked.clone());
             async move {
@@ -248,7 +271,12 @@ impl Desk {
                 }
             }
         });
-        Ok(Desk { socket, program, listening, asked })
+        Ok(Desk { socket, program, listening, asked, asking })
+    }
+
+    /// How the piece of work asks directly, beside the socket (see `Asking`).
+    pub fn asking(&self) -> Asking {
+        self.asking.clone()
     }
 
     /// This program, which the container runs as the relay.

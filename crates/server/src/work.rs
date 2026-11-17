@@ -1948,17 +1948,18 @@ pub async fn work(
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         job.step("Starting");
         let name = harness.kind().name();
-        let mut child = command.spawn().map_err(|e| format!("{name} could not be started: {e}"))?;
-        // What it is asked goes in as the harness reads it (for a run once, as it is).
-        let mut protocol = harness.protocol(false);
-        if let Some(mut stdin) = child.stdin.take() {
-            let bytes = protocol.input(&prompt);
-            tokio::spawn(async move {
-                let _ = stdin.write_all(&bytes).await;
-            });
-        }
+        let child = command.spawn().map_err(|e| format!("{name} could not be started: {e}"))?;
+        // What it is asked goes in as the harness reads it (for a run once, as it is); what the harness asks itself is
+        // decided as the relay's requests are.
+        let protocol = harness.protocol(false);
+        let answers = crate::harness::Answers {
+            state: state.clone(),
+            agent: me.id,
+            place: job.place(),
+            desk: desk.map(crate::approvals::Desk::asking),
+        };
         let followed = tokio::select! {
-            run = crate::jobs::follow(child, harness.kind(), protocol, job, &state.layout, limit) => Some(run),
+            run = crate::jobs::follow(child, harness.kind(), protocol, &prompt, Some(answers), job, &state.layout, limit) => Some(run),
             // A restart's time is up: Claude Code is stopped (its container with it), and what it did comes in.
             () = cut_short() => None,
         };

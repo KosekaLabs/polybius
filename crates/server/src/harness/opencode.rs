@@ -42,13 +42,19 @@
 //! Polybius holds it until the turn ends, as `notices` does); the schema of `run --format json`; whether the
 //! project-config switch also skips a project's `opencode.json`; where `opencode auth` stores keys.
 
-use super::{Harness, HarnessEvent, Kind, Launch, Protocol, SessionSpec};
+use super::{
+    Harness, Kind, Launch, Protocol, SessionSpec, ToolKind,
+    acp::{self, ToolCall},
+};
 
 /// Whether OpenCode's driver is built: not yet.
 pub const READY: bool = false;
 
 /// What an agent set to OpenCode is told it cannot do yet.
 pub const NOT_YET: &str = "OpenCode is not available yet: its driver is still to be built";
+
+/// The name OpenCode gives the workspace tools' MCP server (its tools are `polybius-workspace_<tool>`).
+const TOOLS_PREFIX: &str = "polybius-workspace_";
 
 /// OpenCode, as Polybius will run it.
 pub struct OpenCode;
@@ -62,34 +68,100 @@ impl Harness for OpenCode {
         Err(NOT_YET.to_owned())
     }
 
-    fn protocol(&self, _resident: bool) -> Box<dyn Protocol> {
-        Box::new(NotYet)
+    fn protocol(&self, resident: bool) -> Box<dyn Protocol> {
+        Box::new(acp::Client::new(acp::Config {
+            cwd: crate::work::view::WORKSPACE.to_owned(),
+            load: None,
+            mcp_servers: Vec::new(),
+            mode: None,
+            resident,
+            namer: tool,
+            own,
+            on_session: None,
+        }))
     }
 }
 
-/// OpenCode's protocol, until it is built: it never runs (its launch fails first), so it writes and reads nothing.
-struct NotYet;
+/// Whether a tool call is OpenCode's own: its subagents' come with their child session's id before their own
+/// (`<child>:<call>`, from its ACP page).
+pub fn own(call: &ToolCall) -> bool {
+    call.id.as_deref().is_none_or(|id| !id.contains(':'))
+}
 
-impl Protocol for NotYet {
-    fn input(&mut self, _text: &str) -> Vec<u8> {
-        Vec::new()
-    }
-
-    fn read(&mut self, _line: &str) -> Vec<HarnessEvent> {
-        Vec::new()
+/// What a tool call of OpenCode's is, in Polybius's words. OpenCode reports a call under its tool's own name first
+/// (`bash`, `read`, `edit`…: assumed from its ACP agent; its title may change to a description as the call goes on),
+/// with the tool's input as `rawInput`; the workspace tools as `polybius-workspace_<tool>`. Any other falls back on the
+/// protocol's kinds.
+pub fn tool(call: &ToolCall) -> ToolKind {
+    let text = |keys: &[&str]| call.input_text(keys).unwrap_or_default();
+    match call.title.trim() {
+        "shell" | "bash" => ToolKind::Shell { command: text(&["command"]) },
+        "read" => ToolKind::Read { path: call.path() },
+        "write" => ToolKind::Write { path: call.path() },
+        "edit" | "multiedit" | "patch" | "apply_patch" => ToolKind::Edit { path: call.path() },
+        "grep" => ToolKind::Search { pattern: text(&["pattern"]) },
+        "glob" | "list" => ToolKind::Find { pattern: text(&["pattern", "path"]) },
+        "webfetch" => ToolKind::Fetch { url: text(&["url"]) },
+        "websearch" | "codesearch" => ToolKind::WebSearch { query: text(&["query"]) },
+        "subagent" | "task" => ToolKind::Subagent { description: text(&["description", "prompt"]) },
+        "todowrite" => ToolKind::Plan {
+            doing: call.input["todos"]
+                .as_array()
+                .and_then(|todos| todos.iter().find(|t| t["status"] == "in_progress"))
+                .and_then(|todo| todo["content"].as_str())
+                .map(str::to_owned),
+        },
+        "skill" => ToolKind::Skill { name: text(&["name"]) },
+        name => match name.strip_prefix(TOOLS_PREFIX) {
+            Some(tool) => ToolKind::Mcp { server: crate::agent_tools::SERVER.to_owned(), tool: tool.to_owned() },
+            None => acp::kind_of(call),
+        },
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+    use crate::harness::HarnessEvent;
 
     #[test]
-    fn opencode_is_not_available_yet() {
+    fn opencode_speaks_acp() {
         assert_eq!(OpenCode.kind(), Kind::OpenCode);
         assert!(!READY && !Kind::OpenCode.ready());
         let mut protocol = OpenCode.protocol(true);
+        assert!(protocol.duplex());
+        let opening = crate::harness::acp::tests::written(&protocol.opening());
+        assert_eq!(opening[0]["method"], "initialize");
+        // A message waits for the session.
         assert!(protocol.input("hello").is_empty());
-        assert_eq!(protocol.read(r#"{"jsonrpc":"2.0","method":"session/update"}"#), Vec::<HarnessEvent>::new());
+        assert_eq!(protocol.read(r#"{"jsonrpc":"2.0","method":"session/update"}"#), vec![HarnessEvent::Other]);
+    }
+
+    #[test]
+    fn its_tools_in_polybius_words() {
+        let call = |title: &str, input: serde_json::Value| ToolCall { title: title.into(), input, ..ToolCall::default() };
+        assert_eq!(tool(&call("bash", json!({ "command": "ls" }))), ToolKind::Shell { command: "ls".into() });
+        assert_eq!(
+            tool(&call("edit", json!({ "filePath": "/workspace/a.rs" }))),
+            ToolKind::Edit { path: "/workspace/a.rs".into() }
+        );
+        assert_eq!(tool(&call("write", json!({ "filePath": "b" }))), ToolKind::Write { path: "b".into() });
+        assert_eq!(
+            tool(&call("task", json!({ "description": "Review" }))),
+            ToolKind::Subagent { description: "Review".into() }
+        );
+        let todos =
+            json!({ "todos": [{ "content": "a", "status": "completed" }, { "content": "b", "status": "in_progress" }] });
+        assert_eq!(tool(&call("todowrite", todos)), ToolKind::Plan { doing: Some("b".into()) });
+        assert_eq!(
+            tool(&call("polybius-workspace_post", json!({}))),
+            ToolKind::Mcp { server: "polybius-workspace".into(), tool: "post".into() }
+        );
+        // Unknown by name: by the protocol's kind.
+        let other =
+            ToolCall { title: "Fetching".into(), kind: "fetch".into(), input: json!({ "url": "u" }), ..ToolCall::default() };
+        assert_eq!(tool(&other), ToolKind::Fetch { url: "u".into() });
     }
 }
