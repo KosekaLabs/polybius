@@ -1,0 +1,1115 @@
+//! One's notes to self (one's direct conversation with oneself) shown as notes rather than as a chat: a grid of note
+//! cards, the latest changed first, each with its title, the start of its text fading under a blur, and the day it was
+//! written or last changed, with a menu (copy, delete); a pill at the bottom writes a new one. A card opens its note
+//! in the same pane: its title and its text, each written in place, and voice recordings added to it.
+//!
+//! A note is a message of that conversation, so its edits, its read marks and the rest work as for any message: its
+//! title is its first line when that line is a level-one Markdown heading (`# Groceries`), the rest is its text (a note
+//! without such a line has no title). It saves itself through the messages' own API, a short pause after the last key,
+//! when the page is hidden and when the note is left, and never more often; what is typed is kept on this device until
+//! the server has it (a reload sends it then). A note left with nothing in it is deleted. Replies (threads) are not
+//! shown here. Other conversations do not change.
+
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
+use gloo_timers::callback::Timeout;
+use polybius_protocol::{
+    AttachmentKind, EditMessage, Id, Message, NewMessage, Thread, Timestamp,
+    marks::{self, Part},
+};
+use serde::{Deserialize, Serialize};
+use sycamore::prelude::*;
+use wasm_bindgen::{JsCast, closure::Closure};
+use wasm_bindgen_futures::spawn_local;
+
+use crate::{
+    api,
+    attachments::Recorder,
+    i18n::{tr, trf},
+    menu::Choice,
+    store::{DraftKey, Store},
+    time,
+    ui::icon,
+};
+
+/// How long typing pauses before a note saves itself, in milliseconds.
+const PAUSE_MS: u32 = 2_000;
+/// How many characters of a note its card holds (more than a tile shows: the rest is cut by its blur).
+const CARD_CHARS: usize = 600;
+/// How near the grid's end (in pixels) older notes start loading.
+const NEAR_END_PX: i32 = 600;
+
+/// What the pane shows over the grid: a note open, or a new one (each new one its own, by number).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Opened {
+    Note(Id),
+    New(u32),
+}
+
+/// A note's title and text, read from its message's text: the title is its first line when that line is a level-one
+/// heading (`# Title`, none if the heading is empty), the text what follows (its blank lines after the title left
+/// out). Without such a line, the whole is its text.
+pub fn parse_note(body: &str) -> (Option<String>, String) {
+    let (first, rest) = body.split_once('\n').unwrap_or((body, ""));
+    let first = first.trim_end_matches('\r');
+    // (A heading may stand up to three spaces in.)
+    let indent = first.len() - first.trim_start_matches(' ').len();
+    let heading = &first[indent..];
+    let is_title = indent <= 3 && (heading == "#" || heading.starts_with("# ") || heading.starts_with("#\t"));
+    if !is_title {
+        return (None, body.to_owned());
+    }
+    let title = heading[1..].trim();
+    // A closing sequence of #s, after a space, is no part of the title.
+    let title = match title.trim_end_matches('#') {
+        cut if cut.len() < title.len() && (cut.is_empty() || cut.ends_with([' ', '\t'])) => cut.trim_end(),
+        _ => title,
+    };
+    let text = rest.trim_start_matches(['\n', '\r']).to_owned();
+    ((!title.is_empty()).then(|| title.to_owned()), text)
+}
+
+/// The message's text a note's title and text make: the title as a level-one heading on the first line, a blank line,
+/// then the text; the text alone without a title, the heading alone without a text.
+pub fn compose_note(title: &str, text: &str) -> String {
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = text.trim_end();
+    let text = text.trim_start_matches(['\n', '\r']);
+    match (title.is_empty(), text.trim().is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => text.to_owned(),
+        (false, true) => format!("# {title}"),
+        (false, false) => format!("# {title}\n\n{text}"),
+    }
+}
+
+/// A note's text as its editor and its card show it: without the marks of the files placed in it (they show after
+/// it).
+pub fn without_marks(text: &str) -> String {
+    marks::parts(text)
+        .into_iter()
+        .filter_map(|part| match part {
+            Part::Text(words) => Some(words),
+            Part::File(_) => None,
+        })
+        .collect()
+}
+
+/// When a note last changed: its last edit, else when it was written.
+fn changed_at(message: &Message) -> Timestamp {
+    message.edited_at.unwrap_or(message.created_at)
+}
+
+/// Whether a message of one's notes to self is a note: one's own words (not a record or a notice, which do not belong
+/// there and cannot be edited).
+fn is_note(message: &Message, me: Id) -> bool {
+    message.author_id == me
+        && message.thread_root.is_none()
+        && message.push.is_none()
+        && message.pull.is_none()
+        && message.permission.is_none()
+        && message.notice.is_none()
+        && !message.by_polybius
+}
+
+/// The notes among the messages loaded, the latest changed first.
+pub fn note_order(messages: &[Message], me: Id) -> Vec<Id> {
+    let mut notes: Vec<(Timestamp, Id)> = messages.iter().filter(|m| is_note(m, me)).map(|m| (changed_at(m), m.id)).collect();
+    notes.sort_unstable_by(|a, b| b.cmp(a));
+    notes.into_iter().map(|(_, id)| id).collect()
+}
+
+/// What a note's card shows: its title, the start of its text, when it last changed, and its voice recordings and
+/// other files.
+#[derive(Clone, Debug, PartialEq)]
+struct Preview {
+    title: Option<String>,
+    text: String,
+    at: Timestamp,
+    /// Each voice recording's length.
+    voices: Vec<Option<i64>>,
+    files: Vec<String>,
+}
+
+impl Preview {
+    fn of(message: &Message) -> Self {
+        let (title, text) = parse_note(&message.body);
+        let mut text: String = without_marks(&text).trim().chars().take(CARD_CHARS).collect();
+        // A note that is only its voice shows what it says, once it is written out.
+        if text.is_empty()
+            && let Some(said) =
+                message.attachments.iter().find_map(|a| a.transcript.as_deref().filter(|t| !t.trim().is_empty()))
+        {
+            text = said.trim().chars().take(CARD_CHARS).collect();
+        }
+        let voices = message.attachments.iter().filter(|a| a.kind == AttachmentKind::Voice).map(|a| a.duration_ms).collect();
+        let files = message.attachments.iter().filter(|a| a.kind != AttachmentKind::Voice).map(|a| a.name.clone()).collect();
+        Self { title, text, at: changed_at(message), voices, files }
+    }
+
+    /// What names the card for a screen reader: its title, else the start of its text.
+    fn name(&self) -> String {
+        match &self.title {
+            Some(title) => title.clone(),
+            None if !self.text.is_empty() => self.text.chars().take(80).collect(),
+            None if !self.voices.is_empty() => tr("Voice note").to_owned(),
+            None => tr("Note").to_owned(),
+        }
+    }
+}
+
+/// A length of time as a voice player shows it: `0:42`, `12:05`.
+fn length_text(ms: i64) -> String {
+    let seconds = ms.max(0) / 1_000;
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+/// One's notes to self, in the conversation's pane in place of its messages.
+pub fn notes(store: Store, channel_id: Id) -> View {
+    let open = create_signal(None::<Opened>);
+    let next_new = create_signal(0u32);
+    // What was being written when the page last went (a note not yet saved), and what the message box held here
+    // before notes were shown so (a voice recording left behind by a reload lands there too), become notes.
+    send_backup(store, channel_id);
+    adopt_draft(store, channel_id);
+    let new_note = move || {
+        let n = next_new.get_untracked().wrapping_add(1);
+        next_new.set(n);
+        crate::ui::cross_fade(move || open.set(Some(Opened::New(n))));
+    };
+    let grid_shown = move || open.with(Option::is_none);
+    let grid_view = grid(store, open, new_note);
+    let opened_view = move || match open.get() {
+        Some(opened) => untrack(|| editor(store, channel_id, opened, open)),
+        None => view! {},
+    };
+    view! {
+        div(class=move || crate::ui::layer_class(grid_shown()), "inert"=move || crate::ui::inert(!grid_shown())) {
+            (grid_view)
+        }
+        (opened_view)
+    }
+}
+
+/// The grid of note cards, the latest changed first, and the pill that writes a new one.
+fn grid(store: Store, open: Signal<Option<Opened>>, new_note: impl Fn() + Copy + 'static) -> View {
+    let order = create_selector(move || {
+        let me = store.me_id();
+        store.messages.with(|all| note_order(all, me))
+    });
+    // The note whose menu is open, with its button; and the one just copied (its button shows a check a moment).
+    let menu = create_signal(None::<(Id, web_sys::Element)>);
+    let copied = create_signal(None::<Id>);
+    let scroller = create_node_ref();
+    // Older notes load as the grid nears its end, and at once while it does not fill the pane.
+    let more = move || {
+        let Some(element) = scroller.try_get().and_then(|n| n.dyn_into::<web_sys::Element>().ok()) else { return };
+        let left = element.scroll_height() - element.scroll_top() - element.client_height();
+        if left < NEAR_END_PX && store.more_before.get_untracked() {
+            store.load_older();
+        }
+    };
+    create_effect(move || {
+        order.track();
+        store.more_before.track();
+        // (Once the new cards are laid out.)
+        Timeout::new(50, move || {
+            if order.is_alive() {
+                more();
+            }
+        })
+        .forget();
+    });
+    let list = view! {
+        Keyed(list=order, view=move |id| card(store, id, open, menu, copied), key=|id| *id)
+    };
+    let actions = move || match menu.get_clone() {
+        Some((id, anchor)) => untrack(|| note_menu(store, id, anchor, menu, copied)),
+        None => view! {},
+    };
+    view! {
+        div(
+            r#ref=scroller,
+            class="absolute inset-0 overflow-y-auto overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
+            style="padding-top: calc(var(--header-height, 64px) + var(--space)); padding-bottom: calc(var(--composer-height, 90px) + var(--space));",
+            on:scroll=move |_| more(),
+        ) {
+            div(class="mx-auto w-full max-w-[60rem]") {
+                (if order.with(Vec::is_empty) {
+                    view! {
+                        div(class="grid min-h-[40vh] place-items-center text-center") {
+                            div(class="space-y-1/3") {
+                                p(class="text-base font-semibold tracking-tight") { (tr("No notes yet")) }
+                                p(class="text-sm text-muted") { (tr("Notes to yourself: only you see them.")) }
+                            }
+                        }
+                    }
+                } else {
+                    view! {}
+                })
+                div(class="notes-grid", role="list", aria-label=tr("Notes")) { (list) }
+                (if store.more_before.get() {
+                    view! {
+                        div(class="flex justify-center py-1") {
+                            button(r#type="button", class="btn btn-glass btn-small", on:click=move |_| store.load_older()) {
+                                (tr("Show older notes"))
+                            }
+                        }
+                    }
+                } else {
+                    view! {}
+                })
+            }
+        }
+        div(class="menu-blur lower", data-blur="to bottom", aria-hidden="true")
+        div(class="notes-foot", data-size-var="--composer-height") {
+            button(r#type="button", class="btn notes-new", on:click=move |_| new_note()) {
+                (icon("bold/add-circle", "h-5 w-5"))
+                (tr("New note"))
+            }
+        }
+        (actions)
+    }
+}
+
+/// A note's card: its title, the start of its text fading under a blur that grows downwards, its voice recordings and
+/// files, then the day it was written (or last changed) and its menu. A tap opens it.
+fn card(
+    store: Store,
+    id: Id,
+    open: Signal<Option<Opened>>,
+    menu: Signal<Option<(Id, web_sys::Element)>>,
+    copied: Signal<Option<Id>>,
+) -> View {
+    let preview = create_selector(move || store.messages.with(|all| all.iter().find(|m| m.id == id).map(Preview::of)));
+    let open_it = move |_| crate::ui::cross_fade(move || open.set(Some(Opened::Note(id))));
+    let open_menu = move |e: web_sys::MouseEvent| {
+        if let Some(button) = e.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) {
+            menu.set(Some((id, button)));
+        }
+    };
+    let face = move || {
+        let Some(shown) = preview.get_clone() else { return view! {} };
+        let label = trf("{name}, {day}", &[("name", &shown.name()), ("day", &time::short_day(shown.at))]);
+        let day = time::short_day(shown.at);
+        let title = match shown.title.clone() {
+            Some(title) => view! { h3(class="note-title") { (title) } },
+            None => view! {},
+        };
+        let words = if shown.text.is_empty() {
+            view! {}
+        } else {
+            let text = shown.text.clone();
+            view! { p(class="note-words") { (text) } }
+        };
+        let voices = shown
+            .voices
+            .iter()
+            .map(|ms| {
+                let said = match ms {
+                    Some(ms) => format!("{} · {}", tr("Voice note"), length_text(*ms)),
+                    None => tr("Voice note").to_owned(),
+                };
+                view! { p(class="note-extra") { (icon("microphone", "h-3.5 w-3.5 flex-none")) span(class="truncate") { (said) } } }
+            })
+            .collect::<Vec<_>>();
+        let files = shown
+            .files
+            .iter()
+            .map(|name| {
+                let name = name.clone();
+                view! { p(class="note-extra") { (icon("paperclip", "h-3.5 w-3.5 flex-none")) span(class="truncate") { (name) } } }
+            })
+            .collect::<Vec<_>>();
+        view! {
+            // The whole card opens the note; its menu's button sits over it.
+            button(r#type="button", class="note-open", aria-label=label, on:click=open_it)
+            div(class="note-face", aria-hidden="true") {
+                (title)
+                div(class="note-body") {
+                    div(class="note-fade") { (voices) (files) (words) }
+                    div(class="note-fog") { span {} span {} span {} }
+                }
+                div(class="note-foot") {
+                    span(class="note-date") { (day) }
+                }
+            }
+            button(
+                r#type="button",
+                class="btn btn-icon btn-small note-more",
+                aria-label=move || if copied.get() == Some(id) { tr("Copied") } else { tr("The note's actions") },
+                title=tr("The note's actions"),
+                aria-haspopup="menu",
+                aria-expanded=move || menu.with(|m| m.as_ref().is_some_and(|(open, _)| *open == id)).to_string(),
+                on:click=open_menu,
+            ) {
+                (if copied.get() == Some(id) { icon("check-circle", "h-5 w-5") } else { icon("bold/menu-dots", "h-5 w-5") })
+            }
+        }
+    };
+    view! { div(class="note-card", role="listitem") { (face) } }
+}
+
+/// What a note's menu does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Copy,
+    Delete,
+}
+
+/// A note's menu, from its card's button: copy it (its text as written, each file by its name), or delete it (once
+/// the person says so).
+fn note_menu(
+    store: Store,
+    id: Id,
+    anchor: web_sys::Element,
+    menu: Signal<Option<(Id, web_sys::Element)>>,
+    copied: Signal<Option<Id>>,
+) -> View {
+    let choices = vec![
+        Choice::new(Action::Copy, tr("Copy")).with_icon("copy"),
+        Choice::new(Action::Delete, tr("Delete")).with_icon("trash-bin-minimalistic"),
+    ];
+    let pick = move |action| match action {
+        Action::Copy => {
+            let text = store.messages.with_untracked(|all| {
+                all.iter().find(|m| m.id == id).map(|m| {
+                    marks::replace(&m.body, |file| m.attachments.iter().find(|a| a.id == file).map(|a| a.name.clone()))
+                })
+            });
+            let Some(text) = text else { return };
+            crate::code::copy_then(text, move |done| {
+                if !done {
+                    store.notice.set(Some(tr("This browser would not copy it: select it and copy it instead.").into()));
+                    return;
+                }
+                if !copied.is_alive() {
+                    return;
+                }
+                copied.set(Some(id));
+                Timeout::new(1_500, move || {
+                    if copied.is_alive() && copied.get_untracked() == Some(id) {
+                        copied.set(None);
+                    }
+                })
+                .forget();
+            });
+        }
+        Action::Delete => {
+            let confirmed =
+                web_sys::window().and_then(|w| w.confirm_with_message(tr("Delete this note?")).ok()).unwrap_or(false);
+            if confirmed {
+                spawn_local(async move {
+                    match api::delete::<()>(&format!("/api/messages/{id}")).await {
+                        Ok(()) => store.messages.update(|all| all.retain(|m| m.id != id)),
+                        Err(e) => store.fail(e),
+                    }
+                });
+            }
+        }
+    };
+    crate::menu::anchored(anchor, tr("The note's actions"), choices, 0, pick, move || menu.set(None))
+}
+
+// ====================================================================================================================
+// A note open.
+// ====================================================================================================================
+
+/// A note being written: what it holds now and what the server has, and its saving, one save at a time. It lives
+/// apart from its view (in plain cells, not signals), so a save under way or a voice recording ending after the note
+/// was left still lands.
+struct Doc {
+    store: Store,
+    channel_id: Id,
+    /// Its message, once there is one.
+    id: Cell<Option<Id>>,
+    title: RefCell<String>,
+    text: RefCell<String>,
+    /// The title and the text the server has (as the note opened, at first: an untouched note is never saved, so it
+    /// keeps its text as it was, its files' places included).
+    saved: RefCell<(String, String)>,
+    /// Files uploaded for the note and not yet in it.
+    files: RefCell<Vec<Id>>,
+    /// Whether the note carries files.
+    carries_files: Cell<bool>,
+    /// When the note last changed on the server, as known here.
+    base: Cell<Option<Timestamp>>,
+    saving: Cell<bool>,
+    again: Cell<bool>,
+    /// The note was left: once saved, it is deleted if nothing is left in it.
+    left: Cell<bool>,
+    /// What its view shows while it saves, and the note's message once there is one (while the view is there).
+    shown_saving: Signal<bool>,
+    shown_id: Signal<Option<Id>>,
+}
+
+/// What is kept on this device of the note being written, until the server has it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Backup {
+    id: Option<Id>,
+    title: String,
+    text: String,
+    #[serde(default)]
+    files: Vec<Id>,
+    /// When the note last changed on the server as it was being written (none for a new note).
+    #[serde(default)]
+    base: Option<Timestamp>,
+}
+
+fn storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.local_storage().ok().flatten()
+}
+
+/// Where this device keeps the note being written in a conversation, for the person signed in.
+fn backup_item(store: Store, channel_id: Id) -> String {
+    format!("polybius-note-{}-{channel_id}", store.me_id())
+}
+
+fn read_backup(store: Store, channel_id: Id) -> Option<Backup> {
+    let json = storage()?.get_item(&backup_item(store, channel_id)).ok().flatten()?;
+    serde_json::from_str(&json).ok()
+}
+
+fn write_backup(store: Store, channel_id: Id, backup: &Backup) {
+    if let (Some(storage), Ok(json)) = (storage(), serde_json::to_string(backup)) {
+        let _ = storage.set_item(&backup_item(store, channel_id), &json);
+    }
+}
+
+fn forget_backup(store: Store, channel_id: Id) {
+    if let Some(storage) = storage() {
+        let _ = storage.remove_item(&backup_item(store, channel_id));
+    }
+}
+
+/// Shows a note's message as the server has it now, among the conversation's messages (if that conversation is still
+/// open): the live event brings it too, this covers a live connection that is down.
+fn show(store: Store, message: &Message) {
+    if store.current.get_untracked() != Some(message.channel_id) || message.thread_root.is_some() {
+        return;
+    }
+    store.messages.update(|all| match all.iter_mut().find(|m| m.id == message.id) {
+        Some(known) => *known = message.clone(),
+        None => {
+            all.push(message.clone());
+            all.sort_by_key(|m| m.id);
+        }
+    });
+}
+
+/// Posts a note as a new message.
+async fn post_note(store: Store, channel_id: Id, body: String, attachments: Vec<Id>) -> api::ApiResult<Message> {
+    let form = NewMessage { body, thread_root: None, attachments, anchor: None };
+    let message = api::post::<Message>(&format!("/api/channels/{channel_id}/messages"), &form).await?;
+    show(store, &message);
+    Ok(message)
+}
+
+/// Changes a note's message (and adds files to it).
+async fn patch_note(store: Store, id: Id, body: String, attachments: Vec<Id>) -> api::ApiResult<Message> {
+    let message = api::patch::<Message>(&format!("/api/messages/{id}"), &EditMessage { body, attachments }).await?;
+    show(store, &message);
+    Ok(message)
+}
+
+impl Doc {
+    fn now(&self) -> (String, String) {
+        (self.title.borrow().clone(), self.text.borrow().clone())
+    }
+
+    /// Whether nothing is left in the note: no title, no text, no file.
+    fn is_blank(&self) -> bool {
+        self.title.borrow().trim().is_empty()
+            && self.text.borrow().trim().is_empty()
+            && !self.carries_files.get()
+            && self.files.borrow().is_empty()
+    }
+
+    /// Whether the server has all the note holds.
+    fn is_saved(&self) -> bool {
+        *self.saved.borrow() == self.now() && self.files.borrow().is_empty()
+    }
+
+    /// Keeps what the note holds on this device, until the server has it.
+    fn keep(&self) {
+        if self.is_saved() {
+            forget_backup(self.store, self.channel_id);
+            return;
+        }
+        let (title, text) = self.now();
+        let backup = Backup { id: self.id.get(), title, text, files: self.files.borrow().clone(), base: self.base.get() };
+        write_backup(self.store, self.channel_id, &backup);
+    }
+
+    /// Saves the note (after the save under way, if one is).
+    fn save(self: &Rc<Self>) {
+        if self.saving.replace(true) {
+            self.again.set(true);
+            return;
+        }
+        if self.shown_saving.is_alive() {
+            self.shown_saving.set(true);
+        }
+        let doc = Rc::clone(self);
+        spawn_local(async move {
+            loop {
+                doc.again.set(false);
+                let done = doc.save_once().await;
+                if !done || !doc.again.get() {
+                    break;
+                }
+            }
+            doc.saving.set(false);
+            if doc.shown_saving.is_alive() {
+                doc.shown_saving.set(false);
+            }
+            // Left with nothing in it, it goes (if it was ever saved).
+            if doc.left.get() && doc.is_blank() {
+                if let Some(id) = doc.id.take() {
+                    match api::delete::<()>(&format!("/api/messages/{id}")).await {
+                        Ok(()) => doc.store.messages.update(|all| all.retain(|m| m.id != id)),
+                        Err(e) if e.status == 404 => {}
+                        Err(e) => doc.store.fail(e),
+                    }
+                }
+                forget_backup(doc.store, doc.channel_id);
+            }
+        });
+    }
+
+    /// Sends the server what it does not have yet; says whether that went well.
+    async fn save_once(&self) -> bool {
+        let now = self.now();
+        let files: Vec<Id> = self.files.borrow().clone();
+        if *self.saved.borrow() == now && files.is_empty() {
+            return true;
+        }
+        let body = compose_note(&now.0, &now.1);
+        let nothing = body.trim().is_empty() && files.is_empty();
+        let result = match self.id.get() {
+            // (A new note is made once something is written in it.)
+            None if nothing => return true,
+            None => post_note(self.store, self.channel_id, body, files.clone()).await,
+            // (An emptied note is deleted once left; meanwhile it keeps what it had.)
+            Some(_) if nothing && !self.carries_files.get() => return true,
+            Some(id) => patch_note(self.store, id, body, files.clone()).await,
+        };
+        match result {
+            Ok(message) => {
+                self.id.set(Some(message.id));
+                *self.saved.borrow_mut() = now;
+                self.files.borrow_mut().retain(|f| !files.contains(f));
+                self.carries_files.set(!message.attachments.is_empty());
+                self.base.set(Some(changed_at(&message)));
+                if self.shown_id.is_alive() && self.shown_id.get_untracked() != Some(message.id) {
+                    self.shown_id.set(Some(message.id));
+                }
+                self.keep();
+                true
+            }
+            Err(e) => {
+                self.store.fail(e);
+                false
+            }
+        }
+    }
+}
+
+/// What a voice recording is called, by the type it was recorded in.
+fn voice_name(mime: &str) -> &'static str {
+    if mime.contains("mp4") { "voice.m4a" } else { "voice.webm" }
+}
+
+/// Makes a text area as tall as its text, so the pane scrolls, not the area.
+fn fit(node: NodeRef) {
+    if let Some(area) = node.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) {
+        let style = area.style();
+        let _ = style.set_property("height", "auto");
+        let _ = style.set_property("height", &format!("{}px", area.scroll_height()));
+    }
+}
+
+/// A note open, over the grid: a way back, its title and its text written in place, its files and voice recordings
+/// after them, and at the bottom the recorder, whose recordings go into the note.
+fn editor(store: Store, channel_id: Id, opened: Opened, open: Signal<Option<Opened>>) -> View {
+    let message = match opened {
+        Opened::Note(id) => store.messages.with_untracked(|all| all.iter().find(|m| m.id == id).cloned()),
+        Opened::New(_) => None,
+    };
+    let (title, text) = message.as_ref().map(|m| parse_note(&m.body)).unwrap_or_default();
+    let (title, text) = (title.unwrap_or_default(), without_marks(&text));
+    let shown_saving = create_signal(false);
+    let shown_id = create_signal(message.as_ref().map(|m| m.id));
+    let doc = Rc::new(Doc {
+        store,
+        channel_id,
+        id: Cell::new(message.as_ref().map(|m| m.id)),
+        title: RefCell::new(title.clone()),
+        text: RefCell::new(text.clone()),
+        saved: RefCell::new((title.clone(), text.clone())),
+        files: RefCell::new(Vec::new()),
+        carries_files: Cell::new(message.as_ref().is_some_and(|m| !m.attachments.is_empty())),
+        base: Cell::new(message.as_ref().map(changed_at)),
+        saving: Cell::new(false),
+        again: Cell::new(false),
+        left: Cell::new(false),
+        shown_saving,
+        shown_id,
+    });
+    let title_field = create_signal(title);
+    let text_field = create_signal(text);
+    let area = create_node_ref();
+    let title_input = create_node_ref();
+
+    // Each change is kept on this device at once, and saved once typing pauses.
+    let waiting: Rc<RefCell<Option<Timeout>>> = Rc::default();
+    // (Each field's value is read from its own event: the order of its listeners does not matter.)
+    let changed = {
+        let (doc, waiting) = (Rc::clone(&doc), Rc::clone(&waiting));
+        move || {
+            doc.keep();
+            let doc = Rc::clone(&doc);
+            *waiting.borrow_mut() = Some(Timeout::new(PAUSE_MS, move || doc.save()));
+        }
+    };
+    let typed = {
+        let (doc, changed) = (Rc::clone(&doc), changed.clone());
+        move |e: web_sys::Event| {
+            *doc.title.borrow_mut() = crate::ui::input_value(&e);
+            changed();
+        }
+    };
+    let typed_text = {
+        let (doc, changed) = (Rc::clone(&doc), changed.clone());
+        move |e: web_sys::Event| {
+            *doc.text.borrow_mut() = crate::ui::input_value(&e);
+            fit(area);
+            changed();
+        }
+    };
+
+    // Saved when the page is hidden (a phone switching apps), and when the note is left.
+    let on_hidden = {
+        let (doc, waiting) = (Rc::clone(&doc), Rc::clone(&waiting));
+        Closure::<dyn FnMut()>::new(move || {
+            if web_sys::window().and_then(|w| w.document()).is_some_and(|d| d.hidden()) {
+                waiting.borrow_mut().take();
+                doc.save();
+            }
+        })
+    };
+    if let Some(document) = web_sys::window().and_then(|w| w.document()) {
+        let _ = document.add_event_listener_with_callback("visibilitychange", on_hidden.as_ref().unchecked_ref());
+    }
+    let finish = {
+        let (doc, waiting) = (Rc::clone(&doc), Rc::clone(&waiting));
+        move || {
+            waiting.borrow_mut().take();
+            doc.left.set(true);
+            doc.save();
+        }
+    };
+    on_cleanup({
+        let finish = finish.clone();
+        move || {
+            if let Some(document) = web_sys::window().and_then(|w| w.document()) {
+                let _ = document.remove_event_listener_with_callback("visibilitychange", on_hidden.as_ref().unchecked_ref());
+            }
+            drop(on_hidden);
+            finish();
+        }
+    });
+    let back = move || crate::ui::cross_fade(move || open.set(None));
+    let on_key = move |e: web_sys::KeyboardEvent| {
+        if e.key() == "Escape" {
+            e.prevent_default();
+            back();
+        }
+    };
+    // The title's Enter goes on to the text.
+    let on_title_key = move |e: web_sys::KeyboardEvent| {
+        if e.key() == "Enter" && !e.is_composing() {
+            e.prevent_default();
+            if let Some(area) = area.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) {
+                let _ = area.focus();
+            }
+        } else {
+            on_key(e);
+        }
+    };
+    on_mount(move || {
+        fit(area);
+        // A new note starts at its title.
+        if matches!(opened, Opened::New(_))
+            && let Some(input) = title_input.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok())
+        {
+            let _ = input.focus();
+        }
+    });
+
+    // Its files and voice recordings, as the note's message carries them now.
+    let current = create_selector(move || {
+        let id = shown_id.get()?;
+        store.messages.with(|all| all.iter().find(|m| m.id == id).cloned())
+    });
+    let file_ids =
+        create_selector(move || current.with(|m| m.as_ref().map(|m| m.attachments.iter().map(|a| a.id).collect::<Vec<_>>())));
+    let placed = create_signal(Vec::<Id>::new());
+    let files = move || {
+        file_ids.track();
+        let Some(message) = current.get_clone_untracked() else { return view! {} };
+        untrack(|| crate::attachments::attachments_view(store, &message, current, *placed))
+    };
+    let when = create_selector(move || current.with(|m| m.as_ref().map(changed_at)));
+    // What the bar says: that it saves, else when it last changed (nothing for a new note not yet saved).
+    let said = create_selector(move || match (shown_saving.get(), when.get()) {
+        (true, _) => tr("Saving…").to_owned(),
+        (false, Some(at)) => format!("{} · {}", time::day(at), time::clock(at)),
+        (false, None) => String::new(),
+    });
+
+    // The recorder: a recording ends in the note (sent, or when the note is left while it records).
+    let recorder = Recorder::new();
+    let key: DraftKey = (channel_id, None);
+    let record = {
+        let doc = Rc::clone(&doc);
+        move || {
+            if recorder.busy() {
+                recorder.toggle_pause();
+                return;
+            }
+            let doc = Rc::clone(&doc);
+            recorder.start(store, key, move |blob, ms, _send, pieces| {
+                let doc = Rc::clone(&doc);
+                spawn_local(async move {
+                    match api::upload(&blob, voice_name(&blob.type_()), Some(ms)).await {
+                        Ok(voice) => {
+                            doc.files.borrow_mut().push(voice.id);
+                            doc.keep();
+                            doc.save();
+                        }
+                        // Kept, to become a note of its own once it is in.
+                        Err(_) => {
+                            crate::composer::keep_clip(store, key, blob, ms);
+                            store
+                                .notice
+                                .set(Some(tr("The voice note could not be added. It was kept as a note of its own.").into()));
+                        }
+                    }
+                    pieces.forget();
+                });
+            });
+        }
+    };
+    let recorder_view = move || {
+        if recorder.busy() {
+            let record = record.clone();
+            view! {
+                div(class="note-rec glass", role="group", aria-label=move || trf("Recording {time}", &[("time", &recorder.elapsed_text())])) {
+                    button(
+                        r#type="button",
+                        class="rec-round rec-cancel",
+                        aria-label=tr("Throw the recording away"),
+                        title=tr("Throw the recording away"),
+                        on:click=move |_| recorder.stop(true),
+                    ) { (icon("close", "h-5 w-5")) }
+                    button(
+                        r#type="button",
+                        class=move || if recorder.paused.get() { "rec-pill paused" } else { "rec-pill" },
+                        aria-pressed=move || if recorder.paused.get() { "true" } else { "false" },
+                        aria-label=move || if recorder.paused.get() { tr("Resume") } else { tr("Pause") },
+                        title=move || if recorder.paused.get() { tr("Resume") } else { tr("Pause") },
+                        on:click=move |_| record(),
+                    ) {
+                        span(class="rec-bars", aria-hidden="true") { span {} span {} span {} span {} span {} }
+                        span(class="rec-time") { (recorder.elapsed_text()) }
+                    }
+                    button(
+                        r#type="button",
+                        class="rec-round rec-send",
+                        aria-label=tr("Add it to the note"),
+                        title=tr("Add it to the note"),
+                        on:click=move |_| recorder.stop(false),
+                    ) { (icon("check", "h-5 w-5")) }
+                }
+            }
+        } else {
+            let record = record.clone();
+            view! {
+                button(
+                    r#type="button",
+                    class="btn btn-icon glass notes-mic",
+                    aria-label=tr("Record a voice note"),
+                    title=tr("Record a voice note"),
+                    on:click=move |_| record(),
+                ) { (icon("microphone", "h-5 w-5")) }
+            }
+        }
+    };
+
+    view! {
+        div(class="view-layer note-open-layer") {
+            div(
+                class="absolute inset-0 overflow-y-auto overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
+                style="padding-top: var(--header-height, 64px); padding-bottom: calc(var(--composer-height, 90px) + var(--space-3));",
+            ) {
+                div(class="mx-auto w-full max-w-[44rem]") {
+                    div(class="note-bar") {
+                        button(
+                            r#type="button",
+                            class="btn btn-glass pl-1/2",
+                            aria-label=tr("Back to your notes"),
+                            on:click=move |_| back(),
+                        ) {
+                            (icon("alt-arrow-left", "h-5 w-5"))
+                            (tr("Notes"))
+                        }
+                        span(
+                            class=move || if said.with(String::is_empty) { "note-when invisible" } else { "note-when glass-chip" },
+                            aria-live="polite",
+                        ) { (said.get_clone()) }
+                    }
+                    div(class="note-sheet") {
+                        input(
+                            r#ref=title_input,
+                            r#type="text",
+                            class="note-title-field",
+                            placeholder=tr("Title"),
+                            aria-label=tr("Title"),
+                            enterkeyhint="next",
+                            autocapitalize="sentences",
+                            bind:value=title_field,
+                            on:input=typed,
+                            on:keydown=on_title_key,
+                        )
+                        textarea(
+                            r#ref=area,
+                            class="note-text-field",
+                            placeholder=tr("Note"),
+                            aria-label=tr("Note"),
+                            autocapitalize="sentences",
+                            rows="6",
+                            bind:value=text_field,
+                            on:input=typed_text,
+                            on:keydown=on_key,
+                        )
+                        div(class="note-files") { (files) }
+                    }
+                }
+            }
+            div(class="menu-blur lower", data-blur="to bottom", aria-hidden="true")
+            div(class="notes-foot", data-size-var="--composer-height") { (recorder_view) }
+        }
+    }
+}
+
+// ====================================================================================================================
+// What was left to send.
+// ====================================================================================================================
+
+/// Sends the note this device kept from before (the page went before the server had it): into its note if that note
+/// has not changed since, else as a note of its own, so nothing written is lost and nothing newer overwritten.
+fn send_backup(store: Store, channel_id: Id) {
+    let Some(backup) = read_backup(store, channel_id) else { return };
+    spawn_local(async move {
+        let body = compose_note(&backup.title, &backup.text);
+        if body.trim().is_empty() && backup.files.is_empty() {
+            forget_backup(store, channel_id);
+            return;
+        }
+        let into = match backup.id {
+            Some(id) => match api::get::<Thread>(&format!("/api/messages/{id}/thread")).await {
+                Ok(thread) => Some(thread.root),
+                Err(e) if e.status == 404 => None,
+                Err(e) => return store.fail(e),
+            },
+            None => None,
+        };
+        let sent = match into {
+            // Already there.
+            Some(note) if note.body == body && backup.files.is_empty() => Ok(note),
+            Some(note) if Some(changed_at(&note)) == backup.base => {
+                patch_note(store, note.id, body, backup.files.clone()).await
+            }
+            _ => post_note(store, channel_id, body, backup.files.clone()).await,
+        };
+        match sent {
+            // (Unless a note written since keeps it anew.)
+            Ok(_) if read_backup(store, channel_id).as_ref() == Some(&backup) => forget_backup(store, channel_id),
+            Ok(_) => {}
+            Err(e) => store.fail(e),
+        }
+    });
+}
+
+/// What the message box of one's notes to self held (written before notes were shown so, or a voice recording a
+/// reload left behind, which lands there) becomes a note, once its files are in.
+fn adopt_draft(store: Store, channel_id: Id) {
+    let key: DraftKey = (channel_id, None);
+    // (Taken once at a time; a draft that could not be sent waits for the notes to be shown again.)
+    let busy = Rc::new(Cell::new(false));
+    create_effect(move || {
+        let Some(draft) = store.drafts.with(|d| d.get(&key).cloned()) else { return };
+        if busy.get() || draft.is_empty() || draft.uploads().next().is_some() {
+            return;
+        }
+        busy.set(true);
+        let busy = Rc::clone(&busy);
+        spawn_local(async move {
+            let (text, files) = draft.uploaded();
+            let places: Vec<Option<Id>> = files.iter().map(|a| (a.kind != AttachmentKind::Voice).then_some(a.id)).collect();
+            let body = marks::marks_from_places(&text, &places).trim().to_owned();
+            let attachments: Vec<Id> = files.iter().map(|a| a.id).collect();
+            store.update_draft(key, |d| *d = crate::store::Draft::default());
+            crate::drafts::flush(key);
+            if body.is_empty() && attachments.is_empty() {
+                busy.set(false);
+                return;
+            }
+            match post_note(store, channel_id, body, attachments).await {
+                Ok(_) => busy.set(false),
+                Err(e) => {
+                    store.update_draft(key, |d| *d = draft);
+                    store.fail(e);
+                }
+            }
+        });
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use polybius_protocol::{Attachment, marks::mark};
+
+    use super::*;
+
+    #[test]
+    fn a_notes_title_is_its_first_heading() {
+        assert_eq!(parse_note("# Groceries\n\nMilk\nEggs"), (Some("Groceries".into()), "Milk\nEggs".into()));
+        assert_eq!(parse_note("# Groceries"), (Some("Groceries".into()), String::new()));
+        assert_eq!(parse_note("  # Indented #\nText"), (Some("Indented".into()), "Text".into()));
+        assert_eq!(parse_note("# C# notes"), (Some("C# notes".into()), String::new()));
+        // Notes from before have none: their text is all of them.
+        assert_eq!(parse_note("Milk\nEggs"), (None, "Milk\nEggs".into()));
+        assert_eq!(parse_note("## Smaller\nText"), (None, "## Smaller\nText".into()));
+        assert_eq!(parse_note("#hashtag"), (None, "#hashtag".into()));
+        assert_eq!(parse_note("#\nText"), (None, "Text".into()), "an empty heading is no title");
+        assert_eq!(parse_note(""), (None, String::new()));
+    }
+
+    #[test]
+    fn a_note_is_written_back_as_it_was_read() {
+        for body in ["# Groceries\n\nMilk\nEggs", "# Groceries", "Milk\n\nEggs", "# A\n\n- one\n- two"] {
+            let (title, text) = parse_note(body);
+            assert_eq!(compose_note(&title.unwrap_or_default(), &text), body);
+        }
+        assert_eq!(compose_note("  Spaced   title ", "\n\nText\n\n"), "# Spaced title\n\nText");
+        assert_eq!(compose_note("", "  indented"), "  indented");
+        assert_eq!(compose_note(" ", " \n "), "");
+    }
+
+    #[test]
+    fn a_notes_files_show_after_its_text() {
+        assert_eq!(without_marks(&format!("See {} here", mark(4))), "See  here");
+        assert_eq!(without_marks("Plain"), "Plain");
+    }
+
+    fn message(id: Id, author: Id, created: Timestamp, edited: Option<Timestamp>) -> Message {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "channel_id": 1, "author_id": author, "thread_root": null, "body": "x", "created_at": created,
+            "edited_at": edited, "reply_count": 0,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_latest_changed_note_comes_first() {
+        let messages = [message(1, 2, 10, Some(50)), message(2, 2, 20, None), message(3, 2, 30, None), message(4, 9, 60, None)];
+        // (Someone else's message is no note of one's own.)
+        assert_eq!(note_order(&messages, 2), [1, 3, 2]);
+        assert!(note_order(&[], 2).is_empty());
+    }
+
+    #[test]
+    fn a_card_shows_the_start_of_a_note() {
+        let mut note = message(1, 2, 10, None);
+        note.body = format!("# Plan\n\nFirst {} then", mark(7));
+        let shown = Preview::of(&note);
+        assert_eq!(shown.title.as_deref(), Some("Plan"));
+        assert_eq!(shown.text, "First  then");
+        assert_eq!(shown.at, 10);
+        assert_eq!(length_text(62_400), "1:02");
+        assert_eq!(length_text(5_000), "0:05");
+    }
+
+    fn attachment(id: Id, kind: &str, name: &str, duration: Option<i64>, transcript: Option<&str>) -> Attachment {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": name, "mime": "audio/webm", "size": 10, "kind": kind, "duration_ms": duration,
+            "transcript": transcript,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_card_lists_a_notes_voice_and_files() {
+        let mut note = message(1, 2, 10, Some(40));
+        note.body = "# Call".into();
+        note.attachments = vec![
+            attachment(5, "voice", "voice.webm", Some(42_000), Some("Ring the plumber")),
+            attachment(6, "file", "plan.pdf", None, None),
+        ];
+        let shown = Preview::of(&note);
+        assert_eq!(shown.voices, [Some(42_000)]);
+        assert_eq!(shown.files, ["plan.pdf"]);
+        // A note that is only its voice shows what it says.
+        assert_eq!(shown.text, "Ring the plumber");
+        assert_eq!(shown.at, 40, "a changed note shows when it changed");
+        assert_eq!(shown.name(), "Call");
+        note.body = "Written".into();
+        assert_eq!(Preview::of(&note).text, "Written", "words written come before what is said");
+        assert_eq!(Preview::of(&note).name(), "Written");
+    }
+
+    #[test]
+    fn a_card_holds_only_the_start_of_a_long_note() {
+        let mut note = message(1, 2, 10, None);
+        note.body = "word ".repeat(1_000);
+        assert_eq!(Preview::of(&note).text.chars().count(), CARD_CHARS);
+    }
+
+    #[test]
+    fn only_ones_own_words_are_notes() {
+        let mine = message(1, 2, 10, None);
+        assert!(is_note(&mine, 2));
+        let mut reply = message(2, 2, 20, None);
+        reply.thread_root = Some(1);
+        assert!(!is_note(&reply, 2), "replies are not shown in notes");
+        let mut said = message(3, 2, 30, None);
+        said.by_polybius = true;
+        assert!(!is_note(&said, 2), "a notice is no note");
+        assert!(!is_note(&mine, 9));
+        assert_eq!(note_order(&[mine, reply, said], 2), [1]);
+    }
+
+    #[test]
+    fn a_title_survives_windows_line_ends() {
+        assert_eq!(parse_note("# Plan\r\n\r\nText"), (Some("Plan".into()), "Text".into()));
+    }
+
+    #[test]
+    fn a_backup_from_before_reads_with_its_defaults() {
+        let old: Backup = serde_json::from_str(r#"{"id":null,"title":"T","text":"x"}"#).unwrap();
+        assert_eq!(old, Backup { id: None, title: "T".into(), text: "x".into(), files: Vec::new(), base: None });
+        let kept = Backup { id: Some(4), title: String::new(), text: "y".into(), files: vec![7], base: Some(99) };
+        assert_eq!(serde_json::from_str::<Backup>(&serde_json::to_string(&kept).unwrap()).unwrap(), kept);
+    }
+
+    #[test]
+    fn a_voice_recording_is_named_by_its_type() {
+        assert_eq!(voice_name("audio/mp4"), "voice.m4a");
+        assert_eq!(voice_name("audio/webm;codecs=opus"), "voice.webm");
+    }
+}

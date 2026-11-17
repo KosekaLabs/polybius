@@ -1252,6 +1252,10 @@ fn conversation_body(
             }
         };
     };
+    // One's notes to self show as notes, not as a chat.
+    if channel.kind == ChannelKind::Direct && store.other_member(&channel).is_none() {
+        return crate::self_notes::notes(store, channel.id);
+    }
     let placeholder = match channel.kind {
         ChannelKind::Channel => trf("Message {channel}", &[("channel", &channel.shown_name())]),
         ChannelKind::Direct => trf("Message {name}", &[("name", &store.title(&channel))]),
