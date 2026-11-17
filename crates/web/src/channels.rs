@@ -620,6 +620,9 @@ pub fn Dialogs() -> View {
                 }
                 Dialog::EntryIcon(id) => dialog(close, tr("Icon"), false, crate::notes::entry_icon(store, id)),
                 Dialog::Profile(id) => dialog(close, tr("Profile"), true, crate::profile::party_profile(store, id)),
+                Dialog::History(id) => {
+                    dialog(close, tr("Edit history"), false, crate::message_history::versions_view(store, id))
+                }
             }),
         })
         }

@@ -29,6 +29,7 @@ mod looks;
 mod manage;
 mod markdown;
 mod menu;
+mod message_history;
 mod monitor;
 mod notes;
 mod notify;

@@ -433,6 +433,9 @@ fn message_view(
     let channel_id = initial.channel_id;
     let current = create_selector(move || find_message(store, id, in_thread));
     let text = create_selector(move || current.with(|m| m.as_ref().map(|m| (m.body.clone(), m.edited_at.is_some()))));
+    // When it was last edited and how many times, said by its "(edited)", which opens its versions.
+    let edited_tip =
+        create_selector(move || current.with(|m| m.as_ref().map(crate::message_history::edited_tip).unwrap_or_default()));
     let replies = create_selector(move || current.with(|m| m.as_ref().map_or(0, |m| m.reply_count)));
     let name = create_selector(move || store.user(author).map_or_else(|| tr("Someone").to_owned(), |u| u.display_name));
     let mine = author == store.me.with_untracked(|me| me.as_ref().map_or(0, |u| u.id));
@@ -696,7 +699,18 @@ fn message_view(
                     };
                     view! { div(class=look, dangerously_set_inner_html=html, on:click=crate::notes::follow_link) }
                 };
-                let edited_view = if edited { view! { span(class="msg-edited text-xs text-faint") { (tr("(edited)")) } } } else { view! {} };
+                let edited_view = if edited {
+                    view! {
+                        button(
+                            r#type="button",
+                            class="msg-edited text-xs text-faint transition-colors hover:text-muted",
+                            title=move || edited_tip.get_clone(),
+                            on:click=move |_| store.dialog.set(Some(Dialog::History(id))),
+                        ) { (tr("(edited)")) }
+                    }
+                } else {
+                    view! {}
+                };
                 view! { div(class="msg-text") { (body_view) (edited_view) } }
             })
         },
