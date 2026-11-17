@@ -266,7 +266,6 @@ pub fn Sidebar() -> View {
     let store = use_context::<Store>();
     let me = store.me_id();
     let channels = create_selector(move || store.channels.with(|cs| listed_channels(cs)));
-    let space_name = create_selector(move || store.space.with(|s| s.name.clone()));
     let profile = create_selector(move || store.me.with(|m| m.as_ref().map(|u| (u.display_name.clone(), u.username.clone()))));
     // (Cross-faded, unless the sidebar slides away over it on a phone.)
     let open_settings = move |_| {
@@ -286,9 +285,9 @@ pub fn Sidebar() -> View {
         // The workspace's icon lines up with the pictures and badges of the rows below: the same inset, the same size;
         // it sits in the top corner as one's own picture sits in the bottom one (`.pane-head`, `.side-foot`).
         div(class="pane-bar top pane-head flex items-center gap-1 px-1 pb-1", data-size-var="--bar-top") {
-            (crate::ui::workspace_icon(store, "ml-1/2 h-9 w-9", "h-5 w-5"))
-            // The workspace's name, its title, centred on its picture, cut short when long.
-            h2(class="min-w-0 flex-1 truncate text-lg font-semibold leading-tight tracking-tight") { (space_name.get_clone()) }
+            // The workspace's picture and name, its title, centred on its picture, cut short when long: the switcher of
+            // one's workspaces when there are others (see `workspaces`).
+            (crate::workspaces::switcher(store))
             // The server (its view, for whoever may watch it or has terminals on it), with whether the page's connection
             // to it is up; just before the button that puts the sidebar away.
             (crate::server::header_button(store))

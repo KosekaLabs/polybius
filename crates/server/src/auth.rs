@@ -46,13 +46,16 @@ pub fn session_hash(headers: &axum::http::HeaderMap) -> Option<String> {
     CookieJar::from_headers(headers).get(SESSION_COOKIE).map(|c| token_hash(c.value()))
 }
 
-/// Whether a session (by its token's hash) is still open.
-pub async fn session_open(db: &Db, hash: &str) -> bool {
-    let conn = db.conn().await;
-    match conn.query("SELECT 1 FROM sessions WHERE token_hash = ?1 AND expires_at > ?2", (hash, now())).await {
-        Ok(mut rows) => matches!(rows.next().await, Ok(Some(_))),
-        Err(_) => false,
-    }
+/// Whether a session (by its token's hash) is still open (in the installation's accounts).
+pub async fn session_open(accounts: &Db, hash: &str) -> bool {
+    matches!(crate::accounts::session_user(accounts, hash).await, Ok(Some(_)))
+}
+
+/// The person a session (by its token's hash) is open for, as the workspace `state` knows them, if it is open and
+/// they are in it.
+pub async fn session_person(state: &AppState, hash: &str) -> ApiResult<Option<User>> {
+    let Some(id) = crate::accounts::session_user(&state.accounts, hash).await? else { return Ok(None) };
+    user_by_id(&state.db, id).await
 }
 
 /// What the database keeps of a token.
@@ -135,11 +138,12 @@ fn session_cookie(token: String, secure: bool) -> Cookie<'static> {
         .build()
 }
 
-/// Opens a session for `user_id` and returns the cookie that carries it.
-async fn open_session(db: &Db, user_id: Id, secure: bool) -> ApiResult<Cookie<'static>> {
+/// Opens a session for `user_id` (in the installation's accounts) and returns the cookie that carries it.
+async fn open_session(accounts: &Db, user_id: Id, secure: bool) -> ApiResult<Cookie<'static>> {
     let token = new_token()?;
     let created = now();
-    db.conn()
+    accounts
+        .conn()
         .await
         .execute(
             "INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
@@ -225,24 +229,17 @@ where
         let state = AppState::from_ref(state);
         let jar = CookieJar::from_headers(&parts.headers);
         let token = jar.get(SESSION_COOKIE).ok_or(ApiError::Unauthorized)?.value().to_owned();
-        let conn = state.db.conn().await;
-        let mut rows = conn
-            .query(
-                format!(
-                    "SELECT {USER_COLUMNS} FROM users
-                     WHERE id = (SELECT user_id FROM sessions WHERE token_hash = ?1 AND expires_at > ?2)"
-                ),
-                (token_hash(&token), now()),
-            )
-            .await?;
-        let row = rows.next().await?.ok_or(ApiError::Unauthorized)?;
-        Ok(CurrentUser(user_from(&row)?))
+        // (The session is the installation's; the person, the workspace's: someone not in it gets `404`.)
+        let id = crate::accounts::session_user(&state.accounts, &token_hash(&token)).await?.ok_or(ApiError::Unauthorized)?;
+        let user = user_by_id(&state.db, id).await?.ok_or_else(crate::accounts::not_in_workspace)?;
+        Ok(CurrentUser(user))
     }
 }
 
-/// `GET /api/session`: who is signed in, and the powers they hold.
-pub async fn me(access: crate::access::Access) -> Json<Session> {
-    Json(Session { me: access.me, powers: access.standing.powers })
+/// `GET /api/session`: who is signed in (as this workspace knows them), the powers they hold, and their workspaces.
+pub async fn me(State(state): State<AppState>, access: crate::access::Access) -> ApiResult<Json<Session>> {
+    let workspaces = crate::workspaces::entries_for(&state.install, access.me.id).await?;
+    Ok(Json(Session { me: access.me, powers: access.standing.powers, workspaces }))
 }
 
 /// `POST /api/session`: signs in.
@@ -255,27 +252,32 @@ pub async fn sign_in(
     if form.password.chars().count() > MAX_PASSWORD {
         return Err(wrong());
     }
-    let found = user_where(&state.db, "username = ?1", form.username.trim().to_lowercase()).await?;
+    let found = crate::accounts::person_by_username(&state.accounts, &form.username.trim().to_lowercase()).await?;
     let hash = found.as_ref().map(|(_, hash)| hash.clone());
     let matches = verify_password(form.password, hash).await;
-    let Some((user, _)) = found.filter(|_| matches) else {
+    let Some((id, _)) = found.filter(|_| matches) else {
         return Err(wrong());
     };
-    let cookie = open_session(&state.db, user.id, state.secure_cookies).await?;
+    let user = match user_by_id(&state.db, id).await? {
+        Some(user) => user,
+        None => crate::accounts::user(&state.accounts, None, id).await?.ok_or(ApiError::Internal)?,
+    };
+    let cookie = open_session(&state.accounts, user.id, state.secure_cookies).await?;
     Ok((jar.add(cookie), Json(user)))
 }
 
 /// `DELETE /api/session`: signs out.
 pub async fn sign_out(State(state): State<AppState>, jar: CookieJar) -> ApiResult<CookieJar> {
     if let Some(cookie) = jar.get(SESSION_COOKIE) {
-        state.db.conn().await.execute("DELETE FROM sessions WHERE token_hash = ?1", [token_hash(cookie.value())]).await?;
+        state.accounts.conn().await.execute("DELETE FROM sessions WHERE token_hash = ?1", [token_hash(cookie.value())]).await?;
     }
     Ok(jar.remove(Cookie::build(SESSION_COOKIE).path("/")))
 }
 
-/// `POST /api/users`: creates an account with an invite, and signs it in. The first account is the workspace's head and
-/// an admin. An account joins no channel (heads and leads add people to channels), and gets a direct conversation with
-/// the agent. What it chose about its commits and its language is kept with it (see `signing`).
+/// `POST /api/users`: creates an account with an invite, and signs it in. It joins the invite's workspace (whichever
+/// workspace's router took the request): its first person is its head, and the installation's first person an admin
+/// too. An account joins no channel (heads and leads add people to channels), and gets a direct conversation with the
+/// workspace's agent. What it chose about its commits and its language is kept with it (see `signing`).
 pub async fn sign_up(
     State(state): State<AppState>,
     jar: CookieJar,
@@ -287,9 +289,12 @@ pub async fn sign_up(
             return Err(ApiError::BadRequest("A password is 10 to 1,000 characters.".into()));
         }
         // A cheap check before the slow hashing (it is checked again, under the lock, before the account is created).
-        if !invite_valid(&state.db, &token_hash(form.invite.trim())).await? {
+        let Some(workspace) = crate::accounts::open_invite(&state.accounts, &token_hash(form.invite.trim())).await? else {
             return Err(ApiError::Forbidden("This invite is not valid: it was used, or it expired.".into()));
-        }
+        };
+        // (The invite's workspace answers from here on.)
+        let state =
+            state.install.by_id(workspace).ok_or_else(|| ApiError::NotFound("This workspace does not exist.".into()))?;
         crate::signing::check_sign_up(&form)?;
         let language =
             polybius_protocol::clean_language(&form.language).map_err(|problem| ApiError::BadRequest(problem.into()))?;
@@ -302,13 +307,13 @@ pub async fn sign_up(
         };
         let password_hash = hash_password(std::mem::take(&mut form.password)).await?;
         let invite_hash = token_hash(form.invite.trim());
-        let user = create_account(&state.db, &username, &display_name, &password_hash, &invite_hash).await?;
+        let user = create_account(&state, &username, &display_name, &password_hash, &invite_hash).await?;
         // What it chose besides: its language, and how its commits are made (its signing key made if it signs).
         if !language.is_empty() {
-            crate::db::set_setting(&state.db, &crate::profile::language_key(user.id), Some(&language)).await?;
+            crate::db::set_setting(&state.accounts, &crate::profile::language_key(user.id), Some(&language)).await?;
         }
         crate::signing::signed_up(&state, &user, &form).await;
-        let cookie = open_session(&state.db, user.id, state.secure_cookies).await?;
+        let cookie = open_session(&state.accounts, user.id, state.secure_cookies).await?;
         state.live.send_all(Event::UserJoined(user.clone()));
         crate::agents::open_direct_with(&state, user.id).await;
         Ok((jar.add(cookie), Json(user)))
@@ -317,133 +322,130 @@ pub async fn sign_up(
 }
 
 /// Makes the account `username` with the invite whose token hashes to `invite_hash`, and spends the invite, in one
-/// transaction (the invite and the username are checked again, under the database's lock). The first account is the
-/// workspace's head and an admin, and the invites the server printed at its starts are then spent. No account joins a
-/// channel by itself, the first one included: heads make the channels and add people to them.
+/// transaction of the installation's accounts (the invite and the username are checked again, under its lock); then
+/// the workspace's copy of its parties takes them in. The workspace's first person is its head; the installation's
+/// first, an admin too, and the invites the server printed at its starts are then spent. No account joins a channel by
+/// itself, the first one included: heads make the channels and add people to them.
 async fn create_account(
-    db: &Db,
+    state: &AppState,
     username: &str,
     display_name: &str,
     password_hash: &str,
     invite_hash: &str,
 ) -> ApiResult<User> {
     let created = now();
-    let conn = db.conn().await;
-    let mut rows = conn
-        .query("SELECT 1 FROM invites WHERE token_hash = ?1 AND used_by IS NULL AND expires_at > ?2", (invite_hash, created))
-        .await?;
-    if rows.next().await?.is_none() {
-        return Err(ApiError::Forbidden("This invite is not valid: it was used, or it expired.".into()));
-    }
-    drop(rows);
-    let mut rows = conn.query("SELECT 1 FROM users WHERE username = ?1", [username]).await?;
-    if rows.next().await?.is_some() {
-        return Err(ApiError::Conflict(format!("The username {username} is taken.")));
-    }
-    drop(rows);
-    let mut rows = conn.query("SELECT COUNT(*) FROM users WHERE is_agent = 0", ()).await?;
-    let first = rows.next().await?.map(|r| r.get::<i64>(0)).transpose()?.unwrap_or(0) == 0;
-    drop(rows);
-
-    conn.execute("BEGIN", ()).await?;
-    let created_user = async {
-        let role = if first { Role::Head } else { Role::Member };
-        conn.execute(
-            "INSERT INTO users (username, display_name, password_hash, role, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            (username, display_name, password_hash, role.id(), created),
-        )
-        .await?;
-        let id = conn.last_insert_rowid();
-        conn.execute("UPDATE invites SET used_by = ?1 WHERE token_hash = ?2", (id, invite_hash)).await?;
-        if first {
-            conn.execute(
-                "INSERT INTO grants (user_id, power, granted_by, granted_at) VALUES (?1, 'admin', NULL, ?2)",
-                (id, created),
+    let workspace = state.workspace.id;
+    let (id, first) = {
+        let conn = state.accounts.conn().await;
+        let mut rows = conn
+            .query(
+                "SELECT 1 FROM invites WHERE token_hash = ?1 AND workspace_id = ?2 AND used_by IS NULL AND expires_at > ?3",
+                (invite_hash, workspace, created),
             )
             .await?;
-            // The first head exists: the invites the server printed at its starts are spent.
-            conn.execute("DELETE FROM invites WHERE created_by IS NULL AND used_by IS NULL", ()).await?;
+        if rows.next().await?.is_none() {
+            return Err(ApiError::Forbidden("This invite is not valid: it was used, or it expired.".into()));
         }
-        Ok::<_, turso::Error>(id)
-    }
-    .await;
-    let id = match created_user {
-        Ok(id) => {
-            conn.execute("COMMIT", ()).await?;
-            id
+        drop(rows);
+        let mut rows = conn.query("SELECT 1 FROM users WHERE username = ?1", [username]).await?;
+        if rows.next().await?.is_some() {
+            return Err(ApiError::Conflict(format!("The username {username} is taken.")));
         }
-        Err(e) => {
-            let _ = conn.execute("ROLLBACK", ()).await;
-            return Err(e.into());
+        drop(rows);
+        let mut rows = conn.query("SELECT COUNT(*) FROM users WHERE is_agent = 0", ()).await?;
+        let first = rows.next().await?.map(|r| r.get::<i64>(0)).transpose()?.unwrap_or(0) == 0;
+        drop(rows);
+        let mut rows = conn
+            .query(
+                "SELECT COUNT(*) FROM workspace_members m JOIN users u ON u.id = m.user_id
+                 WHERE m.workspace_id = ?1 AND u.is_agent = 0",
+                [workspace],
+            )
+            .await?;
+        let first_here = rows.next().await?.map(|r| r.get::<i64>(0)).transpose()?.unwrap_or(0) == 0;
+        drop(rows);
+
+        conn.execute("BEGIN", ()).await?;
+        let created_user = async {
+            let role = if first_here { Role::Head } else { Role::Member };
+            let id =
+                crate::accounts::add_person(&conn, username, display_name, password_hash, workspace, role, created).await?;
+            conn.execute("UPDATE invites SET used_by = ?1 WHERE token_hash = ?2", (id, invite_hash)).await?;
+            if first {
+                conn.execute(
+                    "INSERT INTO grants (user_id, power, granted_by, granted_at) VALUES (?1, 'admin', NULL, ?2)",
+                    (id, created),
+                )
+                .await?;
+                // The first person exists: the invites the server printed at its starts are spent.
+                conn.execute("DELETE FROM invites WHERE created_by IS NULL AND used_by IS NULL", ()).await?;
+            }
+            Ok::<_, turso::Error>(id)
+        }
+        .await;
+        match created_user {
+            Ok(id) => {
+                conn.execute("COMMIT", ()).await?;
+                (id, first)
+            }
+            Err(e) => {
+                let _ = conn.execute("ROLLBACK", ()).await;
+                return Err(e.into());
+            }
         }
     };
-    Ok(User {
-        id,
-        username: username.to_owned(),
-        display_name: display_name.to_owned(),
-        role: if first { Role::Head } else { Role::Member },
-        is_agent: false,
-        avatar: None,
-        may_update: first,
-        github_login: None,
-        github_id: None,
-        bio: String::new(),
-    })
-}
-
-/// Whether an invite (by its token's hash) can still create an account.
-async fn invite_valid(db: &Db, hash: &str) -> ApiResult<bool> {
-    let conn = db.conn().await;
-    let mut rows = conn
-        .query("SELECT 1 FROM invites WHERE token_hash = ?1 AND used_by IS NULL AND expires_at > ?2", (hash, now()))
-        .await?;
-    Ok(rows.next().await?.is_some())
+    crate::accounts::mirror_parties(&state.accounts, &state.db, workspace, Some(id)).await?;
+    if first {
+        state.install.mirror_grants().await?;
+    }
+    user_by_id(&state.db, id).await?.ok_or(ApiError::Internal)
 }
 
 /// The setting that remembers the invite the server printed at its last start (its token's hash).
 const STARTUP_INVITE: &str = "startup_invite";
 
 /// Withdraws the invite the server printed at its last start, if no one used it, before it prints another.
-pub async fn forget_startup_invite(db: &Db) -> ApiResult<()> {
-    let Some(hash) = crate::db::setting(db, STARTUP_INVITE).await? else { return Ok(()) };
-    db.conn().await.execute("DELETE FROM invites WHERE token_hash = ?1 AND used_by IS NULL", [hash.as_str()]).await?;
-    crate::db::set_setting(db, STARTUP_INVITE, None).await
+pub async fn forget_startup_invite(accounts: &Db) -> ApiResult<()> {
+    let Some(hash) = crate::db::setting(accounts, STARTUP_INVITE).await? else { return Ok(()) };
+    accounts.conn().await.execute("DELETE FROM invites WHERE token_hash = ?1 AND used_by IS NULL", [hash.as_str()]).await?;
+    crate::db::set_setting(accounts, STARTUP_INVITE, None).await
 }
 
-/// Makes the invite the server prints at its start while there is no account, and remembers it.
-pub async fn startup_invite(db: &Db) -> ApiResult<Invite> {
-    let invite = create_invite(db, None).await?;
-    crate::db::set_setting(db, STARTUP_INVITE, Some(&token_hash(&invite.token))).await?;
+/// Makes the invite the server prints at its start while there is no account (to the workspace `state`, the
+/// installation's first), and remembers it.
+pub async fn startup_invite(state: &AppState) -> ApiResult<Invite> {
+    let invite = create_invite(state, None).await?;
+    crate::db::set_setting(&state.accounts, STARTUP_INVITE, Some(&token_hash(&invite.token))).await?;
     Ok(invite)
 }
 
-/// Creates an invite on behalf of `created_by` (none for the one the server makes at its first start).
-pub async fn create_invite(db: &Db, created_by: Option<Id>) -> ApiResult<Invite> {
+/// Creates an invite to the workspace `state` on behalf of `created_by` (none for the one the server makes at its first
+/// start).
+pub async fn create_invite(state: &AppState, created_by: Option<Id>) -> ApiResult<Invite> {
     let token = new_token()?;
     let created = now();
     let expires_at = created + INVITE_DAYS * DAY_MS;
-    db.conn()
+    state
+        .accounts
+        .conn()
         .await
         .execute(
-            "INSERT INTO invites (token_hash, created_by, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
-            (token_hash(&token), created_by, created, expires_at),
+            "INSERT INTO invites (token_hash, workspace_id, created_by, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            (token_hash(&token), state.workspace.id, created_by, created, expires_at),
         )
         .await?;
     Ok(Invite { token, expires_at })
 }
 
-/// `POST /api/invites`: a head invites someone.
+/// `POST /api/invites`: a head invites someone into their workspace.
 pub async fn invite(State(state): State<AppState>, CurrentUser(user): CurrentUser) -> ApiResult<Json<Invite>> {
     crate::access::require(&polybius_protocol::access::Standing::of(&user), Act::Invite)?;
-    Ok(Json(create_invite(&state.db, Some(user.id)).await?))
+    Ok(Json(create_invite(&state, Some(user.id)).await?))
 }
 
-/// Whether the workspace has no account yet (the server then prints an invite for the first one).
-pub async fn is_empty(db: &Db) -> ApiResult<bool> {
-    let conn = db.conn().await;
-    let mut rows = conn.query("SELECT COUNT(*) FROM users WHERE is_agent = 0", ()).await?;
-    Ok(rows.next().await?.map(|r| r.get::<i64>(0)).transpose()?.unwrap_or(0) == 0)
+/// Whether the installation has no person yet (the server then prints an invite for the first one).
+pub async fn is_empty(accounts: &Db) -> ApiResult<bool> {
+    Ok(crate::accounts::people_count(accounts).await? == 0)
 }
 
 #[cfg(test)]
@@ -478,16 +480,20 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_account_joins_no_channel() {
-        let (db, folder) = database("no-channel").await;
+        let folder = std::env::temp_dir().join(format!("polybius-no-channel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let state = crate::open_workspace(crate::layout::Layout::legacy(&folder)).await.unwrap();
+        let db = state.db.clone();
         // The first account is the admin's, with no channel made for it; the other invite the server printed is spent.
-        let printed = [create_invite(&db, None).await.unwrap(), create_invite(&db, None).await.unwrap()];
-        let ada = create_account(&db, "ada", "Ada", "!", &token_hash(&printed[0].token)).await.unwrap();
+        let printed = [create_invite(&state, None).await.unwrap(), create_invite(&state, None).await.unwrap()];
+        let ada = create_account(&state, "ada", "Ada", "!", &token_hash(&printed[0].token)).await.unwrap();
         assert!(ada.role == Role::Head && ada.may_update);
         assert!(crate::access::powers(&db, &ada).await.unwrap().admin);
         assert_eq!(user_by_id(&db, ada.id).await.unwrap().as_ref(), Some(&ada));
         assert_eq!(count(&db, "SELECT COUNT(*) FROM channels").await, 0);
         assert_eq!(count(&db, "SELECT COUNT(*) FROM members").await, 0);
-        let spent = create_account(&db, "bob", "Bob", "!", &token_hash(&printed[1].token)).await;
+        let spent = create_account(&state, "bob", "Bob", "!", &token_hash(&printed[1].token)).await;
         assert!(matches!(spent, Err(ApiError::Forbidden(_))));
 
         // The admin makes a channel: someone invited then joins it only once the admin adds them.
@@ -500,21 +506,25 @@ mod tests {
             )
             .await
             .unwrap();
-        let invite = create_invite(&db, Some(ada.id)).await.unwrap();
-        let bo = create_account(&db, "bo", "Bo", "!", &token_hash(&invite.token)).await.unwrap();
+        let invite = create_invite(&state, Some(ada.id)).await.unwrap();
+        let bo = create_account(&state, "bo", "Bo", "!", &token_hash(&invite.token)).await.unwrap();
         assert!(bo.role == Role::Member && !bo.may_update);
         assert!(!crate::access::powers(&db, &bo).await.unwrap().admin);
         assert_eq!(user_by_id(&db, bo.id).await.unwrap().as_ref(), Some(&bo));
         assert_eq!(count(&db, &format!("SELECT COUNT(*) FROM members WHERE user_id = {}", bo.id)).await, 0);
         assert_eq!(count(&db, "SELECT COUNT(*) FROM members").await, 1);
         // An invite makes one account, and a username is one person's.
-        let again = create_account(&db, "cy", "Cy", "!", &token_hash(&invite.token)).await;
+        let again = create_account(&state, "cy", "Cy", "!", &token_hash(&invite.token)).await;
         assert!(matches!(again, Err(ApiError::Forbidden(_))));
-        let other = create_invite(&db, Some(ada.id)).await.unwrap();
-        let taken = create_account(&db, "bo", "Bo", "!", &token_hash(&other.token)).await;
+        let other = create_invite(&state, Some(ada.id)).await.unwrap();
+        let taken = create_account(&state, "bo", "Bo", "!", &token_hash(&other.token)).await;
         assert!(matches!(taken, Err(ApiError::Conflict(_))));
-        drop(db);
-        std::fs::remove_dir_all(&folder).unwrap();
+        // The accounts are the installation's: each in it, with their role in the workspace; the invites spent there.
+        let in_it = crate::accounts::memberships(&state.accounts, bo.id).await.unwrap();
+        assert_eq!(in_it.iter().map(|(w, role)| (w.id, *role)).collect::<Vec<_>>(), vec![(1, Role::Member)]);
+        assert_eq!(count(&state.accounts, "SELECT COUNT(*) FROM invites WHERE used_by IS NOT NULL").await, 2);
+        drop((db, state));
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[tokio::test]
@@ -524,7 +534,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
         let state = crate::open_workspace(crate::layout::Layout::legacy(&data)).await.unwrap();
-        let invite = create_invite(&state.db, None).await.unwrap();
+        let invite = create_invite(&state, None).await.unwrap();
         // A client from before these were asked: the defaults (signed, the agents committing in one's name).
         let older: SignUp = serde_json::from_value(serde_json::json!({
             "invite": invite.token, "username": "ada", "display_name": "Ada", "password": "a long password",
@@ -536,10 +546,10 @@ mod tests {
         let derived = crate::repos::Identity::of(&ada, &state.public_origin);
         assert_eq!((settings.name, settings.email), (derived.name, derived.address));
         assert!(settings.sign && settings.agents_commit && settings.public_key.is_some());
-        assert!(crate::db::setting(&state.db, &crate::profile::language_key(ada.id)).await.unwrap().is_none());
+        assert!(crate::db::setting(&state.accounts, &crate::profile::language_key(ada.id)).await.unwrap().is_none());
 
         // One who chose: their name and address on commits, unsigned, the agents in their own names, in French.
-        let invite = create_invite(&state.db, Some(ada.id)).await.unwrap();
+        let invite = create_invite(&state, Some(ada.id)).await.unwrap();
         let form = SignUp {
             invite: invite.token,
             username: "bo".into(),
@@ -555,7 +565,10 @@ mod tests {
         let settings = crate::signing::get(State(state.clone()), CurrentUser(bo.clone())).await.unwrap().0;
         assert_eq!((settings.name.as_str(), settings.email.as_str()), ("Bo B.", "bo@example.com"));
         assert!(!settings.sign && !settings.agents_commit && settings.public_key.is_none());
-        assert_eq!(crate::db::setting(&state.db, &crate::profile::language_key(bo.id)).await.unwrap().as_deref(), Some("fr"));
+        assert_eq!(
+            crate::db::setting(&state.accounts, &crate::profile::language_key(bo.id)).await.unwrap().as_deref(),
+            Some("fr")
+        );
         // Signing turned on later makes the key; a bad address is refused, at sign-up too.
         let on = polybius_protocol::EditCommits { sign: Some(true), ..Default::default() };
         let settings = crate::signing::edit(State(state.clone()), CurrentUser(bo.clone()), Json(on)).await.unwrap().0;
@@ -565,7 +578,7 @@ mod tests {
         let rotated = crate::signing::rotate(State(state.clone()), CurrentUser(bo.clone())).await.unwrap().0;
         assert_ne!(rotated.public_key, settings.public_key);
         assert_eq!(rotated.retired_keys.len(), 1);
-        let invite = create_invite(&state.db, Some(ada.id)).await.unwrap();
+        let invite = create_invite(&state, Some(ada.id)).await.unwrap();
         let refused: SignUp = serde_json::from_value(serde_json::json!({
             "invite": invite.token, "username": "cy", "display_name": "Cy", "password": "a third long password",
             "commit_email": "not an address",

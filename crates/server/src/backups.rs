@@ -74,7 +74,7 @@ pub const MIRROR: &str = "polybius-backup";
 
 /// Where backups go (see `folder_in`).
 pub async fn folder(state: &AppState) -> ApiResult<Option<PathBuf>> {
-    folder_in(&state.db, &state.layout).await
+    folder_in(&state.accounts, &state.layout).await
 }
 
 /// Where backups go, from the database alone (for a restore, the server stopped): in the folder chosen for them (see
@@ -98,7 +98,7 @@ pub async fn chosen_in(db: &crate::db::Db) -> ApiResult<Option<PathBuf>> {
 }
 
 async fn keep(state: &AppState) -> ApiResult<i64> {
-    Ok(setting(&state.db, "backup_keep").await?.and_then(|k| k.parse().ok()).filter(|k| *k >= 1).unwrap_or(KEEP))
+    Ok(setting(&state.accounts, "backup_keep").await?.and_then(|k| k.parse().ok()).filter(|k| *k >= 1).unwrap_or(KEEP))
 }
 
 /// The backups in a place, newest first.
@@ -357,6 +357,68 @@ async fn copy_workspace(state: &AppState, folder: &FsPath, started: &mut Option<
             .map_err(|e| failed("make its folder private", e))?;
     }
     let mut copied = Copied::default();
+    // The installation's accounts, held while they are copied (with their write-ahead log), so the copy is one moment
+    // of them; then each workspace (the first with the installation's own parts: its keys, its environment file, the
+    // people's pictures).
+    {
+        let conn = state.accounts.conn().await;
+        let _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)", ()).await;
+        let accounts = state.layout.accounts();
+        let mut log = accounts.clone().into_os_string();
+        log.push("-wal");
+        for source in [accounts, PathBuf::from(log)] {
+            if let Ok(meta) = std::fs::metadata(&source) {
+                let to = target.join(in_backup(&state.layout, &source));
+                if let Some(parent) = to.parent() {
+                    tokio::fs::create_dir_all(parent).await.map_err(|e| failed("copy the accounts", e))?;
+                }
+                tokio::fs::copy(&source, &to).await.map_err(|e| failed("copy the accounts", e))?;
+                copied.size += i64::try_from(meta.len()).unwrap_or(0);
+                copied.new += i64::try_from(meta.len()).unwrap_or(0);
+            }
+        }
+    }
+    let mut workspaces = vec![state.clone()];
+    if state.layout.is_v2() {
+        workspaces.extend(state.install.all().into_iter().filter(|w| w.workspace.id != state.workspace.id));
+    }
+    for (n, workspace) in workspaces.iter().enumerate() {
+        let part = copy_parts(workspace, &target, last.clone(), n == 0).await?;
+        copied.size += part.size;
+        copied.new += part.new;
+    }
+
+    let about = About { made_at, version: env!("CARGO_PKG_VERSION").to_owned(), size: copied.size };
+    let written = serde_json::to_vec_pretty(&about).map_err(|_| ApiError::Internal)?;
+    tokio::fs::write(target.join("backup.json"), written).await.map_err(|e| failed("finish", e))?;
+    let finished = folder.join(&name);
+    tokio::fs::rename(&target, &finished).await.map_err(|e| failed("finish", e))?;
+    tracing::info!(
+        "Backed up the workspace in {} ({} MB, {} MB of it new).",
+        finished.display(),
+        copied.size / 1_000_000,
+        copied.new / 1_000_000
+    );
+    // The oldest go, beyond what is kept.
+    let keep = usize::try_from(keep(state).await.unwrap_or(KEEP)).unwrap_or(14);
+    for old in list(folder).into_iter().skip(keep) {
+        if let Err(e) = tokio::fs::remove_dir_all(folder.join(&old.name)).await {
+            tracing::warn!("The old backup {} could not be removed: {e}", old.name);
+        }
+    }
+    Ok(Backup { name, made_at, size: copied.size })
+}
+
+/// Copies one workspace's parts into the backup being made in `target` (the last backup, if any, in `last`): its
+/// database, its repositories, its files, its channels' data folders, its agent's home; and with `installation`, the
+/// installation's own (its keys, its environment file, the people's pictures, the layout's record).
+async fn copy_parts(state: &AppState, target: &FsPath, last: Option<PathBuf>, installation: bool) -> ApiResult<Copied> {
+    let failed = |what: &str, e: std::io::Error| {
+        tracing::error!("A backup could not {what}: {e}");
+        ApiError::BadRequest(format!("The backup could not {what}: {e}."))
+    };
+    let target = target.to_owned();
+    let mut copied = Copied::default();
     let layout = state.layout.clone();
 
     // The database, held while it is copied (with its write-ahead log), so the copy is one moment of it.
@@ -405,7 +467,11 @@ async fn copy_workspace(state: &AppState, folder: &FsPath, started: &mut Option<
         let mut copied = Copied::default();
         let last = last_folder.as_deref();
         let legacy_name = |path: &FsPath| path.strip_prefix(layout.root()).ok().map(FsPath::to_owned);
-        for from in [layout.files(), layout.avatars(), layout.folders(), layout.instructions_history()] {
+        let mut shared = vec![layout.files(), layout.avatars(), layout.folders(), layout.instructions_history()];
+        if installation && layout.people_avatars() != layout.avatars() {
+            shared.push(layout.people_avatars());
+        }
+        for from in shared {
             if from.is_dir() {
                 let placed = in_backup(&layout, &from);
                 let last = in_last(last, &placed, legacy_name(&from).as_deref()).filter(|l| l.is_dir());
@@ -427,7 +493,7 @@ async fn copy_workspace(state: &AppState, folder: &FsPath, started: &mut Option<
         }
         // Polybius's keys (the push key, the commits' signing keys), as they are: private.
         let keys = layout.keys();
-        if keys.is_dir() {
+        if installation && keys.is_dir() {
             let placed = in_backup(&layout, &keys);
             let last = in_last(last, &placed, Some(FsPath::new("keys"))).filter(|l| l.is_dir());
             copy_tree(&keys, &target_folder.join(&placed), last.as_deref(), &mut copied)?;
@@ -439,7 +505,8 @@ async fn copy_workspace(state: &AppState, folder: &FsPath, started: &mut Option<
             (layout.data().join(crate::layout::RECORD), crate::layout::RECORD),
         ];
         for (from, legacy) in files {
-            if from.starts_with(&keys) {
+            // (The installation's own once, with the first workspace; each workspace's instructions with it.)
+            if from.starts_with(&keys) || (!installation && legacy != crate::work::INSTRUCTIONS) {
                 continue;
             }
             if let Ok(meta) = std::fs::metadata(&from)
@@ -468,26 +535,7 @@ async fn copy_workspace(state: &AppState, folder: &FsPath, started: &mut Option<
     .map_err(|e| failed("copy the files", e))?;
     copied.size += rest.size;
     copied.new += rest.new;
-
-    let about = About { made_at, version: env!("CARGO_PKG_VERSION").to_owned(), size: copied.size };
-    let written = serde_json::to_vec_pretty(&about).map_err(|_| ApiError::Internal)?;
-    tokio::fs::write(target.join("backup.json"), written).await.map_err(|e| failed("finish", e))?;
-    let finished = folder.join(&name);
-    tokio::fs::rename(&target, &finished).await.map_err(|e| failed("finish", e))?;
-    tracing::info!(
-        "Backed up the workspace in {} ({} MB, {} MB of it new).",
-        finished.display(),
-        copied.size / 1_000_000,
-        copied.new / 1_000_000
-    );
-    // The oldest go, beyond what is kept.
-    let keep = usize::try_from(keep(state).await.unwrap_or(KEEP)).unwrap_or(14);
-    for old in list(folder).into_iter().skip(keep) {
-        if let Err(e) = tokio::fs::remove_dir_all(folder.join(&old.name)).await {
-            tracing::warn!("The old backup {} could not be removed: {e}", old.name);
-        }
-    }
-    Ok(Backup { name, made_at, size: copied.size })
+    Ok(copied)
 }
 
 /// Makes the day's backup whenever it is due, as long as the server runs.
@@ -570,7 +618,7 @@ async fn overview(state: &AppState) -> ApiResult<Backups> {
     };
     let problem = PROBLEM.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     // (The folder as chosen: the new layout's backups are in its `polybius-backup/`.)
-    let chosen = chosen_in(&state.db).await?;
+    let chosen = chosen_in(&state.accounts).await?;
     Ok(Backups {
         folder: chosen.map(|f| f.to_string_lossy().into_owned()),
         keep: keep(state).await?,
@@ -614,18 +662,18 @@ pub async fn set(state: &AppState, folder: Option<&str>, keep: Option<i64>) -> A
     }
     if let Some(raw) = folder {
         if raw.trim().is_empty() {
-            set_setting(&state.db, "backup_folder", Some("")).await?;
+            set_setting(&state.accounts, "backup_folder", Some("")).await?;
         } else {
             let folder = check_folder(state, raw).await?;
-            set_setting(&state.db, "backup_folder", Some(&folder.to_string_lossy())).await?;
+            set_setting(&state.accounts, "backup_folder", Some(&folder.to_string_lossy())).await?;
         }
         // (Chosen in the new layout: the folder holding `polybius-backup/`, nothing to settle.)
         if state.layout.is_v2() {
-            set_setting(&state.db, crate::layout::migrate::BACKUPS_SETTLED, Some("2")).await?;
+            set_setting(&state.accounts, crate::layout::migrate::BACKUPS_SETTLED, Some("2")).await?;
         }
     }
     if let Some(keep) = keep {
-        set_setting(&state.db, "backup_keep", Some(&keep.to_string())).await?;
+        set_setting(&state.accounts, "backup_keep", Some(&keep.to_string())).await?;
     }
     self::folder(state).await
 }
@@ -658,14 +706,25 @@ struct Source {
 }
 
 impl Source {
-    fn of(backup: &FsPath) -> Source {
+    /// The backup at `backup`, for the workspace laid out as `layout`: in a mirror of the new layout, its workspace's
+    /// folder by its name when the backup has it (a backup of several workspaces), else the first there.
+    fn of(backup: &FsPath, layout: &Layout) -> Source {
         let workspaces = backup.join("polybius").join("workspaces");
-        let workspace = std::fs::read_dir(&workspaces)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .find(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-            .map(|e| e.path());
+        let named = match layout {
+            Layout::V2 { workspace, .. } => Some(workspaces.join(workspace)).filter(|w| w.is_dir()),
+            Layout::Legacy { .. } => None,
+        };
+        let workspace = named.or_else(|| {
+            let mut found: Vec<PathBuf> = std::fs::read_dir(&workspaces)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|e| e.path())
+                .collect();
+            found.sort();
+            found.into_iter().next()
+        });
         match workspace {
             Some(workspace) => Source { workspace, program: backup.join(".polybius"), mirror: true },
             None => Source { workspace: backup.to_owned(), program: backup.to_owned(), mirror: false },
@@ -674,6 +733,15 @@ impl Source {
 
     fn database(&self) -> PathBuf {
         self.workspace.join(if self.mirror { "workspace.db" } else { "polybius.db" })
+    }
+
+    /// The installation's accounts in it (none in a backup made before them): beside the workspaces in a mirror of the
+    /// new layout, beside the database in the legacy one.
+    fn accounts(&self) -> PathBuf {
+        match (self.mirror, self.workspace.parent().and_then(FsPath::parent)) {
+            (true, Some(data)) => data.join(crate::accounts::FILE),
+            _ => self.workspace.join(crate::accounts::FILE),
+        }
     }
 
     fn database_log(&self) -> PathBuf {
@@ -785,7 +853,7 @@ pub async fn restore(layout: &Layout, backup: &FsPath) -> std::io::Result<PathBu
     if !backup.join("backup.json").is_file() {
         return Err(std::io::Error::other(format!("{} is not a backup of Polybius.", backup.display())));
     }
-    let source = Source::of(backup);
+    let source = Source::of(backup, layout);
     if !source.database().is_file() {
         return Err(std::io::Error::other(format!("{} has no database: nothing was restored.", backup.display())));
     }
@@ -818,6 +886,23 @@ pub async fn restore(layout: &Layout, backup: &FsPath) -> std::io::Result<PathBu
     // (The push key, beside the keys in a backup of the legacy layout, in them in the new one's.)
     let push_key = if source.mirror { source.program.join("keys").join("push.key") } else { source.program.join("push.key") };
     parts.push((Some(push_key), layout.push_key()));
+    // The installation's accounts, with the backup's other parts (a backup from before them leaves those there as they
+    // are); and, in the new layout, the people's pictures.
+    let accounts = source.accounts();
+    if accounts.is_file() {
+        let beside = |path: &FsPath, suffix: &str| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            PathBuf::from(name)
+        };
+        parts.push((None, beside(&layout.accounts(), "-shm")));
+        parts.push((Some(beside(&accounts, "-wal")), beside(&layout.accounts(), "-wal")));
+        parts.push((Some(accounts), layout.accounts()));
+        if source.mirror && layout.people_avatars() != layout.avatars() {
+            let people = source.workspace.parent().and_then(FsPath::parent).map(|data| data.join("avatars"));
+            parts.push((people, layout.people_avatars()));
+        }
+    }
     let copied = async {
         // The database first: going from one layout to the other, it names the repositories' channels.
         for (from, to) in &parts[..2] {
@@ -1135,7 +1220,7 @@ mod tests {
         std::fs::copy(&log, earlier.join("channels/general/data/runs/loss.log")).unwrap();
         let modified = std::fs::metadata(&log).unwrap().modified().unwrap();
         std::fs::File::open(earlier.join("channels/general/data/runs/loss.log")).unwrap().set_modified(modified).unwrap();
-        crate::db::set_setting(&state.db, "backup_folder", Some(&chosen.to_string_lossy())).await.unwrap();
+        crate::db::set_setting(&state.accounts, "backup_folder", Some(&chosen.to_string_lossy())).await.unwrap();
         assert_eq!(folder(&state).await.unwrap(), Some(chosen.join("polybius-backup")));
         let made = made(&state, &place).await;
         let backup = place.join(&made.name);

@@ -3,6 +3,7 @@
 //! `Blueprint.md`).
 
 mod access;
+mod accounts;
 mod address;
 mod agent_access;
 mod agent_tools;
@@ -69,6 +70,7 @@ mod updates;
 mod voice;
 mod wake;
 mod work;
+mod workspaces;
 mod writing;
 
 use std::{env, path::PathBuf};
@@ -107,6 +109,24 @@ pub struct AppState {
     /// Held while a change checks something and then writes (a channel's name is free, a thread still exists, a note
     /// was not changed meanwhile), so two such changes never interleave. Reads never take it.
     pub writes: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// The installation's accounts (see `accounts`): the people and agents, sessions, invites, devices, the powers
+    /// over the server and its settings.
+    pub accounts: Db,
+    /// Which workspace this is (see `workspaces`).
+    pub workspace: std::sync::Arc<workspaces::Here>,
+    /// The installation, with every workspace it serves.
+    pub install: std::sync::Arc<workspaces::Installation>,
+}
+
+impl AppState {
+    /// The state of the workspace that numbered `id` (a channel, a message, a file: see `accounts::ID_SPAN`), if the
+    /// installation serves it; else this one.
+    pub fn in_workspace_of(&self, id: polybius_protocol::Id) -> AppState {
+        match self.install.of_channel(id) {
+            Some(state) => state,
+            None => self.clone(),
+        }
+    }
 }
 
 /// Removes the temporary files an interrupted run left in the project folders (hidden `.*.part` files).
@@ -244,6 +264,9 @@ fn api() -> Router<AppState> {
             put(profile::set_avatar).delete(profile::remove_avatar).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
         .route("/invites", post(auth::invite))
+        .route("/invites/accept", post(workspaces::accept_invite))
+        .route("/invites/{token}", get(workspaces::invite_info))
+        .route("/workspaces", get(workspaces::list).post(workspaces::make))
         .route("/parties", get(parties::list))
         .route("/parties/{id}", patch(parties::edit))
         .route("/parties/{id}/head", put(access::edit_head))
@@ -397,9 +420,18 @@ pub fn lock_workspace(layout: &Layout) -> Result<WorkspaceLock> {
     Ok(WorkspaceLock(file))
 }
 
-/// Opens the workspace laid out as `layout` says: its folders made, its database migrated, git found. What the server
+/// Opens the workspace laid out as `layout` says: its folders made, its database migrated, the installation's accounts
+/// opened beside it (the workspace adopted into them at their first start: see `accounts`), git found. What the server
 /// and the command line share; the caller holds the workspace's lock.
 pub async fn open_workspace(layout: Layout) -> Result<AppState> {
+    let (layout, db) = open_database(layout).await?;
+    let (accounts, row) = accounts::open(&layout, &db).await?;
+    let install = workspaces::Installation::new(accounts);
+    open_in(&install, layout, db, &row).await
+}
+
+/// A workspace's folders made and its database opened and migrated, as laid out by `layout` (made absolute).
+pub async fn open_database(layout: Layout) -> Result<(Layout, Db)> {
     address::own_address()?;
     // Absolute, so the paths handed to other programs (the transcription command) work wherever they run.
     let layout = layout.resolved().context(format!("Could not resolve the data folder {}.", layout.root().display()))?;
@@ -408,8 +440,8 @@ pub async fn open_workspace(layout: Layout) -> Result<AppState> {
     if let Err(problem) = crate::layout::guard(&layout) {
         mabe::bail!("{problem}");
     }
-    let (files, folders, avatars) = (layout.files(), layout.folders(), layout.avatars());
-    for dir in [&files, &folders, &avatars] {
+    let (files, folders, avatars, people) = (layout.files(), layout.folders(), layout.avatars(), layout.people_avatars());
+    for dir in [&files, &folders, &avatars, &people] {
         std::fs::create_dir_all(dir).context(format!("Could not create the data folder {}.", dir.display()))?;
     }
     // The data folder ignores itself, so a workspace's data can never be committed by mistake when it lives inside a
@@ -432,12 +464,28 @@ pub async fn open_workspace(layout: Layout) -> Result<AppState> {
     let db_path = layout.database().to_string_lossy().into_owned();
     let db = Db::open(&db_path).await?;
     crate::layout::note_established(&layout).context("Could not note the new layout in the data folder.")?;
-    // What always holds of roles and powers: a head, a lead in each channel.
-    access::settle(&db).await.context("Could not settle the workspace's roles.")?;
+    Ok((layout, db))
+}
+
+/// Opens a workspace of the installation `install`, laid out as `layout`, its database `db` open, as the accounts know
+/// it (`row`): its copy of its parties written from the accounts, what always holds of its roles settled, its
+/// repositories ready; then served by the installation.
+pub async fn open_in(
+    install: &std::sync::Arc<workspaces::Installation>,
+    layout: Layout,
+    db: Db,
+    row: &accounts::WorkspaceRow,
+) -> Result<AppState> {
+    let accounts = install.accounts.clone();
+    // Its own ids from its own range (a workspace made after the first), and its copy of its parties and of the
+    // server's powers, as the accounts keep them.
+    accounts::seed_ids(&db, row.id_base).await.context("Could not give the workspace its ids.")?;
+    accounts::mirror_parties(&accounts, &db, row.id, None).await.context("Could not copy the workspace's parties.")?;
+    accounts::mirror_grants(&accounts, &db).await.context("Could not copy the server's powers.")?;
     // The address people open, with the port chosen (the origin checked against keeps the port the server started
     // with; a page from another port passes as the server's own host).
-    let url = address::url_in(&db).await.context("Could not read the workspace's address.")?;
-    let push = match push::load_guarded(&db, &layout).await {
+    let url = address::url_in(&accounts).await.context("Could not read the workspace's address.")?;
+    let push = match push::load_guarded(&accounts, &layout).await {
         Ok(keys) => Some(std::sync::Arc::new(keys)),
         Err(e) => {
             tracing::error!("Notifications are off: {e}");
@@ -462,7 +510,12 @@ pub async fn open_workspace(layout: Layout) -> Result<AppState> {
         secure_cookies: url.starts_with("https://"),
         public_origin: origin_of(&url),
         writes: std::sync::Arc::default(),
+        accounts,
+        workspace: std::sync::Arc::new(workspaces::Here::of(row)),
+        install: install.clone(),
     };
+    // What always holds of roles and powers: a head, a lead in each channel.
+    access::settle(&state).await.context("Could not settle the workspace's roles.")?;
     // The branch new repositories start on, what the agent reads and from when messages are unread, at the first start
     // with none (before any repository is made), then every channel is a repository: those made before are made so,
     // and their folders brought in.
@@ -475,6 +528,7 @@ pub async fn open_workspace(layout: Layout) -> Result<AppState> {
     folders::bring_in_folders(&state).await;
     // Drafts the server left when it stopped are committed now.
     folders::flush_all_drafts(&state).await;
+    install.register(state.clone());
     Ok(state)
 }
 
@@ -489,53 +543,54 @@ pub async fn serve(layout: Layout) -> Result<()> {
     let _lock = lock_workspace(&layout)?;
     // (A version just installed that already failed to start is rolled back here, before it opens the workspace.)
     deploy::recover(&layout);
+    // The installation's first workspace (the one its accounts adopted), then every other it has.
     let state = open_workspace(layout.clone()).await?;
-    // (A change of the workspace's instructions the server stopped in the middle of is finished first.)
-    instructions::recover(&state.layout);
+    let install = state.install.clone();
+    workspaces::open_others(&install, &state.layout).await;
+    // (A change of a workspace's instructions the server stopped in the middle of is finished first.)
+    for workspace in install.all() {
+        instructions::recover(&workspace.layout);
+    }
     // The invite printed at the last start is withdrawn, and a new one printed while there is no account (those made
     // with `polybius invite` stay).
-    auth::forget_startup_invite(&state.db).await.context("Could not withdraw the earlier invite.")?;
-    if auth::is_empty(&state.db).await.context("Could not count the accounts.")? {
-        let invite = auth::startup_invite(&state.db).await.context("Could not create the first invite.")?;
-        let url = address::url_in(&state.db).await.context("Could not read the workspace's address.")?;
+    auth::forget_startup_invite(&state.accounts).await.context("Could not withdraw the earlier invite.")?;
+    if auth::is_empty(&state.accounts).await.context("Could not count the accounts.")? {
+        let invite = auth::startup_invite(&state).await.context("Could not create the first invite.")?;
+        let url = address::url_in(&state.accounts).await.context("Could not read the workspace's address.")?;
         tracing::info!("No account yet. Create the first one (the workspace's admin) at {url}/?invite={}", invite.token);
     }
-    let addr = address::listen_address(&state.db).await.context("Could not read the workspace's port.")?;
+    let addr = address::listen_address(&state.accounts).await.context("Could not read the workspace's port.")?;
     let web = state.layout.web();
-    agents::ensure(&state).await;
-    // What the agent kept from before its container showed a fixed view comes where the view shows it, before any of
-    // its work starts (see `work::view`).
-    let worked = work::view::settle(&state.layout);
-    work::view::settle_notice(&state.db, worked).await;
-    approvals::expire_left(&state).await;
+    // Each workspace's own: its agent, its looks, who is here, the time spent, the drafts.
+    for workspace in install.all() {
+        workspaces::start(&workspace).await;
+    }
+    // The installation's own, run once: backups, builds, the server's resources, the terminals, updates, the command
+    // line, the address.
     backups::schedule(state.clone());
     builds::start(&state);
-    looks::start(&state);
-    presence::start(&state).await;
-    screentime::start(&state).await;
     monitor::start(&state);
     terminal::start(&state);
-    drafts::start(&state).await;
     updates::start(&state).await;
     cli::listen(state.clone());
-    address::ensure_front(&state.db).await;
+    address::ensure_front(&state.accounts).await;
 
-    let app = Router::new()
-        .nest("/api", api())
+    let app = workspaces::app(install.clone())
         .fallback_service(ServeDir::new(&web).append_index_html_on_directories(true))
         .layer(axum::middleware::from_fn_with_state(state.clone(), same_origin))
         .layer(axum::middleware::from_fn(page_policy))
         .layer(CompressionLayer::new().compress_when(worth_compressing))
-        .layer(TraceLayer::new_for_http())
-        .with_state(state.clone());
+        .layer(TraceLayer::new_for_http());
 
     let first = tokio::net::TcpListener::bind(addr).await.context(format!("Could not listen on {addr}."))?;
     deploy::started(&state);
     // A workspace in the legacy layout moves to the new one once this version has served a while (see `migrate`).
     layout::migrate::schedule(&state);
-    // What was asked of the agent and not answered when the server stopped runs again.
-    pending::resume(&state);
-    tracing::info!("Polybius serving the web client from {}, data in {}", web.display(), state.layout.root().display());
+    // What was asked of each agent and not answered when the server stopped runs again.
+    for workspace in install.all() {
+        pending::resume(&workspace);
+    }
+    tracing::info!("Polybius serving the web client from {}, data in {}", web.display(), state.layout.data().display());
     let (stop, stopped) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         stop_signal().await;
@@ -578,7 +633,9 @@ pub async fn serve(layout: Layout) -> Result<()> {
     // The messages being written are kept at once, should the connections be slow to close and the system stop the
     // server outright; and again once they are closed. So are the terminals, whose shells end with the server: the next
     // start keeps them, ended.
-    drafts::flush(&state).await;
+    for workspace in install.all() {
+        drafts::flush(&workspace).await;
+    }
     terminal::save();
     for task in serving {
         if let Ok(Err(e)) = task.await {
@@ -586,8 +643,10 @@ pub async fn serve(layout: Layout) -> Result<()> {
         }
     }
     // What is being written is committed before the server goes, and the messages being written are kept.
-    folders::flush_all_drafts(&state).await;
-    drafts::flush(&state).await;
+    for workspace in install.all() {
+        folders::flush_all_drafts(&workspace).await;
+        drafts::flush(&workspace).await;
+    }
     terminal::save();
     cli::forget_socket(&state);
     Ok(())

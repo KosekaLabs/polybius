@@ -76,7 +76,7 @@ pub async fn choices(state: &AppState, user: &User) -> Choices {
     if user.is_agent {
         return Choices { identity: derived, sign: true, agents_commit: false };
     }
-    let get = |key: String| async move { crate::db::setting(&state.db, &key).await.ok().flatten() };
+    let get = |key: String| async move { crate::db::setting(&state.accounts, &key).await.ok().flatten() };
     let name = get(name_key(user.id)).await.filter(|n| !n.is_empty()).unwrap_or(derived.name);
     let address = get(email_key(user.id)).await.filter(|a| !a.is_empty()).unwrap_or(derived.address);
     let sign = get(sign_key(user.id)).await.is_none_or(|v| v != "off");
@@ -346,7 +346,7 @@ async fn keep(state: &AppState, me: &User, form: &EditCommits) -> ApiResult<()> 
     let bad = |problem: &'static str| ApiError::BadRequest(problem.into());
     let name = form.name.as_deref().map(polybius_protocol::clean_commit_name).transpose().map_err(bad)?;
     let email = form.email.as_deref().map(polybius_protocol::clean_commit_email).transpose().map_err(bad)?;
-    let db = &state.db;
+    let db = &state.accounts;
     if let Some(name) = &name {
         crate::db::set_setting(db, &name_key(me.id), (!name.is_empty()).then_some(name.as_str())).await?;
     }

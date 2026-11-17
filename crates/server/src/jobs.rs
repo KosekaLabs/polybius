@@ -299,18 +299,24 @@ pub fn using_tools() -> Vec<Place> {
     running().iter().filter(|r| !r.job.waiting && r.tools > 0).map(|r| (r.job.channel_id, r.job.thread_root)).collect()
 }
 
-/// `GET /api/agent/jobs`: the pieces of work under way in the conversations one is in.
-pub async fn list(CurrentUser(me): CurrentUser) -> Json<Vec<AgentJob>> {
-    Json(running().iter().filter(|r| r.audience.contains(&me.id)).map(|r| r.job.clone()).collect())
+/// Whether a piece of work is in the workspace `state` (by its conversation's number: see `accounts::ID_SPAN`).
+fn in_workspace(state: &AppState, entry: &Running) -> bool {
+    crate::accounts::workspace_of_id(entry.job.channel_id) == state.workspace.id
 }
 
-/// `POST /api/agent/stop`: stops the work under way in a place (only a head may). What it did so far comes in onto a
-/// branch of its own, and its answer says who stopped it.
-pub async fn stop(CurrentUser(me): CurrentUser, Json(form): Json<StopAgent>) -> ApiResult<()> {
+/// `GET /api/agent/jobs`: the pieces of work under way in the conversations one is in, in this workspace.
+pub async fn list(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> Json<Vec<AgentJob>> {
+    Json(running().iter().filter(|r| r.audience.contains(&me.id) && in_workspace(&state, r)).map(|r| r.job.clone()).collect())
+}
+
+/// `POST /api/agent/stop`: stops the work under way in a place of this workspace (only a head may). What it did so far
+/// comes in onto a branch of its own, and its answer says who stopped it.
+pub async fn stop(State(state): State<AppState>, CurrentUser(me): CurrentUser, Json(form): Json<StopAgent>) -> ApiResult<()> {
     crate::access::require_role(&me, polybius_protocol::access::Act::StopAgentWork)?;
     let list = running();
     let here: Vec<&Running> = list
         .iter()
+        .filter(|r| in_workspace(&state, r))
         .filter(|r| (r.job.channel_id, r.job.thread_root) == (form.channel_id, form.thread_root))
         .filter(|r| form.id.is_none_or(|id| r.id == id))
         .collect();
@@ -372,11 +378,12 @@ fn stop_agent_work(list: &[Running], agent: Id, who: &str) -> u32 {
     u32::try_from(places.len()).unwrap_or(u32::MAX)
 }
 
-/// `GET /api/agents/work`: in how many places each agent has work under way, wherever it is (a head only, who stops
+/// `GET /api/agents/work`: in how many places each of this workspace's agents has work under way (a head only, who stops
 /// it from the settings).
-pub async fn work(CurrentUser(me): CurrentUser) -> ApiResult<Json<Vec<AgentWork>>> {
+pub async fn work(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Vec<AgentWork>>> {
     crate::access::require_role(&me, polybius_protocol::access::Act::StopAgentWork)?;
-    Ok(Json(work_of_agents(&running())))
+    let agents: HashSet<Id> = crate::auth::all_users(&state.db).await?.iter().filter(|u| u.is_agent).map(|u| u.id).collect();
+    Ok(Json(work_of_agents(&running()).into_iter().filter(|w| agents.contains(&w.user_id)).collect()))
 }
 
 /// `POST /api/agents/{id}/stop`: stops all of an agent's work under way, in every place (only a head may). Each
@@ -751,15 +758,31 @@ mod tests {
             waiting: false,
         };
         let id = job.id;
+        // (Another workspace's work, in a place numbered in its own range.)
+        let (elsewhere, _) = watch::channel(None);
+        let mut other = job.clone();
+        other.id = NEXT.fetch_add(1, Ordering::Relaxed);
+        other.channel_id = crate::accounts::ID_SPAN + 5;
+        let other_id = other.id;
         running().push(Running { id, job, audience: vec![asker, admin], tools: 0, stop: sender });
+        running().push(Running { id: other_id, job: other, audience: vec![asker, admin], tools: 0, stop: elsewhere });
+        let (state, data, _) = crate::deploy::tests::people("jobs-stop").await;
         let form = || Json(StopAgent { channel_id, thread_root: None, id: None });
         // Not even the one who asked for it.
-        let denied = stop(CurrentUser(user(asker, false)), form()).await;
+        let denied = stop(State(state.clone()), CurrentUser(user(asker, false)), form()).await;
         assert!(matches!(denied, Err(ApiError::Forbidden(_))));
         assert_eq!(*stopped.borrow(), None);
-        stop(CurrentUser(user(admin, true)), form()).await.unwrap();
+        // Only the workspace's own work is listed, and stopped, there.
+        let listed = list(State(state.clone()), CurrentUser(user(asker, false))).await.0;
+        assert!(listed.iter().any(|j| j.id == id) && listed.iter().all(|j| j.id != other_id));
+        let there = Json(StopAgent { channel_id: crate::accounts::ID_SPAN + 5, thread_root: None, id: None });
+        let refused = stop(State(state.clone()), CurrentUser(user(admin, true)), there).await;
+        assert!(matches!(refused, Err(ApiError::NotFound(_))));
+        stop(State(state.clone()), CurrentUser(user(admin, true)), form()).await.unwrap();
         assert_eq!(stopped.borrow().as_deref(), Some("U42"));
-        running().retain(|r| r.id != id);
+        running().retain(|r| r.id != id && r.id != other_id);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[tokio::test]
@@ -801,7 +824,10 @@ mod tests {
         // Only a head sees where the agents' work stands.
         let member: polybius_protocol::User =
             serde_json::from_value(json!({ "id": 41, "username": "u41", "display_name": "U41", "role": "member" })).unwrap();
-        assert!(matches!(work(CurrentUser(member)).await, Err(ApiError::Forbidden(_))));
+        let (state, data, _) = crate::deploy::tests::people("jobs-work").await;
+        assert!(matches!(work(State(state.clone()), CurrentUser(member)).await, Err(ApiError::Forbidden(_))));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]

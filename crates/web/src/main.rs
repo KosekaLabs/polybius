@@ -61,12 +61,14 @@ mod ui;
 mod updates;
 mod version;
 mod welcome;
+mod workspaces;
 
 fn main() {
     // First, so that a bug anywhere after shows rather than silently stopping the page.
     crash::show_on_panic();
-    // Before anything shows: the words are made in the language chosen.
+    // Before anything shows: the words are made in the language chosen, and the workspace shown is known.
     i18n::start();
+    api::start_workspace();
     appearance::register_service_worker();
     sycamore::render(app::App);
 }

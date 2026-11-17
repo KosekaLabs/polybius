@@ -625,6 +625,8 @@ pub fn Dialogs() -> View {
                 Dialog::History(id) => {
                     dialog(close, tr("Edit history"), false, crate::message_history::versions_view(store, id))
                 }
+                Dialog::NewWorkspace => dialog(close, tr("New workspace"), false, crate::workspaces::new_workspace(store)),
+                Dialog::JoinWorkspace => dialog(close, tr("Join a workspace"), false, crate::workspaces::join_workspace(store)),
             }),
         })
         }

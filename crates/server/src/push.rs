@@ -78,7 +78,8 @@ const MADE: &str = "push_key_made";
 /// The push key, as `load_or_create` gives it, but never made anew once one was made (moved or lost, the devices
 /// subscribed with it would stop getting notifications without anyone knowing why): then notifications are off until it
 /// is put back.
-pub async fn load_guarded(db: &crate::db::Db, layout: &crate::layout::Layout) -> Result<Keys> {
+pub async fn load_guarded(accounts: &crate::db::Db, layout: &crate::layout::Layout) -> Result<Keys> {
+    let db = accounts;
     let made = crate::db::setting(db, MADE).await.ok().flatten().is_some();
     let path = layout.push_key();
     if made && std::fs::symlink_metadata(&path).is_err() {
@@ -185,6 +186,11 @@ pub async fn send(state: &AppState, user_ids: &[Id], payload: &serde_json::Value
             return;
         }
     };
+    // (Which workspace it is from, so a tap on it opens that one.)
+    let mut payload = payload.clone();
+    if let Some(fields) = payload.as_object_mut() {
+        fields.insert("workspace".into(), serde_json::Value::String(state.workspace.slug.clone()));
+    }
     let plaintext = payload.to_string();
     // The push services want a contact for the server: its address when it has a public one, else a placeholder.
     let subject = if state.public_origin.starts_with("https://") {
@@ -214,7 +220,7 @@ pub async fn send(state: &AppState, user_ids: &[Id], payload: &serde_json::Value
             Ok(response) if matches!(response.status().as_u16(), 404 | 410) => {
                 tracing::info!("A device's push subscription at {origin} is gone ({}): forgotten", response.status());
                 let _ = state
-                    .db
+                    .accounts
                     .conn()
                     .await
                     .execute("DELETE FROM push_subscriptions WHERE endpoint = ?1", [subscription.endpoint.as_str()])
@@ -237,7 +243,7 @@ fn one_off_key() -> Result<SecretKey> {
 
 async fn subscriptions_of(state: &AppState, user_ids: &[Id]) -> ApiResult<Vec<PushSubscription>> {
     let placeholders = vec!["?"; user_ids.len()].join(", ");
-    let conn = state.db.conn().await;
+    let conn = state.accounts.conn().await;
     let mut rows = conn
         .query(
             format!("SELECT endpoint, p256dh, auth FROM push_subscriptions WHERE user_id IN ({placeholders})"),
@@ -338,7 +344,7 @@ pub fn notify(state: &AppState, channel: &Channel, message: &Message, author: &U
 async fn by_language(state: &AppState, people: Vec<Id>) -> Vec<(Spoken, Vec<Id>)> {
     let mut grouped: Vec<(Spoken, Vec<Id>)> = Vec::new();
     for id in people {
-        let language = Spoken::of(&state.db, id).await;
+        let language = Spoken::of(&state.accounts, id).await;
         match grouped.iter_mut().find(|(l, _)| *l == language) {
             Some((_, ids)) => ids.push(id),
             None => grouped.push((language, vec![id])),
@@ -385,7 +391,7 @@ pub async fn subscribe(
     if PublicKey::from_sec1_bytes(&device_key).is_err() || device_key.len() != 65 || auth.len() != 16 {
         return Err(invalid());
     }
-    let conn = state.db.conn().await;
+    let conn = state.accounts.conn().await;
     conn.execute(
         "INSERT OR REPLACE INTO push_subscriptions (endpoint, user_id, p256dh, auth, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
         (form.endpoint.as_str(), me.id, URL_SAFE_NO_PAD.encode(&device_key), URL_SAFE_NO_PAD.encode(&auth), now()),
@@ -401,7 +407,7 @@ pub async fn unsubscribe(
     Json(form): Json<PushEndpoint>,
 ) -> ApiResult<StatusCode> {
     state
-        .db
+        .accounts
         .conn()
         .await
         .execute("DELETE FROM push_subscriptions WHERE endpoint = ?1 AND user_id = ?2", (form.endpoint.as_str(), me.id))
@@ -414,7 +420,7 @@ pub async fn test(State(state): State<AppState>, CurrentUser(me): CurrentUser) -
     if state.push.is_none() {
         return Err(ApiError::NotFound("Notifications are not available.".into()));
     }
-    let language = Spoken::of(&state.db, me.id).await;
+    let language = Spoken::of(&state.accounts, me.id).await;
     let payload = json!({
         "title": "Polybius",
         "body": words("Notifications work on this device.").render(&language),

@@ -347,6 +347,10 @@ pub fn plan(from: &Path, to: &Target, facts: &Facts, installed: &Installed) -> P
         steps.push(Step::Folder { path: folder, private: true });
     }
     steps.push(Step::Folder { path: to.home.join("logs"), private: false });
+    // The installation's accounts (see `accounts`), in the new data folder.
+    for suffix in ["", "-wal", "-shm"] {
+        rename(&mut steps, beside(&old.accounts(), suffix), beside(&new.accounts(), suffix));
+    }
     // The workspace's own files.
     for (old_path, new_path) in [
         (old.database(), new.database()),
@@ -620,6 +624,9 @@ pub fn plan(from: &Path, to: &Target, facts: &Facts, installed: &Installed) -> P
         "polybius.db",
         "polybius.db-wal",
         "polybius.db-shm",
+        "accounts.db",
+        "accounts.db-wal",
+        "accounts.db-shm",
         "files",
         "avatars",
         "folders",
@@ -1028,9 +1035,20 @@ pub const BACKUPS_SETTLED: &str = "backup_folder_layout";
 /// the program running.
 pub async fn prepared(layout: &Layout) -> Result<Plan, String> {
     let db = crate::db::Db::open(&layout.database().to_string_lossy()).await.map_err(|e| e.to_string())?;
-    let facts = Facts::read(&db).await.map_err(|e| e.to_string());
+    let mut facts = Facts::read(&db).await.map_err(|e| e.to_string());
     let _ = db.conn().await.execute("PRAGMA wal_checkpoint(TRUNCATE)", ()).await;
     drop(db);
+    // (The backups' folder is the installation's setting, in its accounts once they are there.)
+    if let Ok(facts) = facts.as_mut()
+        && layout.accounts().is_file()
+        && let Ok(accounts) =
+            crate::db::Db::open_with(&layout.accounts().to_string_lossy(), crate::accounts::ACCOUNT_MIGRATIONS).await
+    {
+        if let Ok(chosen) = crate::db::setting(&accounts, "backup_folder").await {
+            facts.backup_folder = chosen.filter(|f| !f.trim().is_empty());
+        }
+        let _ = accounts.conn().await.execute("PRAGMA wal_checkpoint(TRUNCATE)", ()).await;
+    }
     let installed = Installed::now(layout).ok_or("The server has no home folder to move its folders to.")?;
     let facts = facts?;
     let target = Target::usual(&facts, &installed.user_home);
@@ -1042,7 +1060,9 @@ pub async fn planned(state: &crate::AppState) -> Result<Plan, String> {
     if state.layout.is_v2() {
         return Err(format!("The workspace is in the new layout already: its data in {}.", state.layout.data().display()));
     }
-    let facts = Facts::read(&state.db).await.map_err(|e| e.to_string())?;
+    let mut facts = Facts::read(&state.db).await.map_err(|e| e.to_string())?;
+    facts.backup_folder =
+        crate::db::setting(&state.accounts, "backup_folder").await.map_err(|e| e.to_string())?.filter(|f| !f.trim().is_empty());
     let installed = Installed::now(&state.layout).ok_or("The server has no home folder to move its folders to.")?;
     let target = Target::usual(&facts, &installed.user_home);
     Ok(plan(state.layout.data(), &target, &facts, &installed))
@@ -1173,7 +1193,8 @@ pub async fn move_now(state: &crate::AppState) -> String {
 pub async fn settle(state: &crate::AppState) {
     let layout = &state.layout;
     let Some(recorded) = layout.record() else { return };
-    let db = &state.db;
+    // (The installation's settings, in its accounts.)
+    let db = &state.accounts;
     if let Some(old) = recorded.moved_from.as_deref()
         && let Ok(Some(source)) = crate::db::setting(db, "update_source").await
         && let Ok(inside) = Path::new(source.trim()).strip_prefix(Layout::legacy(old).repositories())
@@ -1289,7 +1310,19 @@ pub async fn undo_directly(layout: &Layout) -> Result<String, String> {
     let _lock = crate::lock_workspace(layout).map_err(|e| e.to_string())?;
     let journal = undo_move(layout.data())?;
     let old = Layout::legacy(&journal.plan.from);
+    // The settings the move changed, as they were: in the workspace's database, and in the installation's accounts
+    // (back beside it), which keep them once they are there.
+    let mut databases = Vec::new();
     if let Ok(db) = crate::db::Db::open(&old.database().to_string_lossy()).await {
+        databases.push(db);
+    }
+    if old.accounts().is_file()
+        && let Ok(accounts) =
+            crate::db::Db::open_with(&old.accounts().to_string_lossy(), crate::accounts::ACCOUNT_MIGRATIONS).await
+    {
+        databases.push(accounts);
+    }
+    for db in databases {
         for (key, value) in journal.plan.settings.iter().chain(std::iter::once(&(BACKUPS_SETTLED.to_owned(), None))) {
             let _ = crate::db::set_setting(&db, key, value.as_deref()).await;
         }

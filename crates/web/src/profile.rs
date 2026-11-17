@@ -604,9 +604,20 @@ pub fn party_profile(store: Store, id: Id) -> View {
     } else {
         view! {}
     };
+    // What they are in the other workspaces both are in.
+    let other_workspaces = move || {
+        let said =
+            profile.with(|p| p.as_ref().map(|p| elsewhere(&p.workspaces, api::workspace().as_deref())).unwrap_or_default());
+        if said.is_empty() {
+            view! {}
+        } else {
+            view! { p(class="text-sm text-muted") { (said) } }
+        }
+    };
     view! {
         div(class="space-y-2") {
             (header(store, id))
+            (other_workspaces)
             (known)
             (crate::devices::devices_section(store, id))
             (filter(project, profile))
@@ -662,6 +673,30 @@ pub(crate) fn runs(user: &User, space: &str, channels: &[Channel]) -> String {
         said.push(trf("Lead of {channels}", &[("channels", &led.join(", "))]));
     }
     said.join(" · ")
+}
+
+/// What they are in the workspaces both are in, but the one shown (`here`): "Head of Lab · Member of Ops (Lead of
+/// #Plans)". Empty when they share no other.
+pub(crate) fn elsewhere(shared: &[polybius_protocol::SharedWorkspace], here: Option<&str>) -> String {
+    shared
+        .iter()
+        .filter(|w| Some(w.slug.as_str()) != here)
+        .map(|w| {
+            let workspace = w.name.trim();
+            let role = match w.role {
+                Role::Head => trf("Head of {workspace}", &[("workspace", &workspace)]),
+                Role::Agent => trf("Agent of {workspace}", &[("workspace", &workspace)]),
+                Role::Lead | Role::Member => trf("Member of {workspace}", &[("workspace", &workspace)]),
+            };
+            if w.leads.is_empty() {
+                role
+            } else {
+                let led: Vec<String> = w.leads.iter().map(|c| format!("#{c}")).collect();
+                format!("{role} ({})", trf("Lead of {channels}", &[("channels", &led.join(", "))]))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// Who they are: their picture, name, role and handle, what they run, their GitHub account if they linked one, and
@@ -1270,6 +1305,17 @@ mod tests {
         assert_eq!(runs(&user(3, Role::Member), "Koseka", &mine), "");
         assert_eq!(runs(&user(4, Role::Head), "", &[]), "Head of the workspace");
         assert_eq!(runs(&user(5, Role::Agent), "Koseka", &mine), "");
+        // The other workspaces both are in, the one shown left out.
+        let shared = |slug: &str, name: &str, role, leads: &[&str]| polybius_protocol::SharedWorkspace {
+            slug: slug.into(),
+            name: name.into(),
+            role,
+            leads: leads.iter().map(|l| (*l).to_owned()).collect(),
+        };
+        let both = [shared("koseka", "Koseka", Role::Head, &[]), shared("lab", "Lab", Role::Member, &["Plans"])];
+        assert_eq!(elsewhere(&both, Some("koseka")), "Member of Lab (Lead of #Plans)");
+        assert_eq!(elsewhere(&both, None), "Head of Koseka · Member of Lab (Lead of #Plans)");
+        assert_eq!(elsewhere(&both[..1], Some("koseka")), "");
     }
 
     /// 15 November 2026, a Sunday.

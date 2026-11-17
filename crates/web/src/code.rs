@@ -106,7 +106,11 @@ pub(crate) fn when(at: i64) -> String {
 }
 
 pub(crate) fn blob_url(channel: Id, rev: &str, path: &str) -> String {
-    format!("/api/channels/{channel}/repository/blob?rev={}&path={}", markdown::encode(rev), markdown::encode(path))
+    crate::api::ws_path(&format!(
+        "/api/channels/{channel}/repository/blob?rev={}&path={}",
+        markdown::encode(rev),
+        markdown::encode(path)
+    ))
 }
 
 /// A file of the repository to download (one file: a repository is never copied whole).

@@ -24,13 +24,13 @@ use crate::{
 };
 
 pub fn file_url(attachment: &Attachment) -> String {
-    format!("/api/files/{}", attachment.id)
+    api::ws_path(&format!("/api/files/{}", attachment.id))
 }
 
 /// The address that downloads a file: the server keeps who downloaded the files an agent sent (and tells it), apart
 /// from those only shown in place.
 pub fn download_url(attachment: &Attachment) -> String {
-    format!("/api/files/{}?download=1", attachment.id)
+    api::ws_path(&format!("/api/files/{}?download=1", attachment.id))
 }
 
 pub fn size_text(bytes: i64) -> String {

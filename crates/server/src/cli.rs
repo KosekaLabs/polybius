@@ -19,13 +19,19 @@ Usage: polybius [--data DIR] [COMMAND]
 
 Commands:
   serve                        Runs the server (what `polybius` alone does).
-  invite                       Prints a link that makes one account (valid a week).
+  invite                       Prints a link that makes one account (valid a week), or brings someone who has one
+                               into the workspace.
   admin                        Lists the admins: those with access to the server from the web app (its terminal,
                                updates, backups, address). There is always one at least.
   admin grant USERNAME         Makes a person an admin.
   admin revoke USERNAME        Takes that back (never from the last admin).
+  workspaces                   Lists the server's workspaces: each one's short name, name, heads and people.
+  workspace create SLUG NAME   Makes a workspace (the new folders only): SLUG is its short name in addresses (2 to
+                               32 lowercase letters, digits and hyphens), NAME the name people see. The first
+                               person invited into it (`polybius invite --workspace SLUG`) is its head.
   workspace                    Lists the workspace's heads, who run it. There is always one at least.
-  workspace head USERNAME      Makes a person a head of the workspace.
+  workspace head USERNAME      Makes a person a head of the workspace (someone with an account in another
+                               workspace joins it so).
   workspace unhead USERNAME    Takes that back (never from the last head).
   channels                     Lists the channels, with their numbers.
   channel archive CHANNEL      Archives a channel (by number or name): it keeps everything, but everyone is taken out
@@ -113,7 +119,8 @@ Commands:
   help                         Shows this.
 
 The workspace is DIR, else POLYBIUS_DATA, else ~/polybius once installed (./data otherwise). With the server running,
-the commands go through it.
+the commands go through it. A server with several workspaces is told which one a workspace's command is for with
+--workspace SLUG (invite, workspace, channels, channel, import, export, memory, agent); with one, it is that one.
 ";
 
 /// What a command answers: whether it worked, and what to say.
@@ -163,8 +170,21 @@ pub async fn run(args: Vec<String>) -> Result<()> {
         Some("restore") => restore(&layout, &words[1..]).await,
         Some("agent") if words.get(1).is_some_and(|w| w == "sign-in") => agent_sign_in(&layout).await,
         Some(_) => {
+            // (Which workspace, said apart from the command's own words while they are read here, then passed on.)
+            let mut named = None;
+            let mut words: Vec<String> = {
+                let mut kept = Vec::new();
+                let mut all = words.into_iter();
+                while let Some(word) = all.next() {
+                    match word.strip_prefix("--workspace") {
+                        Some("") => named = Some(all.next().unwrap_or_default()),
+                        Some(rest) if rest.starts_with('=') => named = Some(rest[1..].to_owned()),
+                        _ => kept.push(word),
+                    }
+                }
+                kept
+            };
             // A path is the command line's, not the server's (which runs elsewhere, in another folder).
-            let mut words = words;
             // Deleting a channel is for good: it is asked here first, unless `--yes` says so.
             if let [command, verb, named] = words.as_slice()
                 && command == "channel"
@@ -198,6 +218,9 @@ pub async fn run(args: Vec<String>) -> Result<()> {
             {
                 *source =
                     std::path::absolute(&*source).context(format!("Could not find {source}."))?.to_string_lossy().into_owned();
+            }
+            if let Some(slug) = named {
+                words.push(format!("--workspace={slug}"));
             }
             let answer = match ask_server(&layout, &words).await? {
                 Some(answer) => answer,
@@ -257,6 +280,8 @@ async fn run_directly(layout: &Layout, words: &[String]) -> Result<Answer> {
     }
     let _lock = crate::lock_workspace(layout)?;
     let state = crate::open_workspace(layout.clone()).await?;
+    // (Every workspace of the installation, so `--workspace` finds its own.)
+    crate::workspaces::open_others(&state.install, &state.layout).await;
     Ok(match execute(&state, words, false).await {
         Ok(text) => Answer { ok: true, text },
         Err(text) => Answer { ok: false, text },
@@ -414,17 +439,94 @@ async fn memory_import(state: &AppState, rest: &[&str], serving: bool) -> std::r
     crate::memory::import::start(state, &agent, &by, file, dry_run).await
 }
 
-/// Does a command (not `serve`, `help` or `restore`), through the server (`serving`) or on the workspace directly.
+/// The commands that act in one workspace (the others are the server's): told which with `--workspace` when the server
+/// has several.
+const IN_A_WORKSPACE: &[&str] = &["invite", "workspace", "channels", "channel", "import", "export", "memory", "agent"];
+
+/// The workspace a command is for, and its words without `--workspace SLUG`: the one named, else the only one (a
+/// command of the server's acts as the installation's first workspace's).
+fn workspace_for(state: &AppState, words: &[String]) -> std::result::Result<(AppState, Vec<String>), String> {
+    let mut named = None;
+    let mut kept = Vec::new();
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        if word == "--workspace" {
+            named =
+                Some(words.next().ok_or("--workspace needs a workspace's short name (see `polybius workspaces`).")?.clone());
+        } else if let Some(slug) = word.strip_prefix("--workspace=") {
+            named = Some(slug.to_owned());
+        } else {
+            kept.push(word.clone());
+        }
+    }
+    let creates = matches!(kept.as_slice(), [command, verb, ..] if command == "workspace" && verb == "create");
+    match named {
+        Some(slug) => {
+            let slug = slug.trim().trim_start_matches('@').to_lowercase();
+            let found = state
+                .install
+                .by_slug(&slug)
+                .ok_or_else(|| format!("No workspace here is called {slug} (see `polybius workspaces`)."))?;
+            Ok((found, kept))
+        }
+        None if !creates
+            && state.install.all().len() > 1
+            && kept.first().is_some_and(|command| IN_A_WORKSPACE.contains(&command.as_str())) =>
+        {
+            Err("This server has several workspaces: say which with --workspace SLUG (see `polybius workspaces`).".into())
+        }
+        None => Ok((state.install.first().unwrap_or_else(|| state.clone()), kept)),
+    }
+}
+
+/// Does a command (not `serve`, `help` or `restore`), through the server (`serving`) or on the workspace directly, in
+/// the workspace it is for (see `workspace_for`).
 async fn execute(state: &AppState, words: &[String], serving: bool) -> std::result::Result<String, String> {
+    let (state, words) = workspace_for(state, words)?;
+    execute_in(&state, &words, serving).await
+}
+
+/// `execute`, in the workspace `state`.
+async fn execute_in(state: &AppState, words: &[String], serving: bool) -> std::result::Result<String, String> {
     let rest: Vec<&str> = words.iter().skip(1).map(String::as_str).collect();
     match (words.first().map(String::as_str).unwrap_or_default(), rest.as_slice()) {
         ("invite", []) => {
-            let url = crate::address::url_in(&state.db).await.map_err(said)?;
-            let first = crate::auth::is_empty(&state.db).await.map_err(said)?;
-            let by = if first { None } else { Some(first_head(state).await?.id) };
-            let invite = crate::auth::create_invite(&state.db, by).await.map_err(said)?;
+            let url = crate::address::url_in(&state.accounts).await.map_err(said)?;
+            let first = crate::auth::is_empty(&state.accounts).await.map_err(said)?;
+            let heads = crate::access::heads(&state.db).await.map_err(said)?;
+            let invite = crate::auth::create_invite(state, heads.first().map(|h| h.id)).await.map_err(said)?;
             let link = format!("{url}/?invite={}", invite.token);
-            Ok(if first { format!("{link}\nIt makes the first account: the workspace's head, and an admin.") } else { link })
+            Ok(if first {
+                format!("{link}\nIt makes the first account: the workspace's head, and an admin.")
+            } else if heads.is_empty() {
+                format!("{link}\nIt makes the workspace's first person its head (someone with an account joins with it).")
+            } else {
+                link
+            })
+        }
+        ("workspaces", []) => {
+            let mut lines = Vec::new();
+            for row in crate::accounts::workspaces(&state.accounts).await.map_err(said)? {
+                let Some(workspace) = state.install.by_id(row.id) else {
+                    lines.push(format!("{}  {}  (not served)", row.slug, row.name));
+                    continue;
+                };
+                let name = crate::space::space(&workspace.db).await.map_err(said)?.name;
+                let heads = crate::access::heads(&workspace.db).await.map_err(said)?;
+                let people = crate::auth::all_users(&workspace.db).await.map_err(said)?.iter().filter(|u| !u.is_agent).count();
+                let heads = if heads.is_empty() { "no head yet".to_owned() } else { format!("heads: {}", listed(&heads)) };
+                let people = if people == 1 { "1 person".to_owned() } else { format!("{people} people") };
+                lines.push(format!("{}  {name}  ({heads}; {people})", row.slug));
+            }
+            Ok(lines.join("\n"))
+        }
+        ("workspace", ["create", slug, name @ ..]) if !name.is_empty() => {
+            let name = name.join(" ");
+            let made = crate::workspaces::create(&state.install, None, slug, &name).await.map_err(said)?;
+            Ok(format!(
+                "Made the workspace {} ({name}). Invite its first person, its head, with `polybius invite --workspace {}`.",
+                made.workspace.slug, made.workspace.slug
+            ))
         }
         ("admin", []) => {
             let admins = crate::access::admins(&state.db).await.map_err(said)?;
@@ -435,7 +537,7 @@ async fn execute(state: &AppState, words: &[String], serving: bool) -> std::resu
             })
         }
         ("admin", [verb @ ("grant" | "revoke"), username]) => {
-            let person = crate::access::person_named(&state.db, username).await.map_err(said)?;
+            let person = crate::access::person_named(state, username).await.map_err(said)?;
             let on = *verb == "grant";
             crate::access::set_admin(state, &person, on, None).await.map_err(said)?;
             let now = if on { "is an admin now" } else { "is no longer an admin" };
@@ -454,8 +556,15 @@ async fn execute(state: &AppState, words: &[String], serving: bool) -> std::resu
             })
         }
         ("workspace", [verb @ ("head" | "unhead"), username]) => {
-            let person = crate::access::person_named(&state.db, username).await.map_err(said)?;
+            let person = crate::access::person_named(state, username).await.map_err(said)?;
             let on = *verb == "head";
+            // (Someone with an account, not in this workspace: they join it as a head.)
+            let member = crate::auth::user_by_id(&state.db, person.id).await.map_err(said)?.is_some();
+            if on && !member {
+                crate::workspaces::join(state, person.id, polybius_protocol::Role::Head).await.map_err(said)?;
+                crate::access::tell_powers(state).await;
+                return Ok(format!("{} (@{}) joined the workspace, as a head.", person.display_name, person.username));
+            }
             crate::access::set_head(state, &person, on).await.map_err(said)?;
             let now = if on { "is a head of the workspace now" } else { "is no longer a head of the workspace" };
             Ok(format!("{} (@{}) {now}.", person.display_name, person.username))
@@ -706,8 +815,8 @@ async fn execute(state: &AppState, words: &[String], serving: bool) -> std::resu
             crate::builds::clean(state, true, true).await.map(|r| crate::builds::report_in_words(&r)).map_err(|r| r.said())
         }
         ("port", []) => {
-            let url = crate::address::url_in(&state.db).await.map_err(said)?;
-            let port = crate::address::port_in(&state.db).await.map_err(said)?;
+            let url = crate::address::url_in(&state.accounts).await.map_err(said)?;
+            let port = crate::address::port_in(&state.accounts).await.map_err(said)?;
             let how = if crate::address::through_tailscale() { "served by Tailscale" } else { "Polybius listens on it" };
             Ok(format!("{url}\nPort {port} ({how})."))
         }
@@ -895,12 +1004,21 @@ async fn restore(layout: &Layout, words: &[String]) -> Result<()> {
     let backup = if given.contains('/') {
         PathBuf::from(given)
     } else {
-        // The backups' folder is the workspace's setting (read, then the database closed before it is replaced), else
-        // POLYBIUS_BACKUPS: a database too broken to open is often why one restores.
-        let chosen = match crate::db::Db::open(&layout.database().to_string_lossy()).await {
-            Ok(db) => backups::folder_in(&db, layout).await.ok().flatten(),
-            Err(_) => None,
-        };
+        // The backups' folder is the installation's setting (in its accounts; before them, the workspace's: read, then
+        // the database closed before it is replaced), else POLYBIUS_BACKUPS: a database too broken to open is often why
+        // one restores.
+        let mut chosen = None;
+        if layout.accounts().is_file()
+            && let Ok(accounts) =
+                crate::db::Db::open_with(&layout.accounts().to_string_lossy(), crate::accounts::ACCOUNT_MIGRATIONS).await
+        {
+            chosen = backups::folder_in(&accounts, layout).await.ok().flatten();
+        }
+        if chosen.is_none()
+            && let Ok(db) = crate::db::Db::open(&layout.database().to_string_lossy()).await
+        {
+            chosen = backups::folder_in(&db, layout).await.ok().flatten();
+        }
         let folder = chosen.or_else(|| {
             let given = std::env::var("POLYBIUS_BACKUPS").ok().filter(|f| !f.trim().is_empty())?;
             Some(backups::within(layout, Path::new(given.trim())))
@@ -1024,5 +1142,32 @@ mod tests {
         assert!(run(&["channel", "archive", "design"]).await.is_err());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_workspace_command_says_which_workspace_on_a_server_with_several() {
+        let two = crate::workspaces::tests::two("cli").await;
+        let run = |words: &[&str]| {
+            let state = two.first.clone();
+            let words: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
+            async move { execute(&state, &words, true).await }
+        };
+        // Which one, when there are several.
+        assert!(run(&["channels"]).await.unwrap_err().contains("--workspace"));
+        assert!(run(&["channels", "--workspace", "nowhere"]).await.unwrap_err().contains("nowhere"));
+        let listed = run(&["channels", "--workspace=second"]).await.unwrap();
+        assert!(listed.contains("lab"), "{listed}");
+        assert!(!run(&["channels", "--workspace", "first"]).await.unwrap().contains("lab"));
+        // The server's own commands need none; the workspaces are listed, and one made.
+        let all = run(&["workspaces"]).await.unwrap();
+        assert!(all.contains("first") && all.contains("second  Second  (heads: Ada (@ada); 2 people)"), "{all}");
+        let made = run(&["workspace", "create", "ops", "Ops", "team"]).await.unwrap();
+        assert!(made.contains("--workspace ops"), "{made}");
+        assert_eq!(crate::space::space(&two.install.by_slug("ops").unwrap().db).await.unwrap().name, "Ops team");
+        // An invite to it makes its first person its head; Bo, who has an account, is made one there.
+        assert!(run(&["invite", "--workspace", "ops"]).await.unwrap().contains("its head"));
+        assert!(run(&["workspace", "head", "bo", "--workspace", "ops"]).await.unwrap().contains("joined the workspace"));
+        let ops = two.install.by_slug("ops").unwrap();
+        assert_eq!(crate::access::heads(&ops.db).await.unwrap().iter().map(|u| u.id).collect::<Vec<_>>(), [two.bo.id]);
     }
 }

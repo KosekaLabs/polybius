@@ -224,7 +224,7 @@ pub async fn list(
     }
     let now = crate::db::now();
     let mut list: Vec<KnownDevice> =
-        rows(&state.db, party.id).await?.into_iter().map(|row| told(&state, row, me.id == party.id, now)).collect();
+        rows(&state.accounts, party.id).await?.into_iter().map(|row| told(&state, row, me.id == party.id, now)).collect();
     list.sort_by(|a, b| b.last_active.cmp(&a.last_active).then(b.id.cmp(&a.id)));
     Ok(Json(list))
 }
@@ -237,7 +237,7 @@ pub async fn edit(
     Json(form): Json<EditDevice>,
 ) -> ApiResult<Json<KnownDevice>> {
     let mut device =
-        row(&state.db, me.id, id).await?.ok_or_else(|| ApiError::NotFound("There is no such device of yours.".into()))?;
+        row(&state.accounts, me.id, id).await?.ok_or_else(|| ApiError::NotFound("There is no such device of yours.".into()))?;
     if let Some(name) = form.name {
         device.name = polybius_protocol::clean_device_name(&name).map_err(|e| ApiError::BadRequest(e.into()))?;
     }
@@ -245,7 +245,7 @@ pub async fn edit(
         device.kind = kind;
     }
     state
-        .db
+        .accounts
         .conn()
         .await
         .execute(
@@ -267,7 +267,7 @@ pub async fn edit(
 
 /// `DELETE /api/me/devices/{id}`: forgets one's device (it comes back if it connects again).
 pub async fn forget(State(state): State<AppState>, CurrentUser(me): CurrentUser, Path(id): Path<Id>) -> ApiResult<StatusCode> {
-    let gone = state.db.conn().await.execute("DELETE FROM devices WHERE id = ?1 AND user_id = ?2", (id, me.id)).await?;
+    let gone = state.accounts.conn().await.execute("DELETE FROM devices WHERE id = ?1 AND user_id = ?2", (id, me.id)).await?;
     if gone == 0 {
         return Err(ApiError::NotFound("There is no such device of yours.".into()));
     }
@@ -325,18 +325,18 @@ mod tests {
         };
 
         // Bo's phone, first seen: kept with what it says.
-        let phone = seen(&state.db, bo.id, &page("phone-key-1", Device::Phone, "iPhone"), 1_000).await.unwrap();
+        let phone = seen(&state.accounts, bo.id, &page("phone-key-1", Device::Phone, "iPhone"), 1_000).await.unwrap();
         assert_eq!((phone.kind, phone.name.as_str()), (Device::Phone, "iPhone"));
         let phone_id = phone.id.unwrap();
         // Seen again saying another kind and name: it keeps its own, and takes the theme.
         let mut again = page("phone-key-1", Device::Laptop, "Something");
         again.appearance.theme = Theme::Sage;
-        let same = seen(&state.db, bo.id, &again, 2_000).await.unwrap();
+        let same = seen(&state.accounts, bo.id, &again, 2_000).await.unwrap();
         assert_eq!(same, phone);
         // The same key from another person is another device.
-        let adas = seen(&state.db, ada.id, &page("phone-key-1", Device::Phone, "iPhone"), 2_000).await.unwrap();
+        let adas = seen(&state.accounts, ada.id, &page("phone-key-1", Device::Phone, "iPhone"), 2_000).await.unwrap();
         assert_ne!(adas.id, phone.id);
-        let laptop = seen(&state.db, bo.id, &page("laptop-key-1", Device::Laptop, "Mac"), 3_000).await.unwrap();
+        let laptop = seen(&state.accounts, bo.id, &page("laptop-key-1", Device::Laptop, "Mac"), 3_000).await.unwrap();
 
         // Ada sees Bo's devices, the one used last first, without their keys; Bo sees his keys.
         let seen_by_ada = ask(ada, bo.id).await.unwrap();
@@ -358,9 +358,9 @@ mod tests {
         assert_eq!((open_phone.presence, open_phone.last_active), (Presence::Online, now));
         // Its appearance changes, once.
         let dark = Appearance { theme: Theme::Rose, mode: Mode::Dark, dark: true };
-        assert!(appearance(&state.db, bo.id, phone_id, dark).await.unwrap());
-        assert!(!appearance(&state.db, bo.id, phone_id, dark).await.unwrap());
-        assert!(!appearance(&state.db, ada.id, phone_id, Appearance::default()).await.unwrap());
+        assert!(appearance(&state.accounts, bo.id, phone_id, dark).await.unwrap());
+        assert!(!appearance(&state.accounts, bo.id, phone_id, dark).await.unwrap());
+        assert!(!appearance(&state.accounts, ada.id, phone_id, Appearance::default()).await.unwrap());
 
         // Bo renames it and calls it a desktop: everyone hears, and its page says so.
         let mut heard = state.live.listen();
@@ -384,8 +384,8 @@ mod tests {
         ));
 
         // Used later: stored, never earlier.
-        used(&state.db, &[(laptop.id.unwrap(), 9_000), (laptop.id.unwrap(), 4_000)]).await;
-        let stored = rows(&state.db, bo.id).await.unwrap();
+        used(&state.accounts, &[(laptop.id.unwrap(), 9_000), (laptop.id.unwrap(), 4_000)]).await;
+        let stored = rows(&state.accounts, bo.id).await.unwrap();
         assert_eq!(stored.iter().find(|r| Some(r.id) == laptop.id).unwrap().last_active, 9_000);
 
         // Forgotten: gone (only by its own person), and back as new if it connects again.
@@ -394,8 +394,8 @@ mod tests {
             Err(ApiError::NotFound(_))
         ));
         forget(State(state.clone()), CurrentUser(bo.clone()), Path(phone_id)).await.unwrap();
-        assert_eq!(rows(&state.db, bo.id).await.unwrap().len(), 1);
-        let back = seen(&state.db, bo.id, &page("phone-key-1", Device::Phone, "iPhone"), 10_000).await.unwrap();
+        assert_eq!(rows(&state.accounts, bo.id).await.unwrap().len(), 1);
+        let back = seen(&state.accounts, bo.id, &page("phone-key-1", Device::Phone, "iPhone"), 10_000).await.unwrap();
         assert_ne!(back.id, Some(phone_id));
         let _ = std::fs::remove_dir_all(data);
     }
@@ -406,9 +406,9 @@ mod tests {
         let bo = &users[1];
         for i in 0..=MAX_DEVICES {
             let key = format!("device-key-{i:03}");
-            seen(&state.db, bo.id, &page(&key, Device::Laptop, "PC"), i64::try_from(i).unwrap()).await.unwrap();
+            seen(&state.accounts, bo.id, &page(&key, Device::Laptop, "PC"), i64::try_from(i).unwrap()).await.unwrap();
         }
-        let kept = rows(&state.db, bo.id).await.unwrap();
+        let kept = rows(&state.accounts, bo.id).await.unwrap();
         assert_eq!(kept.len(), MAX_DEVICES);
         // The one used longest ago went.
         assert!(!kept.iter().any(|r| r.key == "device-key-000"));

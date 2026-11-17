@@ -681,7 +681,7 @@ fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, 
                 // (A channel's picture is shown to its members only.)
                 let glyph = match channel.picture.filter(|_| seen) {
                     Some(version) => {
-                        let src = format!("/api/channels/{}/picture?v={version}", channel.id);
+                        let src = crate::api::ws_path(&format!("/api/channels/{}/picture?v={version}", channel.id));
                         view! { img(class="face-picture h-3.5 w-3.5 rounded-full", src=src, alt="", loading="lazy") }
                     }
                     None => icon(channel.icon.clone().unwrap_or_else(|| "linear/hashtag".into()), "h-3.5 w-3.5 shrink-0"),

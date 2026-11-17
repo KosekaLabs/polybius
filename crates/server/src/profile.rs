@@ -19,7 +19,7 @@ use polybius_protocol::{ChangePassword, EditProfile, Event, Id, LinkGithub, User
 
 use crate::{
     AppState,
-    auth::{CurrentUser, MAX_PASSWORD, clean_username, hash_password, user_by_id, user_where, verify_password},
+    auth::{CurrentUser, MAX_PASSWORD, clean_username, hash_password, user_by_id, verify_password},
     db::now,
     error::{ApiError, ApiResult, to_completion},
     files::{SANDBOX, TempFile, store_body, temporary_name},
@@ -63,11 +63,18 @@ pub fn clean_display_name(raw: &str) -> ApiResult<String> {
     Ok(name.to_owned())
 }
 
-/// Tells everyone that `id`'s profile changed, and returns it.
+/// Copies `id`'s account, as the installation's accounts keep it now, into every workspace they are in and tells everyone
+/// there it changed; returns it as the workspace `state` has it.
 pub async fn updated(state: &AppState, id: Id) -> ApiResult<User> {
-    let user = user_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?;
-    state.live.send_all(Event::UserUpdated(user.clone()));
-    Ok(user)
+    state.install.mirror(id).await?;
+    // (A workspace the installation does not serve, the command line's: its own copy too.)
+    if state.install.by_id(state.workspace.id).is_none() {
+        crate::accounts::mirror_parties(&state.accounts, &state.db, state.workspace.id, Some(id)).await?;
+        if let Some(user) = user_by_id(&state.db, id).await? {
+            state.live.send_all(Event::UserUpdated(user));
+        }
+    }
+    user_by_id(&state.db, id).await?.ok_or(ApiError::Internal)
 }
 
 /// A bio as it is kept (trimmed), or why it is refused.
@@ -76,8 +83,8 @@ pub fn clean_bio(raw: &str) -> ApiResult<String> {
 }
 
 /// The setting keeping the language a person chose for the interface (`EditProfile::language`), absent for the
-/// browser's: kept with the space's settings, keyed by the person, as nothing else about the interface follows a person
-/// from device to device.
+/// browser's: kept with the installation's accounts, keyed by the person, as nothing else about the interface follows
+/// a person from device to device (or from workspace to workspace).
 pub fn language_key(user: Id) -> String {
     format!("language:{user}")
 }
@@ -99,31 +106,25 @@ pub async fn edit(
             .map(|raw| polybius_protocol::clean_language(raw).map_err(|problem| ApiError::BadRequest(problem.into())))
             .transpose()?;
         let _gate = state.writes.lock().await;
+        // (A username is the server's: no one else here, and no workspace's agent, has it.)
+        if let Some(username) = username.as_deref().filter(|u| *u != me.username)
+            && crate::accounts::username_taken(&state.accounts, username, Some(me.id)).await?
         {
-            // One connection for the check and the change, so a sign-up cannot take the name in between.
-            let conn = state.db.conn().await;
-            if let Some(username) = username.as_deref().filter(|u| *u != me.username) {
-                let mut rows = conn.query("SELECT 1 FROM users WHERE username = ?1", [username]).await?;
-                if rows.next().await?.is_some() {
-                    return Err(ApiError::Conflict(format!("The username {username} is taken.")));
-                }
-            }
-            if let Some(name) = &display_name {
-                conn.execute("UPDATE users SET display_name = ?1 WHERE id = ?2", (name.as_str(), me.id)).await?;
-            }
-            if let Some(username) = &username {
-                conn.execute("UPDATE users SET username = ?1 WHERE id = ?2", (username.as_str(), me.id)).await?;
-            }
-            if let Some(bio) = &bio {
-                conn.execute("UPDATE users SET bio = ?1 WHERE id = ?2", (bio.as_str(), me.id)).await?;
-            }
+            return Err(ApiError::Conflict(format!("The username {username} is taken.")));
         }
+        let change = crate::accounts::Change {
+            username: username.as_deref(),
+            display_name: display_name.as_deref(),
+            bio: bio.as_deref(),
+            ..Default::default()
+        };
+        crate::accounts::change(&state.accounts, me.id, change).await?;
         if let Some(shared) = form.live_drafts {
             crate::drafts::share(&state, me.id, shared).await?;
         }
         if let Some(language) = &language {
             let kept = (!language.is_empty()).then_some(language.as_str());
-            crate::db::set_setting(&state.db, &language_key(me.id), kept).await?;
+            crate::db::set_setting(&state.accounts, &language_key(me.id), kept).await?;
         }
         Ok(Json(updated(&state, me.id).await?))
     })
@@ -145,14 +146,15 @@ pub async fn change_password(
         if form.current.chars().count() > MAX_PASSWORD {
             return Err(ApiError::Forbidden("The current password is wrong.".into()));
         }
-        let hash = user_where(&state.db, "id = ?1", me.id).await?.map(|(_, hash)| hash);
+        let hash = crate::accounts::password_hash(&state.accounts, me.id).await?;
         if !verify_password(form.current, hash).await {
             return Err(ApiError::Forbidden("The current password is wrong.".into()));
         }
         let new_hash = hash_password(form.new).await?;
         let session = crate::auth::session_hash(&headers).unwrap_or_default();
-        let conn = state.db.conn().await;
-        conn.execute("UPDATE users SET password_hash = ?1 WHERE id = ?2", (new_hash.as_str(), me.id)).await?;
+        let change = crate::accounts::Change { password_hash: Some(&new_hash), ..Default::default() };
+        crate::accounts::change(&state.accounts, me.id, change).await?;
+        let conn = state.accounts.conn().await;
         conn.execute("DELETE FROM sessions WHERE user_id = ?1 AND token_hash != ?2", (me.id, session.as_str())).await?;
         Ok(StatusCode::NO_CONTENT)
     })
@@ -235,17 +237,12 @@ pub async fn link_github(
     let (login, id) = find_on_github(&login).await?;
     to_completion(async move {
         let _gate = state.writes.lock().await;
-        {
-            let conn = state.db.conn().await;
-            // One account for one person here, so nobody's commits show as another's.
-            let mut rows = conn.query("SELECT 1 FROM users WHERE github_id = ?1 AND id <> ?2", (id, me.id)).await?;
-            if rows.next().await?.is_some() {
-                return Err(ApiError::Conflict(format!("Someone here has linked the GitHub account {login} already.")));
-            }
-            drop(rows);
-            conn.execute("UPDATE users SET github_login = ?1, github_id = ?2 WHERE id = ?3", (login.as_str(), id, me.id))
-                .await?;
+        // One account for one person on the server, so nobody's commits show as another's.
+        if crate::accounts::github_taken(&state.accounts, id, me.id).await? {
+            return Err(ApiError::Conflict(format!("Someone here has linked the GitHub account {login} already.")));
         }
+        let change = crate::accounts::Change { github: Some(Some((login.as_str(), id))), ..Default::default() };
+        crate::accounts::change(&state.accounts, me.id, change).await?;
         Ok(Json(updated(&state, me.id).await?))
     })
     .await
@@ -255,15 +252,17 @@ pub async fn link_github(
 pub async fn unlink_github(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<User>> {
     to_completion(async move {
         let _gate = state.writes.lock().await;
-        state.db.conn().await.execute("UPDATE users SET github_login = NULL, github_id = NULL WHERE id = ?1", [me.id]).await?;
+        crate::accounts::change(&state.accounts, me.id, crate::accounts::Change { github: Some(None), ..Default::default() })
+            .await?;
         Ok(Json(updated(&state, me.id).await?))
     })
     .await
 }
 
-/// Where someone's profile picture lives.
+/// Where someone's profile picture lives: in the installation's pictures (the same folder as the workspace's in the
+/// legacy layout).
 fn avatar_path(state: &AppState, id: Id) -> std::path::PathBuf {
-    state.layout.avatars().join(id.to_string())
+    state.layout.people_avatars().join(id.to_string())
 }
 
 /// A picture sent in a request's body, kept aside in the pictures' folder until it is put in its place: a PNG, JPEG, GIF
@@ -302,7 +301,8 @@ pub async fn put_avatar(state: AppState, id: Id, body: Body) -> ApiResult<Json<U
             tracing::error!("Could not keep the profile picture of {id}: {e}");
             ApiError::Internal
         })?;
-        state.db.conn().await.execute("UPDATE users SET avatar = ?1 WHERE id = ?2", (now(), id)).await?;
+        let change = crate::accounts::Change { avatar: Some(Some(now())), ..Default::default() };
+        crate::accounts::change(&state.accounts, id, change).await?;
         Ok(Json(updated(&state, id).await?))
     })
     .await
@@ -312,8 +312,10 @@ pub async fn put_avatar(state: AppState, id: Id, body: Body) -> ApiResult<Json<U
 pub async fn drop_avatar(state: AppState, id: Id) -> ApiResult<Json<User>> {
     to_completion(async move {
         let _gate = state.writes.lock().await;
-        state.db.conn().await.execute("UPDATE users SET avatar = NULL WHERE id = ?1", [id]).await?;
+        crate::accounts::change(&state.accounts, id, crate::accounts::Change { avatar: Some(None), ..Default::default() })
+            .await?;
         let _ = tokio::fs::remove_file(avatar_path(&state, id)).await;
+        let _ = tokio::fs::remove_file(state.layout.avatars().join(id.to_string())).await;
         Ok(Json(updated(&state, id).await?))
     })
     .await
@@ -334,7 +336,10 @@ pub async fn remove_avatar(State(state): State<AppState>, CurrentUser(me): Curre
 pub async fn avatar(State(state): State<AppState>, CurrentUser(_): CurrentUser, Path(id): Path<Id>) -> ApiResult<Response> {
     let not_found = || ApiError::NotFound("This person has no profile picture.".into());
     user_by_id(&state.db, id).await?.and_then(|u| u.avatar).ok_or_else(not_found)?;
-    picture_response(&avatar_path(&state, id), not_found).await
+    // (Kept in the installation's pictures; one set before, in the workspace's own.)
+    let path = avatar_path(&state, id);
+    let path = if path.exists() { path } else { state.layout.avatars().join(id.to_string()) };
+    picture_response(&path, not_found).await
 }
 
 #[cfg(test)]

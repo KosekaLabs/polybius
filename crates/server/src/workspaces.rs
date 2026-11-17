@@ -1,0 +1,732 @@
+//! Several workspaces on one server. The installation (`Installation`) holds the accounts (see `accounts`) and every
+//! workspace it serves, each with its own state (`AppState`: its database, its folders, its live connections, its
+//! agent) and its own router (the API as one workspace has always had it, its handlers unchanged).
+//!
+//! A request names its workspace in its path, `/api/w/<slug>/…`, and goes to that workspace's router (see `app`).
+//! One that names none (`/api/…`, as every page before several workspaces asked) goes to the first workspace of the
+//! person signed in, else to the installation's first: the pages of the release before, and the links in
+//! notifications, keep working. What belongs to the installation (signing in, one's account, devices, the server's
+//! settings) reads the accounts whichever workspace's router answers.
+//!
+//! Each workspace's ids are its own range (see `accounts::ID_SPAN`), so a channel's number alone tells its workspace
+//! (`Installation::of_channel`), and a request in one workspace never finds anything of another: everything it reads is
+//! in its own database, and only its parties are there (anyone else gets `404`).
+
+use std::sync::{Arc, RwLock};
+
+use axum::{
+    Json, Router,
+    extract::{Request, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use polybius_protocol::{Event, Id};
+use tower::ServiceExt;
+
+use crate::{
+    AppState,
+    accounts::{self, WorkspaceRow},
+    db::Db,
+    error::{ApiError, ApiResult},
+};
+
+/// Which workspace a state is: its number, its slug (fixed), and the first of its own ids.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Here {
+    pub id: Id,
+    pub slug: String,
+    pub id_base: Id,
+}
+
+impl Here {
+    pub fn of(row: &WorkspaceRow) -> Self {
+        Here { id: row.id, slug: row.slug.clone(), id_base: row.id_base }
+    }
+}
+
+/// A workspace the installation serves: its state, and its router.
+#[derive(Clone)]
+struct Served {
+    state: AppState,
+    router: Router,
+}
+
+/// The installation: its accounts, and the workspaces it serves (the first first).
+pub struct Installation {
+    pub accounts: Db,
+    served: RwLock<Vec<Served>>,
+}
+
+impl Installation {
+    pub fn new(accounts: Db) -> Arc<Self> {
+        Arc::new(Installation { accounts, served: RwLock::new(Vec::new()) })
+    }
+
+    /// Serves a workspace (its router made from the API), or serves it anew.
+    pub fn register(&self, state: AppState) {
+        // (Its routes as the API has them, below `/api`: the installation's router strips that, and the workspace's path.)
+        let router = crate::api().with_state(state.clone());
+        let mut served = self.served.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        served.retain(|s| s.state.workspace.id != state.workspace.id);
+        served.push(Served { state, router });
+        served.sort_by_key(|s| s.state.workspace.id);
+    }
+
+    fn served(&self) -> Vec<Served> {
+        self.served.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// Every workspace served, the first first.
+    pub fn all(&self) -> Vec<AppState> {
+        self.served().into_iter().map(|s| s.state).collect()
+    }
+
+    /// The installation's first workspace (the one adopted, or made first).
+    pub fn first(&self) -> Option<AppState> {
+        self.served().into_iter().next().map(|s| s.state)
+    }
+
+    /// A workspace served, by its number.
+    pub fn by_id(&self, id: Id) -> Option<AppState> {
+        self.served().into_iter().find(|s| s.state.workspace.id == id).map(|s| s.state)
+    }
+
+    /// A workspace served, by its slug.
+    pub fn by_slug(&self, slug: &str) -> Option<AppState> {
+        self.served().into_iter().find(|s| s.state.workspace.slug == slug).map(|s| s.state)
+    }
+
+    fn router_of(&self, slug: &str) -> Option<Router> {
+        self.served().into_iter().find(|s| s.state.workspace.slug == slug).map(|s| s.router)
+    }
+
+    fn router_by_id(&self, id: Id) -> Option<Router> {
+        self.served().into_iter().find(|s| s.state.workspace.id == id).map(|s| s.router)
+    }
+
+    /// The workspace a channel (or a message, a file: anything numbered in a workspace) belongs to, by its number.
+    pub fn of_channel(&self, id: Id) -> Option<AppState> {
+        self.by_id(accounts::workspace_of_id(id))
+    }
+
+    /// Writes a party's account into the copy of every workspace served that they are in, and tells each that they
+    /// changed.
+    pub async fn mirror(&self, user: Id) -> ApiResult<()> {
+        let memberships = accounts::memberships(&self.accounts, user).await?;
+        for state in self.all() {
+            if !memberships.iter().any(|(w, _)| w.id == state.workspace.id) {
+                continue;
+            }
+            accounts::mirror_parties(&self.accounts, &state.db, state.workspace.id, Some(user)).await?;
+            if let Some(changed) = crate::auth::user_by_id(&state.db, user).await? {
+                state.live.send_all(Event::UserUpdated(changed));
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the powers over the server into every workspace served.
+    pub async fn mirror_grants(&self) -> ApiResult<()> {
+        for state in self.all() {
+            accounts::mirror_grants(&self.accounts, &state.db).await?;
+        }
+        Ok(())
+    }
+
+    /// Sends an event of the installation's (an update's progress, a change to the server's powers) to every
+    /// workspace's connections, to `to` alone if given.
+    pub fn send_everywhere(&self, to: Option<Vec<Id>>, event: Event) {
+        for state in self.all() {
+            state.live.send(to.clone(), event.clone());
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Routing.
+
+/// The answer to a request for a workspace that is not there (or not one's own).
+fn no_workspace() -> Response {
+    ApiError::NotFound("This workspace does not exist.".into()).into_response()
+}
+
+/// The installation's router: the API (`/api/…`, see `dispatch`); the caller adds the web client's files and the
+/// layers. (A nested service, so that the workspace's router alone reads the path's parameters: a route of this router
+/// with parameters of its own would hand them on to every handler.)
+pub fn app(install: Arc<Installation>) -> Router {
+    let api = tower::service_fn(move |request: Request| {
+        let install = install.clone();
+        async move { Ok::<_, std::convert::Infallible>(dispatch(&install, request).await) }
+    });
+    Router::new().nest_service("/api", api)
+}
+
+/// A request to the API, as `app` hands it on (`/api` taken off): `/w/{slug}/…` goes to that workspace (`named`),
+/// anything else to the default one (`default`).
+async fn dispatch(install: &Installation, request: Request) -> Response {
+    if request.uri().path().starts_with("/w/") { named(install, request).await } else { default(install, request).await }
+}
+
+/// `/w/{slug}/…`: the request goes to that workspace's router, as `/…`.
+async fn named(install: &Installation, mut request: Request) -> Response {
+    let path = request.uri().path().to_owned();
+    let Some(after) = path.strip_prefix("/w/") else { return no_workspace() };
+    let (slug, rest) = after.split_once('/').unwrap_or((after, ""));
+    let Some(router) = install.router_of(slug) else { return no_workspace() };
+    let query = request.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
+    let Ok(uri) = format!("/{rest}{query}").parse() else { return no_workspace() };
+    *request.uri_mut() = uri;
+    router.oneshot(request).await.unwrap_or_else(|never| match never {})
+}
+
+/// `/…` naming no workspace: the request goes to the first workspace of the person signed in (by the session its
+/// cookie carries), else to the installation's first.
+async fn default(install: &Installation, request: Request) -> Response {
+    let mut chosen = None;
+    if let Some(hash) = crate::auth::session_hash(request.headers())
+        && let Ok(Some(user)) = accounts::session_user(&install.accounts, &hash).await
+        && let Ok(memberships) = accounts::memberships(&install.accounts, user).await
+    {
+        chosen = memberships.iter().find_map(|(w, _)| install.router_by_id(w.id));
+    }
+    let Some(router) = chosen.or_else(|| install.served().into_iter().next().map(|s| s.router)) else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(polybius_protocol::Problem::new("unavailable", "No workspace yet.".into())),
+        )
+            .into_response();
+    };
+    router.oneshot(request).await.unwrap_or_else(|never| match never {})
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Opening and starting.
+
+/// Where a workspace of the installation is laid out, beside the first one's (`first`): its own folder in the data
+/// folder's `workspaces/` (the new layout only: the legacy one holds a single workspace).
+pub fn layout_for(first: &crate::layout::Layout, row: &WorkspaceRow) -> Option<crate::layout::Layout> {
+    match first {
+        crate::layout::Layout::V2 { home, data, .. } if !row.folder.is_empty() => {
+            Some(crate::layout::Layout::v2(home, data, &row.folder, &crate::layout::default_agent(), None))
+        }
+        _ => None,
+    }
+}
+
+/// Opens every workspace of the installation not served yet (and not archived), beside the first one's layout
+/// (`first`). One that cannot be opened is said and left out.
+pub async fn open_others(install: &Arc<Installation>, first: &crate::layout::Layout) {
+    let rows = match accounts::workspaces(&install.accounts).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::error!("Could not list the installation's workspaces: {e:?}");
+            return;
+        }
+    };
+    for row in rows.iter().filter(|r| r.archived_at.is_none() && install.by_id(r.id).is_none()) {
+        let Some(layout) = layout_for(first, row) else {
+            tracing::error!(
+                "The workspace {} cannot be served from the legacy layout: move to the new folders first.",
+                row.slug
+            );
+            continue;
+        };
+        // (A workspace whose database is gone is never made anew, empty: it is said, and left out.)
+        if !layout.database().is_file() {
+            tracing::error!("The workspace {} has no database at {}: it is not served.", row.slug, layout.database().display());
+            continue;
+        }
+        if let Err(e) = open_one(install, layout, row).await {
+            tracing::error!("Could not open the workspace {}: {e}", row.slug);
+        }
+    }
+}
+
+/// Opens one workspace of the installation, laid out as `layout`.
+async fn open_one(install: &Arc<Installation>, layout: crate::layout::Layout, row: &WorkspaceRow) -> mabe::Result<AppState> {
+    let (layout, db) = crate::open_database(layout).await?;
+    crate::open_in(install, layout, db, row).await
+}
+
+/// Starts what each workspace runs of its own: its agent (in everyone's sidebar), what its agent kept from before its
+/// fixed view, its approvals left by those gone, its scheduled looks, who is here, the time spent, the drafts.
+pub async fn start(state: &AppState) {
+    crate::agents::ensure(state).await;
+    // What the agent kept from before its container showed a fixed view comes where the view shows it, before any of
+    // its work starts (see `work::view`).
+    let worked = crate::work::view::settle(&state.layout);
+    crate::work::view::settle_notice(&state.db, worked).await;
+    crate::approvals::expire_left(state).await;
+    crate::looks::start(state);
+    crate::presence::start(state).await;
+    crate::screentime::start(state).await;
+    crate::drafts::start(state).await;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Making workspaces, and joining them.
+
+/// Makes a workspace of the installation `install` (the new layout only, beside the first workspace's folders): its row
+/// in the accounts, its own range of ids, its folder in `workspaces/`, its name, and `by` (if anyone: the command line
+/// makes it with no one) its first head. It is served at once, its loops started. Answers its state.
+pub async fn create(
+    install: &Arc<Installation>,
+    by: Option<&polybius_protocol::User>,
+    slug: &str,
+    name: &str,
+) -> ApiResult<AppState> {
+    let slug = polybius_protocol::clean_workspace_slug(slug).map_err(|problem| ApiError::BadRequest(problem.into()))?;
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
+        return Err(ApiError::BadRequest("A workspace's name is 1 to 64 characters.".into()));
+    }
+    let first = install.first().ok_or(ApiError::Internal)?;
+    if !first.layout.is_v2() {
+        return Err(ApiError::BadRequest(
+            "This server keeps its workspace in the legacy layout, which holds one workspace: move it to the new folders \
+             first (`polybius layout migrate`)."
+                .into(),
+        ));
+    }
+    if accounts::workspaces(&install.accounts).await?.iter().any(|w| w.slug == slug || w.folder == slug) {
+        return Err(ApiError::Conflict(format!("There is a workspace called {slug} already.")));
+    }
+    let folder = first.layout.data().join("workspaces").join(&slug);
+    if !crate::layout::empty_or_absent(&folder) {
+        return Err(ApiError::Conflict(format!("{} has something in it already.", folder.display())));
+    }
+    // Its row: its number, then its ids' range from it.
+    let row = {
+        let conn = install.accounts.conn().await;
+        conn.execute(
+            "INSERT INTO workspaces (slug, name, folder, id_base, created_by, created_at) VALUES (?1, ?2, ?1, 0, ?3, ?4)",
+            (slug.as_str(), name, by.map(|u| u.id), crate::db::now()),
+        )
+        .await?;
+        let id = conn.last_insert_rowid();
+        let id_base = (id - 1).saturating_mul(accounts::ID_SPAN);
+        conn.execute("UPDATE workspaces SET id_base = ?1 WHERE id = ?2", (id_base, id)).await?;
+        WorkspaceRow { id, slug: slug.clone(), name: name.to_owned(), folder: slug.clone(), id_base, archived_at: None }
+    };
+    if let Some(by) = by {
+        accounts::join(&install.accounts, row.id, by.id, polybius_protocol::Role::Head).await?;
+    }
+    let layout = layout_for(&first.layout, &row).ok_or(ApiError::Internal)?;
+    let opened = async {
+        use mabe::Context;
+        let (layout, db) = crate::open_database(layout).await?;
+        // Its name, and what a new workspace's agent reads (only the asker's channels), before it opens.
+        crate::db::set_setting(&db, "space_name", Some(name)).await.context("Could not name the workspace.")?;
+        crate::db::set_setting(&db, crate::space::AGENT_READS_OWN, Some("1"))
+            .await
+            .context("Could not set what the workspace's agent reads.")?;
+        crate::open_in(install, layout, db, &row).await
+    }
+    .await;
+    let state = match opened {
+        Ok(state) => state,
+        Err(e) => {
+            tracing::error!("Could not make the workspace {slug}: {e}");
+            return Err(ApiError::Internal);
+        }
+    };
+    start(&state).await;
+    tracing::info!("The workspace {slug} ({name}) was made");
+    if let Some(by) = by {
+        tell_workspaces(install, by.id).await;
+    }
+    Ok(state)
+}
+
+/// Puts a person with an account in the workspace `state` with `role` (a member, unless they make it): the workspace's
+/// copy takes them in, everyone there is told, its agent opens its conversation with them, and they are told their
+/// workspaces.
+pub async fn join(state: &AppState, user: Id, role: polybius_protocol::Role) -> ApiResult<polybius_protocol::User> {
+    accounts::join(&state.accounts, state.workspace.id, user, role).await?;
+    accounts::mirror_parties(&state.accounts, &state.db, state.workspace.id, Some(user)).await?;
+    let joined = crate::auth::user_by_id(&state.db, user).await?.ok_or(ApiError::Internal)?;
+    state.live.send_all(Event::UserJoined(joined.clone()));
+    crate::agents::open_direct_with(state, user).await;
+    tell_workspaces(&state.install, user).await;
+    Ok(joined)
+}
+
+/// The workspaces `user` is in, as their switcher shows them: each one's name and icon, their role there, and whether
+/// anything there is unread for them.
+pub async fn entries_for(install: &Installation, user: Id) -> ApiResult<Vec<polybius_protocol::WorkspaceEntry>> {
+    let mut entries = Vec::new();
+    for (row, role) in accounts::memberships(&install.accounts, user).await? {
+        let Some(state) = install.by_id(row.id) else { continue };
+        let space = crate::space::space(&state.db).await?;
+        let unread = crate::reads::states(&state.db, user).await?.iter().any(|s| s.newest.is_some());
+        entries.push(polybius_protocol::WorkspaceEntry {
+            id: row.id,
+            slug: row.slug,
+            name: space.name,
+            icon: space.icon,
+            role,
+            unread,
+        });
+    }
+    Ok(entries)
+}
+
+/// Tells `user`, wherever they are connected, their workspaces now.
+pub async fn tell_workspaces(install: &Installation, user: Id) {
+    match entries_for(install, user).await {
+        Ok(entries) => install.send_everywhere(Some(vec![user]), Event::WorkspacesChanged(entries)),
+        Err(e) => tracing::warn!("Could not tell party {user} their workspaces: {e:?}"),
+    }
+}
+
+/// `GET /api/workspaces`: the workspaces one is in.
+pub async fn list(
+    State(state): State<AppState>,
+    crate::auth::CurrentUser(me): crate::auth::CurrentUser,
+) -> ApiResult<Json<Vec<polybius_protocol::WorkspaceEntry>>> {
+    Ok(Json(entries_for(&state.install, me.id).await?))
+}
+
+/// `POST /api/workspaces`: an admin makes a workspace, as its first head. Answers it as their switcher shows it.
+pub async fn make(
+    State(state): State<AppState>,
+    access: crate::access::Access,
+    Json(form): Json<polybius_protocol::NewWorkspace>,
+) -> ApiResult<(StatusCode, Json<polybius_protocol::WorkspaceEntry>)> {
+    access.require(polybius_protocol::access::Act::CreateWorkspace)?;
+    crate::error::to_completion(async move {
+        let made = create(&state.install, Some(&access.me), &form.slug, &form.name).await?;
+        let entries = entries_for(&state.install, access.me.id).await?;
+        let entry = entries.into_iter().find(|e| e.id == made.workspace.id).ok_or(ApiError::Internal)?;
+        Ok((StatusCode::CREATED, Json(entry)))
+    })
+    .await
+}
+
+/// `GET /api/invites/{token}`: the workspace an invite is to, for anyone holding it (signed in or not).
+pub async fn invite_info(
+    State(state): State<AppState>,
+    axum::extract::Path(token): axum::extract::Path<String>,
+) -> ApiResult<Json<polybius_protocol::InviteInfo>> {
+    let hash = crate::auth::token_hash(token.trim());
+    let workspace = {
+        let conn = state.accounts.conn().await;
+        let mut rows = conn.query("SELECT workspace_id FROM invites WHERE token_hash = ?1", [hash.as_str()]).await?;
+        match rows.next().await? {
+            Some(row) => Some(row.get::<Id>(0)?),
+            None => None,
+        }
+    };
+    let workspace = workspace.ok_or_else(|| ApiError::NotFound("This invite is not valid.".into()))?;
+    let target = state.install.by_id(workspace).ok_or_else(|| ApiError::NotFound("This invite is not valid.".into()))?;
+    let space = crate::space::space(&target.db).await?;
+    let valid = accounts::open_invite(&state.accounts, &hash).await?.is_some();
+    Ok(Json(polybius_protocol::InviteInfo { slug: target.workspace.slug.clone(), name: space.name, icon: space.icon, valid }))
+}
+
+/// `POST /api/invites/accept`: someone signed in joins the workspace an invite is to (spending it). Answers that
+/// workspace as their switcher shows it.
+pub async fn accept_invite(
+    State(state): State<AppState>,
+    crate::auth::CurrentUser(me): crate::auth::CurrentUser,
+    Json(form): Json<polybius_protocol::AcceptInvite>,
+) -> ApiResult<Json<polybius_protocol::WorkspaceEntry>> {
+    if me.is_agent {
+        return Err(ApiError::Forbidden("An agent joins no other workspace.".into()));
+    }
+    crate::error::to_completion(async move {
+        let hash = crate::auth::token_hash(form.invite.trim());
+        let invalid = || ApiError::Forbidden("This invite is not valid: it was used, or it expired.".into());
+        let workspace = accounts::open_invite(&state.accounts, &hash).await?.ok_or_else(invalid)?;
+        let target = state.install.by_id(workspace).ok_or_else(invalid)?;
+        if accounts::memberships(&state.accounts, me.id).await?.iter().any(|(w, _)| w.id == workspace) {
+            return Err(ApiError::BadRequest("You are in this workspace already.".into()));
+        }
+        // (Spent first, under the accounts' lock: an invite makes one member.)
+        let spent = state
+            .accounts
+            .conn()
+            .await
+            .execute(
+                "UPDATE invites SET used_by = ?1 WHERE token_hash = ?2 AND used_by IS NULL AND expires_at > ?3",
+                (me.id, hash.as_str(), crate::db::now()),
+            )
+            .await?;
+        if spent == 0 {
+            return Err(invalid());
+        }
+        let first_here = accounts::people_count_in(&state.accounts, workspace).await? == 0;
+        let role = if first_here { polybius_protocol::Role::Head } else { polybius_protocol::Role::Member };
+        join(&target, me.id, role).await?;
+        let entries = entries_for(&state.install, me.id).await?;
+        let entry = entries.into_iter().find(|e| e.id == workspace).ok_or(ApiError::Internal)?;
+        Ok(Json(entry))
+    })
+    .await
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use axum::body::Body;
+    use polybius_protocol::{Role, User};
+
+    /// An installation in the new layout with two workspaces: `first` (Ada, its head and the admin, and Bo) and `second`
+    /// (made by Ada, its head; Cy signed up with an invite to it), with #lab in the second (Ada, Cy) holding a message
+    /// and a file. Each person has a session (`token-<username>`).
+    pub(crate) struct Two {
+        pub root: std::path::PathBuf,
+        pub install: Arc<Installation>,
+        pub first: AppState,
+        pub second: AppState,
+        pub ada: User,
+        pub bo: User,
+        pub cy: User,
+        pub lab: Id,
+        pub file: Id,
+    }
+
+    impl Drop for Two {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    pub(crate) async fn two(name: &str) -> Two {
+        let root = std::env::temp_dir().join(format!("polybius-two-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let layout = crate::layout::Layout::v2(root.join("home"), root.join("data"), "first", "claude", None);
+        let first = crate::open_workspace(layout).await.unwrap();
+        let install = first.install.clone();
+        first
+            .db
+            .conn()
+            .await
+            .execute_batch(
+                "INSERT INTO users (username, display_name, password_hash, role, is_agent, created_at)
+                 VALUES ('ada', 'Ada', '!', 'head', 0, 0), ('bo', 'Bo', '!', 'member', 0, 0);
+                 INSERT INTO grants (user_id, power, granted_at) SELECT id, 'admin', 0 FROM users WHERE role = 'head';
+                 INSERT INTO channels (kind, name, display_name, created_by, created_at)
+                 VALUES ('channel', 'general', 'General', 1, 0);
+                 INSERT INTO members (channel_id, user_id, joined_at, role) VALUES (1, 1, 0, 'lead'), (1, 2, 0, 'member');",
+            )
+            .await
+            .unwrap();
+        crate::accounts::take_in(&first).await.unwrap();
+        install.mirror_grants().await.unwrap();
+        let users = crate::auth::all_users(&first.db).await.unwrap();
+        let (ada, bo) = (users[0].clone(), users[1].clone());
+        let second = create(&install, Some(&ada), "second", "Second").await.unwrap();
+        // Cy signs up with an invite to the second workspace (through the first's router, as an old page would).
+        let invite = crate::auth::create_invite(&second, Some(ada.id)).await.unwrap();
+        let form = polybius_protocol::SignUp {
+            invite: invite.token,
+            username: "cy".into(),
+            display_name: "Cy".into(),
+            password: "a long password".into(),
+            commit_name: String::new(),
+            commit_email: String::new(),
+            sign_commits: false,
+            agents_commit: true,
+            language: String::new(),
+        };
+        let jar = axum_extra::extract::cookie::CookieJar::new();
+        let (_, Json(cy)) = crate::auth::sign_up(State(first.clone()), jar, Json(form)).await.unwrap();
+        let ada = crate::auth::user_by_id(&second.db, ada.id).await.unwrap().unwrap();
+        let lab = crate::chat::make_channel(&second, &ada, "Lab", "", None, vec![cy.id]).await.unwrap().id;
+        let message = crate::chat::insert_record(&second.db, lab, cy.id, "In the lab.", None).await.unwrap();
+        let file = {
+            let conn = second.db.conn().await;
+            conn.execute(
+                "INSERT INTO attachments (message_id, uploader_id, name, mime, size, kind, created_at)
+                 VALUES (?1, ?2, 'plan.txt', 'text/plain', 5, 'file', 0)",
+                (message, cy.id),
+            )
+            .await
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        std::fs::write(second.layout.files().join(file.to_string()), "plan.").unwrap();
+        let far = crate::db::now() + 86_400_000;
+        for (person, token) in [(&ada, "token-ada"), (&bo, "token-bo"), (&cy, "token-cy")] {
+            first
+                .accounts
+                .conn()
+                .await
+                .execute(
+                    "INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?1, ?2, 0, ?3)",
+                    (crate::auth::token_hash(token), person.id, far),
+                )
+                .await
+                .unwrap();
+        }
+        Two { root, install, first, second, ada, bo, cy, lab, file }
+    }
+
+    impl Two {
+        /// What the installation answers `person` (by their username) for `method path`, as the server routes it: its
+        /// status and its body.
+        pub(crate) async fn ask(
+            &self,
+            person: &str,
+            method: &str,
+            path: &str,
+            body: Option<serde_json::Value>,
+        ) -> (u16, String) {
+            let app = app(self.install.clone());
+            let mut request = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header("cookie", format!("polybius_session=token-{person}"))
+                .header("x-polybius", "1");
+            if body.is_some() {
+                request = request.header("content-type", "application/json");
+            }
+            let body = body.map_or_else(Body::empty, |b| Body::from(b.to_string()));
+            let response = app.oneshot(request.body(body).unwrap()).await.unwrap();
+            let status = response.status().as_u16();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_workspace_has_its_own_people_ids_and_folders() {
+        let two = two("own").await;
+        // Its row, its range of ids, its folder beside the first's.
+        let rows = accounts::workspaces(&two.install.accounts).await.unwrap();
+        assert_eq!(
+            rows.iter().map(|r| (r.slug.as_str(), r.id_base)).collect::<Vec<_>>(),
+            [("first", 0), ("second", accounts::ID_SPAN)]
+        );
+        assert!(two.lab > accounts::ID_SPAN && two.file > accounts::ID_SPAN);
+        assert_eq!(two.second.layout.root(), two.root.join("data/workspaces/second"));
+        assert!(two.second.layout.database().is_file());
+        assert_eq!(crate::space::space(&two.second.db).await.unwrap().name, "Second");
+        // Ada heads both; Bo is in the first only, Cy in the second only.
+        let roles = |id| {
+            let accounts = two.install.accounts.clone();
+            async move {
+                accounts::memberships(&accounts, id).await.unwrap().into_iter().map(|(w, r)| (w.slug, r)).collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(roles(two.ada.id).await, [("first".into(), Role::Head), ("second".into(), Role::Head)]);
+        assert_eq!(roles(two.bo.id).await, [("first".to_owned(), Role::Member)]);
+        assert_eq!(roles(two.cy.id).await, [("second".to_owned(), Role::Member)]);
+        let in_second: Vec<String> =
+            crate::auth::all_users(&two.second.db).await.unwrap().into_iter().map(|u| u.username).collect();
+        assert_eq!(in_second, ["ada", "cy"]);
+        // The admin is one on the whole server: in the second workspace's copy too.
+        let ada = crate::auth::user_by_id(&two.second.db, two.ada.id).await.unwrap().unwrap();
+        assert!(crate::access::powers(&two.second.db, &ada).await.unwrap().admin);
+        // Ada's switcher lists both; something in #lab is unread for her.
+        let entries = entries_for(&two.install, two.ada.id).await.unwrap();
+        assert_eq!(
+            entries.iter().map(|e| (e.slug.as_str(), e.name.as_str(), e.unread)).collect::<Vec<_>>(),
+            [("first", "Polybius", false), ("second", "Second", true)]
+        );
+        // A slug is one workspace's.
+        assert!(matches!(create(&two.install, Some(&ada), "second", "Again").await, Err(ApiError::Conflict(_))));
+        assert!(matches!(create(&two.install, Some(&ada), "No Way", "Bad").await, Err(ApiError::BadRequest(_))));
+    }
+
+    #[tokio::test]
+    async fn no_one_reaches_a_workspace_they_are_not_in() {
+        let two = two("isolation").await;
+        let (lab, file, general) = (two.lab, two.file, 1);
+        // Bo (the first workspace only): nothing of the second, by its path or by the first's.
+        for path in [
+            "/api/w/second/workspace".to_owned(),
+            "/api/w/second/session".to_owned(),
+            format!("/api/w/second/channels/{lab}/messages"),
+            format!("/api/w/second/files/{file}"),
+            format!("/api/w/second/users/{}/avatar", two.cy.id),
+            format!("/api/channels/{lab}/messages"),
+            format!("/api/files/{file}"),
+            format!("/api/w/first/channels/{lab}/messages"),
+            format!("/api/w/first/files/{file}"),
+            format!("/api/w/first/channels/{lab}/tree"),
+            format!("/api/w/first/channels/{lab}/repository"),
+            format!("/api/w/first/channels/{lab}/reads"),
+            format!("/api/w/first/parties/{}/profile", two.cy.id),
+            format!("/api/w/first/parties/{}/devices", two.cy.id),
+            "/api/w/nowhere/workspace".to_owned(),
+        ] {
+            let (status, _) = two.ask("bo", "GET", &path, None).await;
+            assert_eq!(status, 404, "Bo asked {path}");
+        }
+        let post = serde_json::json!({ "body": "Hello?" });
+        assert_eq!(two.ask("bo", "POST", &format!("/api/w/second/channels/{lab}/messages"), Some(post.clone())).await.0, 404);
+        assert_eq!(two.ask("bo", "POST", &format!("/api/channels/{lab}/messages"), Some(post.clone())).await.0, 404);
+        let invite = serde_json::json!({ "user_id": two.bo.id });
+        assert_eq!(two.ask("bo", "POST", &format!("/api/w/second/channels/{lab}/members"), Some(invite)).await.0, 404);
+        let direct = serde_json::json!({ "user_id": two.cy.id });
+        assert_eq!(two.ask("bo", "POST", "/api/w/first/directs", Some(direct)).await.0, 404);
+        // Cy (the second only): their workspace by default and by name; nothing of the first; Bo is no party of theirs.
+        let (status, body) = two.ask("cy", "GET", "/api/workspace", None).await;
+        assert_eq!(status, 200);
+        let workspace: polybius_protocol::Workspace = serde_json::from_str(&body).unwrap();
+        assert_eq!(workspace.slug, "second");
+        assert!(workspace.users.iter().all(|u| u.id != two.bo.id));
+        assert_eq!(workspace.workspaces.iter().map(|w| w.slug.as_str()).collect::<Vec<_>>(), ["second"]);
+        assert_eq!(two.ask("cy", "GET", "/api/w/second/workspace", None).await.0, 200);
+        assert_eq!(two.ask("cy", "GET", "/api/w/first/workspace", None).await.0, 404);
+        assert_eq!(two.ask("cy", "GET", &format!("/api/w/first/channels/{general}/messages"), None).await.0, 404);
+        assert_eq!(two.ask("cy", "GET", &format!("/api/w/second/channels/{general}/messages"), None).await.0, 404);
+        assert_eq!(two.ask("cy", "GET", &format!("/api/w/second/users/{}/avatar", two.bo.id), None).await.0, 404);
+        let (status, body) = two.ask("cy", "GET", &format!("/api/w/second/files/{file}"), None).await;
+        assert_eq!((status, body.as_str()), (200, "plan."));
+        // Ada (both): each by its path.
+        assert_eq!(two.ask("ada", "GET", "/api/w/first/workspace", None).await.0, 200);
+        assert_eq!(two.ask("ada", "GET", &format!("/api/w/second/channels/{lab}/messages"), None).await.0, 200);
+        assert_eq!(two.ask("ada", "GET", &format!("/api/w/first/channels/{lab}/messages"), None).await.0, 404);
+        // No one signed in: nothing.
+        assert_eq!(two.ask("nobody", "GET", "/api/w/second/workspace", None).await.0, 401);
+    }
+
+    #[tokio::test]
+    async fn someone_signed_in_joins_another_workspace_with_an_invite() {
+        let two = two("accept").await;
+        let invite = crate::auth::create_invite(&two.second, Some(two.ada.id)).await.unwrap();
+        // What it is to, for anyone holding it.
+        let (status, body) = two.ask("nobody", "GET", &format!("/api/invites/{}", invite.token), None).await;
+        assert_eq!(status, 200);
+        let info: polybius_protocol::InviteInfo = serde_json::from_str(&body).unwrap();
+        assert_eq!((info.slug.as_str(), info.name.as_str(), info.valid), ("second", "Second", true));
+        // Bo takes it from the first workspace's page: in the second now, as a member, with its agent's conversation.
+        let accept = serde_json::json!({ "invite": invite.token });
+        let (status, body) = two.ask("bo", "POST", "/api/invites/accept", Some(accept.clone())).await;
+        assert_eq!(status, 200, "{body}");
+        let entry: polybius_protocol::WorkspaceEntry = serde_json::from_str(&body).unwrap();
+        assert_eq!((entry.slug.as_str(), entry.role), ("second", Role::Member));
+        assert_eq!(two.ask("bo", "GET", "/api/w/second/workspace", None).await.0, 200);
+        assert!(crate::auth::user_by_id(&two.second.db, two.bo.id).await.unwrap().is_some());
+        // Spent: once.
+        assert_eq!(two.ask("cy", "POST", "/api/invites/accept", Some(accept)).await.0, 403);
+        let (_, body) = two.ask("nobody", "GET", &format!("/api/invites/{}", invite.token), None).await;
+        assert!(!serde_json::from_str::<polybius_protocol::InviteInfo>(&body).unwrap().valid);
+        // A profile change reaches every workspace's copy.
+        let change = serde_json::json!({ "display_name": "Bo B." });
+        assert_eq!(two.ask("bo", "PATCH", "/api/w/second/me", Some(change)).await.0, 200);
+        for state in [&two.first, &two.second] {
+            assert_eq!(crate::auth::user_by_id(&state.db, two.bo.id).await.unwrap().unwrap().display_name, "Bo B.");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_an_admin_makes_a_workspace_and_it_is_theirs_to_head() {
+        let two = two("make").await;
+        let form = serde_json::json!({ "slug": "third", "name": "Third" });
+        assert_eq!(two.ask("cy", "POST", "/api/w/second/workspaces", Some(form.clone())).await.0, 403);
+        let (status, body) = two.ask("ada", "POST", "/api/w/second/workspaces", Some(form)).await;
+        assert_eq!(status, 201, "{body}");
+        let entry: polybius_protocol::WorkspaceEntry = serde_json::from_str(&body).unwrap();
+        assert_eq!((entry.slug.as_str(), entry.name.as_str(), entry.role), ("third", "Third", Role::Head));
+        assert_eq!(two.ask("ada", "GET", "/api/w/third/workspace", None).await.0, 200);
+        let third = two.install.by_slug("third").unwrap();
+        assert_eq!(third.workspace.id_base, 2 * accounts::ID_SPAN);
+        let (_, body) = two.ask("ada", "GET", "/api/w/first/workspaces", None).await;
+        let listed: Vec<polybius_protocol::WorkspaceEntry> = serde_json::from_str(&body).unwrap();
+        assert_eq!(listed.iter().map(|w| w.slug.as_str()).collect::<Vec<_>>(), ["first", "second", "third"]);
+    }
+}

@@ -155,6 +155,7 @@ mod tests {
             )
             .await
             .unwrap();
+        crate::accounts::take_in(&state).await.unwrap();
         let users = crate::auth::all_users(&state.db).await.unwrap();
         (state, data, users)
     }

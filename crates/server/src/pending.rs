@@ -205,6 +205,7 @@ mod tests {
             )
             .await
             .unwrap();
+        crate::accounts::take_in(&state).await.unwrap();
         // Three requests in a thread and one in a direct conversation, accepted in this order (kept so even within one
         // millisecond).
         let (thread, direct) = ((1, Some(10)), (2, None));

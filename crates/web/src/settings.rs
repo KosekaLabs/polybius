@@ -1380,7 +1380,21 @@ pub fn Settings() -> View {
             view! {}
         }
     };
+    // Grouped: the workspace's (its heads'), then the installation's (its admins'); a channel's own are in its dialog.
+    let group = |title: &'static str, acts: &[Act]| {
+        if acts.iter().any(|act| may(*act)) {
+            view! { h2(class="settings-group") { (title) } }
+        } else {
+            view! {}
+        }
+    };
+    let workspace_title = group(tr("Workspace"), &[Act::EditWorkspace, Act::ManageAgent, Act::SeeParties, Act::SeeArchived]);
+    let installation_title = group(
+        tr("Installation"),
+        &[Act::GrantAdmin, Act::SetBackups, Act::CleanBuilds, Act::SetAgentConduct, Act::SetAddress, Act::CreateWorkspace],
+    );
     let space = view! {
+        (workspace_title)
         (shown(may(Act::EditWorkspace), &|| space_card(store)))
         (shown(may(Act::ManageAgent), &|| crate::manage::agents_card(store)))
         (shown(may(Act::SeeParties), &|| crate::manage::members_card(store)))
@@ -1389,6 +1403,8 @@ pub fn Settings() -> View {
             let card = agent_card(store);
             view! { div(id=crate::manage::AGENT_SETTINGS, class="scroll-mt-[calc(var(--header-height,64px)+var(--space))]") { (card) } }
         }))
+        (installation_title)
+        (shown(may(Act::CreateWorkspace), &|| crate::workspaces::workspaces_card(store)))
         (shown(may(Act::GrantAdmin), &|| crate::manage::admins_card(store)))
         (shown(may(Act::SetBackups), &|| backups_card(store)))
         (shown(may(Act::CleanBuilds), &|| crate::builds::builds_card(store)))

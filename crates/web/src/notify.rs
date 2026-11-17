@@ -100,7 +100,9 @@ pub fn opened_from_address() -> Option<(Id, Option<Id>)> {
     let channel = params.get("c")?.parse().ok()?;
     let thread = params.get("t").and_then(|t| t.parse().ok());
     if let Ok(history) = window.history() {
-        let _ = history.replace_state_with_url(&JsValue::NULL, "", Some("/"));
+        // (The workspace stays named.)
+        let kept = crate::api::workspace().map_or_else(|| "/".to_owned(), |w| format!("/?w={}", crate::markdown::encode(&w)));
+        let _ = history.replace_state_with_url(&JsValue::NULL, "", Some(&kept));
     }
     Some((channel, thread))
 }
@@ -116,6 +118,21 @@ pub fn listen_for_taps(store: Store) {
         }
         #[allow(clippy::cast_possible_truncation)]
         let id = |name: &str| field(name).and_then(|v| v.as_f64()).map(|n| n as Id);
+        // A notification from another workspace: the page goes there, on its conversation.
+        if let Some(workspace) = field("workspace").and_then(|w| w.as_string())
+            && crate::api::workspace().is_some_and(|shown| shown != workspace)
+            && let Some(window) = web_sys::window()
+        {
+            let mut url = format!("/?w={}", crate::markdown::encode(&workspace));
+            if let Some(channel) = id("channel") {
+                url.push_str(&format!("&c={channel}"));
+                if let Some(thread) = id("thread") {
+                    url.push_str(&format!("&t={thread}"));
+                }
+            }
+            let _ = window.location().set_href(&url);
+            return;
+        }
         if let Some(channel) = id("channel").filter(|c| store.channel(*c).is_some()) {
             store.open(channel);
             if let Some(thread) = id("thread") {

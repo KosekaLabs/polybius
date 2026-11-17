@@ -33,7 +33,6 @@ use tokio::io::AsyncWriteExt;
 use crate::{
     AppState,
     auth::{CurrentUser, user_where},
-    db::now,
     ended::Ending,
     error::{ApiError, ApiResult},
     harness::Kind,
@@ -191,12 +190,11 @@ async fn join_space(state: &AppState) -> bool {
     match user_where(&state.db, "username = ?1", username.as_str()).await {
         Ok(Some((user, _))) if user.is_agent => {
             if user.display_name != agent.name {
-                let _ = state
-                    .db
-                    .conn()
-                    .await
-                    .execute("UPDATE users SET display_name = ?1 WHERE id = ?2", (agent.name.as_str(), user.id))
-                    .await;
+                let change = crate::accounts::Change { display_name: Some(&agent.name), ..Default::default() };
+                if crate::accounts::change(&state.accounts, user.id, change).await.is_ok() {
+                    let _ =
+                        crate::accounts::mirror_parties(&state.accounts, &state.db, state.workspace.id, Some(user.id)).await;
+                }
             }
             tracing::info!(
                 "{} (@{username}) is in the workspace, answering through {:?}",
@@ -210,35 +208,31 @@ async fn join_space(state: &AppState) -> bool {
             false
         }
         Ok(None) => {
-            // The handle changed: the one agent account takes the new one, keeping its conversations.
-            let renamed = state
-                .db
-                .conn()
-                .await
-                .execute(
-                    "UPDATE users SET username = ?1, display_name = ?2
-                     WHERE is_agent = 1 AND (SELECT COUNT(*) FROM users WHERE is_agent = 1) = 1",
-                    (username.as_str(), agent.name.as_str()),
-                )
-                .await
-                .unwrap_or(0);
-            if renamed == 1 {
-                if let Ok(Some((user, _))) = user_where(&state.db, "username = ?1", username.as_str()).await {
-                    state.live.send_all(Event::UserJoined(user));
+            // The handle changed: the workspace's one agent account takes the new one, keeping its conversations.
+            let agents = crate::accounts::agents_of(&state.accounts, state.workspace.id).await.unwrap_or_default();
+            if let [only] = agents.as_slice() {
+                let change = crate::accounts::Change {
+                    username: Some(&username),
+                    display_name: Some(&agent.name),
+                    ..Default::default()
+                };
+                if crate::accounts::change(&state.accounts, *only, change).await.is_ok()
+                    && crate::accounts::mirror_parties(&state.accounts, &state.db, state.workspace.id, Some(*only))
+                        .await
+                        .is_ok()
+                {
+                    if let Ok(Some((user, _))) = user_where(&state.db, "username = ?1", username.as_str()).await {
+                        state.live.send_all(Event::UserJoined(user));
+                    }
+                    tracing::info!("{} is now @{username}", agent.name);
+                    return true;
                 }
-                tracing::info!("{} is now @{username}", agent.name);
-                return true;
             }
-            let created = state
-                .db
-                .conn()
-                .await
-                .execute(
-                    "INSERT INTO users (username, display_name, password_hash, role, is_agent, created_at)
-                     VALUES (?1, ?2, '!', 'agent', 1, ?3)",
-                    (username.as_str(), agent.name.as_str(), now()),
-                )
-                .await;
+            // A new agent of this workspace: its account is the installation's, its copy the workspace's.
+            let created = match crate::accounts::add_agent(&state.accounts, state.workspace.id, &username, &agent.name).await {
+                Ok(id) => crate::accounts::mirror_parties(&state.accounts, &state.db, state.workspace.id, Some(id)).await,
+                Err(e) => Err(e),
+            };
             if let Err(e) = created {
                 tracing::error!("Could not create the agent's account: {e}");
                 return false;

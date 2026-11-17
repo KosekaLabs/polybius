@@ -114,7 +114,7 @@ pub async fn reset(db: &Db) -> ApiResult<AgentConduct> {
 /// `GET /api/conduct`: the agents' conduct (admins only).
 pub async fn view(State(state): State<AppState>, access: Access) -> ApiResult<Json<AgentConduct>> {
     access.require(Act::SetAgentConduct)?;
-    Ok(Json(current(&state.db).await?))
+    Ok(Json(current(&state.accounts).await?))
 }
 
 /// `PUT /api/conduct`: which text the agents are given, and the admins' own text (admins only).
@@ -124,20 +124,20 @@ pub async fn edit(
     Json(form): Json<EditConduct>,
 ) -> ApiResult<Json<AgentConduct>> {
     access.require(Act::SetAgentConduct)?;
-    let before = text(&state.db).await;
-    let conduct = set(&state.db, &form).await?;
+    let before = text(&state.accounts).await;
+    let conduct = set(&state.accounts, &form).await?;
     tracing::info!("{} set the agents' conduct ({:?})", access.me.username, conduct.mode);
-    tell_if_changed(&state.db, before).await;
+    tell_if_changed(&state.accounts, before).await;
     Ok(Json(conduct))
 }
 
 /// `DELETE /api/conduct`: the agents' conduct back to the default (admins only).
 pub async fn reset_to_default(State(state): State<AppState>, access: Access) -> ApiResult<Json<AgentConduct>> {
     access.require(Act::SetAgentConduct)?;
-    let before = text(&state.db).await;
-    let conduct = reset(&state.db).await?;
+    let before = text(&state.accounts).await;
+    let conduct = reset(&state.accounts).await?;
     tracing::info!("{} reset the agents' conduct to the default", access.me.username);
-    tell_if_changed(&state.db, before).await;
+    tell_if_changed(&state.accounts, before).await;
     Ok(Json(conduct))
 }
 
@@ -147,7 +147,7 @@ pub async fn command(state: &AppState, words: &[&str]) -> Result<String, String>
     let said = |e: ApiError| e.to_string();
     match words {
         [] | ["show"] => {
-            let conduct = current(&state.db).await.map_err(said)?;
+            let conduct = current(&state.accounts).await.map_err(said)?;
             Ok(match conduct.mode {
                 ConductMode::Default => format!("The agents get Polybius's default conduct:\n\n{}", conduct.default.trim_end()),
                 ConductMode::Edited => format!("The agents get the admins' own conduct:\n\n{}", conduct.text.trim_end()),
@@ -155,9 +155,9 @@ pub async fn command(state: &AppState, words: &[&str]) -> Result<String, String>
             })
         }
         ["reset"] => {
-            let before = text(&state.db).await;
-            reset(&state.db).await.map_err(said)?;
-            tell_if_changed(&state.db, before).await;
+            let before = text(&state.accounts).await;
+            reset(&state.accounts).await.map_err(said)?;
+            tell_if_changed(&state.accounts, before).await;
             Ok("The agents get Polybius's default conduct again, from each agent's next session.".to_owned())
         }
         ["edit", file] => {
@@ -165,9 +165,9 @@ pub async fn command(state: &AppState, words: &[&str]) -> Result<String, String>
             if text.trim().is_empty() {
                 return Err(format!("{file} is empty: `polybius conduct reset` goes back to the default."));
             }
-            let before = self::text(&state.db).await;
-            set(&state.db, &EditConduct { mode: Some(ConductMode::Edited), text: Some(text) }).await.map_err(said)?;
-            tell_if_changed(&state.db, before).await;
+            let before = self::text(&state.accounts).await;
+            set(&state.accounts, &EditConduct { mode: Some(ConductMode::Edited), text: Some(text) }).await.map_err(said)?;
+            tell_if_changed(&state.accounts, before).await;
             Ok(format!("The agents get the conduct in {file}, from each agent's next session."))
         }
         _ => Err("Use `polybius conduct show`, `polybius conduct reset` or `polybius conduct edit FILE`.".to_owned()),
@@ -217,27 +217,27 @@ mod tests {
         // The default to begin with: agents get it.
         let Json(shown) = view(State(state.clone()), as_(ada).await).await.unwrap();
         assert_eq!((shown.mode, shown.text.as_str(), shown.default.as_str()), (ConductMode::Default, DEFAULT, DEFAULT));
-        assert_eq!(text(&state.db).await.as_deref(), Some(DEFAULT));
+        assert_eq!(text(&state.accounts).await.as_deref(), Some(DEFAULT));
         // Written, it is used.
         let form = EditConduct { mode: None, text: Some("Be brief.".into()) };
         let Json(edited) = edit(State(state.clone()), as_(ada).await, Json(form)).await.unwrap();
         assert_eq!((edited.mode, edited.text.as_str()), (ConductMode::Edited, "Be brief."));
-        assert_eq!(text(&state.db).await.as_deref(), Some("Be brief."));
+        assert_eq!(text(&state.accounts).await.as_deref(), Some("Be brief."));
         // Back to the default, the text is kept for later; off, there is none.
         let back = EditConduct { mode: Some(ConductMode::Default), text: None };
         let Json(back) = edit(State(state.clone()), as_(ada).await, Json(back)).await.unwrap();
         assert_eq!((back.mode, back.text.as_str()), (ConductMode::Default, "Be brief."));
-        assert_eq!(text(&state.db).await.as_deref(), Some(DEFAULT));
+        assert_eq!(text(&state.accounts).await.as_deref(), Some(DEFAULT));
         let off = EditConduct { mode: Some(ConductMode::Off), text: None };
         let Json(_) = edit(State(state.clone()), as_(ada).await, Json(off)).await.unwrap();
-        assert_eq!(text(&state.db).await, None);
+        assert_eq!(text(&state.accounts).await, None);
         // Too long, refused.
         let long = EditConduct { mode: None, text: Some("a".repeat(MAX_CONDUCT + 1)) };
         assert!(matches!(edit(State(state.clone()), as_(ada).await, Json(long)).await, Err(ApiError::BadRequest(_))));
         // Reset: the default again, the admins' text forgotten.
         let Json(reset) = reset_to_default(State(state.clone()), as_(ada).await).await.unwrap();
         assert_eq!((reset.mode, reset.text.as_str()), (ConductMode::Default, DEFAULT));
-        assert_eq!(crate::db::setting(&state.db, TEXT).await.unwrap(), None);
+        assert_eq!(crate::db::setting(&state.accounts, TEXT).await.unwrap(), None);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -250,13 +250,13 @@ mod tests {
         std::fs::write(&file, "Answer in French.\n").unwrap();
         let path = file.to_string_lossy().into_owned();
         command(&state, &["edit", &path]).await.unwrap();
-        assert_eq!(text(&state.db).await.as_deref(), Some("Answer in French.\n"));
+        assert_eq!(text(&state.accounts).await.as_deref(), Some("Answer in French.\n"));
         assert!(command(&state, &["show"]).await.unwrap().ends_with("Answer in French."));
         std::fs::write(&file, "  \n").unwrap();
         assert!(command(&state, &["edit", &path]).await.is_err(), "an empty file changes nothing");
         assert!(command(&state, &["edit", "/nowhere/conduct.md"]).await.is_err());
         command(&state, &["reset"]).await.unwrap();
-        assert_eq!(text(&state.db).await.as_deref(), Some(DEFAULT));
+        assert_eq!(text(&state.accounts).await.as_deref(), Some(DEFAULT));
         assert!(command(&state, &["unknown"]).await.is_err());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);

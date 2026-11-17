@@ -193,13 +193,67 @@ impl From<UserWire> for User {
     }
 }
 
-/// What `GET /api/session` answers: who is signed in, and the powers they hold.
+/// What `GET /api/session` answers: who is signed in (as the workspace asked knows them), the powers they hold, and the
+/// workspaces they are in.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
     #[serde(flatten)]
     pub me: User,
     #[serde(default)]
     pub powers: Powers,
+    #[serde(default)]
+    pub workspaces: Vec<WorkspaceEntry>,
+}
+
+/// One of the workspaces a person is in, as the switcher shows it: its slug (in its addresses, `?w=<slug>`, and the
+/// API's, `/api/w/<slug>/…`), its name and picture, their role there, and whether anything there is unread for them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceEntry {
+    pub id: Id,
+    pub slug: String,
+    pub name: String,
+    /// The version of its icon (`GET /api/w/<slug>/space/icon?v=`), or none for Polybius's own.
+    #[serde(default)]
+    pub icon: Option<i64>,
+    pub role: Role,
+    #[serde(default)]
+    pub unread: bool,
+}
+
+/// What `POST /api/workspaces` takes (an admin): a new workspace's slug (fixed: lowercase letters, digits and hyphens)
+/// and its name. Whoever makes it is its first head.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NewWorkspace {
+    pub slug: String,
+    pub name: String,
+}
+
+/// What `GET /api/invites/{token}` answers, to anyone holding the invite: the workspace it is to, and whether it can
+/// still be used.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InviteInfo {
+    pub slug: String,
+    pub name: String,
+    #[serde(default)]
+    pub icon: Option<i64>,
+    pub valid: bool,
+}
+
+/// What `POST /api/invites/accept` takes: someone signed in joins the workspace an invite is to.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AcceptInvite {
+    pub invite: String,
+}
+
+/// A workspace's slug as it is kept, or why it cannot be one: 2 to 32 lowercase letters, digits and hyphens, a letter or
+/// a digit at each end.
+pub fn clean_workspace_slug(raw: &str) -> Result<String, &'static str> {
+    let slug = raw.trim().to_lowercase();
+    let fits = (2..=32).contains(&slug.len())
+        && slug.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !slug.starts_with('-')
+        && !slug.ends_with('-');
+    if fits { Ok(slug) } else { Err("A workspace's short name is 2 to 32 lowercase letters, digits and hyphens.") }
 }
 
 /// Whether a party is here, by one rule for people and agents alike. A party is connected while a Polybius page of theirs
@@ -676,6 +730,20 @@ pub struct PartyProfile {
     /// When each commit counted as theirs was made, oldest first: those of the last 53 weeks (and a day more, for time
     /// zones), each counted once.
     pub commits: Vec<Timestamp>,
+    /// The workspaces both are in, the party's role in each, and the channels they lead there that the one asking
+    /// sees.
+    #[serde(default)]
+    pub workspaces: Vec<SharedWorkspace>,
+}
+
+/// A workspace two people share, as a profile says it: its name, the party's role there, the channels they lead there.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedWorkspace {
+    pub slug: String,
+    pub name: String,
+    pub role: Role,
+    #[serde(default)]
+    pub leads: Vec<String>,
 }
 
 /// The time a party spent in Polybius (a person: with a page of theirs open and visible; an agent: with a turn of its
@@ -1392,6 +1460,12 @@ pub struct Workspace {
     /// browser's, on each device.
     #[serde(default)]
     pub language: Option<String>,
+    /// This workspace's slug (in its addresses: `?w=<slug>`, `/api/w/<slug>/…`).
+    #[serde(default)]
+    pub slug: String,
+    /// The workspaces the person is in, this one among them, for the switcher.
+    #[serde(default)]
+    pub workspaces: Vec<WorkspaceEntry>,
 }
 
 /// A grant to watch the server's resources: to whom, and who made it (none when it is older than the record of who did).
@@ -1518,6 +1592,9 @@ pub enum Event {
     PowersChanged(Powers),
     /// Someone was made an admin, or no longer: the admins now (sent to the admins, and to whoever is no longer one).
     AdminsChanged(Vec<Id>),
+    /// The workspaces of the one told changed (sent to them alone, in every workspace they are in): they joined one, or
+    /// one was made, renamed or given another icon.
+    WorkspacesChanged(Vec<WorkspaceEntry>),
     /// A person's devices changed: one was added, renamed, given another kind or forgotten, opened or closed, or shows
     /// another theme (sent to everyone, who read the list again if they show it).
     DevicesChanged {

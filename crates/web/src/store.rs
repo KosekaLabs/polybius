@@ -66,6 +66,10 @@ pub enum Dialog {
     Profile(Id),
     /// The versions of an edited message.
     History(Id),
+    /// Making a workspace (an admin).
+    NewWorkspace,
+    /// Joining the workspace of the invite opened while signed in (`Store::invite`).
+    JoinWorkspace,
 }
 
 /// What a conversation shows: its messages, or its files (its notes, and its repository's code, history and branches).
@@ -274,8 +278,12 @@ pub struct Store {
     pub channel_order: Signal<Vec<Id>>,
     /// The space: its name and its icon.
     pub space: Signal<Space>,
+    /// The workspaces one is in (this one among them), for the switcher.
+    pub workspaces: Signal<Vec<polybius_protocol::WorkspaceEntry>>,
     /// The dialog open over the app, if any.
     pub dialog: Signal<Option<Dialog>>,
+    /// The invite opened while signed in, and the workspace it is to (`Dialog::JoinWorkspace`).
+    pub invite: Signal<Option<(String, polybius_protocol::InviteInfo)>>,
     /// The conversation open.
     pub current: Signal<Option<Id>>,
     /// Its messages (not the replies in threads), oldest first.
@@ -415,7 +423,9 @@ impl Store {
             channels: create_signal(Vec::new()),
             channel_order: create_signal(Vec::new()),
             space: create_signal(Space::default()),
+            workspaces: create_signal(Vec::new()),
             dialog: create_signal(None),
+            invite: create_signal(None),
             current: create_signal(None),
             messages: create_signal(Vec::new()),
             more_before: create_signal(false),
@@ -620,12 +630,22 @@ impl Store {
                         self.take(workspace, true);
                         self.phase.set(Phase::Ready);
                         crate::live::connect(self);
+                        // An invite opened while signed in: an offer to join its workspace; and the other workspaces'
+                        // news, now and then, for the switcher.
+                        crate::workspaces::offer_invite(self);
+                        crate::workspaces::keep_fresh(self);
                         // This device's notifications follow whoever signed in on it.
                         spawn_local(crate::notify::sync());
                         return;
                     }
                     Err(e) if e.status == 401 => {
                         self.phase.set(Phase::SignedOut);
+                        return;
+                    }
+                    // A workspace the person is not (or no longer) in, named by the address or remembered here: Polybius
+                    // opens without it, on their own.
+                    Err(e) if e.status == 404 && crate::api::workspace().is_some() => {
+                        crate::api::forget_workspace();
                         return;
                     }
                     Err(e) => {
@@ -652,6 +672,11 @@ impl Store {
         self.channel_order.set(workspace.channel_order);
         self.channels.set(channels);
         self.space.set(workspace.space);
+        // (The workspace the server answered is the one this page shows from now on, and the address says so.)
+        if !workspace.slug.is_empty() {
+            crate::api::set_workspace(&workspace.slug);
+        }
+        self.workspaces.set(workspace.workspaces);
         self.terminal.set(workspace.terminal);
         self.monitors.set(workspace.monitors);
         self.monitor_grants.set(workspace.monitor_grants);
@@ -1072,6 +1097,7 @@ impl Store {
             Event::DevicesChanged { user_id } => {
                 self.devices_changed.update(|(who, n)| (*who, *n) = (user_id, n.wrapping_add(1)))
             }
+            Event::WorkspacesChanged(list) => self.workspaces.set(list),
         }
     }
 

@@ -117,7 +117,10 @@ pub fn Welcome() -> View {
         busy.set(true);
         problem.set(None);
         let invite = invite.clone();
+        // (Whoever signs in lands in their own workspace, not the one this device showed someone before.)
+        api::unset_workspace();
         spawn_local(async move {
+            let signing_in = !signing_up.get();
             let result = match (signing_up.get(), invite) {
                 (true, Some(invite)) => {
                     let form = SignUp {
@@ -158,7 +161,14 @@ pub fn Welcome() -> View {
                     // Signed in; but a browser may refuse the session cookie (a secure one on a plain-HTTP address).
                     match api::get::<User>("/api/session").await {
                         Ok(_) => {
-                            // The workspace replaces this screen.
+                            // Someone with an account who opened an invite joins its workspace, and it opens; else the
+                            // workspace replaces this screen.
+                            if signing_in
+                                && let Some(invite) = invite_in_url()
+                                && crate::workspaces::accept(invite).await.is_ok()
+                            {
+                                return;
+                            }
                             forget_invite();
                             store.start();
                         }

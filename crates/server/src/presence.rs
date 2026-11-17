@@ -656,7 +656,7 @@ pub async fn start(state: &AppState) {
                     .into_iter()
                     .filter(|(device, at)| devices_written.get(device) != Some(at))
                     .collect();
-                crate::devices::used(&state.db, &used).await;
+                crate::devices::used(&state.accounts, &used).await;
                 devices_written.extend(used);
             }
         }

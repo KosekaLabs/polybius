@@ -339,7 +339,7 @@ impl Player {
                     engine.start_at = Some(from);
                 }
             });
-            audio.set_src(&format!("/api/files/{}", voice.attachment));
+            audio.set_src(&crate::api::ws_path(&format!("/api/files/{}", voice.attachment)));
             if from > 0.0 {
                 audio.set_current_time(from);
             }

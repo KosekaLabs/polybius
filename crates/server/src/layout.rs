@@ -441,6 +441,21 @@ impl Layout {
         self.root().join("avatars")
     }
 
+    /// Where the installation keeps people's and agents' pictures, each by their id (a person is one across the
+    /// workspaces): the workspace's own `avatars/` in the legacy layout (it holds a single workspace), the data folder's
+    /// `avatars/` in the new one (a picture set before stays in its workspace's, and is read there until replaced).
+    pub fn people_avatars(&self) -> PathBuf {
+        match self {
+            Self::Legacy { .. } => self.avatars(),
+            Self::V2 { data, .. } => data.join("avatars"),
+        }
+    }
+
+    /// The installation's accounts (see `accounts`): the data folder's `accounts.db`.
+    pub fn accounts(&self) -> PathBuf {
+        self.data().join(crate::accounts::FILE)
+    }
+
     /// Where the conversations' project folders from before every channel was a repository are kept, each named by its
     /// channel's id (brought into their repositories at the start, then set aside in `.migrated/`).
     pub fn folders(&self) -> PathBuf {
@@ -1045,7 +1060,12 @@ pub fn read_moved(data: &Path) -> Option<PathBuf> {
 /// Guards a workspace before it opens: a data folder whose `layout.json` says its workspace is there, but whose database
 /// is not, is never given a new, empty one (it was moved, or lost: it is restored from a backup instead).
 pub fn guard(layout: &Layout) -> Result<(), String> {
-    if layout.is_v2() && read_record(layout.data()).is_some() && !layout.database().exists() {
+    // (The record names the installation's first workspace: one made after it has no database until it is made.)
+    let recorded = match layout {
+        Layout::V2 { workspace, .. } => read_record(layout.data()).is_some_and(|r| r.workspace == *workspace),
+        Layout::Legacy { .. } => false,
+    };
+    if recorded && !layout.database().exists() {
         return Err(format!(
             "The workspace's database is not in {}, though {} says the workspace is there: Polybius does not make an \
              empty one. Put it back, or restore a backup (`polybius restore`).",

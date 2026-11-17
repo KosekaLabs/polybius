@@ -40,6 +40,7 @@
 //! | `monitor.rs` `set_grant` | `GrantMonitor` | admins; heads holding it from an admin, for members and agents |
 //! | `conduct.rs` view, edit, reset (the agents' conduct, installation-wide); `cli.rs` `conduct` | `SetAgentConduct` | admins (the command line: the server's holder) |
 //! | `mirror.rs` turning publishing on or off, the deploy key, what the scan lets through, the host key, a first publication; `cli.rs` `mirror` | `AllowMirror` | admins (the command line: the server's holder) |
+//! | `workspaces.rs` make a workspace; `cli.rs` `workspace create` | `CreateWorkspace` | admins (the command line: the server's holder) |
 //! | `space.rs` edit, icon | `EditWorkspace` | heads |
 //! | `auth.rs` `invite` | `Invite` | heads |
 //! | `parties.rs` `list` | `SeeParties` | heads |
@@ -180,6 +181,7 @@ pub enum Act {
     GrantMonitor,
     SetAgentConduct,
     AllowMirror,
+    CreateWorkspace,
     // The workspace's.
     EditWorkspace,
     Invite,
@@ -222,7 +224,8 @@ impl Act {
             | WatchServer
             | GrantMonitor
             | SetAgentConduct
-            | AllowMirror => Scope::Installation,
+            | AllowMirror
+            | CreateWorkspace => Scope::Installation,
             EditWorkspace | Invite | SeeParties | MakeHead | CreateChannel | OrderChannels | SeeArchived | UnarchiveChannel
             | DeleteChannel | ManageAgent | StopAgentWork | DecideForHeads | ReachEveryChannel | SetMirror => Scope::Workspace,
             EditChannel | ManageChannelMembers | GrantLead | ArchiveChannel | Moderate => Scope::Channel,
@@ -248,6 +251,7 @@ impl Act {
             GrantMonitor => "let someone watch the server",
             SetAgentConduct => "set the agents' conduct",
             AllowMirror => "turn publishing a channel's code on or off, hold its key, or publish it for the first time",
+            CreateWorkspace => "make a workspace",
             EditWorkspace => "change the workspace",
             Invite => "invite people",
             SeeParties => "see everyone's channels",
@@ -374,7 +378,7 @@ mod tests {
         }
     }
 
-    const INSTALLATION: [Act; 15] = [
+    const INSTALLATION: [Act; 16] = [
         Act::UseTerminal,
         Act::ChangeUpdateSource,
         Act::Update,
@@ -390,6 +394,7 @@ mod tests {
         Act::GrantMonitor,
         Act::SetAgentConduct,
         Act::AllowMirror,
+        Act::CreateWorkspace,
     ];
     const WORKSPACE: [Act; 14] = [
         Act::EditWorkspace,
@@ -521,7 +526,11 @@ mod tests {
         assert_eq!(read.role, Role::Member);
         assert_eq!(serde_json::from_value::<User>(sent).unwrap(), party(1, Role::Head));
         // And a session says who it is and its powers side by side.
-        let session = crate::Session { me: party(1, Role::Head), powers: Powers { admin: true, ..Powers::default() } };
+        let session = crate::Session {
+            me: party(1, Role::Head),
+            powers: Powers { admin: true, ..Powers::default() },
+            workspaces: Vec::new(),
+        };
         let said = serde_json::to_value(&session).unwrap();
         assert_eq!((said["username"].as_str(), said["powers"]["admin"].as_bool()), (Some("u1"), Some(true)));
         assert_eq!(serde_json::from_value::<crate::Session>(said).unwrap(), session);

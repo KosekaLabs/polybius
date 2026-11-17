@@ -82,7 +82,7 @@ use tokio::{
 use crate::{
     AppState,
     access::Access,
-    db::{Db, now},
+    db::now,
     error::{ApiError, ApiResult},
 };
 
@@ -1610,8 +1610,11 @@ fn forward(terminals: Arc<Terminals>, state: AppState) {
                 Err(broadcast::error::RecvError::Closed) => break,
             }
             while changes.try_recv().is_ok() {}
-            if let Ok(admins) = crate::access::admins(&state.db).await {
-                state.live.send(Some(admins.iter().map(|a| a.id).collect()), Event::TerminalsChanged);
+            // (The admins of every workspace: the terminals are the server's.)
+            for workspace in state.install.all() {
+                if let Ok(admins) = crate::access::admins(&workspace.db).await {
+                    workspace.live.send(Some(admins.iter().map(|a| a.id).collect()), Event::TerminalsChanged);
+                }
             }
         }
     });
@@ -1734,7 +1737,7 @@ async fn attach(
         Kept::Open(terminal) => {
             let session = crate::auth::session_hash(&headers).unwrap_or_default();
             terminal.touch();
-            upgrade.on_upgrade(move |socket| view(socket, terminal, state.db, session))
+            upgrade.on_upgrade(move |socket| view(socket, terminal, state, session))
         }
         // (Read, not used: the terminal the agent reads by default stays the one last worked in.)
         Kept::Ended(terminal) => upgrade.on_upgrade(move |socket| show_ended(socket, terminal.bytes.clone())),
@@ -1742,10 +1745,9 @@ async fn attach(
 }
 
 /// Whether the session (by its token's hash) is still open, and its person still an admin.
-async fn still_admin(db: &Db, session: &str) -> bool {
-    let condition = format!("id = (SELECT user_id FROM sessions WHERE token_hash = ?1 AND expires_at > {})", now());
-    match crate::auth::user_where(db, &condition, session).await {
-        Ok(Some((user, _))) => crate::access::powers(db, &user).await.is_ok_and(|p| p.admin),
+async fn still_admin(state: &AppState, session: &str) -> bool {
+    match crate::auth::session_person(state, session).await {
+        Ok(Some(user)) => crate::access::powers(&state.db, &user).await.is_ok_and(|p| p.admin),
         _ => false,
     }
 }
@@ -1774,7 +1776,7 @@ async fn show_ended(mut socket: WebSocket, replay: Vec<u8>) {
 }
 
 /// Shows a terminal to one viewer: what it kept, then what it prints, and takes what the viewer types.
-async fn view(socket: WebSocket, terminal: Arc<Terminal>, db: Db, session: String) {
+async fn view(socket: WebSocket, terminal: Arc<Terminal>, state: AppState, session: String) {
     let (replay, ended, mut output) = terminal.watch();
     if ended {
         return show_ended(socket, replay).await;
@@ -1788,7 +1790,7 @@ async fn view(socket: WebSocket, terminal: Arc<Terminal>, db: Db, session: Strin
     loop {
         tokio::select! {
             _ = check.tick() => {
-                if !still_admin(&db, &session).await {
+                if !still_admin(&state, &session).await {
                     break;
                 }
             },
@@ -2389,11 +2391,21 @@ mod tests {
             .db
             .conn()
             .await
-            .execute_batch(&format!(
+            .execute_batch(
                 "INSERT INTO users (username, display_name, password_hash, role, is_agent, created_at)
                  VALUES ('ada', 'Ada', '!', 'head', 0, 0), ('bo', 'Bo', '!', 'member', 0, 0), ('claude', 'Claude', '!', 'agent', 1, 0);
-                 INSERT INTO grants (user_id, power, granted_at) SELECT id, 'admin', 0 FROM users WHERE role = 'head';
-                 INSERT INTO sessions (token_hash, user_id, created_at, expires_at)
+                 INSERT INTO grants (user_id, power, granted_at) SELECT id, 'admin', 0 FROM users WHERE role = 'head';",
+            )
+            .await
+            .unwrap();
+        crate::accounts::take_in(&state).await.unwrap();
+        // (The sessions are the installation's.)
+        state
+            .accounts
+            .conn()
+            .await
+            .execute_batch(&format!(
+                "INSERT INTO sessions (token_hash, user_id, created_at, expires_at)
                  VALUES ('{}', 1, 0, {far}), ('{}', 2, 0, {far}), ('{}', 3, 0, {far});",
                 crate::auth::token_hash("tok-ada"),
                 crate::auth::token_hash("tok-bo"),

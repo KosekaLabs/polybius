@@ -194,7 +194,7 @@ fn device_query() -> String {
 fn live_url() -> Option<String> {
     let location = web_sys::window()?.location();
     let scheme = if location.protocol().ok()? == "https:" { "wss" } else { "ws" };
-    Some(format!("{scheme}://{}/api/live?{}", location.host().ok()?, device_query()))
+    Some(format!("{scheme}://{}{}", location.host().ok()?, crate::api::ws_path(&format!("/api/live?{}", device_query()))))
 }
 
 /// Tells the server how this device shows Polybius now (its theme, its mode, dark or light), over the connection open,

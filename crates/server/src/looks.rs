@@ -9,7 +9,7 @@
 
 use std::{
     collections::HashSet,
-    sync::{Arc, Mutex, OnceLock, PoisonError},
+    sync::{Arc, LazyLock, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -133,7 +133,8 @@ async fn seed(state: &AppState, agent: Id) -> ApiResult<Plan> {
 }
 
 /// The looks the working agent is to make, as they change: sent by the settings to the tasks that make them.
-static PLAN: OnceLock<watch::Sender<Plan>> = OnceLock::new();
+/// Each workspace's (by its number: each has its own agent).
+static PLANS: LazyLock<Mutex<std::collections::HashMap<Id, watch::Sender<Plan>>>> = LazyLock::new(Default::default);
 
 /// Starts the working agent's scheduled looks, one task per channel, and follows the settings as they change.
 pub fn start(state: &AppState) {
@@ -148,8 +149,12 @@ pub fn start(state: &AppState) {
             }
         };
         let (tx, mut rx) = watch::channel(plan);
-        if PLAN.set(tx).is_err() {
-            return;
+        {
+            let mut plans = PLANS.lock().unwrap_or_else(PoisonError::into_inner);
+            if plans.contains_key(&state.workspace.id) {
+                return;
+            }
+            plans.insert(state.workspace.id, tx);
         }
         // The channels a task looks in on (each has one, which ends once its channel is no longer looked at).
         let running: Arc<Mutex<HashSet<Id>>> = Arc::default();
@@ -289,7 +294,8 @@ pub async fn edit(
     let agent = agent_for(&state, &me, id).await?;
     let plan = check(&form, &crate::chat::all_channels(&state.db).await?)?;
     store(&state, agent.id, &plan).await?;
-    if let Some(tx) = PLAN.get()
+    let tx = PLANS.lock().unwrap_or_else(PoisonError::into_inner).get(&state.workspace.id).cloned();
+    if let Some(tx) = tx
         && working_agent(&state).await.is_some_and(|u| u.id == agent.id)
     {
         tx.send_replace(plan);
