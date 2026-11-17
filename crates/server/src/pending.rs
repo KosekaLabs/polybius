@@ -5,7 +5,10 @@
 
 use std::{
     future::Future,
-    sync::{LazyLock, Mutex, PoisonError},
+    sync::{
+        LazyLock, Mutex, PoisonError,
+        atomic::{AtomicI64, Ordering},
+    },
 };
 
 use polybius_protocol::Id;
@@ -24,14 +27,25 @@ pub struct Pending {
     pub at: i64,
 }
 
+/// When a request is accepted, in milliseconds: now, or just after the request accepted last when that is not earlier
+/// (two in the same millisecond, or the clock set back), so the requests kept are in the order they were accepted in,
+/// which a clock counting milliseconds alone cannot tell.
+fn accepted_at() -> i64 {
+    static LAST: AtomicI64 = AtomicI64::new(0);
+    let now = crate::db::now();
+    let last = LAST.update(Ordering::SeqCst, Ordering::SeqCst, |last| now.max(last + 1));
+    now.max(last + 1)
+}
+
 /// Keeps a request accepted: the agent works on (or answers) `message` in `place`, for `asker`.
 pub async fn accept(db: &Db, message: Id, place: Place, asker: Id) {
+    let at = accepted_at();
     let conn = db.conn().await;
     let kept = conn
         .execute(
             "INSERT OR REPLACE INTO agent_pending (message_id, channel_id, thread_root, asked_by, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            (message, place.0, place.1.unwrap_or(0), asker, crate::db::now()),
+            (message, place.0, place.1.unwrap_or(0), asker, at),
         )
         .await;
     if let Err(e) = kept {
@@ -165,6 +179,14 @@ where
 mod tests {
     use super::*;
 
+    #[test]
+    fn requests_are_stamped_in_the_order_they_are_accepted() {
+        // (Many in the same millisecond: each still comes after the one before.)
+        let stamps: Vec<i64> = (0..1_000).map(|_| accepted_at()).collect();
+        assert!(stamps.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(stamps[0] >= crate::db::now() - 60_000);
+    }
+
     #[tokio::test]
     async fn requests_are_kept_until_answered_and_run_again_in_order() {
         let data = std::env::temp_dir().join(format!("polybius-pending-{}", std::process::id()));
@@ -183,7 +205,8 @@ mod tests {
             )
             .await
             .unwrap();
-        // Three requests in a thread and one in a direct conversation, accepted in this order.
+        // Three requests in a thread and one in a direct conversation, accepted in this order (kept so even within one
+        // millisecond).
         let (thread, direct) = ((1, Some(10)), (2, None));
         accept(&state.db, 11, thread, 1).await;
         accept(&state.db, 20, direct, 2).await;
