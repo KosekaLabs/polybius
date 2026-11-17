@@ -38,6 +38,7 @@ mod instructions;
 #[cfg(test)]
 mod internal_words;
 mod jobs;
+mod joined;
 mod languages;
 mod layout;
 mod live;
