@@ -2,12 +2,16 @@
 //! or a desktop), its name, how it shows Polybius (its theme as a small ball, with the theme's name and mode) and
 //! whether it is open: `Online now`, `Idle`, else `Last active 3 h ago`. Their profile lists them for anyone; the
 //! settings list one's own, to rename, to say which kind each is (a browser cannot tell a laptop from a desktop, so a
-//! computer starts as a laptop), or to forget (one forgotten comes back if it connects again). The device the page runs
-//! on is marked "This device". Each list reads the devices again when the server says they changed, when the person's
-//! presence changes, and every minute while it shows.
+//! computer starts as a laptop), or to forget (one forgotten comes back if it connects again). A device can be known by
+//! several browsers (Safari and the home-screen app on one phone, which the server takes as one device): the settings
+//! say which, and a device's menu merges it into another where the server missed it, or splits a browser off one it
+//! took wrongly. The device the page runs on is marked "This device". Each list reads the devices again when the server
+//! says they changed, when the person's presence changes, and every minute while it shows.
 
 use gloo_timers::callback::Interval;
-use polybius_protocol::{Appearance, Device, EditDevice, Id, KnownDevice, Mode, Presence};
+use polybius_protocol::{
+    Appearance, Device, DeviceBrowser, EditDevice, Id, KnownDevice, MergeDevice, Mode, Presence, SplitDevice,
+};
 use sycamore::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -170,10 +174,45 @@ fn device_line(device: &KnownDevice, now: ReadSignal<f64>) -> View {
     }
 }
 
+/// Whether a device is the one the page runs on: its id, or one of its browsers', is this browser's.
+fn is_this_device(device: &KnownDevice) -> bool {
+    let Some(here) = crate::live::device_key() else { return false };
+    device.key.as_deref() == Some(here.as_str()) || device.browsers.iter().any(|b| b.key == here)
+}
+
+/// A browser's name: the product's own (`Safari`, `Chrome`…), or, for Polybius added to the home screen, in words.
+pub fn browser_name(browser: &str) -> &'static str {
+    match browser {
+        "safari" => "Safari",
+        "chrome" => "Chrome",
+        "firefox" => "Firefox",
+        "edge" => "Edge",
+        "opera" => "Opera",
+        "samsung" => "Samsung Internet",
+        "app" => tr("Home-screen app"),
+        _ => tr("Another browser"),
+    }
+}
+
+/// Which browsers a device is known by, in words (`Safari · Home-screen app`), each named once; none for a device of
+/// one browser.
+pub fn browsers_words(browsers: &[DeviceBrowser]) -> Option<String> {
+    if browsers.len() < 2 {
+        return None;
+    }
+    let mut names: Vec<&str> = Vec::new();
+    for b in browsers {
+        let name = browser_name(&b.browser);
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    Some(names.join(" · "))
+}
+
 /// "This device", beside the name of the device the page runs on.
 fn this_device(device: &KnownDevice) -> View {
-    let mine = device.key.is_some() && device.key == crate::live::device_key();
-    if mine {
+    if is_this_device(device) {
         view! { span(class="role-tag") { (tr("This device")) } }
     } else {
         view! {}
@@ -246,7 +285,7 @@ fn own_row(store: Store, devices: Signal<Option<Vec<KnownDevice>>>, device: &Kno
     let id = device.id;
     let renaming = create_signal(false);
     let name = create_signal(device.name.clone());
-    let mine = device.key.is_some() && device.key == crate::live::device_key();
+    let mine = is_this_device(device);
     // (What changes as the list is read again: its kind, its theme, whether it is open.)
     let current = create_selector(move || devices.with(|list| list.iter().flatten().find(|d| d.id == id).cloned()));
     let kind = create_selector(move || current.with(|d| d.as_ref().map_or(Device::Laptop, |d| d.kind)));
@@ -358,18 +397,156 @@ fn own_row(store: Store, devices: Signal<Option<Vec<KnownDevice>>>, device: &Kno
     // (Made from a copy: a view made inside a signal's `with` makes its own reactive parts while the signal is held,
     // which panics, and with it the whole page stopped.)
     let line = move || current.get_clone().map(|d| device_line(&d, now)).unwrap_or_default();
+    let known_by = move || match current.get_clone().and_then(|d| browsers_words(&d.browsers)) {
+        Some(words) => view! { span(class="block truncate text-xs text-faint") { (words) } },
+        None => view! {},
+    };
+    let more = device_menu(store, devices, id);
     view! {
         li(class="flex flex-wrap items-center gap-x-1 gap-y-1/2 py-1") {
             span(class="device-kind", title=move || kind_name(kind.get())) { (move || icon(device_icon(kind.get()), "h-5 w-5")) }
             div(class="min-w-0 flex-1 basis-48 space-y-1/5") {
                 span(class="flex min-w-0 items-center gap-1/2 text-sm font-medium") { (title) }
                 (line)
+                (known_by)
             }
             div(class="flex shrink-0 items-center gap-1/2") {
                 (kinds)
+                (more)
                 (forget)
             }
         }
+    }
+}
+
+/// What a device's menu does: merge it into another of one's devices, or split one of its browsers off.
+#[derive(Clone)]
+enum DeviceAction {
+    MergeInto(Id),
+    SplitOff(String),
+}
+
+/// A device's menu, in the settings (shown only while it has something to offer): "Merge into…" each other device of
+/// one's own, where the server did not see they are one; and, for a device known by several browsers, "Split off" each
+/// of them, where it took one for this device wrongly. Each asks first, then shows the answer at once.
+fn device_menu(store: Store, devices: Signal<Option<Vec<KnownDevice>>>, id: Id) -> View {
+    let open = create_signal(None::<web_sys::Element>);
+    let offers = create_selector(move || {
+        devices.with(|list| {
+            let list = list.as_deref().unwrap_or_default();
+            list.len() > 1 || list.iter().any(|d| d.id == id && d.browsers.len() > 1)
+        })
+    });
+    let act = move |action: DeviceAction| {
+        let list = devices.get_clone_untracked().unwrap_or_default();
+        let Some(device) = list.iter().find(|d| d.id == id).cloned() else { return };
+        let confirmed =
+            |question: String| web_sys::window().and_then(|w| w.confirm_with_message(&question).ok()).unwrap_or(false);
+        match action {
+            DeviceAction::MergeInto(into) => {
+                let Some(target) = list.iter().find(|d| d.id == into) else { return };
+                let question = trf(
+                    "Merge {name} into {target}? They become one device, named {target}, with the browsers of both.",
+                    &[("name", &device.name), ("target", &target.name)],
+                );
+                if !confirmed(question) {
+                    return;
+                }
+                spawn_local(async move {
+                    match api::post::<KnownDevice>(&format!("/api/me/devices/{id}/merge"), &MergeDevice { into }).await {
+                        Ok(merged) if devices.is_alive() => devices.update(|list| {
+                            if let Some(list) = list {
+                                list.retain(|d| d.id != id);
+                                for d in list.iter_mut().filter(|d| d.id == merged.id) {
+                                    *d = merged.clone();
+                                }
+                            }
+                        }),
+                        Ok(_) => {}
+                        Err(e) => store.fail(e),
+                    }
+                });
+            }
+            DeviceAction::SplitOff(key) => {
+                let browser =
+                    device.browsers.iter().find(|b| b.key == key).map(|b| browser_name(&b.browser)).unwrap_or_default();
+                let question = trf(
+                    "Split {browser} off {name}? It becomes a device of its own, which you can rename.",
+                    &[("browser", &browser), ("name", &device.name)],
+                );
+                if !confirmed(question) {
+                    return;
+                }
+                spawn_local(async move {
+                    match api::post::<KnownDevice>(&format!("/api/me/devices/{id}/split"), &SplitDevice { key: key.clone() })
+                        .await
+                    {
+                        Ok(apart) if devices.is_alive() => devices.update(|list| {
+                            if let Some(list) = list {
+                                for d in list.iter_mut().filter(|d| d.id == id) {
+                                    d.browsers.retain(|b| b.key != key);
+                                }
+                                list.push(apart.clone());
+                            }
+                        }),
+                        Ok(_) => {}
+                        Err(e) => store.fail(e),
+                    }
+                });
+            }
+        }
+    };
+    let list = move || {
+        open.get_clone().map_or_else(
+            || view! {},
+            |button| {
+                let all = devices.get_clone_untracked().unwrap_or_default();
+                let mut choices: Vec<Choice<DeviceAction>> = all
+                    .iter()
+                    .filter(|d| d.id != id)
+                    .map(|d| {
+                        Choice::new(DeviceAction::MergeInto(d.id), d.name.clone())
+                            .with_icon(device_icon(d.kind))
+                            .with_detail(kind_name(d.kind))
+                            .under(tr("Merge into…"))
+                    })
+                    .collect();
+                let browsers = all.iter().find(|d| d.id == id).map(|d| d.browsers.clone()).unwrap_or_default();
+                if browsers.len() > 1 {
+                    let now = js_sys::Date::now();
+                    choices.extend(browsers.into_iter().map(|b| {
+                        let seen = state_words(Presence::Offline, b.last_seen, now, offset_at(now));
+                        Choice::new(DeviceAction::SplitOff(b.key), browser_name(&b.browser))
+                            .with_icon("scissors")
+                            .with_detail(seen)
+                            .under(tr("Split off"))
+                    }));
+                }
+                crate::menu::anchored(button, tr("Device actions"), choices, 0, act, move || open.set(None))
+            },
+        )
+    };
+    let show = move |e: web_sys::MouseEvent| {
+        let Some(button) = e.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) else { return };
+        open.set(Some(button));
+    };
+    view! {
+        (if offers.get() {
+            view! {
+                button(
+                    r#type="button",
+                    class="btn btn-small btn-icon shrink-0",
+                    aria-haspopup="menu",
+                    aria-expanded=move || open.with(Option::is_some).to_string(),
+                    aria-label=tr("Merge or split this device"),
+                    title=tr("Merge or split"),
+                    on:click=show,
+                ) { (icon("menu-dots", "h-4 w-4")) }
+            }
+        } else {
+            view! {}
+        })
+        (list)
     }
 }
 
@@ -394,7 +571,7 @@ pub fn devices_card(store: Store) -> View {
     };
     crate::settings::card(
         tr("Devices"),
-        tr("Each browser you use Polybius in, with the theme it shows. Your profile lists them for everyone."),
+        tr("Each device you use Polybius on, with its browsers and the theme it shows. Your profile lists them for everyone."),
         view! { (rows) },
     )
 }
@@ -422,6 +599,21 @@ mod tests {
         assert_eq!(shown(Theme::Mono, Mode::Light, false), "Mono · Light");
         assert_eq!(shown(Theme::Sage, Mode::System, true), "Sage · System, dark");
         assert_eq!(shown(Theme::Rose, Mode::System, false), "Rose · System, light");
+    }
+
+    #[test]
+    fn the_browsers_of_a_device_in_words() {
+        let seen = |browser: &str| DeviceBrowser {
+            key: format!("{browser}-key"),
+            browser: browser.into(),
+            first_seen: 0,
+            last_seen: 0,
+        };
+        // One browser: nothing to say.
+        assert_eq!(browsers_words(&[seen("safari")]), None);
+        // Each named once, in the order given (the one used last first).
+        assert_eq!(browsers_words(&[seen("app"), seen("safari"), seen("app")]).as_deref(), Some("Home-screen app · Safari"));
+        assert_eq!(browsers_words(&[seen("samsung"), seen("")]).as_deref(), Some("Samsung Internet · Another browser"));
     }
 
     #[test]
