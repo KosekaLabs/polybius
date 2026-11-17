@@ -7,6 +7,7 @@
 //! a separate program it runs stays separate. Every command gets a clean environment (no system or global config, no
 //! prompt) and only arguments checked here, so nothing a person types becomes an option.
 
+use polybius_protocol::words::words;
 use std::{
     collections::{BTreeMap, HashMap},
     net::IpAddr,
@@ -419,7 +420,7 @@ impl Git {
 
     /// The commit the branch `name` points to (a branch only, never a tag of that name).
     pub async fn branch(&self, repo: &FsPath, name: &str) -> ApiResult<String> {
-        let missing = || ApiError::NotFound(format!("The branch {name} does not exist."));
+        let missing = || ApiError::NotFound(words("The branch {name} does not exist.").with("name", name));
         let name = clean_rev(name).map_err(|_| missing())?;
         // That ref exactly: never a tag or another ref git would find for the name.
         let full = format!("refs/heads/{name}");
@@ -794,10 +795,14 @@ async fn bring_in_fetched(
     let renamed = target != head;
     if renamed && before.contains_key(&target) {
         forget_import(&state.git, &repo).await;
-        return Err(ApiError::Conflict(format!(
-            "The channel has a branch {shown_first} already, beside its main branch {main}: the project's main branch \
-             cannot come in under its name. Delete or rename the channel's {shown_first}, then import again."
-        )));
+        return Err(ApiError::Conflict(
+            words(
+                "The channel has a branch {shown_first} already, beside its main branch {main}: the project's main branch \
+             cannot come in under its name. Delete or rename the channel's {shown_first}, then import again.",
+            )
+            .with("shown_first", shown_first)
+            .with("main", main),
+        ));
     }
     // The channel's main branch takes the project: as it is, if the channel had nothing yet; else merged with what the
     // channel holds (its notes), both histories kept.
@@ -839,6 +844,7 @@ async fn bring_in_fetched(
                         "The project and the channel's files both have {}: rename or move the channel's, then import again.",
                         clashing.join(", ")
                     )
+                    .into()
                 }));
             }
             let message = format!("Bring in {label}\n\nIts {shown_first} branch, with the channel's files.\n");
@@ -923,13 +929,15 @@ async fn bring_in_fetched(
 /// bundle file (its branches and tags, as an import from an address brings them, merged with what the channel holds;
 /// imported again, the branches follow it), or a plain folder, whose files come in as one commit. Said in the channel as by `who`. Answers what came in, in words.
 pub async fn import_local(state: &AppState, id: Id, folder: &FsPath, who: &User) -> ApiResult<String> {
-    let channel =
-        channel_by_id(&state.db, id).await?.ok_or_else(|| ApiError::NotFound(format!("There is no channel {id}.")))?;
+    let channel = channel_by_id(&state.db, id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(words("There is no channel {id}.").with("id", id)))?;
     if channel.kind == ChannelKind::Direct {
         return Err(ApiError::BadRequest("A direct conversation has no repository.".into()));
     }
-    let folder =
-        tokio::fs::canonicalize(folder).await.map_err(|e| ApiError::BadRequest(format!("{}: {e}.", folder.display())))?;
+    let folder = tokio::fs::canonicalize(folder)
+        .await
+        .map_err(|e| ApiError::BadRequest(format!("{}: {e}.", folder.display()).into()))?;
     // Neither inside the workspace's folder nor holding it (its database, keys and repositories would come in).
     if state.layout.overlaps(&folder) {
         return Err(ApiError::BadRequest("That folder is the workspace's own, or holds it.".into()));
@@ -954,11 +962,9 @@ pub async fn import_local(state: &AppState, id: Id, folder: &FsPath, who: &User)
             .map_err(|e| failed("read a repository", &e))?;
         if !found.status.success() {
             let said = String::from_utf8_lossy(&found.stderr);
-            return Err(ApiError::BadRequest(format!(
-                "{} could not be read as a repository: {}",
-                folder.display(),
-                said.trim()
-            )));
+            return Err(ApiError::BadRequest(
+                format!("{} could not be read as a repository: {}", folder.display(), said.trim()).into(),
+            ));
         }
         Some(PathBuf::from(String::from_utf8_lossy(&found.stdout).trim()))
     } else {
@@ -1006,7 +1012,7 @@ pub async fn import_local(state: &AppState, id: Id, folder: &FsPath, who: &User)
     if !output.status.success() {
         forget_import(&state.git, &repo).await;
         let said = String::from_utf8_lossy(&output.stderr);
-        return Err(ApiError::BadRequest(format!("It could not be imported: {}", said.trim())));
+        return Err(ApiError::BadRequest(format!("It could not be imported: {}", said.trim()).into()));
     }
     let identity = Identity::of(who, &state.public_origin);
     // (Named by its folder or file, as people know the project: `engine`, not the bundle's path.)
@@ -1307,11 +1313,13 @@ pub async fn import(
         // Where the host is, checked here and pinned for git (so no second answer can send it elsewhere).
         let addresses: Vec<IpAddr> = tokio::net::lookup_host((host.as_str(), port))
             .await
-            .map_err(|_| ApiError::BadRequest(format!("{host} cannot be found.")))?
+            .map_err(|_| ApiError::BadRequest(words("{host} cannot be found.").with("host", &host)))?
             .map(|a| a.ip())
             .collect();
         if addresses.is_empty() || !addresses.iter().all(|a| is_public(*a)) {
-            return Err(ApiError::BadRequest(format!("{host} is not on the internet: Polybius imports only from there.")));
+            return Err(ApiError::BadRequest(
+                words("{host} is not on the internet: Polybius imports only from there.").with("host", host),
+            ));
         }
         let pinned = addresses
             .iter()
@@ -1406,7 +1414,7 @@ pub async fn import(
             }
             let reason = said.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("git could not reach it").trim();
             let reason = reason.strip_prefix("fatal: ").unwrap_or(reason);
-            return Err(ApiError::BadRequest(format!("It could not be imported: {reason}")));
+            return Err(ApiError::BadRequest(words("It could not be imported: {reason}").with("reason", reason)));
         }
         let identity = Identity::of(&me, &state.public_origin);
         bring_in_fetched(&state, id, &repo, &before, remote_head, &url, &identity).await?;

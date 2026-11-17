@@ -286,20 +286,16 @@ fn set_phase(phase: UpdateState) {
     *PHASE.lock().unwrap_or_else(PoisonError::into_inner) = phase;
 }
 
-fn step(commit: &str, step: &str, started_at: i64) {
-    set_phase(UpdateState::Running { commit: Some(commit.to_owned()), step: step.to_owned(), started_at });
+fn step(commit: &str, step: Words, started_at: i64) {
+    set_phase(UpdateState::Running { commit: Some(commit.to_owned()), step: step.english(), started_at, said: Some(step) });
 }
 
 /// Changes what the update (or rollback) under way says it does.
-fn set_step(now: &str) {
-    if let UpdateState::Running { step, .. } = &mut *PHASE.lock().unwrap_or_else(PoisonError::into_inner) {
-        now.clone_into(step);
+fn set_step(now: Words) {
+    if let UpdateState::Running { step, said, .. } = &mut *PHASE.lock().unwrap_or_else(PoisonError::into_inner) {
+        *step = now.english();
+        *said = Some(now);
     }
-}
-
-/// "1 conversation", "3 conversations".
-fn conversations(count: usize) -> String {
-    conversations_said(count).english()
 }
 
 /// "1 conversation", "3 conversations", for each reader's language.
@@ -328,16 +324,18 @@ fn agent_wait(what: &str) -> crate::work::Wait {
 fn waiting(stage: crate::work::Waiting) {
     use crate::work::Waiting;
     let now = match stage {
-        Waiting::Working(count) => format!("Waiting for the agent to finish in {}", conversations(count)),
-        Waiting::LastCall(count) => format!(
-            "Waiting for the agent: told it in {} that Polybius restarts in {} minutes",
-            conversations(count),
-            LAST_CALL.as_secs() / 60
-        ),
-        Waiting::Closing => "Closing the agent's sessions".to_owned(),
+        Waiting::Working(count) => {
+            words("Waiting for the agent to finish in {conversations}").with("conversations", conversations_said(count))
+        }
+        Waiting::LastCall(count) => {
+            words("Waiting for the agent: told it in {conversations} that Polybius restarts in {minutes} minutes")
+                .with("conversations", conversations_said(count))
+                .with("minutes", LAST_CALL.as_secs() / 60)
+        }
+        Waiting::Closing => words("Closing the agent's sessions"),
     };
     tracing::info!("{now}");
-    set_step(&now);
+    set_step(now);
 }
 
 /// What hears how a restart's wait goes: the update's state and log, and, once, its notice, which then says that it
@@ -487,7 +485,7 @@ struct Ready {
 /// Checks what an update needs: the server's own binary, a build folder of Polybius's own outside the workspace,
 /// cargo and Trunk. What is missing is said as a `BadRequest`.
 async fn ready(state: &AppState, target: Target) -> ApiResult<Ready> {
-    let missing = |text: String| ApiError::BadRequest(text);
+    let missing = |text: String| ApiError::BadRequest(text.into());
     state.git.available()?;
     if state.layout.program().is_none() {
         return Err(missing("The server cannot tell where its own binary is.".into()));
@@ -509,7 +507,7 @@ pub(crate) async fn cannot_start(state: &AppState) -> Option<String> {
     let target = Target { source: String::new(), reference: String::new(), followed: String::new(), commit: String::new() };
     match ready(state, target).await {
         Ok(_) => None,
-        Err(ApiError::BadRequest(problem)) => Some(problem),
+        Err(ApiError::BadRequest(problem)) => Some(problem.english()),
         Err(e) => Some(e.to_string()),
     }
 }
@@ -589,7 +587,7 @@ pub async fn start(state: &AppState, who: &User, asker: Option<&User>, target: T
     let started_at = now();
     let commit = ready.target.commit.clone();
     let version = named(Some(&ready.target.followed), &commit);
-    step(&commit, "Getting the source", started_at);
+    step(&commit, words("Getting the source"), started_at);
     tracing::info!("{} updates Polybius to {version}, from {}", who.username, ready.target.source);
     let doing = asked_by(words("Updating to {version}").with("version", &version), asker);
     let notice = announce(state, who.id, words("{doing}…").with("doing", doing.clone())).await;
@@ -644,15 +642,15 @@ async fn run(
     check_out(state, &ready, &log).await.map_err(|e| format!("the source could not be checked out ({e})"))?;
     // (A clean of the build folders under way ends first: it never meets a build.)
     let _no_clean = crate::builds::hold().await;
-    step(commit, "Building the server", started_at);
+    step(commit, words("Building the server"), started_at);
     build(&ready, &ready.build, &["cargo", "build", "--release", "-p", "polybius-server"], &log)
         .await
         .map_err(|e| format!("the server did not build ({e})"))?;
-    step(commit, "Building the web client", started_at);
+    step(commit, words("Building the web client"), started_at);
     build(&ready, &ready.build.join("crates/web"), &["trunk", "build", "--release", "--dist", "dist-release"], &log)
         .await
         .map_err(|e| format!("the web client did not build ({e})"))?;
-    step(commit, "Trying the new version", started_at);
+    step(commit, words("Trying the new version"), started_at);
     let binary = built_binary(&ready.build);
     let site = ready.build.join("crates/web/dist-release");
     if !site.join("index.html").is_file() {
@@ -660,10 +658,10 @@ async fn run(
     }
     let printed = try_binary(&binary).await?;
     note(&log, &format!("The new binary answers: {printed}"));
-    step(commit, "Backing up the database", started_at);
+    step(commit, words("Backing up the database"), started_at);
     let backed_up = back_up(state).await?;
     note(&log, &backed_up);
-    step(commit, "Getting it ready to install", started_at);
+    step(commit, words("Getting it ready to install"), started_at);
     let before = read_record(&state.layout);
     let exe = state.layout.program().ok_or("the server's binary is not known")?;
     let (stamp, web) = (commit.to_owned(), web(&state.layout));
@@ -687,7 +685,7 @@ async fn run(
         last: read_record(&state.layout).last,
     };
     note(&log, "Ready to install: it goes in place at the restart, once the agent is done.");
-    step(commit, "Restarting", started_at);
+    step(commit, words("Restarting"), started_at);
     let mut installed = None;
     // The binary and the web client go in place together, at the restart (what the restart is for written then too).
     let swap = || {
@@ -1026,14 +1024,14 @@ async fn restart_with(
     tokio::time::sleep(Duration::from_millis(500)).await;
     // Nothing the agent runs outlives the old process unseen.
     let quiet = crate::work::safe_point(wait, told).await;
-    set_step("Installing");
+    set_step(words("Installing"));
     if let Err(problem) = swap() {
         // Nothing changed: the agent works again, and the requests that waited go on.
         drop(quiet);
         crate::pending::resume_set_aside(state);
         return problem;
     }
-    set_step("Restarting");
+    set_step(words("Restarting"));
     crate::folders::flush_all_drafts(state).await;
     let writes = state.writes.lock().await;
     let conn = state.db.conn().await;
@@ -1069,7 +1067,13 @@ pub(crate) async fn restart_to_move(state: &AppState, by: Id, due: impl FnOnce()
     let Ok(running) = RUNNING.clone().try_lock_owned() else { return "an update is under way".into() };
     let doing = words("Moving Polybius's folders to their new places");
     let notice = announce(state, by, words("{doing}…").with("doing", doing.clone())).await;
-    set_phase(UpdateState::Running { commit: COMMIT.map(str::to_owned), step: "Moving the folders".into(), started_at: now() });
+    let moving = words("Moving the folders");
+    set_phase(UpdateState::Running {
+        commit: COMMIT.map(str::to_owned),
+        step: moving.english(),
+        started_at: now(),
+        said: Some(moving),
+    });
     let before = read_record(&state.layout);
     let record = Record {
         previous: before.previous.clone(),
@@ -1122,7 +1126,9 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>
     if !old.is_file() {
         return Err(ApiError::BadRequest("There is no earlier version to put back.".into()));
     }
-    let printed = try_binary(&old).await.map_err(|e| ApiError::BadRequest(format!("The earlier version cannot run: {e}.")))?;
+    let printed = try_binary(&old)
+        .await
+        .map_err(|e| ApiError::BadRequest(words("The earlier version cannot run: {e}.").with("e", e.to_string())))?;
     let before = read_record(&state.layout);
     let back = commit_in(&printed).or_else(|| before.previous.clone());
     let doing = match &back {
@@ -1132,7 +1138,8 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>
     let notice = announce(state, who.id, words("{doing}…").with("doing", doing.clone())).await;
     tracing::info!("{} rolls back to {}", who.username, back.as_deref().unwrap_or("the version before"));
     let started_at = now();
-    set_phase(UpdateState::Running { commit: back.clone(), step: "Rolling back".into(), started_at });
+    let rolling = words("Rolling back");
+    set_phase(UpdateState::Running { commit: back.clone(), step: rolling.english(), started_at, said: Some(rolling) });
     let (state, who, commit) = (state.clone(), who.clone(), back.clone());
     tokio::spawn(async move {
         let _running = running;

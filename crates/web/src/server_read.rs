@@ -162,8 +162,7 @@ fn row(store: Store, call: ServerCall) -> View {
     let when = format!("{} {}", crate::time::day(call.at), crate::time::clock(call.at));
     let what = shown_call(&call);
     let tip = what.clone();
-    // (How it went is the server's words.)
-    let said = format!("{when} · {} · {}", trf("for {name}", &[("name", &asker)]), call.outcome);
+    let said = format!("{when} · {} · {}", trf("for {name}", &[("name", &asker)]), outcome_said(&call.outcome));
     let refused = call.outcome.starts_with("refused") || call.outcome.starts_with("denied");
     let said_class = if refused { "block text-xs text-record" } else { "block text-xs text-faint" };
     view! {
@@ -172,6 +171,34 @@ fn row(store: Store, call: ServerCall) -> View {
             span(class=said_class) { (said) }
         }
     }
+}
+
+/// How a read went, as the server keeps it ("exit 0", "timed out, cut", "refused: …", "denied by Ada"), in the language
+/// shown: its known words translated, what follows them (a reason, a name) as it came.
+fn outcome_said(outcome: &str) -> String {
+    let (outcome, cut) = match outcome.strip_suffix(", cut") {
+        Some(whole) => (whole, true),
+        None => (outcome, false),
+    };
+    let said = if let Some(code) = outcome.strip_prefix("exit ") {
+        trf("exit {code}", &[("code", &code)])
+    } else if let Some(why) = outcome.strip_prefix("refused: ") {
+        trf("refused: {why}", &[("why", &why)])
+    } else if let Some(by) = outcome.strip_prefix("denied by ") {
+        trf("denied by {name}", &[("name", &by)])
+    } else if let Some(by) = outcome.strip_prefix("approved by ") {
+        trf("approved by {name}", &[("name", &by)])
+    } else {
+        match outcome {
+            "ok" => tr("ok").to_owned(),
+            "timed out" => tr("timed out").to_owned(),
+            "stopped" => tr("stopped").to_owned(),
+            "unanswered" => tr("unanswered").to_owned(),
+            "read without asking" => tr("read without asking").to_owned(),
+            other => other.to_owned(),
+        }
+    };
+    if cut { trf("{outcome}, cut", &[("outcome", &said)]) } else { said }
 }
 
 /// What a read did, in a line: the tool's own words for the server's (`ls -la /srv`, `read /var/log/x`), the terminal

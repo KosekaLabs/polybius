@@ -5,6 +5,7 @@
 //! so itself, which needs the server's user to be Tailscale's operator (`tailscale set --operator=$USER`, once).
 //! Either way the address people open (`POLYBIUS_URL`) follows the port.
 
+use polybius_protocol::words::words;
 use std::{
     net::SocketAddr,
     sync::{LazyLock, OnceLock},
@@ -196,9 +197,9 @@ pub async fn change(state: &AppState, port: u16) -> ApiResult<String> {
     let own = own_address().map_err(|_| ApiError::Internal)?;
     if through_tailscale() {
         if port == own.port() && !own.ip().is_loopback() {
-            return Err(ApiError::BadRequest(format!("Port {port} is Polybius's own: choose another.")));
+            return Err(ApiError::BadRequest(words("Port {port} is Polybius's own: choose another.").with("port", port)));
         }
-        point_tailscale(port, own).await.map_err(ApiError::Conflict)?;
+        point_tailscale(port, own).await.map_err(|e| ApiError::Conflict(e.into()))?;
         set_setting(&state.accounts, port_setting(), Some(&port.to_string())).await?;
         // The old port is let go only if it passed on to Polybius (never someone else's).
         if old != port
@@ -209,16 +210,21 @@ pub async fn change(state: &AppState, port: u16) -> ApiResult<String> {
         }
     } else if proxied(own) {
         // Something in front of Polybius (a web server, a tunnel) has the address people open: its port is set there.
-        return Err(ApiError::Conflict(format!(
-            "People reach Polybius through {}, which passes them on to it: change the port there.",
-            url_in(&state.accounts).await?
-        )));
+        return Err(ApiError::Conflict(
+            format!(
+                "People reach Polybius through {}, which passes them on to it: change the port there.",
+                url_in(&state.accounts).await?
+            )
+            .into(),
+        ));
     } else if let Some(listeners) = LISTENERS.get() {
         if port != old {
             let at = SocketAddr::new(own.ip(), port);
-            let listener = tokio::net::TcpListener::bind(at)
-                .await
-                .map_err(|e| ApiError::Conflict(format!("Polybius cannot listen on port {port}: {e}.")))?;
+            let listener = tokio::net::TcpListener::bind(at).await.map_err(|e| {
+                ApiError::Conflict(
+                    words("Polybius cannot listen on port {port}: {e}.").with("port", port).with("e", e.to_string()),
+                )
+            })?;
             set_setting(&state.accounts, port_setting(), Some(&port.to_string())).await?;
             let _ = listeners.send(listener);
         }

@@ -449,12 +449,22 @@ mod tests {
     }
 
     /// The sentences the server and the protocol send for the client to say in the language shown (see
-    /// `polybius_protocol::words`): the literal given to each `words(` and the two given to each `counted(` (after the
-    /// count), outside tests and comments.
+    /// `polybius_protocol::words`): the literal given to each `words(` and `phrase(`, the two given to each `counted(`
+    /// (after the count), and the sentence of each refusal written as a literal (`ApiError::Forbidden("…"`), outside
+    /// tests and comments.
     fn server_keys_in(source: &str) -> Vec<String> {
         let code = source.split("#[cfg(test)]").next().unwrap_or_default();
         let code: String = code.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
-        keys_of(&code, &[("words(", 1), ("counted(", 2)])
+        let calls = [
+            ("words(", 1),
+            ("counted(", 2),
+            ("phrase(", 1),
+            ("ApiError::Forbidden(", 1),
+            ("ApiError::NotFound(", 1),
+            ("ApiError::BadRequest(", 1),
+            ("ApiError::Conflict(", 1),
+        ];
+        keys_of(&code, &calls)
     }
 
     /// The literals given to each of `calls` (a call, and how many literals it takes: one right after the
@@ -650,10 +660,26 @@ mod tests {
             // words("Not in a comment.")
             let c = in_words(&files);
             let d = polybius_protocol::words::words("Said {where}.");
+            Err(ApiError::Forbidden("Only its author can edit it.".into()))
+            Err(ApiError::NotFound(
+                "There is no such \
+                 channel.".into(),
+            ))
+            let e = ApiError::Conflict(format!("{x} moved."));
             #[cfg(test)]
             let e = words("Only in a test.");
         "#;
-        assert_eq!(server_keys_in(source), ["{who} stopped {agent}.", "Said {where}.", "{n} commit", "{n} commits"]);
+        assert_eq!(
+            server_keys_in(source),
+            [
+                "{who} stopped {agent}.",
+                "Said {where}.",
+                "{n} commit",
+                "{n} commits",
+                "Only its author can edit it.",
+                "There is no such channel.",
+            ]
+        );
     }
 
     #[test]
@@ -673,6 +699,27 @@ mod tests {
             assert_eq!(notice(&both), "Ada a arrêté Claude avant la fin.\n\n0 conversation");
             assert_eq!(server("Building the server"), "Construction du serveur");
             assert_eq!(server("Something no one translated."), "Something no one translated.");
+        });
+    }
+
+    #[test]
+    fn the_servers_refusals_are_said_in_the_language_shown() {
+        use polybius_protocol::{Problem, words::words};
+        // A refusal without values is found by its English; one with values by its words.
+        let plain = Problem::new("forbidden", "That password is wrong.".into());
+        let valued = Problem::new("not_found", words("{path} does not exist.").with("path", "notes/a.md"));
+        let refused = Problem::new("forbidden", polybius_protocol::access::refusal(polybius_protocol::access::Act::Invite));
+        let unknown = Problem::new("bad_request", "Port 80 is taken.".to_owned().into());
+        assert!(plain.words.is_none() && valued.words.is_some() && plain.code == "forbidden");
+        with_language(Language::English, || {
+            assert_eq!(crate::api::problem_said(&valued), "notes/a.md does not exist.");
+            assert_eq!(crate::api::problem_said(&refused), "Only a head can invite people.");
+        });
+        with_language(Language::French, || {
+            assert_eq!(crate::api::problem_said(&plain), "Ce mot de passe est incorrect.");
+            assert_eq!(crate::api::problem_said(&valued), "notes/a.md n’existe pas.");
+            assert_eq!(crate::api::problem_said(&refused), "Seul un responsable peut inviter des personnes.");
+            assert_eq!(crate::api::problem_said(&unknown), "Port 80 is taken.");
         });
     }
 

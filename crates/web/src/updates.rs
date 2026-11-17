@@ -418,13 +418,13 @@ pub fn updates_card(store: Store) -> View {
             return view! { p(class="merge-note") { (icon("restart", "h-4 w-4 shrink-0")) (tr("Restarting…")) } };
         }
         match u.state {
-            UpdateState::Running { commit, step, started_at } => {
+            UpdateState::Running { commit, step, started_at, said } => {
                 #[allow(clippy::cast_possible_truncation)]
                 let now = js_sys::Date::now() as i64;
                 let minutes = (now - started_at).max(0) / 60_000;
                 let what = commit.as_deref().map(short).unwrap_or_default();
-                // (The step is the server's, in the language shown when it is one of Polybius's sentences.)
-                let step = crate::i18n::server(&step);
+                // (The step is the server's, said in the language shown by its words.)
+                let step = said.as_ref().map_or_else(|| crate::i18n::server(&step), crate::i18n::said);
                 let said = if minutes > 0 {
                     trf("{step}… {commit} · {minutes} min", &[("step", &step), ("commit", &what), ("minutes", &minutes)])
                 } else {

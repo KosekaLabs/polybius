@@ -13,6 +13,7 @@
 //! What git does not track lives beside it in the repository's folder, under `polybius/`: the drafts, the icons people
 //! give files and folders, and, later, the conversation itself.
 
+use polybius_protocol::words::words;
 use std::{
     collections::{BTreeMap, HashSet},
     path::{Path as FsPath, PathBuf},
@@ -58,7 +59,7 @@ pub struct PathQuery {
 /// A path in a conversation's files, checked: names apart by `/`, no `..`, no hidden or empty name, none of the
 /// characters some systems refuse, at most 500 bytes.
 fn clean_path(raw: &str) -> ApiResult<String> {
-    let bad = || ApiError::BadRequest(format!("The path {raw} is not valid."));
+    let bad = || ApiError::BadRequest(words("The path {raw} is not valid.").with("raw", raw));
     let trimmed = raw.trim().trim_matches('/');
     if trimmed.is_empty() || trimmed.len() > 500 {
         return Err(bad());
@@ -527,7 +528,7 @@ pub async fn read_note(
         return Ok(Json(NoteContent { path, content: draft.content, version: draft.version }));
     }
     let (_, tip) = main_branch(&state.git, &repo).await?;
-    let not_found = || ApiError::NotFound(format!("{} does not exist.", query.path));
+    let not_found = || ApiError::NotFound(words("{path} does not exist.").with("path", &query.path));
     let found = item(&state.git, &repo, tip.as_deref(), &path).await?.filter(|i| i.kind == "blob").ok_or_else(not_found)?;
     if found.size > MAX_TEXT as i64 {
         return Err(ApiError::BadRequest("This file is too large to open here.".into()));
@@ -566,7 +567,7 @@ pub async fn save_note(
         let current = draft.as_ref().map(|d| d.version.clone()).or_else(|| existing.as_ref().map(|e| e.object.clone()));
         if form.create {
             if current.is_some() {
-                return Err(ApiError::Conflict(format!("{path} already exists.")));
+                return Err(ApiError::Conflict(words("{path} already exists.").with("path", path)));
             }
             let blob = state.git.write_blob(&repo, form.content.clone().into_bytes()).await?;
             let identity = Identity::of(&me, &state.public_origin);
@@ -576,7 +577,7 @@ pub async fn save_note(
             return Ok(Json(NoteContent { path, content: form.content, version: blob }));
         }
         match (&current, &form.base_version) {
-            (None, _) => return Err(ApiError::NotFound(format!("{path} does not exist (any more)."))),
+            (None, _) => return Err(ApiError::NotFound(words("{path} does not exist (any more).").with("path", path))),
             // A save says which version it changes (a page from before versions sends none).
             (Some(_), None) => {
                 return Err(ApiError::Conflict(
@@ -593,9 +594,9 @@ pub async fn save_note(
         match &existing {
             Some(found) if found.kind == "blob" && matches!(found.mode.as_str(), "100644" | "100755") => {}
             Some(found) if found.kind == "blob" => {
-                return Err(ApiError::BadRequest(format!("{path} is a link: change it with git.")));
+                return Err(ApiError::BadRequest(words("{path} is a link: change it with git.").with("path", path)));
             }
-            Some(_) => return Err(ApiError::Conflict(format!("{path} is a folder."))),
+            Some(_) => return Err(ApiError::Conflict(words("{path} is a folder.").with("path", path))),
             None => {}
         }
         // Someone else's draft of it is theirs: committed by them first, and this one starts on top.
@@ -634,7 +635,7 @@ pub async fn create_folder(
         let _lock = locked(&state, id).await?;
         let (branch, tip) = main_branch(&state.git, &repo).await?;
         if item(&state.git, &repo, tip.as_deref(), &path).await?.is_some() {
-            return Err(ApiError::Conflict(format!("{path} already exists.")));
+            return Err(ApiError::Conflict(words("{path} already exists.").with("path", path)));
         }
         let keep = format!("{path}/{KEEP}");
         let identity = Identity::of(&me, &state.public_origin);
@@ -667,10 +668,10 @@ pub async fn move_entry(
         let (branch, tip) = main_branch(&state.git, &repo).await?;
         let all = items(&state.git, &repo, tip.as_deref()).await?;
         let Some(moved) = all.get(&from) else {
-            return Err(ApiError::NotFound(format!("{} does not exist.", form.from)));
+            return Err(ApiError::NotFound(words("{path} does not exist.").with("path", &form.from)));
         };
         if all.contains_key(&to) {
-            return Err(ApiError::Conflict(format!("{} already exists.", form.to)));
+            return Err(ApiError::Conflict(words("{path} already exists.").with("path", &form.to)));
         }
         // A file where a folder of the new path would be is refused by git (`tree_with`).
         let under = format!("{from}/");
@@ -714,7 +715,7 @@ pub async fn delete_entry(
         let (branch, tip) = main_branch(&state.git, &repo).await?;
         let all = items(&state.git, &repo, tip.as_deref()).await?;
         let Some(found) = all.get(&path) else {
-            return Err(ApiError::NotFound(format!("{} does not exist.", query.path)));
+            return Err(ApiError::NotFound(words("{path} does not exist.").with("path", &query.path)));
         };
         let under = format!("{path}/");
         let removed: Vec<&String> = if found.kind == "tree" {
@@ -751,7 +752,7 @@ pub async fn raw(
     let (_, repo) = files_of(&state, id, &me).await?;
     let path = clean_path(&query.path)?;
     let (_, tip) = main_branch(&state.git, &repo).await?;
-    let not_found = || ApiError::NotFound(format!("{} does not exist.", query.path));
+    let not_found = || ApiError::NotFound(words("{path} does not exist.").with("path", &query.path));
     let found = item(&state.git, &repo, tip.as_deref(), &path).await?.filter(|i| i.kind == "blob").ok_or_else(not_found)?;
     if found.size > crate::files::MAX_UPLOAD as i64 {
         return Err(ApiError::BadRequest("This file is too large to open here.".into()));
@@ -809,10 +810,12 @@ pub async fn upload_raw(
             None => "100644".to_owned(),
             Some(found) if found.kind == "blob" && matches!(found.mode.as_str(), "100644" | "100755") => found.mode.clone(),
             Some(found) if found.kind == "tree" => {
-                return Err(ApiError::Conflict(format!("{path} is a folder.")));
+                return Err(ApiError::Conflict(words("{path} is a folder.").with("path", path)));
             }
             Some(_) => {
-                return Err(ApiError::BadRequest(format!("{path} is a link or another repository: change it with git.")));
+                return Err(ApiError::BadRequest(
+                    words("{path} is a link or another repository: change it with git.").with("path", path),
+                ));
             }
         };
         let identity = Identity::of(&me, &state.public_origin);
@@ -845,7 +848,7 @@ pub async fn set_icon(
         let _lock = locked(&state, id).await?;
         let (_, tip) = main_branch(&state.git, &repo).await?;
         if item(&state.git, &repo, tip.as_deref(), &path).await?.is_none() {
-            return Err(ApiError::NotFound(format!("{path} does not exist.")));
+            return Err(ApiError::NotFound(words("{path} does not exist.").with("path", path)));
         }
         let mut icons = read_icons(&repo).await;
         match icon {
@@ -973,9 +976,11 @@ pub async fn bring_in_files(state: &AppState, id: Id, folder: &FsPath, who: &Use
     })
     .await
     .map_err(|_| ApiError::Internal)?
-    .map_err(|e| ApiError::BadRequest(format!("{}: {e}.", folder.display())))?;
+    .map_err(|e| ApiError::BadRequest(format!("{}: {e}.", folder.display()).into()))?;
     if files.is_empty() && folders.is_empty() {
-        return Err(ApiError::BadRequest(format!("{} holds nothing to bring in.", folder.display())));
+        return Err(ApiError::BadRequest(
+            words("{folder} holds nothing to bring in.").with("folder", folder.display().to_string()),
+        ));
     }
     let _lock = locked(state, id).await?;
     flush_drafts(state, id, &repo).await?;
@@ -989,10 +994,10 @@ pub async fn bring_in_files(state: &AppState, id: Id, folder: &FsPath, who: &Use
         .take(5)
         .collect();
     if !clashing.is_empty() {
-        return Err(ApiError::Conflict(format!(
-            "The channel has {} already: rename or move its files, then bring this in again.",
-            clashing.join(", ")
-        )));
+        return Err(ApiError::Conflict(
+            words("The channel has {files} already: rename or move its files, then bring this in again.")
+                .with("files", clashing.join(", ")),
+        ));
     }
     let empty = state.git.write_blob(&repo, Vec::new()).await?;
     let mut paths = Vec::new();

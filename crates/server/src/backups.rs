@@ -20,6 +20,7 @@
 //! following a link, and what in them cannot be read is left out (said in the log) rather than fail the backup. A backup
 //! is written as `{name}.partial` and renamed once complete, so a half-made one is never taken for a backup.
 
+use polybius_protocol::words::words;
 use std::{
     path::{Path as FsPath, PathBuf},
     sync::{LazyLock, Mutex},
@@ -318,14 +319,14 @@ async fn make_now(state: &AppState, folder: &FsPath) -> ApiResult<Backup> {
 
 /// Copies the workspace into a new backup in `folder` (`started` says where, once it is made).
 async fn copy_workspace(state: &AppState, folder: &FsPath, started: &mut Option<PathBuf>) -> ApiResult<Backup> {
-    let failed = |what: &str, e: std::io::Error| {
+    let failed = |what: polybius_protocol::words::Words, e: std::io::Error| {
         tracing::error!("A backup could not {what}: {e}");
-        ApiError::BadRequest(format!("The backup could not {what}: {e}."))
+        ApiError::BadRequest(words("The backup could not {what}: {e}.").with("what", what).with("e", e.to_string()))
     };
     // Made once, when it is chosen: if it is gone (its disk not mounted, say), the backup is not made elsewhere.
     if !tokio::fs::metadata(folder).await.is_ok_and(|m| m.is_dir()) {
         return Err(failed(
-            "find its folder",
+            words("find its folder"),
             std::io::Error::other(format!("{} is not there (is its disk mounted?)", folder.display())),
         ));
     }
@@ -347,14 +348,14 @@ async fn copy_workspace(state: &AppState, folder: &FsPath, started: &mut Option<
     let name = stamp(made_at);
     let target = folder.join(format!("{name}.partial"));
     let last = list(folder).first().map(|b| folder.join(&b.name));
-    tokio::fs::create_dir_all(&target).await.map_err(|e| failed("make its folder", e))?;
+    tokio::fs::create_dir_all(&target).await.map_err(|e| failed(words("make its folder"), e))?;
     *started = Some(target.clone());
     {
         // Only the server's user reads a backup: it holds the workspace's secrets.
         use std::os::unix::fs::PermissionsExt;
         tokio::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700))
             .await
-            .map_err(|e| failed("make its folder private", e))?;
+            .map_err(|e| failed(words("make its folder private"), e))?;
     }
     let mut copied = Copied::default();
     // The installation's accounts, held while they are copied (with their write-ahead log), so the copy is one moment
@@ -370,9 +371,9 @@ async fn copy_workspace(state: &AppState, folder: &FsPath, started: &mut Option<
             if let Ok(meta) = std::fs::metadata(&source) {
                 let to = target.join(in_backup(&state.layout, &source));
                 if let Some(parent) = to.parent() {
-                    tokio::fs::create_dir_all(parent).await.map_err(|e| failed("copy the accounts", e))?;
+                    tokio::fs::create_dir_all(parent).await.map_err(|e| failed(words("copy the accounts"), e))?;
                 }
-                tokio::fs::copy(&source, &to).await.map_err(|e| failed("copy the accounts", e))?;
+                tokio::fs::copy(&source, &to).await.map_err(|e| failed(words("copy the accounts"), e))?;
                 copied.size += i64::try_from(meta.len()).unwrap_or(0);
                 copied.new += i64::try_from(meta.len()).unwrap_or(0);
             }
@@ -390,9 +391,9 @@ async fn copy_workspace(state: &AppState, folder: &FsPath, started: &mut Option<
 
     let about = About { made_at, version: env!("CARGO_PKG_VERSION").to_owned(), size: copied.size };
     let written = serde_json::to_vec_pretty(&about).map_err(|_| ApiError::Internal)?;
-    tokio::fs::write(target.join("backup.json"), written).await.map_err(|e| failed("finish", e))?;
+    tokio::fs::write(target.join("backup.json"), written).await.map_err(|e| failed(words("finish"), e))?;
     let finished = folder.join(&name);
-    tokio::fs::rename(&target, &finished).await.map_err(|e| failed("finish", e))?;
+    tokio::fs::rename(&target, &finished).await.map_err(|e| failed(words("finish"), e))?;
     tracing::info!(
         "Backed up the workspace in {} ({} MB, {} MB of it new).",
         finished.display(),
@@ -413,9 +414,9 @@ async fn copy_workspace(state: &AppState, folder: &FsPath, started: &mut Option<
 /// database, its repositories, its files, its channels' data folders, its agent's home; and with `installation`, the
 /// installation's own (its keys, its environment file, the people's pictures, the layout's record).
 async fn copy_parts(state: &AppState, target: &FsPath, last: Option<PathBuf>, installation: bool) -> ApiResult<Copied> {
-    let failed = |what: &str, e: std::io::Error| {
+    let failed = |what: polybius_protocol::words::Words, e: std::io::Error| {
         tracing::error!("A backup could not {what}: {e}");
-        ApiError::BadRequest(format!("The backup could not {what}: {e}."))
+        ApiError::BadRequest(words("The backup could not {what}: {e}.").with("what", what).with("e", e.to_string()))
     };
     let target = target.to_owned();
     let mut copied = Copied::default();
@@ -429,9 +430,9 @@ async fn copy_parts(state: &AppState, target: &FsPath, last: Option<PathBuf>, in
             if let Ok(meta) = std::fs::metadata(&source) {
                 let to = target.join(in_backup(&layout, &source));
                 if let Some(parent) = to.parent() {
-                    tokio::fs::create_dir_all(parent).await.map_err(|e| failed("copy the database", e))?;
+                    tokio::fs::create_dir_all(parent).await.map_err(|e| failed(words("copy the database"), e))?;
                 }
-                tokio::fs::copy(&source, &to).await.map_err(|e| failed("copy the database", e))?;
+                tokio::fs::copy(&source, &to).await.map_err(|e| failed(words("copy the database"), e))?;
                 copied.size += i64::try_from(meta.len()).unwrap_or(0);
                 copied.new += i64::try_from(meta.len()).unwrap_or(0);
             }
@@ -456,7 +457,7 @@ async fn copy_parts(state: &AppState, target: &FsPath, last: Option<PathBuf>, in
         })
         .await
         .map_err(|_| ApiError::Internal)?
-        .map_err(|e| failed("copy a repository", e))?;
+        .map_err(|e| failed(words("copy a repository"), e))?;
         copied.size += part.size;
         copied.new += part.new;
     }
@@ -532,7 +533,7 @@ async fn copy_parts(state: &AppState, target: &FsPath, last: Option<PathBuf>, in
     })
     .await
     .map_err(|_| ApiError::Internal)?
-    .map_err(|e| failed("copy the files", e))?;
+    .map_err(|e| failed(words("copy the files"), e))?;
     copied.size += rest.size;
     copied.new += rest.new;
     Ok(copied)
@@ -585,7 +586,7 @@ async fn check_folder(state: &AppState, raw: &str) -> ApiResult<PathBuf> {
     let made = !resolved.exists();
     tokio::fs::create_dir_all(&resolved)
         .await
-        .map_err(|e| ApiError::BadRequest(format!("{} cannot be made: {e}.", resolved.display())))?;
+        .map_err(|e| ApiError::BadRequest(format!("{} cannot be made: {e}.", resolved.display()).into()))?;
     if made {
         use std::os::unix::fs::PermissionsExt;
         let _ = tokio::fs::set_permissions(&resolved, std::fs::Permissions::from_mode(0o700)).await;
@@ -596,13 +597,13 @@ async fn check_folder(state: &AppState, raw: &str) -> ApiResult<PathBuf> {
         use std::os::unix::fs::PermissionsExt;
         tokio::fs::create_dir_all(&backups)
             .await
-            .map_err(|e| ApiError::BadRequest(format!("{} cannot be made: {e}.", backups.display())))?;
+            .map_err(|e| ApiError::BadRequest(format!("{} cannot be made: {e}.", backups.display()).into()))?;
         let _ = tokio::fs::set_permissions(&backups, std::fs::Permissions::from_mode(0o700)).await;
     }
     let probe = backups.join(".polybius-probe");
     tokio::fs::write(&probe, b"")
         .await
-        .map_err(|e| ApiError::BadRequest(format!("Polybius cannot write in {}: {e}.", folder.display())))?;
+        .map_err(|e| ApiError::BadRequest(format!("Polybius cannot write in {}: {e}.", folder.display()).into()))?;
     let _ = tokio::fs::remove_file(&probe).await;
     Ok(folder)
 }

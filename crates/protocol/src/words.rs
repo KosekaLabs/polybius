@@ -58,6 +58,12 @@ pub fn counted(n: impl TryInto<i64>, one: &str, other: &str) -> Words {
     Words { key: one.to_owned(), count: Some(Count { n, other: other.to_owned() }), values: BTreeMap::new() }
 }
 
+/// An English phrase of Polybius's sent as it is (the name of a choice, say), which a client says in its language by
+/// finding its translation by its English: a literal, so that the web client's test finds it, as for `words`.
+pub const fn phrase(english: &'static str) -> &'static str {
+    english
+}
+
 impl Words {
     /// The sentence with `value` in its place `name`.
     pub fn with(mut self, name: &str, value: impl Into<Value>) -> Self {
@@ -133,6 +139,19 @@ impl fmt::Display for Words {
     }
 }
 
+/// Words are equal to a text when they say it in English.
+impl PartialEq<str> for Words {
+    fn eq(&self, text: &str) -> bool {
+        self.english() == text
+    }
+}
+
+impl PartialEq<&str> for Words {
+    fn eq(&self, text: &&str) -> bool {
+        self.english() == *text
+    }
+}
+
 /// A text as it is: it has no translation, unless it is one of Polybius's sentences word for word.
 impl From<&str> for Words {
     fn from(text: &str) -> Self {
@@ -179,7 +198,7 @@ macro_rules! numbers_are_text {
         }
     )*};
 }
-numbers_are_text!(i32, i64, u32, u64, usize);
+numbers_are_text!(u8, u16, i32, i64, u32, u64, usize);
 
 /// How a language says Polybius's sentences.
 pub trait Language {
@@ -288,6 +307,7 @@ mod tests {
         assert_eq!(said.english(), "Ada stopped Claude.");
         assert_eq!(said.render(&Pretend), "Claude arrêté par Ada.");
         assert_eq!(said.to_string(), "Ada stopped Claude.");
+        assert!(said == "Ada stopped Claude." && said != *"Claude stopped Ada.");
         // A place without a value stays as written; a brace alone is a brace.
         assert_eq!(words("{a} and {b} {").with("a", 1_i64).english(), "1 and {b} {");
         // A sentence without a translation is its English.

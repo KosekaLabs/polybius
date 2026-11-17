@@ -44,6 +44,7 @@
 //! the agent given one snapshot of them (`Terminals::snapshot`), as plain text (`plain_lines`), read only: never a
 //! live stream, never a keystroke. Terminals off, or none kept, it is not even asked.
 
+use polybius_protocol::words::words;
 use std::{
     collections::{BTreeMap, VecDeque},
     ffi::{CStr, OsString},
@@ -992,7 +993,9 @@ impl Terminals {
     fn open(self: &Arc<Self>, by: &str) -> ApiResult<Arc<Terminal>> {
         let mut open = lock(&self.open);
         if open.len() >= MAX_TERMINALS {
-            return Err(ApiError::Conflict(format!("At most {MAX_TERMINALS} terminals are open at once: close one first.")));
+            return Err(ApiError::Conflict(
+                words("At most {max} terminals are open at once: close one first.").with("max", MAX_TERMINALS),
+            ));
         }
         let number = free_number(&open, &lock(&self.ended));
         let (master, child) = spawn(&self.shell, 80, 24).map_err(|e| {

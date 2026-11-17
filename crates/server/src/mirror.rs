@@ -765,7 +765,7 @@ async fn change(state: &AppState, id: Id, standing: &Standing, form: &EditMirror
     if admins {
         crate::access::require(standing, Act::AllowMirror)?;
     }
-    let bad = ApiError::BadRequest;
+    let bad = |problem: String| ApiError::BadRequest(problem.into());
     let mut settings = settings_of(state, id).await;
     if let Some(remote) = &form.remote {
         let remote = clean_remote(&state.layout, remote).map_err(bad)?;
@@ -849,7 +849,7 @@ pub async fn new_key(State(state): State<AppState>, access: Access, Path(id): Pa
 pub async fn dry_run_now(State(state): State<AppState>, access: Access, Path(id): Path<Id>) -> ApiResult<Json<MirrorPlan>> {
     may_see(&access)?;
     let channel = hosted(&state, id).await?;
-    to_completion(async move { dry_run(&state, &channel).await.map(Json).map_err(ApiError::BadRequest) }).await
+    to_completion(async move { dry_run(&state, &channel).await.map(Json).map_err(|e| ApiError::BadRequest(e.into())) }).await
 }
 
 /// `POST /api/channels/{id}/mirror/publish`: publishes the channel's code now (the first time, an admin confirming the
@@ -864,7 +864,7 @@ pub async fn publish_by_hand(
     let channel = hosted(&state, id).await?;
     let admin = access::may(&access.standing, Act::AllowMirror, None);
     to_completion(async move {
-        publish(&state, &channel, admin, form.commits).await.map_err(ApiError::BadRequest)?;
+        publish(&state, &channel, admin, form.commits).await.map_err(|e| ApiError::BadRequest(e.into()))?;
         Ok(Json(view_of(&state, id, &access.standing).await))
     })
     .await

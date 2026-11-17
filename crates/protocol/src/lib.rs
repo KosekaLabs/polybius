@@ -2404,8 +2404,20 @@ pub struct UpdateCommit {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum UpdateState {
     Idle,
-    Running { commit: Option<String>, step: String, started_at: Timestamp },
-    Failed { commit: Option<String>, problem: String, log: String, at: Timestamp },
+    Running {
+        commit: Option<String>,
+        step: String,
+        started_at: Timestamp,
+        /// The step's words, for the reader's language (`step` is them in English); none from before they were kept.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        said: Option<words::Words>,
+    },
+    Failed {
+        commit: Option<String>,
+        problem: String,
+        log: String,
+        at: Timestamp,
+    },
 }
 
 /// The version running: the commit it was built from, what it followed (a version branch, `dev`, a tag), and when it

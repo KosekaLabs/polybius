@@ -200,11 +200,14 @@ pub async fn edit(
 ) -> ApiResult<Json<ContextWindow>> {
     let agent = agent_for(&state, &me, id).await?;
     if form.tokens.is_some_and(|t| !(MIN_CONTEXT_WINDOW..=MAX_CONTEXT_WINDOW).contains(&t)) {
-        return Err(ApiError::BadRequest(format!(
-            "A context window is from {} to {} tokens, or automatic.",
-            tokens_in_words(MIN_CONTEXT_WINDOW),
-            tokens_in_words(MAX_CONTEXT_WINDOW)
-        )));
+        return Err(ApiError::BadRequest(
+            format!(
+                "A context window is from {} to {} tokens, or automatic.",
+                tokens_in_words(MIN_CONTEXT_WINDOW),
+                tokens_in_words(MAX_CONTEXT_WINDOW)
+            )
+            .into(),
+        ));
     }
     let kept = form.tokens.map(|t| t.to_string());
     crate::db::set_setting(&state.db, &key(agent.id), kept.as_deref()).await?;

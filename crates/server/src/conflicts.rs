@@ -6,6 +6,7 @@
 //! versions agree on and what conflicts, with markers too long to be mistaken for a line of the file. The resolution
 //! starts from the tree git merged, the files that conflict replaced by what was chosen.
 
+use polybius_protocol::words::words;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path as FsPath, PathBuf},
@@ -206,9 +207,9 @@ async fn merge(git: &Git, repo: &FsPath, target: &str, source: &str) -> ApiResul
             })?;
             // A name that is not UTF-8 would be written back changed: such files are resolved with git.
             if let Some(path) = conflicted.files.keys().find(|p| p.contains('\u{fffd}')) {
-                return Err(ApiError::BadRequest(format!(
-                    "{path} has a name Polybius cannot write back: resolve these conflicts with git."
-                )));
+                return Err(ApiError::BadRequest(
+                    words("{path} has a name Polybius cannot write back: resolve these conflicts with git.").with("path", path),
+                ));
             }
             Ok(Some(conflicted))
         }
@@ -455,12 +456,12 @@ pub async fn list(
         return Ok(Json(PullConflicts { target, source, files: Vec::new(), notes: Vec::new() }));
     };
     if conflicted.files.len() > MAX_FILES {
-        return Err(ApiError::BadRequest(format!(
-            "{} files conflict, more than Polybius resolves: merge {} into {} with git, then push.",
-            conflicted.files.len(),
-            pull.target,
-            pull.source
-        )));
+        return Err(ApiError::BadRequest(
+            words("{count} files conflict, more than Polybius resolves: merge {target} into {source} with git, then push.")
+                .with("count", conflicted.files.len())
+                .with("target", &pull.target)
+                .with("source", &pull.source),
+        ));
     }
     let objects: HashSet<&String> = conflicted.files.values().flatten().flatten().map(|s| &s.object).collect();
     let sizes = sizes(&state.git, &repo, &objects).await?;
@@ -536,21 +537,19 @@ pub async fn resolve(
         let (_, _, repo) = hosted(&state, channel.id, &me).await?;
         for file in &form.files {
             if !seen.insert(file.path.as_str()) {
-                return Err(ApiError::BadRequest(format!("{} is resolved twice.", file.path)));
+                return Err(ApiError::BadRequest(words("{path} is resolved twice.").with("path", &file.path)));
             }
             if let Resolved::Text { text } = &file.resolved {
                 if text.len() > MAX_RESOLVED {
-                    return Err(ApiError::BadRequest(format!(
-                        "{} is too long to write from here: resolve it with git.",
-                        file.path
-                    )));
+                    return Err(ApiError::BadRequest(
+                        words("{path} is too long to write from here: resolve it with git.").with("path", &file.path),
+                    ));
                 }
                 // As a change from the web, git's own files are not written (only one of their versions kept).
                 if file.path.split('/').any(crate::edits::is_git_name) {
-                    return Err(ApiError::BadRequest(format!(
-                        "{} is not written from here: keep one of its versions.",
-                        file.path
-                    )));
+                    return Err(ApiError::BadRequest(
+                        words("{path} is not written from here: keep one of its versions.").with("path", &file.path),
+                    ));
                 }
                 written.insert(file.path.as_str(), state.git.write_blob(&repo, text.clone().into_bytes()).await?);
             }
@@ -571,10 +570,13 @@ pub async fn resolve(
         let target = state.git.branch(&repo, &pull.target).await?;
         let source = state.git.branch(&repo, &pull.source).await?;
         let moved = |name: &str| {
-            ApiError::Conflict(format!(
-                "{name} moved since you began: look at the conflicts again (what you chose is kept where the files did \
-                 not change)."
-            ))
+            ApiError::Conflict(
+                words(
+                    "{name} moved since you began: look at the conflicts again (what you chose is kept where the files did \
+                 not change).",
+                )
+                .with("name", name),
+            )
         };
         if !source.eq_ignore_ascii_case(&form.source) {
             return Err(moved(&pull.source));
@@ -592,28 +594,34 @@ pub async fn resolve(
             return Err(ApiError::Conflict("It merges cleanly now: there is nothing left to resolve.".into()));
         };
         if let Some(missing) = conflicted.files.keys().find(|path| !seen.contains(path.as_str())) {
-            return Err(ApiError::BadRequest(format!("Resolve every file that conflicts: {missing} is not resolved yet.")));
+            return Err(ApiError::BadRequest(
+                words("Resolve every file that conflicts: {missing} is not resolved yet.").with("missing", missing),
+            ));
         }
 
         let mut removed: Vec<&String> = Vec::new();
         let mut added: Vec<(String, String, &String)> = Vec::new();
         for file in &form.files {
             let Some((path, [base, ours, theirs])) = conflicted.files.get_key_value(&file.path) else {
-                return Err(ApiError::BadRequest(format!("{} does not conflict.", file.path)));
+                return Err(ApiError::BadRequest(words("{path} does not conflict.").with("path", &file.path)));
             };
             let kept = |version: &Option<Staged>| {
                 version
                     .as_ref()
                     .map(|v| (v.mode.clone(), v.object.clone(), path))
-                    .ok_or_else(|| ApiError::BadRequest(format!("{path} has no such version to keep.")))
+                    .ok_or_else(|| ApiError::BadRequest(words("{path} has no such version to keep.").with("path", path)))
             };
             match &file.resolved {
                 Resolved::Text { .. } => {
                     let (Some(t), Some(s)) = (ours, theirs) else {
-                        return Err(ApiError::BadRequest(format!("{path} cannot be written: keep one of its versions.")));
+                        return Err(ApiError::BadRequest(
+                            words("{path} cannot be written: keep one of its versions.").with("path", path),
+                        ));
                     };
                     if !is_file(&t.mode) || !is_file(&s.mode) {
-                        return Err(ApiError::BadRequest(format!("{path} is not a text file: keep one of its versions.")));
+                        return Err(ApiError::BadRequest(
+                            words("{path} is not a text file: keep one of its versions.").with("path", path),
+                        ));
                     }
                     let object = written.get(path.as_str()).cloned().ok_or(ApiError::Internal)?;
                     added.push((merged_mode(base.as_ref(), t, s), object, path));
@@ -653,7 +661,7 @@ pub async fn resolve(
             .run_as(&repo, &["update-ref", "-m", &reason, &branch, &commit, &source], None, 1024, Some(&identity))
             .await?;
         if !moved.ok {
-            return Err(ApiError::Conflict(format!("{} moved meanwhile: try again.", pull.source)));
+            return Err(ApiError::Conflict(words("{branch} moved meanwhile: try again.").with("branch", &pull.source)));
         }
         crate::announce::said_in_channel(&state, &me, channel.id, &repository.name, &repo, &before).await;
         Ok((

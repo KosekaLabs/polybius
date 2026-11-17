@@ -28,6 +28,7 @@
 //! no head is in that conversation. Only a head decides it, whatever the setting or the mode, and it waits until one
 //! does: approved, the commits come in as they would have; denied, they stay on their branch.
 
+use polybius_protocol::words::words;
 use std::{
     collections::HashMap,
     io::{BufRead, Write},
@@ -58,7 +59,8 @@ use crate::{
 };
 
 /// Who approves what the agent asks, as people read it.
-pub const APPROVALS: [(&str, &str); 2] = [("members", "Members"), ("heads", "Heads only")];
+pub const APPROVALS: [(&str, &str); 2] =
+    [("members", polybius_protocol::words::phrase("Members")), ("heads", polybius_protocol::words::phrase("Heads only"))];
 
 /// Who approves when nobody chose: the conversation's members (and the heads).
 pub const DEFAULT_APPROVALS: &str = "members";
@@ -1134,7 +1136,7 @@ async fn decided_already(db: &Db, id: Id) -> ApiError {
         Err(e) => return e,
         _ => "It expired: nothing waits for an answer any more.".to_owned(),
     };
-    ApiError::Conflict(said)
+    ApiError::Conflict(said.into())
 }
 
 /// The admin (`me`, checked already) decides a proposal for the workspace's instructions. Approved, the version kept
@@ -1230,7 +1232,8 @@ async fn decide_held_commits(state: &AppState, id: Id, me: &User, allow: bool) -
     };
     let mut held: authorship::Held = serde_json::from_str(&summary).map_err(|_| ApiError::Internal)?;
     let branch = held.branch.clone();
-    let outdated = || ApiError::Conflict(format!("The branch {branch} changed since it was held: nothing came in."));
+    let outdated =
+        || ApiError::Conflict(words("The branch {branch} changed since it was held: nothing came in.").with("branch", &branch));
     match state_now.as_str() {
         "pending" => {}
         "outdated" => return Err(outdated()),
@@ -1246,7 +1249,9 @@ async fn decide_held_commits(state: &AppState, id: Id, me: &User, allow: bool) -
             Ok(Approved::Outdated) => ("outdated", format!("Outdated: the branch {branch} changed since, so nothing came in.")),
             Err(problem) => {
                 tracing::error!("The agent's held commits on {branch} could not come in: {problem}");
-                return Err(ApiError::Conflict(format!("They could not come in: {problem}. Try again.")));
+                return Err(ApiError::Conflict(
+                    words("They could not come in: {problem}. Try again.").with("problem", problem),
+                ));
             }
         }
     } else {

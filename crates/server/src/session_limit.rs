@@ -4,6 +4,7 @@
 //! and closed ten minutes later if it has not by then (see `resident`); a piece of work run once is stopped at it. A
 //! change applies at once, to the sessions running too.
 
+use polybius_protocol::words::words;
 use std::time::Duration;
 
 use axum::{
@@ -104,9 +105,9 @@ pub async fn edit(
 ) -> ApiResult<Json<SessionLimit>> {
     let agent = agent_for(&state, &me, id).await?;
     if form.hours.is_some_and(|h| !(1..=MAX_SESSION_HOURS).contains(&h)) {
-        return Err(ApiError::BadRequest(format!(
-            "A session's limit is from 1 hour to {MAX_SESSION_HOURS}, or no limit at all."
-        )));
+        return Err(ApiError::BadRequest(
+            words("A session's limit is from 1 to {max} hours, or no limit at all.").with("max", MAX_SESSION_HOURS),
+        ));
     }
     crate::db::set_setting(&state.db, &key(agent.id), Some(&kept(form.hours))).await?;
     let hours = hours(&state, agent.id).await;

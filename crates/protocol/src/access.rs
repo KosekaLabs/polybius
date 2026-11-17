@@ -64,7 +64,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Channel, ChannelKind, Id, User};
+use crate::{
+    Channel, ChannelKind, Id, User,
+    words::{Words, words},
+};
 
 /// What a party is, shown in a badge beside their name. A party's role in the workspace is `Head`, `Member` or `Agent`;
 /// `Lead` is a role in a channel.
@@ -233,44 +236,44 @@ impl Act {
     }
 
     /// What it is, as a refusal ends: "Only a head can {what}."
-    pub fn what(self) -> &'static str {
+    pub fn what(self) -> Words {
         use Act::*;
         match self {
-            UseTerminal => "use a terminal on the server",
-            ChangeUpdateSource => "change where updates come from",
-            Update => "update Polybius",
-            GrantUpdate => "let someone update Polybius",
-            SetBackups => "see and set the backups",
-            CleanBuilds => "see and clean the build folders",
-            SetAddress => "change Polybius's address",
-            GrantAdmin => "see and change who is an admin",
-            GiveAgentServerAccess => "give an agent folders or the graphics card of the server",
-            SignInAgent => "sign an agent in or out",
-            SeeServerPaths => "see where things are on the server",
-            WatchServer => "watch the server",
-            GrantMonitor => "let someone watch the server",
-            SetAgentConduct => "set the agents' conduct",
-            AllowMirror => "turn publishing a channel's code on or off, hold its key, or publish it for the first time",
-            CreateWorkspace => "make a workspace",
-            EditWorkspace => "change the workspace",
-            Invite => "invite people",
-            SeeParties => "see everyone's channels",
-            MakeHead => "make someone a head, or no longer",
-            CreateChannel => "make a channel",
-            OrderChannels => "set the channels' order",
-            SeeArchived => "see the archived channels",
-            UnarchiveChannel => "bring back an archived channel",
-            DeleteChannel => "delete a channel",
-            ManageAgent => "change an agent's settings",
-            StopAgentWork => "stop an agent's work",
-            DecideForHeads => "decide this",
-            ReachEveryChannel => "reach every channel",
-            SetMirror => "set how a channel's code is published",
-            EditChannel => "change this channel",
-            ManageChannelMembers => "invite people into this channel, or remove them",
-            GrantLead => "decide who leads this channel",
-            ArchiveChannel => "archive this channel",
-            Moderate => "change or delete what someone else wrote here",
+            UseTerminal => words("use a terminal on the server"),
+            ChangeUpdateSource => words("change where updates come from"),
+            Update => words("update Polybius"),
+            GrantUpdate => words("let someone update Polybius"),
+            SetBackups => words("see and set the backups"),
+            CleanBuilds => words("see and clean the build folders"),
+            SetAddress => words("change Polybius's address"),
+            GrantAdmin => words("see and change who is an admin"),
+            GiveAgentServerAccess => words("give an agent folders or the graphics card of the server"),
+            SignInAgent => words("sign an agent in or out"),
+            SeeServerPaths => words("see where things are on the server"),
+            WatchServer => words("watch the server"),
+            GrantMonitor => words("let someone watch the server"),
+            SetAgentConduct => words("set the agents' conduct"),
+            AllowMirror => words("turn publishing a channel's code on or off, hold its key, or publish it for the first time"),
+            CreateWorkspace => words("make a workspace"),
+            EditWorkspace => words("change the workspace"),
+            Invite => words("invite people"),
+            SeeParties => words("see everyone's channels"),
+            MakeHead => words("make someone a head, or no longer"),
+            CreateChannel => words("make a channel"),
+            OrderChannels => words("set the channels' order"),
+            SeeArchived => words("see the archived channels"),
+            UnarchiveChannel => words("bring back an archived channel"),
+            DeleteChannel => words("delete a channel"),
+            ManageAgent => words("change an agent's settings"),
+            StopAgentWork => words("stop an agent's work"),
+            DecideForHeads => words("decide this"),
+            ReachEveryChannel => words("reach every channel"),
+            SetMirror => words("set how a channel's code is published"),
+            EditChannel => words("change this channel"),
+            ManageChannelMembers => words("invite people into this channel, or remove them"),
+            GrantLead => words("decide who leads this channel"),
+            ArchiveChannel => words("archive this channel"),
+            Moderate => words("change or delete what someone else wrote here"),
         }
     }
 }
@@ -299,19 +302,19 @@ pub fn may(standing: &Standing, act: Act, channel: Option<&Channel>) -> bool {
     }
 }
 
-/// Why `act` was refused, in a sentence.
-pub fn refusal(act: Act) -> String {
-    let who = match act {
-        Act::Update => "an admin, and those an admin lets,",
-        Act::WatchServer => "an admin, and those granted it,",
-        Act::GrantMonitor => "an admin, or a head an admin let watch the server,",
+/// Why `act` was refused, in a sentence (for each reader's language: see `words`).
+pub fn refusal(act: Act) -> Words {
+    let said = match act {
+        Act::Update => words("Only an admin, and those an admin lets, can {what}."),
+        Act::WatchServer => words("Only an admin, and those granted it, can {what}."),
+        Act::GrantMonitor => words("Only an admin, or a head an admin let watch the server, can {what}."),
         _ => match act.scope() {
-            Scope::Installation => "an admin",
-            Scope::Workspace => "a head",
-            Scope::Channel => "the channel's leads and the workspace's heads",
+            Scope::Installation => words("Only an admin can {what}."),
+            Scope::Workspace => words("Only a head can {what}."),
+            Scope::Channel => words("Only the channel's leads and the workspace's heads can {what}."),
         },
     };
-    format!("Only {who} can {}.", act.what())
+    said.with("what", act.what())
 }
 
 /// Whether `user` leads `channel`: one of its leads, and in it.
@@ -538,8 +541,11 @@ mod tests {
 
     #[test]
     fn a_refusal_says_who_may() {
-        assert_eq!(refusal(Act::UseTerminal), "Only an admin can use a terminal on the server.");
-        assert_eq!(refusal(Act::CreateChannel), "Only a head can make a channel.");
-        assert_eq!(refusal(Act::EditChannel), "Only the channel's leads and the workspace's heads can change this channel.");
+        assert_eq!(refusal(Act::UseTerminal).english(), "Only an admin can use a terminal on the server.");
+        assert_eq!(refusal(Act::CreateChannel).english(), "Only a head can make a channel.");
+        assert_eq!(
+            refusal(Act::EditChannel).english(),
+            "Only the channel's leads and the workspace's heads can change this channel."
+        );
     }
 }
