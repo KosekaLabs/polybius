@@ -1,0 +1,332 @@
+/*
+ * Polybius's own keyboard (keyboard.js loads this file from beside itself, the first time it shows). Every class here
+ * is the keyboard's own, prefixed `pkb-`. It reads the page's tokens (themes.css): a pane of glass standing a space
+ * from the screen's edges, as the app's panes do, its keys pills on it.
+ */
+
+.pkb {
+	/* A row's height (a key's face and the gaps above and below it), the gaps around a face, the bar's height. */
+	--pkb-row: 46px;
+	--pkb-gap-x: 3px;
+	--pkb-gap-y: 5px;
+	--pkb-bar: 40px;
+	/* What the phone has at the window's bottom (themes.css, --home-bar, which the app sets to 0 while a keyboard
+	   shows): a home indicator's inset, which the keys keep clear of, or a bar of buttons, which the pane stands
+	   above. */
+	--pkb-home: min(env(safe-area-inset-bottom, 0px), max(0px, calc((40px - env(safe-area-inset-bottom, 0px)) * 1000)));
+	--pkb-safe: calc(env(safe-area-inset-bottom, 0px) - var(--pkb-home));
+	--pkb-clear: min(var(--pkb-home), 20px);
+	/* The keys: letters, and the others (Shift, delete, the layers, return), in the theme. */
+	--pkb-key: rgb(var(--surface));
+	--pkb-key-other: rgb(var(--border));
+	--pkb-key-shade: 0 1px 0 rgb(0 0 0 / 0.16);
+
+	position: fixed;
+	z-index: 85;
+	left: calc(var(--space, 10px) + env(safe-area-inset-left, 0px));
+	right: calc(var(--space, 10px) + env(safe-area-inset-right, 0px));
+	bottom: calc(var(--space, 10px) + var(--pkb-safe));
+	box-sizing: border-box;
+	padding: 2px 3px calc(4px + max(0px, var(--pkb-clear) - var(--space, 10px)));
+	/* Rounder at the bottom where the screen's corners are round (a home indicator says so), as the panes are. */
+	border-radius: var(--radius, 28px) var(--radius, 28px) calc(var(--radius, 28px) + min(var(--pkb-home), var(--space, 10px)))
+		calc(var(--radius, 28px) + min(var(--pkb-home), var(--space, 10px)));
+	background-color: var(--glass);
+	background-image: var(--glass-sheen);
+	-webkit-backdrop-filter: var(--blur);
+	backdrop-filter: var(--blur);
+	box-shadow:
+		0 0 0 1px var(--glass-edge),
+		var(--glass-light),
+		var(--glass-shadow);
+	color: rgb(var(--text));
+	font-family: var(--font-sans, system-ui, sans-serif);
+	line-height: 1;
+	touch-action: none;
+	-webkit-user-select: none;
+	user-select: none;
+	-webkit-touch-callout: none;
+	-webkit-tap-highlight-color: transparent;
+	will-change: transform;
+}
+
+:root[data-mode="dark"] .pkb {
+	--pkb-key: color-mix(in srgb, rgb(var(--surface)) 80%, rgb(var(--text)));
+	--pkb-key-other: color-mix(in srgb, rgb(var(--surface)) 92%, rgb(var(--text)));
+	--pkb-key-shade: 0 1px 0 rgb(0 0 0 / 0.4);
+}
+
+.pkb *,
+.pkb *::before,
+.pkb *::after {
+	box-sizing: border-box;
+}
+
+/* (No weight of its own, so that every rule below wins over it.) */
+:where(.pkb) button {
+	margin: 0;
+	padding: 0;
+	border: 0;
+	background: transparent;
+	color: inherit;
+	font: inherit;
+	cursor: default;
+	-webkit-tap-highlight-color: transparent;
+}
+
+:where(.pkb) button:focus-visible {
+	outline: none;
+}
+
+.pkb-icon {
+	display: inline-block;
+	flex: none;
+	width: 22px;
+	height: 22px;
+	background-color: currentColor;
+	-webkit-mask: var(--pkb-i) center / contain no-repeat;
+	mask: var(--pkb-i) center / contain no-repeat;
+}
+
+/* ------------------------------------------------------------------------------------------------------------------
+ * The bar of suggestions, and the button that puts the keyboard away.
+ * ---------------------------------------------------------------------------------------------------------------- */
+
+.pkb-bar {
+	display: flex;
+	align-items: center;
+	height: var(--pkb-bar);
+	padding: 0 var(--pkb-gap-x);
+}
+
+.pkb-suggestion {
+	position: relative;
+	flex: 1 1 0;
+	min-width: 0;
+	height: 32px;
+	padding: 0 8px;
+	overflow: hidden;
+	border-radius: 999px;
+	font-size: 16px;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	transition: background-color var(--fast, 0.15s) ease-out;
+}
+
+.pkb-suggestion[data-best] {
+	font-weight: 600;
+}
+
+/* A thin line between two suggestions. */
+.pkb-suggestion + .pkb-suggestion::before {
+	content: "";
+	position: absolute;
+	top: 9px;
+	bottom: 9px;
+	left: 0;
+	width: 1px;
+	background-color: rgb(var(--border));
+}
+
+.pkb-suggestion[data-pressed]:not(:disabled),
+.pkb-hide[data-pressed] {
+	background-color: var(--hover);
+}
+
+.pkb-hide {
+	display: grid;
+	flex: none;
+	place-items: center;
+	width: 32px;
+	height: 32px;
+	margin-left: 2px;
+	border-radius: 50%;
+	color: rgb(var(--muted));
+	transition: background-color var(--fast, 0.15s) ease-out;
+}
+
+.pkb-hide .pkb-icon {
+	width: 20px;
+	height: 20px;
+}
+
+/* Suggestions off: the bar holds only the button that puts the keyboard away, lower. */
+.pkb[data-quiet] .pkb-bar {
+	--pkb-bar: 34px;
+	justify-content: flex-end;
+}
+
+.pkb[data-quiet] .pkb-suggestion {
+	display: none;
+}
+
+/* ------------------------------------------------------------------------------------------------------------------
+ * The keys: each row ten units wide, a key's whole width its own to a finger, its face a pill inside it.
+ * ---------------------------------------------------------------------------------------------------------------- */
+
+.pkb-keys {
+	display: flex;
+	flex-direction: column;
+}
+
+.pkb-row {
+	display: flex;
+	height: var(--pkb-row);
+}
+
+.pkb-key {
+	position: relative;
+	flex: 1 1 0;
+	min-width: 0;
+	height: 100%;
+	touch-action: none;
+}
+
+.pkb-face {
+	position: absolute;
+	top: var(--pkb-gap-y);
+	right: var(--pkb-gap-x);
+	bottom: var(--pkb-gap-y);
+	left: var(--pkb-gap-x);
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	border-radius: 999px;
+	background-color: var(--pkb-key);
+	box-shadow: var(--pkb-key-shade);
+	font-size: 22px;
+	font-weight: 400;
+	transition:
+		background-color var(--fast, 0.15s) ease-out,
+		opacity var(--fast, 0.15s) ease-out;
+}
+
+.pkb-key:not([data-kind="char"]):not([data-kind="space"]) .pkb-face {
+	background-color: var(--pkb-key-other);
+}
+
+/* A key pressed takes the others' colour, and theirs the letters'. */
+.pkb-key[data-kind="char"][data-pressed] .pkb-face,
+.pkb-key[data-kind="space"][data-pressed] .pkb-face {
+	background-color: var(--pkb-key-other);
+}
+
+.pkb-key:not([data-kind="char"]):not([data-kind="space"])[data-pressed] .pkb-face {
+	background-color: var(--pkb-key);
+}
+
+/* The layers' keys say where they lead in small type. */
+.pkb-key[data-kind="layer"] .pkb-face {
+	font-size: 15px;
+	font-weight: 500;
+}
+
+/* Shift on: the key in the text's colour, as the send button; locked, its arrow stands on a line. */
+.pkb-key[data-kind="shift"]:not([data-state="off"]) .pkb-face {
+	background-color: rgb(var(--text));
+	color: rgb(var(--bg));
+}
+
+.pkb-shift-lock,
+.pkb-key[data-state="lock"] .pkb-shift-once {
+	display: none;
+}
+
+.pkb-key[data-state="lock"] .pkb-shift-lock {
+	display: inline-block;
+}
+
+/* (An arrow pointing down then left, turned a quarter: the return's.) */
+.pkb-return {
+	transform: rotate(90deg);
+}
+
+/* Emoji: no key under them, bigger. */
+.pkb-key[data-emoji] .pkb-face {
+	background-color: transparent;
+	box-shadow: none;
+	font-size: 26px;
+}
+
+.pkb-key[data-emoji][data-pressed] .pkb-face {
+	background-color: var(--hover);
+}
+
+/* The space bar slid: it moves the caret, the other keys fade, as a trackpad. */
+.pkb-keys:has([data-sliding]) .pkb-key:not([data-sliding]) .pkb-face {
+	opacity: 0.35;
+}
+
+/* ------------------------------------------------------------------------------------------------------------------
+ * Above a key: what it types, as the finger hides it; held, its accents, one chosen as the finger slides.
+ * ---------------------------------------------------------------------------------------------------------------- */
+
+.pkb-preview,
+.pkb-alternatives {
+	position: absolute;
+	z-index: 2;
+	pointer-events: none;
+	background-color: var(--pkb-key);
+	box-shadow:
+		0 0 0 1px var(--glass-edge),
+		var(--glass-shadow);
+	color: rgb(var(--text));
+}
+
+.pkb-preview {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	height: 54px;
+	border-radius: 999px;
+	font-size: 30px;
+}
+
+.pkb-alternatives {
+	display: flex;
+	padding: 4px;
+	border-radius: 999px;
+}
+
+.pkb-alternative {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	width: 40px;
+	height: 44px;
+	border-radius: 999px;
+	font-size: 24px;
+}
+
+.pkb-alternative[data-chosen] {
+	background-color: rgb(var(--text));
+	color: rgb(var(--bg));
+}
+
+.pkb-preview[hidden],
+.pkb-alternatives[hidden] {
+	display: none;
+}
+
+/* ------------------------------------------------------------------------------------------------------------------
+ * A phone on its side: lower rows.
+ * ---------------------------------------------------------------------------------------------------------------- */
+
+@media (max-height: 500px) {
+	.pkb {
+		--pkb-row: 38px;
+		--pkb-gap-y: 4px;
+		--pkb-bar: 34px;
+	}
+
+	.pkb-face {
+		font-size: 19px;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.pkb,
+	.pkb * {
+		transition-duration: 0.01ms !important;
+	}
+}

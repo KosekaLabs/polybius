@@ -7,7 +7,8 @@
 // lists the parties who may be mentioned, narrowed as the word grows.
 //
 //   const box = window.polybiusPrompt.mount(host, {placeholder, labels, look, tools, submitIcon, initial, onSubmit,
-//                                                  onChange, onAttach, onFiles, onRecord, onEscape})
+//                                                  onChange, onAttach, onFiles, onRecord, onEscape, onCorpus,
+//                                                  onSuggest})
 //   box.insertFile(file)  box.updateFile(key, patch)  box.removeFile(key)  box.getContent()  box.setContent(content)
 //   box.clear()  box.focus()  box.setRecording({state, label})  box.setDisabled(flag)  box.setParties(parties)
 //   box.destroy()
@@ -17,6 +18,12 @@
 // is something to send), for a box that is a bubble of a conversation. `tools: false` leaves out the attach and record
 // buttons and takes no files (a message being edited: its send button saves); `submitIcon` names the send button's
 // icon (an arrow pointing up by default; a message being edited takes a check); `onEscape`, if given, hears Escape.
+//
+// On a phone where its person turned it on, the box types with Polybius's own keyboard (keyboard.js) instead of the
+// system's, which it then never calls up (`inputmode="none"`): the keyboard types, deletes and breaks lines through
+// the box's own editing, so undo, files and mentions work as ever. For its suggestions, `onCorpus(known)` gives the
+// words around (null if they are still the version `known`, else {version, items: [{text, mine}]}) and
+// `onSuggest(before)` a promise of the server's (both optional).
 //
 // Content is {text, files}: the text holds one U+FFFC OBJECT REPLACEMENT CHARACTER where each file sits, and `files`
 // lists the files' descriptions ({key, name, mime, size, kind, url, pending, …}) in the order of those characters.
@@ -2029,6 +2036,116 @@ function mount(host, options) {
 		}
 	}
 
+	// ---- Polybius's own keyboard (keyboard.js), on a phone where its person turned it on ----------------------------
+
+	const ownKeyboard = () => window.polybiusKeyboard
+	const keyboardWanted = () => !disabled && !!ownKeyboard()?.wanted?.()
+
+	// The system's keyboard stays down while Polybius's types (only the attribute changes: the box works as ever, a
+	// keyboard plugged in included).
+	function applyInputMode() {
+		if (destroyed) return
+		const own = keyboardWanted()
+		if (own) editor.setAttribute("inputmode", "none")
+		else editor.removeAttribute("inputmode")
+		if (own && focused()) ownKeyboard().show(keyboardHooks)
+	}
+
+	// Scrolls the text so the caret is in view, as the browser does for its own typing.
+	function revealCaret() {
+		requestAnimationFrame(() => {
+			if (destroyed || !focused()) return
+			const selection = selectionInEditor()
+			if (!selection) return
+			const state = scan()
+			keepInView(caretSpot(state, offsetOf(state, selection.focusNode, selection.focusOffset)))
+		})
+	}
+
+	// After the keyboard changed the text: the list of parties follows, the caret stays in view.
+	function typed() {
+		updateMentions(true)
+		revealCaret()
+	}
+
+	const keyboardHooks = {
+		root,
+		editor,
+		// The text around the caret (the selection's ends), and whether the caret is in a block of code.
+		text() {
+			const {text} = current()
+			const range = selectionOrRemembered()
+			return {before: text.slice(0, range.start), after: text.slice(range.end), code: caretInCode()}
+		},
+		// Writes `text` in place of the selection, as typing does (one step to undo for a run of it).
+		insert(text) {
+			if (disabled) return
+			insertPlain(text, "type")
+			typed()
+		},
+		// Deletes the selection, else the character (or, `byWord`, the word) before the caret, a file being one.
+		backspace(byWord) {
+			if (disabled) return
+			const text = current().text
+			const range = selectionOrRemembered()
+			if (range.start !== range.end) edit(range.start, range.end, "", [], "delete", collapsed(range.start))
+			else if (range.start > 0) {
+				const from = byWord ? wordBefore(text, range.start) : previousStop(text, range.start)
+				edit(from, range.start, "", [], "delete", collapsed(from))
+			}
+			typed()
+		},
+		// A new line, as Enter on a touch screen; with the list of parties showing, the one chosen.
+		enter() {
+			if (disabled) return
+			if (!mentions.hidden) chooseMention(chosen)
+			else insertNewline()
+			revealCaret()
+		},
+		// Writes `text` in place of `before` characters before the selection, the selection, and `after` after it.
+		replace(before, after, text) {
+			if (disabled) return
+			const length = current().text.length
+			const range = selectionOrRemembered()
+			edit(Math.max(0, range.start - before), Math.min(length, range.end + after), text, [], "type")
+			typed()
+		},
+		// Moves the caret by `steps` characters (back if negative). Whether it moved.
+		move(steps) {
+			const text = current().text
+			const range = selectionOrRemembered()
+			let offset = steps < 0 ? range.start : range.end
+			for (let step = 0; step < Math.abs(steps); step++) offset = steps < 0 ? previousStop(text, offset) : nextStop(text, offset)
+			if (offset === range.start && offset === range.end) return false
+			const next = collapsed(offset)
+			writeSelection(next)
+			remembered = next
+			revealCaret()
+			return true
+		},
+		corpus(known) {
+			if (typeof options.onCorpus !== "function") return null
+			try {
+				return options.onCorpus(known ?? null)
+			} catch (error) {
+				console.error(error)
+				return null
+			}
+		},
+		suggest(before) {
+			if (typeof options.onSuggest !== "function") return null
+			try {
+				return options.onSuggest(before)
+			} catch (error) {
+				console.error(error)
+				return null
+			}
+		},
+		blur: () => editor.blur(),
+	}
+
+	listen(window, "polybius-keyboard", applyInputMode)
+
 	// ---- Layout: the text's insets, the bands and the caret follow every change of size, in the same frame ---------
 
 	function layout() {
@@ -2377,6 +2494,7 @@ function mount(host, options) {
 	listen(editor, "focus", () => {
 		root.setAttribute("data-focus", "")
 		scheduleCaret(false)
+		if (keyboardWanted()) ownKeyboard().show(keyboardHooks)
 	})
 
 	listen(editor, "blur", () => {
@@ -2385,6 +2503,7 @@ function mount(host, options) {
 		hideCaret()
 		dismissed = -1
 		hideMentions()
+		ownKeyboard()?.hide?.(keyboardHooks)
 	})
 
 	listen(editor, "scroll", () => {
@@ -2408,7 +2527,10 @@ function mount(host, options) {
 		updateMentions(false)
 	})
 
-	listen(coarsePointer, "change", () => editor.setAttribute("enterkeyhint", isTouch() ? "enter" : "send"))
+	listen(coarsePointer, "change", () => {
+		editor.setAttribute("enterkeyhint", isTouch() ? "enter" : "send")
+		applyInputMode()
+	})
 
 	// ---- Events: files dropped anywhere on the box -----------------------------------------------------------------
 
@@ -2652,6 +2774,7 @@ function mount(host, options) {
 			send.disabled = flag
 			recording.disabled = flag
 			if (flag) hideMentions()
+			applyInputMode()
 		}
 		updateReady()
 	}
@@ -2667,6 +2790,7 @@ function mount(host, options) {
 
 	function destroy() {
 		if (destroyed) return
+		ownKeyboard()?.hide?.(keyboardHooks, true)
 		destroyed = true
 		hideMentions()
 		hidePreview()
@@ -2692,6 +2816,7 @@ function mount(host, options) {
 	model = normalise(options.initial)
 	resetHistory()
 	render(true, null)
+	applyInputMode()
 	host.append(root)
 	const stopWaiting = whenStyled(() => {
 		if (destroyed) return

@@ -25,6 +25,7 @@ mod highlight;
 mod i18n;
 mod icons;
 mod keep;
+mod keyboard;
 mod live;
 mod looks;
 mod manage;
