@@ -1025,14 +1025,16 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             div(class="mx-auto w-full max-w-[60rem]") {
                 (here)
                 div(class="draft-bubble px-1 pt-1") {
-                    div(class="min-w-0") {
+                    // While a voice message records, its controls take the message box's place (the box, its + and its
+                    // record button hide; what is written in it stays, sent with the recording or back with the box).
+                    div(class=move || if recorder.busy() { "min-w-0 recording" } else { "min-w-0" }) {
                         (if watched.get() {
                             view! { p(class="text-xs text-faint", title=tr("You can turn this off in Settings, Profile.")) { (tr("Agents here can read what you write before you send it.")) } }
                         } else {
                             view! {}
                         })
-                        // A voice message under way, its controls centred: throw it away, its sound bars and length
-                        // (a tap pauses it, another resumes it), and send it (with what is written beside it).
+                        // A voice message under way, its controls centred in the box's place: throw it away, its sound
+                        // bars and length (a tap pauses it, another resumes it), and send it (with what is written).
                         (if recorder.busy() {
                             view! {
                                 div(class="rec-row", role="group", aria-label=move || trf("Recording {time}", &[("time", &recorder.elapsed_text())])) {

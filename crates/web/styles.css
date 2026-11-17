@@ -1582,7 +1582,13 @@
 	}
 
 	/* A voice message under way (`composer.rs`): its controls centred, opening out from the middle. Throw it away on
-	   the left, its sound bars and length in a pill (a tap pauses it, another resumes it), send it on the right. */
+	   the left, its sound bars and length in a pill (a tap pauses it, another resumes it), send it on the right. They
+	   take the message box's place: the box (its +, its words, its record button) hides until the recording is sent or
+	   thrown away. */
+	.recording > .prompt-host {
+		display: none;
+	}
+
 	.rec-row {
 		display: flex;
 		align-items: center;
