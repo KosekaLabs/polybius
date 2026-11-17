@@ -55,6 +55,7 @@ mod server_read;
 mod session_limit;
 mod signing;
 mod space;
+mod speaking;
 mod subagents;
 mod terminal;
 mod told;

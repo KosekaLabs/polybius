@@ -277,10 +277,9 @@ pub fn told(asker: &User, here: Option<&str>) -> String {
     let answer = match here {
         Some(here) => format!(
             "Answer this request that way, here ({here}): as soon as you start writing your answer, write it as your \
-             draft, add to it as you go and attach what helps, then send it. What you send here is your answer: your \
-             final words are posted for you only if you sent nothing here, so once it is sent, end with a word or two. \
-             A short acknowledgment you sent here counts as sent too: when the work is done, send your answer here as \
-             well."
+             draft, add to it as you go and attach what helps, then send it. What you send is all anyone sees: text you \
+             write outside a tool call reaches no one, so once it is sent, end your turn without more words. If you sent \
+             a short acknowledgment here first, send your answer here too once the work is done."
         ),
         None => "Your answer here is posted for you.".to_owned(),
     };

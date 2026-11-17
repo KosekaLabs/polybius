@@ -770,9 +770,11 @@ fn instructions(
         Some(approvals) => format!("{doing} {}", crate::approvals::told(approvals)),
         None => doing,
     };
-    // With its tools, it answers through its draft, sent; without, its final words are posted.
+    // With its tools, it answers through its draft, sent, and nothing else it writes reaches anyone; without, its final
+    // words are posted.
     let answering = if tools.is_some() {
-        "Your answer goes in the conversation as said above"
+        "Your answer goes in the conversation through your tools, as said above (nothing you write outside a tool call \
+         reaches anyone)"
     } else {
         "Your final answer is posted in the conversation"
     };
@@ -1230,9 +1232,10 @@ fn place_sessions(layout: &Layout, place: crate::jobs::Place) -> Result<PathBuf,
     Ok(path)
 }
 
-/// What a piece of work came to: the agent's answer (its own words, empty if it said none), Polybius's word on how it
-/// ended if it ended badly (stopped, failed, cut short), and where its changes went, in Polybius's words (none if it
-/// changed nothing). See `ended`.
+/// What a piece of work came to: the agent's answer to post (its final text, only when it has no tools to speak
+/// through: one that has them speaks only with them, see `speaking`; empty otherwise), Polybius's word on how it ended
+/// if it ended badly (stopped, failed, cut short), and where its changes went, in Polybius's words (none if it changed
+/// nothing). See `ended`.
 pub struct Done {
     pub answer: String,
     pub notice: Option<String>,
@@ -1354,6 +1357,9 @@ struct Setup {
     view: view::View,
     /// What gives its container the graphics cards, when the admin lets the agent use them (else nothing).
     gpu: Vec<std::ffi::OsString>,
+    /// It speaks only through its tools: it has them, and they can name the place it was asked in. Its final text is
+    /// then never posted (see `speaking`).
+    speaks: bool,
 }
 
 /// Gets a piece of work ready: the copies made ready, the approvals desk and the workspace tools opened, the system
@@ -1566,9 +1572,13 @@ async fn set_up_with(
         .inspect_err(|problem| tracing::warn!("The agent has no workspace tools for this work: {problem}"))
         .ok()
         .map(|tools| tools.reading_server(reads_server));
+    let here = match &tools {
+        Some(_) => crate::agent_tools::address(state, channel, thread_root, me.id).await,
+        None => None,
+    };
+    let speaks = here.is_some();
     let told = match &tools {
         Some(_) => {
-            let here = crate::agent_tools::address(state, channel, thread_root, me.id).await;
             let mut told = crate::agent_tools::told(asker, here.as_deref());
             if reads_server {
                 told.push_str(crate::server_read::TOLD);
@@ -1635,7 +1645,20 @@ async fn set_up_with(
         false => Vec::new(),
     };
     let system = system_prompt(state, system).await;
-    Ok(Setup { copies, identity, place, permissions, desk, tools, system, view, gpu })
+    Ok(Setup { copies, identity, place, permissions, desk, tools, system, view, gpu, speaks })
+}
+
+/// What of a turn's end (`answer`: its final text, or what went wrong) is posted as the agent's, in `at`: speaking
+/// through its tools (`speaks`), nothing, and if it wrote text outside a tool call, its next input there says so (see
+/// `speaking`); without them, its final text is its answer.
+fn to_post(speaks: bool, at: crate::jobs::Place, answer: Result<String, String>) -> Result<String, String> {
+    answer.map(|text| {
+        if !speaks {
+            return text;
+        }
+        crate::speaking::turn_ended(at, &text);
+        String::new()
+    })
 }
 
 /// The system prompt the agent is given, after its harness's own: the agents' conduct first, as the admins set it (see
@@ -1704,7 +1727,7 @@ pub async fn work(
     };
     job.started();
     let author = author_for(&asker, me, matches!(asked, Asked::Standing(_) | Asked::Told(_)));
-    let Setup { copies, identity, place, permissions, desk, tools, system, view, gpu } =
+    let Setup { copies, identity, place, permissions, desk, tools, system, view, gpu, speaks } =
         set_up(state, agent, me, channel, &asker, author, job).await?;
     // It may take as long as the agent's sessions may run (the admin's setting), and is stopped then.
     let limit = crate::session_limit::limit(state, me.id).await;
@@ -1717,6 +1740,9 @@ pub async fn work(
     // What it reads with them, wherever it read it, brings its files into the place's own inbox, empty to begin with.
     crate::inbox::empty_place(&state.layout, job.place())?;
     real_folders(state.layout.root(), &state.layout.session_inbox(job.place()))?;
+    // Its last turn there ended with text outside a tool call: what it is given now says so first, if the session goes on
+    // (a new one has no such turn behind it).
+    let noted = crate::speaking::take(job.place());
     let run = loop {
         let (id, resuming) = match &session {
             Some(session) => (session.id.clone(), true),
@@ -1773,6 +1799,7 @@ pub async fn work(
                 (prompt(&place, resuming, &edited, &conversation, &ask), seen)
             }
         };
+        let prompt = crate::speaking::with_note(noted && resuming, &prompt);
         let (desk, tools) = (desk.as_ref(), tools.as_ref());
         let mut command = contained(&bwrap, &claude, &view, &identity, &gpu, desk, tools, job.place(), false);
         command
@@ -1835,6 +1862,7 @@ pub async fn work(
     let Some(run) = run else { return Ok(cut(state, &copies, me, &asker, channel, job).await) };
     let answer = run.answer(&limit_words);
     let stopped = run.stopped_by().map(|who| (who.to_owned(), job.last_step()));
+    let answer = to_post(speaks, job.place(), answer);
     // Whether it sent its answer itself, through its draft; it types nowhere once done (its draft, if any, stays).
     let sent_here = tools.as_ref().is_some_and(|tools| tools.wrote_in(job.place()));
     if let Some(tools) = &tools {
@@ -3529,6 +3557,25 @@ pub(crate) mod tests {
         assert_eq!(system_prompt(&state, told.clone()).await, format!("{told}\n\n{}", crate::jobs::CONTINUING));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_final_text_is_posted_only_by_an_agent_without_its_tools() {
+        let at = (94_001, Some(3));
+        // With its tools: nothing posted, and its next input is told; nothing is sent now.
+        assert_eq!(to_post(true, at, Ok("Here is the logo.".into())), Ok(String::new()));
+        assert!(crate::speaking::take(at));
+        // Quiet, or nothing: nothing posted, nothing to tell.
+        for said in ["quiet", ""] {
+            assert_eq!(to_post(true, at, Ok(said.into())), Ok(String::new()));
+            assert!(!crate::speaking::take(at));
+        }
+        // A failure stays one (Polybius says it, in its own words), and tells it nothing.
+        assert_eq!(to_post(true, at, Err("it broke".into())), Err("it broke".into()));
+        assert!(!crate::speaking::take(at));
+        // Without its tools, its final text is its answer.
+        assert_eq!(to_post(false, at, Ok("Here.".into())), Ok("Here.".into()));
+        assert!(!crate::speaking::take(at));
     }
 
     #[test]

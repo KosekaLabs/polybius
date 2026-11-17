@@ -204,8 +204,9 @@ pub fn asked_meanwhile(jobs: &[polybius_protocol::AgentJob], place: Place, ours:
 /// Tells `agent` something for it alone (`words`) in `channel` (the thread `thread_root` in it, if given), for
 /// `person` (with their rights: it may write to them there, and reads only what they may read), at the time `at`, with
 /// `run` doing the work, given that conversation, what asks (theirs, as far as whom it works for goes: it reads nothing
-/// of it), the work (unseen: the place's members see nothing of it) and the words. Posts its answer there unless it is
-/// quiet; Polybius's own word only where its changes went, if it changed something. What someone asks of the agent
+/// of it), the work (unseen: the place's members see nothing of it) and the words. Posts its answer there only if it has
+/// one to post (it speaks through its tools: see `speaking`) and it is not quiet; Polybius's own word only where its
+/// changes went, if it changed something. What someone asks of the agent
 /// there meanwhile goes first: this gives way (stopped, as from the settings), so their message never waits on it.
 #[allow(clippy::too_many_arguments)]
 pub async fn tell_in<R>(
