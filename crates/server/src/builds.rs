@@ -164,23 +164,6 @@ fn real_folder(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
 }
 
-/// The real folders in `folder` (no links, nothing hidden), by name.
-fn folders_in(folder: &Path) -> Vec<(String, PathBuf)> {
-    if !real_folder(folder) {
-        return Vec::new();
-    }
-    let mut found: Vec<(String, PathBuf)> = std::fs::read_dir(folder)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
-        .filter(|(name, _)| !name.starts_with('.'))
-        .collect();
-    found.sort();
-    found
-}
-
 /// Whether a folder is a Cargo target folder: Cargo's own files are at its top.
 fn is_cargo_target(folder: &Path) -> bool {
     let file = |name: &str| std::fs::symlink_metadata(folder.join(name)).is_ok_and(|m| m.is_file());
@@ -192,14 +175,12 @@ fn is_cargo_target(folder: &Path) -> bool {
 /// The build folders Polybius builds in itself, each a Cargo target folder on disk now: the agent's build caches, each
 /// shared copy's own, then the updates'.
 pub(crate) fn folders(layout: &Layout) -> Vec<Folder> {
-    let mut found: Vec<Folder> =
-        folders_in(&layout.targets()).into_iter().map(|(name, path)| Folder { name, path, updates: false }).collect();
-    for (name, copy) in folders_in(&layout.copies()) {
-        let path = copy.join("target");
-        if real_folder(&path) {
-            found.push(Folder { name, path, updates: false });
-        }
-    }
+    let mut found: Vec<Folder> = layout
+        .copy_build_folders()
+        .into_iter()
+        .filter(|(_, path)| real_folder(path))
+        .map(|(name, path)| Folder { name, path, updates: false })
+        .collect();
     if let Some(path) = crate::deploy::update_target(layout).filter(|t| real_folder(t)) {
         found.push(Folder { name: "updates".into(), path, updates: true });
     }
@@ -495,8 +476,8 @@ fn take_slot(layout: &Layout) -> Result<Option<Slot>, String> {
     use std::os::fd::AsRawFd;
     let lock = layout.build_lock();
     if let Some(locks) = lock.parent() {
-        if locks.starts_with(layout.root()) {
-            crate::work::real_folders(layout.root(), locks)?;
+        if locks.starts_with(layout.base_of(locks)) {
+            crate::work::real_folders(layout.base_of(locks), locks)?;
         } else {
             std::fs::create_dir_all(locks).map_err(|e| format!("could not make {}: {e}", locks.display()))?;
         }

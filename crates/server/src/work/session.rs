@@ -441,13 +441,13 @@ async fn read_in(
 /// A session's copies: its own clone of each channel `asker` may change (in `own`, made from the channel's main
 /// branch, what a session before it left there kept on a branch first), and the shared copy of every other, read only:
 /// made ready if no other work has the shared copies, as they are otherwise.
-async fn session_copies(state: &AppState, me: &User, asker: &User, own: &std::path::Path) -> Result<Vec<Copy>, String> {
+async fn session_copies(state: &AppState, me: &User, asker: &User, own: crate::jobs::Place) -> Result<Vec<Copy>, String> {
     let shared = TURN.try_lock().ok();
     let mut copies = Vec::new();
     for (other, writable) in super::copied_channels(state, asker).await? {
         let id = other.id;
         let copy = match (writable, &shared) {
-            (true, _) => prepare_in(state, me, other, true, own).await,
+            (true, _) => prepare_in(state, me, other, true, Some(own)).await,
             (false, Some(_)) => prepare(state, me, other, false).await,
             (false, None) => shared_as_it_is(state, other).await,
         };
@@ -483,11 +483,10 @@ async fn start(
     let at = job.place();
     job.step("Getting the repositories ready");
     ready_folders(&state.layout)?;
-    let own = state.layout.session_copies_of(at);
-    let copies = session_copies(state, me, asker, &own).await?;
+    let copies = session_copies(state, me, asker, at).await?;
     // Each copy's build cache.
     for copy in copies.iter().filter(|c| c.writable) {
-        real_folders(state.layout.root(), &state.layout.target(&copy.name))?;
+        real_folders(state.layout.root(), &state.layout.cache_of(&copy.channel, &copy.name))?;
     }
     // (The session works for one person: a message from anyone else starts another session.)
     let author = super::author_for(asker, me, false);
@@ -541,7 +540,6 @@ async fn start(
         channel: channel.clone(),
         at,
         copies,
-        own,
         kept: false,
         restarting: false,
         marked: Default::default(),
@@ -760,8 +758,6 @@ struct Task {
     channel: Channel,
     at: Place,
     copies: Vec<Copy>,
-    /// The folder of its own copies.
-    own: std::path::PathBuf,
     /// Something could not come in: its copies are kept, for the next session there to keep it on a branch.
     kept: bool,
     /// The server restarts: it was stopped for that, and what it was asked runs again after the restart.
@@ -929,12 +925,12 @@ impl Task {
         }
         self.empty_inbox();
         // Its own copies go, once all they held came in (removed inside a container: a link in them is never followed).
-        if !self.kept && self.own.is_dir() {
-            let own = self.own.to_string_lossy().into_owned();
+        for own in self.state.layout.session_own_copies(self.at).into_iter().filter(|_| !self.kept) {
+            let shown = own.to_string_lossy().into_owned();
             let program = super::system_program("find");
-            let find = [program.as_str(), &own, "-mindepth", "1", "-delete"];
-            let removed = match in_folder(&self.state, &self.own, None, &find, &[]).await {
-                Ok(_) => std::fs::remove_dir(&self.own).map_err(|e| e.to_string()),
+            let find = [program.as_str(), &shown, "-mindepth", "1", "-delete"];
+            let removed = match in_folder(&self.state, &own, None, &find, &[]).await {
+                Ok(_) => std::fs::remove_dir(&own).map_err(|e| e.to_string()),
                 Err(problem) => Err(problem),
             };
             if let Err(problem) = removed {
@@ -1259,7 +1255,6 @@ mod tests {
             channel: channel.clone(),
             at,
             copies: Vec::new(),
-            own: std::env::temp_dir().join(format!("polybius-no-copies-{}", std::process::id())),
             kept: false,
             restarting: false,
             marked: Default::default(),

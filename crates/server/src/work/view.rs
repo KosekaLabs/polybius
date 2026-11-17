@@ -245,7 +245,8 @@ impl View {
             if given.resident && copy.writable {
                 // (A resident session's own copy, with the build cache the sessions share for it.)
                 add(&mut view, Bind::new(&copy.path, &shown, true), true, old);
-                add(&mut view, Bind::new(layout.target(&copy.name), shown.join("target"), true), true, None);
+                let cache = layout.cache_of(&copy.channel, &copy.name);
+                add(&mut view, Bind::new(cache, shown.join("target"), true), true, None);
             } else {
                 add(&mut view, Bind::new(&copy.path, &shown, copy.writable), true, old);
             }
@@ -403,16 +404,10 @@ fn links(mut olds: Vec<(PathBuf, PathBuf)>, binds: &[Bind]) -> Vec<(PathBuf, Pat
 }
 
 /// The folders a server chore in the agent's folder needs (see `work::in_folder`), each at its own path: the agent's
-/// folder, written to, and when `dir` is in one resident session's own copies, those (never the others'); `repo` (a
-/// channel's repository) read only, if given. The paths the server uses are its own, so nothing is moved here.
+/// folder, written to, and the copies `dir` is among (see `Layout::chore_folders`); `repo` (a channel's repository)
+/// read only, if given. The paths the server uses are its own, so nothing is moved here.
 pub(super) fn chores(layout: &Layout, dir: &Path, repo: Option<&Path>) -> Vec<Bind> {
-    let mut binds = vec![Bind::same(layout.agent(), true)];
-    let sessions_work = layout.session_copies();
-    if let Ok(inside) = dir.strip_prefix(&sessions_work)
-        && let Some(std::path::Component::Normal(own)) = inside.components().next()
-    {
-        binds.push(Bind::same(sessions_work.join(own), true));
-    }
+    let mut binds: Vec<Bind> = layout.chore_folders(dir).into_iter().map(|folder| Bind::same(folder, true)).collect();
     if let Some(repo) = repo {
         binds.push(Bind::same(repo, false));
     }
@@ -499,10 +494,11 @@ fn move_sessions(projects: &Path, from: &str, to: &str) -> std::io::Result<bool>
 /// followed through a link; the emptied folder stays, as the place it is shown over.
 fn move_home_tmp(layout: &Layout) -> std::io::Result<usize> {
     let from = layout.agent_home().join("tmp");
-    if !folder_at(&from) {
+    let to = layout.agent_tmp();
+    // (In the new layout its own files are its home's `tmp`: nothing to move.)
+    if !folder_at(&from) || from == to {
         return Ok(0);
     }
-    let to = layout.agent_tmp();
     super::real_folders(layout.root(), &to).map_err(std::io::Error::other)?;
     let mut moved = 0;
     for entry in std::fs::read_dir(&from)?.flatten() {
@@ -660,6 +656,7 @@ mod tests {
             author: None,
             asked_for: None,
             place: None,
+            own: None,
         }
     }
 

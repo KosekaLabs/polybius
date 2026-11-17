@@ -292,7 +292,7 @@ const BUILD_SLOT: &str = include_str!("work/build-slot.sh");
 fn ready_tools(layout: &Layout) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     let tools = layout.build_slot();
-    real_folders(layout.root(), &tools)?;
+    real_folders(layout.base_of(&tools), &tools)?;
     for name in ["cargo", "trunk", "npm"] {
         let path = tools.join(name);
         if std::fs::read_to_string(&path).ok().as_deref() != Some(BUILD_SLOT) {
@@ -303,7 +303,7 @@ fn ready_tools(layout: &Layout) -> Result<(), String> {
     }
     let lock = layout.build_lock();
     if let Some(locks) = lock.parent() {
-        real_folders(layout.root(), locks)?;
+        real_folders(layout.base_of(locks), locks)?;
     }
     std::fs::OpenOptions::new()
         .create(true)
@@ -422,7 +422,7 @@ pub(crate) fn real_folders(base: &FsPath, path: &FsPath) -> Result<(), String> {
 /// its inbox at, and writes the server's settings for Claude Code.
 fn ready_folders(layout: &Layout) -> Result<(), String> {
     let home = layout.agent_home();
-    for folder in [home.clone(), layout.copies(), layout.proposals(), layout.agent_tmp()] {
+    for folder in layout.agent_folders() {
         real_folders(layout.root(), &folder)?;
     }
     // (Made here, so bubblewrap never makes one through a link the agent left in its place.)
@@ -697,6 +697,8 @@ struct Copy {
     asked_for: Option<User>,
     /// The place the work in it was asked in, if known: a branch its commits go onto is kept with it (see `unmerged`).
     place: Option<crate::jobs::Place>,
+    /// The resident session whose own copy it is, by its place (none: the shared copy). See `Layout::copy_of`.
+    own: Option<crate::jobs::Place>,
 }
 
 /// How people's messages reach the agent when it has its workspace tools (see `notices`), as its instructions say.
@@ -958,7 +960,7 @@ async fn copy_git(
 /// right (a broken `.git`, a lock left by a killed run) is made anew. None if the repository has nothing on its main
 /// branch yet.
 async fn prepare(state: &AppState, me: &User, channel: Channel, writable: bool) -> Result<Option<Copy>, String> {
-    prepare_in(state, me, channel, writable, &state.layout.copies()).await
+    prepare_in(state, me, channel, writable, None).await
 }
 
 /// The shared copy of a channel as it is, read only, without making it ready (another piece of work has the shared
@@ -966,7 +968,7 @@ async fn prepare(state: &AppState, me: &User, channel: Channel, writable: bool) 
 async fn shared_as_it_is(state: &AppState, channel: Channel) -> Result<Option<Copy>, String> {
     let repo = state.git.path_of(channel.id);
     let name = view::name(&channel);
-    let path = state.layout.copy(&name);
+    let path = state.layout.copy_of(&channel, &name, None);
     if !repo.is_dir() || !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
         return Ok(None);
     }
@@ -974,23 +976,36 @@ async fn shared_as_it_is(state: &AppState, channel: Channel) -> Result<Option<Co
     let refs = state.git.refs(&repo).await.map_err(|e| e.to_string())?;
     let Some((_, base)) = refs.get(&head).cloned() else { return Ok(None) };
     let main = head.strip_prefix("refs/heads/").unwrap_or(&head).to_owned();
-    Ok(Some(Copy { channel, repo, name, path, main, base, writable: false, author: None, asked_for: None, place: None }))
+    Ok(Some(Copy {
+        channel,
+        repo,
+        name,
+        path,
+        main,
+        base,
+        writable: false,
+        author: None,
+        asked_for: None,
+        place: None,
+        own: None,
+    }))
 }
 
-/// `prepare`, with the copy in the folder `work` (a resident session's own copies, say).
+/// `prepare`, with the copy a resident session's own (`own`: its place), or the shared one.
 async fn prepare_in(
     state: &AppState,
     me: &User,
     channel: Channel,
     writable: bool,
-    work: &FsPath,
+    own: Option<crate::jobs::Place>,
 ) -> Result<Option<Copy>, String> {
     let repo = state.git.path_of(channel.id);
     if !repo.is_dir() {
         return Ok(None);
     }
     let name = view::name(&channel);
-    let path = work.join(&name);
+    let path = state.layout.copy_of(&channel, &name, own);
+    let work = path.parent().ok_or("a copy has no folder")?.to_owned();
     // What is being written is committed first, and the work starts from the main branch as it is then.
     let (main, base) = {
         let lock = state.git.push_lock(channel.id);
@@ -1012,13 +1027,14 @@ async fn prepare_in(
         author: None,
         asked_for: None,
         place: None,
+        own,
     };
     let mut sound = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
         && std::fs::symlink_metadata(path.join(".git")).is_ok_and(|m| m.is_dir());
     // What the last piece of work committed or left there, if it did not come in, is kept on a branch first (for
     // whom that work was, as its set-up noted it); if it cannot be, the copy is set aside as it is, and a new one made.
     let earlier = if sound && changed(state, &copy, &repo).await.unwrap_or(false) {
-        let asker = asked_for_earlier(state, &copy.path).await;
+        let asker = asked_for_earlier(state, &copy).await;
         copy.author = match &asker {
             Some(asker) => crate::signing::author_for(state, asker).await,
             None => None,
@@ -1033,14 +1049,10 @@ async fn prepare_in(
     {
         // (A session's own copy goes beside the sessions' folders, so closing the session never removes it.)
         let at = crate::db::now();
-        let aside = match work.strip_prefix(state.layout.session_copies()) {
-            Ok(session) => {
-                let aside = state.layout.session_copies_aside();
-                real_folders(state.layout.root(), &aside)?;
-                aside.join(format!("{}-{name}-kept-{at}", session.to_string_lossy().replace('/', "-")))
-            }
-            Err(_) => state.layout.kept_copy(&name, at),
-        };
+        let aside = state.layout.copy_aside(&copy.channel, &name, own, at);
+        if let Some(folder) = aside.parent() {
+            real_folders(state.layout.root(), folder)?;
+        }
         std::fs::rename(&path, &aside).map_err(|e| format!("could not set {} aside: {e}", path.display()))?;
         tracing::warn!(
             "What the agent left in its copy of channel {} could not be kept ({problem}): it is set aside, in {}",
@@ -1051,13 +1063,13 @@ async fn prepare_in(
     }
     (copy.author, copy.asked_for) = (None, None);
     if !sound || reset(state, &copy, &repo, &copy.base).await.is_err() {
-        real_folders(state.layout.root(), work)?;
+        real_folders(state.layout.root(), &work)?;
         // (Removed inside a container: a link in it is never followed.)
         let target = path.to_string_lossy().into_owned();
-        in_folder(state, work, None, &[&system_program("rm"), "-rf", "--", &target], &[]).await?;
+        in_folder(state, &work, None, &[&system_program("rm"), "-rf", "--", &target], &[]).await?;
         let repo_text = repo.to_string_lossy().into_owned();
         let clone = ["clone", "--quiet", "--no-hardlinks", "--single-branch", "--branch", &copy.main, &repo_text, &target];
-        copy_git(state, work, Some(&repo), &clone, &[]).await?;
+        copy_git(state, &work, Some(&repo), &clone, &[]).await?;
         // The copy knows no remote: the agent reads the repository itself, and never pushes.
         copy_git(state, &path, None, &["remote", "remove", "origin"], &[]).await?;
         reset(state, &copy, &repo, &copy.base).await?;
@@ -1092,26 +1104,83 @@ async fn sign(state: &AppState, copy: &Copy) -> Result<(), String> {
     Ok(())
 }
 
-/// Where the settings note for whom the work in a copy is (`path`): the person who asked, by id, so that what it left
-/// there and did not come in is brought in later as theirs (see `prepare_in`). Nothing is noted for no one.
-fn asked_for_key(state: &AppState, path: &FsPath) -> String {
-    let inside = path.strip_prefix(state.layout.root()).unwrap_or(path);
-    format!("agent_copy_for:{}", inside.display())
+/// The beginning of the settings that note for whom the work in each copy is.
+const ASKED_FOR: &str = "agent_copy_for:";
+
+/// Where the settings note for whom the work in a copy is: the person who asked, by id, so that what it left there and
+/// did not come in is brought in later as theirs (see `prepare_in`). Nothing is noted for no one. Named by the copy's
+/// channel, and the place of the resident session whose own copy it is (`agent_copy_for:<channel>`,
+/// `agent_copy_for:<channel>@<channel>-<thread>`), so it holds wherever the copies are kept on disk.
+fn asked_for_key(copy: &Copy) -> String {
+    match copy.own {
+        None => format!("{ASKED_FOR}{}", copy.channel.id),
+        Some(place) => format!("{ASKED_FOR}{}@{}", copy.channel.id, crate::layout::place_name(place)),
+    }
 }
 
 /// Notes for whom the work in a copy is (none: no person, a scheduled look say).
 async fn note_asked_for(state: &AppState, copy: &Copy) {
     let id = copy.asked_for.as_ref().map(|u| u.id.to_string());
-    if let Err(e) = crate::db::set_setting(&state.db, &asked_for_key(state, &copy.path), id.as_deref()).await {
+    if let Err(e) = crate::db::set_setting(&state.db, &asked_for_key(copy), id.as_deref()).await {
         tracing::warn!("Could not note for whom the agent's copy {} works: {e}", copy.path.display());
     }
 }
 
 /// For whom the last piece of work in a copy was, as noted (none: no person, or not known).
-async fn asked_for_earlier(state: &AppState, path: &FsPath) -> Option<User> {
-    let noted = crate::db::setting(&state.db, &asked_for_key(state, path)).await.ok().flatten()?;
+async fn asked_for_earlier(state: &AppState, copy: &Copy) -> Option<User> {
+    let noted = crate::db::setting(&state.db, &asked_for_key(copy)).await.ok().flatten()?;
     let id = noted.parse::<Id>().ok()?;
     crate::auth::user_by_id(&state.db, id).await.ok().flatten()
+}
+
+/// Names by their channel (see `asked_for_key`), at the start, what earlier versions noted by a copy's path in the
+/// legacy data folder: `agent_copy_for:agent/work/<copy>` and `agent_copy_for:agent-sessions-work/<channel>-<thread>/<copy>`
+/// (a copy named after its channel's repository, or its number, or the channel). What names no channel goes.
+pub async fn settle_asked_for(db: &crate::db::Db) {
+    let settled = async {
+        let conn = db.conn().await;
+        let mut found = Vec::new();
+        let mut rows = conn.query("SELECT key, value FROM settings WHERE key LIKE 'agent_copy_for:%/%'", ()).await?;
+        while let Some(row) = rows.next().await? {
+            found.push((row.get::<String>(0)?, row.get::<String>(1)?));
+        }
+        drop(rows);
+        // (A copy is named after its channel's repository; else, should it have none, after the channel itself.)
+        let mut channels = std::collections::HashMap::new();
+        let mut rows = conn.query("SELECT channel_id, name FROM repositories WHERE name IS NOT NULL", ()).await?;
+        while let Some(row) = rows.next().await? {
+            channels.insert(row.get::<String>(1)?, row.get::<Id>(0)?);
+        }
+        drop(rows);
+        let mut rows = conn.query("SELECT id, name FROM channels WHERE kind = 'channel'", ()).await?;
+        while let Some(row) = rows.next().await? {
+            channels.entry(row.get::<String>(1)?).or_insert(row.get::<Id>(0)?);
+        }
+        drop(rows);
+        for (key, value) in found {
+            let path = key.strip_prefix(ASKED_FOR).unwrap_or_default();
+            let parts: Vec<&str> = path.split('/').collect();
+            let (place, name) = match parts.as_slice() {
+                ["agent", "work", name] => (None, *name),
+                ["agent-sessions-work", place, name] => (Some(*place), *name),
+                _ => (None, ""),
+            };
+            let channel = channels.get(name).copied().or_else(|| name.parse::<Id>().ok());
+            if let Some(channel) = channel {
+                let new = match place {
+                    None => format!("{ASKED_FOR}{channel}"),
+                    Some(place) => format!("{ASKED_FOR}{channel}@{place}"),
+                };
+                conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?1, ?2)", (new.as_str(), value.as_str()))
+                    .await?;
+            }
+            conn.execute("DELETE FROM settings WHERE key = ?1", [key.as_str()]).await?;
+        }
+        Ok::<_, crate::error::ApiError>(())
+    };
+    if let Err(e) = settled.await {
+        tracing::warn!("Could not name by their channels for whom the agent's copies work: {e:?}");
+    }
 }
 
 /// Whom the agent's commits are by, for work `asker` asked (`standing`: on its own schedule, in the admin's name):
@@ -1474,39 +1543,24 @@ pub async fn leave_channel(state: &AppState, channel_id: Id, who: &str, within: 
 /// each resident session's own clone and its build cache, and the inboxes and Claude Code sessions of the channel's
 /// places (they hold its messages and files). Nothing is followed through a link the agent left there.
 pub async fn forget_copies(state: &AppState, channel: &Channel) {
-    let (layout, id, name) = (state.layout.clone(), channel.id, view::name(channel));
-    let removed = tokio::task::spawn_blocking(move || forget_copies_in(&layout, id, &name)).await;
+    let (layout, channel, name) = (state.layout.clone(), channel.clone(), view::name(channel));
+    let id = channel.id;
+    let removed = tokio::task::spawn_blocking(move || forget_copies_in(&layout, &channel, &name)).await;
     if removed.is_err() {
         tracing::error!("The agent's copies of channel {id} could not all be removed");
     }
 }
 
-/// `forget_copies`, in the workspace laid out as `layout` says, for the channel `id` whose copies are called `name`.
-fn forget_copies_in(layout: &Layout, id: Id, name: &str) {
+/// `forget_copies`, in the workspace laid out as `layout` says, for the channel whose copies are called `name`.
+fn forget_copies_in(layout: &Layout, channel: &Channel, name: &str) {
     let entries = |folder: &FsPath| -> Vec<(String, PathBuf)> {
         std::fs::read_dir(folder)
             .map(|list| list.flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())).collect())
             .unwrap_or_default()
     };
     let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
-    // A copy set aside is `<name>-kept-<time>`; a session's, `<channel>-<thread>-<name>-kept-<time>`.
-    let set_aside = |file: &str| file.rsplit_once("-kept-").is_some_and(|(copy, time)| copy == name && digits(time));
-    let of_session = |file: &str| {
-        let parts: Vec<&str> = file.splitn(3, '-').collect();
-        matches!(parts.as_slice(), [channel, thread, copy] if digits(channel) && digits(thread) && set_aside(copy))
-    };
-    let of_place = |file: &str| file.strip_prefix(&format!("{id}-")).is_some_and(digits);
-    let shared = layout.copies();
-    let mut doomed = vec![shared.join(name), layout.target(name)];
-    doomed.extend(entries(&shared).into_iter().filter(|(file, _)| set_aside(file)).map(|(_, path)| path));
-    let aside = layout.session_copies_aside();
-    for (_, path) in entries(&layout.session_copies()) {
-        if path == aside {
-            doomed.extend(entries(&path).into_iter().filter(|(file, _)| of_session(file)).map(|(_, path)| path));
-        } else {
-            doomed.push(path.join(name));
-        }
-    }
+    let of_place = |file: &str| file.strip_prefix(&format!("{}-", channel.id)).is_some_and(digits);
+    let mut doomed = layout.copies_of_channel(channel, name);
     for root in [layout.sessions(), layout.session_inboxes()] {
         doomed.extend(entries(&root).into_iter().filter(|(file, _)| of_place(file)).map(|(_, path)| path));
     }
@@ -2614,6 +2668,7 @@ pub(crate) mod tests {
             author: None,
             asked_for: None,
             place: Some(place),
+            own: None,
         };
         let identity = Identity::of(&me, &state.public_origin);
         let now = &dev_as_it_is(state, channel, repo, now).await;
@@ -2869,6 +2924,7 @@ pub(crate) mod tests {
             },
             asked_for: asked_for.cloned(),
             place: Some(place),
+            own: None,
         };
         let identity = Identity::of(&me, &state.public_origin);
         let asked_by = asked_for.map_or("Ada", |u| u.display_name.as_str());
@@ -3127,6 +3183,7 @@ pub(crate) mod tests {
             author: for_bo.clone(),
             asked_for: Some(bo.clone()),
             place: Some(place),
+            own: None,
         };
         let identity = Identity::of(&claude, &state.public_origin);
         let done = land(&state, &repo, &copy, &claude, "Bo", &identity, &dev_now, &before, Landing::Main).await.unwrap();
@@ -3218,7 +3275,8 @@ pub(crate) mod tests {
         let (state, data) = landing_workspace("noted").await;
         let (channel, repo, _, base) = channel_with(&state, "noted", &[("a.rs", "fn a() {}\n")]).await;
         let bo = crate::auth::user_by_id(&state.db, 2).await.unwrap().unwrap();
-        let path = state.layout.copy("noted");
+        let path = state.layout.copy_of(&channel, "noted", None);
+        let id = channel.id;
         let mut copy = Copy {
             channel,
             repo: repo.clone(),
@@ -3230,15 +3288,37 @@ pub(crate) mod tests {
             author: Some(Identity::of(&bo, &state.public_origin)),
             asked_for: Some(bo.clone()),
             place: None,
+            own: None,
         };
-        assert!(asked_for_earlier(&state, &path).await.is_none());
+        assert!(asked_for_earlier(&state, &copy).await.is_none());
         note_asked_for(&state, &copy).await;
-        assert_eq!(asked_for_earlier(&state, &path).await.map(|u| u.id), Some(bo.id));
-        assert_eq!(asked_for_key(&state, &path), "agent_copy_for:agent/work/noted");
+        assert_eq!(asked_for_earlier(&state, &copy).await.map(|u| u.id), Some(bo.id));
+        assert_eq!(asked_for_key(&copy), format!("agent_copy_for:{id}"));
+        copy.own = Some((id, Some(9)));
+        assert_eq!(asked_for_key(&copy), format!("agent_copy_for:{id}@{id}-9"));
+        copy.own = None;
         // A scheduled look's work is no one's: nothing is noted.
         (copy.author, copy.asked_for) = (None, None);
         note_asked_for(&state, &copy).await;
-        assert!(asked_for_earlier(&state, &path).await.is_none());
+        assert!(asked_for_earlier(&state, &copy).await.is_none());
+        // What an earlier version noted by the copy's path is named by its channel at the start.
+        for (key, value) in [
+            ("agent_copy_for:agent/work/noted", "2"),
+            ("agent_copy_for:agent-sessions-work/4-9/noted", "2"),
+            ("agent_copy_for:agent/work/gone", "2"),
+        ] {
+            crate::db::set_setting(&state.db, key, Some(value)).await.unwrap();
+        }
+        settle_asked_for(&state.db).await;
+        assert_eq!(asked_for_earlier(&state, &copy).await.map(|u| u.id), Some(bo.id));
+        let setting = |key: String| {
+            let db = state.db.clone();
+            async move { crate::db::setting(&db, &key).await.unwrap() }
+        };
+        assert_eq!(setting(format!("agent_copy_for:{id}@4-9")).await.as_deref(), Some("2"));
+        for gone in ["agent_copy_for:agent/work/noted", "agent_copy_for:agent/work/gone"] {
+            assert_eq!(setting(gone.to_owned()).await, None);
+        }
         drop((state, repo));
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -3444,6 +3524,7 @@ pub(crate) mod tests {
             author: None,
             asked_for: None,
             place: None,
+            own: None,
         };
         let shown = plain_view(&state.layout, std::slice::from_ref(&copy), &[], true);
         std::fs::write(work.join(&other).join("b.md"), "b").unwrap();
@@ -3479,6 +3560,7 @@ pub(crate) mod tests {
             author: None,
             asked_for: None,
             place: None,
+            own: None,
         };
         let agent = Agent {
             backend: Backend::ClaudeCode { bin: "claude".into(), model: None, effort: None },

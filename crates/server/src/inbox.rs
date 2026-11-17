@@ -130,9 +130,9 @@ pub fn given(inbox: Option<&Inbox>, attachment: &Attachment) -> String {
 
 /// Empties the agent's shared inbox, which earlier versions gave it in its folder (`Layout::agent_inbox`): removes it,
 /// and whatever the agent left in its place (a link is removed, never followed; nor does the removal follow one inside
-/// it).
+/// it). The new layout has none.
 pub fn empty(layout: &Layout) -> Result<(), String> {
-    let inbox = layout.agent_inbox();
+    let Some(inbox) = layout.agent_inbox() else { return Ok(()) };
     let removed = match std::fs::symlink_metadata(&inbox) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => Err(e),
