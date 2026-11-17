@@ -1201,5 +1201,15 @@
 	"{weekday} {day} {month} {year}": "{weekday} {day} {month} {year}",
 	"{when}: {time}": "{when} : {time}",
 	"{who} merged {source} into {target}": "{who} a fusionné {source} dans {target}",
-	"⌘ or Ctrl + Enter sends": "⌘ ou Ctrl + Entrée pour envoyer"
+	"⌘ or Ctrl + Enter sends": "⌘ ou Ctrl + Entrée pour envoyer",
+	"Agents' conduct": "Conduite des agents",
+	"The rules every agent gets first, before its workspace's own instructions, in every workspace here.": "Les règles que chaque agent reçoit en premier, avant les instructions propres à son espace de travail, dans chaque espace ici.",
+	"Use the default": "Par défaut",
+	"No conduct": "Aucune",
+	"Reset to the default": "Revenir au texte par défaut",
+	"Reset the agents' conduct to the default? The text written here is forgotten.": "Revenir à la conduite par défaut des agents ? Le texte écrit ici sera oublié.",
+	"The agents get no conduct text.": "Les agents ne reçoivent aucun texte de conduite.",
+	"Polybius's default conduct": "La conduite par défaut de Polybius",
+	"The agents' conduct": "La conduite des agents",
+	"It applies from each agent's next session.": "Elle s’applique à partir de la prochaine session de chaque agent."
 }
