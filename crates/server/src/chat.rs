@@ -1142,7 +1142,8 @@ pub async fn thread(
     Ok(Json(Thread { root, replies }))
 }
 
-/// `PATCH /api/messages/{id}`: its author edits a message.
+/// `PATCH /api/messages/{id}`: its author edits a message, and may add files they uploaded to it (a voice recording
+/// added to a note); none is taken away.
 pub async fn edit_message(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -1151,11 +1152,6 @@ pub async fn edit_message(
 ) -> ApiResult<Json<Message>> {
     to_completion(async move {
         let (message, channel) = accessible_message(&state.db, id, &me).await?;
-        // Its files stay with it: their marks are kept where the edit leaves them (a file whose mark goes shows after
-        // the text), and with files, the text may go.
-        let bare = message.attachments.is_empty();
-        let body = if bare || !form.body.trim().is_empty() { clean_body(&form.body)? } else { String::new() };
-        let body = kept_marks(&body, &message.attachments, bare)?;
         if message.author_id != me.id {
             return Err(ApiError::Forbidden("Only its author can edit a message.".into()));
         }
@@ -1168,26 +1164,63 @@ pub async fn edit_message(
         if message.pull.is_some() {
             return Err(ApiError::BadRequest("A pull request is edited in the repository, not here.".into()));
         }
-        // The text it had and the edit are kept (see `message_edits`), with the new text, as one change, read and
-        // written under the gate so no other edit comes between. An edit that changes nothing is none.
+        // The files added: each once, the author's own and not sent yet, and never more than a message carries.
+        let mut added = form.attachments.clone();
+        added.sort_unstable();
+        added.dedup();
+        added.retain(|a| !message.attachments.iter().any(|kept| kept.id == *a));
+        if message.attachments.len() + added.len() > 20 {
+            return Err(ApiError::BadRequest("A message carries at most 20 attachments.".into()));
+        }
+        crate::files::check_unsent(&state.db, me.id, &added).await?;
+        let mut files = message.attachments.clone();
+        files.extend(crate::files::unsent_of(&state.db, me.id, &added).await?);
+        // Its files stay with it: their marks are kept where the edit leaves them (a file whose mark goes shows after
+        // the text), and with files, the text may go.
+        let bare = files.is_empty();
+        let body = if bare || !form.body.trim().is_empty() { clean_body(&form.body)? } else { String::new() };
+        let body = kept_marks(&body, &files, bare)?;
+        // The text it had and the edit are kept (see `message_edits`), with the new text and the files added, as one
+        // change, read and written under the gate so no other edit comes between. An edit that changes nothing is none.
         let before = {
             let _gate = state.writes.lock().await;
             let gone = || ApiError::NotFound("This message does not exist.".into());
             let current = message_by_id(&state.db, id).await?.ok_or_else(gone)?;
-            if current.body == body {
+            if current.body == body && added.is_empty() {
                 return Ok(Json(current));
             }
             let at = now();
             let conn = state.db.conn().await;
             conn.execute("BEGIN", ()).await?;
             let done = async {
-                crate::message_edits::record(&conn, &current, &current.body, &body, at).await?;
+                if current.body == body {
+                    // Only files added: the text's history begins, if it had not, so it still says it was posted so.
+                    crate::message_edits::keep_first(&conn, &current).await?;
+                } else {
+                    crate::message_edits::record(&conn, &current, &current.body, &body, at).await?;
+                }
                 conn.execute("UPDATE messages SET body = ?1, edited_at = ?2 WHERE id = ?3", (body.as_str(), at, id)).await?;
-                Ok::<(), turso::Error>(())
+                for file in &added {
+                    let taken = conn
+                        .execute(
+                            "UPDATE attachments SET message_id = ?1 WHERE id = ?2 AND uploader_id = ?3 AND message_id IS NULL",
+                            (id, *file, me.id),
+                        )
+                        .await?;
+                    if taken == 0 {
+                        return Ok(false);
+                    }
+                }
+                Ok::<bool, turso::Error>(true)
             }
             .await;
             match done {
-                Ok(()) => conn.execute("COMMIT", ()).await.map(drop)?,
+                Ok(true) => conn.execute("COMMIT", ()).await.map(drop)?,
+                // (A file sent with another message meanwhile.)
+                Ok(false) => {
+                    let _ = conn.execute("ROLLBACK", ()).await;
+                    return Err(ApiError::BadRequest("An attachment was already sent, or is not yours.".into()));
+                }
                 Err(e) => {
                     let _ = conn.execute("ROLLBACK", ()).await;
                     return Err(e.into());
@@ -1198,9 +1231,11 @@ pub async fn edit_message(
         let message = message_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?;
         state.live.send(audience(&channel), Event::MessageEdited(message.clone()));
         // An edit that newly mentions the agent asks it, as a new message would; an edit of a message addressed to it
-        // that it had read is told to it (once for edits close together).
-        crate::agents::consider_edit(&state, &channel, &before, &message, &me);
-        crate::message_edits::notice::edited(&state, &channel, &message, &before, &me);
+        // that it had read is told to it (once for edits close together). Files added alone change neither.
+        if before != message.body {
+            crate::agents::consider_edit(&state, &channel, &before, &message, &me);
+            crate::message_edits::notice::edited(&state, &channel, &message, &before, &me);
+        }
         Ok(Json(message))
     })
     .await
@@ -1557,12 +1592,89 @@ mod tests {
 
         // An edit keeps the marks of its files where they are moved to, and drops others.
         let edit = |body: String| {
-            edit_message(State(state.clone()), CurrentUser(ada.clone()), Path(message.id), Json(EditMessage { body }))
+            edit_message(
+                State(state.clone()),
+                CurrentUser(ada.clone()),
+                Path(message.id),
+                Json(EditMessage { body, attachments: Vec::new() }),
+            )
         };
         let edited = edit(format!("{} first, then {} {}", mark(2), mark(1), mark(4))).await.unwrap().0;
         assert_eq!(edited.body, format!("{} first, then {}", mark(2), mark(1)));
         // With files, its text may go.
         assert_eq!(edit(String::new()).await.unwrap().0.body, "");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn an_edit_adds_files_to_ones_own_message() {
+        use polybius_protocol::marks::mark;
+        let (state, data, users) = crate::deploy::tests::people("edit-adds-files").await;
+        let (ada, bo) = (&users[0], &users[1]);
+        let channel = make_channel(&state, ada, "Design", "", None, vec![bo.id]).await.unwrap();
+        // Ada's voice recording (1) and picture (2), a picture of Bo's (3), and a file of Ada's she sends elsewhere (4).
+        state
+            .db
+            .conn()
+            .await
+            .execute_batch(
+                "INSERT INTO attachments (uploader_id, name, mime, size, kind, created_at)
+                 VALUES (1, 'voice.webm', 'audio/webm', 3, 'voice', 0), (1, 'plan.png', 'image/png', 3, 'image', 0),
+                        (2, 'bo.png', 'image/png', 3, 'image', 0), (1, 'notes.pdf', 'application/pdf', 3, 'file', 0);",
+            )
+            .await
+            .unwrap();
+        let post = |body: &str, attachments: Vec<Id>| {
+            post_as(&state, channel.id, ada, NewMessage { body: body.into(), thread_root: None, attachments, anchor: None })
+        };
+        let (note, _) = post("# Groceries", Vec::new()).await.unwrap();
+        let edit = |who: &User, body: String, attachments: Vec<Id>| {
+            edit_message(State(state.clone()), CurrentUser(who.clone()), Path(note.id), Json(EditMessage { body, attachments }))
+        };
+
+        // A voice recording added, the text unchanged: the message carries it, dated anew, its text's history kept.
+        let edited = edit(ada, "# Groceries".into(), vec![1]).await.unwrap().0;
+        assert_eq!(edited.attachments.iter().map(|a| a.id).collect::<Vec<_>>(), [1]);
+        assert_eq!(edited.body, "# Groceries");
+        assert!(edited.edited_at.is_some());
+        let history = crate::message_edits::history(&state.db, &edited).await.unwrap();
+        assert!(history.as_posted() && history.edits.is_empty(), "no edit of its text, and still as posted");
+
+        // A picture placed in a new text, with the one already there sent again (taken once).
+        let edited = edit(ada, format!("# Groceries\n\nThis {}", mark(2)), vec![1, 2, 2]).await.unwrap().0;
+        assert_eq!(edited.attachments.iter().map(|a| a.id).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(edited.body, format!("# Groceries\n\nThis {}", mark(2)));
+        let history = crate::message_edits::history(&state.db, &edited).await.unwrap();
+        assert_eq!(history.versions().unwrap().len(), 2);
+
+        // Sending the same again changes nothing.
+        let again = edit(ada, edited.body.clone(), vec![2]).await.unwrap().0;
+        assert_eq!(again.edited_at, edited.edited_at);
+
+        // Never someone else's file, one already sent elsewhere, or a file to someone else's message.
+        assert!(matches!(edit(ada, edited.body.clone(), vec![3]).await, Err(ApiError::BadRequest(_))));
+        let _ = post("Elsewhere", vec![4]).await.unwrap();
+        assert!(matches!(edit(ada, edited.body.clone(), vec![4]).await, Err(ApiError::BadRequest(_))));
+        assert!(matches!(edit(bo, edited.body.clone(), Vec::new()).await, Err(ApiError::Forbidden(_))));
+        let unchanged = message_by_id(&state.db, note.id).await.unwrap().unwrap();
+        assert_eq!(unchanged.attachments.len(), 2);
+
+        // A message of no text yet gets its first words and a file in one edit; with files, its text may go.
+        let (empty, _) = post("Draft", Vec::new()).await.unwrap();
+        state
+            .db
+            .conn()
+            .await
+            .execute_batch(
+                "INSERT INTO attachments (uploader_id, name, mime, size, kind, created_at)
+                 VALUES (1, 'later.webm', 'audio/webm', 3, 'voice', 0);",
+            )
+            .await
+            .unwrap();
+        let form = EditMessage { body: String::new(), attachments: vec![5] };
+        let cleared = edit_message(State(state.clone()), CurrentUser(ada.clone()), Path(empty.id), Json(form)).await.unwrap().0;
+        assert_eq!((cleared.body.as_str(), cleared.attachments.len()), ("", 1));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
