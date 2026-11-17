@@ -1,0 +1,411 @@
+//! The agent's commits, signed as they come in (see `signing`). Once their authorship is checked (`authorship`), the
+//! commits that bringing the agent's work in would add to the channel's repository are made again, each with the same
+//! tree, author, dates and message, its parents those made again before it:
+//!
+//! - authored by whom the work was for, when that person signs and lets the agents commit in their name: committed by
+//!   them (their name and address on commits), signed with their key;
+//! - authored by the agent: committed by the agent, signed with its key;
+//! - anything else (a person who does not sign, a commit a head approved in someone else's name): as it was, made again
+//!   only if a parent was, without a signature.
+//!
+//! Made again, they are new commits: the agent's copy still holds them as it made them. So Polybius remembers, per
+//! channel, which commit each one became (`signed_commits:<channel>` in the settings, the newest few thousand), and
+//! when the copy brings them again (work it went on with on top of them, before its copy was brought level) they are
+//! taken as what they became, not brought in twice; and the copy is brought level with what came in as soon as it can
+//! be (its branch moved to the commits as they came in, which hold the same files, while it is where the work left it).
+//!
+//! What is signed here is only ever what comes in now, once: a history already in a repository is never signed, made
+//! again or rewritten, and nothing may be added that would (no setting, right or command).
+
+use std::{collections::HashMap, path::Path as FsPath};
+
+use polybius_protocol::{Id, User};
+
+use super::{Copy, authorship::Person, copy_git};
+use crate::{AppState, repos::Identity};
+
+/// The setting remembering what the agent's commits became in a channel, as `old new` lines, newest last.
+fn map_key(channel: Id) -> String {
+    format!("signed_commits:{channel}")
+}
+
+/// How many commits a channel's map remembers (the oldest are let go: a copy is brought level well before).
+const REMEMBERED: usize = 4096;
+
+/// The most git may say of the new commits, in bytes.
+const MAX_LIST: usize = 16 << 20;
+
+/// Who signs which commits as they come in: the agent its own, and the person the work was for theirs, if they sign
+/// and let the agents commit in their name.
+pub(super) struct Signer {
+    agent: Signs,
+    person: Option<Signs>,
+}
+
+/// Someone who signs: whose commits they are (by name and address), who commits them, with which key.
+struct Signs {
+    who: Person,
+    identity: Identity,
+    key: std::path::PathBuf,
+}
+
+impl Signer {
+    /// Who signs a commit by `name` and `address` (as git gives its author), if anyone.
+    fn of_author(&self, name: &str, address: &str) -> Option<&Signs> {
+        if self.agent.who.is(name, address) {
+            return Some(&self.agent);
+        }
+        self.person.as_ref().filter(|p| p.who.is(name, address))
+    }
+}
+
+/// Who signs the commits of work `me` (the agent) did for `asked_for`, their keys made first if they have none. None
+/// if the agent's key cannot be made (the server lacks `ssh-keygen`, say): nothing is signed then, and the commits
+/// come in as they were made, as before signing was.
+pub(super) async fn signer(state: &AppState, me: &User, asked_for: Option<&User>) -> Option<Signer> {
+    let agent = match crate::signing::ensure_key(state, me).await {
+        Ok(key) => Signs { who: Person::of(me, &state.public_origin), identity: Identity::of(me, &state.public_origin), key },
+        Err(problem) => {
+            tracing::error!("The agent's commits come in unsigned: its signing key could not be made ({problem})");
+            return None;
+        }
+    };
+    let person = match asked_for.filter(|u| !u.is_agent && u.id != me.id) {
+        Some(user) => {
+            let choices = crate::signing::choices(state, user).await;
+            if choices.sign && choices.agents_commit {
+                match crate::signing::ensure_key(state, user).await {
+                    Ok(key) => Some(Signs {
+                        who: Person::of(user, &state.public_origin).also(&choices.identity),
+                        identity: choices.identity,
+                        key,
+                    }),
+                    Err(problem) => {
+                        tracing::error!(
+                            "@{}'s commits come in unsigned: their key could not be made ({problem})",
+                            user.username
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+    Some(Signer { agent, person })
+}
+
+/// What the agent's commits became in `channel`, as remembered.
+async fn remembered(state: &AppState, channel: Id) -> Vec<(String, String)> {
+    let kept = crate::db::setting(&state.db, &map_key(channel)).await.ok().flatten().unwrap_or_default();
+    kept.lines().filter_map(|line| line.split_once(' ')).map(|(old, new)| (old.to_owned(), new.to_owned())).collect()
+}
+
+/// Remembers what more of the agent's commits became in `channel`.
+async fn remember(state: &AppState, channel: Id, more: &[(String, String)]) {
+    if more.is_empty() {
+        return;
+    }
+    let mut pairs = remembered(state, channel).await;
+    pairs.retain(|(old, _)| !more.iter().any(|(o, _)| o == old));
+    pairs.extend(more.iter().cloned());
+    let skip = pairs.len().saturating_sub(REMEMBERED);
+    let text: String = pairs[skip..].iter().map(|(old, new)| format!("{old} {new}\n")).collect();
+    if let Err(e) = crate::db::set_setting(&state.db, &map_key(channel), Some(&text)).await {
+        tracing::warn!("Could not remember what the agent's commits became in channel {channel}: {e}");
+    }
+}
+
+/// The agent's commits that came into `channel` made again, signed, as it made them (its copy may still hold them so).
+pub(super) async fn brought(state: &AppState, channel: Id) -> Vec<String> {
+    remembered(state, channel).await.into_iter().map(|(old, _)| old).collect()
+}
+
+/// What the agent's commit `id` became as it came into `channel`, if it was made again (else itself).
+pub(super) async fn translate(state: &AppState, channel: Id, id: &str) -> String {
+    remembered(state, channel).await.into_iter().rev().find(|(old, _)| old == id).map_or_else(|| id.to_owned(), |(_, new)| new)
+}
+
+/// Whether the repository has the object `id`.
+async fn has(state: &AppState, repo: &FsPath, id: &str) -> bool {
+    state.git.run(repo, &["cat-file", "-e", &format!("{id}^{{commit}}")], None, 64).await.is_ok_and(|ran| ran.ok)
+}
+
+/// A commit as git keeps it: its header's fields (each with its continuation lines), and its message.
+struct Raw {
+    fields: Vec<(String, Vec<u8>)>,
+    message: Vec<u8>,
+}
+
+impl Raw {
+    /// Reads a commit object.
+    fn parse(bytes: &[u8]) -> Result<Self, String> {
+        let unreadable = || "a commit could not be read".to_owned();
+        let end = bytes.windows(2).position(|w| w == b"\n\n").ok_or_else(unreadable)?;
+        let (header, message) = (&bytes[..=end], &bytes[end + 2..]);
+        let mut fields: Vec<(String, Vec<u8>)> = Vec::new();
+        for line in header.split_inclusive(|b| *b == b'\n') {
+            if let Some(more) = line.strip_prefix(b" ") {
+                // A continuation of the field before (a signature, a merged tag).
+                let (_, value) = fields.last_mut().ok_or_else(unreadable)?;
+                value.push(b'\n');
+                value.extend_from_slice(more.strip_suffix(b"\n").unwrap_or(more));
+                continue;
+            }
+            let line = line.strip_suffix(b"\n").unwrap_or(line);
+            let space = line.iter().position(|b| *b == b' ').ok_or_else(unreadable)?;
+            let key = String::from_utf8(line[..space].to_vec()).map_err(|_| unreadable())?;
+            fields.push((key, line[space + 1..].to_vec()));
+        }
+        Ok(Raw { fields, message: message.to_vec() })
+    }
+
+    /// A field's first value, as text.
+    fn field(&self, key: &str) -> Option<String> {
+        self.fields.iter().find(|(k, _)| k == key).map(|(_, v)| String::from_utf8_lossy(v).into_owned())
+    }
+
+    /// The commit again, with `parents`, its committer `committer` if given (else as it was), and no signature (one
+    /// made for the commit as it was holds no more).
+    fn again(&self, parents: &[String], committer: Option<&str>) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut parents_written = false;
+        for (key, value) in &self.fields {
+            let value: &[u8] = match key.as_str() {
+                "gpgsig" | "gpgsig-sha256" => continue,
+                "parent" => {
+                    // All of them where the first was.
+                    if !parents_written {
+                        for parent in parents {
+                            out.extend_from_slice(format!("parent {parent}\n").as_bytes());
+                        }
+                        parents_written = true;
+                    }
+                    continue;
+                }
+                "author" if !parents_written => {
+                    // (A root commit, or one whose parents all went: none written yet.)
+                    for parent in parents {
+                        out.extend_from_slice(format!("parent {parent}\n").as_bytes());
+                    }
+                    parents_written = true;
+                    value
+                }
+                "committer" => committer.map_or(value.as_slice(), str::as_bytes),
+                _ => value,
+            };
+            out.extend_from_slice(key.as_bytes());
+            out.push(b' ');
+            // (Continuation lines start with a space again.)
+            for (i, line) in value.split(|b| *b == b'\n').enumerate() {
+                if i > 0 {
+                    out.extend_from_slice(b"\n ");
+                }
+                out.extend_from_slice(line);
+            }
+            out.push(b'\n');
+        }
+        out.push(b'\n');
+        out.extend_from_slice(&self.message);
+        out
+    }
+}
+
+/// `Name <address> when` as git writes a person in a commit: the name and address, and the rest (the time and zone).
+fn person_in(line: &str) -> Option<(&str, &str, &str)> {
+    let open = line.rfind(" <")?;
+    let close = line.rfind('>')?;
+    (close > open).then(|| (line[..open].trim(), &line[open + 2..close], line[close + 1..].trim()))
+}
+
+/// Inserts an SSH signature into a commit object as git does: a `gpgsig` field (`gpgsig-sha256` in a repository of
+/// SHA-256 ids) at the end of its header, each line after the first starting with a space.
+fn with_signature(payload: &[u8], signature: &str, sha256: bool) -> Vec<u8> {
+    let end = payload.windows(2).position(|w| w == b"\n\n").map_or(payload.len(), |at| at + 1);
+    let mut field = String::from(if sha256 { "gpgsig-sha256" } else { "gpgsig" });
+    for line in signature.lines() {
+        field.push(' ');
+        field.push_str(line);
+        field.push('\n');
+    }
+    let mut out = payload[..end].to_vec();
+    out.extend_from_slice(field.as_bytes());
+    out.extend_from_slice(&payload[end..]);
+    out
+}
+
+/// Makes the commit `id` again as the signer says (its parents now `parents`), unless nothing would change. Answers
+/// what it became.
+async fn again(state: &AppState, repo: &FsPath, signer: &Signer, id: &str, parents: &[String]) -> Result<String, String> {
+    let ran = state.git.run(repo, &["cat-file", "commit", id], None, 64 << 20).await.map_err(|e| e.to_string())?;
+    if !ran.ok || ran.truncated {
+        return Err(format!("git cat-file failed: {}", ran.stderr.trim()));
+    }
+    let raw = Raw::parse(&ran.stdout)?;
+    let was: Vec<String> =
+        raw.fields.iter().filter(|(k, _)| k == "parent").map(|(_, v)| String::from_utf8_lossy(v).into_owned()).collect();
+    let author = raw.field("author").unwrap_or_default();
+    let (name, address, _) = person_in(&author).ok_or("a commit's author could not be read")?;
+    let signs = signer.of_author(name, address);
+    if signs.is_none() && was == parents {
+        return Ok(id.to_owned());
+    }
+    let committer = match signs {
+        Some(signs) => {
+            let line = raw.field("committer").unwrap_or_default();
+            let (_, _, when) = person_in(&line).ok_or("a commit's committer could not be read")?;
+            Some(format!("{} <{}> {when}", signs.identity.name, signs.identity.address))
+        }
+        None => None,
+    };
+    let payload = raw.again(parents, committer.as_deref());
+    let object = match signs {
+        Some(signs) => with_signature(&payload, &crate::signing::sign(&signs.key, &payload).await?, id.len() == 64),
+        None => payload,
+    };
+    let made = state.git.run(repo, &["hash-object", "-t", "commit", "-w", "--stdin"], Some(object), 1024).await;
+    let made = made.map_err(|e| e.to_string())?;
+    let new = made.text().trim().to_owned();
+    if !made.ok || !crate::repos::is_object_id(&new) {
+        return Err(format!("git hash-object failed: {}", made.stderr.trim()));
+    }
+    Ok(new)
+}
+
+/// Signs the commits that bringing `tip` into the channel's repository `repo` would add (those on none of its
+/// branches or tags, but the branches holding the agent's commits for their authorship, which are not in yet), as the
+/// signer says, each made again on what its parents became. Answers what `tip` became.
+pub(super) async fn sign_new(
+    state: &AppState,
+    repo: &FsPath,
+    channel: Id,
+    signer: &Signer,
+    tip: &str,
+) -> Result<String, String> {
+    let refs = state.git.refs(repo).await.map_err(|e| e.to_string())?;
+    let held: Vec<String> =
+        super::unmerged::held(state, channel).await.into_iter().map(|u| format!("refs/heads/{}", u.branch)).collect();
+    let known: String = refs
+        .iter()
+        .filter(|(name, _)| (name.starts_with("refs/heads/") && !held.contains(name)) || name.starts_with("refs/tags/"))
+        .map(|(_, (_, commit))| format!("^{commit}\n"))
+        .collect();
+    let revs = format!("{tip}\n{known}");
+    let ran = state
+        .git
+        .run(repo, &["rev-list", "--stdin", "--topo-order", "--reverse", "--parents"], Some(revs.into_bytes()), MAX_LIST)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !ran.ok || ran.truncated {
+        return Err(format!("git rev-list failed: {}", ran.stderr.trim()));
+    }
+    let earlier: HashMap<String, String> = remembered(state, channel).await.into_iter().collect();
+    let mut became: HashMap<String, String> = HashMap::new();
+    let mut more = Vec::new();
+    for line in ran.text().lines() {
+        let mut ids = line.split_whitespace();
+        let Some(id) = ids.next() else { continue };
+        // Made again when it came in before (the copy still holds it as it was): the same again.
+        if let Some(signed) = earlier.get(id)
+            && has(state, repo, signed).await
+        {
+            became.insert(id.to_owned(), signed.clone());
+            continue;
+        }
+        let parents: Vec<String> = ids.map(|p| became.get(p).cloned().unwrap_or_else(|| p.to_owned())).collect();
+        let new = again(state, repo, signer, id, &parents).await?;
+        if new != id {
+            more.push((id.to_owned(), new.clone()));
+        }
+        became.insert(id.to_owned(), new);
+    }
+    remember(state, channel, &more).await;
+    Ok(became.get(tip).cloned().unwrap_or_else(|| tip.to_owned()))
+}
+
+/// Signs one commit Polybius made itself for the agent's work (a merge), as the signer says, its parents as they are.
+/// Answers what it became.
+pub(super) async fn sign_one(state: &AppState, repo: &FsPath, signer: &Signer, id: &str) -> Result<String, String> {
+    let ran = state.git.run(repo, &["rev-list", "--parents", "-n", "1", id], None, 4096).await.map_err(|e| e.to_string())?;
+    if !ran.ok {
+        return Err(format!("git rev-list failed: {}", ran.stderr.trim()));
+    }
+    let parents: Vec<String> = ran.text().split_whitespace().skip(1).map(str::to_owned).collect();
+    again(state, repo, signer, id, &parents).await
+}
+
+/// Brings a copy level with what its work became as it came in: its main branch moves from `was` (the commit it made)
+/// to `now` (the same files, signed), if it is still at `was`. Work it went on with meanwhile is left as it is (it
+/// comes in later, taken as what it became).
+pub(super) async fn level(state: &AppState, copy: &Copy, repo: &FsPath, was: &str, now: &str) {
+    if was == now {
+        return;
+    }
+    let [fetch, update] = level_steps(repo, &copy.main, was, now);
+    let (fetch, update): (Vec<&str>, Vec<&str>) =
+        (fetch.iter().map(String::as_str).collect(), update.iter().map(String::as_str).collect());
+    let fetched = copy_git(state, &copy.path, Some(repo), &fetch, &[]).await;
+    let moved = match fetched {
+        Ok(_) => copy_git(state, &copy.path, None, &update, &[]).await.map(|_| ()),
+        Err(problem) => Err(problem),
+    };
+    if let Err(problem) = moved {
+        tracing::debug!("The agent's copy of channel {} stays where its work went on: {problem}", copy.channel.id);
+    }
+}
+
+/// What git does in a copy to bring it level (see `level`): it takes the commit `now` from the repository (on one of
+/// its branches, or reached from one), then moves its main branch from `was` to it, only if it is still at `was`. The
+/// files are the same, so what is checked out and staged stays as it is.
+pub(super) fn level_steps(repo: &FsPath, main: &str, was: &str, now: &str) -> [Vec<String>; 2] {
+    let owned = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+    [
+        owned(&["fetch", "--quiet", "--no-tags", &repo.to_string_lossy(), now]),
+        owned(&["update-ref", &format!("refs/heads/{main}"), now, was]),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_commit_is_made_again_as_it_was_but_for_what_changes() {
+        let sig = "-----BEGIN PGP SIGNATURE-----\n\nabc\n-----END PGP SIGNATURE-----";
+        let continued = sig.replace('\n', "\n ");
+        let bytes = format!(
+            "tree {t}\nparent {p}\nparent {q}\nauthor Ada <ada@example.com> 1700000000 +0100\ncommitter Claude \
+             <claude@example.com> 1700000001 +0000\nencoding ISO-8859-1\ngpgsig {continued}\n\nfeat: one\n\nAsked-by: Ada\n",
+            t = "1".repeat(40),
+            p = "2".repeat(40),
+            q = "3".repeat(40),
+        );
+        let raw = Raw::parse(bytes.as_bytes()).unwrap();
+        assert_eq!(raw.field("gpgsig").unwrap(), sig);
+        assert_eq!(raw.message, b"feat: one\n\nAsked-by: Ada\n");
+        // Unchanged but for its signature, which goes.
+        let parents = ["2".repeat(40), "3".repeat(40)];
+        let same = String::from_utf8(raw.again(&parents, None)).unwrap();
+        assert_eq!(same, bytes.replace(&format!("gpgsig {continued}\n"), ""));
+        // Other parents, another committer.
+        let other = String::from_utf8(raw.again(&["4".repeat(40)], Some("Ada <ada@example.com> 1700000001 +0000"))).unwrap();
+        assert!(other.contains(&format!("tree {}\nparent {}\nauthor Ada", "1".repeat(40), "4".repeat(40))), "{other}");
+        assert!(other.contains("\ncommitter Ada <ada@example.com> 1700000001 +0000\nencoding ISO-8859-1\n\nfeat: one"));
+        // A root commit gets its parents before its author.
+        let root =
+            Raw::parse(format!("tree {}\nauthor A <a@x> 1 +0000\ncommitter A <a@x> 1 +0000\n\nm", "1".repeat(40)).as_bytes())
+                .unwrap();
+        let rooted = String::from_utf8(root.again(&["5".repeat(40)], None)).unwrap();
+        assert!(rooted.starts_with(&format!("tree {}\nparent {}\nauthor A", "1".repeat(40), "5".repeat(40))), "{rooted}");
+        // A signature goes at the end of the header, its lines continued.
+        let signed = String::from_utf8(with_signature(b"tree x\nauthor a\n\nmsg\n", "L1\nL2\n", false)).unwrap();
+        assert_eq!(signed, "tree x\nauthor a\ngpgsig L1\n L2\n\nmsg\n");
+        assert_eq!(
+            person_in("Ada L. <ada@example.com> 1700000000 +0100"),
+            Some(("Ada L.", "ada@example.com", "1700000000 +0100"))
+        );
+        assert_eq!(person_in("nobody"), None);
+    }
+}

@@ -175,8 +175,10 @@ pub async fn profile(
         .map(|c| c.id)
         .collect();
     let now = crate::db::now();
-    let commits =
-        contributions::commits(&state, &Whom::of(&party, &state.public_origin), &hosted, now - COMMITS_DAYS * DAY).await;
+    // (Known by the address they chose for their commits too.)
+    let chosen_address = crate::signing::choices(&state, &party).await.identity.address;
+    let whom = Whom::of(&party, &state.public_origin).with_address(&chosen_address);
+    let commits = contributions::commits(&state, &whom, &hosted, now - COMMITS_DAYS * DAY).await;
     let projects = projects
         .into_iter()
         .map(|c| ChannelName {

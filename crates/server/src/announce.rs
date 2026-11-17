@@ -40,13 +40,21 @@ pub async fn said_in_channel(state: &AppState, user: &User, channel_id: Id, name
         let short = full.strip_prefix("refs/heads/").or_else(|| full.strip_prefix("refs/tags/")).unwrap_or(full);
         let was = before.get(full).map(|(_, commit)| commit.clone());
         let now = after.get(full).map(|(_, commit)| commit.clone());
-        let (commits, total) = match &now {
+        let (mut commits, total) = match &now {
             Some(tip) if !tag => {
                 let (listed, total) = state.git.new_commits(path, tip, &known).await;
                 (authors.name(listed), total)
             }
             _ => (Vec::new(), 0),
         };
+        // What an agent brings in it made, for whom it names: committed by them when Polybius signed it for them (see
+        // `signing`), it is said as made with the agent all the same.
+        if user.is_agent {
+            for commit in commits.iter_mut().filter(|c| c.committer.is_none() && c.author_id != Some(user.id)) {
+                commit.committer = Some(user.display_name.clone());
+                commit.committer_id = Some(user.id);
+            }
+        }
         let forced = match (&was, &now) {
             (Some(was), Some(now)) if !tag => !state.git.is_ancestor(path, was, now).await,
             _ => false,

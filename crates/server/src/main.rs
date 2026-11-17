@@ -51,6 +51,7 @@ mod resident;
 mod screentime;
 mod server_read;
 mod session_limit;
+mod signing;
 mod space;
 mod subagents;
 mod terminal;
@@ -225,6 +226,8 @@ fn api() -> Router<AppState> {
         .route("/me", patch(profile::edit))
         .route("/me/password", post(profile::change_password))
         .route("/me/github", put(profile::link_github).delete(profile::unlink_github))
+        .route("/me/commits", get(signing::get).patch(signing::edit))
+        .route("/me/commits/key", post(signing::rotate))
         .route("/me/devices/{id}", patch(devices::edit).delete(devices::forget))
         .route(
             "/me/avatar",

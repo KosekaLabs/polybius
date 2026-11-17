@@ -765,13 +765,117 @@ pub struct SignIn {
     pub password: String,
 }
 
-/// What `POST /api/users` takes to create an account with an invite.
+/// What `POST /api/users` takes to create an account with an invite: the account, and how the commits made for the
+/// person are made (see `CommitSettings`), with the language of their interface if they chose one. A client from
+/// before these were asked sends only the first four: the rest take their defaults then.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SignUp {
     pub invite: String,
     pub username: String,
     pub display_name: String,
     pub password: String,
+    /// The name on the commits made for the person (empty: the name shown, as `CommitSettings::suggested_name`).
+    #[serde(default)]
+    pub commit_name: String,
+    /// The address on them (empty: the one Polybius gives them, as `CommitSettings::suggested_email`).
+    #[serde(default)]
+    pub commit_email: String,
+    /// Whether Polybius signs them (on unless said).
+    #[serde(default = "on")]
+    pub sign_commits: bool,
+    /// Whether the agents commit in the person's name for them (on unless said).
+    #[serde(default = "on")]
+    pub agents_commit: bool,
+    /// The language of their interface (`EditProfile::language`; empty: the browser's).
+    #[serde(default)]
+    pub language: String,
+}
+
+/// A switch that is on unless said otherwise.
+fn on() -> bool {
+    true
+}
+
+/// How the commits made for a person are made (`GET /api/me/commits`): by whom, signed or not, and whether the agents
+/// commit in their name. Polybius signs, with a key of the person's own that it keeps, only the commits it brings in
+/// from an agent's work from now on; it never signs or rewrites a history again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitSettings {
+    /// The name on the commits made for them.
+    pub name: String,
+    /// The address on them (GitHub verifies a signature only when this address is the GitHub account's).
+    pub email: String,
+    /// What the name is when they give none: the name they show.
+    pub suggested_name: String,
+    /// What the address is when they give none: GitHub's own address for their account if they linked one, else their
+    /// username at the server's host.
+    pub suggested_email: String,
+    /// Whether Polybius signs the commits the agents make for them, with their key, as committed by them.
+    pub sign: bool,
+    /// Whether the agents commit in their name for them; off, the agents commit in their own names for them, signed
+    /// with the agent's key, and say who asked (`Asked-by`).
+    pub agents_commit: bool,
+    /// Their public signing key (`ssh-ed25519 …`), to add to GitHub as a signing key; none until signing is on.
+    pub public_key: Option<String>,
+    /// The keys they signed with before, newest first.
+    #[serde(default)]
+    pub retired_keys: Vec<RetiredKey>,
+    /// Why their key could not be made, if it could not (the server lacks `ssh-keygen`, say): nothing is signed then.
+    #[serde(default)]
+    pub key_problem: Option<String>,
+}
+
+/// A signing key no longer used: its public half, and when another replaced it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetiredKey {
+    pub key: String,
+    pub retired_at: Timestamp,
+}
+
+/// What `PATCH /api/me/commits` takes, each changed only if given (an empty name or address: back to the suggested
+/// one).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EditCommits {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub sign: Option<bool>,
+    #[serde(default)]
+    pub agents_commit: Option<bool>,
+}
+
+/// A name on commits as it is kept (trimmed), or what is wrong with it: 1 to 64 characters, at least one a letter or a
+/// digit, no control characters and no `<` or `>` (git refuses them); empty for the suggested one.
+pub fn clean_commit_name(raw: &str) -> Result<String, &'static str> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Ok(String::new());
+    }
+    if name.chars().count() > 64 {
+        return Err("A name on commits is 64 characters at most.");
+    }
+    if name.chars().any(|c| c.is_control() || c == '<' || c == '>') || !name.chars().any(char::is_alphanumeric) {
+        return Err("A name on commits holds a letter or a digit, and no control characters, < or >.");
+    }
+    Ok(name.to_owned())
+}
+
+/// An address on commits as it is kept (trimmed), or what is wrong with it: something@somewhere, 254 characters at
+/// most, without spaces, control characters, quotes, commas, `<` or `>`; empty for the suggested one.
+pub fn clean_commit_email(raw: &str) -> Result<String, &'static str> {
+    let address = raw.trim();
+    if address.is_empty() {
+        return Ok(String::new());
+    }
+    let well_formed = address.len() <= 254
+        && !address.chars().any(|c| c.is_control() || c.is_whitespace() || "<>\",".contains(c))
+        && address.split_once('@').is_some_and(|(local, host)| !local.is_empty() && !host.is_empty() && !host.contains('@'));
+    if !well_formed {
+        return Err("An address on commits looks like name@example.com.");
+    }
+    Ok(address.to_owned())
 }
 
 /// An invite to the workspace: whoever holds the token can create one account until it expires.

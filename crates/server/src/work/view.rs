@@ -865,6 +865,26 @@ mod tests {
     }
 
     #[test]
+    fn polybius_s_own_keys_are_never_in_a_container() {
+        let outside = |layout: &Layout, binds: &[Bind]| {
+            let keys = layout.keys();
+            for bind in binds {
+                assert!(!bind.host.starts_with(&keys) && !keys.starts_with(&bind.host), "{}", bind.host.display());
+            }
+        };
+        for (resident, old_paths) in [(false, true), (true, true), (false, false)] {
+            let (layout, view) = sample(resident, old_paths);
+            outside(&layout, view.binds());
+            assert_eq!(view.shown(&layout.signing_keys().join("3")), None);
+            assert_eq!(view.shown(&layout.push_key()), None);
+        }
+        let layout = Layout::legacy("/srv/space");
+        outside(&layout, &chores(&layout, &layout.copy("engine"), Some(&layout.repository(7, "engine"))));
+        outside(&layout, &chores(&layout, &layout.session_copies_of((4, Some(9))).join("engine"), None));
+        outside(&layout, &signing_in(&layout, "claude").0);
+    }
+
+    #[test]
     fn the_home_and_the_reserved_paths() {
         let root = Path::new("/home/amon/space");
         let server = Some(Path::new("/home/amon"));
