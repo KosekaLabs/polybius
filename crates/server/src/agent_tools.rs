@@ -4,8 +4,8 @@
 //! tell someone what needs them. It also sees what the others are writing (`drafts`), updates Polybius (`update`), and
 //! asks to read one of the server's terminals (`terminal`). It looks up for itself whatever Polybius tells it on its
 //! own (see `lookups`): who read a message (`seen`), who downloaded a file it sent (`downloads`), who is here
-//! (`presence`), where its session stands (`session`), its branches not merged yet (`unmerged`), and what Polybius told
-//! it lately (`notices`). Everyone in the workspace, person or agent, is a party, and each has a role: a head, a member
+//! (`presence`), where its session stands (`session`), its branches not merged yet (`unmerged`), what Polybius told
+//! it lately (`notices`), and what changed in an edited message (`edits`, see `history`). Everyone in the workspace, person or agent, is a party, and each has a role: a head, a member
 //! or an agent (and in a channel, a lead).
 //!
 //! They reach Claude Code as an MCP server, which is this very program (`polybius mcp-workspace SOCKET`, bound read
@@ -48,6 +48,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use crate::{AppState, db::now, jobs::Place};
 
 mod drafting;
+mod history;
 mod lookups;
 mod terminal_read;
 
@@ -304,8 +305,8 @@ pub fn told(asker: &User, here: Option<&str>) -> String {
          Whatever Polybius tells you on its own, you can also look up: `seen` says who has read up to a message, \
          `downloads` who viewed or downloaded a file you sent, `presence` whether a party is online, idle or offline, \
          `session` how long your session has left and how many subagents run, `unmerged` your work not on a main branch \
-         yet, `drafts` (without `from`) who is writing where now, and `notices` what Polybius told you lately (a notice \
-         you missed, say).{terminal}"
+         yet, `drafts` (without `from`) who is writing where now, `notices` what Polybius told you lately (a notice \
+         you missed, say), and `edits` what changed in an edited message, and when.{terminal}"
     )
 }
 
@@ -384,6 +385,7 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "session" => lookups::session(state, caller).await,
         "unmerged" => lookups::unmerged(state, caller).await,
         "notices" => lookups::notices(state, caller, arguments).await,
+        "edits" => history::edits(state, caller, arguments).await,
         "terminal" => terminal_read::terminal(state, caller, calls, arguments, &crate::terminal::shared()).await,
         tool if crate::server_read::TOOLS.contains(&tool) => crate::server_read::call(state, caller, tool, arguments).await,
         _ => Err(format!("There is no tool called {tool}.")),
@@ -724,7 +726,8 @@ async fn readable(state: &AppState, caller: &Caller, from: &str) -> Result<(Opti
 /// were edited since), or a page of it (`before` pages back). Neither asked for, it gives what is new if anything is,
 /// else the latest page. The agent has read the place then: its mark moves up to the newest message it was given (an
 /// older page moves nothing back). The files of what it is given go into the inbox of its piece of work, where it opens
-/// them.
+/// them. A message it had read and was edited since comes as how many times it was edited, pointing at `edits`, not
+/// its text again, unless asked for `whole`.
 async fn read(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Value, String> {
     let from = arguments["from"].as_str().unwrap_or_default();
     let thread = id_in(arguments, "thread")?;
@@ -738,10 +741,17 @@ async fn read(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Va
     if asked == Some(true) && before.is_some() {
         return Err("`new` gives what is new there, `before` pages back: ask for one or the other.".into());
     }
+    let whole = match &arguments["whole"] {
+        Value::Null => false,
+        Value::Bool(whole) => *whole,
+        _ => return Err("`whole` is true or false.".into()),
+    };
     let (channel, said) = readable(state, caller, from).await?;
     let Some(channel) = channel else { return Ok(json!({ "from": said, "messages": [], "older": false })) };
     let thread_root = thread_in(state, &channel, thread).await?;
     let agent = caller.agent.id;
+    // (When it last read there, before this read: what it had read and was edited since is counted from then.)
+    let read_at = crate::reads::last_read(&state.db, agent, channel.id, thread_root).await.map_err(failed)?.map(|(_, at)| at);
     let news = match (asked, before) {
         (Some(true), _) | (None, None) => Some(crate::notices::news(state, agent, (channel.id, thread_root), limit).await?),
         _ => None,
@@ -773,6 +783,17 @@ async fn read(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Va
             (messages, HashSet::new(), 0)
         }
     };
+    // What it had read and was edited since comes as how many times, not its text again (unless asked for whole): a
+    // message edited only before Polybius kept edits comes whole.
+    let mut withheld = std::collections::HashMap::new();
+    if let (false, Some(read_at)) = (whole, read_at) {
+        for id in &edited {
+            let count = crate::message_edits::count_since(&state.db, *id, read_at).await.map_err(failed)?;
+            if count > 0 {
+                withheld.insert(*id, count);
+            }
+        }
+    }
     let first = messages.first().map_or(Id::MAX, |m| m.id);
     let older = !crate::chat::messages_before(&state.db, channel.id, thread_root, first, 1).await.map_err(failed)?.is_empty();
     let inbox = given(state, caller, &messages).await;
@@ -784,7 +805,10 @@ async fn read(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Va
             if edited.contains(&m.id) {
                 shown["edited_since_you_read"] = Value::Bool(true);
             }
-            shown
+            match withheld.get(&m.id) {
+                Some(count) => edited_since(&shown, m.id, *count),
+                None => shown,
+            }
         })
         .collect();
     let mut answer = json!({ "from": said, "thread": thread_root, "new": new, "messages": shown, "older": older });
@@ -798,6 +822,27 @@ async fn read(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Va
         ));
     }
     Ok(answer)
+}
+
+/// A message the agent had read and was edited `count` times since, as `read` shows it (`shown`: as it shows a message):
+/// who wrote it and when, how many times it was edited, and how to see what changed, without its text again.
+fn edited_since(shown: &Value, id: Id, count: i64) -> Value {
+    let times = if count == 1 { "once".to_owned() } else { format!("{count} times") };
+    let mut short = json!({
+        "id": id,
+        "edited_since_you_read": true,
+        "edits_since_you_read": count,
+        "note": format!(
+            "Edited {times} since you read it: `edits` shows what changed ({{\"message\": {id}}}); `read` with `whole` \
+             true gives its whole text."
+        ),
+    });
+    for key in ["author", "username", "role", "time", "replies", "edits", "kind"] {
+        if let Some(value) = shown.get(key) {
+            short[key] = value.clone();
+        }
+    }
+    short
 }
 
 /// The files of the messages the agent reads, given to it in the inbox of its place (see `inbox`): none outside a
@@ -857,6 +902,9 @@ fn message(m: &Message, users: &[User], inbox: Option<&crate::inbox::Inbox>) -> 
     }
     if m.edited_at.is_some() {
         shown["edited"] = Value::Bool(true);
+    }
+    if m.edits > 0 {
+        shown["edits"] = json!(m.edits);
     }
     // A commit notice is posted as from its commits' author, in words Polybius wrote: not what they said. A notice of
     // Polybius's own (about its agent: its work stopped, failed or cut short, where its changes went) is Polybius's.
@@ -926,7 +974,9 @@ fn workspace_listing() -> Value {
                 own messages included, and what you had read and was edited since): what a notice tells you of, with \
                 the arguments it gives. Without `new` or `before`, what is new if anything is, else the latest messages. \
                 Each message comes with its author, their role and the time, its files where you find them \
-                (`[attached: name, at path]`) and its voice messages' transcripts.",
+                (`[attached: name, at path]`) and its voice messages' transcripts. A message you had read and was \
+                edited since comes as how many times it was edited, not its text again: `edits` shows what changed \
+                (or ask with `whole` true for its text).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -937,6 +987,8 @@ fn workspace_listing() -> Value {
                     "limit": { "type": "integer", "description": "How many messages, 50 if not given, at most 200 (with \
                         `new`, the newest of what is new)." },
                     "before": { "type": "integer", "description": "Only messages older than this message id, to page back." },
+                    "whole": { "type": "boolean", "description": "true: the whole text of messages you had read and \
+                        were edited since, too, not only how many times they were edited." },
                 },
                 "required": ["from"],
             },
@@ -1124,6 +1176,22 @@ fn workspace_listing() -> Value {
                 },
             },
         },
+        {
+            "name": "edits",
+            "description": "A message's edit history, as Polybius keeps it: each edit with its time (and how long after \
+                the message was posted) and what it changed, as a short word diff ([-taken out-]{+put in+}, with a \
+                little unchanged text around it); its whole text now only if you ask. What a notice of an edit points \
+                at: read what changed here rather than the whole message again. Only a message the person you work for \
+                can see too.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "message": { "type": "integer", "description": "The message's id." },
+                    "text": { "type": "boolean", "description": "true: its whole text now, too." },
+                },
+                "required": ["message"],
+            },
+        },
     ] })
 }
 
@@ -1281,14 +1349,16 @@ pub(crate) mod tests {
                 "presence",
                 "session",
                 "unmerged",
-                "notices"
+                "notices",
+                "edits"
             ]
         );
+        assert_eq!(listed["tools"][16]["inputSchema"]["required"], json!(["message"]));
         // The tools that read the server, only when offered.
         let with = listing(true);
         let names: Vec<&str> = with["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names[16..], ["server_list", "server_read", "server_run"]);
-        assert_eq!(with["tools"][18]["inputSchema"]["required"], json!(["command"]));
+        assert_eq!(names[17..], ["server_list", "server_read", "server_run"]);
+        assert_eq!(with["tools"][19]["inputSchema"]["required"], json!(["command"]));
         assert_eq!(server(true).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server"]));
         assert_eq!(server(false).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER]));
         assert_eq!(listed["tools"][5]["inputSchema"]["required"], json!(["to", "path"]));

@@ -35,10 +35,15 @@ const UNREAD_SINCE: &str = "unread_since";
 /// if that is further than it was, and the conversation's members are told. Only a member of the conversation reads
 /// it. Nothing fails for the caller: a mark that cannot be kept is only logged.
 pub async fn mark(state: &AppState, user_id: Id, channel: &Channel, thread_root: Option<Id>, message_id: Id) {
+    mark_at(state, user_id, channel, thread_root, message_id, now()).await;
+}
+
+/// `mark`, saying the party read the place at the time `at`.
+async fn mark_at(state: &AppState, user_id: Id, channel: &Channel, thread_root: Option<Id>, message_id: Id, at: i64) {
     if !channel.members.contains(&user_id) {
         return;
     }
-    match advance(&state.db, user_id, channel.id, thread_root, message_id, now()).await {
+    match advance(&state.db, user_id, channel.id, thread_root, message_id, at).await {
         Ok(Some(mark)) => state.live.send(audience(channel), Event::Read(mark)),
         Ok(None) => {}
         Err(e) => tracing::warn!("Could not keep how far party {user_id} read in channel {}: {e}", channel.id),
@@ -47,18 +52,22 @@ pub async fn mark(state: &AppState, user_id: Id, channel: &Channel, thread_root:
 
 /// `user` wrote the message `message_id` in a place: a person has read the place up to it. An agent only if it had
 /// read everything before it there: its mark moves only as it reads (with its `read` tool), so a message that came
-/// while it was writing stays new to it (see `notices`).
+/// while it was writing stays new to it (see `notices`). And its mark moves past what it wrote, but when it last read
+/// there stays as it was: a message edited since then is still one it has not read as it is now.
 pub async fn wrote(state: &AppState, user: &User, channel: &Channel, thread_root: Option<Id>, message_id: Id) {
     if user.is_agent {
         let before = crate::chat::messages_before(&state.db, channel.id, thread_root, message_id, 1).await;
         let read = last_read(&state.db, user.id, channel.id, thread_root).await;
-        let caught_up = match (before, read) {
+        let caught_up = match (before, &read) {
             (Ok(before), Ok(read)) => before.last().is_none_or(|m| read.is_some_and(|(at, _)| at >= m.id)),
             _ => false,
         };
         if !caught_up {
             return;
         }
+        let read_at = read.ok().flatten().map_or_else(now, |(_, at)| at);
+        mark_at(state, user.id, channel, thread_root, message_id, read_at).await;
+        return;
     }
     mark(state, user.id, channel, thread_root, message_id).await;
 }

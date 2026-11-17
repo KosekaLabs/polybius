@@ -60,7 +60,7 @@ pub(super) async fn place_for(state: &AppState, caller: &Caller, channel: &Chann
 }
 
 /// A message and its conversation, if the agent may look into it for whom it works.
-async fn message_for(state: &AppState, caller: &Caller, id: Id) -> Result<(Message, Channel, String), String> {
+pub(super) async fn message_for(state: &AppState, caller: &Caller, id: Id) -> Result<(Message, Channel, String), String> {
     let missing = || format!("There is no message {id}.");
     let message = crate::chat::message_by_id(&state.db, id).await.map_err(failed)?.ok_or_else(missing)?;
     let channel = crate::chat::channel_by_id(&state.db, message.channel_id).await.map_err(failed)?.ok_or_else(missing)?;

@@ -444,7 +444,7 @@ pub fn mentions(body: &str, username: &str) -> bool {
 
 /// Whether an edit from `before` to `after` newly asks for the agent: only in a channel, when the mention of
 /// `@username` is new. A direct conversation is left out: every message there already asks it.
-fn newly_addressed(before: &str, after: &str, channel: &Channel, username: &str) -> bool {
+pub(crate) fn newly_addressed(before: &str, after: &str, channel: &Channel, username: &str) -> bool {
     channel.kind == ChannelKind::Channel && !mentions(before, username) && mentions(after, username)
 }
 
@@ -494,7 +494,8 @@ pub fn consider(state: &AppState, channel: &Channel, message: &Message, author: 
 
 /// Called after every edit by a person: an edit that newly mentions the agent in a channel asks it, as a new message
 /// mentioning it would. In a direct conversation every message already asks it, and an edit there reaches the session
-/// working on it (see `edited_since`); an edit of a message that already mentioned it asks nothing more.
+/// working on it (see `edited_since`); an edit of a message that already mentioned it asks nothing more. An edit that
+/// asks nothing is told to it, if the message was addressed to it and it had read it (see `message_edits::notice`).
 pub fn consider_edit(state: &AppState, channel: &Channel, before: &str, message: &Message, author: &User) {
     let before = before.to_owned();
     ask_if(state, channel, message, author, move |config, _, channel, message| {
@@ -535,7 +536,7 @@ where
 }
 
 /// Where the agent answers a message: in a channel, the message's thread; in a direct conversation, where it is.
-fn place_of(channel: &Channel, message: &Message) -> crate::jobs::Place {
+pub(crate) fn place_of(channel: &Channel, message: &Message) -> crate::jobs::Place {
     let thread_root = match channel.kind {
         ChannelKind::Channel => Some(message.thread_root.unwrap_or(message.id)),
         ChannelKind::Direct => message.thread_root,
@@ -1094,6 +1095,7 @@ mod tests {
             body: format!("Look at this {} and tell me.", mark(1)),
             created_at: 0,
             edited_at: None,
+            edits: 0,
             reply_count: 0,
             attachments: vec![
                 file(1, "plan.png", AttachmentKind::Image),
@@ -1223,6 +1225,7 @@ mod tests {
             body: "Hello".into(),
             created_at: 1_000,
             edited_at,
+            edits: 0,
             reply_count: 0,
             attachments: Vec::new(),
             push: None,
