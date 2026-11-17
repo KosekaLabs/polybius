@@ -492,7 +492,7 @@ fn message_view(
         editing.set(Some(id));
     };
     let save = move |body: String| {
-        let form = EditMessage { body };
+        let form = EditMessage { body, attachments: Vec::new() };
         editing.set(None);
         spawn_local(async move {
             if let Err(e) = api::patch::<Message>(&format!("/api/messages/{id}"), &form).await {
