@@ -22,7 +22,10 @@ use std::{
     time::Duration,
 };
 
-use polybius_protocol::{Channel, Event, Id, LineAnchor, Message, User};
+use polybius_protocol::{
+    Channel, Event, Id, LineAnchor, Message, User,
+    words::{Words, words},
+};
 use tokio::sync::{mpsc, watch};
 
 use super::{
@@ -1134,8 +1137,8 @@ impl Task {
         let sent_here = self.rested() && !is_error;
         let (answer, notice) = if is_error {
             let said = if text.is_empty() { "unknown".to_owned() } else { text };
-            let problem = format!("Claude Code answered with an error: {said}");
-            (String::new(), Some(crate::ended::failed(&self.me.display_name, &problem, !changes.is_empty())))
+            let problem = words("Claude Code answered with an error: {said}").with("said", said);
+            (String::new(), Some(crate::ended::failed_for(&self.me.display_name, problem, !changes.is_empty())))
         } else if self.speaks {
             if !stopped {
                 crate::speaking::turn_ended(self.at, &text);
@@ -1179,10 +1182,10 @@ impl Task {
             (None, true) => Some(match why {
                 Some(Why::Limit) => {
                     let limit = crate::session_limit::limit(&self.state, self.me.id).await;
-                    let limit = limit.map_or_else(|| "set".to_owned(), crate::ended::as_adjective);
-                    crate::ended::limit_reached(name, &limit, &crate::ended::as_adjective(resident::LIMITS.overtime))
+                    let limit = limit.map(crate::ended::as_adjective);
+                    crate::ended::limit_reached(name, limit, crate::ended::as_adjective(resident::LIMITS.overtime))
                 }
-                Some(Why::Silent) => crate::ended::stuck(name, &crate::session_limit::in_words(Some(resident::LIMITS.silent))),
+                Some(Why::Silent) => crate::ended::stuck(name, crate::session_limit::duration_words(resident::LIMITS.silent)),
                 _ => crate::ended::session_ended(name),
             }),
             (None, false) => None,
@@ -1266,7 +1269,7 @@ impl Task {
     /// commits. What came onto the main branch is where the next changes start from. What went onto a branch of its
     /// own never reaches the main branch through a later turn: the copy goes back to the main branch, and its next
     /// changes are told from where they started.
-    async fn bring_in(&mut self, landing: Landing, leftovers: bool) -> Vec<String> {
+    async fn bring_in(&mut self, landing: Landing, leftovers: bool) -> Vec<Words> {
         let mut changes = Vec::new();
         for copy in self.copies.iter_mut().filter(|c| c.writable) {
             // A copy whose commits went onto a branch of their own goes back to the main branch only when nothing is at
@@ -1303,10 +1306,7 @@ impl Task {
                 Err(problem) => {
                     tracing::error!("The agent's work in channel {} could not come in: {problem}", copy.channel.id);
                     self.kept = true;
-                    changes.push(format!(
-                        "{}'s changes to #{} could not come in yet ({problem}); they are kept for next time.",
-                        self.me.display_name, copy.channel.name
-                    ));
+                    changes.push(super::not_in_yet(&self.me, &copy.channel, &problem));
                 }
             }
         }

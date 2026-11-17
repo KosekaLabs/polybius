@@ -6,6 +6,7 @@ pub mod access;
 pub mod marks;
 pub mod memory;
 pub mod monitor;
+pub mod words;
 
 pub use access::{Powers, Role};
 
@@ -1116,6 +1117,11 @@ pub struct Message {
     /// short, where its changes went): Polybius's words, never the agent's, and shown as Polybius's.
     #[serde(default)]
     pub by_polybius: bool,
+    /// What a notice says, kept so that each reader sees it in their language (its `body` says it in English, for the
+    /// agents and for clients that do not know it): Polybius's own notices about the agent, and an update's. None for
+    /// what people and agents write, and for notices from before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<words::Notice>,
 }
 
 impl Message {
@@ -2337,6 +2343,9 @@ pub struct RunningVersion {
 pub struct UpdateNotice {
     pub text: String,
     pub at: Timestamp,
+    /// What it says, for the reader's language (`text` is it in English); none from before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<words::Words>,
 }
 
 /// What `GET /api/updates` answers (the admins, and those an admin lets update): the git source Polybius follows and
@@ -2568,8 +2577,24 @@ pub struct RunCommand {
     pub command: String,
 }
 
-/// The body of every error answer: a sentence to show the person.
+/// The body of every error answer: a sentence to show the person, in English, what kind of refusal it is, and, when
+/// the sentence holds values, its words (its English with places, and those values) for the client to say it in the
+/// person's language. A sentence without values is its own key: the client finds its translation by `error` itself.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Problem {
     pub error: String,
+    /// For programs: `unauthorized`, `forbidden`, `not_found`, `bad_request`, `conflict` or `internal`, as the status
+    /// says; with `words.key` (else `error`), which names the refusal itself while its English stays the same.
+    #[serde(default)]
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<words::Words>,
+}
+
+impl Problem {
+    /// A refusal of `code`'s kind, said by `words`.
+    pub fn new(code: &str, words: words::Words) -> Self {
+        let error = words.english();
+        Problem { error, code: code.to_owned(), words: (!words.is_plain()).then_some(words) }
+    }
 }

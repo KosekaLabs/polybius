@@ -19,6 +19,7 @@ use axum::{
 use polybius_protocol::{
     AdminGrant, Channel, ChannelKind, Event, HeadGrant, Id, MonitorHolder, Powers, Role, User,
     access::{self, Act, Standing},
+    words::{Notice, words},
 };
 
 use crate::{
@@ -323,10 +324,11 @@ pub async fn edit_admin(
             .ok_or_else(|| ApiError::NotFound("This person is not in the workspace.".into()))?;
         let admins = set_admin(&state, &user, form.admin, Some(access.me.id)).await?;
         let said = if form.admin {
-            format!("{} made {} an admin of this server.", access.me.display_name, user.display_name)
+            words("{who} made {whom} an admin of this server.")
         } else {
-            format!("{} took admin of this server from {}.", access.me.display_name, user.display_name)
+            words("{who} took admin of this server from {whom}.")
         };
+        let said = said.with("who", &access.me.display_name).with("whom", &user.display_name).into();
         let others: Vec<Id> = admins.iter().map(|a| a.id).chain([user.id]).filter(|id| *id != access.me.id).collect();
         tell_people(&state, &others, &said).await;
         Ok(Json(admins.iter().map(|a| a.id).collect()))
@@ -336,7 +338,7 @@ pub async fn edit_admin(
 
 /// Tells some people something of Polybius's own, each in their conversation with the workspace's agent (if it has
 /// one), as Polybius's notice.
-async fn tell_people(state: &AppState, people: &[Id], said: &str) {
+async fn tell_people(state: &AppState, people: &[Id], said: &Notice) {
     let Ok(users) = all_users(&state.db).await else { return };
     let Some(agent) = users.iter().find(|u| u.is_agent) else { return };
     for id in people {

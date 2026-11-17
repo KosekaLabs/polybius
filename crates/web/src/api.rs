@@ -32,8 +32,11 @@ async fn read<T: DeserializeOwned>(response: Response) -> ApiResult<T> {
             message: tr("The server answered something this version of the app does not understand. Reload it.").into(),
         });
     }
+    // Said in the language shown: by its words when it holds values, else found by its English (as it came, when it
+    // is not one of Polybius's sentences).
     let message = match response.json::<Problem>().await {
-        Ok(problem) => problem.error,
+        Ok(Problem { words: Some(words), .. }) => crate::i18n::said(&words),
+        Ok(problem) => crate::i18n::server(&problem.error),
         Err(_) => trf("The server answered with an error ({status}).", &[("status", &response.status())]),
     };
     Err(ApiError { status: response.status(), message })

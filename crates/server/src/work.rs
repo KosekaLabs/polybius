@@ -36,7 +36,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use polybius_protocol::{Channel, ChannelKind, Id, Message, User, access};
+use polybius_protocol::{
+    Channel, ChannelKind, Id, Message, User, access,
+    words::{Value as Said, Words, counted, words},
+};
 use serde_json::Value;
 use tokio::{io::AsyncWriteExt, sync::watch};
 
@@ -1371,8 +1374,8 @@ fn place_sessions(layout: &Layout, place: crate::jobs::Place) -> Result<PathBuf,
 /// nothing). See `ended`.
 pub struct Done {
     pub answer: String,
-    pub notice: Option<String>,
-    pub changes: Vec<String>,
+    pub notice: Option<Words>,
+    pub changes: Vec<Words>,
     /// A restart cut it short: it runs again once the server is back.
     pub resumes: bool,
     /// The agent sent its answer itself, in the place (through its draft): its final words are not posted again.
@@ -1381,12 +1384,12 @@ pub struct Done {
 
 impl Done {
     /// An answer, with where the changes went.
-    pub fn new(answer: String, changes: Vec<String>) -> Self {
+    pub fn new(answer: String, changes: Vec<Words>) -> Self {
         Done { answer, notice: None, changes, resumes: false, sent_here: false }
     }
 
     /// Work that ended badly, as Polybius says it, with where the changes went.
-    pub fn ended(notice: String, changes: Vec<String>) -> Self {
+    pub fn ended(notice: Words, changes: Vec<Words>) -> Self {
         Done { notice: Some(notice), ..Done::new(String::new(), changes) }
     }
 }
@@ -2046,10 +2049,7 @@ pub async fn work(
             Ok(None) => {}
             Err(problem) => {
                 tracing::error!("The agent's work in channel {} could not come in: {problem}", copy.channel.id);
-                changes.push(format!(
-                    "{}'s changes to #{} could not come in yet ({problem}); they are kept for next time.",
-                    me.display_name, copy.channel.name
-                ));
+                changes.push(not_in_yet(me, &copy.channel, &problem));
             }
         }
     }
@@ -2084,15 +2084,20 @@ async fn cut(state: &AppState, copies: &[Copy], me: &User, asker: &User, channel
             Ok(said) => changes.extend(said),
             Err(problem) => {
                 tracing::error!("The agent's work in channel {} could not come in: {problem}", copy.channel.id);
-                changes.push(format!(
-                    "{}'s changes to #{} could not come in yet ({problem}); they are kept for next time.",
-                    me.display_name, copy.channel.name
-                ));
+                changes.push(not_in_yet(me, &copy.channel, &problem));
             }
         }
     }
     crate::instructions::offer(state, channel, job.place().1, asker, me).await;
     Done { resumes: true, ..Done::ended(crate::ended::cut_short(&me.display_name), changes) }
+}
+
+/// Polybius's word when an agent's changes to a channel could not come in (`problem`): they are kept for next time.
+pub(crate) fn not_in_yet(me: &User, channel: &Channel, problem: &str) -> Words {
+    words("{agent}'s changes to #{channel} could not come in yet ({problem}); they are kept for next time.")
+        .with("agent", &me.display_name)
+        .with("channel", &channel.name)
+        .with("problem", crate::ended::perhaps_ours(problem))
 }
 
 /// A program by name or path, as the server's `PATH` finds it.
@@ -2146,7 +2151,7 @@ async fn bring_in(
     me: &User,
     asker: Option<&User>,
     landing: Landing,
-) -> Result<Option<String>, String> {
+) -> Result<Option<Words>, String> {
     bring_in_as(state, copy, me, asker, landing, true).await.map(|brought| brought.said)
 }
 
@@ -2156,7 +2161,7 @@ const SOMEONE_EARLIER: &str = "someone, earlier";
 /// What came of bringing a copy's work in.
 struct Brought {
     /// Where it went, in words, if anywhere.
-    said: Option<String>,
+    said: Option<Words>,
     /// The copy's commit, when it came onto the main branch or was there already.
     tip: Option<String>,
     /// It went onto a branch of its own.
@@ -2250,7 +2255,7 @@ async fn bring_in_as(
         // Work on a branch of its own is said in the channel too, for everyone there to see that it is not merged (by
         // Polybius, as a notice of its own).
         if let Some(notice) = &landed.notice {
-            crate::ended::notice(state, &channel, me, None, notice).await;
+            crate::ended::notice(state, &channel, me, None, &notice.clone().into()).await;
         }
         // What reached the main branch may hold the agent's branches merged earlier.
         if landed.onto_main {
@@ -2270,11 +2275,11 @@ async fn bring_in_as(
 /// Where the agent's commits went.
 struct Landed {
     /// Where, in words, for the place the work was asked in.
-    said: String,
+    said: Words,
     /// They went onto the main branch.
     onto_main: bool,
     /// What the channel is told when they went onto a branch of their own instead.
-    notice: Option<String>,
+    notice: Option<Words>,
     /// They are held on a branch of their own for their authorship, until a head decides (see `authorship`).
     held: bool,
     /// The agent's commit as it came in: signed (see `signed`), or as it was made (held, or nothing signed).
@@ -2343,48 +2348,29 @@ async fn land_checked(
         .ok()
         .and_then(|r| r.text().trim().parse::<u64>().ok())
         .unwrap_or(0);
-    let said = if commits == 1 { "1 commit".to_owned() } else { format!("{commits} commits") };
     let place = format!("#{}", channel.name);
     // What a branch of their own is said as, in the place and in the channel: loudly, for someone to merge it. (In
     // Polybius's words, of the agent in the third person.)
-    let (said, place, a) = (&said, &place, &me.display_name);
+    let (place, a) = (&place, &me.display_name);
     let aside = |files: Vec<String>, why: &'static str| async move {
         let side = side_branch(state, repo, copy, me, identity, tip, why, files.clone()).await?;
-        let branch = &side.branch;
-        let reminded = format!("{a} is told of it at each of its turns until it is merged.");
-        let (are, were, they_are) = if commits == 1 { ("is", "was", "it is") } else { ("are", "were", "they are") };
-        let (here, there) = match why {
-            "clashing" => {
-                let files = if files.is_empty() { String::new() } else { format!(" ({})", in_words(&files)) };
-                (
-                    format!(
-                        "{main} in {place} changed the same lines while {a} worked{files}, so its {said} {are} on the branch {branch}"
-                    ),
-                    format!("clashed with what {main} got meanwhile{files}, so {they_are} on the branch {branch}"),
-                )
-            }
-            "rewritten" => (
-                format!("{a}'s {said} in {place} did not build on {main}, so {they_are} on the branch {branch}"),
-                format!("did not build on {main}, so {they_are} on the branch {branch}"),
-            ),
-            "kept" => (
-                format!("{a}'s {said} in {place}, from an earlier request that did not finish, {are} on the branch {branch}"),
-                format!("came from an earlier request that did not finish, so {they_are} on the branch {branch}"),
-            ),
-            _ => (
-                format!("{a}'s {said} in {place} {were} left unfinished, so {they_are} on the branch {branch}"),
-                format!(
-                    "{were} left unfinished (stopped, failed, or cut short by a restart or the session's limit), so \
-                     {they_are} on the branch {branch}"
-                ),
-            ),
+        let reminded = words("{agent} is told of it at each of its turns until it is merged.").with("agent", a);
+        let (here, there) = aside_words(why, commits, files_in_words(&files));
+        let fill = |said: Words| {
+            said.with("main", main).with("place", place).with("agent", a).with("branch", &side.branch).with("asked", asked_by)
         };
         Ok::<_, String>(Landed {
-            said: format!("**Not on {main}:** {here}: it is not on {main}. {reminded}"),
+            said: words("**Not on {main}:** {what}: it is not on {main}. {reminded}")
+                .with("main", main)
+                .with("what", fill(here))
+                .with("reminded", reminded.clone()),
             onto_main: false,
-            notice: Some(format!(
-                "**Not on {main}:** {a}'s {said} (asked by {asked_by}) {there}: it is not on {main}. {reminded}"
-            )),
+            notice: Some(
+                words("**Not on {main}:** {what}: it is not on {main}. {reminded}")
+                    .with("main", main)
+                    .with("what", fill(there))
+                    .with("reminded", reminded),
+            ),
             held: false,
             tip: tip.to_owned(),
         })
@@ -2406,7 +2392,14 @@ async fn land_checked(
                 return Err(format!("{main} moved meanwhile: {}", moved.stderr.trim()));
             }
             Ok(Landed {
-                said: format!("{}'s {said} went onto {main} in {place}.", me.display_name),
+                said: counted(
+                    commits,
+                    "{agent}'s {n} commit went onto {main} in {place}.",
+                    "{agent}'s {n} commits went onto {main} in {place}.",
+                )
+                .with("agent", a)
+                .with("main", main)
+                .with("place", place),
                 onto_main: true,
                 notice: None,
                 held: false,
@@ -2457,13 +2450,21 @@ async fn land_checked(
             if !moved.ok {
                 return Err(format!("{main} moved meanwhile: {}", moved.stderr.trim()));
             }
-            let logs =
-                if logs.is_empty() { String::new() } else { format!(", both sides' entries kept in {}", in_words(&logs)) };
+            let logs: Said = if logs.is_empty() {
+                Said::from("")
+            } else {
+                words(", both sides' entries kept in {files}").with("files", files_in_words(&logs)).into()
+            };
             Ok(Landed {
-                said: format!(
-                    "{main} in {place} moved while {} worked, so its {said} came in with a merge{logs}.",
-                    me.display_name
-                ),
+                said: counted(
+                    commits,
+                    "{main} in {place} moved while {agent} worked, so its {n} commit came in with a merge{logs}.",
+                    "{main} in {place} moved while {agent} worked, so its {n} commits came in with a merge{logs}.",
+                )
+                .with("main", main)
+                .with("place", place)
+                .with("agent", a)
+                .with("logs", logs),
                 onto_main: true,
                 notice: None,
                 held: false,
@@ -2474,13 +2475,74 @@ async fn land_checked(
 }
 
 /// Files, in words: the first few, and how many more.
-fn in_words(files: &[String]) -> String {
+fn files_in_words(files: &[String]) -> Said {
     const SHOWN: usize = 5;
-    let mut shown = files.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", ");
-    if files.len() > SHOWN {
-        shown.push_str(&format!(" and {} more", files.len() - SHOWN));
+    let shown = files.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", ");
+    match files.len().saturating_sub(SHOWN) {
+        0 => Said::from(shown),
+        more => counted(more, "{files} and {n} more", "{files} and {n} more").with("files", shown).into(),
     }
-    shown
+}
+
+/// Why the agent's commits (`commits` of them) went onto a branch of their own, said in the place the work was asked
+/// in (`{main}`, `{place}`, `{agent}`, `{branch}` to fill) and in the channel (`{asked}` too), with the files that
+/// clashed, if any.
+fn aside_words(why: &str, commits: u64, files: Said) -> (Words, Words) {
+    let files: Said = match &files {
+        Said::Text(text) if text.is_empty() => Said::from(""),
+        _ => words(" ({files})").with("files", files).into(),
+    };
+    let (here, there) = match why {
+        "clashing" => (
+            counted(
+                commits,
+                "{main} in {place} changed the same lines while {agent} worked{files}, so its {n} commit is on the branch {branch}",
+                "{main} in {place} changed the same lines while {agent} worked{files}, so its {n} commits are on the branch {branch}",
+            ),
+            counted(
+                commits,
+                "{agent}'s {n} commit (asked by {asked}) clashed with what {main} got meanwhile{files}, so it is on the branch {branch}",
+                "{agent}'s {n} commits (asked by {asked}) clashed with what {main} got meanwhile{files}, so they are on the branch {branch}",
+            ),
+        ),
+        "rewritten" => (
+            counted(
+                commits,
+                "{agent}'s {n} commit in {place} did not build on {main}, so it is on the branch {branch}",
+                "{agent}'s {n} commits in {place} did not build on {main}, so they are on the branch {branch}",
+            ),
+            counted(
+                commits,
+                "{agent}'s {n} commit (asked by {asked}) did not build on {main}, so it is on the branch {branch}",
+                "{agent}'s {n} commits (asked by {asked}) did not build on {main}, so they are on the branch {branch}",
+            ),
+        ),
+        "kept" => (
+            counted(
+                commits,
+                "{agent}'s {n} commit in {place}, from an earlier request that did not finish, is on the branch {branch}",
+                "{agent}'s {n} commits in {place}, from an earlier request that did not finish, are on the branch {branch}",
+            ),
+            counted(
+                commits,
+                "{agent}'s {n} commit (asked by {asked}) came from an earlier request that did not finish, so it is on the branch {branch}",
+                "{agent}'s {n} commits (asked by {asked}) came from an earlier request that did not finish, so they are on the branch {branch}",
+            ),
+        ),
+        _ => (
+            counted(
+                commits,
+                "{agent}'s {n} commit in {place} was left unfinished, so it is on the branch {branch}",
+                "{agent}'s {n} commits in {place} were left unfinished, so they are on the branch {branch}",
+            ),
+            counted(
+                commits,
+                "{agent}'s {n} commit (asked by {asked}) was left unfinished (stopped, failed, or cut short by a restart or the session's limit), so it is on the branch {branch}",
+                "{agent}'s {n} commits (asked by {asked}) were left unfinished (stopped, failed, or cut short by a restart or the session's limit), so they are on the branch {branch}",
+            ),
+        ),
+    };
+    (here.with("files", files.clone()), there.with("files", files))
 }
 
 /// Puts the agent's commits (`tip`) onto a branch of their own, named for why (`claude/clashing-…`), and keeps it in
@@ -2749,7 +2811,7 @@ pub(crate) mod tests {
             agent_commits(&tree, &repo, &agent_as(&state, None).await, &base, &[(&[("a.rs", "fn a() { 1 }\n")], "fix: a")]);
         let done = landed(&state, &channel, &repo, &base, &base, &tip, Landing::Main, place).await;
         assert!(done.onto_main && done.notice.is_none());
-        assert_eq!(done.said, "Claude's 1 commit went onto dev in #forward.");
+        assert_eq!(done.said.english(), "Claude's 1 commit went onto dev in #forward.");
         assert_eq!(state.git.branch(&repo, "dev").await.unwrap(), done.tip);
         assert_eq!(became(&state, &channel, &tip).await, done.tip);
 
@@ -2765,7 +2827,7 @@ pub(crate) mod tests {
         let now = dev_moves(&tree, &repo, &[("b.md", "b, better\n")], "docs: b");
         let done = landed(&state, &channel, &repo, &base, &now, &tip, Landing::Main, place).await;
         assert!(done.onto_main && done.notice.is_none());
-        assert_eq!(done.said, "dev in #clean moved while Claude worked, so its 1 commit came in with a merge.");
+        assert_eq!(done.said.english(), "dev in #clean moved while Claude worked, so its 1 commit came in with a merge.");
         let merge = state.git.branch(&repo, "dev").await.unwrap();
         assert_eq!(git_in(&repo, &["--git-dir", &repo.to_string_lossy(), "rev-parse", &format!("{merge}^1")]), now);
         assert_eq!(git_in(&repo, &["--git-dir", &repo.to_string_lossy(), "rev-parse", &format!("{merge}^2")]), done.tip);
@@ -2789,9 +2851,9 @@ pub(crate) mod tests {
         );
         let now = dev_moves(&tree, &repo, &[("Log.md", &theirs), ("notes/DevLog.md", &theirs)], "docs: two on dev");
         let done = landed(&state, &channel, &repo, &base, &now, &tip, Landing::Main, place).await;
-        assert!(done.onto_main && done.notice.is_none(), "{}", done.said);
+        assert!(done.onto_main && done.notice.is_none(), "{}", done.said.english());
         assert_eq!(
-            done.said,
+            done.said.english(),
             "dev in #logs moved while Claude worked, so its 2 commits came in with a merge, both sides' entries kept in Log.md, \
              notes/DevLog.md."
         );
@@ -2849,14 +2911,14 @@ pub(crate) mod tests {
         );
         let branch = &clash.branch;
         assert_eq!(
-            done.said,
+            done.said.english(),
             format!(
                 "**Not on dev:** dev in #polybius changed the same lines while Claude worked (Log.md, a.rs), so its 1 \
                  commit is on the branch {branch}: it is not on dev. Claude is told of it at each of its turns until it is \
                  merged."
             )
         );
-        let notice = done.notice.unwrap();
+        let notice = done.notice.unwrap().english();
         assert!(notice.starts_with(
             "**Not on dev:** Claude's 1 commit (asked by Ada) clashed with what dev got meanwhile (Log.md, a.rs)"
         ));
@@ -2866,9 +2928,9 @@ pub(crate) mod tests {
         let unfinished = agent_commits(&tree, &repo, &agent_as(&state, None).await, &now, &[(&[("b.md", "half\n")], "wip: b")]);
         let done = landed(&state, &channel, &repo, &now, &now, &unfinished, Landing::Branch("stopped"), elsewhere).await;
         assert!(
-            !done.onto_main && done.said.contains("Claude's 1 commit in #polybius was left unfinished, so it is on"),
+            !done.onto_main && done.said.english().contains("Claude's 1 commit in #polybius was left unfinished, so it is on"),
             "{}",
-            done.said
+            done.said.english()
         );
         let stopped = unmerged::sweep(&state, None).await.into_iter().map(|(u, _)| u).find(|u| u.why == "stopped").unwrap();
         assert!(stopped.branch.starts_with("claude/stopped-"));
@@ -3006,11 +3068,11 @@ pub(crate) mod tests {
         let (as_bo, own) = (agent_as(&state, Some(&named(&bo))).await, agent_as(&state, None).await);
         let tip = agent_commits(&tree, &repo, &as_bo, &base, &[(&[("a.rs", "fn a() { 1 }\n")], "fix: a, for Bo")]);
         let done = landed_for(&state, &channel, &repo, &base, &base, &tip, Landing::Main, place, Some(&bo)).await;
-        assert!(done.onto_main && !done.held, "{}", done.said);
+        assert!(done.onto_main && !done.held, "{}", done.said.english());
         let now = tip;
         let tip = agent_commits(&tree, &repo, &own, &now, &[(&[("b.md", "b\n")], "docs: b, on its own")]);
         let done = landed_for(&state, &channel, &repo, &now, &now, &tip, Landing::Main, place, Some(&bo)).await;
-        assert!(done.onto_main && !done.held, "{}", done.said);
+        assert!(done.onto_main && !done.held, "{}", done.said.english());
         let now = tip;
         assert!(newest_held_card(&state).await.is_none());
 
@@ -3028,14 +3090,14 @@ pub(crate) mod tests {
         assert_eq!(state.git.branch(&repo, &branch).await.unwrap(), forged);
         let as_written = format!("Ada ({})", named(&ada).address);
         assert_eq!(
-            done.said,
+            done.said.english(),
             format!(
                 "**Not on dev:** Claude's 1 commit in #guard is attributed to {as_written}, so it is on the branch \
                  {branch} until a head approves or denies it: it is not on dev."
             )
         );
         assert_eq!(
-            done.notice.unwrap(),
+            done.notice.unwrap().english(),
             format!(
                 "**Not on dev:** Claude's 1 commit (asked by Bo) is attributed to {as_written}, so it is on the branch \
                  {branch} until a head approves or denies it: it is not on dev."
@@ -3062,7 +3124,11 @@ pub(crate) mod tests {
         // What was built on it meanwhile is held too, without another card.
         let built = agent_commits(&tree, &repo, &own, &forged, &[(&[("g.md", "g\n")], "docs: g, on top")]);
         let done = landed_for(&state, &channel, &repo, &now, &now, &built, Landing::Branch("stopped"), place, Some(&bo)).await;
-        assert!(done.held && done.said.contains("which wait for a head's decision already"), "{}", done.said);
+        assert!(
+            done.held && done.said.english().contains("which wait for a head's decision already"),
+            "{}",
+            done.said.english()
+        );
         assert_eq!(newest_held_card(&state).await, Some(id));
         let on_top = unmerged::held(&state, channel.id).await.into_iter().find(|u| u.branch != branch).unwrap().branch;
         // A restart leaves it waiting; neither Bo, who asked, nor the agent decides it.
@@ -3094,7 +3160,11 @@ pub(crate) mod tests {
         let forged =
             agent_commits(&tree, &repo, &agent_as(&state, Some(&fake)).await, &now, &[(&[("d.md", "d\n")], "feat: d")]);
         let done = landed_for(&state, &channel, &repo, &now, &now, &forged, Landing::Main, place, Some(&bo)).await;
-        assert!(done.held && done.said.contains("attributed to Bo (bo@elsewhere.example)"), "{}", done.said);
+        assert!(
+            done.held && done.said.english().contains("attributed to Bo (bo@elsewhere.example)"),
+            "{}",
+            done.said.english()
+        );
         let id = newest_held_card(&state).await.unwrap();
         let branch = unmerged::held(&state, channel.id).await[0].branch.clone();
         assert_eq!(decide_as(&ada, id, false).await.unwrap().0.state, "denied");
@@ -3122,9 +3192,9 @@ pub(crate) mod tests {
         let built = agent_commits(&tree, &repo, &own, &forged, &[(&[("e.md", "e\n")], "feat: e")]);
         let done = landed_for(&state, &channel, &repo, &now, &now, &built, Landing::Branch("stopped"), place, Some(&bo)).await;
         assert!(
-            done.held && done.said.contains("include 1 attributed to Bo (bo@elsewhere.example), which a head denied"),
+            done.held && done.said.english().contains("include 1 attributed to Bo (bo@elsewhere.example), which a head denied"),
             "{}",
-            done.said
+            done.said.english()
         );
         assert_eq!(newest_held_card(&state).await, Some(id));
         assert_eq!(dev().await, became(&state, &channel, &now).await);
@@ -3132,7 +3202,7 @@ pub(crate) mod tests {
         // A scheduled look, which no one asked for, authors only as the agent: Bo's name on its commit is held.
         let looked = agent_commits(&tree, &repo, &as_bo, &now, &[(&[("f.md", "f\n")], "docs: f")]);
         let done = landed_for(&state, &channel, &repo, &now, &now, &looked, Landing::Main, place, None).await;
-        assert!(done.held && done.notice.as_deref().is_some_and(|n| n.contains("(on its own)")), "{:?}", done.notice);
+        assert!(done.held && done.notice.as_ref().is_some_and(|n| n.english().contains("(on its own)")), "{:?}", done.notice);
         let id = newest_held_card(&state).await.unwrap();
         assert!(card_of(id).await.body.contains("in #guard (on its own): approve to bring it in, or deny."));
         assert_eq!(dev().await, became(&state, &channel, &now).await);
@@ -3140,7 +3210,11 @@ pub(crate) mod tests {
         // The channel's history only grows: work that does not build on dev goes onto a branch of its own.
         let rewritten = agent_commits(&tree, &repo, &own, &base, &[(&[("a.rs", "fn a() { 9 }\n")], "fix: a, again")]);
         let done = landed_for(&state, &channel, &repo, &now, &now, &rewritten, Landing::Main, place, Some(&bo)).await;
-        assert!(!done.onto_main && !done.held && done.said.contains("did not build on dev"), "{}", done.said);
+        assert!(
+            !done.onto_main && !done.held && done.said.english().contains("did not build on dev"),
+            "{}",
+            done.said.english()
+        );
         assert_eq!(dev().await, became(&state, &channel, &now).await);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
@@ -3186,7 +3260,7 @@ pub(crate) mod tests {
         );
         assert_eq!(made_by(&state, &repo, &tip), format!("Bo|{}|Claude|{}|N", bo_at.address, claude_at.address));
         let done = landed_for(&state, &channel, &repo, &base, &base, &tip, Landing::Main, place, Some(&bo)).await;
-        assert!(done.onto_main && done.tip != tip, "{}", done.said);
+        assert!(done.onto_main && done.tip != tip, "{}", done.said.english());
         assert_eq!(rev("dev"), done.tip);
         assert_eq!(made_by(&state, &repo, "dev"), bo_signs);
         assert_eq!(rev("dev^{tree}"), rev(&format!("{tip}^{{tree}}")));
@@ -3200,7 +3274,11 @@ pub(crate) mod tests {
         // agent, onto what the first became, which comes in only once.
         let own = agent_commits(&tree, &repo, &agent_as(&state, None).await, &tip, &[(&[("b.md", "b\n")], "docs: b")]);
         let done = landed_for(&state, &channel, &repo, &tip, &tip, &own, Landing::Main, place, Some(&bo)).await;
-        assert!(done.onto_main && done.said == "Claude's 1 commit went onto dev in #signed.", "{}", done.said);
+        assert!(
+            done.onto_main && done.said.english() == "Claude's 1 commit went onto dev in #signed.",
+            "{}",
+            done.said.english()
+        );
         assert_eq!(made_by(&state, &repo, "dev"), claude_signs);
         assert_eq!(rev("dev^"), became(&state, &channel, &tip).await);
         assert_eq!(git_in(&repo, &["--git-dir", &repo_text, "rev-list", "--count", &format!("{base}..dev")]), "2");
@@ -3226,7 +3304,7 @@ pub(crate) mod tests {
         };
         let identity = Identity::of(&claude, &state.public_origin);
         let done = land(&state, &repo, &copy, &claude, "Bo", &identity, &dev_now, &before, Landing::Main).await.unwrap();
-        assert!(done.onto_main && done.said.contains("came in with a merge"), "{}", done.said);
+        assert!(done.onto_main && done.said.english().contains("came in with a merge"), "{}", done.said.english());
         assert_eq!(made_by(&state, &repo, "dev"), bo_signs);
         assert_eq!(made_by(&state, &repo, "dev^2"), bo_signs);
         assert_eq!(rev("dev^2"), done.tip);
@@ -3240,14 +3318,14 @@ pub(crate) mod tests {
         let unsigned =
             agent_commits(&tree, &repo, &agent_as(&state, for_bo.as_ref()).await, &dev_now, &[(&[("e.md", "e\n")], message)]);
         let done = landed_for(&state, &channel, &repo, &dev_now, &dev_now, &unsigned, Landing::Main, place, Some(&bo)).await;
-        assert!(done.onto_main && done.tip == unsigned, "{}", done.said);
+        assert!(done.onto_main && done.tip == unsigned, "{}", done.said.english());
         assert_eq!(made_by(&state, &repo, "dev"), format!("Bo|{}|Claude|{}|N", bo_at.address, claude_at.address));
         assert_eq!(message_of(&repo, "dev"), message);
         // The guard holds what claims Bo committed it now that Polybius does not commit for him.
         let as_bo_committing = bo_at.env();
         let claimed = agent_commits(&tree, &repo, &as_bo_committing, &unsigned, &[(&[("f.md", "f\n")], "feat: f")]);
         let done = landed_for(&state, &channel, &repo, &unsigned, &unsigned, &claimed, Landing::Main, place, Some(&bo)).await;
-        assert!(done.held, "{}", done.said);
+        assert!(done.held, "{}", done.said.english());
 
         // Bo would rather the agents commit in their own names: its work for him is its own then, signed with its key,
         // and says who asked.
@@ -3262,7 +3340,7 @@ pub(crate) mod tests {
             &[(&[("g.md", "g\n")], "docs: g\n\nAsked-by: Bo")],
         );
         let done = landed_for(&state, &channel, &repo, &unsigned, &unsigned, &theirs, Landing::Main, place, Some(&bo)).await;
-        assert!(done.onto_main, "{}", done.said);
+        assert!(done.onto_main, "{}", done.said.english());
         assert_eq!(made_by(&state, &repo, "dev"), claude_signs);
         assert!(message_of(&repo, "dev").ends_with("Asked-by: Bo"));
         drop(state);

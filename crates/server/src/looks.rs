@@ -297,7 +297,16 @@ pub async fn edit(
     Ok(Json(shown(&state, agent.id).await?))
 }
 
-/// An interval in words, as the agent says it: `every hour`, `every 2 hours`, `every 90 minutes`.
+/// How often, for each reader's language: "every hour", "every 2 hours", "every 30 minutes".
+pub fn every_words(minutes: i64) -> polybius_protocol::words::Words {
+    use polybius_protocol::words::counted;
+    match minutes {
+        m if m > 0 && m % 60 == 0 => counted(m / 60, "every hour", "every {n} hours"),
+        m => counted(m, "every minute", "every {n} minutes"),
+    }
+}
+
+/// An interval in words, as the agent is told it: `every hour`, `every 2 hours`, `every 90 minutes`.
 pub fn every(minutes: i64) -> String {
     match minutes {
         60 => "every hour".to_owned(),

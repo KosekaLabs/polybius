@@ -201,7 +201,7 @@ pub async fn states(db: &Db, user_id: Id) -> ApiResult<Vec<ReadState>> {
             "SELECT mb.channel_id, r.message_id,
                     (SELECT MAX(m.id) FROM messages m
                      WHERE m.channel_id = mb.channel_id AND m.thread_root IS NULL
-                       AND (m.push IS ?3 OR COALESCE(
+                       AND (json_extract(CASE WHEN json_valid(m.push) THEN m.push END, '$.by') IS 'polybius' OR COALESCE(
                             json_extract(CASE WHEN json_valid(m.push) THEN m.push END, '$.made_by'), m.author_id
                            ) <> mb.user_id)
                        AND m.id > COALESCE(r.message_id, 0)
@@ -211,7 +211,7 @@ pub async fn states(db: &Db, user_id: Id) -> ApiResult<Vec<ReadState>> {
              LEFT JOIN reads r ON r.user_id = mb.user_id AND r.channel_id = mb.channel_id AND r.thread_root = 0
              WHERE mb.user_id = ?1 AND c.archived_at IS NULL
              ORDER BY mb.channel_id",
-            (user_id, since, crate::chat::BY_POLYBIUS),
+            (user_id, since),
         )
         .await?;
     let mut states = Vec::new();
@@ -536,22 +536,35 @@ mod tests {
         catch_up(&state, bo).await;
 
         // A notice of Polybius's (about the agent, so told as from it): new to every person in the conversation.
-        let notice = crate::chat::post_notice(&state, 1, claude, None, "Claude's 1 commit went onto dev.").await.unwrap();
-        assert!(notice.by_polybius);
+        let said = polybius_protocol::words::words("{agent}'s commit went onto {branch}.").with("agent", "Claude");
+        let notice = crate::chat::post_notice(&state, 1, claude, None, &said.with("branch", "dev").into()).await.unwrap();
+        assert!(notice.by_polybius && notice.notice.is_some());
         for who in [ada, bo] {
             assert_eq!(standing(&state, who, 1).await.and_then(|(_, newest)| newest), Some(notice.id));
             assert_eq!(new_by_the_page_s_rule(&state, who).await, Some(notice.id));
         }
         // Even one about a person, told as from them.
-        let about_ada = crate::chat::post_notice(&state, 1, ada, None, "Ada's update is done.").await.unwrap();
+        let about_ada =
+            crate::chat::post_notice(&state, 1, ada, None, &polybius_protocol::words::words("Done.").into()).await.unwrap();
         assert_eq!(standing(&state, ada, 1).await.and_then(|(_, newest)| newest), Some(about_ada.id));
+        // And one from before its words were kept.
+        let conn = state.db.conn().await;
+        conn.execute(
+            "INSERT INTO messages (channel_id, author_id, body, created_at, push) VALUES (1, 1, 'Ada stopped Claude.', 0, ?1)",
+            [crate::chat::BY_POLYBIUS],
+        )
+        .await
+        .unwrap();
+        let older = conn.last_insert_rowid();
+        drop(conn);
+        assert_eq!(standing(&state, ada, 1).await.and_then(|(_, newest)| newest), Some(older));
         // A record that cannot be read as one counts as its author's, and spoils nothing else.
         let conn = state.db.conn().await;
         conn.execute("INSERT INTO messages (channel_id, author_id, body, created_at, push) VALUES (1, 1, '?', 0, '{oops')", ())
             .await
             .unwrap();
         drop(conn);
-        assert_eq!(standing(&state, ada, 1).await.and_then(|(_, newest)| newest), Some(about_ada.id));
+        assert_eq!(standing(&state, ada, 1).await.and_then(|(_, newest)| newest), Some(older));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

@@ -432,7 +432,8 @@ fn message_view(
     let author = initial.author_id;
     let channel_id = initial.channel_id;
     let current = create_selector(move || find_message(store, id, in_thread));
-    let text = create_selector(move || current.with(|m| m.as_ref().map(|m| (m.body.clone(), m.edited_at.is_some()))));
+    // (A notice of Polybius's says it in the language shown.)
+    let text = create_selector(move || current.with(|m| m.as_ref().map(|m| (crate::i18n::body_of(m), m.edited_at.is_some()))));
     // When it was last edited and how many times, said by its "(edited)", which opens its versions.
     let edited_tip =
         create_selector(move || current.with(|m| m.as_ref().map(crate::message_history::edited_tip).unwrap_or_default()));
@@ -444,7 +445,7 @@ fn message_view(
     // A notice of Polybius's own (about the agent, its author: its work stopped, failed or was cut short, where its
     // changes went) is shown as Polybius's, never as the agent's: Polybius's mark and name, its words quieter.
     let by_polybius = initial.by_polybius;
-    let editable = mine && push.is_none() && initial.pull.is_none() && !by_polybius;
+    let editable = mine && push.is_none() && initial.pull.is_none() && !by_polybius && initial.notice.is_none();
     // What a message says is copied as it was written (its Markdown); a card's text is not what it shows.
     let copyable = push.is_none() && initial.pull.is_none() && initial.permission.is_none();
     let copied = create_signal(false);
@@ -473,7 +474,9 @@ fn message_view(
     // after it). A transcript arriving changes neither.
     let rendered = create_selector(move || {
         current.with(|m| match m {
-            Some(m) if !m.body.trim().is_empty() => crate::markdown::render_message(&m.body, &usernames, &m.attachments),
+            Some(m) if !m.body.trim().is_empty() => {
+                crate::markdown::render_message(&crate::i18n::body_of(m), &usernames, &m.attachments)
+            }
             _ => (String::new(), Vec::new()),
         })
     });
@@ -515,7 +518,7 @@ fn message_view(
     let copy = move |_| {
         let body = current.with_untracked(|m| {
             m.as_ref().map_or_else(String::new, |m| {
-                polybius_protocol::marks::replace(&m.body, |file| {
+                polybius_protocol::marks::replace(&crate::i18n::body_of(m), |file| {
                     m.attachments.iter().find(|a| a.id == file).map(|a| a.name.clone())
                 })
             })

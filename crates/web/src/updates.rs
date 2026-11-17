@@ -423,7 +423,8 @@ pub fn updates_card(store: Store) -> View {
                 let now = js_sys::Date::now() as i64;
                 let minutes = (now - started_at).max(0) / 60_000;
                 let what = commit.as_deref().map(short).unwrap_or_default();
-                // (The step is the server's, in its words.)
+                // (The step is the server's, in the language shown when it is one of Polybius's sentences.)
+                let step = crate::i18n::server(&step);
                 let said = if minutes > 0 {
                     trf("{step}… {commit} · {minutes} min", &[("step", &step), ("commit", &what), ("minutes", &minutes)])
                 } else {
@@ -496,9 +497,10 @@ pub fn updates_card(store: Store) -> View {
     let notice = move || match info.with(|i| i.as_ref().and_then(|i| i.notice.clone())) {
         Some(notice) => {
             let at = when(notice.at);
+            let text = notice.words.as_ref().map_or(notice.text, crate::i18n::said);
             view! {
                 p(class="text-xs text-faint") {
-                    (notice.text) " · " (at)
+                    (text) " · " (at)
                 }
             }
         }

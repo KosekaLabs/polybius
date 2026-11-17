@@ -5,7 +5,10 @@
 //! agent: what it says, it says in its own name, of the agent in the third person ("Claude's session reached its
 //! 3-hour limit…"), and the agents read it as Polybius's too.
 
-use polybius_protocol::{Channel, Id, LineAnchor, User};
+use polybius_protocol::{
+    Channel, Id, LineAnchor, User,
+    words::{Notice, Words, counted, words},
+};
 
 use crate::AppState;
 
@@ -14,19 +17,19 @@ use crate::AppState;
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Ending {
     pub answer: Option<String>,
-    pub notice: Option<String>,
+    pub notice: Option<Notice>,
 }
 
 impl Ending {
     /// The agent's answer (`sent_here`: it sent it itself already, in the place), Polybius's word on how the work ended
     /// if it ended badly (`notice`), and where the changes went (`changes`, Polybius's words too).
-    pub fn of(answer: String, sent_here: bool, notice: Option<String>, changes: &[String]) -> Self {
+    pub fn of(answer: String, sent_here: bool, notice: Option<Words>, changes: &[Words]) -> Self {
         let answer = (!sent_here && !answer.trim().is_empty()).then(|| crate::agents::fit(answer));
         Ending { answer, notice: notice_body(notice, changes) }
     }
 
     /// Only Polybius's word (and where the changes went).
-    pub fn notice(notice: String, changes: &[String]) -> Self {
+    pub fn notice(notice: Words, changes: &[Words]) -> Self {
         Ending { answer: None, notice: notice_body(Some(notice), changes) }
     }
 
@@ -36,12 +39,17 @@ impl Ending {
     }
 }
 
-/// Polybius's notice: how the work ended (if it ended badly), then where the changes went. None when it has nothing to
-/// say.
-pub fn notice_body(notice: Option<String>, changes: &[String]) -> Option<String> {
-    let changes = (!changes.is_empty()).then(|| changes.join(" "));
-    let parts: Vec<String> = notice.into_iter().chain(changes).collect();
-    (!parts.is_empty()).then(|| crate::agents::fit(parts.join("\n\n")))
+/// Polybius's notice: how the work ended (if it ended badly), then where the changes went, a paragraph each. None when
+/// it has nothing to say.
+pub fn notice_body(notice: Option<Words>, changes: &[Words]) -> Option<Notice> {
+    let mut body = Notice::default();
+    if let Some(notice) = notice {
+        body = body.paragraph(notice);
+    }
+    for (i, change) in changes.iter().enumerate() {
+        body = if i == 0 { body.paragraph(change.clone()) } else { body.then(change.clone()) };
+    }
+    (!body.is_empty()).then_some(body)
 }
 
 /// Posts how a piece of work ends in its place (a thread, if `thread_root`): the agent's answer as the agent (on the
@@ -63,68 +71,95 @@ pub async fn post(
 }
 
 /// Posts a notice of Polybius's own about `agent` in a place.
-pub async fn notice(state: &AppState, channel: &Channel, agent: &User, thread_root: Option<Id>, body: &str) {
-    if let Err(e) = crate::chat::post_notice(state, channel.id, agent, thread_root, body).await {
+pub async fn notice(state: &AppState, channel: &Channel, agent: &User, thread_root: Option<Id>, notice: &Notice) {
+    if let Err(e) = crate::chat::post_notice(state, channel.id, agent, thread_root, notice).await {
         tracing::error!("Could not post Polybius's notice about the agent: {e}");
     }
 }
 
+/// Words that may be Polybius's own (a step, a problem): translated when they are one of its sentences word for word,
+/// else shown as they are.
+pub fn perhaps_ours(text: &str) -> Words {
+    Words::from(text)
+}
+
 /// `who` stopped the work before `agent` began it.
-pub fn stopped_before_it_began(who: &str, agent: &str) -> String {
-    format!("{who} stopped this before {agent} began.")
+pub fn stopped_before_it_began(who: &str, agent: &str) -> Words {
+    words("{who} stopped this before {agent} began.").with("who", who).with("agent", agent)
 }
 
 /// `who` stopped `agent`'s work under way (its last step then, if any).
-pub fn stopped(who: &str, agent: &str, step: &str) -> String {
-    let last = if step.is_empty() { String::new() } else { format!(" Its last step: {step}.") };
-    format!("{who} stopped {agent} before it finished.{last}")
+pub fn stopped(who: &str, agent: &str, step: &str) -> Words {
+    let said = if step.is_empty() {
+        words("{who} stopped {agent} before it finished.")
+    } else {
+        words("{who} stopped {agent} before it finished. Its last step: {step}.").with("step", perhaps_ours(step))
+    };
+    said.with("who", who).with("agent", agent)
 }
 
 /// `agent`'s work failed (`problem`), having changed something (`changed`), or not.
-pub fn failed(agent: &str, problem: &str, changed: bool) -> String {
-    if changed {
-        format!("{agent} stopped before it could answer ({problem}).")
+pub fn failed(agent: &str, problem: &str, changed: bool) -> Words {
+    failed_for(agent, perhaps_ours(problem), changed)
+}
+
+/// `failed`, its problem in Polybius's words.
+pub fn failed_for(agent: &str, problem: Words, changed: bool) -> Words {
+    let said = if changed {
+        words("{agent} stopped before it could answer ({problem}).")
     } else {
-        format!("{agent} could not do it just now ({problem}).")
-    }
+        words("{agent} could not do it just now ({problem}).")
+    };
+    said.with("agent", agent).with("problem", problem)
 }
 
 /// `agent`, only talking, could not answer (`problem`).
-pub fn not_answered(agent: &str, problem: &str) -> String {
-    format!("{agent} could not answer just now ({problem}).")
+pub fn not_answered(agent: &str, problem: &str) -> Words {
+    words("{agent} could not answer just now ({problem}).").with("agent", agent).with("problem", perhaps_ours(problem))
 }
 
 /// A restart of Polybius cut `agent`'s work short: it runs again once Polybius is back.
-pub fn cut_short(agent: &str) -> String {
-    format!("Polybius is restarting before {agent} finished: {agent} carries on once Polybius is back.")
+pub fn cut_short(agent: &str) -> Words {
+    words("Polybius is restarting before {agent} finished: {agent} carries on once Polybius is back.").with("agent", agent)
 }
 
 /// `agent`'s session reached its limit (`limit`, in words as an adjective: `3-hour`) at work, and was closed at the end
 /// of its overtime (`overtime`: `10-minute`).
-pub fn limit_reached(agent: &str, limit: &str, overtime: &str) -> String {
-    format!("{agent}'s session reached its {limit} limit and was closed after a {overtime} grace.")
+pub fn limit_reached(agent: &str, limit: Option<Words>, overtime: Words) -> Words {
+    let said = match limit {
+        Some(limit) => {
+            words("{agent}'s session reached its {limit} limit and was closed after a {overtime} grace.").with("limit", limit)
+        }
+        None => words("{agent}'s session reached its limit and was closed after a {overtime} grace."),
+    };
+    said.with("agent", agent).with("overtime", overtime)
 }
 
 /// `agent`'s session said nothing for long (`silence`, in words) with nothing of it at work, and was taken as stuck.
-pub fn stuck(agent: &str, silence: &str) -> String {
-    format!("{agent}'s session said nothing for {silence} with nothing of it at work, so it was taken as stuck and closed.")
+pub fn stuck(agent: &str, silence: Words) -> Words {
+    words("{agent}'s session said nothing for {silence} with nothing of it at work, so it was taken as stuck and closed.")
+        .with("agent", agent)
+        .with("silence", silence)
 }
 
 /// `agent`'s session ended on its own while it was at work.
-pub fn session_ended(agent: &str) -> String {
-    format!("{agent}'s session ended before it could answer.")
+pub fn session_ended(agent: &str) -> Words {
+    words("{agent}'s session ended before it could answer.").with("agent", agent)
 }
 
 /// `agent`'s session closed, with nothing under way.
-pub fn session_closed(agent: &str) -> String {
-    format!("{agent}'s session closed.")
+pub fn session_closed(agent: &str) -> Words {
+    words("{agent}'s session closed.").with("agent", agent)
 }
 
 /// A duration in words, as an adjective: `3-hour`, `10-minute`.
-pub fn as_adjective(duration: std::time::Duration) -> String {
-    let words = crate::session_limit::in_words(Some(duration));
-    let words = words.strip_suffix('s').unwrap_or(&words);
-    words.replacen(' ', "-", 1)
+pub fn as_adjective(duration: std::time::Duration) -> Words {
+    let minutes = duration.as_secs().div_ceil(60);
+    if minutes >= 60 && minutes.is_multiple_of(60) {
+        counted(minutes / 60, "{n}-hour", "several|{n}-hour")
+    } else {
+        counted(minutes, "{n}-minute", "several|{n}-minute")
+    }
 }
 
 #[cfg(test)]
@@ -135,24 +170,26 @@ mod tests {
 
     #[test]
     fn an_ending_keeps_the_agents_words_and_polybius_apart() {
-        let said = vec!["Claude's 1 commit went onto dev in #team.".to_owned()];
+        let said = vec![words("{agent}'s commit went onto {branch}.").with("agent", "Claude").with("branch", "dev")];
+        let notice = |w: &[Words]| notice_body(None, w);
         // Its answer is its own; where its changes went is Polybius's.
         assert_eq!(
             Ending::of("Done.".into(), false, None, &said),
-            Ending { answer: Some("Done.".into()), notice: Some(said[0].clone()) }
+            Ending { answer: Some("Done.".into()), notice: notice(&said) }
         );
         assert_eq!(Ending::of("Done.".into(), false, None, &[]), Ending { answer: Some("Done.".into()), notice: None });
         // A turn that said nothing, or sent its answer itself, posts no answer: only where its changes went, if anywhere.
         assert_eq!(Ending::of(" ".into(), false, None, &[]), Ending::default());
         assert_eq!(Ending::of("Sent.".into(), true, None, &[]), Ending::default());
-        assert_eq!(Ending::of("Sent.".into(), true, None, &said), Ending { answer: None, notice: Some(said[0].clone()) });
-        // Work that ended badly: Polybius says so, then where the changes went.
-        let ended = Ending::notice(stopped("Ada", "Claude", "Running cargo test"), &said);
+        assert_eq!(Ending::of("Sent.".into(), true, None, &said), Ending { answer: None, notice: notice(&said) });
+        // Work that ended badly: Polybius says so, then where the changes went (each in a sentence of its own).
+        let two = [said[0].clone(), words("Nothing else.")];
+        let ended = Ending::notice(stopped("Ada", "Claude", "Running cargo test"), &two);
         assert_eq!(ended.answer, None);
         assert_eq!(
-            ended.notice.as_deref(),
+            ended.notice.map(|n| n.english()).as_deref(),
             Some(
-                "Ada stopped Claude before it finished. Its last step: Running cargo test.\n\nClaude's 1 commit went onto dev in #team."
+                "Ada stopped Claude before it finished. Its last step: Running cargo test.\n\nClaude's commit went onto dev. Nothing else."
             )
         );
     }
@@ -162,8 +199,9 @@ mod tests {
         let (state, root, users) = crate::agent_tools::tests::workspace("polybius-notice").await;
         let (ada, agent) = (&users[0], &users[3]);
         let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
-        let said = "Claude's 1 commit went onto dev in #general.";
-        let ending = Ending { answer: Some("Here it is.".into()), notice: Some(said.into()) };
+        let words = words("{agent}'s commit went onto {branch}.").with("agent", "Claude").with("branch", "dev");
+        let said = "Claude's commit went onto dev.";
+        let ending = Ending { answer: Some("Here it is.".into()), notice: Some(words.clone().into()) };
         post(&state, &general, agent, None, None, ending).await;
         let posted = crate::chat::messages_after(&state.db, general.id, None, 0, 50).await.unwrap();
         let [answer, notice] = &posted[posted.len() - 2..] else { panic!("{posted:?}") };
@@ -173,6 +211,8 @@ mod tests {
         assert!(notice.push.is_none());
         let again = crate::chat::message_by_id(&state.db, notice.id).await.unwrap().unwrap();
         assert!(again.by_polybius && again.push.is_none());
+        // Its words are kept, for each reader to see it in their language.
+        assert_eq!(again.notice, Some(words.into()));
         // Nobody edits it, not even its agent.
         let edit = polybius_protocol::EditMessage { body: "Mine now.".into() };
         let edited = crate::chat::edit_message(
@@ -205,28 +245,34 @@ mod tests {
 
     #[test]
     fn polybius_speaks_of_the_agent_in_the_third_person() {
-        assert_eq!(stopped_before_it_began("Ada", "Claude"), "Ada stopped this before Claude began.");
-        assert_eq!(stopped("Ada", "Claude", ""), "Ada stopped Claude before it finished.");
-        assert_eq!(failed("Claude", "it broke", false), "Claude could not do it just now (it broke).");
-        assert_eq!(failed("Claude", "it broke", true), "Claude stopped before it could answer (it broke).");
-        assert_eq!(not_answered("Claude", "no network"), "Claude could not answer just now (no network).");
+        let said = |w: Words| w.english();
+        assert_eq!(said(stopped_before_it_began("Ada", "Claude")), "Ada stopped this before Claude began.");
+        assert_eq!(said(stopped("Ada", "Claude", "")), "Ada stopped Claude before it finished.");
+        assert_eq!(said(failed("Claude", "it broke", false)), "Claude could not do it just now (it broke).");
+        assert_eq!(said(failed("Claude", "it broke", true)), "Claude stopped before it could answer (it broke).");
+        assert_eq!(said(not_answered("Claude", "no network")), "Claude could not answer just now (no network).");
         assert_eq!(
-            cut_short("Claude"),
+            said(cut_short("Claude")),
             "Polybius is restarting before Claude finished: Claude carries on once Polybius is back."
         );
         assert_eq!(
-            limit_reached("Claude", &as_adjective(Duration::from_secs(3 * 3600)), &as_adjective(Duration::from_secs(600))),
+            said(limit_reached(
+                "Claude",
+                Some(as_adjective(Duration::from_secs(3 * 3600))),
+                as_adjective(Duration::from_secs(600))
+            )),
             "Claude's session reached its 3-hour limit and was closed after a 10-minute grace."
         );
         assert_eq!(
-            stuck("Claude", "30 minutes"),
+            said(stuck("Claude", crate::session_limit::duration_words(Duration::from_secs(1800)))),
             "Claude's session said nothing for 30 minutes with nothing of it at work, so it was taken as stuck and closed."
         );
-        assert_eq!(as_adjective(Duration::from_secs(3600)), "1-hour");
-        assert_eq!(as_adjective(Duration::from_secs(90 * 60)), "90-minute");
+        assert_eq!(said(as_adjective(Duration::from_secs(3600))), "1-hour");
+        assert_eq!(said(as_adjective(Duration::from_secs(90 * 60))), "90-minute");
         for words in
             [stopped("Ada", "Claude", "x"), failed("Claude", "x", true), session_ended("Claude"), session_closed("Claude")]
         {
+            let words = words.english();
             assert!(!words.contains(" I ") && !words.contains(" my ") && !words.contains(" me "), "{words}");
         }
     }
