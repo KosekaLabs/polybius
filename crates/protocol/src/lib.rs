@@ -362,8 +362,10 @@ pub struct AppearanceSignal {
 }
 
 /// A device of a person's, as Polybius knows it (`GET /api/parties/{id}/devices`): each browser they use it in keeps an
-/// id of its own and says, as it connects, its kind, a name guessed for it and how it shows Polybius. The person renames
-/// it, sets its kind or forgets it in the settings.
+/// id of its own and says, as it connects, its kind, a name guessed for it and how it shows Polybius. A browser new to
+/// Polybius that looks like one of the person's devices (Safari and the home-screen app on one phone) is taken as that
+/// device. The person renames it, sets its kind, merges it into another, splits a browser off it or forgets it in the
+/// settings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KnownDevice {
     pub id: Id,
@@ -379,6 +381,34 @@ pub struct KnownDevice {
     /// The id the browser keeps, told only to the device's person (so a page knows which is itself).
     #[serde(default)]
     pub key: Option<String>,
+    /// The browsers it is known by, each with the id it keeps, the one used last first: told only to the device's
+    /// person (empty for anyone else).
+    #[serde(default)]
+    pub browsers: Vec<DeviceBrowser>,
+}
+
+/// One of the browsers a device of one's own is known by: the id it keeps, which browser it is, when it was first seen
+/// and when it last connected.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceBrowser {
+    pub key: String,
+    /// Which browser: `safari`, `chrome`, `firefox`, `edge`, `opera`, `samsung`, `app` (Polybius added to the home
+    /// screen), or empty when it could not be told.
+    pub browser: String,
+    pub first_seen: Timestamp,
+    pub last_seen: Timestamp,
+}
+
+/// What `POST /api/me/devices/{id}/merge` takes: the device of one's own it becomes one with (its name and kind stay).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MergeDevice {
+    pub into: Id,
+}
+
+/// What `POST /api/me/devices/{id}/split` takes: the id of the browser that becomes a device of its own again.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SplitDevice {
+    pub key: String,
 }
 
 /// What `PATCH /api/me/devices/{id}` takes: a device's new name, or kind, each changed only if given.
