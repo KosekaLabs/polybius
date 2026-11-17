@@ -1,9 +1,10 @@
 //! What a published copy leaves out and rewrites: the patterns (written as a `.gitignore`'s, see
-//! `polybius_protocol::mirror`), and the address rewrites, with whom each address belongs to.
+//! `polybius_protocol::mirror`), the address rewrites, with whom each address belongs to, the text replacements, and
+//! what a branch's `.mirror-exempt` lets through the scan.
 
 use std::collections::HashMap;
 
-use polybius_protocol::mirror::{AddressRewrite, GITHUB};
+use polybius_protocol::mirror::{AddressRewrite, GITHUB, GITHUB_OF, Replacement};
 
 /// The most patterns, rewrites or words a mirror keeps, each.
 pub const MAX_ENTRIES: usize = 200;
@@ -200,6 +201,11 @@ impl Patterns {
 
     /// Whether the file at `path` is matched, itself or through a folder it is in.
     pub fn file(&self, path: &str) -> bool {
+        self.within(path, false)
+    }
+
+    /// Whether the file or folder at `path` is matched, itself or through a folder it is in.
+    pub fn within(&self, path: &str, folder: bool) -> bool {
         let mut at = 0;
         while let Some(slash) = path[at..].find('/') {
             if self.entry(&path[..at + slash], true) {
@@ -207,7 +213,7 @@ impl Patterns {
             }
             at += slash + 1;
         }
-        self.entry(path, false)
+        self.entry(path, folder)
     }
 }
 
@@ -252,6 +258,11 @@ pub fn clean_branches(given: &[String]) -> Result<Vec<String>, String> {
     Ok(kept)
 }
 
+/// Whether `name` could be a username named by a rewrite's `github:` target.
+fn username_like(name: &str) -> bool {
+    (1..=64).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
 /// Whether `text` is shaped like an address (`local@domain`, a `{user}` in it allowed), without what would break a
 /// commit's line.
 fn address_like(text: &str) -> bool {
@@ -263,7 +274,8 @@ fn address_like(text: &str) -> bool {
         && !plain.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | ',' | '"'))
 }
 
-/// Address rewrites as kept: each pattern an address's (`*@host.example`), each target `github` or an address.
+/// Address rewrites as kept: each pattern an address's (`*@host.example`), each target `github`, `github:username` or
+/// an address.
 pub fn clean_rewrites(given: &[AddressRewrite]) -> Result<Vec<AddressRewrite>, String> {
     let mut kept: Vec<AddressRewrite> = Vec::new();
     for rewrite in given {
@@ -275,10 +287,19 @@ pub fn clean_rewrites(given: &[AddressRewrite]) -> Result<Vec<AddressRewrite>, S
         if !address_like(&from.replace(['*', '?'], "x")) {
             return Err(format!("{from} is not an address's pattern (say *@host.example)."));
         }
-        if !to.eq_ignore_ascii_case(GITHUB) && !address_like(&to) {
+        let named = to.get(..GITHUB_OF.len()).filter(|p| p.eq_ignore_ascii_case(GITHUB_OF)).map(|_| &to[GITHUB_OF.len()..]);
+        if let Some(name) = named {
+            if !username_like(name) {
+                return Err(format!("{to}: github: is followed by someone's username."));
+            }
+        } else if !to.eq_ignore_ascii_case(GITHUB) && !address_like(&to) {
             return Err(format!("{to} is not an address, nor github."));
         }
-        let to = if to.eq_ignore_ascii_case(GITHUB) { GITHUB.to_owned() } else { to };
+        let to = match named {
+            Some(name) => format!("{GITHUB_OF}{}", name.to_lowercase()),
+            None if to.eq_ignore_ascii_case(GITHUB) => GITHUB.to_owned(),
+            None => to,
+        };
         if !kept.iter().any(|k| k.from == from) {
             kept.push(AddressRewrite { from, to });
         }
@@ -313,6 +334,50 @@ pub fn clean_words(given: &[String]) -> Result<Vec<String>, String> {
     Ok(unique)
 }
 
+/// The most a replacement's regular expression may take, compiled.
+const REGEX_SIZE: usize = 1 << 20;
+
+/// A replacement's regular expression (its text, escaped, if it is not one).
+fn compiled(replacement: &Replacement) -> Result<regex::bytes::Regex, String> {
+    let pattern = if replacement.regex { replacement.from.clone() } else { regex::escape(&replacement.from) };
+    regex::bytes::RegexBuilder::new(&pattern)
+        .size_limit(REGEX_SIZE)
+        .build()
+        .map_err(|e| format!("{} is not a regular expression Polybius reads: {e}", replacement.from))
+}
+
+/// Text replacements as kept: each text or regular expression one Polybius reads, finding something (never the empty
+/// text), with no control characters.
+pub fn clean_replacements(given: &[Replacement]) -> Result<Vec<Replacement>, String> {
+    let mut kept: Vec<Replacement> = Vec::new();
+    for replacement in given {
+        if replacement.from.trim().is_empty() {
+            if replacement.to.trim().is_empty() {
+                continue;
+            }
+            return Err(format!("What becomes {} is not said.", replacement.to));
+        }
+        let long = |t: &str| t.chars().count() > MAX_LENGTH;
+        let control = |t: &str| t.chars().any(char::is_control);
+        if long(&replacement.from) || long(&replacement.to) || control(&replacement.from) || control(&replacement.to) {
+            return Err(format!(
+                "{} is not a replacement Polybius makes (too long, or with control characters).",
+                replacement.from
+            ));
+        }
+        if compiled(replacement)?.is_match(b"") {
+            return Err(format!("{} would find the empty text everywhere.", replacement.from));
+        }
+        if !kept.contains(replacement) {
+            kept.push(replacement.clone());
+        }
+    }
+    if kept.len() > MAX_ENTRIES {
+        return Err(format!("At most {MAX_ENTRIES} replacements."));
+    }
+    Ok(kept)
+}
+
 /// A remote's host key as kept: `known_hosts` lines (`host type key`), or nothing.
 pub fn clean_host_key(given: &str) -> Result<String, String> {
     let lines: Vec<&str> = given.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
@@ -324,6 +389,113 @@ pub fn clean_host_key(given: &str) -> Result<String, String> {
         }
     }
     Ok(lines.join("\n"))
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Replacements.
+
+/// The text replacements, ready: each a regular expression over bytes, what it becomes, and whether that names its
+/// groups (a regular expression's) or is taken as it is.
+#[derive(Clone, Debug, Default)]
+pub struct Replacer(Vec<(regex::bytes::Regex, Vec<u8>, bool)>);
+
+impl Replacer {
+    /// The replacements given (as kept: refused if one cannot be read).
+    pub fn new(given: &[Replacement]) -> Result<Self, String> {
+        let mut ready = Vec::new();
+        for replacement in clean_replacements(given)? {
+            ready.push((compiled(&replacement)?, replacement.to.into_bytes(), replacement.regex));
+        }
+        Ok(Replacer(ready))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// `text` with every replacement made, in order; none if nothing changed.
+    pub fn apply(&self, text: &[u8]) -> Option<Vec<u8>> {
+        let mut now = std::borrow::Cow::Borrowed(text);
+        for (regex, to, groups) in &self.0 {
+            let replaced = if *groups {
+                regex.replace_all(&now, to.as_slice())
+            } else {
+                regex.replace_all(&now, regex::bytes::NoExpand(to))
+            };
+            if let std::borrow::Cow::Owned(changed) = replaced {
+                now = std::borrow::Cow::Owned(changed);
+            }
+        }
+        match now {
+            std::borrow::Cow::Owned(changed) if changed != text => Some(changed),
+            _ => None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What a branch lets through.
+
+/// What the branches' `.mirror-exempt` lets through the scan (see `polybius_protocol::mirror::EXEMPT_FILE`): files not
+/// searched for secrets, and texts (words, addresses, hosts) some files may hold.
+#[derive(Clone, Debug, Default)]
+pub struct Exempt {
+    pub secrets: Patterns,
+    /// Each text (a pattern, as a rewrite's address is: `*` any run of characters), in lowercase, with the files that
+    /// may hold what it matches.
+    texts: Vec<(String, Patterns)>,
+}
+
+impl Exempt {
+    /// The rules of a `.mirror-exempt` (or of several, one after the other) as they will be shown: trimmed, without
+    /// comments, blank lines or what cannot be read, each once, in order.
+    pub fn rules(text: &str) -> Vec<String> {
+        let mut kept: Vec<String> = Vec::new();
+        for line in text.lines().map(str::trim) {
+            if Self::read(line).is_some() && !kept.iter().any(|k| k == line) {
+                kept.push(line.to_owned());
+            }
+        }
+        kept
+    }
+
+    /// One rule: the text a file may hold (none: it is not searched for secrets), and the files it applies to.
+    fn read(line: &str) -> Option<(Option<String>, Pattern)> {
+        if line.starts_with('#') {
+            return None;
+        }
+        let (text, pattern) = match line.split_once(": ") {
+            Some((text, pattern)) if !text.trim().is_empty() => (Some(text.trim().to_lowercase()), pattern),
+            _ => (None, line),
+        };
+        Some((text, Pattern::parse(pattern).ok().flatten()?))
+    }
+
+    /// The rules given (as `rules` keeps them).
+    pub fn parse(rules: &[String]) -> Self {
+        let mut exempt = Exempt::default();
+        for (text, pattern) in rules.iter().filter_map(|line| Self::read(line)) {
+            match text {
+                None => exempt.secrets.0.push(pattern),
+                Some(text) => match exempt.texts.iter_mut().find(|(t, _)| *t == text) {
+                    Some((_, files)) => files.0.push(pattern),
+                    None => exempt.texts.push((text, Patterns(vec![pattern]))),
+                },
+            }
+        }
+        exempt
+    }
+
+    /// Whether the file at `path` may hold `text` (a word, an address or a host), whatever its case.
+    pub fn lets(&self, path: &str, text: &str) -> bool {
+        self.lets_at(path, false, text)
+    }
+
+    /// Whether the file or folder at `path` may hold `text` (in its name, for a folder).
+    pub fn lets_at(&self, path: &str, folder: bool, text: &str) -> bool {
+        let lower = text.to_lowercase();
+        self.texts.iter().any(|(t, files)| glob(t, &lower, true) && files.within(path, folder))
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -370,10 +542,18 @@ impl Rewriter {
     pub fn rewrite(&self, address: &str) -> Option<String> {
         let lower = address.to_lowercase();
         let rule = self.rules.iter().find(|r| glob(&r.from, &lower, true))?;
-        let owner = self.owners.get(&lower);
-        let user =
-            owner.map_or_else(|| address.rsplit_once('@').map_or(address, |(l, _)| l).to_owned(), |o| o.username.clone());
-        let template = if rule.to == GITHUB {
+        // Whose it is: the one the rule names, or the one it belongs to.
+        let named = rule.to.strip_prefix(GITHUB_OF);
+        let owner = match named {
+            Some(name) => self.owners.values().find(|o| o.username.eq_ignore_ascii_case(name)),
+            None => self.owners.get(&lower),
+        };
+        let user = match (owner, named) {
+            (Some(owner), _) => owner.username.clone(),
+            (None, Some(name)) => name.to_owned(),
+            (None, None) => address.rsplit_once('@').map_or(address, |(l, _)| l).to_owned(),
+        };
+        let template = if rule.to == GITHUB || named.is_some() {
             match owner.and_then(|o| o.github.clone()) {
                 Some(github) => return Some(github),
                 None => self.fallback.as_str(),
@@ -548,6 +728,76 @@ mod tests {
         ] {
             assert!(clean_rewrites(&[bad]).is_err());
         }
+    }
+
+    #[test]
+    fn a_rewrite_may_name_whose_github_address_it_becomes() {
+        let owners = HashMap::from([(
+            "ada@host.example".to_owned(),
+            Owner { username: "ada".into(), github: Some("7+ada@users.noreply.github.com".into()) },
+        )]);
+        let rules = clean_rewrites(&[
+            AddressRewrite { from: "ada@old.example".into(), to: "GitHub:Ada".into() },
+            AddressRewrite { from: "bo@old.example".into(), to: "github:bo".into() },
+        ])
+        .unwrap();
+        assert_eq!(rules[0].to, "github:ada");
+        let rewriter = Rewriter::new(rules, "{user}@users.noreply.invalid".into(), owners);
+        assert_eq!(rewriter.rewrite("Ada@old.example").as_deref(), Some("7+ada@users.noreply.github.com"));
+        // Someone with no GitHub account linked, or no one known: the fallback, with the name the rule gives.
+        assert_eq!(rewriter.rewrite("bo@old.example").as_deref(), Some("bo@users.noreply.invalid"));
+        for bad in ["github:", "github:a b", "github:<x>"] {
+            assert!(clean_rewrites(&[AddressRewrite { from: "x@y.example".into(), to: bad.into() }]).is_err(), "{bad}");
+        }
+    }
+
+    fn replacement(from: &str, to: &str, regex: bool) -> Replacement {
+        Replacement { from: from.into(), to: to.into(), regex }
+    }
+
+    #[test]
+    fn texts_are_replaced_in_order() {
+        let replacer = Replacer::new(&[
+            replacement("Garden", "Orchard", false),
+            replacement(r"(?i)\bgarden(s?)\b", "orchard$1", true),
+            replacement("$1.example", "a.example", false),
+            replacement("orchard plan", "plan", false),
+        ])
+        .unwrap();
+        assert_eq!(
+            replacer.apply(b"The Garden, the gardens, gardening; GARDEN. $1.example\n").as_deref(),
+            Some(&b"The Orchard, the orchards, gardening; orchard. a.example\n"[..])
+        );
+        // Each sees what those before it left.
+        assert_eq!(replacer.apply(b"the garden plan").as_deref(), Some(&b"the plan"[..]));
+        assert_eq!(replacer.apply(b"nothing here"), None);
+        assert!(Replacer::new(&[]).unwrap().is_empty());
+        // Not UTF-8: replaced all the same, the rest left as it is.
+        assert_eq!(replacer.apply(b"\xffGarden").as_deref(), Some(&b"\xffOrchard"[..]));
+        // What is refused: a regular expression that cannot be read, or finds the empty text; a text with a line's end.
+        for bad in [replacement("(", "x", true), replacement("a*", "x", true), replacement("a\nb", "x", false)] {
+            assert!(clean_replacements(std::slice::from_ref(&bad)).is_err(), "{bad:?}");
+        }
+        assert!(clean_replacements(&[replacement("", "x", false)]).is_err());
+        // Blanks dropped, each once.
+        let kept =
+            clean_replacements(&[replacement("a", "b", false), replacement(" ", "", false), replacement("a", "b", false)]);
+        assert_eq!(kept.unwrap(), [replacement("a", "b", false)]);
+    }
+
+    #[test]
+    fn a_branch_says_what_the_scan_lets_through() {
+        let text = "# Test data: ours\nsrc/keys_test.rs\n\nvendor/\nAtlas: NOTICE\nada@*: SECURITY.md\natlas: docs/\n!bad\nsrc/keys_test.rs\n";
+        let rules = Exempt::rules(text);
+        assert_eq!(rules, ["src/keys_test.rs", "vendor/", "Atlas: NOTICE", "ada@*: SECURITY.md", "atlas: docs/"]);
+        let exempt = Exempt::parse(&rules);
+        assert!(exempt.secrets.file("src/keys_test.rs") && exempt.secrets.file("vendor/x/y.js"));
+        assert!(!exempt.secrets.file("NOTICE"));
+        assert!(exempt.lets("NOTICE", "atlas") && exempt.lets("NOTICE", "ATLAS") && exempt.lets("docs/a/b.md", "atlas"));
+        assert!(exempt.lets_at("docs", true, "atlas") && !exempt.lets_at("docs", false, "atlas"));
+        assert!(!exempt.lets("README.md", "atlas") && !exempt.lets("NOTICE", "orbit"));
+        // A text may be a pattern, as a rewrite's address is.
+        assert!(exempt.lets("SECURITY.md", "Ada@Corp.example") && !exempt.lets("SECURITY.md", "bo@corp.example"));
     }
 
     #[test]

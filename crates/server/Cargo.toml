@@ -31,6 +31,8 @@ p256 = { version = "0.13.2", default-features = false, features = [
   "std",
 ] }
 polybius-protocol = { workspace = true }
+# The texts a channel's published copy replaces (already built for the database's engine).
+regex = "1.13.1"
 reqwest = { version = "0.13.5", default-features = false, features = [
   "json",
   "rustls",

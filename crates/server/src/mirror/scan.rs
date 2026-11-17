@@ -1,23 +1,26 @@
 //! The scan before anything is pushed: every object a push would send is read, and the push is refused if any of it
 //! holds what must not go out:
 //!
-//! - a path left out (a twin's tree holding one: the filter missed it), or a `.internal`;
+//! - a path left out (a twin's tree holding one: the filter missed it), or a `.internal` or `.mirror-exempt`;
 //! - an internal address (one a rewrite names) in a commit's author or committer, its message, or a file, or an
 //!   internal host (a rewrite's domain) named in a file;
 //! - something shaped like a secret, in a message or a file, as reading the server hides them (`server_read::secrets`:
 //!   private keys, tokens, passwords in addresses, values of settings named as secret); files the settings let through
-//!   (`allow`) are not searched for secrets;
+//!   (`allow`), or the branches' `.mirror-exempt`, are not searched for secrets;
 //! - one of the words that must not go out, in a path, a message or a file, as a whole word, whatever its case.
+//!
+//! A file the branches' `.mirror-exempt` lets hold a word, an address or a host is not refused for holding it (in its
+//! text or its name); a commit's message always is.
 //!
 //! A finding says where (the file and its line, or the commit), never the secret itself. Binary files are not read.
 
 use std::{collections::HashSet, path::Path};
 
-use polybius_protocol::mirror::{Finding, FindingKind, INTERNAL_FILE};
+use polybius_protocol::mirror::{EXEMPT_FILE, Finding, FindingKind, INTERNAL_FILE};
 
 use super::{
     export::Objects,
-    rules::{Patterns, Rewriter, addresses_in, glob},
+    rules::{Exempt, Patterns, Rewriter, addresses_in, glob},
 };
 use crate::{
     repos::Git,
@@ -39,6 +42,7 @@ pub struct Rules {
     pub allow: Patterns,
     pub words: Vec<String>,
     pub rewriter: Rewriter,
+    pub exempt: Exempt,
 }
 
 /// What the scan found: those kept to be shown, and how many in all.
@@ -92,6 +96,8 @@ fn text(
 ) -> (Vec<Finding>, u64) {
     let mut found = Vec::new();
     let mut total = 0;
+    // (A file the branches let hold what is found.)
+    let lets = |found: &str| path.is_some_and(|p| rules.exempt.lets(p, found));
     let mut add = |kind: FindingKind, line: usize, what: String| {
         total += 1;
         if found.len() < PER_FILE {
@@ -109,7 +115,7 @@ fn text(
             add(FindingKind::Secret, n, "Something shaped like a secret (a key, a token or a password).".into());
         }
         for (start, end) in addresses_in(line) {
-            if rules.rewriter.internal(&line[start..end]) {
+            if rules.rewriter.internal(&line[start..end]) && !lets(&line[start..end]) {
                 add(FindingKind::Address, n, format!("An internal address: {}.", &line[start..end]));
             }
         }
@@ -121,7 +127,7 @@ fn text(
             }
             for host in hosts_in(&outside) {
                 let lower = host.to_lowercase();
-                if hosts.iter().any(|h| glob(h, &lower, true)) {
+                if hosts.iter().any(|h| glob(h, &lower, true)) && !lets(&lower) {
                     add(FindingKind::Address, n, format!("An internal host: {host}."));
                 }
             }
@@ -129,7 +135,7 @@ fn text(
         if !rules.words.is_empty() {
             let lower = line.to_lowercase();
             for word in &rules.words {
-                if holds_word(&lower, word) {
+                if holds_word(&lower, word) && !lets(word) {
                     add(FindingKind::Word, n, format!("The word “{word}”."));
                 }
             }
@@ -146,7 +152,8 @@ async fn search(rules: &Rules, hosts: &[String], files: Vec<(String, Vec<u8>)>) 
         let mut total = 0;
         for (path, content) in files {
             let body = String::from_utf8_lossy(&content);
-            let (more, count) = text(&rules, &hosts, Some(&path), None, &body, !rules.allow.file(&path));
+            let searched = !rules.allow.file(&path) && !rules.exempt.secrets.file(&path);
+            let (more, count) = text(&rules, &hosts, Some(&path), None, &body, searched);
             found.extend(more);
             total += count;
         }
@@ -252,12 +259,12 @@ async fn walk(
         let folder = entry.folder();
         let at =
             |kind, what: String| Finding { kind, path: Some(path.clone()), line: None, commit: Some(commit.to_owned()), what };
-        if rules.exclude.entry(&path, folder) || (prefix.is_empty() && name == INTERNAL_FILE) {
+        if rules.exclude.entry(&path, folder) || (prefix.is_empty() && [INTERNAL_FILE, EXEMPT_FILE].contains(&name.as_str())) {
             found.add(at(FindingKind::Excluded, "A path that is left out.".into()));
             continue;
         }
         let lower = name.to_lowercase();
-        for word in rules.words.iter().filter(|w| holds_word(&lower, w)) {
+        for word in rules.words.iter().filter(|w| holds_word(&lower, w) && !rules.exempt.lets_at(&path, folder, w)) {
             found.add(at(FindingKind::Word, format!("The word “{word}” in its name.")));
         }
         if folder {

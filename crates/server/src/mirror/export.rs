@@ -7,9 +7,10 @@
 //! time too): made again from nothing, a history is the same commit for commit.
 //!
 //! - Its tree is the commit's without the paths left out (the settings' patterns, the branch's `.internal`, and that
-//!   file itself); a folder left empty goes.
+//!   file itself and `.mirror-exempt`); a folder left empty goes. Its text files have the settings' replacements made
+//!   (a file is text unless it holds a NUL in its first 8,000 bytes, as git tells; a symbolic link is left as it is).
 //! - Its author and committer keep their names and dates; their addresses are rewritten (see `rules::Rewriter`), and so
-//!   are the addresses in its message.
+//!   are the addresses in its message, which then has the replacements made too.
 //! - A commit that changed only what is left out has no twin of its own: its children go on its parent's twin (a merge
 //!   too, once its parents' twins are one). A commit that was empty to begin with keeps its twin.
 //! - A signature over the commit holds nothing over its twin: the twin is signed again with the key of the one who
@@ -27,7 +28,7 @@ use tokio::{
     process::{Child, ChildStdin, ChildStdout},
 };
 
-use super::rules::{Patterns, Rewriter};
+use super::rules::{Patterns, Replacer, Rewriter};
 use crate::{
     repos::Git,
     work::signed::{Raw, person_in, with_signature},
@@ -219,6 +220,9 @@ pub struct Exporter<'a> {
     trees: TreeWriter,
     exclude: &'a Patterns,
     rewriter: &'a Rewriter,
+    replacer: &'a Replacer,
+    /// What each file became once the replacements were made, by its blob's id (itself if nothing changed).
+    replaced: HashMap<String, String>,
     /// Whose keys sign the twins of signed commits: each key by the address of the one who committed (lowercase).
     signers: &'a HashMap<String, PathBuf>,
     /// What each tree became, by its id, where it is, and the rules it was filtered by (none: left empty).
@@ -232,11 +236,13 @@ pub struct Exporter<'a> {
 }
 
 impl<'a> Exporter<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         git: &'a Git,
         repo: &Path,
         exclude: &'a Patterns,
         rewriter: &'a Rewriter,
+        replacer: &'a Replacer,
         signers: &'a HashMap<String, PathBuf>,
         twins: Twins,
         sha256: bool,
@@ -248,6 +254,8 @@ impl<'a> Exporter<'a> {
             trees: TreeWriter::start(git, repo)?,
             exclude,
             rewriter,
+            replacer,
+            replaced: HashMap::new(),
             signers,
             filtered: HashMap::new(),
             internal: HashMap::new(),
@@ -284,8 +292,37 @@ impl<'a> Exporter<'a> {
         Ok((self.exclude.with(more), marked.id))
     }
 
-    /// The tree `tree` (at `prefix`, from the top) without what `rules` leave out: its id (itself, if nothing went),
-    /// or none if nothing is left in it.
+    /// The file `id` (a blob) with the replacements made: its id, itself if nothing changed (or it is binary).
+    async fn replace_in(&mut self, id: &str) -> Result<String, String> {
+        if let Some(done) = self.replaced.get(id) {
+            return Ok(done.clone());
+        }
+        let content = match self.objects.read(id).await? {
+            Some((kind, content)) if kind == "blob" => content,
+            _ => return Err(format!("the file {id} is not there")),
+        };
+        let binary = content.iter().take(8000).any(|b| *b == 0);
+        let made = match if binary { None } else { self.replacer.apply(&content) } {
+            None => id.to_owned(),
+            Some(changed) => {
+                let made = self
+                    .git
+                    .run(&self.repo, &["hash-object", "-t", "blob", "-w", "--stdin"], Some(changed), 1024)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let new = made.text().trim().to_owned();
+                if !made.ok || !crate::repos::is_object_id(&new) {
+                    return Err(format!("git hash-object failed: {}", made.stderr.trim()));
+                }
+                new
+            }
+        };
+        self.replaced.insert(id.to_owned(), made.clone());
+        Ok(made)
+    }
+
+    /// The tree `tree` (at `prefix`, from the top) without what `rules` leave out, its files' texts replaced: its id
+    /// (itself, if nothing changed), or none if nothing is left in it.
     async fn filter(&mut self, tree: &str, prefix: &str, rules: &Patterns, key: &str) -> Result<Option<String>, String> {
         let memo = (tree.to_owned(), prefix.to_owned(), key.to_owned());
         if let Some(done) = self.filtered.get(&memo) {
@@ -297,7 +334,8 @@ impl<'a> Exporter<'a> {
             let name = entry.named();
             let path = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
             let folder = entry.folder();
-            if (prefix.is_empty() && name == polybius_protocol::mirror::INTERNAL_FILE) || rules.entry(&path, folder) {
+            let control = [polybius_protocol::mirror::INTERNAL_FILE, polybius_protocol::mirror::EXEMPT_FILE];
+            if (prefix.is_empty() && control.contains(&name.as_str())) || rules.entry(&path, folder) {
                 changed = true;
                 continue;
             }
@@ -310,6 +348,10 @@ impl<'a> Exporter<'a> {
                     }
                     None => changed = true,
                 }
+            } else if !self.replacer.is_empty() && entry.file() && entry.mode != "120000" {
+                let id = self.replace_in(&entry.id).await?;
+                changed |= id != entry.id;
+                kept.push(Entry { id, ..entry });
             } else {
                 kept.push(entry);
             }
@@ -364,6 +406,7 @@ impl<'a> Exporter<'a> {
             Ok(text) => self.rewriter.text(text).into_bytes(),
             Err(_) => raw.message.clone(),
         };
+        let message = self.replacer.apply(&message).unwrap_or(message);
         let signed = raw.fields.iter().any(|(k, _)| k == "gpgsig" || k == "gpgsig-sha256");
         let merged_tag = raw.fields.iter().any(|(k, _)| k == "mergetag");
         if filtered == tree
