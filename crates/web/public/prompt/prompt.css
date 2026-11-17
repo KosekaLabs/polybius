@@ -171,6 +171,13 @@
 	background-color: var(--pbx-selection);
 }
 
+/* What passes behind the box (a code block, a picture) shows through it, blurred: the placeholder and the round
+   buttons keep a soft halo of the background's colour around them, and are a step stronger than quiet text, so they
+   read over anything. */
+.pbx {
+	--pbx-halo: 0 0 1px var(--pbx-bg), 0 0 4px var(--pbx-bg), 0 0 10px var(--pbx-bg), 0 0 16px var(--pbx-bg);
+}
+
 .pbx-placeholder {
 	position: absolute;
 	z-index: 1;
@@ -178,7 +185,8 @@
 	left: calc(var(--pbx-inset) + var(--pbx-left, var(--pbx-tools)) + var(--pbx-s));
 	right: calc(var(--pbx-inset) + 32px + var(--pbx-s));
 	overflow: hidden;
-	color: var(--pbx-faint);
+	color: var(--pbx-muted);
+	text-shadow: var(--pbx-halo);
 	white-space: nowrap;
 	text-overflow: ellipsis;
 	pointer-events: none;
@@ -619,6 +627,16 @@
 .pbx-round .pbx-icon {
 	width: 18px;
 	height: 18px;
+}
+
+.pbx .pbx-attach,
+.pbx .pbx-record {
+	color: var(--pbx-text);
+}
+
+.pbx-attach .pbx-icon,
+.pbx-record .pbx-icon {
+	filter: drop-shadow(0 0 1px var(--pbx-bg)) drop-shadow(0 0 4px var(--pbx-bg)) drop-shadow(0 0 8px var(--pbx-bg));
 }
 
 /* Attach and record (or the recording's pill), side by side at the box's start. */
