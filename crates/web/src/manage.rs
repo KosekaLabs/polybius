@@ -459,6 +459,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
     };
     let looks = crate::looks::section(store, id);
     let archived = crate::archived_reading::section(store, id);
+    let memory = crate::memory::agent_section(store, id);
     let folders = if may_give_server {
         let section = crate::agent_access::folders_section(store, id);
         view! {
@@ -539,6 +540,10 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
             div {
                 span(class="label") { (tr("Archived channels")) }
                 (archived)
+            }
+            div {
+                span(class="label") { (tr("Memory")) }
+                (memory)
             }
             (folders)
             (reads)

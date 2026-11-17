@@ -29,6 +29,7 @@ mod live;
 mod looks;
 mod manage;
 mod markdown;
+mod memory;
 mod menu;
 mod message_history;
 mod monitor;
