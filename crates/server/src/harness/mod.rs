@@ -14,8 +14,12 @@
 //!
 //! The process itself is Polybius's: `resident` spawns and keeps a session, `jobs::follow` a piece of work run once.
 //! The container is the same for every harness (`work::view`); a driver adds only its own program and environment.
+//! Each agent's harness, provider, model and effort are a setting (`setting`): only Claude Code can be chosen yet, and
+//! OpenCode's driver is a stub (`opencode`) that says it is not available.
 
 pub mod claude_code;
+pub mod opencode;
+pub mod setting;
 
 use std::{ffi::OsString, path::PathBuf};
 
@@ -23,13 +27,39 @@ use std::{ffi::OsString, path::PathBuf};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     ClaudeCode,
+    OpenCode,
 }
 
 impl Kind {
+    /// Every harness, in the order the settings list them.
+    pub const ALL: [Kind; 2] = [Kind::ClaudeCode, Kind::OpenCode];
+
+    /// How the setting keeps it.
+    pub fn id(self) -> &'static str {
+        match self {
+            Kind::ClaudeCode => "claude-code",
+            Kind::OpenCode => "opencode",
+        }
+    }
+
     /// Its name, as people read it.
     pub fn name(self) -> &'static str {
         match self {
             Kind::ClaudeCode => "Claude Code",
+            Kind::OpenCode => "OpenCode",
+        }
+    }
+
+    /// The harness kept as `id`, if it is one.
+    pub fn of(id: &str) -> Option<Kind> {
+        Kind::ALL.into_iter().find(|kind| kind.id() == id.trim())
+    }
+
+    /// Whether Polybius can run it yet (OpenCode's driver is not built: it is shown as coming).
+    pub fn ready(self) -> bool {
+        match self {
+            Kind::ClaudeCode => true,
+            Kind::OpenCode => opencode::READY,
         }
     }
 }
@@ -163,12 +193,29 @@ pub enum ToolKind {
     Other { name: String },
 }
 
-/// The harness `kind`, set up from the agent's configuration: Claude Code runs the program the configuration names.
+/// The harness `kind` (the agent's setting, see `setting`), set up from the agent's configuration: Claude Code runs the
+/// program the configuration names; a harness Polybius cannot run yet says so as it is launched.
 pub fn driver(kind: Kind, agent: &crate::agents::Agent) -> Result<Box<dyn Harness>, String> {
     match (kind, &agent.backend) {
-        (Kind::ClaudeCode, crate::agents::Backend::ClaudeCode { bin, .. }) => {
-            Ok(Box::new(claude_code::ClaudeCode::find(bin)?))
-        }
+        (Kind::ClaudeCode, crate::agents::Backend::ClaudeCode { bin, .. }) => Ok(Box::new(claude_code::ClaudeCode::find(bin)?)),
         (Kind::ClaudeCode, _) => Err("not Claude Code".into()),
+        (Kind::OpenCode, _) => Ok(Box::new(opencode::OpenCode)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn harnesses_by_their_ids() {
+        for kind in Kind::ALL {
+            assert_eq!(Kind::of(kind.id()), Some(kind));
+        }
+        assert_eq!(Kind::of(" claude-code "), Some(Kind::ClaudeCode));
+        assert_eq!(Kind::of("codex"), None);
+        assert_eq!((Kind::ClaudeCode.name(), Kind::OpenCode.name()), ("Claude Code", "OpenCode"));
+        // Only Claude Code runs yet; OpenCode is coming.
+        assert!(Kind::ClaudeCode.ready() && !Kind::OpenCode.ready());
     }
 }
