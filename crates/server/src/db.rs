@@ -516,6 +516,54 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (message_id, n)
     );
     ",
+    // 34: the agents' memory (see `memory`): each memory an agent keeps (an episode, a fact or a skill), with its key
+    // (a fact's, a skill's slug), its text, its audience (`workspace`, `channel`, `member`, `agent`; the channel or the
+    // member in `audience_id`, 0 for none), whom it is about, when it comes due (a commitment), where it was written,
+    // for whom and by whom, whether it is pinned, its state (`active`, `proposed`, `forgotten`, with why), whether an
+    // import brought it, and how many times its text was written; one active memory per agent, kind, audience and key.
+    // Each earlier text of a memory, with who wrote it and when, who replaced it, when and why. The agents there are
+    // keep their own memory file until a head moves them to Polybius's (`agent_memory_<id>`: `own`).
+    "
+    CREATE TABLE memories (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        agent_id INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        key TEXT,
+        summary TEXT,
+        text TEXT NOT NULL,
+        audience TEXT NOT NULL,
+        audience_id INTEGER NOT NULL DEFAULT 0,
+        subject_id INTEGER,
+        due_at INTEGER,
+        source_channel INTEGER,
+        source_thread INTEGER,
+        source_message INTEGER,
+        asked_by INTEGER,
+        written_by INTEGER,
+        pinned INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL,
+        imported INTEGER NOT NULL DEFAULT 0,
+        revision INTEGER NOT NULL DEFAULT 1,
+        reason TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX memories_by_agent ON memories(agent_id, status, kind);
+    CREATE UNIQUE INDEX memories_one_per_key ON memories(agent_id, kind, audience, audience_id, key) WHERE status = 'active';
+    CREATE TABLE memory_revisions (
+        memory_id INTEGER NOT NULL,
+        revision INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        summary TEXT,
+        written_by INTEGER,
+        written_at INTEGER NOT NULL,
+        replaced_by INTEGER,
+        replaced_at INTEGER NOT NULL,
+        reason TEXT,
+        PRIMARY KEY (memory_id, revision)
+    );
+    INSERT OR IGNORE INTO settings (key, value) SELECT 'agent_memory_' || CAST(id AS TEXT), 'own' FROM users WHERE is_agent = 1;
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:

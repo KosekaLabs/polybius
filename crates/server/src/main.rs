@@ -36,6 +36,7 @@ mod jobs;
 mod layout;
 mod live;
 mod looks;
+mod memory;
 mod message_edits;
 mod monitor;
 mod notices;
@@ -317,6 +318,16 @@ fn api() -> Router<AppState> {
         .route("/agents/{id}/folders", get(agent_access::view_folders).put(agent_access::edit_folders))
         .route("/agents/{id}/gpu", get(agent_access::view_gpu).put(agent_access::edit_gpu))
         .route("/agents/{id}/server", get(server_read::view).put(server_read::edit))
+        .route("/agents/{id}/memory", get(memory::api::list).delete(memory::api::erase_all))
+        .route("/agents/{id}/memory/core", get(memory::api::core))
+        .route("/agents/{id}/memory/source", get(memory::api::source).put(memory::api::set_source))
+        .route("/agents/{id}/memory/import", post(memory::api::import))
+        .route("/agents/{id}/memory/decide", post(memory::api::decide))
+        .route("/agents/{id}/memory/mine", get(memory::api::mine).delete(memory::api::erase_mine))
+        .route("/channels/{id}/memory", get(memory::api::of_channel))
+        .route("/memories/{id}", patch(memory::api::edit).delete(memory::api::erase))
+        .route("/memories/{id}/forget", post(memory::api::forget))
+        .route("/memories/{id}/history", get(memory::api::history))
         .route("/pulls/{id}/merge", post(pulls::merge))
         .route("/pulls/{id}/comments", get(comments::list))
         .route("/pulls/{id}/conflicts", get(conflicts::list))
@@ -578,7 +589,7 @@ fn main() -> Result<()> {
     // nothing else of the server runs there.
     match args.first().map(String::as_str) {
         Some("mcp-approve") => return approvals::relay(args.get(1)),
-        Some("mcp-workspace") => return agent_tools::relay(args.get(1), args.get(2)),
+        Some("mcp-workspace") => return agent_tools::relay(args.get(1), args.get(2..).unwrap_or_default()),
         // The hook Claude Code runs before each subagent, which asks the server whether it may start.
         Some("subagent-gate") => return subagents::gate(args.get(1)),
         _ => {}

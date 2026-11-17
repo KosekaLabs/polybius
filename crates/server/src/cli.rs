@@ -62,6 +62,13 @@ Commands:
   monitor allow USERNAME       Lets a member, or an agent, watch the server's resources in the web app (an admin
                                always may).
   monitor deny USERNAME        Takes that back.
+  memory                       Says where each agent's memory comes from (Polybius's, or its own file), and how
+                               much it keeps.
+  memory import --agent USERNAME [--file PATH] [--dry-run]
+                               Imports an agent's old memory file (its own, or the one set aside when it moved to
+                               Polybius's memory; or PATH): one job of the agent, the file read only, sorting it
+                               into proposals for the heads to accept in the settings (--dry-run: only says what it
+                               would do).
   agent                        Says how the agent is set up, and whether it can work in repositories.
   agent model ID|default       Sets the agent's model (claude-opus-5-5, claude-fable-5-2, claude-sonnet-5-5…).
   agent effort LEVEL|default   Sets how hard it thinks: low, medium, high, xhigh (extra) or max.
@@ -150,6 +157,13 @@ pub async fn run(args: Vec<String>) -> Result<()> {
                     bail!("Nothing was deleted.");
                 }
                 words.push("--yes".to_owned());
+            }
+            // (A memory file to import, likewise.)
+            if words.first().is_some_and(|w| w == "memory")
+                && let Some(at) = words.iter().position(|w| w == "--file")
+                && let Some(path) = words.get_mut(at + 1)
+            {
+                *path = std::path::absolute(&*path).context(format!("Could not find {path}."))?.to_string_lossy().into_owned();
             }
             let takes_path = matches!(words.first().map(String::as_str), Some("import" | "export"))
                 || (words.first().is_some_and(|w| w == "conduct") && words.get(1).is_some_and(|w| w == "edit"));
@@ -321,6 +335,55 @@ pub(crate) fn size(bytes: i64) -> String {
     }
 }
 
+/// `polybius memory`: where each agent's memory comes from, and how much it keeps.
+async fn memory_summary(state: &AppState) -> std::result::Result<String, String> {
+    let agents: Vec<User> = crate::auth::all_users(&state.db).await.map_err(said)?.into_iter().filter(|u| u.is_agent).collect();
+    if agents.is_empty() {
+        return Ok("No agent yet.".into());
+    }
+    let mut lines = Vec::new();
+    for agent in agents {
+        let memories = crate::memory::of_agent(&state.db, agent.id).await.map_err(said)?;
+        let count = |status: polybius_protocol::memory::MemoryStatus| memories.iter().filter(|m| m.status == status).count();
+        let from = if crate::memory::session::polybius(state, agent.id).await { "Polybius's memory" } else { "its own file" };
+        lines.push(format!(
+            "{} (@{}): {from}; {} memories kept, {} proposed.",
+            agent.display_name,
+            agent.username,
+            count(polybius_protocol::memory::MemoryStatus::Active),
+            count(polybius_protocol::memory::MemoryStatus::Proposed)
+        ));
+    }
+    Ok(lines.join("\n"))
+}
+
+/// `polybius memory import --agent USERNAME [--file PATH] [--dry-run]`: imports an agent's old memory file, as the first
+/// head (see `memory::import`). It runs in the server, which must be running (`serving`), unless it is only a dry run.
+async fn memory_import(state: &AppState, rest: &[&str], serving: bool) -> std::result::Result<String, String> {
+    let usage = || "Usage: polybius memory import --agent USERNAME [--file PATH] [--dry-run]".to_owned();
+    let (mut agent, mut file, mut dry_run) = (None, None, false);
+    let mut words = rest.iter();
+    while let Some(word) = words.next() {
+        match *word {
+            "--agent" => agent = Some(words.next().ok_or_else(usage)?.trim_start_matches('@')),
+            "--file" => file = Some(PathBuf::from(words.next().ok_or_else(usage)?)),
+            "--dry-run" => dry_run = true,
+            _ => return Err(usage()),
+        }
+    }
+    let username = agent.ok_or_else(usage)?;
+    let users = crate::auth::all_users(&state.db).await.map_err(said)?;
+    let agent = users
+        .into_iter()
+        .find(|u| u.is_agent && u.username.eq_ignore_ascii_case(username))
+        .ok_or_else(|| format!("No agent here is called @{username}."))?;
+    let by = first_head(state).await?;
+    if !serving && !dry_run {
+        return Err("The import runs in the server: start it first.".into());
+    }
+    crate::memory::import::start(state, &agent, &by, file, dry_run).await
+}
+
 /// Does a command (not `serve`, `help` or `restore`), through the server (`serving`) or on the workspace directly.
 async fn execute(state: &AppState, words: &[String], serving: bool) -> std::result::Result<String, String> {
     let rest: Vec<&str> = words.iter().skip(1).map(String::as_str).collect();
@@ -367,6 +430,8 @@ async fn execute(state: &AppState, words: &[String], serving: bool) -> std::resu
             let now = if on { "is a head of the workspace now" } else { "is no longer a head of the workspace" };
             Ok(format!("{} (@{}) {now}.", person.display_name, person.username))
         }
+        ("memory", []) => memory_summary(state).await,
+        ("memory", ["import", rest @ ..]) => memory_import(state, rest, serving).await,
         ("keys", []) => crate::signing::listing(state).await,
         ("keys", ["show", username]) => crate::signing::shown(state, username).await,
         ("channels", []) => {

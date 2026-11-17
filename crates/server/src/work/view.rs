@@ -289,6 +289,18 @@ impl View {
         view
     }
 
+    /// The view, with the agent's memory as Polybius keeps it (see `memory::session`): `core`, a file on the server, read
+    /// only where Claude Code reads its memory, and each of `hidden` (its own memory files set aside, in its folder, by
+    /// name) shown empty.
+    pub fn with_memory(mut self, core: &Path, hidden: &[String]) -> View {
+        let file = self.config.join(crate::memory::session::FILE);
+        self.binds.push(Bind::new(core, file, false));
+        for name in hidden.iter().filter(|n| !n.contains('/') && !n.is_empty()) {
+            self.binds.push(Bind::new("/dev/null", self.config.join(name), false));
+        }
+        self
+    }
+
     /// The agent's home in the container.
     pub fn home(&self) -> &Path {
         &self.home
@@ -750,6 +762,27 @@ mod tests {
             assert_eq!(view.shown(&host), None, "{}", host.display());
         }
         let _ = layout;
+    }
+
+    #[test]
+    fn on_polybiuss_memory_the_core_is_read_where_claude_code_reads_its_memory() {
+        let (_, view) = sample(false, true);
+        let at = |path: &str| PathBuf::from("/srv/space").join(path);
+        let core = at("agent-sessions/4-9/memory-core.md");
+        let view = view.with_memory(&core, &["CLAUDE.md.before-memory".to_owned(), "../escape".to_owned()]);
+        let bound: Vec<(PathBuf, PathBuf, bool)> =
+            view.binds().iter().map(|b| (b.host.clone(), b.container.clone(), b.rw)).collect();
+        // Last, over the agent's home: the core read only, its old file shown empty (and nothing outside its folder).
+        let last = [
+            (core.clone(), PathBuf::from("/home/claude/.claude/CLAUDE.md"), false),
+            (PathBuf::from("/dev/null"), PathBuf::from("/home/claude/.claude/CLAUDE.md.before-memory"), false),
+        ];
+        assert_eq!(bound[bound.len() - 2..], last[..]);
+        assert_eq!(view.host_of(Path::new("/home/claude/.claude/CLAUDE.md")), Some(core));
+        let args: Vec<String> = view.args().iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        let home = args.iter().position(|a| a == "/home/claude").unwrap();
+        let file = args.iter().position(|a| a == "/home/claude/.claude/CLAUDE.md").unwrap();
+        assert!(home < file, "the core is bound over the home, after it");
     }
 
     #[test]
