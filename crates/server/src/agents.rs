@@ -295,13 +295,21 @@ pub async fn setup(state: &AppState) -> ApiResult<Option<AgentSetup>> {
     let problem = crate::work::unable(state, &agent).await;
     // (Only Claude Code works in the workspace, so only it has permissions.)
     let works_with_tools = matches!(agent.backend, Backend::ClaudeCode { .. });
-    // (The harnesses are for an agent that works in the workspace: OpenCode is listed, as coming.)
-    let harness = crate::harness::setting::of_agent(&state.db, &agent.username).await.kind();
+    // (The harnesses are for an agent that works in the workspace: OpenCode can be chosen once there is a provider.)
+    let choice = crate::harness::setting::of_agent(&state.db, &agent.username).await;
+    let harness = choice.kind();
+    let providers = crate::providers::choices(state).await;
     let harnesses = Kind::ALL
         .into_iter()
         .filter(|_| works_with_tools)
-        .map(|kind| HarnessChoice { id: kind.id().to_owned(), label: kind.name().to_owned(), ready: kind.ready() })
+        .map(|kind| HarnessChoice {
+            id: kind.id().to_owned(),
+            label: kind.name().to_owned(),
+            ready: kind.ready() && (kind != Kind::OpenCode || !providers.is_empty()),
+        })
         .collect();
+    // Through OpenCode, its provider's models (listed by the provider, on the page); no effort of Claude's.
+    let opencode = harness == Kind::OpenCode;
     let (signed_in, can_sign_in) = match &agent.backend {
         Backend::ClaudeCode { bin, .. } => {
             let signed = crate::work::signed_in(bin, &state.layout).await;
@@ -315,10 +323,13 @@ pub async fn setup(state: &AppState) -> ApiResult<Option<AgentSetup>> {
         backend: kind_name(&agent.backend).to_owned(),
         harness: harness.id().to_owned(),
         harnesses,
-        model,
-        effort,
-        models: if claude { choices(&MODELS) } else { Vec::new() },
-        efforts: if claude { choices(&EFFORTS) } else { Vec::new() },
+        provider: choice.provider.clone().filter(|_| opencode),
+        providers: if works_with_tools { providers } else { Vec::new() },
+        // (Through OpenCode, only the model chosen for it: the environment's is a Claude model.)
+        model: if opencode { choice.model.clone() } else { model },
+        effort: effort.filter(|_| !opencode),
+        models: if claude && !opencode { choices(&MODELS) } else { Vec::new() },
+        efforts: if claude && !opencode { choices(&EFFORTS) } else { Vec::new() },
         permissions: permissions_in(&state.db).await.to_owned(),
         permission_modes: if works_with_tools { choices(&PERMISSIONS) } else { Vec::new() },
         approvals: crate::approvals::approvals_in(&state.db).await.to_owned(),
@@ -381,7 +392,9 @@ pub async fn sign_out(State(state): State<AppState>, CurrentUser(me): CurrentUse
 /// takes a permission mode (one of `PERMISSIONS`).
 pub async fn choose(state: &AppState, model: Option<&str>, effort: Option<&str>, permissions: Option<&str>) -> ApiResult<()> {
     let agent = configured().ok_or_else(|| ApiError::NotFound("There is no agent (POLYBIUS_AGENT is not set).".into()))?;
-    let claude = !matches!(agent.backend, Backend::OpenAi { .. });
+    // (Through OpenCode, a model of its provider's, by its name there, and no effort of Claude's.)
+    let opencode = crate::harness::setting::of_agent(&state.db, &agent.username).await.kind() == Kind::OpenCode;
+    let claude = !matches!(agent.backend, Backend::OpenAi { .. }) && !opencode;
     if let Some(model) = model.map(str::trim) {
         let sane = model.len() <= 100 && model.chars().all(|c| c.is_ascii_alphanumeric() || "._:/-".contains(c));
         let fits = !claude || MODELS.iter().any(|(id, _)| *id == model) || model.starts_with("claude-");
@@ -424,12 +437,44 @@ pub async fn choose(state: &AppState, model: Option<&str>, effort: Option<&str>,
     .await
 }
 
-/// Sets the harness the agent works through (one of `harness::Kind::ALL` that Polybius can run: Claude Code, for now),
-/// in its harness's setting. Only an agent that works in the workspace (on Claude Code) has one.
+/// Sets the harness the agent works through (one of `harness::Kind::ALL` that Polybius can run), in its harness's
+/// setting. Only an agent that works in the workspace (on Claude Code) has one. OpenCode needs a provider: the first
+/// one, if the agent has none yet. A new harness starts with its own default model and effort (a model is its
+/// provider's), and its sessions anew (one harness cannot carry on another's).
 pub async fn choose_harness(state: &AppState, harness: &str) -> ApiResult<()> {
     let agent = configured().ok_or_else(|| ApiError::NotFound("There is no agent (POLYBIUS_AGENT is not set).".into()))?;
     let kind = harness_for(&agent.backend, harness)?;
-    crate::harness::setting::change(&state.db, &agent.username, |choice| choice.harness = Some(kind.id().to_owned())).await
+    let first = crate::providers::all(state).await?.into_iter().next().map(|p| p.id.to_string());
+    if kind == Kind::OpenCode && first.is_none() {
+        return Err(ApiError::BadRequest("OpenCode needs a provider: add one in Providers first.".into()));
+    }
+    crate::harness::setting::change(&state.db, &agent.username, |choice| {
+        if choice.kind() != kind {
+            choice.model = None;
+            choice.effort = None;
+        }
+        if kind == Kind::OpenCode && choice.provider.is_none() {
+            choice.provider = first;
+        }
+        choice.harness = Some(kind.id().to_owned());
+    })
+    .await
+}
+
+/// Sets the provider of the agent's model, for OpenCode (a provider's id; empty: none).
+pub async fn choose_provider(state: &AppState, provider: &str) -> ApiResult<()> {
+    let agent = configured().ok_or_else(|| ApiError::NotFound("There is no agent (POLYBIUS_AGENT is not set).".into()))?;
+    let provider = provider.trim();
+    if !provider.is_empty() && crate::providers::named(state, Some(provider)).await.is_none() {
+        return Err(ApiError::BadRequest("There is no such provider.".into()));
+    }
+    crate::harness::setting::change(&state.db, &agent.username, |choice| {
+        if choice.provider.as_deref() != Some(provider) {
+            choice.model = None;
+        }
+        choice.provider = Some(provider.to_owned());
+    })
+    .await
 }
 
 /// The harness `harness` names, if an agent answering through `backend` can work through it now.
@@ -460,6 +505,9 @@ pub async fn edit(
     Json(form): Json<EditAgent>,
 ) -> ApiResult<Json<AgentSetup>> {
     crate::access::require_role(&me, polybius_protocol::access::Act::ManageAgent)?;
+    if let Some(provider) = form.provider.as_deref() {
+        choose_provider(&state, provider).await?;
+    }
     if let Some(harness) = form.harness.as_deref() {
         choose_harness(&state, harness).await?;
     }
@@ -1306,11 +1354,10 @@ mod tests {
     }
 
     #[test]
-    fn only_claude_code_can_be_chosen_yet() {
+    fn the_harnesses_an_agent_can_work_through() {
         let code = Backend::ClaudeCode { bin: "claude".into(), model: None, effort: None };
         assert_eq!(harness_for(&code, "claude-code").unwrap(), Kind::ClaudeCode);
-        let coming = harness_for(&code, "opencode").unwrap_err();
-        assert!(matches!(&coming, ApiError::BadRequest(said) if said == "OpenCode is not available yet."), "{coming:?}");
+        assert_eq!(harness_for(&code, "opencode").unwrap(), Kind::OpenCode);
         assert!(matches!(harness_for(&code, "codex"), Err(ApiError::BadRequest(_))));
         let api = Backend::Anthropic { key: "k".into(), model: "claude-opus-5-5".into(), effort: None };
         assert!(matches!(harness_for(&api, "claude-code"), Err(ApiError::BadRequest(_))));

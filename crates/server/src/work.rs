@@ -677,6 +677,12 @@ pub async fn unable(state: &AppState, agent: &Agent) -> Option<String> {
     if bubblewrap().is_none() {
         return Some("the server has no bubblewrap to contain me, so I may not run anything on it".into());
     }
+    // Through OpenCode, its program, provider and model, not Claude's sign-in.
+    let me = crate::harness::setting::agent_id(&state.db, &agent.username).await;
+    let choice = crate::harness::setting::of(&state.db, me).await;
+    if choice.kind() == crate::harness::Kind::OpenCode {
+        return crate::harness::opencode::unable(state, me, &choice).await;
+    }
     if !signed_in(bin, &state.layout).await {
         return Some("I am not signed in to Claude on my own yet: the admin does it in the settings (Agent)".into());
     }
@@ -1255,6 +1261,10 @@ fn contained(
     drop(bind);
     // Its view: the workspace, its home, the build slot, the server folders the admin mounted, the old paths' links.
     command.args(view.args());
+    // What the harness adds over it (OpenCode's configuration and data, over the agent's home).
+    for bind in &harness.mounts {
+        command.args(bind.args());
+    }
     command.args(tops_args(top));
     command.args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
     // The graphics cards, when the admin lets the agent use them (over its own /dev, see `agent_access`).
@@ -1799,7 +1809,7 @@ pub async fn work(
     asked: Asked<'_>,
 ) -> Result<Done, String> {
     // The harness the agent works through (its setting, see `harness`), with the model and effort chosen for it.
-    let harness = crate::harness::driver(crate::harness::setting::of(&state.db, Some(me.id)).await.kind(), agent)?;
+    let harness = crate::harness::driver(state, me.id, agent).await?;
     let (model, effort) = agent.backend.chosen();
     let bwrap = bubblewrap().ok_or("no bubblewrap")?;
     let asker =
@@ -1931,8 +1941,10 @@ pub async fn work(
             prompt
         };
         let (desk, tools) = (desk.as_ref(), tools.as_ref());
+        let folder = state.layout.session(job.place());
         let spec = crate::harness::SessionSpec {
             view: &view,
+            folder: &folder,
             session: &id,
             resuming,
             resident: false,
@@ -3573,8 +3585,10 @@ pub(crate) mod tests {
         let layout = &Layout::legacy("/srv/workspace");
         let plain = plain_view(layout, &[], &[], false);
         let code = crate::harness::claude_code::ClaudeCode::at(FsPath::new("/opt/claude/versions/1/claude"));
+        let folder = layout.session((1, None));
         let spec = |resident: bool, resuming: bool| SessionSpec {
             view: &plain,
+            folder: &folder,
             session: "s-1",
             resuming,
             resident,
@@ -3640,9 +3654,12 @@ pub(crate) mod tests {
         let at = args.iter().position(|a| a == "/opt/claude/versions/1/claude").unwrap();
         assert_eq!(args[at + 1..], expected);
         assert!(args.windows(3).any(|w| w == ["--ro-bind", "/opt/claude/versions/1", "/opt/claude/versions/1"]));
-        // OpenCode is not available yet: an agent set to it cannot start.
-        let not_yet = crate::harness::opencode::OpenCode.launch(&spec(true, false));
-        assert_eq!(not_yet.err().as_deref(), Some(crate::harness::opencode::NOT_YET));
+    }
+
+    /// The view of a piece of work in `layout`'s workspace, in the place `(1, None)`, with nothing given (for other
+    /// modules' tests).
+    pub(crate) fn bare_view(layout: &Layout) -> view::View {
+        plain_view(layout, &[], &[], false)
     }
 
     /// The view of a piece of work in `layout`'s workspace, in the place `(1, None)`, with `copies` and the data

@@ -124,6 +124,34 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
         value TEXT NOT NULL
     );
     ",
+    // 2: the model providers the agents working through OpenCode reach through the gateway (see `providers`): a
+    // workspace's own, or shared by every workspace (no workspace), with its kind, name and address, its API key sealed
+    // (`secrets`) and its last four characters; and what each agent asked of each provider, by day (requests, tokens in
+    // and out).
+    "
+    CREATE TABLE providers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        workspace_id INTEGER,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        url TEXT NOT NULL,
+        key_sealed TEXT,
+        key_hint TEXT,
+        created_by INTEGER,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX providers_by_workspace ON providers(workspace_id);
+    CREATE TABLE provider_usage (
+        agent_id INTEGER NOT NULL,
+        provider_id INTEGER NOT NULL,
+        day INTEGER NOT NULL,
+        requests INTEGER NOT NULL DEFAULT 0,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (agent_id, provider_id, day)
+    );
+    ",
 ];
 
 /// The installation's settings, as a workspace's database kept them before (copied at the adoption): its port, its

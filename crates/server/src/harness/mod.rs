@@ -14,8 +14,9 @@
 //!
 //! The process itself is Polybius's: `resident` spawns and keeps a session, `jobs::follow` a piece of work run once.
 //! The container is the same for every harness (`work::view`); a driver adds only its own program and environment.
-//! Each agent's harness, provider, model and effort are a setting (`setting`): only Claude Code can be chosen yet, and
-//! OpenCode's driver is a stub (`opencode`) that says it is not available.
+//! Each agent's harness, provider, model and effort are a setting (`setting`). OpenCode (`opencode`) speaks the Agent
+//! Client Protocol (`acp`), and reaches its models through Polybius's gateway (`gateway`), with the workspace's
+//! providers (`providers`).
 
 pub mod acp;
 pub mod claude_code;
@@ -56,7 +57,7 @@ impl Kind {
         Kind::ALL.into_iter().find(|kind| kind.id() == id.trim())
     }
 
-    /// Whether Polybius can run it yet (OpenCode's driver is not built: it is shown as coming).
+    /// Whether Polybius can run it.
     pub fn ready(self) -> bool {
         match self {
             Kind::ClaudeCode => true,
@@ -133,6 +134,9 @@ pub trait Protocol: Send {
 pub struct SessionSpec<'a> {
     /// Its container's view (see `work::view`): where the harness finds the agent's own folder, among the rest.
     pub view: &'a crate::work::view::View,
+    /// The place's own folder on the server, outside the agent's (`Layout::session`), where a harness keeps what is the
+    /// place's (its configuration for the session, its sessions' data).
+    pub folder: &'a std::path::Path,
     /// The harness's session it carries on (`resuming`), or the id the new one takes.
     pub session: &'a str,
     pub resuming: bool,
@@ -155,6 +159,9 @@ pub struct SessionSpec<'a> {
 pub struct Launch {
     /// Folders of the harness's own, bound read only where they are (its program's).
     pub binds: Vec<PathBuf>,
+    /// What else of the server it is given, each where the container shows it (its configuration and data folders over
+    /// the agent's home), after the view's own.
+    pub mounts: Vec<crate::work::view::Bind>,
     /// Its environment, set after Polybius's own.
     pub env: Vec<(&'static str, OsString)>,
     /// Its program, and its command line.
@@ -299,13 +306,22 @@ impl Answers {
     }
 }
 
-/// The harness `kind` (the agent's setting, see `setting`), set up from the agent's configuration: Claude Code runs the
-/// program the configuration names; a harness Polybius cannot run yet says so as it is launched.
-pub fn driver(kind: Kind, agent: &crate::agents::Agent) -> Result<Box<dyn Harness>, String> {
-    match (kind, &agent.backend) {
+/// The harness the agent `me` works through (its setting, see `setting`), set up: Claude Code runs the program the
+/// agent's configuration names; OpenCode, with the agent's provider and model, or why it cannot.
+pub async fn driver(
+    state: &crate::AppState,
+    me: polybius_protocol::Id,
+    agent: &crate::agents::Agent,
+) -> Result<Box<dyn Harness>, String> {
+    let choice = setting::of(&state.db, Some(me)).await;
+    match (choice.kind(), &agent.backend) {
         (Kind::ClaudeCode, crate::agents::Backend::ClaudeCode { bin, .. }) => Ok(Box::new(claude_code::ClaudeCode::find(bin)?)),
         (Kind::ClaudeCode, _) => Err("not Claude Code".into()),
-        (Kind::OpenCode, _) => Ok(Box::new(opencode::OpenCode)),
+        (Kind::OpenCode, _) => {
+            let program = opencode::OpenCode::find()?;
+            let setup = opencode::setup(state, me, &choice).await?;
+            Ok(Box::new(opencode::OpenCode::new(program, setup)))
+        }
     }
 }
 
@@ -321,7 +337,7 @@ mod tests {
         assert_eq!(Kind::of(" claude-code "), Some(Kind::ClaudeCode));
         assert_eq!(Kind::of("codex"), None);
         assert_eq!((Kind::ClaudeCode.name(), Kind::OpenCode.name()), ("Claude Code", "OpenCode"));
-        // Only Claude Code runs yet; OpenCode is coming.
-        assert!(Kind::ClaudeCode.ready() && !Kind::OpenCode.ready());
+        // Both run.
+        assert!(Kind::ClaudeCode.ready() && Kind::OpenCode.ready());
     }
 }
