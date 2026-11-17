@@ -1095,7 +1095,7 @@ mod tests {
         let cache = folder.join("builds/dev/target");
         std::fs::create_dir_all(cache.join("release")).unwrap();
         std::fs::write(cache.join("CACHEDIR.TAG"), b"Signature: 8a477f597d28d172789f06886806bc55\n# cargo\n").unwrap();
-        std::fs::write(cache.join("release/onyame"), vec![2u8; 4096]).unwrap();
+        std::fs::write(cache.join("release/engine"), vec![2u8; 4096]).unwrap();
         std::fs::write(folder.join("builds/dev/notes.md"), b"kept").unwrap();
         std::fs::create_dir_all(folder.join("runs/tagged")).unwrap();
         std::fs::write(folder.join("runs/tagged/CACHEDIR.TAG"), b"not a signature").unwrap();
@@ -1161,7 +1161,7 @@ mod tests {
     async fn new_workspace(name: &str) -> (AppState, PathBuf) {
         let root = std::env::temp_dir().join(format!("polybius-backups-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let layout = Layout::v2(root.join("home"), root.join("data"), "koseka", "claude", None);
+        let layout = Layout::v2(root.join("home"), root.join("data"), "atlas", "claude", None);
         let state = crate::open_workspace(layout).await.unwrap();
         state
             .db
@@ -1195,7 +1195,7 @@ mod tests {
         let cache = w.join("channels/general/data/builds/dev/target");
         std::fs::create_dir_all(cache.join("debug")).unwrap();
         std::fs::write(cache.join("CACHEDIR.TAG"), b"Signature: 8a477f597d28d172789f06886806bc55").unwrap();
-        std::fs::write(cache.join("debug/onyame"), b"binary").unwrap();
+        std::fs::write(cache.join("debug/engine"), b"binary").unwrap();
         std::fs::create_dir_all(w.join("channels/general/copies/claude")).unwrap();
         std::fs::write(w.join("channels/general/copies/claude/work.rs"), b"wip").unwrap();
         std::fs::write(layout.instructions(), b"# Rules").unwrap();
@@ -1224,7 +1224,7 @@ mod tests {
         assert_eq!(folder(&state).await.unwrap(), Some(chosen.join("polybius-backup")));
         let made = made(&state, &place).await;
         let backup = place.join(&made.name);
-        let ws = backup.join("polybius/workspaces/koseka");
+        let ws = backup.join("polybius/workspaces/atlas");
         for present in [
             backup.join(".polybius/env"),
             backup.join(".polybius/keys/push.key"),

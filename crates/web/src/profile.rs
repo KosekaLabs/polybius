@@ -653,7 +653,7 @@ pub fn party_profile(store: Store, id: Id) -> View {
     }
 }
 
-/// What they run, as the one looking may know it: "Head of Koseka · Lead of #Design, #Plans", the workspace by its
+/// What they run, as the one looking may know it: "Head of Atlas · Lead of #Design, #Plans", the workspace by its
 /// name and the channels by theirs, only those the one looking is in (`channels`). Empty when they run nothing.
 pub(crate) fn runs(user: &User, space: &str, channels: &[Channel]) -> String {
     let mut said = Vec::new();
@@ -1300,11 +1300,11 @@ mod tests {
         // (Only the channels the one looking is in are given.)
         let mine =
             [channel(1, "Design", &[1, 2], &[1, 2]), channel(2, "Plans", &[1, 2], &[2]), channel(3, "Ops", &[1, 3], &[1])];
-        assert_eq!(runs(&user(1, Role::Head), "Koseka", &mine), "Head of Koseka · Lead of #Design, #Ops");
-        assert_eq!(runs(&user(2, Role::Member), "Koseka", &mine), "Lead of #Design, #Plans");
-        assert_eq!(runs(&user(3, Role::Member), "Koseka", &mine), "");
+        assert_eq!(runs(&user(1, Role::Head), "Atlas", &mine), "Head of Atlas · Lead of #Design, #Ops");
+        assert_eq!(runs(&user(2, Role::Member), "Atlas", &mine), "Lead of #Design, #Plans");
+        assert_eq!(runs(&user(3, Role::Member), "Atlas", &mine), "");
         assert_eq!(runs(&user(4, Role::Head), "", &[]), "Head of the workspace");
-        assert_eq!(runs(&user(5, Role::Agent), "Koseka", &mine), "");
+        assert_eq!(runs(&user(5, Role::Agent), "Atlas", &mine), "");
         // The other workspaces both are in, the one shown left out.
         let shared = |slug: &str, name: &str, role, leads: &[&str]| polybius_protocol::SharedWorkspace {
             slug: slug.into(),
@@ -1312,10 +1312,10 @@ mod tests {
             role,
             leads: leads.iter().map(|l| (*l).to_owned()).collect(),
         };
-        let both = [shared("koseka", "Koseka", Role::Head, &[]), shared("lab", "Lab", Role::Member, &["Plans"])];
-        assert_eq!(elsewhere(&both, Some("koseka")), "Member of Lab (Lead of #Plans)");
-        assert_eq!(elsewhere(&both, None), "Head of Koseka · Member of Lab (Lead of #Plans)");
-        assert_eq!(elsewhere(&both[..1], Some("koseka")), "");
+        let both = [shared("atlas", "Atlas", Role::Head, &[]), shared("lab", "Lab", Role::Member, &["Plans"])];
+        assert_eq!(elsewhere(&both, Some("atlas")), "Member of Lab (Lead of #Plans)");
+        assert_eq!(elsewhere(&both, None), "Head of Atlas · Member of Lab (Lead of #Plans)");
+        assert_eq!(elsewhere(&both[..1], Some("atlas")), "");
     }
 
     /// 15 November 2026, a Sunday.
