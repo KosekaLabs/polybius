@@ -1,7 +1,7 @@
 //! Polybius installing an update of itself (see `updates` for where updates come from and who asks for them). The
 //! commit followed in the update source is fetched and checked out in a build folder kept between updates
-//! (`POLYBIUS_BUILD`, `~/polybius-build` by default, so each build compiles only what changed; `CARGO_TARGET_DIR` is
-//! honoured), built with the server's own toolchain (cargo and Trunk, from `~/.cargo/bin` and `~/.local/node/bin` or
+//! (`POLYBIUS_BUILD`, by default the program folder's `build/` in the new layout and `~/polybius-build` in the legacy
+//! one, so each build compiles only what changed; `CARGO_TARGET_DIR` is honoured), built with the server's own toolchain (cargo and Trunk, from `~/.cargo/bin` and `~/.local/node/bin` or
 //! the `PATH`) at the lowest priority, its new binary tried, the database backed up, and the binary and the web client
 //! (stamped with their commit, in its `version` file) copied beside the running ones. At the restart, they are put in
 //! place of the running ones by renames, together, each keeping the one before as `.old`, and the server restarts into
@@ -13,8 +13,10 @@
 //! way; and a binary just installed that cannot start is rolled back by itself when it is started again (systemd does
 //! so).
 //!
-//! One update at a time. Its log is `update.log` in the workspace's folder; what a restart is for, the commit of the
-//! version kept for a rollback, and the last notice, are in `update.json` beside it.
+//! One update at a time. Its log is `update.log` (in the program folder's `logs/`, or the legacy data folder); what a
+//! restart is for, the commit of the version kept for a rollback, and the last notice, are in `update.json` (in the
+//! program's folder, or the legacy data folder). The restart that moves the folders to the new layout goes the same
+//! way (see `layout::migrate`).
 //!
 //! A restart (an update's, or a rollback's) waits for the agent to reach a safe point first (see `work::safe_point`).
 //! The wait holds only the restart, never the conversations: what is asked of the agent meanwhile is answered as
@@ -166,6 +168,8 @@ enum Why {
     Rollback,
     /// A version just installed did not start, and the one before was put back.
     Recovery,
+    /// The folders move to the new layout (see `layout::migrate`).
+    Moved,
 }
 
 /// A restart: what it is for, the commit it brings and what that followed, by whom, the notice to change once it is
@@ -1039,6 +1043,43 @@ fn replace_process(layout: &Layout) -> std::io::Error {
     std::process::Command::new(exe).args(std::env::args_os().skip(1)).exec()
 }
 
+/// Restarts the server for its next start to move its folders to the new layout (see `layout::migrate`): once the
+/// agent is at a safe point, `due` asks for the move, and the process is replaced as for an update (one notice says so
+/// where updates are announced, changed by the server once the folders moved, or why they did not). Answers why not, if
+/// it could not (it does not come back otherwise).
+pub(crate) async fn restart_to_move(state: &AppState, by: Id, due: impl FnOnce() -> Result<(), String>) -> String {
+    let Ok(running) = RUNNING.clone().try_lock_owned() else { return "an update is under way".into() };
+    let doing = "Moving Polybius's folders to their new places".to_owned();
+    let notice = announce(state, by, &format!("{doing}…")).await;
+    set_phase(UpdateState::Running { commit: COMMIT.map(str::to_owned), step: "Moving the folders".into(), started_at: now() });
+    let before = read_record(&state.layout);
+    let record = Record {
+        previous: before.previous.clone(),
+        restart: Some(Restart {
+            why: Why::Moved,
+            commit: COMMIT.map(str::to_owned),
+            followed: FOLLOWED.map(str::to_owned),
+            failed: None,
+            channel: None,
+            by,
+            starts: 0,
+            asked_by: None,
+            notice: notice.map(|n| n.message),
+        }),
+        last: before.last.clone(),
+    };
+    let swap = || {
+        due()?;
+        write_record(&state.layout, &record).map_err(|e| format!("what the restart is for could not be written ({e})"))
+    };
+    let problem = restart(state, notice, doing, "Moving Polybius's folders", swap).await;
+    let _ = write_record(&state.layout, &Record { last: read_record(&state.layout).last, ..before });
+    set_phase(UpdateState::Failed { commit: None, problem: problem.clone(), log: String::new(), at: now() });
+    tell(state, notice, &format!("Polybius's folders could not be moved: {problem}.")).await;
+    drop(running);
+    problem
+}
+
 /// Whether there is a version kept beside the running one, to roll back to.
 pub(crate) fn can_roll_back(layout: &Layout) -> bool {
     layout.program().is_some_and(|exe| beside(&exe, ".old").is_file())
@@ -1189,6 +1230,7 @@ fn outcome(restart: &Restart) -> String {
             Some(commit) => format!("Rolled back to {}", short(commit)),
             None => "Rolled back to the version before".to_owned(),
         },
+        Why::Moved => "Moved Polybius's folders to their new places".to_owned(),
         Why::Recovery => format!(
             "{} did not start, so the version before{} is back",
             restart
@@ -1208,7 +1250,20 @@ pub fn started(state: &AppState) {
     if let Err(e) = write_record(&state.layout, &record) {
         tracing::warn!("Could not note that the restart is done: {e}");
     }
-    let body = outcome(&restart);
+    let body = match restart.why {
+        // (Where they are now; or, a move that failed and was undone, why, the server serving from the old folders.)
+        Why::Moved if state.layout.is_v2() => format!(
+            "{}: the data in {}, the program in {}",
+            outcome(&restart),
+            state.layout.data().display(),
+            state.layout.home().unwrap_or(state.layout.data()).display()
+        ),
+        Why::Moved => {
+            let failed = std::fs::read_to_string(state.layout.data().join(crate::layout::migrate::FAILED)).unwrap_or_default();
+            format!("Polybius's folders were not moved ({}); it serves from the old ones", failed.trim().trim_end_matches('.'))
+        }
+        _ => outcome(&restart),
+    };
     tracing::info!("{body}");
     if restart.why == Why::Update {
         // (What the update's build left behind is cleaned at the next quiet moment.)
