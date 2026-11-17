@@ -43,17 +43,18 @@ struct Connection {
 }
 
 /// The device a connection is open on: its record among its person's devices (none for a page too old to say which),
-/// its kind and its name.
+/// its kind and its name, and the id its browser keeps (several browsers can be one device).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OpenOn {
     pub id: Option<Id>,
     pub kind: Device,
     pub name: String,
+    pub key: Option<String>,
 }
 
 impl From<Device> for OpenOn {
     fn from(kind: Device) -> Self {
-        Self { id: None, kind, name: String::new() }
+        Self { id: None, kind, name: String::new(), key: None }
     }
 }
 
@@ -287,6 +288,31 @@ impl Tracker {
         let mut open = Vec::new();
         for (connection, c) in &mut self.connections {
             if c.on.id == Some(device) {
+                c.on.kind = kind;
+                c.on.name = name.to_owned();
+                open.push(*connection);
+            }
+        }
+        open.sort_unstable();
+        (open, self.changes(now, Vec::new(), Vec::new()))
+    }
+
+    /// A device of theirs became one with another (`from` merged into `to`), or one of its browsers (`key`, when given)
+    /// became a device of its own (`to`): the connections open on it (of that browser only, when given), which it
+    /// returns, are open on `to` now, of that kind and name.
+    pub fn repoint(
+        &mut self,
+        from: Id,
+        key: Option<&str>,
+        to: Id,
+        kind: Device,
+        name: &str,
+        now: Timestamp,
+    ) -> (Vec<u64>, Changes) {
+        let mut open = Vec::new();
+        for (connection, c) in &mut self.connections {
+            if c.on.id == Some(from) && key.is_none_or(|key| c.on.key.as_deref() == Some(key)) {
+                c.on.id = Some(to);
                 c.on.kind = kind;
                 c.on.name = name.to_owned();
                 open.push(*connection);
@@ -755,7 +781,7 @@ mod tests {
 
     /// A device of a person's, by its record.
     fn device(id: Id, kind: Device, name: &str) -> OpenOn {
-        OpenOn { id: Some(id), kind, name: name.to_owned() }
+        OpenOn { id: Some(id), kind, name: name.to_owned(), key: None }
     }
 
     #[test]
@@ -806,6 +832,28 @@ mod tests {
         let gone = tracker.disconnect(1, 700_003);
         assert_eq!(gone.statuses[0].shown.presence, Presence::Offline);
         assert!(gone.statuses[0].shown.on.is_empty());
+    }
+
+    #[test]
+    fn devices_made_one_or_split_move_their_pages() {
+        use Device::Phone;
+        let mut tracker = Tracker::default();
+        let on = |id: Id, key: &str| OpenOn { id: Some(id), kind: Phone, name: "iPhone".into(), key: Some(key.into()) };
+        // Safari and the home-screen app, kept as two devices of one phone: two shown.
+        tracker.connect(1, CY, on(10, "safari-key"), 1_000);
+        tracker.connect(2, CY, on(11, "app-key"), 1_000);
+        assert_eq!(tracker.status(CY, ADA, 1_000).on.len(), 2);
+        // Made one: both pages are on it, one device shown.
+        let (open, _) = tracker.repoint(11, None, 10, Phone, "iPhone", 2_000);
+        assert_eq!(open, [2]);
+        assert_eq!(tracker.status(CY, ADA, 2_000).on, [OnDevice { kind: Phone, name: "iPhone".into() }]);
+        assert_eq!(tracker.device(11, 2_000), None);
+        assert_eq!(tracker.device(10, 2_000), Some((Presence::Online, 1_000)));
+        // The app split off again, as a device named apart: only its page moves.
+        let (open, _) = tracker.repoint(10, Some("app-key"), 12, Phone, "iPhone app", 3_000);
+        assert_eq!(open, [2]);
+        assert_eq!(tracker.status(CY, ADA, 3_000).on.len(), 2);
+        assert!(tracker.repoint(10, Some("no-such-key"), 13, Phone, "iPhone", 3_000).0.is_empty());
     }
 
     #[test]

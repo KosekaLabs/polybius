@@ -1,19 +1,33 @@
 //! Each person's devices, as Polybius knows them. Every browser a person uses keeps an id of its own (random, in its
 //! storage) and says, as its live connection opens, that id, its kind (a phone, a laptop or a desktop), a name guessed
-//! for it ("iPhone", "Mac") and how it shows Polybius (the theme and the mode chosen there, and whether it shows dark);
-//! it says again when that changes. The server keeps a record of each (`devices`): the name and the kind it was first
+//! for it ("iPhone", "Mac"), its screen, whether it runs added to the home screen, and how it shows Polybius (the theme
+//! and the mode chosen there, and whether it shows dark); it says again when that changes. The server keeps a record of
+//! each device (`devices`) and of each browser's id (`device_keys`, several to a device): a browser new to Polybius
+//! whose device looks like one of the person's (its signature, see `signature`: Safari and the home-screen app on one
+//! iPhone) is taken as that device, else it is a device of its own. A device keeps the name and the kind it was first
 //! seen with, which only its person changes afterwards (renamed, or said to be a desktop, from the settings), how it
-//! shows Polybius, when it was first seen and when it was last used. Anyone signed in sees a person's devices on their
-//! profile (`GET /api/parties/{id}/devices`), with whether each is open now; the person renames, sets the kind of, and
-//! forgets their own (`PATCH` and `DELETE /api/me/devices/{id}`). A device forgotten comes back if it connects again.
-//! Agents have none. Each change is told to everyone (`Event::DevicesChanged`), who read the list again if they show it.
+//! shows Polybius (as its browser used last shows it), when it was first seen and when it was last used. Anyone signed
+//! in sees a person's devices on their profile (`GET /api/parties/{id}/devices`), with whether each is open now; the
+//! person renames, sets the kind of, and forgets their own (`PATCH` and `DELETE /api/me/devices/{id}`), merges one into
+//! another where the signature missed (`POST /api/me/devices/{id}/merge`), or splits a browser off one taken wrongly
+//! (`POST /api/me/devices/{id}/split`). A device forgotten comes back if it connects again. Agents have none. Each change
+//! is told to everyone (`Event::DevicesChanged`), who read the list again if they show it.
+
+mod signature;
+
+use std::collections::HashMap;
 
 use axum::{
     Json,
     extract::{Path, State},
     http::StatusCode,
 };
-use polybius_protocol::{Appearance, Device, EditDevice, Event, Id, KnownDevice, Mode, Presence, Theme, Timestamp};
+use polybius_protocol::{
+    Appearance, Device, DeviceBrowser, EditDevice, Event, Id, KnownDevice, MergeDevice, Mode, Presence, SplitDevice, Theme,
+    Timestamp,
+};
+pub use signature::Hints;
+use signature::Signature;
 
 use crate::{
     AppState,
@@ -26,6 +40,9 @@ use crate::{
 /// The most devices kept for one person: past it, the one used longest ago is forgotten.
 pub const MAX_DEVICES: usize = 50;
 
+/// The most browsers' ids kept for one person: past it, the one seen longest ago is forgotten (its device stays).
+pub const MAX_KEYS: usize = 200;
+
 /// What a page says of its device as its live connection opens.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Seen {
@@ -33,6 +50,10 @@ pub struct Seen {
     pub kind: Device,
     pub name: String,
     pub appearance: Appearance,
+    /// What its browser says of the device itself (none when the system cannot be told: it is then matched to none).
+    pub signature: Option<Signature>,
+    /// Which browser it is (see `signature::browser_of`).
+    pub browser: &'static str,
 }
 
 /// Whether a device's id, as a browser keeps it, is one: 8 to 64 letters, digits, `-` or `_`.
@@ -54,7 +75,15 @@ impl Seen {
         let name = name.and_then(|n| polybius_protocol::clean_device_name(n).ok()).unwrap_or_else(|| kind.label().to_owned());
         let theme = theme.and_then(Theme::of_id).unwrap_or_default();
         let mode = mode.map(Mode::of_id).unwrap_or_default();
-        Some(Self { key, kind, name, appearance: Appearance { theme, mode, dark } })
+        Some(Self { key, kind, name, appearance: Appearance { theme, mode, dark }, signature: None, browser: "" })
+    }
+
+    /// With what the connection's request says of its browser and its device: its user agent and client hints, the
+    /// screen the page measured, and whether it runs added to the home screen.
+    pub fn looked_at(mut self, agent: &str, hints: &Hints, screen: Option<&str>, app: bool) -> Self {
+        self.signature = Signature::read(self.kind, agent, hints, &self.name, screen);
+        self.browser = signature::browser_of(agent, app);
+        self
     }
 }
 
@@ -111,34 +140,129 @@ async fn row(db: &Db, user: Id, id: Id) -> ApiResult<Option<Row>> {
     })
 }
 
-/// A page of `user`'s opened on the device it describes: its record is made the first time (with the kind and the
-/// name it says), else it keeps the name and the kind it has and takes how the page shows Polybius. Returns the device
-/// the connection is open on, as its record says. Past `MAX_DEVICES`, the one used longest ago is forgotten.
-pub async fn seen(db: &Db, user: Id, seen: &Seen, now: Timestamp) -> ApiResult<OpenOn> {
-    let Appearance { theme, mode, dark } = seen.appearance;
-    let conn = db.conn().await;
-    let mut found =
-        conn.query("SELECT id, name, kind FROM devices WHERE user_id = ?1 AND key = ?2", (user, seen.key.as_str())).await?;
-    let known = match found.next().await? {
-        Some(row) => Some((row.get::<Id>(0)?, row.get::<String>(1)?, row.get::<String>(2)?)),
+/// The device a browser's id (`key`) is of, if it is known: by its id among the browsers, or as a device's own id
+/// (kept from before browsers were, or adopted from a workspace), which is then noted among its browsers.
+async fn device_of_key(conn: &turso::Connection, user: Id, key: &str, now: Timestamp) -> ApiResult<Option<Id>> {
+    let mut found = conn.query("SELECT device_id FROM device_keys WHERE user_id = ?1 AND key = ?2", (user, key)).await?;
+    let noted = match found.next().await? {
+        Some(row) => Some(row.get::<Id>(0)?),
         None => None,
     };
     drop(found);
-    if let Some((id, name, kind)) = known {
+    if let Some(id) = noted {
+        let mut kept = conn.query("SELECT 1 FROM devices WHERE id = ?1 AND user_id = ?2", (id, user)).await?;
+        if kept.next().await?.is_some() {
+            return Ok(Some(id));
+        }
+        drop(kept);
+        // (Its device gone, the browser is new again.)
+        conn.execute("DELETE FROM device_keys WHERE user_id = ?1 AND key = ?2", (user, key)).await?;
+    }
+    let mut found = conn.query("SELECT id, first_seen FROM devices WHERE user_id = ?1 AND key = ?2", (user, key)).await?;
+    let Some(row) = found.next().await? else { return Ok(None) };
+    let (id, first_seen): (Id, Timestamp) = (row.get(0)?, row.get(1)?);
+    drop(found);
+    conn.execute(
+        "INSERT OR IGNORE INTO device_keys (user_id, key, device_id, first_seen, last_seen) VALUES (?1, ?2, ?3, ?4, ?5)",
+        (user, key, id, first_seen, now),
+    )
+    .await?;
+    Ok(Some(id))
+}
+
+/// The person's device a new browser is on, by its signature: the one used last of those whose browsers (or, for a
+/// device none of whose browsers said it yet, its kind and the name its page guessed) give the same device.
+async fn twin_of(conn: &turso::Connection, user: Id, signature: &Signature) -> ApiResult<Option<Id>> {
+    // (Each device with when it was last used and what it says of itself: its browsers' signatures, else its record's.)
+    let mut known: Vec<(Id, Timestamp, Vec<Signature>, Device, String)> = Vec::new();
+    let mut rows = conn.query("SELECT id, last_active, kind, name FROM devices WHERE user_id = ?1", [user]).await?;
+    while let Some(row) = rows.next().await? {
+        let kind: String = row.get(2)?;
+        known.push((row.get(0)?, row.get(1)?, Vec::new(), Device::named(Some(&kind)), row.get(3)?));
+    }
+    drop(rows);
+    let mut rows = conn.query("SELECT device_id, signature FROM device_keys WHERE user_id = ?1", [user]).await?;
+    while let Some(row) = rows.next().await? {
+        let (device, text): (Id, String) = (row.get(0)?, row.get(1)?);
+        if let (Some(entry), Some(said)) = (known.iter_mut().find(|k| k.0 == device), Signature::parse(&text)) {
+            entry.2.push(said);
+        }
+    }
+    drop(rows);
+    let twin = known
+        .into_iter()
+        .filter(|(_, _, said, kind, name)| {
+            if said.is_empty() {
+                Signature::of_record(*kind, name).is_some_and(|record| record.same_device(signature))
+            } else {
+                said.iter().any(|said| said.same_device(signature))
+            }
+        })
+        .max_by_key(|(id, last_active, ..)| (*last_active, *id));
+    Ok(twin.map(|(id, ..)| id))
+}
+
+/// A page of `user`'s opened on the device it describes: a browser already known is on its device; a new one whose
+/// device looks like one of the person's (see `signature`) is noted as one of its browsers; else a record is made for
+/// it (with the kind and the name it says). A device keeps the name and the kind it has, and takes how the page shows
+/// Polybius. Returns the device the connection is open on, as its record says. Past `MAX_DEVICES`, the one used longest
+/// ago is forgotten; past `MAX_KEYS`, the browser seen longest ago.
+pub async fn seen(db: &Db, user: Id, seen: &Seen, now: Timestamp) -> ApiResult<OpenOn> {
+    let Appearance { theme, mode, dark } = seen.appearance;
+    let key = seen.key.as_str();
+    let said = seen.signature.as_ref().map(Signature::text).unwrap_or_default();
+    let conn = db.conn().await;
+    let (known, new_browser) = match device_of_key(&conn, user, key, now).await? {
+        Some(id) => {
+            // (What it says of itself now is kept, unless it says nothing.)
+            conn.execute(
+                "UPDATE device_keys SET last_seen = MAX(last_seen, ?3),
+                 browser = CASE WHEN ?4 = '' THEN browser ELSE ?4 END, signature = CASE WHEN ?5 = '' THEN signature ELSE ?5 END
+                 WHERE user_id = ?1 AND key = ?2",
+                (user, key, now, seen.browser, said.as_str()),
+            )
+            .await?;
+            (Some(id), false)
+        }
+        None => match seen.signature.as_ref() {
+            Some(signature) => (twin_of(&conn, user, signature).await?, true),
+            None => (None, true),
+        },
+    };
+    if let Some(id) = known {
+        if new_browser {
+            conn.execute(
+                "INSERT OR REPLACE INTO device_keys (user_id, key, device_id, browser, signature, first_seen, last_seen)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                (user, key, id, seen.browser, said.as_str(), now),
+            )
+            .await?;
+        }
         conn.execute(
             "UPDATE devices SET theme = ?2, mode = ?3, dark = ?4, last_active = MAX(last_active, ?5) WHERE id = ?1",
             (id, theme.id(), mode.id(), i64::from(dark), now),
         )
         .await?;
-        return Ok(OpenOn { id: Some(id), kind: Device::named(Some(&kind)), name });
+        let mut found = conn.query("SELECT name, kind FROM devices WHERE id = ?1", [id]).await?;
+        let row = found.next().await?.ok_or_else(|| ApiError::NotFound("There is no such device of yours.".into()))?;
+        let (name, kind): (String, String) = (row.get(0)?, row.get(1)?);
+        drop(found);
+        bound_keys(&conn, user).await?;
+        return Ok(OpenOn { id: Some(id), kind: Device::named(Some(&kind)), name, key: Some(seen.key.clone()) });
     }
     conn.execute(
         "INSERT INTO devices (user_id, key, name, kind, theme, mode, dark, first_seen, last_active)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
-        (user, seen.key.as_str(), seen.name.as_str(), seen.kind.as_str(), theme.id(), mode.id(), i64::from(dark), now),
+        (user, key, seen.name.as_str(), seen.kind.as_str(), theme.id(), mode.id(), i64::from(dark), now),
     )
     .await?;
     let id = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT OR REPLACE INTO device_keys (user_id, key, device_id, browser, signature, first_seen, last_seen)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+        (user, key, id, seen.browser, said.as_str(), now),
+    )
+    .await?;
     // (Many browsers, or a page making up ids, never grow the list past its bound.)
     let mut extra = conn
         .query(
@@ -153,8 +277,21 @@ pub async fn seen(db: &Db, user: Id, seen: &Seen, now: Timestamp) -> ApiResult<O
     drop(extra);
     for gone in old {
         conn.execute("DELETE FROM devices WHERE id = ?1", [gone]).await?;
+        conn.execute("DELETE FROM device_keys WHERE device_id = ?1", [gone]).await?;
     }
-    Ok(OpenOn { id: Some(id), kind: seen.kind, name: seen.name.clone() })
+    bound_keys(&conn, user).await?;
+    Ok(OpenOn { id: Some(id), kind: seen.kind, name: seen.name.clone(), key: Some(seen.key.clone()) })
+}
+
+/// Forgets a person's browsers past `MAX_KEYS`, those seen longest ago first.
+async fn bound_keys(conn: &turso::Connection, user: Id) -> ApiResult<()> {
+    conn.execute(
+        "DELETE FROM device_keys WHERE user_id = ?1 AND key IN (SELECT key FROM device_keys WHERE user_id = ?1
+         ORDER BY last_seen DESC, key DESC LIMIT -1 OFFSET ?2)",
+        (user, i64::try_from(MAX_KEYS).unwrap_or(i64::MAX)),
+    )
+    .await?;
+    Ok(())
 }
 
 /// A device shows Polybius another way (its theme, its mode, or dark or light): says whether its record changed.
@@ -186,14 +323,41 @@ pub async fn used(db: &Db, uses: &[(Id, Timestamp)]) {
     }
 }
 
+/// A person's browsers, by device, each device's the one seen last first; a device none of whose browsers is noted has
+/// its own id as its one browser.
+async fn browsers(db: &Db, user: Id, devices: &[Row]) -> ApiResult<HashMap<Id, Vec<DeviceBrowser>>> {
+    let conn = db.conn().await;
+    let mut rows =
+        conn.query("SELECT device_id, key, browser, first_seen, last_seen FROM device_keys WHERE user_id = ?1", [user]).await?;
+    let mut by_device: HashMap<Id, Vec<DeviceBrowser>> = HashMap::new();
+    while let Some(row) = rows.next().await? {
+        let browser = DeviceBrowser { key: row.get(1)?, browser: row.get(2)?, first_seen: row.get(3)?, last_seen: row.get(4)? };
+        by_device.entry(row.get(0)?).or_default().push(browser);
+    }
+    for device in devices {
+        let own = || DeviceBrowser {
+            key: device.key.clone(),
+            browser: String::new(),
+            first_seen: device.first_seen,
+            last_seen: device.last_active,
+        };
+        by_device.entry(device.id).or_insert_with(|| vec![own()]);
+    }
+    for list in by_device.values_mut() {
+        list.sort_by(|a, b| b.last_seen.cmp(&a.last_seen).then_with(|| a.key.cmp(&b.key)));
+    }
+    Ok(by_device)
+}
+
 /// A device as it is told: open or not now (from who is here), when it was last used (now, while in use), and its key
-/// only to its own person.
-fn told(state: &AppState, row: Row, mine: bool, now: Timestamp) -> KnownDevice {
+/// and browsers only to its own person (`browsers`, given only then).
+fn told(state: &AppState, row: Row, browsers: Option<Vec<DeviceBrowser>>, now: Timestamp) -> KnownDevice {
     let open = state.live.track(|tracker| tracker.device(row.id, now));
     let (presence, last_active) = match open {
         Some((presence, used_at)) => (presence, row.last_active.max(used_at)),
         None => (Presence::Offline, row.last_active),
     };
+    let mine = browsers.is_some();
     KnownDevice {
         id: row.id,
         name: row.name,
@@ -203,12 +367,35 @@ fn told(state: &AppState, row: Row, mine: bool, now: Timestamp) -> KnownDevice {
         last_active,
         presence,
         key: mine.then_some(row.key),
+        browsers: browsers.unwrap_or_default(),
     }
+}
+
+/// One of one's devices as it is told to oneself, with its browsers.
+async fn told_own(state: &AppState, user: Id, id: Id) -> ApiResult<KnownDevice> {
+    let device =
+        row(&state.accounts, user, id).await?.ok_or_else(|| ApiError::NotFound("There is no such device of yours.".into()))?;
+    let mut all = browsers(&state.accounts, user, std::slice::from_ref(&device)).await?;
+    let own = all.remove(&id).unwrap_or_default();
+    Ok(told(state, device, Some(own), crate::db::now()))
 }
 
 /// Tells everyone that a person's devices changed.
 pub fn tell_changed(state: &AppState, user_id: Id) {
     state.live.send_all(Event::DevicesChanged { user_id });
+}
+
+/// The pages open on device `from` (only those of the browser `key`, when given) are open on device `to` now, of its
+/// kind and name: they and everyone hear so.
+async fn move_pages(state: &AppState, from: Id, key: Option<&str>, to: &Row) {
+    let now = crate::db::now();
+    let (open, changes) = state.live.track(|tracker| tracker.repoint(from, key, to.id, to.kind, &to.name, now));
+    state.live.screens(|screens| {
+        for connection in open {
+            screens.kind(connection, to.kind);
+        }
+    });
+    crate::presence::tell(state, changes).await;
 }
 
 /// `GET /api/parties/{id}/devices`: a person's devices, for anyone signed in (as their profile is), the one used last
@@ -223,8 +410,15 @@ pub async fn list(
         return Ok(Json(Vec::new()));
     }
     let now = crate::db::now();
-    let mut list: Vec<KnownDevice> =
-        rows(&state.accounts, party.id).await?.into_iter().map(|row| told(&state, row, me.id == party.id, now)).collect();
+    let devices = rows(&state.accounts, party.id).await?;
+    let mut own = if me.id == party.id { Some(browsers(&state.accounts, party.id, &devices).await?) } else { None };
+    let mut list: Vec<KnownDevice> = devices
+        .into_iter()
+        .map(|row| {
+            let browsers = own.as_mut().map(|all| all.remove(&row.id).unwrap_or_default());
+            told(&state, row, browsers, now)
+        })
+        .collect();
     list.sort_by(|a, b| b.last_active.cmp(&a.last_active).then(b.id.cmp(&a.id)));
     Ok(Json(list))
 }
@@ -262,17 +456,135 @@ pub async fn edit(
     });
     crate::presence::tell(&state, changes).await;
     tell_changed(&state, me.id);
-    Ok(Json(told(&state, device, true, now)))
+    Ok(Json(told_own(&state, me.id, id).await?))
 }
 
-/// `DELETE /api/me/devices/{id}`: forgets one's device (it comes back if it connects again).
+/// `DELETE /api/me/devices/{id}`: forgets one's device, and its browsers (it comes back if it connects again).
 pub async fn forget(State(state): State<AppState>, CurrentUser(me): CurrentUser, Path(id): Path<Id>) -> ApiResult<StatusCode> {
-    let gone = state.accounts.conn().await.execute("DELETE FROM devices WHERE id = ?1 AND user_id = ?2", (id, me.id)).await?;
+    let conn = state.accounts.conn().await;
+    let gone = conn.execute("DELETE FROM devices WHERE id = ?1 AND user_id = ?2", (id, me.id)).await?;
     if gone == 0 {
         return Err(ApiError::NotFound("There is no such device of yours.".into()));
     }
+    conn.execute("DELETE FROM device_keys WHERE device_id = ?1 AND user_id = ?2", (id, me.id)).await?;
+    drop(conn);
     tell_changed(&state, me.id);
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/me/devices/{id}/merge`: makes one of two of one's devices that are one (where the signature missed): the
+/// device it goes into keeps its name and kind and takes its browsers, the first time either was seen, the last time
+/// either was used, and how the one used last shows Polybius; this one goes. The pages open on it are on the other now.
+/// (The time connected is kept by kind of device, so it stays as it is.)
+pub async fn merge(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+    Json(form): Json<MergeDevice>,
+) -> ApiResult<Json<KnownDevice>> {
+    if form.into == id {
+        return Err(ApiError::BadRequest("A device is not merged into itself.".into()));
+    }
+    let missing = || ApiError::NotFound("There is no such device of yours.".into());
+    let gone = row(&state.accounts, me.id, id).await?.ok_or_else(missing)?;
+    let kept = row(&state.accounts, me.id, form.into).await?.ok_or_else(missing)?;
+    let Appearance { theme, mode, dark } =
+        if (gone.last_active, gone.id) > (kept.last_active, kept.id) { gone.appearance } else { kept.appearance };
+    let conn = state.accounts.conn().await;
+    for device in [&gone, &kept] {
+        conn.execute(
+            "INSERT OR IGNORE INTO device_keys (user_id, key, device_id, first_seen, last_seen) VALUES (?1, ?2, ?3, ?4, ?5)",
+            (me.id, device.key.as_str(), device.id, device.first_seen, device.last_active),
+        )
+        .await?;
+    }
+    conn.execute("UPDATE device_keys SET device_id = ?3 WHERE user_id = ?1 AND device_id = ?2", (me.id, gone.id, kept.id))
+        .await?;
+    conn.execute(
+        "UPDATE devices SET first_seen = ?2, last_active = ?3, theme = ?4, mode = ?5, dark = ?6 WHERE id = ?1",
+        (
+            kept.id,
+            gone.first_seen.min(kept.first_seen),
+            gone.last_active.max(kept.last_active),
+            theme.id(),
+            mode.id(),
+            i64::from(dark),
+        ),
+    )
+    .await?;
+    conn.execute("DELETE FROM devices WHERE id = ?1", [gone.id]).await?;
+    drop(conn);
+    move_pages(&state, gone.id, None, &kept).await;
+    tell_changed(&state, me.id);
+    Ok(Json(told_own(&state, me.id, kept.id).await?))
+}
+
+/// `POST /api/me/devices/{id}/split`: one of the browsers of one's device (taken for it wrongly) becomes a device of its
+/// own again, with the device's name, kind and theme to start with, and when that browser was first and last seen; the
+/// device keeps its other browsers. Its pages open now are on the new device. A device with one browser has none to
+/// split off.
+pub async fn split(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+    Json(form): Json<SplitDevice>,
+) -> ApiResult<Json<KnownDevice>> {
+    let device =
+        row(&state.accounts, me.id, id).await?.ok_or_else(|| ApiError::NotFound("There is no such device of yours.".into()))?;
+    let mut all = browsers(&state.accounts, me.id, std::slice::from_ref(&device)).await?;
+    let theirs = all.remove(&id).unwrap_or_default();
+    let browser = theirs
+        .iter()
+        .find(|b| b.key == form.key)
+        .cloned()
+        .ok_or_else(|| ApiError::NotFound("That browser is not one of this device's.".into()))?;
+    if theirs.len() < 2 {
+        return Err(ApiError::BadRequest("A device with one browser has none to split off.".into()));
+    }
+    let Appearance { theme, mode, dark } = device.appearance;
+    let conn = state.accounts.conn().await;
+    // (The device's own id goes with the browser split off: it takes another of its browsers' as its own.)
+    if device.key == browser.key
+        && let Some(other) = theirs.iter().find(|b| b.key != browser.key)
+    {
+        conn.execute("UPDATE devices SET key = ?2 WHERE id = ?1", (id, other.key.as_str())).await?;
+    }
+    for b in &theirs {
+        conn.execute(
+            "INSERT OR IGNORE INTO device_keys (user_id, key, device_id, first_seen, last_seen) VALUES (?1, ?2, ?3, ?4, ?5)",
+            (me.id, b.key.as_str(), id, b.first_seen, b.last_seen),
+        )
+        .await?;
+    }
+    conn.execute(
+        "INSERT INTO devices (user_id, key, name, kind, theme, mode, dark, first_seen, last_active)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        (
+            me.id,
+            browser.key.as_str(),
+            device.name.as_str(),
+            device.kind.as_str(),
+            theme.id(),
+            mode.id(),
+            i64::from(dark),
+            browser.first_seen,
+            browser.last_seen,
+        ),
+    )
+    .await?;
+    let new_id = conn.last_insert_rowid();
+    conn.execute(
+        "UPDATE device_keys SET device_id = ?3 WHERE user_id = ?1 AND key = ?2",
+        (me.id, browser.key.as_str(), new_id),
+    )
+    .await?;
+    drop(conn);
+    let new = row(&state.accounts, me.id, new_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("There is no such device of yours.".into()))?;
+    move_pages(&state, id, Some(&browser.key), &new).await;
+    tell_changed(&state, me.id);
+    Ok(Json(told_own(&state, me.id, new_id).await?))
 }
 
 #[cfg(test)]
@@ -398,6 +710,186 @@ mod tests {
         let back = seen(&state.accounts, bo.id, &page("phone-key-1", Device::Phone, "iPhone"), 10_000).await.unwrap();
         assert_ne!(back.id, Some(phone_id));
         let _ = std::fs::remove_dir_all(data);
+    }
+
+    const SAFARI: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) \
+                          Version/18.1 Mobile/15E148 Safari/604.1";
+    const IPAD: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 \
+                        Safari/605.1.15";
+    const CHROME_MAC: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) \
+                              Chrome/131.0.0.0 Safari/537.36";
+
+    /// A page of a browser that says its user agent (and its screen, for a computer; `app`: added to the home screen).
+    fn browser(key: &str, kind: Device, name: &str, agent: &str, screen: Option<&str>, app: bool) -> Seen {
+        page(key, kind, name).looked_at(agent, &Hints::default(), screen, app)
+    }
+
+    /// One's own devices as listed: each one's name with its browsers (which, and their ids).
+    async fn own_list(state: &AppState, user: &polybius_protocol::User) -> Vec<(String, Vec<(String, String)>)> {
+        let Json(list) = list(State(state.clone()), CurrentUser(user.clone()), Path(user.id)).await.unwrap();
+        list.into_iter().map(|d| (d.name, d.browsers.into_iter().map(|b| (b.browser, b.key)).collect())).collect()
+    }
+
+    #[tokio::test]
+    async fn a_new_browser_on_a_known_device_is_that_device() {
+        let (state, data, users) = crate::deploy::tests::people("devices-twins").await;
+        let (ada, bo, cy) = (&users[0], &users[1], &users[2]);
+        let db = &state.accounts;
+        let phone = |key: &str, app: bool| browser(key, Device::Phone, "iPhone", SAFARI, None, app);
+        // Bo's iPhone in Safari; then Polybius added to its home screen, then removed and added again: one device.
+        let safari = seen(db, bo.id, &phone("bo-safari-01", false), 1_000).await.unwrap();
+        let mut app = phone("bo-app-0001", true);
+        app.appearance.theme = Theme::Sage;
+        let first_app = seen(db, bo.id, &app, 2_000).await.unwrap();
+        let again = seen(db, bo.id, &phone("bo-app-0002", true), 3_000).await.unwrap();
+        assert_eq!((first_app.id, again.id), (safari.id, safari.id));
+        assert_eq!((again.key.as_deref(), again.name.as_str()), (Some("bo-app-0002"), "iPhone"));
+        let listed = own_list(&state, bo).await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            listed[0].1,
+            [
+                ("app".into(), "bo-app-0002".into()),
+                ("app".into(), "bo-app-0001".into()),
+                ("safari".into(), "bo-safari-01".into())
+            ]
+        );
+        // Safari seen again: still that device, which shows Polybius as its browser used last does.
+        assert_eq!(seen(db, bo.id, &phone("bo-safari-01", false), 4_000).await.unwrap().id, safari.id);
+        assert_eq!(rows(db, bo.id).await.unwrap()[0].last_active, 4_000);
+        // An iPad (its page tells it from a Mac) is another device; so is Ada's iPhone, being hers.
+        let ipad = seen(db, bo.id, &browser("bo-ipad-001", Device::Phone, "iPad", IPAD, None, false), 5_000).await.unwrap();
+        assert_ne!(ipad.id, safari.id);
+        assert_ne!(seen(db, ada.id, &phone("ada-safari-1", false), 5_000).await.unwrap().id, safari.id);
+
+        // Computers: one Mac's browsers are one device only with the same screen; another screen is another Mac, and a
+        // page that says no screen is never taken for one.
+        let mac = |key: &str, agent: &str, screen: Option<&str>| browser(key, Device::Laptop, "Mac", agent, screen, false);
+        let air = seen(db, bo.id, &mac("bo-mac-safari", IPAD, Some("1470x956@2")), 6_000).await.unwrap();
+        assert_eq!(seen(db, bo.id, &mac("bo-mac-chrome", CHROME_MAC, Some("1470x956@2")), 6_100).await.unwrap().id, air.id);
+        let pro = seen(db, bo.id, &mac("bo-pro-chrome", CHROME_MAC, Some("1512x982@2")), 6_200).await.unwrap();
+        assert_ne!(pro.id, air.id);
+        let unsaid = seen(db, bo.id, &mac("bo-old-chrome", CHROME_MAC, None), 6_300).await.unwrap();
+        assert!(unsaid.id != air.id && unsaid.id != pro.id);
+        assert_eq!(rows(db, bo.id).await.unwrap().len(), 5);
+
+        // A phone kept from before browsers said what they are on: known by the name its page guessed, unless renamed.
+        let old = seen(db, cy.id, &page("cy-old-phone", Device::Phone, "iPhone"), 7_000).await.unwrap();
+        assert_eq!(seen(db, cy.id, &phone("cy-new-app-1", true), 7_100).await.unwrap().id, old.id);
+        let renamed = seen(db, cy.id, &page("cy-old-ipad", Device::Phone, "iPad"), 7_200).await.unwrap();
+        let form = EditDevice { name: Some("Studio tablet".into()), kind: None };
+        let _ = edit(State(state.clone()), CurrentUser(cy.clone()), Path(renamed.id.unwrap()), Json(form)).await.unwrap();
+        let ipad_now = seen(db, cy.id, &browser("cy-new-ipad", Device::Phone, "iPad", IPAD, None, false), 7_300).await.unwrap();
+        assert!(ipad_now.id != renamed.id && ipad_now.id != old.id);
+        // A device forgotten takes its browsers with it: one coming back is new (taken for a twin, if one is left).
+        forget(State(state.clone()), CurrentUser(cy.clone()), Path(ipad_now.id.unwrap())).await.unwrap();
+        let back = seen(db, cy.id, &browser("cy-new-ipad", Device::Phone, "iPad", IPAD, None, false), 7_400).await.unwrap();
+        assert_ne!(back.id, ipad_now.id);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[tokio::test]
+    async fn devices_are_merged_and_split_by_their_person() {
+        let (state, data, users) = crate::deploy::tests::people("devices-merge").await;
+        let (ada, bo) = (&users[0], &users[1]);
+        let db = &state.accounts;
+        // Two records of one Mac (its browsers said different screens) and a phone.
+        let mac = |key: &str, screen: &str| browser(key, Device::Laptop, "Mac", CHROME_MAC, Some(screen), false);
+        let first = seen(db, bo.id, &mac("bo-mac-first", "1470x956@2"), 1_000).await.unwrap();
+        let mut second_page = mac("bo-mac-second", "1470x956@1");
+        second_page.appearance.theme = Theme::Rose;
+        let second = seen(db, bo.id, &second_page, 3_000).await.unwrap();
+        let phone =
+            seen(db, bo.id, &browser("bo-phone-key", Device::Phone, "iPhone", SAFARI, None, false), 2_000).await.unwrap();
+        let (first_id, second_id) = (first.id.unwrap(), second.id.unwrap());
+        assert_ne!(first_id, second_id);
+        // The second open on a page.
+        let now = crate::db::now();
+        state.live.track(|tracker| tracker.connect(7, bo.id, second.clone(), now));
+        let merge_into = |user: &polybius_protocol::User, id: Id, into: Id| {
+            let (state, user) = (state.clone(), user.clone());
+            async move { merge(State(state), CurrentUser(user), Path(id), Json(MergeDevice { into })).await.map(|j| j.0) }
+        };
+        // Not into itself, nor another's.
+        assert!(matches!(merge_into(bo, second_id, second_id).await, Err(ApiError::BadRequest(_))));
+        assert!(matches!(merge_into(ada, second_id, first_id).await, Err(ApiError::NotFound(_))));
+        // Merged into the first: its name and when it was first seen, the last use and the theme of the second.
+        let merged = merge_into(bo, second_id, first_id).await.unwrap();
+        assert_eq!((merged.id, merged.name.as_str(), merged.first_seen), (first_id, "Mac", 1_000));
+        assert_eq!(merged.appearance.theme, Theme::Rose);
+        assert_eq!(merged.browsers.iter().map(|b| b.key.as_str()).collect::<Vec<_>>(), ["bo-mac-second", "bo-mac-first"]);
+        // Its page is on the first now, open and in use; the second is gone, and its browser is the first's.
+        assert_eq!(merged.presence, Presence::Online);
+        assert_eq!(state.live.track(|tracker| tracker.device(second_id, now)), None);
+        assert_eq!(rows(db, bo.id).await.unwrap().len(), 2);
+        assert_eq!(seen(db, bo.id, &mac("bo-mac-second", "1470x956@1"), 4_000).await.unwrap().id, Some(first_id));
+
+        let split_off = |user: &polybius_protocol::User, id: Id, key: &str| {
+            let (state, user, key) = (state.clone(), user.clone(), key.to_owned());
+            async move { split(State(state), CurrentUser(user), Path(id), Json(SplitDevice { key })).await.map(|j| j.0) }
+        };
+        // A device with one browser has none to split off; a browser not its own is none of it; not another's device.
+        assert!(matches!(split_off(bo, phone.id.unwrap(), "bo-phone-key").await, Err(ApiError::BadRequest(_))));
+        assert!(matches!(split_off(bo, first_id, "bo-phone-key").await, Err(ApiError::NotFound(_))));
+        assert!(matches!(split_off(ada, first_id, "bo-mac-second").await, Err(ApiError::NotFound(_))));
+        // Split off again (the device's own id, even): a device of its own, with its page, and it stays apart.
+        let apart = split_off(bo, first_id, "bo-mac-first").await.unwrap();
+        assert!(apart.id != first_id && apart.name == "Mac" && apart.first_seen == 1_000);
+        assert_eq!(apart.browsers.iter().map(|b| b.key.as_str()).collect::<Vec<_>>(), ["bo-mac-first"]);
+        assert_eq!(apart.presence, Presence::Offline);
+        let stays = rows(db, bo.id).await.unwrap();
+        assert_eq!(stays.iter().find(|r| r.id == first_id).unwrap().key, "bo-mac-second");
+        assert_eq!(seen(db, bo.id, &mac("bo-mac-first", "1470x956@2"), 5_000).await.unwrap().id, Some(apart.id));
+        assert_eq!(seen(db, bo.id, &mac("bo-mac-second", "1470x956@1"), 5_000).await.unwrap().id, Some(first_id));
+        assert_eq!(state.live.track(|tracker| tracker.device(first_id, now)).map(|d| d.0), Some(Presence::Online));
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[tokio::test]
+    async fn phones_kept_twice_before_are_made_one() {
+        use crate::accounts::ACCOUNT_MIGRATIONS;
+        let folder = std::env::temp_dir().join(format!("polybius-device-twins-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("accounts.db").to_string_lossy().into_owned();
+        // Before: Bo's iPhone three times (Safari, the home-screen app twice), his iPad, two Macs; Ada's iPhone.
+        let before = Db::open_with_before(&path, ACCOUNT_MIGRATIONS, 3).await.unwrap();
+        before
+            .conn()
+            .await
+            .execute_batch(
+                "INSERT INTO devices (id, user_id, key, name, kind, theme, mode, dark, first_seen, last_active)
+                 VALUES (1, 2, 'bo-safari-01', 'iPhone', 'phone', 'clay', 'system', 1, 100, 500),
+                        (2, 2, 'bo-app-0001', 'iPhone', 'phone', 'sage', 'dark', 1, 200, 900),
+                        (3, 2, 'bo-app-0002', 'iPhone', 'phone', 'rose', 'light', 0, 300, 400),
+                        (4, 2, 'bo-ipad-001', 'iPad', 'phone', 'mono', 'system', 0, 150, 600),
+                        (5, 2, 'bo-mac-0001', 'Mac', 'laptop', 'mono', 'system', 0, 50, 700),
+                        (6, 2, 'bo-mac-0002', 'Mac', 'laptop', 'mono', 'system', 0, 60, 800),
+                        (7, 1, 'ada-safari-1', 'iPhone', 'phone', 'mono', 'system', 0, 10, 20);",
+            )
+            .await
+            .unwrap();
+        drop(before);
+        let db = Db::open_with(&path, ACCOUNT_MIGRATIONS).await.unwrap();
+        // One iPhone for Bo, the oldest record, used last at 900, as the one used last showed Polybius; the rest stays.
+        let bos = rows(&db, 2).await.unwrap();
+        let mut ids: Vec<Id> = bos.iter().map(|r| r.id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 4, 5, 6]);
+        let iphone = bos.iter().find(|r| r.id == 1).unwrap();
+        assert_eq!(
+            (iphone.name.as_str(), iphone.kind, iphone.first_seen, iphone.last_active),
+            ("iPhone", Device::Phone, 100, 900)
+        );
+        assert_eq!(iphone.appearance, Appearance { theme: Theme::Sage, mode: Mode::Dark, dark: true });
+        assert_eq!(rows(&db, 1).await.unwrap().len(), 1);
+        // Each browser of the three is the iPhone's, and is known so when it connects.
+        for key in ["bo-safari-01", "bo-app-0001", "bo-app-0002"] {
+            assert_eq!(seen(&db, 2, &page(key, Device::Phone, "iPhone"), 1_000).await.unwrap().id, Some(1), "{key}");
+        }
+        assert_eq!(seen(&db, 2, &page("bo-mac-0002", Device::Laptop, "Mac"), 1_000).await.unwrap().id, Some(6));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[tokio::test]

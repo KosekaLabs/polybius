@@ -36,6 +36,41 @@ pub const ID_SPAN: i64 = 1 << 40;
 /// transaction: an installation without it adopts again).
 const ADOPTED: &str = "adopted";
 
+/// Makes one, for each person, of the phones kept twice from before devices were matched by their signature: those of
+/// one kind (a phone) and one name (`iPhone`, as their pages guessed it, or a name the person gave each). The oldest
+/// stays, with its name and kind; it takes the others' browsers, the last time any was used, and the theme of the one
+/// used last; the others go. (The time connected is kept by kind of device, not by device: it stays as it is.) Each
+/// device's own id is noted among its browsers first. Run by migration 3, and again once a workspace's devices are
+/// adopted.
+macro_rules! phone_twins_made_one {
+    () => {
+        "
+    INSERT OR IGNORE INTO device_keys (user_id, key, device_id, browser, signature, first_seen, last_seen)
+        SELECT user_id, key, id, '', '', first_seen, last_active FROM devices;
+    CREATE TABLE device_twins (gone INTEGER PRIMARY KEY, kept INTEGER NOT NULL);
+    INSERT INTO device_twins (gone, kept)
+        SELECT d.id, (SELECT k.id FROM devices k WHERE k.user_id = d.user_id AND k.kind = 'phone' AND k.name = d.name
+                      ORDER BY k.first_seen, k.id LIMIT 1)
+        FROM devices d WHERE d.kind = 'phone';
+    DELETE FROM device_twins WHERE gone = kept;
+    UPDATE devices SET
+        theme = (SELECT r.theme FROM devices r WHERE r.user_id = devices.user_id AND r.kind = 'phone' AND r.name = devices.name
+                 ORDER BY r.last_active DESC, r.id DESC LIMIT 1),
+        mode = (SELECT r.mode FROM devices r WHERE r.user_id = devices.user_id AND r.kind = 'phone' AND r.name = devices.name
+                ORDER BY r.last_active DESC, r.id DESC LIMIT 1),
+        dark = (SELECT r.dark FROM devices r WHERE r.user_id = devices.user_id AND r.kind = 'phone' AND r.name = devices.name
+                ORDER BY r.last_active DESC, r.id DESC LIMIT 1),
+        last_active = (SELECT MAX(r.last_active) FROM devices r
+                       WHERE r.user_id = devices.user_id AND r.kind = 'phone' AND r.name = devices.name)
+        WHERE id IN (SELECT kept FROM device_twins);
+    UPDATE device_keys SET device_id = (SELECT kept FROM device_twins WHERE gone = device_keys.device_id)
+        WHERE device_id IN (SELECT gone FROM device_twins);
+    DELETE FROM devices WHERE id IN (SELECT gone FROM device_twins);
+    DROP TABLE device_twins;
+    "
+    };
+}
+
 /// The installation's schema, one step per entry, applied in order (never edited once released: a change is a new step).
 pub const ACCOUNT_MIGRATIONS: &[&str] = &[
     // 1: the workspaces (their slug, their name, their folder in `workspaces/`, the first of their ids), the people and
@@ -152,6 +187,25 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
         PRIMARY KEY (agent_id, provider_id, day)
     );
     ",
+    // 3: one device for each a person uses, whatever the browser: each browser's id (several can be one device), with
+    // which browser it is, the signature it last gave its device (see `devices::signature`), and when it was first seen
+    // and last connected; and the phones kept twice before (Safari and the home-screen app on one iPhone) made one.
+    concat!(
+        "
+    CREATE TABLE device_keys (
+        user_id INTEGER NOT NULL,
+        key TEXT NOT NULL,
+        device_id INTEGER NOT NULL,
+        browser TEXT NOT NULL DEFAULT '',
+        signature TEXT NOT NULL DEFAULT '',
+        first_seen INTEGER NOT NULL,
+        last_seen INTEGER NOT NULL,
+        PRIMARY KEY (user_id, key)
+    );
+    CREATE INDEX device_keys_by_device ON device_keys(device_id);
+    ",
+        phone_twins_made_one!()
+    ),
 ];
 
 /// The installation's settings, as a workspace's database kept them before (copied at the adoption): its port, its
@@ -438,6 +492,8 @@ pub async fn adopt(accounts: &Db, db: &Db, layout: &Layout) -> ApiResult<()> {
             )
             .await?;
         }
+        // (The workspace's phones kept twice, made one as migration 3 did for those already here.)
+        conn.execute_batch(phone_twins_made_one!()).await?;
         for p in &subscriptions {
             conn.execute(
                 "INSERT OR IGNORE INTO push_subscriptions (endpoint, user_id, p256dh, auth, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -982,6 +1038,7 @@ mod tests {
                  VALUES ('i-open', 1, 1, {far}, NULL), ('i-used', 1, 1, {far}, 2), ('i-past', 1, 1, 2, NULL);
                  INSERT INTO devices (user_id, key, name, kind, theme, mode, dark, first_seen, last_active)
                  VALUES (1, 'ada-phone-key', 'iPhone', 'phone', 'clay', 'dark', 1, 1, 5),
+                        (1, 'ada-app-key', 'iPhone', 'phone', 'rose', 'light', 0, 3, 9),
                         (2, 'bo-laptop-key', 'Mac', 'laptop', 'mono', 'system', 0, 1, 6);
                  INSERT INTO push_subscriptions (endpoint, user_id, p256dh, auth, created_at)
                  VALUES ('https://push.example/ada', 1, 'p', 'a', 1);
@@ -1047,6 +1104,17 @@ mod tests {
         assert_eq!(open_invite(accounts, "i-open").await.unwrap(), Some(1));
         assert_eq!(count(accounts, "SELECT COUNT(*) FROM invites").await, 1);
         assert_eq!(count(accounts, "SELECT COUNT(*) FROM devices WHERE user_id = 1 AND key = 'ada-phone-key'").await, 1);
+        // (Ada's iPhone, kept twice before, by Safari and the home-screen app: one device, the oldest, with both.)
+        assert_eq!(count(accounts, "SELECT COUNT(*) FROM devices WHERE user_id = 1").await, 1);
+        assert_eq!(
+            count(
+                accounts,
+                "SELECT COUNT(*) FROM device_keys k, devices d WHERE k.device_id = d.id AND d.key = 'ada-phone-key'
+                 AND d.last_active = 9 AND d.theme = 'rose'"
+            )
+            .await,
+            2
+        );
         assert_eq!(count(accounts, "SELECT COUNT(*) FROM push_subscriptions").await, 1);
         // The installation's settings and each person's own, not the workspace's.
         let setting = |key: &'static str| async move { crate::db::setting(accounts, key).await.unwrap() };
