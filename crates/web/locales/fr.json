@@ -1910,6 +1910,8 @@
 	"{time} (edited)": "{time} (modifié)",
 	"{tokens} tokens": "{tokens} jetons",
 	"{to} exists already.": "{to} existe déjà.",
+	"{username} joined the workspace, invited by {inviter}.": "{username} a rejoint l’espace de travail, sur l’invitation de {inviter}.",
+	"{username} joined the workspace.": "{username} a rejoint l’espace de travail.",
 	"{version} is at {commit}.": "{version} est à {commit}.",
 	"{weekday} {day} {month}": "{weekday} {day} {month}",
 	"{weekday} {day} {month} {year}": "{weekday} {day} {month} {year}",

@@ -86,11 +86,16 @@ fn words(person: &User, back: &Back, joined: bool) -> String {
     )
 }
 
-/// Tells the agent of those who came back (from `presence::tell`), each in the background.
+/// Tells the agent of those who came back (from `presence::tell`), each in the background. A newcomer's first
+/// connection is told as their joining instead (see `joined`).
 pub fn back(state: &AppState, back: &[Back]) {
-    for back in back.iter().filter(|b| worth_telling(b)).copied() {
+    for back in back.iter().copied() {
         let state = state.clone();
-        tokio::spawn(async move { tell_agent(&state, back).await });
+        tokio::spawn(async move {
+            if !crate::joined::first_connection(&state, back.user).await && worth_telling(&back) {
+                tell_agent(&state, back).await;
+            }
+        });
     }
 }
 

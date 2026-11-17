@@ -317,6 +317,8 @@ pub async fn sign_up(
         let cookie = open_session(&state.accounts, user.id, state.secure_cookies).await?;
         state.live.send_all(Event::UserJoined(user.clone()));
         crate::agents::open_direct_with(&state, user.id).await;
+        // (The agent is told at their first connection, to welcome them.)
+        crate::joined::joined(&state, user.id).await;
         Ok((jar.add(cookie), Json(user)))
     })
     .await

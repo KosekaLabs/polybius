@@ -459,6 +459,8 @@ pub async fn accept_invite(
         let first_here = accounts::people_count_in(&state.accounts, workspace).await? == 0;
         let role = if first_here { polybius_protocol::Role::Head } else { polybius_protocol::Role::Member };
         join(&target, me.id, role).await?;
+        // (Its agent is told at their first connection there, to welcome them.)
+        crate::joined::joined(&target, me.id).await;
         let entries = entries_for(&state.install, me.id).await?;
         let entry = entries.into_iter().find(|e| e.id == workspace).ok_or(ApiError::Internal)?;
         Ok(Json(entry))

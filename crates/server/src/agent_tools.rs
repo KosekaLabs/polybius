@@ -488,6 +488,8 @@ async fn known_channels(state: &AppState, caller: &Caller) -> Result<Vec<Channel
 async fn parties(state: &AppState, caller: &Caller) -> Result<Value, String> {
     let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
     let channels = known_channels(state, caller).await?;
+    // (When each person joined the workspace and who invited them: what the notice of their joining says, see `joined`.)
+    let joined = crate::joined::all_joined(state).await.map_err(failed)?;
     let listed: Vec<Value> = users
         .iter()
         .map(|user| {
@@ -501,6 +503,12 @@ async fn parties(state: &AppState, caller: &Caller) -> Result<Value, String> {
             shown["may_update"] = Value::Bool(crate::updates::may_update(user));
             if crate::access::reaches_every_channel(user) {
                 shown["may_change_every_channel"] = Value::Bool(true);
+            }
+            if let Some((_, at, by)) = joined.iter().find(|(id, ..)| *id == user.id).filter(|_| !user.is_agent) {
+                shown["joined"] = json!(time(*at, false));
+                if let Some(by) = by {
+                    shown["invited_by"] = json!(format!("@{}", by.username));
+                }
             }
             shown
         })
@@ -1024,7 +1032,9 @@ fn workspace_listing() -> Value {
             "description": "Everyone in the workspace, people and agents: each is a party, with a role in the workspace \
                 (head: they run it; member; agent), the channels they are in (of those you may know of for the person \
                 you work for), and for each whether you may change its repository when they ask (they are in it; a head \
-                may have any channel changed), and whether they may update Polybius.",
+                may have any channel changed), whether they may update Polybius, and for a person when they joined the \
+                workspace (`joined`) and who invited them (`invited_by`; none for the invite the server printed at its \
+                start).",
             "inputSchema": { "type": "object", "properties": {} },
         },
         {
@@ -1582,11 +1592,19 @@ pub(crate) mod tests {
     async fn parties_and_channels_with_their_rights() {
         let (state, data, users) = workspace("parties").await;
         let calls = Calls::default();
+        // Bo joined with Ada's invite.
+        let invited = "INSERT INTO invites (token_hash, workspace_id, created_by, created_at, expires_at, used_by)
+                       VALUES ('bo-invite', ?1, ?2, 1, 9999999999999, ?3)";
+        state.accounts.conn().await.execute(invited, (state.workspace.id, users[0].id, users[1].id)).await.unwrap();
         let got = call(&state, &caller(&users, 1), &calls, "parties", &json!({})).await.unwrap();
         let parties = got["parties"].as_array().unwrap();
         let roles: Vec<&str> = parties.iter().map(|p| p["role"].as_str().unwrap()).collect();
         assert_eq!(roles, ["head", "member", "member", "agent"]);
         assert_eq!(parties[0]["may_change_every_channel"], true);
+        // When each person joined, and who invited them (Ada came with the server's own invite); an agent joins nothing.
+        assert!(parties[0]["joined"].as_str().unwrap().ends_with(" UTC"));
+        assert!(parties[0].get("invited_by").is_none() && parties[3].get("joined").is_none());
+        assert_eq!(parties[1]["invited_by"], "@ada");
         assert!(parties[1].get("may_change_every_channel").is_none());
         let bo: Vec<&str> = parties[1]["channels"].as_array().unwrap().iter().map(|c| c["channel"].as_str().unwrap()).collect();
         assert_eq!(bo, ["#general", "#team"]);
