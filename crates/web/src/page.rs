@@ -3,10 +3,23 @@
 //! Polybius's cookies nor its API. It follows Polybius's theme: the frame's document gets the theme's tokens as CSS
 //! variables on its root (with `color-scheme`, and the root's `data-theme` and `data-mode`), and gets them again,
 //! through a message, whenever the theme or the mode changes. A page written with those variables matches every theme.
+//!
+//! A page may also read its channel's data folder, read only, as the person viewing it may (the channel's people): its
+//! frame is given `polybius.data` (`read`, `json`, `list`), which asks Polybius's own page by a message, and that page
+//! reads the file or the folder through the server's routes for the data folder (`serve_data`), and answers. The
+//! frame's own origin reaches no route itself, and its requests carry a mark only the page Polybius gave it knows, so
+//! anything else shown in its frame later is not answered. Nothing is ever written, and nothing outside the data folder
+//! of the channel the page is in is read.
+
+use std::{cell::Cell, rc::Rc};
 
 use js_sys::{Function, Object, Reflect};
+use polybius_protocol::{DataListing, Id};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, prelude::Closure};
+use wasm_bindgen_futures::spawn_local;
+
+use crate::i18n::tr;
 
 /// The theme's tokens a page is given, by name: the base colours as bare RGB triplets (used as `rgb(var(--text))`, or
 /// `rgb(var(--accent) / 0.2)`), then whole values: materials, code colours, type, spaces, roundings and motion.
@@ -134,21 +147,187 @@ fn script_string(text: &str) -> String {
     serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into()).replace('<', "\\u003c")
 }
 
-/// The page as its frame is given it: with the theme shown now, and what takes the next one.
-pub fn srcdoc(html: &str) -> String {
+/// What a page is given to read its channel's data folder, `polybius.data`: `read(path)` answers a file's text,
+/// `json(path)` the file read as JSON, `list(path)` what a folder holds (`{entries: [{name, folder, size, modified}],
+/// left_out}`, its top when `path` is empty); each a promise, refused with an error saying why. Its requests carry the
+/// frame's mark (`TOKEN`), answered by `serve_data`.
+const DATA_HELPER: &str = "(()=>{const token=TOKEN,waiting=new Map();let next=0;\
+addEventListener(\"message\",(event)=>{const data=event.data;\
+if(event.source!==parent||!data||data.polybius!==\"data\")return;\
+const found=waiting.get(data.id);if(!found)return;waiting.delete(data.id);clearTimeout(found[2]);\
+if(data.ok)found[0](data.value);else found[1](new Error(data.error))});\
+const ask=(op,path)=>new Promise((resolve,reject)=>{const id=++next;\
+const timer=setTimeout(()=>{waiting.delete(id);reject(new Error(SLOW))},60000);\
+waiting.set(id,[resolve,reject,timer]);\
+parent.postMessage({polybius:\"data\",token,id,op,path:String(path??\"\")},\"*\")});\
+const data=Object.freeze({read:(path)=>ask(\"read\",path),\
+json:(path)=>ask(\"read\",path).then((text)=>JSON.parse(text)),list:(path)=>ask(\"list\",path)});\
+window.polybius=Object.freeze({data})})()";
+
+/// A new mark for a page's frame (see `serve_data`): not a secret from the page, only from anything else.
+pub fn token() -> String {
+    let part = || format!("{:013x}", (js_sys::Math::random() * (1u64 << 52) as f64) as u64);
+    format!("{}{}", part(), part())
+}
+
+/// The page as its frame is given it: with the theme shown now, and what takes the next one, and the means to read its
+/// channel's data folder, its requests marked with `token`.
+pub fn srcdoc(html: &str, token: &str) -> String {
     let (theme, mode, css) = theme();
+    let helper = DATA_HELPER.replacen("TOKEN", &script_string(token), 1).replacen(
+        "SLOW",
+        &script_string(tr("Polybius did not answer in time.")),
+        1,
+    );
     let block = format!(
         "<style data-polybius-theme>{css}</style><script>(()=>{{const root=document.documentElement;\
          root.dataset.theme={theme};root.dataset.mode={mode};addEventListener(\"message\",(event)=>{{\
          const data=event.data;if(event.source!==parent||!data||data.polybius!==\"theme\")return;\
          root.dataset.theme=data.theme;root.dataset.mode=data.mode;\
-         const sheet=document.querySelector(\"style[data-polybius-theme]\");if(sheet)sheet.textContent=data.css}})}})()\
-         </script>",
+         const sheet=document.querySelector(\"style[data-polybius-theme]\");if(sheet)sheet.textContent=data.css}})}})();\
+         {helper}</script>",
         theme = script_string(&theme),
         mode = script_string(&mode),
     );
     let at = theme_place(html);
     format!("{}{block}{}", &html[..at], &html[at..])
+}
+
+/// The most a page reads of one file of its data folder, in bytes: a larger one is refused (the server says so).
+pub const READ_LARGEST: u64 = 16 * 1024 * 1024;
+/// How many readings one page may have under way at once.
+const READS_AT_ONCE: usize = 8;
+
+/// A path in the data folder as a page names it, made plain: its names between single `/`, none of them `.` or `..`
+/// (the top is the empty path). Refused when it would go up, or holds what no name may.
+fn data_path(raw: &str) -> Result<String, &'static str> {
+    if raw.len() > 4096 {
+        return Err("long");
+    }
+    let mut parts = Vec::new();
+    for part in raw.split('/').filter(|p| !p.is_empty()) {
+        if part == "." || part == ".." || part.contains('\0') {
+            return Err("up");
+        }
+        parts.push(part);
+    }
+    Ok(parts.join("/"))
+}
+
+/// What a reading asked by a page is, if it is one Polybius answers: `read` a file, or `list` a folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reading {
+    Read,
+    List,
+}
+
+impl Reading {
+    fn named(op: &str) -> Option<Reading> {
+        match op {
+            "read" => Some(Reading::Read),
+            "list" => Some(Reading::List),
+            _ => None,
+        }
+    }
+
+    /// The server's route for it, in the data folder of `channel`.
+    fn url(self, channel: Id, path: &str) -> String {
+        let path = crate::markdown::encode(path);
+        match self {
+            Reading::Read => format!("/api/channels/{channel}/data/file?path={path}&largest={READ_LARGEST}"),
+            Reading::List => format!("/api/channels/{channel}/data/list?path={path}"),
+        }
+    }
+}
+
+/// Reads for the page: a file's text, or a folder's listing as a JavaScript value; else the sentence saying why not.
+async fn reading(how: Reading, channel: Id, path: &str) -> Result<JsValue, String> {
+    let url = how.url(channel, path);
+    match how {
+        Reading::Read => {
+            let bytes = crate::api::get_bytes(&url).await.map_err(|e| e.message)?;
+            Ok(JsValue::from_str(&String::from_utf8_lossy(&bytes)))
+        }
+        Reading::List => {
+            let listing = crate::api::get::<DataListing>(&url).await.map_err(|e| e.message)?;
+            let json = serde_json::to_string(&listing).map_err(|_| tr("The folder could not be read.").to_owned())?;
+            js_sys::JSON::parse(&json).map_err(|_| tr("The folder could not be read.").to_owned())
+        }
+    }
+}
+
+/// Answers the page in `frame` (its window `page`): request `id`, with what was read or why not.
+fn answer(page: &JsValue, id: &JsValue, result: Result<JsValue, String>) {
+    let message = Object::new();
+    let set = |key: &str, value: &JsValue| {
+        let _ = Reflect::set(&message, &JsValue::from_str(key), value);
+    };
+    set("polybius", &JsValue::from_str("data"));
+    set("id", id);
+    match result {
+        Ok(value) => {
+            set("ok", &JsValue::TRUE);
+            set("value", &value);
+        }
+        Err(why) => {
+            set("ok", &JsValue::FALSE);
+            set("error", &JsValue::from_str(&why));
+        }
+    }
+    if let Some(post) = Reflect::get(page, &JsValue::from_str("postMessage")).ok().and_then(|f| f.dyn_into::<Function>().ok()) {
+        let _ = post.call2(page, &message, &JsValue::from_str("*"));
+    }
+}
+
+/// Answers the page in `frame`, of the channel `channel`, when it asks to read its data folder (`polybius.data`): only
+/// the page shown in that frame, only with the mark it was given (`token`), only inside that channel's data folder, read
+/// only, `READS_AT_ONCE` at a time; the server then reads as the person viewing it, who must be in the channel. Ends with
+/// the scope.
+pub fn serve_data(frame: NodeRef, channel: Id, token: String) {
+    let Some(window) = web_sys::window() else { return };
+    let under_way = Rc::new(Cell::new(0usize));
+    let asked = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |event: web_sys::MessageEvent| {
+        let Some(node) = frame.try_get() else { return };
+        let Ok(page) = Reflect::get(&node, &JsValue::from_str("contentWindow")) else { return };
+        if page.is_null() || page.is_undefined() || !event.source().is_some_and(|source| Object::is(&source, &page)) {
+            return;
+        }
+        let data = event.data();
+        if !data.is_object() {
+            return;
+        }
+        let text = |name: &str| Reflect::get(&data, &JsValue::from_str(name)).ok().and_then(|v| v.as_string());
+        if text("polybius").as_deref() != Some("data") || text("token").as_deref() != Some(token.as_str()) {
+            return;
+        }
+        let id = Reflect::get(&data, &JsValue::from_str("id")).unwrap_or(JsValue::NULL);
+        let Some(how) = text("op").as_deref().and_then(Reading::named) else {
+            answer(&page, &id, Err(tr("A page can only read or list its channel's data folder.").to_owned()));
+            return;
+        };
+        let Ok(path) = data_path(&text("path").unwrap_or_default()) else {
+            answer(&page, &id, Err(tr("A page reads only inside its channel's data folder.").to_owned()));
+            return;
+        };
+        if under_way.get() >= READS_AT_ONCE {
+            answer(&page, &id, Err(tr("Too many readings at once. Wait for one to end.").to_owned()));
+            return;
+        }
+        under_way.set(under_way.get() + 1);
+        let under_way = under_way.clone();
+        spawn_local(async move {
+            let result = reading(how, channel, &path).await;
+            under_way.set(under_way.get() - 1);
+            answer(&page, &id, result);
+        });
+    });
+    if window.add_event_listener_with_callback("message", asked.as_ref().unchecked_ref()).is_err() {
+        return;
+    }
+    on_cleanup(move || {
+        let _ = window.remove_event_listener_with_callback("message", asked.as_ref().unchecked_ref());
+        drop(asked);
+    });
 }
 
 /// Sends the theme shown now to the page in `frame`.
@@ -210,6 +389,9 @@ pub fn starter(title: &str) -> String {
 			rgb(var(--accent) / 0.2) (--bg, --surface, --text, --muted, --faint, --border, --accent, --accent-soft,
 			--record), and whole values (--link, --hover, --glass, --glass-edge, --font-sans, --font-mono, --space,
 			--radius...). The root also says data-theme and data-mode (light or dark).
+			It may read its channel's data folder, read only, as the person viewing it may: each of these answers a
+			promise: await polybius.data.read("runs/log.txt") (a file's text), polybius.data.json("state.json") (a file
+			read as JSON), polybius.data.list("runs") (a folder's entries: name, folder, size, modified).
 		-->
 		<style>
 			body {{
@@ -283,6 +465,31 @@ mod tests {
         assert!(css.contains("url(\"https://p.example/fonts/geist.woff2\")"));
         assert!(!css.contains('<'));
         assert!(stylesheet("light", &[], "").starts_with(":root{color-scheme:light;}"));
+    }
+
+    #[test]
+    fn a_page_reads_only_inside_its_data_folder() {
+        assert_eq!(data_path(""), Ok(String::new()));
+        assert_eq!(data_path("/tests//state/programme.json"), Ok("tests/state/programme.json".into()));
+        assert_eq!(data_path("runs/b3/"), Ok("runs/b3".into()));
+        for up in ["..", "runs/../..", "./x", "a/./b", "a\0b", "x".repeat(5000).as_str()] {
+            assert!(data_path(up).is_err(), "{up:?}");
+        }
+        assert_eq!(Reading::named("read"), Some(Reading::Read));
+        assert_eq!(Reading::named("write"), None);
+        assert_eq!(
+            Reading::Read.url(2, "audit/loop runs/curve.json"),
+            format!("/api/channels/2/data/file?path=audit/loop%20runs/curve.json&largest={READ_LARGEST}")
+        );
+        assert_eq!(Reading::List.url(2, ""), "/api/channels/2/data/list?path=");
+    }
+
+    #[test]
+    fn the_data_helper_is_marked_and_stays_inside_its_script() {
+        let helper = DATA_HELPER.replacen("TOKEN", &script_string("</script>"), 1).replacen("SLOW", &script_string("x"), 1);
+        assert!(!helper.contains('<'));
+        assert!(!helper.contains("TOKEN") && !helper.contains("SLOW"));
+        assert!(helper.contains("window.polybius=Object.freeze({data})"));
     }
 
     #[test]

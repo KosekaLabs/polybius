@@ -1150,8 +1150,8 @@ fn note_view(store: Store, channel_id: Id, path: String) -> View {
     }
 }
 
-/// A page (an HTML file): shown in a frame of its own (`page.rs`: sandboxed, following the theme), or edited as code,
-/// saved like a note. The frame stays while the code shows, and is given the new code when the page shows again; while
+/// A page (an HTML file): shown in a frame of its own (`page.rs`: sandboxed, following the theme, reading its channel's
+/// data folder through this page), or edited as code, saved like a note. The frame stays while the code shows, and is given the new code when the page shows again; while
 /// the page shows, a change made elsewhere shows at once.
 fn page_view(store: Store, channel_id: Id, path: String) -> View {
     let file = TextFile::open(store, channel_id, &path);
@@ -1168,9 +1168,12 @@ fn page_view(store: Store, channel_id: Id, path: String) -> View {
             given.set(Some(latest));
         }
     });
-    let srcdoc = move || given.with(|g| g.as_deref().map(crate::page::srcdoc)).unwrap_or_default();
+    // The page's frame reads its channel's data folder through this page, its requests marked with `token`.
+    let token = crate::page::token();
     let frame = create_node_ref();
     crate::page::follow_theme(frame);
+    crate::page::serve_data(frame, channel_id, token.clone());
+    let srcdoc = move || given.with(|g| g.as_deref().map(|html| crate::page::srcdoc(html, &token))).unwrap_or_default();
     let title = shown_name(name_of(&path)).to_owned();
     let frame_title = title.clone();
     let typing = file.clone();
