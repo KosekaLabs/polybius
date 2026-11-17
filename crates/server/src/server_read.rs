@@ -399,6 +399,14 @@ impl Guarded {
             if self.backups.iter().any(|b| p.starts_with(b)) {
                 return Some(format!("{} is in Polybius's backups, which hold its database and keys.", p.display()));
             }
+            // (An agent changes what is there, a folder into a link to anywhere, between this check and the read: it
+            // reads those folders in its own container, as they are given to it.)
+            if self.writable.iter().any(|w| p.starts_with(w)) {
+                return Some(format!(
+                    "{} is in a folder an agent may write: read it in your container, where it is given to you.",
+                    p.display()
+                ));
+            }
         }
         None
     }
@@ -1226,6 +1234,16 @@ pub(crate) mod tests {
         .await
         .unwrap();
         let refused = call(&state, &ada, "server_run", &run_args("git", &["-C", &repo_path, "log"])).await.unwrap_err();
+        assert!(refused.contains("an agent may write"), "{refused}");
+        // Nothing there is read or searched from the server either (the agent could swap a folder for a link between
+        // the check and the read): it is read in the agent's container.
+        std::fs::write(root.join("note.txt"), "hello\n").unwrap();
+        let note = root.join("note.txt").display().to_string();
+        let refused = call(&state, &ada, "server_read", &json!({ "path": note })).await.unwrap_err();
+        assert!(refused.contains("an agent may write"), "{refused}");
+        let refused = call(&state, &ada, "server_run", &run_args("grep", &["-r", "hello", &root.display().to_string()]))
+            .await
+            .unwrap_err();
         assert!(refused.contains("an agent may write"), "{refused}");
         let inside = data.join("repositories");
         std::fs::create_dir_all(&inside).unwrap();
