@@ -39,12 +39,14 @@
 //! | `monitor.rs` view, live, still watching | `WatchServer` | admins, and those granted it |
 //! | `monitor.rs` `set_grant` | `GrantMonitor` | admins; heads holding it from an admin, for members and agents |
 //! | `conduct.rs` view, edit, reset (the agents' conduct, installation-wide); `cli.rs` `conduct` | `SetAgentConduct` | admins (the command line: the server's holder) |
+//! | `mirror.rs` turning publishing on or off, the deploy key, what the scan lets through, the host key, a first publication; `cli.rs` `mirror` | `AllowMirror` | admins (the command line: the server's holder) |
 //! | `space.rs` edit, icon | `EditWorkspace` | heads |
 //! | `auth.rs` `invite` | `Invite` | heads |
 //! | `parties.rs` `list` | `SeeParties` | heads |
 //! | `access.rs` make or unmake a head; `cli.rs` `workspace head/unhead` | `MakeHead` | heads (the command line: the server's holder) |
 //! | `chat.rs` `create_channel` | `CreateChannel` | heads |
 //! | `order.rs` `reorder` | `OrderChannels` | heads |
+//! | `mirror.rs` view, the settings, a dry run, publishing again once published | `SetMirror` | heads |
 //! | `archive.rs` list, unarchive | `SeeArchived`, `UnarchiveChannel` | heads |
 //! | `archive.rs` delete | `DeleteChannel` | heads |
 //! | `parties.rs` an agent's name and picture; `agents.rs` view, edit; `looks.rs`; `subagents.rs`; `session_limit.rs`; `archive.rs` archived reading | `ManageAgent` | heads |
@@ -177,6 +179,7 @@ pub enum Act {
     WatchServer,
     GrantMonitor,
     SetAgentConduct,
+    AllowMirror,
     // The workspace's.
     EditWorkspace,
     Invite,
@@ -191,6 +194,7 @@ pub enum Act {
     StopAgentWork,
     DecideForHeads,
     ReachEveryChannel,
+    SetMirror,
     // A channel's.
     EditChannel,
     ManageChannelMembers,
@@ -217,9 +221,10 @@ impl Act {
             | SeeServerPaths
             | WatchServer
             | GrantMonitor
-            | SetAgentConduct => Scope::Installation,
+            | SetAgentConduct
+            | AllowMirror => Scope::Installation,
             EditWorkspace | Invite | SeeParties | MakeHead | CreateChannel | OrderChannels | SeeArchived | UnarchiveChannel
-            | DeleteChannel | ManageAgent | StopAgentWork | DecideForHeads | ReachEveryChannel => Scope::Workspace,
+            | DeleteChannel | ManageAgent | StopAgentWork | DecideForHeads | ReachEveryChannel | SetMirror => Scope::Workspace,
             EditChannel | ManageChannelMembers | GrantLead | ArchiveChannel | Moderate => Scope::Channel,
         }
     }
@@ -242,6 +247,7 @@ impl Act {
             WatchServer => "watch the server",
             GrantMonitor => "let someone watch the server",
             SetAgentConduct => "set the agents' conduct",
+            AllowMirror => "turn publishing a channel's code on or off, hold its key, or publish it for the first time",
             EditWorkspace => "change the workspace",
             Invite => "invite people",
             SeeParties => "see everyone's channels",
@@ -255,6 +261,7 @@ impl Act {
             StopAgentWork => "stop an agent's work",
             DecideForHeads => "decide this",
             ReachEveryChannel => "reach every channel",
+            SetMirror => "set how a channel's code is published",
             EditChannel => "change this channel",
             ManageChannelMembers => "invite people into this channel, or remove them",
             GrantLead => "decide who leads this channel",
@@ -367,7 +374,7 @@ mod tests {
         }
     }
 
-    const INSTALLATION: [Act; 14] = [
+    const INSTALLATION: [Act; 15] = [
         Act::UseTerminal,
         Act::ChangeUpdateSource,
         Act::Update,
@@ -382,8 +389,9 @@ mod tests {
         Act::WatchServer,
         Act::GrantMonitor,
         Act::SetAgentConduct,
+        Act::AllowMirror,
     ];
-    const WORKSPACE: [Act; 13] = [
+    const WORKSPACE: [Act; 14] = [
         Act::EditWorkspace,
         Act::Invite,
         Act::SeeParties,
@@ -397,6 +405,7 @@ mod tests {
         Act::StopAgentWork,
         Act::DecideForHeads,
         Act::ReachEveryChannel,
+        Act::SetMirror,
     ];
     const CHANNEL: [Act; 5] = [Act::EditChannel, Act::ManageChannelMembers, Act::GrantLead, Act::ArchiveChannel, Act::Moderate];
 
