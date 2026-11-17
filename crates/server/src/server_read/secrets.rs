@@ -28,8 +28,9 @@ use std::path::{Component, Path, PathBuf};
 pub const REDACTED: &str = "[redacted]";
 
 /// The folders of a home (or anywhere) that hold keys, passwords and sign-ins: never read, never searched.
-const PRIVATE_FOLDERS: [&str; 12] = [
+const PRIVATE_FOLDERS: [&str; 13] = [
     ".ssh",
+    ".claude",
     ".gnupg",
     ".aws",
     ".kube",
@@ -44,8 +45,16 @@ const PRIVATE_FOLDERS: [&str; 12] = [
 ];
 
 /// Files that hold credentials, by their whole name (lowercase).
-const SECRET_NAMES: [&str; 20] = [
+const SECRET_NAMES: [&str; 28] = [
     ".netrc",
+    ".bash_history",
+    ".zsh_history",
+    ".python_history",
+    ".psql_history",
+    ".mysql_history",
+    ".sqlite_history",
+    ".node_repl_history",
+    ".lesshst",
     "_netrc",
     ".git-credentials",
     ".pgpass",
@@ -583,6 +592,10 @@ mod tests {
     fn files_that_hold_secrets_are_refused() {
         for path in [
             "/home/sam/.ssh/id_ed25519",
+            "/home/sam/.claude/.credentials.json",
+            "/home/sam/.claude/projects/-home-sam/talk.jsonl",
+            "/home/sam/.bash_history",
+            "/home/sam/.zsh_history",
             "/home/sam/.ssh/config",
             "/home/sam/.ssh",
             "/root/.gnupg/private-keys-v1.d/x",
