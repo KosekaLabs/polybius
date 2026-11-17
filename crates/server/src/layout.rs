@@ -19,7 +19,9 @@
 //! Which one a data folder has is found from what is in it (`Layout::found_in`); a workspace in the legacy layout is
 //! moved to the new one by `migrate`, once its new version has served on the old folders.
 
+pub mod migrate;
 pub mod program;
+pub mod systemd;
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -199,6 +201,7 @@ impl Layout {
     }
 
     /// The layout of the workspace in the data folder `data`, from what is in it:
+    /// - a move under way (its journal there, or the mark naming the folder it moves from): that folder's legacy layout;
     /// - a `layout.json`: the new layout it records;
     /// - a `MOVED` file (an old data folder whose workspace moved): the layout of the folder it names;
     /// - a database at its top (`polybius.db`): the legacy layout;
@@ -213,6 +216,13 @@ impl Layout {
 
     /// `found_in`, with the program's folder given (if any), following a `MOVED` file if `follow`.
     pub fn found_with(data: PathBuf, home: Option<PathBuf>, follow: bool) -> Self {
+        // (A move under way: the legacy layout of the folder it moves from, where its journal is, to go on with it.)
+        if data.join(migrate::JOURNAL).exists() {
+            return Self::legacy(data);
+        }
+        if let Some(from) = std::fs::read_to_string(data.join(migrate::UNDER_WAY)).ok().map(|f| PathBuf::from(f.trim())) {
+            return Self::legacy(from);
+        }
         if let Some(recorded) = read_record(&data) {
             return Self::from_record(data, &recorded);
         }

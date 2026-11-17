@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 pub const ENV: &str = "env";
 /// The file that marks a folder as Polybius's program folder.
 pub const MARK: &str = "polybius-home";
+/// The program folder's name in the home folder, once installed.
+pub const FOLDER: &str = ".polybius";
 /// The data folder's name in the home folder, once installed.
 pub const DATA: &str = "polybius";
 
@@ -95,6 +97,37 @@ pub fn load_env() {
     }
 }
 
+/// An environment file's text with some variables changed (`set`: each name with its new value, or none to remove it),
+/// every other line kept as it is; a variable set that was not there is added at the end.
+pub fn rewrite_env(text: &str, set: &[(&str, Option<String>)]) -> String {
+    let mut out = String::new();
+    let mut done: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        let changed = env_line(line).and_then(|(name, _)| set.iter().find(|(n, _)| *n == name));
+        match changed {
+            Some((name, Some(value))) => {
+                if !done.contains(name) {
+                    out.push_str(&format!("{name}={value}\n"));
+                    done.push(name);
+                }
+            }
+            Some((_, None)) => {}
+            None => {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    for (name, value) in set {
+        if let Some(value) = value
+            && !done.contains(name)
+        {
+            out.push_str(&format!("{name}={value}\n"));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,6 +145,16 @@ mod tests {
                 ("POLYBIUS_EMPTY".to_owned(), String::new()),
             ]
         );
+    }
+
+    #[test]
+    fn environment_files_are_rewritten_line_by_line() {
+        let text = "# Polybius\nPOLYBIUS_DATA=/old\nPOLYBIUS_WEB=/old/web\nPOLYBIUS_TERMINAL=1\n";
+        let rewritten = rewrite_env(
+            text,
+            &[("POLYBIUS_DATA", Some("/new".into())), ("POLYBIUS_WEB", None), ("POLYBIUS_HOME", Some("/home".into()))],
+        );
+        assert_eq!(rewritten, "# Polybius\nPOLYBIUS_DATA=/new\nPOLYBIUS_TERMINAL=1\nPOLYBIUS_HOME=/home\n");
     }
 
     #[test]
