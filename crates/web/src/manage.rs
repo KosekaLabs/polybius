@@ -411,6 +411,13 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
         ),
         crate::session_limit::limit_menu(store, id),
     );
+    let context = right(
+        tr("Context window"),
+        tr(
+            "Polybius rolls each session over before its context is full: the agent is told to save what matters and write a handoff, then a fresh session starts with its memory and that handoff. Claude Code's own compaction is off.",
+        ),
+        crate::context_window::window_menu(store, id),
+    );
     let gpu = if may_give_server {
         right(
             tr("Graphics cards"),
@@ -531,7 +538,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
             }
             div {
                 span(class="label mb-0") { (tr("Rights")) }
-                ul(class="divide-y divide-border text-sm") { (updates) (monitors) (subagents) (session) (gpu) (reading_rights) }
+                ul(class="divide-y divide-border text-sm") { (updates) (monitors) (subagents) (session) (context) (gpu) (reading_rights) }
             }
             div {
                 span(class="label") { (tr("Scheduled looks")) }
