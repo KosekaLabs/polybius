@@ -31,6 +31,7 @@ mod ended;
 mod error;
 mod files;
 mod folders;
+mod gateway;
 mod harness;
 mod inbox;
 mod instructions;
@@ -52,6 +53,7 @@ mod pending;
 mod presence;
 mod profile;
 mod profiles;
+mod providers;
 mod pulls;
 mod push;
 mod reads;
@@ -59,6 +61,7 @@ mod repos;
 mod resident;
 mod rollover;
 mod screentime;
+mod secrets;
 mod server_read;
 mod session_limit;
 mod signing;
@@ -338,6 +341,9 @@ fn api() -> Router<AppState> {
         .route("/updates/rollback", post(updates::rollback))
         .route("/updates/grants/{id}", put(updates::set_grant))
         .route("/agent", get(agents::view).put(agents::edit))
+        .route("/providers", get(providers::list).post(providers::create))
+        .route("/providers/{id}", put(providers::edit).delete(providers::remove))
+        .route("/providers/{id}/models", get(providers::models))
         .route("/agent/sign-in", post(agents::sign_in).delete(agents::cancel_sign_in))
         .route("/agent/sign-in/code", post(agents::sign_in_code))
         .route("/agent/sign-out", post(agents::sign_out))
@@ -573,6 +579,10 @@ pub async fn serve(layout: Layout) -> Result<()> {
     builds::start(&state);
     monitor::start(&state);
     terminal::start(&state);
+    // The gateway the agents' harnesses reach their model providers through, on the loopback (see `gateway`).
+    if let Err(e) = gateway::start().await {
+        tracing::error!("Agents cannot work through OpenCode: {e}");
+    }
     updates::start(&state).await;
     cli::listen(state.clone());
     address::ensure_front(&state.accounts).await;

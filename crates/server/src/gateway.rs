@@ -1,0 +1,429 @@
+//! The key gateway: how an agent's harness reaches a model provider without its key ever entering the agent's
+//! container. The server listens on the loopback (`127.0.0.1`, the port `POLYBIUS_GATEWAY_PORT` names, else one the
+//! system gives), which the containers reach because they share the server's network (`work::contained`). OpenCode's
+//! provider points at it (`http://127.0.0.1:<port>/v1`, see `harness::opencode`) with a token in place of a key.
+//!
+//! - **A token per session:** each session of a harness gets a random token (`issue`), valid only while its `Pass`
+//!   lives (the session's protocol holds it: it goes when the session ends), only for that agent and that provider, and
+//!   only for the agent's models (a request naming another `model` is refused). The agent can read its token; it is
+//!   worth nothing once the session ends, and never was a key.
+//! - **The key added:** a request with a token the gateway knows (as `Authorization: Bearer`, or Anthropic's
+//!   `x-api-key`) goes to the provider's address, the token replaced by the provider's key in its API's way (see
+//!   `providers::authorization`); the path after the gateway's `/v1` follows the provider's address (which holds its
+//!   API's version). Only what a model's request needs is passed on: its body, and the headers that say what it is.
+//! - **Streaming:** the answer comes back as it comes, chunk by chunk (server-sent events included).
+//! - **Counted:** the tokens each answer reports (Anthropic's `usage.input_tokens` with its cache's, and
+//!   `output_tokens`; OpenAI's `usage.prompt_tokens` and `completion_tokens`; in a stream, the largest each event
+//!   reports) are added to what the agent used of the provider that day (see `providers::record`).
+
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError},
+    time::Duration,
+};
+
+use axum::{
+    Router,
+    body::{Body, Bytes},
+    extract::Request,
+    http::{HeaderMap, HeaderValue, Method, StatusCode},
+    response::{IntoResponse, Response},
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use polybius_protocol::Id;
+use serde_json::{Value, json};
+
+use crate::{
+    db::Db,
+    providers::{Stored, Style},
+};
+
+/// The most a request's body may hold.
+const MAX_BODY: usize = 32 * 1024 * 1024;
+
+/// How much of an answer that is no stream is kept to read its usage.
+const MAX_KEPT: usize = 4 * 1024 * 1024;
+
+/// The headers of a request passed on to the provider (besides the key, which the gateway adds).
+const PASSED: [&str; 5] = ["content-type", "accept", "anthropic-version", "anthropic-beta", "openai-beta"];
+
+/// The headers of an answer passed back.
+const PASSED_BACK: [&str; 6] =
+    ["content-type", "cache-control", "retry-after", "x-request-id", "request-id", "openai-processing-ms"];
+
+/// What a token stands for: whose session, which provider (its address, its API, its key), and which models.
+struct Grant {
+    agent: Id,
+    provider: Id,
+    style: Style,
+    url: String,
+    key: Option<String>,
+    models: Vec<String>,
+    /// The installation's accounts, where what it used is counted.
+    accounts: Db,
+}
+
+static GRANTS: LazyLock<Mutex<HashMap<String, Arc<Grant>>>> = LazyLock::new(Mutex::default);
+
+fn grants() -> std::sync::MutexGuard<'static, HashMap<String, Arc<Grant>>> {
+    GRANTS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Where the gateway listens, once it does.
+static ADDRESS: OnceLock<SocketAddr> = OnceLock::new();
+
+/// Where the gateway listens (none before it does).
+pub fn address() -> Option<SocketAddr> {
+    ADDRESS.get().copied()
+}
+
+/// A session's token: valid while this lives.
+pub struct Pass {
+    token: String,
+}
+
+impl Pass {
+    /// The token, as the harness gives it in place of a key.
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+}
+
+impl Drop for Pass {
+    fn drop(&mut self) {
+        grants().remove(&self.token);
+    }
+}
+
+/// A token for a session of the agent `agent`, for `provider` (its key opened: `key`) and its `models` alone; what it
+/// uses is counted in `accounts`.
+pub fn issue(accounts: &Db, agent: Id, provider: &Stored, key: Option<String>, models: Vec<String>) -> Result<Pass, String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|_| "no randomness from the system".to_owned())?;
+    let token = format!("polybius-{}", URL_SAFE_NO_PAD.encode(bytes));
+    let grant = Grant {
+        agent,
+        provider: provider.id,
+        style: provider.kind().style,
+        url: provider.url.clone(),
+        key,
+        models,
+        accounts: accounts.clone(),
+    };
+    grants().insert(token.clone(), Arc::new(grant));
+    Ok(Pass { token })
+}
+
+/// Starts the gateway on the loopback (the port `POLYBIUS_GATEWAY_PORT` names, else one the system gives).
+pub async fn start() -> Result<SocketAddr, String> {
+    if let Some(at) = address() {
+        return Ok(at);
+    }
+    let port = std::env::var("POLYBIUS_GATEWAY_PORT").ok().and_then(|p| p.trim().parse::<u16>().ok()).unwrap_or(0);
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .map_err(|e| format!("the gateway could not listen on 127.0.0.1:{port} ({e})"))?;
+    let at = listener.local_addr().map_err(|e| e.to_string())?;
+    let _ = ADDRESS.set(at);
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("the gateway could not be set up ({e})"))?;
+    let app = Router::new().fallback(move |request: Request| forward(client.clone(), request));
+    tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, app).await {
+            tracing::error!("The gateway stopped: {e}");
+        }
+    });
+    tracing::info!("The model gateway listens on http://{at}");
+    Ok(at)
+}
+
+/// An error, as both APIs' clients read one.
+fn refused(status: StatusCode, message: &str) -> Response {
+    let body = json!({ "type": "error", "error": { "type": "polybius_gateway", "message": message } });
+    (status, axum::Json(body)).into_response()
+}
+
+/// The token a request carries, if any.
+fn token_of(headers: &HeaderMap) -> Option<String> {
+    let bearer = headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+    let key = headers.get("x-api-key").and_then(|v| v.to_str().ok());
+    bearer.or(key).map(|t| t.trim().to_owned())
+}
+
+/// The path to follow the provider's address with: the request's, without the gateway's `/v1` (once or more: a harness
+/// that adds its API's version itself may write it twice).
+fn rest_of(path: &str) -> &str {
+    let mut rest = path;
+    while let Some(after) = rest.strip_prefix("/v1") {
+        if !(after.is_empty() || after.starts_with('/')) {
+            break;
+        }
+        rest = after;
+    }
+    rest
+}
+
+/// One request through the gateway.
+async fn forward(client: reqwest::Client, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let Some(grant) = token_of(&parts.headers).and_then(|token| grants().get(&token).cloned()) else {
+        return refused(StatusCode::UNAUTHORIZED, "This token is not valid (any more): it lives only as long as its session.");
+    };
+    if parts.method != Method::GET && parts.method != Method::POST {
+        return refused(StatusCode::METHOD_NOT_ALLOWED, "Only GET and POST go through the gateway.");
+    }
+    let Ok(body) = axum::body::to_bytes(body, MAX_BODY).await else {
+        return refused(StatusCode::PAYLOAD_TOO_LARGE, "The request is too large.");
+    };
+    // Only the agent's models.
+    if let Ok(asked) = serde_json::from_slice::<Value>(&body)
+        && let Some(model) = asked["model"].as_str()
+        && !grant.models.is_empty()
+        && !grant.models.iter().any(|m| m == model)
+    {
+        return refused(
+            StatusCode::FORBIDDEN,
+            &format!("The model {model} is not the agent's: it may use {}.", grant.models.join(", ")),
+        );
+    }
+    let rest = rest_of(parts.uri.path());
+    let query = parts.uri.query().map(|q| format!("?{q}")).unwrap_or_default();
+    let mut upstream = client.request(parts.method.clone(), format!("{}{rest}{query}", grant.url));
+    for name in PASSED {
+        if let Some(value) = parts.headers.get(name) {
+            upstream = upstream.header(name, value.clone());
+        }
+    }
+    if grant.style == Style::Anthropic && !parts.headers.contains_key("anthropic-version") {
+        upstream = upstream.header("anthropic-version", crate::providers::ANTHROPIC_VERSION);
+    }
+    if let Some(key) = &grant.key {
+        for (name, value) in crate::providers::authorization(grant.style, key) {
+            upstream = upstream.header(name, value);
+        }
+    }
+    let answer = match upstream.body(body).send().await {
+        Ok(answer) => answer,
+        Err(e) => {
+            let why = if e.is_connect() { "nothing answered at its address".to_owned() } else { e.without_url().to_string() };
+            return refused(StatusCode::BAD_GATEWAY, &format!("The provider could not be reached: {why}."));
+        }
+    };
+    let status = StatusCode::from_u16(answer.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut headers = HeaderMap::new();
+    for name in PASSED_BACK {
+        if let Some(value) = answer.headers().get(name).and_then(|v| HeaderValue::from_bytes(v.as_bytes()).ok()) {
+            headers.insert(name, value);
+        }
+    }
+    let stream = headers.get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|t| t.starts_with("text/event-stream"));
+    let counted = status.is_success();
+    let state = (answer, Usage::new(stream), Some(grant), counted);
+    let chunks = futures_util::stream::unfold(state, |(mut answer, mut usage, mut grant, counted)| async move {
+        match answer.chunk().await {
+            Ok(Some(chunk)) => {
+                usage.feed(&chunk);
+                Some((Ok::<Bytes, std::io::Error>(chunk), (answer, usage, grant, counted)))
+            }
+            end => {
+                // Its end (or a break in it): what it reported is counted, once.
+                if let Some(grant) = grant.take().filter(|_| counted) {
+                    usage.finish();
+                    let (input, output) = (usage.input, usage.output);
+                    tokio::spawn(async move {
+                        crate::providers::record(&grant.accounts, grant.agent, grant.provider, input, output).await
+                    });
+                }
+                match end {
+                    Err(e) => Some((Err(std::io::Error::other(e)), (answer, usage, None, counted))),
+                    _ => None,
+                }
+            }
+        }
+    });
+    let mut response = Response::new(Body::from_stream(chunks));
+    *response.status_mut() = status;
+    *response.headers_mut() = headers;
+    response
+}
+
+/// The tokens an answer reports, read as it passes.
+struct Usage {
+    stream: bool,
+    line: Vec<u8>,
+    kept: Vec<u8>,
+    input: u64,
+    output: u64,
+}
+
+impl Usage {
+    fn new(stream: bool) -> Usage {
+        Usage { stream, line: Vec::new(), kept: Vec::new(), input: 0, output: 0 }
+    }
+
+    fn feed(&mut self, chunk: &[u8]) {
+        if !self.stream {
+            if self.kept.len() + chunk.len() <= MAX_KEPT {
+                self.kept.extend_from_slice(chunk);
+            }
+            return;
+        }
+        for &byte in chunk {
+            if byte == b'\n' {
+                let line = std::mem::take(&mut self.line);
+                if let Some(data) = line.strip_prefix(b"data:")
+                    && let Ok(event) = serde_json::from_slice::<Value>(data.trim_ascii())
+                {
+                    self.read(&event);
+                }
+            } else if self.line.len() < MAX_KEPT {
+                self.line.push(byte);
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        if !self.stream
+            && let Ok(answer) = serde_json::from_slice::<Value>(&self.kept)
+        {
+            self.read(&answer);
+        }
+    }
+
+    /// What one answer or event reports (Anthropic's stream reports its input in `message_start`'s message).
+    fn read(&mut self, event: &Value) {
+        for usage in [&event["usage"], &event["message"]["usage"]] {
+            let n = |key: &str| usage[key].as_u64().unwrap_or(0);
+            let input =
+                n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens") + n("prompt_tokens");
+            let output = n("output_tokens") + n("completion_tokens");
+            self.input = self.input.max(input);
+            self.output = self.output.max(output);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use axum::{Json, routing::post};
+
+    use super::*;
+
+    /// A stand-in for a provider on the loopback: `/v1/chat/completions` answers in a stream of three events if the
+    /// real key came (and no token), else 401; what it was asked is kept.
+    async fn fake_provider() -> (String, Arc<Mutex<Vec<(HeaderMap, Value)>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let kept = seen.clone();
+        let chat = move |headers: HeaderMap, Json(asked): Json<Value>| {
+            let kept = kept.clone();
+            async move {
+                kept.lock().unwrap().push((headers.clone(), asked));
+                if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer sk-real-0000a1b2") {
+                    return (StatusCode::UNAUTHORIZED, "no").into_response();
+                }
+                let events = [
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":42,\"completion_tokens\":7}}\n\ndata: [DONE]\n\n",
+                ];
+                let chunks = futures_util::stream::iter(events.map(|e| Ok::<_, std::io::Error>(Bytes::from(e))));
+                let mut response = Response::new(Body::from_stream(chunks));
+                response.headers_mut().insert("content-type", HeaderValue::from_static("text/event-stream"));
+                response
+            }
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, Router::new().route("/v1/chat/completions", post(chat))).await });
+        (format!("http://{at}/v1"), seen)
+    }
+
+    #[test]
+    fn the_gateways_version_is_left_out_of_the_path() {
+        assert_eq!(rest_of("/v1/chat/completions"), "/chat/completions");
+        assert_eq!(rest_of("/v1/v1/messages"), "/messages");
+        assert_eq!(rest_of("/messages"), "/messages");
+        assert_eq!(rest_of("/v1models"), "/v1models");
+        assert_eq!(rest_of("/v1"), "");
+    }
+
+    #[tokio::test]
+    async fn the_key_is_added_the_token_lives_with_its_session_and_streams_pass() {
+        let (state, data, users) = crate::agent_tools::tests::workspace("gateway").await;
+        let (url, seen) = fake_provider().await;
+        let at = start().await.unwrap();
+        let provider = Stored {
+            id: 3,
+            name: "Local".into(),
+            kind: "openai-compatible".into(),
+            url,
+            sealed: None,
+            hint: None,
+            shared: false,
+        };
+        let pass =
+            issue(&state.accounts, users[3].id, &provider, Some("sk-real-0000a1b2".into()), vec!["qwen3:8b".into()]).unwrap();
+        let token = pass.token().to_owned();
+        assert!(!token.contains("sk-real"));
+        let client = reqwest::Client::new();
+        let ask = |model: &str, token: &str| {
+            client
+                .post(format!("http://{at}/v1/chat/completions"))
+                .bearer_auth(token)
+                .json(&json!({ "model": model, "stream": true, "messages": [{ "role": "user", "content": "Hi" }] }))
+                .send()
+        };
+        // Streamed back, chunk by chunk, as the provider sent it.
+        let answer = ask("qwen3:8b", &token).await.unwrap();
+        assert_eq!(answer.status(), 200);
+        assert_eq!(answer.headers()["content-type"], "text/event-stream");
+        let text = answer.text().await.unwrap();
+        assert!(text.contains("\"Hel\"") && text.contains("\"lo\"") && text.ends_with("data: [DONE]\n\n"), "{text}");
+        // The provider got the key, never the token.
+        let (headers, asked) = seen.lock().unwrap()[0].clone();
+        assert_eq!(headers["authorization"], "Bearer sk-real-0000a1b2");
+        assert!(!format!("{headers:?}").contains(&token));
+        assert_eq!(asked["model"], "qwen3:8b");
+        // Counted for the agent.
+        let mut used = Vec::new();
+        for _ in 0..50 {
+            used = crate::providers::tests::used(&state.accounts).await;
+            if !used.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(used, vec![(users[3].id, 3, 1, 42, 7)]);
+        // Another model is refused, and nothing reaches the provider.
+        let other = ask("gpt-huge", &token).await.unwrap();
+        assert_eq!(other.status(), 403);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        // A token it never gave, and the session's once it ended.
+        assert_eq!(ask("qwen3:8b", "polybius-made-up").await.unwrap().status(), 401);
+        drop(pass);
+        let after = ask("qwen3:8b", &token).await.unwrap();
+        assert_eq!(after.status(), 401);
+        assert!(after.text().await.unwrap().contains("not valid"));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn usage_is_read_from_either_api() {
+        let mut usage = Usage::new(true);
+        usage.feed(b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":90,\"output_tokens\":1}}}\n\n");
+        usage.feed(b"data: {\"type\":\"message_delta\",\"usage\":{\"output_tok");
+        usage.feed(b"ens\":33}}\n\n");
+        usage.finish();
+        assert_eq!((usage.input, usage.output), (100, 33));
+        let mut usage = Usage::new(false);
+        usage.feed(br#"{"usage":{"prompt_tokens":5,"#);
+        usage.feed(br#""completion_tokens":2}}"#);
+        usage.finish();
+        assert_eq!((usage.input, usage.output), (5, 2));
+    }
+}

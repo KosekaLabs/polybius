@@ -2515,6 +2515,86 @@ pub struct Choice {
     pub label: String,
 }
 
+/// A kind of model provider (see `Providers`): what is stored, what people read, the address it has unless another is
+/// given (none: one must be), and whether it needs an API key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderKind {
+    pub id: String,
+    pub label: String,
+    pub url: Option<String>,
+    pub needs_key: bool,
+}
+
+/// A model provider, which agents working through OpenCode reach through Polybius's gateway: its kind, name and address,
+/// a hint of its API key (its last four characters; the key itself is never sent back), whether every workspace of the
+/// installation shares it (an admin's) or it is this workspace's own (a head's), and the handles of the agents set to
+/// it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Provider {
+    pub id: Id,
+    pub name: String,
+    pub kind: String,
+    pub url: String,
+    pub key_hint: Option<String>,
+    pub shared: bool,
+    #[serde(default)]
+    pub used_by: Vec<String>,
+}
+
+/// What one agent asked of one provider through the gateway in the last 30 days.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderUsage {
+    pub agent: String,
+    pub provider: Id,
+    pub requests: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+/// What `GET /api/providers` answers (heads and admins): the providers, the kinds, whether the asker may add or change
+/// the workspace's (a head) and the shared ones (an admin), and what the agents used through the gateway.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Providers {
+    pub providers: Vec<Provider>,
+    pub kinds: Vec<ProviderKind>,
+    pub manage: bool,
+    pub share: bool,
+    #[serde(default)]
+    pub usage: Vec<ProviderUsage>,
+}
+
+/// What `POST /api/providers` takes: the kind, a name, the address (none: the kind's), the API key, and whether every
+/// workspace shares it (admins only).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct NewProvider {
+    pub kind: String,
+    pub name: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub shared: bool,
+}
+
+/// What `PUT /api/providers/{id}` takes, each only if given: the name, the address, the API key (empty: none any more).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EditProvider {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub key: Option<String>,
+}
+
+/// What `GET /api/providers/{id}/models` answers: the models the provider lists, or why it could not be asked.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderModels {
+    pub models: Vec<Choice>,
+    pub problem: Option<String>,
+}
+
 /// A harness an agent can work through (see `AgentSetup`): what is stored, what people read, and whether it can be
 /// chosen yet (one that cannot is shown as coming).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2538,6 +2618,12 @@ pub struct AgentSetup {
     pub harness: String,
     #[serde(default)]
     pub harnesses: Vec<HarnessChoice>,
+    /// Its model's provider (a provider's id, as text), when it works through OpenCode, and the providers it may be set
+    /// to.
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub providers: Vec<Choice>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub models: Vec<Choice>,
@@ -2621,6 +2707,8 @@ pub struct StoppedWork {
 pub struct EditAgent {
     #[serde(default)]
     pub harness: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]

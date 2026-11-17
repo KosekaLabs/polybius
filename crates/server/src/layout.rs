@@ -564,6 +564,11 @@ impl Layout {
         self.keys().join("mirror")
     }
 
+    /// The key that seals the secrets Polybius keeps (the model providers' API keys, see `secrets`).
+    pub fn secrets_key(&self) -> PathBuf {
+        self.keys().join("secrets.key")
+    }
+
     /// Where a channel's published copy is made before it is pushed (see `mirror`): a repository of its own in the
     /// channel's directory, beside its data folder, never given to an agent. It is made again from the channel's
     /// repository if it goes, so it is not in the backups.

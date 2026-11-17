@@ -547,7 +547,7 @@ async fn start(
     // (Held until the session is at work, so a restart that begins meanwhile waits for it.)
     let Some(_starting) = super::starting() else { return Ok(Sent::Paused) };
     // The harness the agent works through (its setting, see `crate::harness`), with the model and effort chosen for it.
-    let harness = crate::harness::driver(crate::harness::setting::of(&state.db, Some(me.id)).await.kind(), agent)?;
+    let harness = crate::harness::driver(state, me.id, agent).await?;
     let (model, effort) = agent.backend.chosen();
     let bwrap = bubblewrap().ok_or("no bubblewrap")?;
     let at = job.place();
@@ -585,8 +585,10 @@ async fn start(
     } else {
         prompt
     };
+    let folder = state.layout.session(at);
     let spec = crate::harness::SessionSpec {
         view: &view,
+        folder: &folder,
         session: &id,
         resuming,
         resident: true,

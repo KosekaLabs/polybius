@@ -77,6 +77,7 @@ impl ClaudeCode {
         }
         Launch {
             binds: self.program.parent().map(Path::to_path_buf).into_iter().collect(),
+            mounts: Vec::new(),
             env,
             program: self.program.clone(),
             args: Vec::new(),
