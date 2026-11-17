@@ -1998,7 +1998,7 @@ async fn bring_in_as(
         None => false,
     };
     if came_in == base || on_main {
-        signed::level(state, copy, &repo, &tip, &came_in).await;
+        signed::level(state, copy, &repo, &tip, &came_in, leftovers).await;
         return Ok(Brought { said: None, tip: Some(came_in), branched: false });
     }
     // The commits leave the container as a bundle (written there, a link in its place never followed), so the
@@ -2054,8 +2054,9 @@ async fn bring_in_as(
         if landed.onto_main {
             unmerged::sweep(state, Some(channel.id)).await;
         }
-        // The copy holds its commits as it made them: it is brought level with what they became, signed.
-        signed::level(state, copy, &repo, &tip, &landed.tip).await;
+        // The copy holds its commits as it made them: it is brought level with what they became, signed (its branch
+        // moved only once nothing is at work in it: what was left uncommitted comes in only then).
+        signed::level(state, copy, &repo, &tip, &landed.tip, leftovers).await;
     }
     result.map(|landed| Brought {
         said: Some(landed.said),
