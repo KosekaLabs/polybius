@@ -806,7 +806,7 @@ function commit(press, value) {
 		state.autoShift = false
 		drawShift()
 	}
-	// (A closing mark or an apostrophe typed among digits goes back to the letters, as on other phones.)
+	// (An apostrophe typed among digits goes back to the letters, as on other phones.)
 	if (state.layer !== "letters" && state.layer !== "emoji" && /^['’]$/.test(value)) setLayer("letters")
 	lastSpace = 0
 	afterEdit()
@@ -1205,6 +1205,6 @@ window.addEventListener(CHANGED, () => {
 	}
 })
 
-window.polybiusKeyboard = {wanted, show, hide, changed: afterEdit}
+window.polybiusKeyboard = {wanted, show, hide}
 // (Boxes mounted before this script ran take it up now.)
 window.dispatchEvent(new CustomEvent(CHANGED))

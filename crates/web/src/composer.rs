@@ -14,7 +14,8 @@
 //! restart of the server only delays it), and posts the message. It also tells the island who may be mentioned there,
 //! for the list an `@` opens, tells
 //! the conversation's members when its person records or attaches a file (`activity.rs`), and shows above the bubble
-//! what the others there are doing when their drafts do not show.
+//! what the others there are doing when their drafts do not show. On a phone where its person turned Polybius's own
+//! keyboard on (`keyboard.rs`), it gives the keyboard the conversation's words and the server's suggestions.
 
 use std::{
     cell::{Cell, RefCell},
@@ -22,7 +23,10 @@ use std::{
 };
 
 use gloo_timers::future::TimeoutFuture;
-use polybius_protocol::{Attachment, AttachmentKind, ChannelKind, Id, Message, NewMessage, User, marks};
+use polybius_protocol::{
+    Attachment, AttachmentKind, ChannelKind, Id, Message, NewMessage, User, marks,
+    suggest::{SuggestRequest, Suggestions},
+};
 use serde::{Deserialize, Serialize};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
@@ -334,6 +338,17 @@ fn corpus(store: Store, channel_id: Id, thread_root: Option<Id>, known: &JsValue
         return JsValue::NULL;
     }
     to_js(&serde_json::json!({ "version": version, "items": items }))
+}
+
+/// The server's suggestions for the keyboard (its "smart" ones), from what is typed up to the caret: a promise of up to
+/// three words, none if the server cannot answer (the keyboard then shows its own alone).
+fn server_suggestions(channel_id: Id, thread_root: Option<Id>, before: &JsValue) -> JsValue {
+    let request = SuggestRequest { channel_id, thread_root, before: before.as_string().unwrap_or_default() };
+    wasm_bindgen_futures::future_to_promise(async move {
+        let words = api::post::<Suggestions>("/api/suggest", &request).await.map(|s| s.words).unwrap_or_default();
+        Ok(to_js(&words))
+    })
+    .into()
 }
 
 fn to_js<T: Serialize>(value: &T) -> JsValue {
@@ -668,10 +683,14 @@ pub fn edit_box(
             let on_corpus = Closure::<dyn FnMut(JsValue) -> JsValue>::new(move |known: JsValue| {
                 if handle.is_alive() { corpus(store, channel_id, None, &known) } else { JsValue::NULL }
             });
+            let on_suggest = Closure::<dyn FnMut(JsValue) -> JsValue>::new(move |before: JsValue| {
+                if handle.is_alive() { server_suggestions(channel_id, None, &before) } else { JsValue::NULL }
+            });
             set("onChange", &on_change.into_js_value());
             set("onSubmit", &on_submit.into_js_value());
             set("onEscape", &on_escape.into_js_value());
             set("onCorpus", &on_corpus.into_js_value());
+            set("onSuggest", &on_suggest.into_js_value());
             match mount.call2(&api_object, &element, &options) {
                 Ok(prompt) if handle.is_alive() => {
                     call(&prompt, "setParties", &[to_js(&parties(store, channel_id))]);
@@ -894,12 +913,16 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             let on_corpus = Closure::<dyn FnMut(JsValue) -> JsValue>::new(move |known: JsValue| {
                 if handle.is_alive() { corpus(store, channel_id, thread_root, &known) } else { JsValue::NULL }
             });
+            let on_suggest = Closure::<dyn FnMut(JsValue) -> JsValue>::new(move |before: JsValue| {
+                if handle.is_alive() { server_suggestions(channel_id, thread_root, &before) } else { JsValue::NULL }
+            });
             set("onSubmit", &on_submit.into_js_value());
             set("onChange", &on_change.into_js_value());
             set("onAttach", &on_attach.into_js_value());
             set("onFiles", &on_files.into_js_value());
             set("onRecord", &on_record.into_js_value());
             set("onCorpus", &on_corpus.into_js_value());
+            set("onSuggest", &on_suggest.into_js_value());
             match mount.call2(&api_object, &element, &options) {
                 Ok(prompt) if handle.is_alive() => {
                     PROMPTS.with(|p| p.borrow_mut().insert(key, prompt.clone()));
