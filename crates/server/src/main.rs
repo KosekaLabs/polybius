@@ -34,6 +34,8 @@ mod folders;
 mod harness;
 mod inbox;
 mod instructions;
+#[cfg(test)]
+mod internal_words;
 mod jobs;
 mod languages;
 mod layout;
