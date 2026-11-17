@@ -451,7 +451,7 @@ fn ready_folders(layout: &Layout) -> Result<(), String> {
     }
     // The settings Claude Code works with are the server's, read only in the container, so nothing the agent does
     // carries a hook or a helper over to the next piece of work: they hold only the hook that asks before each subagent.
-    std::fs::write(layout.claude_settings(), crate::subagents::settings())
+    std::fs::write(layout.claude_settings(), crate::harness::claude_code::settings())
         .map_err(|e| format!("could not write the agent's settings: {e}"))
 }
 
@@ -475,17 +475,11 @@ fn jail(bwrap: &FsPath, network: bool) -> tokio::process::Command {
     command
 }
 
-/// Claude Code's program, resolved (it is bound by its real folder in a container).
-fn claude_program(bin: &str) -> Result<PathBuf, String> {
-    std::fs::canonicalize(which(bin).ok_or_else(|| format!("Claude Code is not at {bin}"))?)
-        .map_err(|e| format!("Claude Code could not be found ({e})"))
-}
-
 /// Claude Code, contained, with the agent's home as its container shows it (see `view::signing_in`), and the server's
 /// settings for Claude Code over its own, read only: for `auth status` and `auth login`.
 pub fn claude_with_folder(bin: &str, layout: &Layout, args: &[&str]) -> Result<tokio::process::Command, String> {
     let bwrap = bubblewrap().ok_or("the server has no bubblewrap")?;
-    let claude = claude_program(bin)?;
+    let claude = crate::harness::claude_code::program(bin)?;
     ready_folders(layout)?;
     let mut command = jail(&bwrap, true);
     if let Some(versions) = claude.parent() {
@@ -518,7 +512,7 @@ pub(crate) fn claude_for_memory_import(
     args: &[&str],
 ) -> Result<tokio::process::Command, String> {
     let bwrap = bubblewrap().ok_or("the server has no bubblewrap")?;
-    let claude = claude_program(bin)?;
+    let claude = crate::harness::claude_code::program(bin)?;
     ready_folders(layout)?;
     let mut command = jail(&bwrap, true);
     if let Some(versions) = claude.parent() {
@@ -1213,14 +1207,15 @@ fn node_folder(user_home: Option<&FsPath>) -> Option<PathBuf> {
     folder.join("bin/node").is_file().then_some(folder)
 }
 
-/// The container's command: Claude Code inside bubblewrap, in its working folder, seeing only what its view shows (see
-/// `view`): the copies of channels the asker may not change read only, its place's own inbox and sessions, a resident
-/// session's own copies. With a desk, it can ask the conversation too; with its workspace tools, reach the workspace's
-/// people; `gpu` gives it the graphics cards (see `agent_access::gpu_args`), when the admin lets it.
+/// The container's command: the agent's harness inside bubblewrap (what `harness` adds: its program, its folder and its
+/// environment, and its command line, see `harness::Launch`), in its working folder, seeing only what its view shows
+/// (see `view`): the copies of channels the asker may not change read only, its place's own inbox and sessions, a
+/// resident session's own copies. With a desk, it can ask the conversation too; with its workspace tools, reach the
+/// workspace's people; `gpu` gives it the graphics cards (see `agent_access::gpu_args`), when the admin lets it.
 #[allow(clippy::too_many_arguments)]
 fn contained(
     bwrap: &FsPath,
-    claude: &FsPath,
+    harness: &crate::harness::Launch,
     view: &view::View,
     identity: &Identity,
     gpu: &[std::ffi::OsString],
@@ -1243,9 +1238,9 @@ fn contained(
     let mut bind = |how: &str, path: &FsPath| {
         command.arg(how).arg(path.as_os_str()).arg(path.as_os_str());
     };
-    // Claude Code itself, and the Rust toolchain (rustup's toolchains, and its commands), read only.
-    if let Some(versions) = claude.parent() {
-        bind("--ro-bind", versions);
+    // The harness itself, and the Rust toolchain (rustup's toolchains, and its commands), read only.
+    for folder in &harness.binds {
+        bind("--ro-bind", folder);
     }
     let user_home = std::env::var_os("HOME").map(PathBuf::from);
     let rustup = std::env::var_os("RUSTUP_HOME").map(PathBuf::from).or_else(|| user_home.as_ref().map(|h| h.join(".rustup")));
@@ -1295,11 +1290,10 @@ fn contained(
     }
     set("CARGO_HOME", home.join(".cargo").as_os_str());
     set("CARGO_BUILD_JOBS", "2".as_ref());
-    set("CLAUDE_CONFIG_DIR", view.config().as_os_str());
-    set("DISABLE_AUTOUPDATER", "1".as_ref());
-    // Claude Code's own compaction is off (automatic, when a request is too long, and while idle): Polybius rolls its
-    // sessions over instead, before their context is full (see `rollover`).
-    set("DISABLE_AUTO_COMPACT", "1".as_ref());
+    // The harness's own (for Claude Code: its folder, no updates, no compaction of its own, how long a tool may wait).
+    for (key, value) in &harness.env {
+        set(key, value);
+    }
     set("LANG", "C.UTF-8".as_ref());
     set("TERM", "dumb".as_ref());
     // The agent commits, as whoever asked (named in each copy it may change) or as itself.
@@ -1323,46 +1317,17 @@ fn contained(
     }
     if let Some(agent_tools) = agent_tools {
         agent_tools.bind(&mut command);
-        // A tool's call may wait for a person (the admin's answer to a terminal's read): Claude Code waits as long.
-        // (With a desk, its own wait covers it.)
-        if desk.is_none() {
-            let wait = (crate::agent_tools::LONGEST_WAIT + std::time::Duration::from_secs(60)).as_millis().to_string();
-            command.arg("--setenv").arg("MCP_TOOL_TIMEOUT").arg(wait);
-        }
     }
-    command.arg(claude.as_os_str());
+    command.arg(harness.program.as_os_str()).args(&harness.args);
     command
 }
-
-/// Claude Code's MCP servers, in one `--mcp-config`: the workspace tools (allowed in every permission mode), and the
-/// approvals relay with a desk.
-fn mcp(desk: Option<&crate::approvals::Desk>, tools: Option<&crate::agent_tools::Tools>) -> Vec<String> {
-    let mut servers = serde_json::Map::new();
-    let mut arguments = Vec::new();
-    if desk.is_some() {
-        let (name, server) = crate::approvals::server();
-        servers.insert(name.to_owned(), server);
-    }
-    if let Some(tools) = tools {
-        let (name, server) = crate::agent_tools::server_with(tools.reads_server(), tools.offered());
-        servers.insert(name.to_owned(), server);
-        arguments.extend(["--allowedTools".to_owned(), crate::agent_tools::allowed()]);
-    }
-    if !servers.is_empty() {
-        arguments.extend(["--mcp-config".to_owned(), serde_json::json!({ "mcpServers": servers }).to_string()]);
-    }
-    arguments
-}
-
-/// Claude Code's folders that hold a conversation's sessions (its transcripts, tasks, plans and shell state).
-const SESSION_FOLDERS: [&str; 7] = ["projects", "sessions", "session-env", "shell-snapshots", "plans", "todos", "file-history"];
 
 /// A place's own sessions folder, outside the agent's (`Layout::session`), with Claude Code's session folders made real
 /// in it: bound over the shared ones in the container, so a piece of work sees, and can change, only its own
 /// conversation's sessions.
 fn place_sessions(layout: &Layout, place: crate::jobs::Place) -> Result<PathBuf, String> {
     let path = layout.session(place);
-    for name in SESSION_FOLDERS {
+    for name in crate::harness::claude_code::SESSION_FOLDERS {
         real_folders(layout.root(), &path.join(name))?;
     }
     Ok(path)
@@ -1827,9 +1792,10 @@ pub async fn work(
     job: &crate::jobs::Job,
     asked: Asked<'_>,
 ) -> Result<Done, String> {
-    let Backend::ClaudeCode { bin, model, effort } = &agent.backend else { return Err("not Claude Code".into()) };
+    // The harness the agent works through (see `harness`), with the model and effort chosen for it.
+    let harness = crate::harness::driver(crate::harness::Kind::ClaudeCode, agent)?;
+    let (model, effort) = agent.backend.chosen();
     let bwrap = bubblewrap().ok_or("no bubblewrap")?;
-    let claude = claude_program(bin)?;
     let asker =
         crate::auth::user_by_id(&state.db, message.author_id).await.map_err(|e| e.to_string())?.ok_or("the asker left")?;
     let stopped = |who: String| Ok(Done::ended(crate::ended::stopped_before_it_began(&who, &me.display_name), Vec::new()));
@@ -1948,7 +1914,7 @@ pub async fn work(
         let prompt = crate::speaking::with_note(noted && resuming, &prompt);
         // Its context is measured (see `rollover`): a notice that came in its last run goes first; a fresh session after
         // a rollover is given the handoff first.
-        crate::rollover::begin(state, job.place(), &id, me.id, model.as_deref()).await;
+        crate::rollover::begin(state, job.place(), &id, me.id, model).await;
         let context = crate::rollover::take_note(job.place()).filter(|_| resuming);
         let prompt = crate::rollover::with_note(context.as_deref(), &prompt);
         let prompt = if !resuming && crate::rollover::take_seed(job.place()) {
@@ -1959,35 +1925,34 @@ pub async fn work(
             prompt
         };
         let (desk, tools) = (desk.as_ref(), tools.as_ref());
-        let mut command = contained(&bwrap, &claude, &view, &identity, &gpu, desk, tools, job.place(), false);
-        command
-            .args(["-p", "--output-format", "stream-json", "--verbose"])
-            .args([if resuming { "--resume" } else { "--session-id" }, &id])
-            // What the mode would ask about is asked in the conversation, or refused when nobody can be asked.
-            .args(["--permission-mode", crate::agents::claude_mode(permissions)])
-            .args(crate::approvals::arguments(desk))
-            .args(mcp(desk, tools))
-            .args(["--strict-mcp-config", "--append-system-prompt", &system])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        if let Some(model) = model {
-            command.args(["--model", model]);
-        }
-        if let Some(effort) = effort {
-            command.args(["--effort", effort]);
-        }
+        let spec = crate::harness::SessionSpec {
+            view: &view,
+            session: &id,
+            resuming,
+            resident: false,
+            permissions,
+            system: &system,
+            model,
+            effort,
+            desk,
+            tools,
+        };
+        let launch = harness.launch(&spec)?;
+        let mut command = contained(&bwrap, &launch, &view, &identity, &gpu, desk, tools, job.place(), false);
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         job.step("Starting");
-        let mut child = command.spawn().map_err(|e| format!("Claude Code could not be started: {e}"))?;
+        let name = harness.kind().name();
+        let mut child = command.spawn().map_err(|e| format!("{name} could not be started: {e}"))?;
+        // What it is asked goes in as the harness reads it (for a run once, as it is).
+        let mut protocol = harness.protocol(false);
         if let Some(mut stdin) = child.stdin.take() {
-            let bytes = prompt.into_bytes();
+            let bytes = protocol.input(&prompt);
             tokio::spawn(async move {
                 let _ = stdin.write_all(&bytes).await;
             });
         }
         let followed = tokio::select! {
-            run = crate::jobs::follow(child, job, &state.layout, limit) => Some(run),
+            run = crate::jobs::follow(child, harness.kind(), protocol, job, &state.layout, limit) => Some(run),
             // A restart's time is up: Claude Code is stopped (its container with it), and what it did comes in.
             () = cut_short() => None,
         };
@@ -2101,7 +2066,7 @@ pub(crate) fn not_in_yet(me: &User, channel: &Channel, problem: &str) -> Words {
 }
 
 /// A program by name or path, as the server's `PATH` finds it.
-fn which(bin: &str) -> Option<PathBuf> {
+pub(crate) fn which(bin: &str) -> Option<PathBuf> {
     let given = PathBuf::from(bin);
     if given.components().count() > 1 {
         return given.is_file().then_some(given);
@@ -2603,6 +2568,23 @@ fn merged_in_words(subjects: &[String], agent: &str) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// The container's command for Claude Code at `claude` (what its driver adds, without its command line).
+    #[allow(clippy::too_many_arguments)]
+    fn contained(
+        bwrap: &FsPath,
+        claude: &FsPath,
+        view: &view::View,
+        identity: &Identity,
+        gpu: &[std::ffi::OsString],
+        desk: Option<&crate::approvals::Desk>,
+        agent_tools: Option<&crate::agent_tools::Tools>,
+        place: crate::jobs::Place,
+        resident: bool,
+    ) -> tokio::process::Command {
+        let launch = crate::harness::claude_code::ClaudeCode::at(claude).container(view, desk.is_some(), agent_tools.is_some());
+        super::contained(bwrap, &launch, view, identity, gpu, desk, agent_tools, place, resident)
+    }
 
     /// Runs one of the build slot's programs as a container would (with `path` as its PATH, `{tools}` and `{real}` in
     /// it standing for its folder and the stand-ins' folder), with stand-ins for the real programs that note how they
@@ -3576,6 +3558,81 @@ pub(crate) mod tests {
         assert!(with.windows(3).any(|w| w == ["--bind", runs.as_str(), "/workspace/7.data"]), "{with:?}");
         assert!(with.windows(3).any(|w| w == ["--ro-bind", notes.as_str(), "/workspace/8.data"]), "{with:?}");
         assert!(with.windows(2).any(|w| w == ["POLYBIUS_SESSION", "1-0"]), "a resident session's name");
+    }
+
+    #[test]
+    fn claude_code_is_launched_as_it_was() {
+        use crate::harness::{Harness, SessionSpec};
+        let layout = &Layout::legacy("/srv/workspace");
+        let plain = plain_view(layout, &[], &[], false);
+        let code = crate::harness::claude_code::ClaudeCode::at(FsPath::new("/opt/claude/versions/1/claude"));
+        let spec = |resident: bool, resuming: bool| SessionSpec {
+            view: &plain,
+            session: "s-1",
+            resuming,
+            resident,
+            permissions: "accept-edits",
+            system: "Told.",
+            model: Some("claude-opus-5-5"),
+            effort: None,
+            desk: None,
+            tools: None,
+        };
+        // Run once: its prompt on its input; a new session takes the id Polybius chose.
+        let once = code.launch(&spec(false, false)).unwrap();
+        assert_eq!(once.program, FsPath::new("/opt/claude/versions/1/claude"));
+        assert_eq!(once.binds, [PathBuf::from("/opt/claude/versions/1")]);
+        let expected = [
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--session-id",
+            "s-1",
+            "--permission-mode",
+            "acceptEdits",
+            "--permission-prompts",
+            "none",
+            "--strict-mcp-config",
+            "--append-system-prompt",
+            "Told.",
+            "--model",
+            "claude-opus-5-5",
+        ];
+        assert_eq!(once.args, expected);
+        // Resident: its messages as JSON lines, each echoed as it takes it; a session that goes on is resumed.
+        let resident = code.launch(&spec(true, true)).unwrap();
+        assert_eq!(
+            resident.args[..8],
+            [
+                "-p",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--replay-user-messages",
+                "--resume"
+            ]
+        );
+        // Its folder in the agent's home, no updates and no compaction of its own; nothing waits on a person here.
+        let env: Vec<(&str, String)> = once.env.iter().map(|(k, v)| (*k, v.to_string_lossy().into_owned())).collect();
+        assert_eq!(
+            env,
+            [
+                ("CLAUDE_CONFIG_DIR", "/home/claude/.claude".to_owned()),
+                ("DISABLE_AUTOUPDATER", "1".to_owned()),
+                ("DISABLE_AUTO_COMPACT", "1".to_owned())
+            ]
+        );
+        // In the container, its program comes last, its command line after it.
+        let identity = Identity { name: "Claude".into(), address: "claude@host.example".into() };
+        let command =
+            super::contained(FsPath::new("/usr/bin/bwrap"), &once, &plain, &identity, &[], None, None, (1, None), false);
+        let args: Vec<String> = command.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let at = args.iter().position(|a| a == "/opt/claude/versions/1/claude").unwrap();
+        assert_eq!(args[at + 1..], expected);
+        assert!(args.windows(3).any(|w| w == ["--ro-bind", "/opt/claude/versions/1", "/opt/claude/versions/1"]));
     }
 
     /// The view of a piece of work in `layout`'s workspace, in the place `(1, None)`, with `copies` and the data

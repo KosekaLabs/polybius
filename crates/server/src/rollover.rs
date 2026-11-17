@@ -2,9 +2,9 @@
 //! turned off (for Claude Code, `DISABLE_AUTO_COMPACT`, which also turns off its compaction when a request is too long
 //! and while idle): Polybius is the one mechanism, built on the agent's memory (see `memory`).
 //!
-//! - **Measured.** Each request of a session's own (never its subagents') reports its usage in the harness's stream: the
-//!   context then is its input, cache read and cache creation tokens. The latest is kept for the place's session (one
-//!   Claude Code session id: a resident process that resumes it carries on the same count).
+//! - **Measured.** Each request of a session's own (never its subagents') reports its usage in the harness's stream
+//!   (`HarnessEvent::Usage`; for Claude Code, its input, cache read and cache creation tokens). The latest is kept for
+//!   the place's session (one harness session id: a resident process that resumes it carries on the same count).
 //! - **The window** is the heads' setting for the agent (`agent_context_window_<id>`, in tokens), or automatic: what the
 //!   harness says for its model at a turn's end, else what the model's name says (`by_model`).
 //! - **The notice.** Once the context passes `notice_at` (the window less 128,000 tokens, for windows of 400,000 and
@@ -139,37 +139,6 @@ pub fn urgent_words(tokens: u64, window: u64) -> String {
         tokens_in_words(tokens),
         tokens_in_words(window)
     )
-}
-
-/// What the context of a session's own request was, from a line of its stream: input, cache read and cache creation
-/// tokens of an assistant message of its own (none for its subagents', or a line without usage).
-pub fn context_of(event: &Value) -> Option<u64> {
-    if event["type"] != "assistant" || !event["parent_tool_use_id"].is_null() {
-        return None;
-    }
-    let usage = &event["message"]["usage"];
-    if !usage.is_object() {
-        return None;
-    }
-    let count = |key: &str| usage[key].as_u64().unwrap_or(0);
-    Some(count("input_tokens") + count("cache_creation_input_tokens") + count("cache_read_input_tokens"))
-}
-
-/// The window the harness says, at a turn's end: that of the model it used most (its subagents may use another).
-pub fn window_of(event: &Value) -> Option<u64> {
-    if event["type"] != "result" {
-        return None;
-    }
-    let models = event["modelUsage"].as_object()?;
-    models
-        .values()
-        .filter_map(|usage| {
-            let window = usage["contextWindow"].as_u64().filter(|w| *w > 0)?;
-            let count = |key: &str| usage[key].as_u64().unwrap_or(0);
-            Some((count("inputTokens") + count("cacheReadInputTokens") + count("cacheCreationInputTokens"), window))
-        })
-        .max_by_key(|(used, _)| *used)
-        .map(|(_, window)| window)
 }
 
 // The setting.
@@ -645,28 +614,6 @@ mod tests {
         for short in [Some("claude-haiku-4-5"), Some("claude-opus-4-5-20251101"), Some("claude-3-5-sonnet"), Some("llama")] {
             assert_eq!(by_model(short), DEFAULT_WINDOW, "{short:?}");
         }
-    }
-
-    #[test]
-    fn the_stream_says_the_context_and_the_window() {
-        let own: Value = serde_json::from_str(
-            r#"{"type":"assistant","message":{"usage":{"input_tokens":2,"cache_creation_input_tokens":17321,
-               "cache_read_input_tokens":11275,"output_tokens":513}},"parent_tool_use_id":null}"#,
-        )
-        .unwrap();
-        assert_eq!(context_of(&own), Some(28_598));
-        let theirs: Value = serde_json::from_str(
-            r#"{"type":"assistant","message":{"usage":{"input_tokens":5}},"parent_tool_use_id":"toolu_a1"}"#,
-        )
-        .unwrap();
-        assert_eq!(context_of(&theirs), None, "a subagent's request is not the session's context");
-        assert_eq!(context_of(&json!({"type": "assistant", "message": {"content": []}})), None);
-        let result = json!({"type": "result", "modelUsage": {
-            "claude-opus-5-5": {"inputTokens": 10, "cacheReadInputTokens": 90000, "cacheCreationInputTokens": 0, "contextWindow": 1000000},
-            "claude-haiku-5-5": {"inputTokens": 3000, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0, "contextWindow": 200000},
-        }});
-        assert_eq!(window_of(&result), Some(1_000_000));
-        assert_eq!(window_of(&json!({"type": "result", "modelUsage": {}})), None);
     }
 
     #[tokio::test]

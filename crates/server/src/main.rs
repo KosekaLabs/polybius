@@ -30,6 +30,7 @@ mod ended;
 mod error;
 mod files;
 mod folders;
+mod harness;
 mod inbox;
 mod instructions;
 mod jobs;

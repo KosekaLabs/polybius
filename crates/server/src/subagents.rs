@@ -1,12 +1,11 @@
-//! How many subagents an agent may run at once, for all its work together: the admin sets it in the settings, for each
-//! agent (`agent_subagents_{agent}`, 4 until set, 0 to 10). It binds: the agent is told it as each turn begins, and
-//! Polybius refuses a subagent beyond it. Claude Code asks first, through a hook Polybius sets in its settings (a
-//! `PreToolUse` hook on the subagent tool, `Agent`, once `Task`): the hook is this very program
-//! (`polybius subagent-gate SOCKET`, read only in the container), which asks the server over the socket of the piece
-//! of work (`agent_tools`) and refuses the call when the server says so. The server counts the subagents at work from
-//! what Claude Code says as it works (the subagent tool's uses and results, and its background tasks' starts and ends):
-//! each the gate let in, or that runs in the background, until it ends. A limit lowered stops none of those already
-//! running; it only refuses new ones.
+//! How many subagents an agent may run at once, for all its work together: the admin sets it in the settings, for each agent
+//! (`agent_subagents_{agent}`, 4 until set, 0 to 10). It binds: the agent is told it as each turn begins, and Polybius refuses
+//! a subagent beyond it. The harness asks first: Claude Code through a hook Polybius sets in its settings (a `PreToolUse` hook
+//! on the subagent tool, see `harness::claude_code::settings`): the hook is this very program (`polybius subagent-gate SOCKET`,
+//! read only in the container), which asks the server over the socket of the piece of work (`agent_tools`) and refuses the call
+//! when the server says so. The server counts the subagents at work from what the harness says as it works (`HarnessEvent`: the
+//! subagent tool's uses and results, and its background tasks' starts and ends): each the gate let in, or that runs in the
+//! background, until it ends. A limit lowered stops none of those already running; it only refuses new ones.
 
 use std::{
     collections::HashMap,
@@ -26,19 +25,9 @@ use crate::{
     AppState,
     auth::CurrentUser,
     error::{ApiError, ApiResult},
+    harness::{HarnessEvent, SubagentEvent, ToolKind},
     jobs::Place,
 };
-
-/// The names Claude Code has given its subagent tool.
-const TOOLS: [&str; 2] = ["Agent", "Task"];
-
-/// The settings Polybius gives Claude Code (over the agent's own, read only): the hook that asks before each subagent.
-pub fn settings() -> String {
-    let command = format!("{} subagent-gate {}", crate::approvals::RELAY_IN_CONTAINER, crate::agent_tools::SOCKET_IN_CONTAINER);
-    let hook = json!({ "type": "command", "command": command, "timeout": 30 });
-    let settings = json!({ "hooks": { "PreToolUse": [{ "matcher": TOOLS.join("|"), "hooks": [hook] }] } });
-    format!("{settings}\n")
-}
 
 fn key(agent: Id) -> String {
     format!("agent_subagents_{agent}")
@@ -84,77 +73,46 @@ impl Ledger {
         self.tasks.retain(|_, use_id| use_id != id);
     }
 
-    /// What one event of Claude Code's (in `place`) says of its subagents.
-    fn saw(&mut self, place: Place, event: &Value) {
-        // (A subagent's own events, which name the tool use that started it, start nothing: subagents have none.)
-        let own = event["parent_tool_use_id"].is_null();
-        let blocks = || event["message"]["content"].as_array().into_iter().flatten();
-        match event["type"].as_str() {
-            Some("assistant") if own => {
-                for block in blocks().filter(|b| b["type"] == "tool_use" && TOOLS.iter().any(|t| b["name"] == *t)) {
-                    if let Some(id) = block["id"].as_str() {
-                        self.uses.entry(id.to_owned()).or_insert((place, Stage::Asked));
-                    }
-                }
+    /// What one event of the harness's (in `place`) says of its subagents.
+    fn took(&mut self, place: Place, event: &HarnessEvent) {
+        match event {
+            // (A subagent's own tool uses start nothing: subagents have none.)
+            HarnessEvent::Tool { id: Some(id), kind: ToolKind::Subagent { .. }, own: true } => {
+                self.uses.entry(id.clone()).or_insert((place, Stage::Asked));
             }
             // Its tool answered: a subagent in the foreground ended (or was refused); one in the background goes on.
-            Some("user") if own => {
-                for block in blocks().filter(|b| b["type"] == "tool_result") {
-                    if let Some(id) = block["tool_use_id"].as_str()
-                        && self.uses.get(id).is_some_and(|(_, stage)| *stage != Stage::Background)
-                    {
-                        self.end(id);
-                    }
+            HarnessEvent::ToolDone { id: Some(id) } => {
+                if self.uses.get(id).is_some_and(|(_, stage)| *stage != Stage::Background) {
+                    self.end(id);
                 }
             }
-            Some("system") => match event["subtype"].as_str() {
-                Some("task_started") if event["task_type"] == "local_agent" => {
-                    let Some(id) = event["tool_use_id"].as_str() else { return };
-                    let stage = if event["is_backgrounded"] == true { Stage::Background } else { Stage::Running };
-                    let entry = self.uses.entry(id.to_owned()).or_insert((place, stage));
-                    if stage == Stage::Background || entry.1 == Stage::Asked {
-                        entry.1 = stage;
-                    }
-                    if let Some(task) = event["task_id"].as_str() {
-                        self.tasks.insert(task.to_owned(), id.to_owned());
-                    }
+            HarnessEvent::Subagent(SubagentEvent::Started { id, task, background }) => {
+                let stage = if *background { Stage::Background } else { Stage::Running };
+                let entry = self.uses.entry(id.clone()).or_insert((place, stage));
+                if stage == Stage::Background || entry.1 == Stage::Asked {
+                    entry.1 = stage;
                 }
-                Some("task_notification") => {
-                    let named = event["tool_use_id"].as_str().map(str::to_owned);
-                    let by_task = event["task_id"].as_str().and_then(|t| self.tasks.get(t).cloned());
-                    if let Some(id) = named.or(by_task) {
-                        self.end(&id);
-                    }
+                if let Some(task) = task {
+                    self.tasks.insert(task.clone(), id.clone());
                 }
-                Some("task_updated") => {
-                    let over = event["patch"]["status"].as_str().is_some_and(|s| s != "running" && s != "pending");
-                    if over && let Some(id) = event["task_id"].as_str().and_then(|t| self.tasks.get(t).cloned()) {
-                        self.end(&id);
-                    }
+            }
+            HarnessEvent::Subagent(SubagentEvent::Ended { id, task }) => {
+                let by_task = task.as_ref().and_then(|t| self.tasks.get(t).cloned());
+                if let Some(id) = id.clone().or(by_task) {
+                    self.end(&id);
                 }
-                _ => {}
-            },
+            }
             _ => {}
         }
     }
 }
 
-/// Takes one line of what Claude Code says as it works in `place`.
-pub fn saw_line(place: Place, line: &str) {
-    if !(line.contains("tool_use") || line.contains("task_")) {
-        return;
-    }
-    if let Ok(event) = serde_json::from_str::<Value>(line) {
-        saw(place, &event);
-    }
+/// Takes one event of what the harness says as it works in `place`.
+pub fn took(place: Place, event: &HarnessEvent) {
+    ledger().took(place, event);
 }
 
-/// Takes one event of what Claude Code says as it works in `place`.
-pub fn saw(place: Place, event: &Value) {
-    ledger().saw(place, event);
-}
-
-/// Claude Code stopped in `place`: its subagents went with it.
+/// The harness stopped in `place`: its subagents went with it.
 pub fn ended(place: Place) {
     let mut ledger = ledger();
     let gone: Vec<String> = ledger.uses.iter().filter(|(_, (at, _))| *at == place).map(|(id, _)| id.clone()).collect();
@@ -203,7 +161,7 @@ pub async fn told(state: &AppState, agent: Id) -> String {
 }
 
 /// The gate's question, as the server answers it for the piece of work of `agent` in `place`: the hook's own input, as
-/// Claude Code gave it.
+/// the harness gave it (the id of the subagent tool's use).
 pub async fn decide(state: &AppState, agent: Id, place: Option<Place>, request: &Value) -> Value {
     let Some(place) = place else { return json!({ "ok": true }) };
     let limit = limit(state, agent).await;
@@ -225,7 +183,7 @@ pub async fn decide(state: &AppState, agent: Id, place: Option<Place>, request: 
     }
 }
 
-/// `polybius subagent-gate SOCKET`: the hook Claude Code runs before each subagent, in the agent's container. It
+/// `polybius subagent-gate SOCKET`: the hook the harness runs before each subagent, in the agent's container. It
 /// passes the hook's input to the server over the socket; refused, it says why (Claude Code tells the agent) and exits
 /// with 2, which stops the call. When the server cannot be reached, it lets the call go.
 pub fn gate(socket: Option<&String>) -> mabe::Result<()> {
@@ -290,6 +248,25 @@ pub async fn edit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Ledger {
+        /// What one event of Claude Code's says of its subagents (read through its driver, see `harness::claude_code`).
+        fn saw(&mut self, place: Place, event: &Value) {
+            for event in crate::harness::claude_code::events(event) {
+                self.took(place, &event);
+            }
+        }
+    }
+
+    /// Takes one event of what Claude Code says as it works in `place`.
+    fn saw(place: Place, event: &Value) {
+        ledger().saw(place, event);
+    }
+
+    /// The settings Polybius gives Claude Code (see `harness::claude_code::settings`).
+    fn settings() -> String {
+        crate::harness::claude_code::settings()
+    }
 
     fn line(text: &str) -> Value {
         serde_json::from_str(text).unwrap()

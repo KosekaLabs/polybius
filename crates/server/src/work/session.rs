@@ -1,8 +1,9 @@
-//! Work in a place's resident session (`POLYBIUS_AGENT_RESIDENT=1`): one Claude Code process per place, kept between
-//! messages (see `crate::resident`). A message goes into the place's session if one is live there for the same person,
-//! or starts one (a session has the rights of whom it works for), as a notice of what is new there (see
-//! `crate::notices`): into the turn under way, if one runs, which reads it with its tools when it chooses. The
-//! session's own task posts each answer as its turn ends and brings the changes in.
+//! Work in a place's resident session (`POLYBIUS_AGENT_RESIDENT=1`): one process of the agent's harness per place
+//! (Claude Code's, see `crate::harness`), kept between messages (see `crate::resident`). A message goes into the
+//! place's session if one is live there for the same person, or starts one (a session has the rights of whom it works
+//! for), as a notice of what is new there (see `crate::notices`): into the turn under way, if one runs, which reads it
+//! with its tools when it chooses. The session's own task posts each answer as its turn ends and brings the changes
+//! in.
 //!
 //! Sessions work side by side, each in copies of its own: a clone of every channel its person may change, made from
 //! the channel's main branch when it starts and removed when it closes, where its container shows the copies (see
@@ -29,12 +30,12 @@ use polybius_protocol::{
 use tokio::sync::{mpsc, watch};
 
 use super::{
-    Asked, Copy, Done, Landing, Setup, TURN, ask_for, bring_in_as, bubblewrap, claude_program, contained, in_folder, mcp,
-    notified, place_in_words, prepare, prepare_in, prompt, ready_folders, real_folders, reset, set_up_with, shared_as_it_is,
+    Asked, Copy, Done, Landing, Setup, TURN, ask_for, bring_in_as, bubblewrap, contained, in_folder, notified, place_in_words,
+    prepare, prepare_in, prompt, ready_folders, real_folders, reset, set_up_with, shared_as_it_is,
 };
 use crate::{
     AppState,
-    agents::{Agent, Backend},
+    agents::Agent,
     ended::Ending,
     jobs::{Job, Place},
     resident::{self, Happening, Refused, Why},
@@ -545,9 +546,10 @@ async fn start(
 ) -> Result<Sent, String> {
     // (Held until the session is at work, so a restart that begins meanwhile waits for it.)
     let Some(_starting) = super::starting() else { return Ok(Sent::Paused) };
-    let Backend::ClaudeCode { bin, model, effort } = &agent.backend else { return Err("not Claude Code".into()) };
+    // The harness the agent works through (see `crate::harness`), with the model and effort chosen for it.
+    let harness = crate::harness::driver(crate::harness::Kind::ClaudeCode, agent)?;
+    let (model, effort) = agent.backend.chosen();
     let bwrap = bubblewrap().ok_or("no bubblewrap")?;
-    let claude = claude_program(bin)?;
     let at = job.place();
     job.step("Getting the repositories ready");
     ready_folders(&state.layout)?;
@@ -574,7 +576,7 @@ async fn start(
     };
     // Its context is measured from its first request (see `rollover`); a fresh session after a rollover is given the
     // handoff first.
-    crate::rollover::begin(state, at, &id, me.id, model.as_deref()).await;
+    crate::rollover::begin(state, at, &id, me.id, model).await;
     let seeded = !resuming && crate::rollover::take_seed(at);
     let prompt = if seeded {
         let seed = crate::rollover::seed(state, me, asker, at).await;
@@ -583,22 +585,20 @@ async fn start(
     } else {
         prompt
     };
-    let mut command = contained(&bwrap, &claude, &view, &identity, &gpu, desk.as_ref(), tools.as_ref(), at, true);
-    command
-        .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
-        // (It echoes each message as it takes it: the session waits for none once all are echoed.)
-        .arg("--replay-user-messages")
-        .args([if resuming { "--resume" } else { "--session-id" }, &id])
-        .args(["--permission-mode", crate::agents::claude_mode(permissions)])
-        .args(crate::approvals::arguments(desk.as_ref()))
-        .args(mcp(desk.as_ref(), tools.as_ref()))
-        .args(["--strict-mcp-config", "--append-system-prompt", &system]);
-    if let Some(model) = model {
-        command.args(["--model", model]);
-    }
-    if let Some(effort) = effort {
-        command.args(["--effort", effort]);
-    }
+    let spec = crate::harness::SessionSpec {
+        view: &view,
+        session: &id,
+        resuming,
+        resident: true,
+        permissions,
+        system: &system,
+        model,
+        effort,
+        desk: desk.as_ref(),
+        tools: tools.as_ref(),
+    };
+    let launch = harness.launch(&spec)?;
+    let command = contained(&bwrap, &launch, &view, &identity, &gpu, desk.as_ref(), tools.as_ref(), at, true);
     job.step("Starting");
     let (events, happenings) = mpsc::unbounded_channel();
     let (notes, noted) = mpsc::unbounded_channel();
@@ -611,8 +611,8 @@ async fn start(
     // (A new session begins with the workspace's instructions and the conduct as they are: what waited to tell the one
     // before of their change is said to no one.)
     take_waiting(at);
-    resident::spawn_with(at, asker.id, command, state.layout.clone(), events, limits)
-        .map_err(|e| format!("Claude Code could not be started: {e}"))?;
+    resident::spawn(at, asker.id, command, harness.protocol(true), state.layout.clone(), events, limits)
+        .map_err(|e| format!("{} could not be started: {e}", harness.kind().name()))?;
     handle.shared().slot = slot.take();
     handles().insert(at, handle.clone());
     let task = Task {

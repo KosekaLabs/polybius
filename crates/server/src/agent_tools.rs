@@ -58,7 +58,7 @@ pub use terminal_read::LONGEST_WAIT;
 
 /// The tools' MCP server, as Claude Code names it: its tools are `mcp__polybius-workspace__parties` and so on.
 /// (Claude Code keeps the name `workspace` for one of its own, and leaves out a server called that.)
-const SERVER: &str = "polybius-workspace";
+pub(crate) const SERVER: &str = "polybius-workspace";
 
 /// Where the container finds the socket of its piece of work.
 pub(crate) const SOCKET_IN_CONTAINER: &str = "/run/polybius/workspace.sock";
@@ -293,8 +293,8 @@ impl Drop for Tools {
     }
 }
 
-/// The tools' MCP server, as Claude Code's `--mcp-config` names it and runs it (`reads_server`: with the tools that
-/// read the server listed; `offered`: with the memory tools, or those alone).
+/// The tools' MCP server, as the harness names it and runs it (`reads_server`: with the tools that read the server
+/// listed; `offered`: with the memory tools, or those alone).
 pub fn server_with(reads_server: bool, offered: Offered) -> (&'static str, Value) {
     let command = crate::approvals::RELAY_IN_CONTAINER;
     let mut args = vec!["mcp-workspace", SOCKET_IN_CONTAINER];
@@ -314,11 +314,6 @@ const SERVER_FLAG: &str = "--server";
 /// What tells it to list the memory tools too, or alone.
 const MEMORY_FLAG: &str = "--memory";
 const MEMORY_ONLY_FLAG: &str = "--memory-only";
-
-/// The rule that lets Claude Code use the tools without asking, in every permission mode.
-pub fn allowed() -> String {
-    format!("mcp__{SERVER}")
-}
 
 /// What the agent is told about the tools (`asker`: who asked the work; `here`: how the tools name the place it was
 /// asked in, where it answers through its draft, if they can).
@@ -1353,6 +1348,11 @@ fn call_through(socket: &str, params: &Value) -> (bool, String) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// The rule that lets Claude Code use the tools without asking (see `harness::claude_code`).
+    fn allowed() -> String {
+        crate::harness::claude_code::allowed_tools()
+    }
 
     /// A workspace of its own: Ada (the admin), Bo and Cy (members), and the agent; #general (Ada, Bo, the agent),
     /// #design (Cy alone) and #team (Bo, Cy, the agent); a direct conversation between Bo and Cy.

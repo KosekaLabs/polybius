@@ -1,10 +1,11 @@
 //! The agent's pieces of work as they go. Each place where it is asked (a channel's thread, a direct conversation, or a
-//! thread in one) has its own Claude Code session, which every request there carries on (`--resume`), told of what is
-//! new there since it last read it (a notice, see `notices`): so a long piece of work goes on over many messages, from
-//! any device, as it would in Claude Code itself. While it works, its members see what it is doing now ("Running cargo
-//! test") and for how long, as Claude Code's stream tells it, and everyone whether it thinks or uses a tool; only the admin may
-//! stop it: all of an agent's work at once, in every place (in the settings, Agents), or the work in one place. What a
-//! stop cuts short is answered as stopped, and never runs again after a restart.
+//! thread in one) has its own session of the agent's harness (Claude Code's, see `harness`), which every request there
+//! carries on, told of what is new there since it last read it (a notice, see `notices`): so a long piece of work goes
+//! on over many messages, from any device, as it would in the harness itself. While it works, its members see what it
+//! is doing now ("Running cargo test") and for how long, as the harness's events tell it (see `step`), and everyone
+//! whether it thinks or uses a tool; only the admin may stop it: all of an agent's work at once, in every place (in the
+//! settings, Agents), or the work in one place. What a stop cuts short is answered as stopped, and never runs again
+//! after a restart.
 
 use std::{
     collections::HashSet,
@@ -20,7 +21,6 @@ use axum::{
     extract::{Path, State},
 };
 use polybius_protocol::{AgentJob, AgentWork, Channel, Event, Id, StopAgent, StoppedWork};
-use serde_json::Value;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     sync::watch,
@@ -30,6 +30,7 @@ use crate::{
     AppState,
     auth::CurrentUser,
     error::{ApiError, ApiResult},
+    harness::{HarnessEvent, Protocol, ToolKind},
     layout::Layout,
 };
 
@@ -48,7 +49,7 @@ pub const CONTINUING: &str = "Each place where you are asked (a channel's thread
 /// The longest step shown, in characters.
 const STEP_LENGTH: usize = 120;
 
-/// A place's session, as kept: Claude Code's id for it, the newest message it has read, and when it read them.
+/// A place's session, as kept: its harness's id for it, the newest message it has read, and when it read them.
 pub struct Session {
     pub id: String,
     pub seen: Id,
@@ -298,22 +299,6 @@ pub fn using_tools() -> Vec<Place> {
     running().iter().filter(|r| !r.job.waiting && r.tools > 0).map(|r| (r.job.channel_id, r.job.thread_root)).collect()
 }
 
-/// How many of the agent's own tool uses a stream event begins (an assistant message's tool uses) and ends (a user
-/// message's tool results). Its subagents' events (those with a `parent_tool_use_id`) count for neither.
-pub fn own_tool_calls(event: &Value) -> (usize, usize) {
-    if !event["parent_tool_use_id"].is_null() {
-        return (0, 0);
-    }
-    let count = |kind: &str| {
-        event["message"]["content"].as_array().map_or(0, |blocks| blocks.iter().filter(|b| b["type"] == kind).count())
-    };
-    match event["type"].as_str() {
-        Some("assistant") => (count("tool_use"), 0),
-        Some("user") => (0, count("tool_result")),
-        _ => (0, 0),
-    }
-}
-
 /// `GET /api/agent/jobs`: the pieces of work under way in the conversations one is in.
 pub async fn list(CurrentUser(me): CurrentUser) -> Json<Vec<AgentJob>> {
     Json(running().iter().filter(|r| r.audience.contains(&me.id)).map(|r| r.job.clone()).collect())
@@ -425,7 +410,7 @@ pub fn under_way_in(channel_id: Id) -> bool {
     running().iter().any(|r| r.job.channel_id == channel_id)
 }
 
-/// How a Claude Code run ended.
+/// How a harness's run ended.
 pub enum Ended {
     /// It finished on its own (well or not).
     Exited,
@@ -435,11 +420,13 @@ pub enum Ended {
     TimedOut,
 }
 
-/// What a Claude Code run came to, read from its stream.
+/// What a harness's run came to, read from its events.
 pub struct Run {
-    /// Its result, if it got that far.
-    pub result: Option<Value>,
-    /// Whether its session began: Claude Code says so first thing, once it has loaded (or made) the session.
+    /// The harness that ran it (its name says what went wrong).
+    pub harness: crate::harness::Kind,
+    /// Its turn's end, if it got that far: its answer as the harness gave it, and whether it failed.
+    pub result: Option<(String, bool)>,
+    /// Whether its session began: the harness says so first thing, once it has loaded (or made) the session.
     pub began: bool,
     /// The end of what it wrote on its error output.
     pub stderr: String,
@@ -447,8 +434,8 @@ pub struct Run {
 }
 
 impl Run {
-    /// Whether it ended before its session began: one that could not be resumed (gone, or broken), or Claude Code
-    /// that could not start at all.
+    /// Whether it ended before its session began: one that could not be resumed (gone, or broken), or a harness that
+    /// could not start at all.
     pub fn never_began(&self) -> bool {
         matches!(self.ended, Ended::Exited) && !self.began
     }
@@ -458,17 +445,15 @@ impl Run {
         match (&self.ended, &self.result) {
             (Ended::TimedOut, _) => Err(format!("the work took more than {limit}, so it was stopped")),
             (Ended::Stopped(who), _) => Err(format!("{who} stopped it")),
-            (Ended::Exited, Some(result)) if result["is_error"] != true => {
-                Ok(result["result"].as_str().unwrap_or_default().trim().to_owned())
-            }
-            (Ended::Exited, Some(result)) => {
-                let errors: Vec<&str> =
-                    result["errors"].as_array().map(|e| e.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
-                let said = result["result"].as_str().map(str::to_owned).unwrap_or_else(|| errors.join("; "));
-                Err(format!("Claude Code answered with an error: {}", if said.is_empty() { "unknown" } else { &said }))
-            }
+            (Ended::Exited, Some((text, false))) => Ok(text.trim().to_owned()),
+            (Ended::Exited, Some((said, true))) => Err(format!(
+                "{} answered with an error: {}",
+                self.harness.name(),
+                if said.is_empty() { "unknown" } else { said }
+            )),
             (Ended::Exited, None) => Err(format!(
-                "Claude Code failed: {}",
+                "{} failed: {}",
+                self.harness.name(),
                 self.stderr.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("no output")
             )),
         }
@@ -483,11 +468,18 @@ impl Run {
     }
 }
 
-/// Follows a Claude Code run started with `--output-format stream-json --verbose`: reads its events as they come,
-/// tells `job`'s members each step it takes, and keeps its result. It is killed if someone stops `job`, or after
+/// Follows a run of the harness `harness`, its output read through `protocol` (see `harness`): reads its events as they
+/// come, tells `job`'s members each step it takes, and keeps its result. It is killed if someone stops `job`, or after
 /// `timeout` (if any). `layout` says where the agent's container showed the workspace before its view (see
 /// `work::view`): the paths shown leave out its working folder, and that.
-pub async fn follow(mut child: tokio::process::Child, job: &Job, layout: &Layout, timeout: Option<Duration>) -> Run {
+pub async fn follow(
+    mut child: tokio::process::Child,
+    harness: crate::harness::Kind,
+    mut protocol: Box<dyn Protocol>,
+    job: &Job,
+    layout: &Layout,
+    timeout: Option<Duration>,
+) -> Run {
     // What it says on its error output is read alongside (so it never waits on a full pipe), its end kept.
     let stderr = child.stderr.take().map(|mut stream| {
         tokio::spawn(async move {
@@ -518,38 +510,37 @@ pub async fn follow(mut child: tokio::process::Child, job: &Job, layout: &Layout
                 Ok(0) | Err(_) => break,
                 Ok(_) => {}
             }
-            // (Anything that is not an event, a warning say, is not part of the stream.)
-            let Ok(event) = serde_json::from_slice::<Value>(&line) else { continue };
-            crate::subagents::saw(job.place(), &event);
-            // Its context, measured (see `rollover`): a notice waits for its next input (this one has had its own);
-            // the safety net rolls it over once it ends.
-            if let Some(tokens) = crate::rollover::context_of(&event)
-                && let crate::rollover::Due::Notice(words) = crate::rollover::measured(job.place(), tokens)
-            {
-                crate::rollover::queue_note(job.place(), &words);
-            }
-            if let Some(window) = crate::rollover::window_of(&event) {
-                crate::rollover::reported(job.place(), window);
-            }
-            let (uses, results) = own_tool_calls(&event);
-            if uses + results > 0 {
-                job.tools(uses, results);
-            }
-            match event["type"].as_str() {
-                Some("system") if event["subtype"] == "init" => began = true,
-                Some("assistant") => {
-                    let blocks = event["message"]["content"].as_array().cloned().unwrap_or_default();
-                    for block in blocks.iter().filter(|b| b["type"] == "tool_use") {
-                        job.step(&step(block["name"].as_str().unwrap_or_default(), &block["input"], layout));
+            // (A line that is not text is no event, a warning's say.)
+            let Ok(line) = std::str::from_utf8(&line) else { continue };
+            for event in protocol.read(line) {
+                crate::subagents::took(job.place(), &event);
+                match event {
+                    HarnessEvent::Began => began = true,
+                    // Each step, its own or a subagent's; its own tool uses are counted until their results come.
+                    HarnessEvent::Tool { kind, own, .. } => {
+                        if own {
+                            job.tools(1, 0);
+                        }
+                        job.step(&step(&kind, layout));
                     }
+                    HarnessEvent::ToolDone { .. } => job.tools(0, 1),
+                    // Its context, measured (see `rollover`): a notice waits for its next input (this one has had its
+                    // own); the safety net rolls it over once it ends.
+                    HarnessEvent::Usage { context } => {
+                        if let crate::rollover::Due::Notice(words) = crate::rollover::measured(job.place(), context) {
+                            crate::rollover::queue_note(job.place(), &words);
+                        }
+                    }
+                    HarnessEvent::Window { tokens } => crate::rollover::reported(job.place(), tokens),
+                    // The result is the last event: what comes after it (a command it left running that holds the
+                    // output open, say) is not waited for.
+                    HarnessEvent::Result { text, is_error } => {
+                        result = Some((text, is_error));
+                        return;
+                    }
+                    // (The rest says nothing more to a run once.)
+                    _ => {}
                 }
-                // The result is the last event: what comes after it (a command it left running that holds the
-                // output open, say) is not waited for.
-                Some("result") => {
-                    result = Some(event);
-                    break;
-                }
-                _ => {}
             }
         }
     };
@@ -576,7 +567,7 @@ pub async fn follow(mut child: tokio::process::Child, job: &Job, layout: &Layout
         Some(task) => tokio::time::timeout(Duration::from_secs(5), task).await.ok().and_then(Result::ok).unwrap_or_default(),
         None => String::new(),
     };
-    Run { result, began, stderr, ended }
+    Run { harness, result, began, stderr, ended }
 }
 
 /// A step, on one line and no longer than `STEP_LENGTH`.
@@ -613,40 +604,59 @@ fn short_command(command: &str, layout: &Layout) -> String {
     crate::work::view::short_command(text, layout)
 }
 
-/// What a tool use of Claude Code's is, in words: "Reading crates/server/src/work.rs", "Running cargo test".
-pub fn step(tool: &str, input: &Value, layout: &Layout) -> String {
-    let text = |key: &str| input[key].as_str().unwrap_or_default().trim().to_owned();
-    let or = |given: String, otherwise: &str| if given.is_empty() { otherwise.to_owned() } else { given };
-    let path = |key: &str| or(short_path(&text(key), layout), "a file");
-    match tool {
-        "Read" => format!("Reading {}", path("file_path")),
-        "Edit" | "MultiEdit" => format!("Editing {}", path("file_path")),
-        "Write" => format!("Writing {}", path("file_path")),
-        "NotebookEdit" => format!("Editing {}", path("notebook_path")),
-        "Bash" => format!("Running {}", or(short_command(&text("command"), layout), "a command")),
-        "Grep" => format!("Searching for {}", or(text("pattern"), "something")),
-        "Glob" => format!("Looking for {}", or(text("pattern"), "files")),
-        "WebFetch" => format!("Reading {}", or(text("url"), "a page")),
-        "WebSearch" => format!("Searching the web for {}", or(text("query"), "something")),
-        "Task" | "Agent" => format!("Handing work to a subagent: {}", or(text("description"), "a part of it")),
-        "TodoWrite" => input["todos"]
-            .as_array()
-            .and_then(|todos| todos.iter().find(|t| t["status"] == "in_progress"))
-            .and_then(|todo| todo["activeForm"].as_str().or_else(|| todo["content"].as_str()))
-            .map_or_else(|| "Planning the work".to_owned(), str::to_owned),
-        "BashOutput" | "Monitor" => "Watching a command".to_owned(),
-        "KillShell" | "KillBash" | "TaskStop" => "Stopping a command".to_owned(),
-        "Skill" => format!("Using the skill {}", or(text("skill"), "it has")),
-        "ToolSearch" => "Looking up its tools".to_owned(),
-        "" => "Working".to_owned(),
-        other => format!("Using {other}"),
+/// What a tool use is, in words, whatever harness made it: "Reading crates/server/src/work.rs", "Running cargo test".
+pub fn step(kind: &ToolKind, layout: &Layout) -> String {
+    let or = |given: &str, otherwise: &str| if given.is_empty() { otherwise.to_owned() } else { given.to_owned() };
+    let path = |path: &str| or(&short_path(path, layout), "a file");
+    match kind {
+        ToolKind::Read { path: file } => format!("Reading {}", path(file)),
+        ToolKind::Edit { path: file } => format!("Editing {}", path(file)),
+        ToolKind::Write { path: file } => format!("Writing {}", path(file)),
+        ToolKind::Shell { command } => format!("Running {}", or(&short_command(command, layout), "a command")),
+        ToolKind::Search { pattern } => format!("Searching for {}", or(pattern, "something")),
+        ToolKind::Find { pattern } => format!("Looking for {}", or(pattern, "files")),
+        ToolKind::Fetch { url } => format!("Reading {}", or(url, "a page")),
+        ToolKind::WebSearch { query } => format!("Searching the web for {}", or(query, "something")),
+        ToolKind::Subagent { description } => format!("Handing work to a subagent: {}", or(description, "a part of it")),
+        ToolKind::Plan { doing } => doing.clone().unwrap_or_else(|| "Planning the work".to_owned()),
+        ToolKind::Watch => "Watching a command".to_owned(),
+        ToolKind::StopCommand => "Stopping a command".to_owned(),
+        ToolKind::Skill { name } => format!("Using the skill {}", or(name, "it has")),
+        ToolKind::ToolSearch => "Looking up its tools".to_owned(),
+        // (By the name people know from Claude Code, whatever harness names it.)
+        ToolKind::Mcp { server, tool } => format!("Using mcp__{server}__{tool}"),
+        ToolKind::Other { name } if name.is_empty() => "Working".to_owned(),
+        ToolKind::Other { name } => format!("Using {name}"),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
+
+    /// A tool use of Claude Code's, in words (its steps are read through its driver, see `harness::claude_code`).
+    fn step(tool: &str, input: &Value, layout: &Layout) -> String {
+        super::step(&crate::harness::claude_code::tool(tool, input), layout)
+    }
+
+    /// How many of the agent's own tool uses an event of Claude Code's begins and ends, as its driver reads it.
+    fn own_tool_calls(event: &Value) -> (usize, usize) {
+        crate::harness::claude_code::tests::own_tools(&crate::harness::claude_code::events(event))
+    }
+
+    /// A run of Claude Code's that ended with `result` (its last event, as it wrote it), as its driver reads it.
+    fn run_of(result: Option<Value>, began: bool, ended: Ended) -> Run {
+        let result = result.and_then(|event| {
+            let mut event = event;
+            event["type"] = "result".into();
+            crate::harness::claude_code::events(&event).into_iter().find_map(|e| match e {
+                HarnessEvent::Result { text, is_error } => Some((text, is_error)),
+                _ => None,
+            })
+        });
+        Run { harness: crate::harness::Kind::ClaudeCode, result, began, stderr: String::new(), ended }
+    }
 
     #[test]
     fn steps_in_words() {
@@ -668,6 +678,34 @@ mod tests {
         assert_eq!(step("TodoWrite", &todos, data), "Running the tests");
         assert_eq!(step("mcp__x__y", &json!({}), data), "Using mcp__x__y");
         assert_eq!(shortened(&"a".repeat(300)).chars().count(), STEP_LENGTH);
+    }
+
+    #[test]
+    fn tool_kinds_in_words() {
+        let data = &Layout::legacy("/srv/space");
+        let words = |kind: ToolKind| super::step(&kind, data);
+        let path = || "/workspace/polybius/Cargo.toml".to_owned();
+        assert_eq!(words(ToolKind::Read { path: path() }), "Reading polybius/Cargo.toml");
+        assert_eq!(words(ToolKind::Edit { path: path() }), "Editing polybius/Cargo.toml");
+        assert_eq!(words(ToolKind::Write { path: String::new() }), "Writing a file");
+        assert_eq!(words(ToolKind::Shell { command: "nice -n 19 cargo test".into() }), "Running cargo test");
+        assert_eq!(words(ToolKind::Shell { command: String::new() }), "Running a command");
+        assert_eq!(words(ToolKind::Search { pattern: "TURN".into() }), "Searching for TURN");
+        assert_eq!(words(ToolKind::Find { pattern: String::new() }), "Looking for files");
+        assert_eq!(words(ToolKind::Fetch { url: "https://example.com".into() }), "Reading https://example.com");
+        assert_eq!(words(ToolKind::WebSearch { query: String::new() }), "Searching the web for something");
+        assert_eq!(words(ToolKind::Subagent { description: String::new() }), "Handing work to a subagent: a part of it");
+        assert_eq!(words(ToolKind::Plan { doing: Some("Running the tests".into()) }), "Running the tests");
+        assert_eq!(words(ToolKind::Plan { doing: None }), "Planning the work");
+        assert_eq!(words(ToolKind::Watch), "Watching a command");
+        assert_eq!(words(ToolKind::StopCommand), "Stopping a command");
+        assert_eq!(words(ToolKind::Skill { name: "release".into() }), "Using the skill release");
+        assert_eq!(words(ToolKind::ToolSearch), "Looking up its tools");
+        // An MCP server's tool reads the same whatever harness names it.
+        let read = ToolKind::Mcp { server: "polybius-workspace".into(), tool: "read".into() };
+        assert_eq!(words(read), "Using mcp__polybius-workspace__read");
+        assert_eq!(words(ToolKind::Other { name: "LSP".into() }), "Using LSP");
+        assert_eq!(words(ToolKind::Other { name: String::new() }), "Working");
     }
 
     #[test]
@@ -776,7 +814,7 @@ mod tests {
 
     #[test]
     fn runs_that_never_began() {
-        let run = |result: Option<Value>, began| Run { result, began, stderr: String::new(), ended: Ended::Exited };
+        let run = |result: Option<Value>, began| run_of(result, began, Ended::Exited);
         // A session that is gone: an error, before the session began.
         assert!(
             run(Some(json!({ "type": "result", "is_error": true, "errors": ["No conversation found"] })), false).never_began()
@@ -786,7 +824,7 @@ mod tests {
         assert!(!run(Some(json!({ "is_error": true })), true).never_began());
         assert!(!run(Some(json!({ "is_error": false, "result": "ok" })), true).never_began());
         // Nor is work someone stopped.
-        let stopped = Run { result: None, began: false, stderr: String::new(), ended: Ended::Stopped("Ada".into()) };
+        let stopped = run_of(None, false, Ended::Stopped("Ada".into()));
         assert!(!stopped.never_began());
         let gone = run(Some(json!({ "is_error": true, "errors": ["No conversation found"] })), false);
         assert_eq!(gone.answer("3 hours").unwrap_err(), "Claude Code answered with an error: No conversation found");

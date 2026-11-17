@@ -79,6 +79,17 @@ pub enum Backend {
     OpenAi { url: String, key: Option<String>, model: String },
 }
 
+impl Backend {
+    /// The model and the effort it answers with, as chosen (none: the harness's or the service's default).
+    pub fn chosen(&self) -> (Option<&str>, Option<&str>) {
+        match self {
+            Backend::ClaudeCode { model, effort, .. } => (model.as_deref(), effort.as_deref()),
+            Backend::Anthropic { model, effort, .. } => (Some(model), effort.as_deref()),
+            Backend::OpenAi { model, .. } => (Some(model), None),
+        }
+    }
+}
+
 /// The agent as configured: where it answers from, and who it is in the workspace.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Agent {
@@ -249,16 +260,6 @@ async fn join_space(state: &AppState) -> bool {
 pub async fn permissions_in(db: &crate::db::Db) -> &'static str {
     let chosen = crate::db::setting(db, "agent_permissions").await.ok().flatten().unwrap_or_default();
     PERMISSIONS.iter().map(|(id, _)| *id).find(|id| *id == chosen).unwrap_or(DEFAULT_PERMISSIONS)
-}
-
-/// A permission mode as Claude Code names it.
-pub fn claude_mode(permissions: &str) -> &'static str {
-    match permissions {
-        "plan" => "plan",
-        "accept-edits" => "acceptEdits",
-        "auto" => "auto",
-        _ => "bypassPermissions",
-    }
 }
 
 /// A permission mode as it is typed (`bypass`, `accept-edits`…, or Claude Code's own name, `acceptEdits` say), if

@@ -1,0 +1,546 @@
+//! Claude Code's driver: how Polybius runs it, and what it says as it works.
+//!
+//! - **Launched** in the agent's container (see `work::contained`) as `claude -p`, its output as JSON lines
+//!   (`--output-format stream-json --verbose`). A resident session takes its messages as JSON lines too
+//!   (`--input-format stream-json`), and echoes each one as it takes it (`--replay-user-messages`); a piece of work run
+//!   once is given what it is asked on its input. It carries a place's session on (`--resume`), or starts it with the id
+//!   Polybius chose (`--session-id`). Its permission mode is Polybius's (see `agents::PERMISSIONS`); what the mode would
+//!   ask about is asked through Polybius's prompt tool, or refused (`approval_arguments`). Its MCP servers are the
+//!   approvals relay and the workspace tools, nothing else (`--strict-mcp-config`); what Polybius tells the agent comes
+//!   after Claude Code's own system prompt. Its own compaction is off: Polybius rolls sessions over (see `rollover`).
+//! - **Read** line by line (`Stream`): every turn starts with a `system`/`init` and ends with a `result`, one turn at a
+//!   time; its tool uses come in `assistant` messages and their results in `user` ones (a subagent's carry the
+//!   `parent_tool_use_id` of the use that started it); its background tasks in `system` events
+//!   (`background_tasks_changed`, `task_started`, `task_notification`, `task_updated`); the context of each request in
+//!   its `usage`, and its model's window in the `result`'s `modelUsage`.
+//! - **Its settings**, the server's, read only in the container, hold only the hook that asks Polybius before each
+//!   subagent (`settings`, see `subagents`).
+
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use serde_json::{Value, json};
+
+use super::{Harness, HarnessEvent, Kind, Launch, Protocol, SessionSpec, SubagentEvent, ToolKind};
+
+/// The names Claude Code has given its subagent tool.
+const SUBAGENT_TOOLS: [&str; 2] = ["Agent", "Task"];
+
+/// The permission prompt tool, as Claude Code names it: the `approve` tool of the MCP server `polybius` (see
+/// `approvals::server`).
+const PROMPT_TOOL: &str = "mcp__polybius__approve";
+
+/// Claude Code's folders that hold a conversation's sessions (its transcripts, tasks, plans and shell state): each
+/// place has its own, bound over the agent's (see `work::place_sessions`, `work::view`).
+pub const SESSION_FOLDERS: [&str; 7] =
+    ["projects", "sessions", "session-env", "shell-snapshots", "plans", "todos", "file-history"];
+
+/// Claude Code, at its program's real place (bound by its real folder in a container).
+pub struct ClaudeCode {
+    program: PathBuf,
+}
+
+impl ClaudeCode {
+    /// Claude Code, as `bin` names it (a path, or a program on the server's `PATH`).
+    pub fn find(bin: &str) -> Result<Self, String> {
+        program(bin).map(|program| ClaudeCode { program })
+    }
+
+    /// Claude Code at `program`, as found (for the tests, which run none).
+    #[cfg(test)]
+    pub fn at(program: &Path) -> Self {
+        ClaudeCode { program: program.to_path_buf() }
+    }
+
+    /// What Claude Code adds to the container, beside its command line: its program's folder, read only, and its
+    /// environment (its folder in the agent's home, no updates, no compaction of its own, and how long a tool's call may
+    /// wait for a person: a request to approve, or a terminal's read).
+    pub fn container(&self, view: &crate::work::view::View, desk: bool, tools: bool) -> Launch {
+        let mut env: Vec<(&'static str, OsString)> = vec![
+            ("CLAUDE_CONFIG_DIR", view.config().as_os_str().to_owned()),
+            ("DISABLE_AUTOUPDATER", "1".into()),
+            // Claude Code's own compaction is off (automatic, when a request is too long, and while idle): Polybius
+            // rolls its sessions over instead, before their context is full (see `rollover`).
+            ("DISABLE_AUTO_COMPACT", "1".into()),
+        ];
+        // (A request to approve waits as long as it may; a workspace tool may wait for the admin: the longer of the two.)
+        let longest = match (desk, tools) {
+            (true, _) => Some(crate::approvals::longest_wait()),
+            (false, true) => Some(crate::agent_tools::LONGEST_WAIT),
+            (false, false) => None,
+        };
+        if let Some(longest) = longest {
+            env.push(("MCP_TOOL_TIMEOUT", (longest + Duration::from_secs(60)).as_millis().to_string().into()));
+        }
+        Launch {
+            binds: self.program.parent().map(Path::to_path_buf).into_iter().collect(),
+            env,
+            program: self.program.clone(),
+            args: Vec::new(),
+        }
+    }
+}
+
+impl Harness for ClaudeCode {
+    fn kind(&self) -> Kind {
+        Kind::ClaudeCode
+    }
+
+    fn launch(&self, spec: &SessionSpec<'_>) -> Result<Launch, String> {
+        let mut launch = self.container(spec.view, spec.desk.is_some(), spec.tools.is_some());
+        launch.args = arguments(spec);
+        Ok(launch)
+    }
+
+    fn protocol(&self, resident: bool) -> Box<dyn Protocol> {
+        Box::new(Stream { resident })
+    }
+}
+
+/// Claude Code's program, resolved (it is bound by its real folder in a container).
+pub fn program(bin: &str) -> Result<PathBuf, String> {
+    std::fs::canonicalize(crate::work::which(bin).ok_or_else(|| format!("Claude Code is not at {bin}"))?)
+        .map_err(|e| format!("Claude Code could not be found ({e})"))
+}
+
+/// Claude Code's command line for a session.
+fn arguments(spec: &SessionSpec<'_>) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    let mut add = |more: &[&str]| args.extend(more.iter().map(|a| (*a).to_owned()));
+    if spec.resident {
+        add(&["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]);
+        // (It echoes each message as it takes it: the session waits for none once all are echoed.)
+        add(&["--replay-user-messages"]);
+    } else {
+        add(&["-p", "--output-format", "stream-json", "--verbose"]);
+    }
+    add(&[if spec.resuming { "--resume" } else { "--session-id" }, spec.session]);
+    // What the mode would ask about is asked in the conversation, or refused when nobody can be asked.
+    add(&["--permission-mode", mode(spec.permissions)]);
+    args.extend(approval_arguments(spec.desk));
+    args.extend(mcp_arguments(spec.desk, spec.tools));
+    args.extend(["--strict-mcp-config", "--append-system-prompt", spec.system].map(str::to_owned));
+    if let Some(model) = spec.model {
+        args.extend(["--model".to_owned(), model.to_owned()]);
+    }
+    if let Some(effort) = spec.effort {
+        args.extend(["--effort".to_owned(), effort.to_owned()]);
+    }
+    args
+}
+
+/// A permission mode (Polybius's, see `agents::PERMISSIONS`) as Claude Code names it.
+pub fn mode(permissions: &str) -> &'static str {
+    match permissions {
+        "plan" => "plan",
+        "accept-edits" => "acceptEdits",
+        "auto" => "auto",
+        _ => "bypassPermissions",
+    }
+}
+
+/// Claude Code's arguments for what its permission mode would ask about. With a desk: asked through Polybius (the
+/// prompt tool, whose server comes in `approvals::server`), with only the server's own settings (none a project folder
+/// holds, where the agent could write rules allowing more) and what it always asks about (`approvals::ASK`). Without one
+/// (bypass, or no way to ask): refused.
+pub fn approval_arguments(desk: Option<&crate::approvals::Desk>) -> Vec<String> {
+    if desk.is_none() {
+        return vec!["--permission-prompts".into(), "none".into()];
+    }
+    let settings = json!({ "permissions": { "ask": crate::approvals::ASK } });
+    let arguments = [
+        "--permission-prompts",
+        "host",
+        "--permission-prompt-tool",
+        PROMPT_TOOL,
+        "--setting-sources",
+        "user",
+        "--settings",
+        &settings.to_string(),
+    ];
+    arguments.into_iter().map(str::to_owned).collect()
+}
+
+/// Claude Code's MCP servers, in one `--mcp-config`: the workspace tools (allowed in every permission mode), and the
+/// approvals relay with a desk.
+pub fn mcp_arguments(desk: Option<&crate::approvals::Desk>, tools: Option<&crate::agent_tools::Tools>) -> Vec<String> {
+    let mut servers = serde_json::Map::new();
+    let mut arguments = Vec::new();
+    if desk.is_some() {
+        let (name, server) = crate::approvals::server();
+        servers.insert(name.to_owned(), server);
+    }
+    if let Some(tools) = tools {
+        let (name, server) = crate::agent_tools::server_with(tools.reads_server(), tools.offered());
+        servers.insert(name.to_owned(), server);
+        arguments.extend(["--allowedTools".to_owned(), allowed_tools()]);
+    }
+    if !servers.is_empty() {
+        arguments.extend(["--mcp-config".to_owned(), json!({ "mcpServers": servers }).to_string()]);
+    }
+    arguments
+}
+
+/// The rule that lets Claude Code use the workspace tools without asking, in every permission mode.
+pub fn allowed_tools() -> String {
+    format!("mcp__{}", crate::agent_tools::SERVER)
+}
+
+/// The settings Polybius gives Claude Code (over the agent's own, read only): the hook that asks before each subagent
+/// (`polybius subagent-gate SOCKET`, see `subagents::gate`).
+pub fn settings() -> String {
+    let command = format!("{} subagent-gate {}", crate::approvals::RELAY_IN_CONTAINER, crate::agent_tools::SOCKET_IN_CONTAINER);
+    let hook = json!({ "type": "command", "command": command, "timeout": 30 });
+    let settings = json!({ "hooks": { "PreToolUse": [{ "matcher": SUBAGENT_TOOLS.join("|"), "hooks": [hook] }] } });
+    format!("{settings}\n")
+}
+
+/// Claude Code's stream, for one of its processes.
+struct Stream {
+    resident: bool,
+}
+
+impl Protocol for Stream {
+    fn input(&mut self, text: &str) -> Vec<u8> {
+        if !self.resident {
+            return text.as_bytes().to_vec();
+        }
+        let mut line = user_line(text);
+        line.push('\n');
+        line.into_bytes()
+    }
+
+    fn read(&mut self, line: &str) -> Vec<HarnessEvent> {
+        // (Anything that is not an event, a warning say, is not part of the stream.)
+        match serde_json::from_str::<Value>(line) {
+            Ok(event) => events(&event),
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
+/// A user message, as the line Claude Code reads on its input (without the line's end).
+fn user_line(text: &str) -> String {
+    json!({ "type": "user", "message": { "role": "user", "content": text } }).to_string()
+}
+
+/// What one event of Claude Code's means. An assistant message may hold several tool uses, so one event may give
+/// several.
+pub fn events(event: &Value) -> Vec<HarnessEvent> {
+    // (A subagent's own events name the tool use that started it.)
+    let own = event["parent_tool_use_id"].is_null();
+    let blocks =
+        |kind: &'static str| event["message"]["content"].as_array().into_iter().flatten().filter(move |b| b["type"] == kind);
+    let id = |value: &Value| value.as_str().map(str::to_owned);
+    match event["type"].as_str() {
+        Some("assistant") => {
+            let tools = blocks("tool_use").map(|b| HarnessEvent::Tool {
+                id: id(&b["id"]),
+                kind: tool(b["name"].as_str().unwrap_or_default(), &b["input"]),
+                own,
+            });
+            let usage = context_of(event).map(|context| HarnessEvent::Usage { context });
+            tools.chain(usage).collect()
+        }
+        Some("result") => {
+            let is_error = event["is_error"].as_bool().unwrap_or(false);
+            // (A failed turn may say why in its errors rather than its result.)
+            let errors: Vec<&str> =
+                event["errors"].as_array().map(|e| e.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+            let text = event["result"].as_str().map(str::to_owned).unwrap_or_else(|| errors.join("; "));
+            let window = window_of(event).map(|tokens| HarnessEvent::Window { tokens });
+            window.into_iter().chain([HarnessEvent::Result { text, is_error }]).collect()
+        }
+        Some("user") => {
+            // Its echo of a message sent in. (The news of a background task taken into a turn is echoed too, and is
+            // not one.)
+            let echo = event["isReplay"] == true && event["origin"]["kind"] != "task-notification";
+            let taken = echo.then_some(HarnessEvent::Taken);
+            // Its own tools' results (a subagent's are its own).
+            let done: Vec<HarnessEvent> = if own {
+                blocks("tool_result").map(|b| HarnessEvent::ToolDone { id: id(&b["tool_use_id"]) }).collect()
+            } else {
+                Vec::new()
+            };
+            let said: Vec<HarnessEvent> = taken.into_iter().chain(done).collect();
+            if said.is_empty() { vec![HarnessEvent::Other] } else { said }
+        }
+        Some("system") => match event["subtype"].as_str() {
+            Some("init") => vec![HarnessEvent::Began],
+            // It lists the tasks that run: an empty list means none.
+            Some("background_tasks_changed") => {
+                vec![HarnessEvent::Background { running: event["tasks"].as_array().is_some_and(|t| !t.is_empty()) }]
+            }
+            Some("task_started") if event["task_type"] == "local_agent" && event["tool_use_id"].is_string() => {
+                vec![HarnessEvent::Subagent(SubagentEvent::Started {
+                    id: id(&event["tool_use_id"]).unwrap_or_default(),
+                    task: id(&event["task_id"]),
+                    background: event["is_backgrounded"] == true,
+                })]
+            }
+            Some("task_notification") => {
+                vec![HarnessEvent::Subagent(SubagentEvent::Ended {
+                    id: id(&event["tool_use_id"]),
+                    task: id(&event["task_id"]),
+                })]
+            }
+            Some("task_updated") if event["patch"]["status"].as_str().is_some_and(|s| s != "running" && s != "pending") => {
+                vec![HarnessEvent::Subagent(SubagentEvent::Ended { id: None, task: id(&event["task_id"]) })]
+            }
+            _ => vec![HarnessEvent::Other],
+        },
+        _ => vec![HarnessEvent::Other],
+    }
+}
+
+/// What a tool use of Claude Code's is, by its name and its input.
+pub fn tool(name: &str, input: &Value) -> ToolKind {
+    let text = |key: &str| input[key].as_str().unwrap_or_default().trim().to_owned();
+    match name {
+        "Read" => ToolKind::Read { path: text("file_path") },
+        "Edit" | "MultiEdit" => ToolKind::Edit { path: text("file_path") },
+        "Write" => ToolKind::Write { path: text("file_path") },
+        "NotebookEdit" => ToolKind::Edit { path: text("notebook_path") },
+        "Bash" => ToolKind::Shell { command: text("command") },
+        "Grep" => ToolKind::Search { pattern: text("pattern") },
+        "Glob" => ToolKind::Find { pattern: text("pattern") },
+        "WebFetch" => ToolKind::Fetch { url: text("url") },
+        "WebSearch" => ToolKind::WebSearch { query: text("query") },
+        "Task" | "Agent" => ToolKind::Subagent { description: text("description") },
+        "TodoWrite" => ToolKind::Plan {
+            doing: input["todos"]
+                .as_array()
+                .and_then(|todos| todos.iter().find(|t| t["status"] == "in_progress"))
+                .and_then(|todo| todo["activeForm"].as_str().or_else(|| todo["content"].as_str()))
+                .map(str::to_owned),
+        },
+        "BashOutput" | "Monitor" => ToolKind::Watch,
+        "KillShell" | "KillBash" | "TaskStop" => ToolKind::StopCommand,
+        "Skill" => ToolKind::Skill { name: text("skill") },
+        "ToolSearch" => ToolKind::ToolSearch,
+        other => match other.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) {
+            Some((server, tool)) => ToolKind::Mcp { server: server.to_owned(), tool: tool.to_owned() },
+            None => ToolKind::Other { name: other.to_owned() },
+        },
+    }
+}
+
+/// What the context of a session's own request was, from a line of its stream: input, cache read and cache creation
+/// tokens of an assistant message of its own (none for its subagents', or a line without usage).
+fn context_of(event: &Value) -> Option<u64> {
+    if event["type"] != "assistant" || !event["parent_tool_use_id"].is_null() {
+        return None;
+    }
+    let usage = &event["message"]["usage"];
+    if !usage.is_object() {
+        return None;
+    }
+    let count = |key: &str| usage[key].as_u64().unwrap_or(0);
+    Some(count("input_tokens") + count("cache_creation_input_tokens") + count("cache_read_input_tokens"))
+}
+
+/// The window the harness says, at a turn's end: that of the model it used most (its subagents may use another).
+fn window_of(event: &Value) -> Option<u64> {
+    if event["type"] != "result" {
+        return None;
+    }
+    let models = event["modelUsage"].as_object()?;
+    models
+        .values()
+        .filter_map(|usage| {
+            let window = usage["contextWindow"].as_u64().filter(|w| *w > 0)?;
+            let count = |key: &str| usage[key].as_u64().unwrap_or(0);
+            Some((count("inputTokens") + count("cacheReadInputTokens") + count("cacheCreationInputTokens"), window))
+        })
+        .max_by_key(|(used, _)| *used)
+        .map(|(_, window)| window)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// What a line of Claude Code's means, as a resident session reads it.
+    pub(crate) fn read(line: &str) -> Vec<HarnessEvent> {
+        ClaudeCode::at(Path::new("/opt/claude/claude")).protocol(true).read(line)
+    }
+
+    /// How many of its own tool uses a list of events begins and ends.
+    pub(crate) fn own_tools(events: &[HarnessEvent]) -> (usize, usize) {
+        let began = events.iter().filter(|e| matches!(e, HarnessEvent::Tool { own: true, .. })).count();
+        let ended = events.iter().filter(|e| matches!(e, HarnessEvent::ToolDone { .. })).count();
+        (began, ended)
+    }
+
+    #[test]
+    fn the_stream_says_the_context_and_the_window() {
+        let own: Value = serde_json::from_str(
+            r#"{"type":"assistant","message":{"usage":{"input_tokens":2,"cache_creation_input_tokens":17321,
+               "cache_read_input_tokens":11275,"output_tokens":513}},"parent_tool_use_id":null}"#,
+        )
+        .unwrap();
+        assert_eq!(context_of(&own), Some(28_598));
+        let theirs: Value = serde_json::from_str(
+            r#"{"type":"assistant","message":{"usage":{"input_tokens":5}},"parent_tool_use_id":"toolu_a1"}"#,
+        )
+        .unwrap();
+        assert_eq!(context_of(&theirs), None, "a subagent's request is not the session's context");
+        assert_eq!(context_of(&json!({"type": "assistant", "message": {"content": []}})), None);
+        let result = json!({"type": "result", "modelUsage": {
+            "claude-opus-5-5": {"inputTokens": 10, "cacheReadInputTokens": 90000, "cacheCreationInputTokens": 0, "contextWindow": 1000000},
+            "claude-haiku-5-5": {"inputTokens": 3000, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0, "contextWindow": 200000},
+        }});
+        assert_eq!(window_of(&result), Some(1_000_000));
+        assert_eq!(window_of(&json!({"type": "result", "modelUsage": {}})), None);
+    }
+
+    // Lines as Claude Code wrote them (recorded on the server, cut short).
+
+    #[test]
+    fn a_turn_in_events() {
+        assert_eq!(
+            read(r#"{"type":"system","subtype":"init","cwd":"/workspace","session_id":"s","tools":["Bash"]}"#),
+            [HarnessEvent::Began]
+        );
+        let echo = r#"{"type":"user","message":{"role":"user","content":"Say hello."},"parent_tool_use_id":null,"session_id":"s","isReplay":true}"#;
+        assert_eq!(read(echo), [HarnessEvent::Taken]);
+        let done = r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":2310,"num_turns":1,"result":"hello\n","session_id":"s","total_cost_usd":0.01,"modelUsage":{"claude-opus-5-5":{"inputTokens":3,"outputTokens":5,"cacheReadInputTokens":20000,"cacheCreationInputTokens":120,"contextWindow":1000000}}}"#;
+        // (Its answer as it gave it: who reads it trims it.)
+        assert_eq!(
+            read(done),
+            [HarnessEvent::Window { tokens: 1_000_000 }, HarnessEvent::Result { text: "hello\n".into(), is_error: false }]
+        );
+        let failed = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["No conversation found with session ID: s"]}"#;
+        assert_eq!(
+            read(failed),
+            [HarnessEvent::Result { text: "No conversation found with session ID: s".into(), is_error: true }]
+        );
+    }
+
+    #[test]
+    fn tool_uses_and_their_results_in_events() {
+        let uses = r#"{"type":"assistant","message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"Let me look."},{"type":"tool_use","id":"toolu_1","name":"Read","input":{"file_path":"/workspace/polybius/Cargo.toml"}},{"type":"tool_use","id":"toolu_2","name":"Bash","input":{"command":"cargo test -q","description":"Run the tests"}}],"usage":{"input_tokens":4,"cache_creation_input_tokens":96,"cache_read_input_tokens":12900,"output_tokens":80}},"parent_tool_use_id":null,"session_id":"s"}"#;
+        assert_eq!(
+            read(uses),
+            [
+                HarnessEvent::Tool {
+                    id: Some("toolu_1".into()),
+                    kind: ToolKind::Read { path: "/workspace/polybius/Cargo.toml".into() },
+                    own: true
+                },
+                HarnessEvent::Tool {
+                    id: Some("toolu_2".into()),
+                    kind: ToolKind::Shell { command: "cargo test -q".into() },
+                    own: true
+                },
+                HarnessEvent::Usage { context: 13_000 },
+            ]
+        );
+        let results = r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_1","type":"tool_result","content":"[package]"},{"tool_use_id":"toolu_2","type":"tool_result","content":"ok"}]},"parent_tool_use_id":null,"session_id":"s"}"#;
+        assert_eq!(
+            read(results),
+            [HarnessEvent::ToolDone { id: Some("toolu_1".into()) }, HarnessEvent::ToolDone { id: Some("toolu_2".into()) }]
+        );
+        // A subagent's tool uses are steps, not the session's own; its results and its usage are not counted.
+        let theirs = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_9","name":"Grep","input":{"pattern":"TURN"}}],"usage":{"input_tokens":5}},"parent_tool_use_id":"toolu_a1"}"#;
+        assert_eq!(
+            read(theirs),
+            [HarnessEvent::Tool { id: Some("toolu_9".into()), kind: ToolKind::Search { pattern: "TURN".into() }, own: false }]
+        );
+        let their_result = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_9"}]},"parent_tool_use_id":"toolu_a1"}"#;
+        assert_eq!(read(their_result), [HarnessEvent::Other]);
+        assert_eq!(own_tools(&read(uses)), (2, 0));
+        assert_eq!(own_tools(&read(results)), (0, 2));
+        assert_eq!(own_tools(&read(theirs)), (0, 0));
+        // Text alone says nothing; nor does a line that is no event.
+        assert_eq!(
+            read(r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Done."}]},"parent_tool_use_id":null}"#),
+            Vec::<HarnessEvent>::new()
+        );
+        assert_eq!(read("a warning, not an event"), Vec::<HarnessEvent>::new());
+    }
+
+    #[test]
+    fn background_tasks_and_subagents_in_events() {
+        let running = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a1","task_type":"local_agent","description":"List"}]}"#;
+        assert_eq!(read(running), [HarnessEvent::Background { running: true }]);
+        assert_eq!(
+            read(r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#),
+            [HarnessEvent::Background { running: false }]
+        );
+        let agent = r#"{"type":"system","subtype":"task_started","task_id":"a1","tool_use_id":"toolu_a1","task_type":"local_agent","is_backgrounded":true}"#;
+        assert_eq!(
+            read(agent),
+            [HarnessEvent::Subagent(SubagentEvent::Started {
+                id: "toolu_a1".into(),
+                task: Some("a1".into()),
+                background: true
+            })]
+        );
+        // A command in the background is no subagent.
+        let command = r#"{"type":"system","subtype":"task_started","task_id":"b1","tool_use_id":"toolu_b1","task_type":"local_bash","is_backgrounded":true}"#;
+        assert_eq!(read(command), [HarnessEvent::Other]);
+        let ended = r#"{"type":"system","subtype":"task_notification","task_id":"a1","tool_use_id":"toolu_a1","status":"completed","summary":"Done"}"#;
+        assert_eq!(
+            read(ended),
+            [HarnessEvent::Subagent(SubagentEvent::Ended { id: Some("toolu_a1".into()), task: Some("a1".into()) })]
+        );
+        let over = r#"{"type":"system","subtype":"task_updated","task_id":"a1","patch":{"status":"failed"}}"#;
+        assert_eq!(read(over), [HarnessEvent::Subagent(SubagentEvent::Ended { id: None, task: Some("a1".into()) })]);
+        let still = r#"{"type":"system","subtype":"task_updated","task_id":"a1","patch":{"status":"running"}}"#;
+        assert_eq!(read(still), [HarnessEvent::Other]);
+        let asked = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_a1","name":"Agent","input":{"description":"List the files","prompt":"ls /","run_in_background":true}}]},"parent_tool_use_id":null}"#;
+        assert_eq!(
+            read(asked),
+            [HarnessEvent::Tool {
+                id: Some("toolu_a1".into()),
+                kind: ToolKind::Subagent { description: "List the files".into() },
+                own: true
+            }]
+        );
+        // The news of a task taken into a turn is no message of anyone's.
+        let news = r#"{"type":"user","message":{"role":"user","content":"<task-notification>"},"isReplay":true,"origin":{"kind":"task-notification"}}"#;
+        assert_eq!(read(news), [HarnessEvent::Other]);
+    }
+
+    #[test]
+    fn tools_by_kind() {
+        assert_eq!(tool("NotebookEdit", &json!({ "notebook_path": " a.ipynb " })), ToolKind::Edit { path: "a.ipynb".into() });
+        assert_eq!(tool("Glob", &json!({ "pattern": "**/*.rs" })), ToolKind::Find { pattern: "**/*.rs".into() });
+        assert_eq!(
+            tool("WebFetch", &json!({ "url": "https://example.com" })),
+            ToolKind::Fetch { url: "https://example.com".into() }
+        );
+        assert_eq!(tool("TodoWrite", &json!({ "todos": [] })), ToolKind::Plan { doing: None });
+        assert_eq!(tool("KillShell", &json!({})), ToolKind::StopCommand);
+        assert_eq!(
+            tool("mcp__polybius-workspace__read", &json!({})),
+            ToolKind::Mcp { server: "polybius-workspace".into(), tool: "read".into() }
+        );
+        assert_eq!(tool("mcp__odd", &json!({})), ToolKind::Other { name: "mcp__odd".into() });
+        assert_eq!(tool("", &json!({})), ToolKind::Other { name: String::new() });
+    }
+
+    #[test]
+    fn messages_go_in_as_it_reads_them() {
+        let code = ClaudeCode::at(Path::new("/opt/claude/claude"));
+        // A resident session reads one JSON line per message; a piece of work run once, what it is asked as it is.
+        let line = String::from_utf8(code.protocol(true).input("say \"hi\"\nthen go")).unwrap();
+        assert!(line.ends_with('\n') && line.matches('\n').count() == 1);
+        let back: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(back["message"]["content"], "say \"hi\"\nthen go");
+        assert_eq!(code.protocol(false).input("Do it.\n"), b"Do it.\n");
+    }
+
+    #[test]
+    fn the_permission_modes_as_claude_code_names_them() {
+        assert_eq!(mode("plan"), "plan");
+        assert_eq!(mode("accept-edits"), "acceptEdits");
+        assert_eq!(mode("auto"), "auto");
+        assert_eq!(mode("bypass"), "bypassPermissions");
+        assert_eq!(mode(""), "bypassPermissions");
+    }
+}

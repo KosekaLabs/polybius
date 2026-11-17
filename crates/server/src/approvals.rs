@@ -63,9 +63,6 @@ pub const APPROVALS: [(&str, &str); 2] = [("members", "Members"), ("heads", "Hea
 /// Who approves when nobody chose: the conversation's members (and the heads).
 pub const DEFAULT_APPROVALS: &str = "members";
 
-/// The permission prompt tool, as Claude Code names it: the `approve` tool of the MCP server `polybius`.
-const TOOL: &str = "mcp__polybius__approve";
-
 /// Where the container finds this program (for each MCP server it runs as), and the socket of its piece of work.
 pub const RELAY_IN_CONTAINER: &str = "/opt/polybius/polybius";
 const SOCKET_IN_CONTAINER: &str = "/run/polybius/approve.sock";
@@ -84,10 +81,11 @@ const MAX_ASKED: usize = 40;
 /// How long a text of a request's input stays when the relay passes it on, and how long a summary is.
 const MAX_TEXT: usize = 4000;
 
-/// What Claude Code always asks about outside bypass, whatever its mode lets through: what is hard to undo in the
-/// copies (deleting folders, discarding work, rewriting history) or sends code away. (In auto mode, Claude Code's own
-/// check lets through what a request plainly asks for: these still come to the team.)
-const ASK: &[&str] = &[
+/// What the harness always asks about outside bypass, whatever its mode lets through: what is hard to undo in the
+/// copies (deleting folders, discarding work, rewriting history) or sends code away, as Claude Code's rules name them
+/// (each driver says them its own way, see `harness`). (In auto mode, Claude Code's own check lets through what a
+/// request plainly asks for: these still come to the team.)
+pub(crate) const ASK: &[&str] = &[
     "Bash(rm -r:*)",
     "Bash(rm -rf:*)",
     "Bash(rm -fr:*)",
@@ -259,13 +257,10 @@ impl Desk {
     }
 
     /// Adds to the container's command what asking takes (besides this program, bound read only at
-    /// `RELAY_IN_CONTAINER`): the socket, the way out, and the time an answer may take (the relay waits as long as a
-    /// request does). Comes before the program in bubblewrap's arguments, after its environment is cleared.
+    /// `RELAY_IN_CONTAINER`): the socket, the way out. (How long the harness lets a call of its wait is the driver's:
+    /// `longest_wait`.) Comes before the program in bubblewrap's arguments.
     pub fn bind(&self, command: &mut tokio::process::Command) {
         command.arg("--bind").arg(self.socket.as_os_str()).arg(SOCKET_IN_CONTAINER);
-        // (A workspace tool may wait for the admin too: as long as the longer of the two.)
-        let wait = (expiry().max(crate::agent_tools::LONGEST_WAIT) + Duration::from_secs(60)).as_millis().to_string();
-        command.arg("--setenv").arg("MCP_TOOL_TIMEOUT").arg(wait);
     }
 
     /// Closes the socket when the work ends: what still waits is denied, and its cards say it expired.
@@ -292,31 +287,15 @@ impl Drop for Desk {
     }
 }
 
-/// The relay's MCP server, as Claude Code's `--mcp-config` names it (`polybius`) and runs it.
+/// The relay's MCP server, as the harness runs it (named `polybius`: Claude Code's prompt tool is its `approve`).
 pub fn server() -> (&'static str, Value) {
     ("polybius", json!({ "type": "stdio", "command": RELAY_IN_CONTAINER, "args": ["mcp-approve", SOCKET_IN_CONTAINER] }))
 }
 
-/// Claude Code's arguments for what its permission mode would ask about. With a desk: asked through Polybius (the
-/// prompt tool, whose server comes in `server`), with only the server's own settings (none a project folder holds,
-/// where the agent could write rules allowing more) and what it always asks about. Without one (bypass, or no way to
-/// ask): refused.
-pub fn arguments(desk: Option<&Desk>) -> Vec<String> {
-    if desk.is_none() {
-        return vec!["--permission-prompts".into(), "none".into()];
-    }
-    let settings = json!({ "permissions": { "ask": ASK } });
-    let arguments = [
-        "--permission-prompts",
-        "host",
-        "--permission-prompt-tool",
-        TOOL,
-        "--setting-sources",
-        "user",
-        "--settings",
-        &settings.to_string(),
-    ];
-    arguments.into_iter().map(str::to_owned).collect()
+/// How long a request through the desk may wait for its answer, a workspace tool's call too (which may wait for the
+/// admin): the longer of the two. The harness lets a tool's call wait as long, and a little more.
+pub fn longest_wait() -> Duration {
+    expiry().max(crate::agent_tools::LONGEST_WAIT)
 }
 
 /// One request from the container: read (within the size cap), asked in the conversation, answered.
@@ -1374,6 +1353,11 @@ fn shortened(value: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Claude Code's arguments for what its permission mode would ask about (see `harness::claude_code`).
+    fn arguments(desk: Option<&Desk>) -> Vec<String> {
+        crate::harness::claude_code::approval_arguments(desk)
+    }
 
     #[test]
     fn long_commands_are_never_asked() {
