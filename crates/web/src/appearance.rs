@@ -157,6 +157,48 @@ fn paint_browser_bar(root: &web_sys::Element, dark: bool) {
         }
     };
     let _ = meta.set_attribute("content", &format!("rgb({bg})"));
+    // (Kept on the device too: index.html paints the page in it before anything else loads, rather than white.)
+    if let Some(s) = storage() {
+        let _ = s.set_item(BACKGROUND_KEY, &format!("rgb({bg})"));
+    }
+}
+
+/// Where the theme's background is kept on the device, for the page's first paint (index.html).
+const BACKGROUND_KEY: &str = "polybius-bg";
+
+/// Whether iOS draws its own status bar above the app, though the app asked to go under it: the app on an iPhone's home
+/// screen, its status bar asked over the app (a dark mode, or "Always under the app"), yet iOS gives the page no room
+/// at the top (its safe area there is 0) and the window starts below the status bar. Some versions of iOS do so (WebKit
+/// bug 301994, since iOS 26.1), whatever a page asks: then nothing can go under the clock.
+pub fn bar_drawn_by_ios() -> bool {
+    let Some(window) = web_sys::window() else { return false };
+    let Some(document) = window.document() else { return false };
+    let standalone = window.match_media("(display-mode: standalone)").ok().flatten().is_some_and(|q| q.matches());
+    let asked_under = document
+        .query_selector("meta[name=apple-mobile-web-app-status-bar-style]")
+        .ok()
+        .flatten()
+        .and_then(|m| m.get_attribute("content"))
+        .is_some_and(|c| c == "black-translucent");
+    if !standalone || !asked_under {
+        return false;
+    }
+    // The safe area at the top, as the page's styles see it.
+    let Ok(probe) = document.create_element("div") else { return false };
+    let _ = probe.set_attribute("style", "position:fixed;top:0;height:env(safe-area-inset-top,0px);visibility:hidden");
+    let Some(body) = document.body() else { return false };
+    let _ = body.append_child(&probe);
+    let inset = probe.get_bounding_client_rect().height();
+    probe.remove();
+    // (Read as a property: the Screen type is not among web-sys's features here.)
+    let screen = js_sys::Reflect::get(&window, &"screen".into())
+        .and_then(|s| js_sys::Reflect::get(&s, &"height".into()))
+        .ok()
+        .and_then(|h| h.as_f64())
+        .unwrap_or(0.0);
+    let inner = window.inner_height().ok().and_then(|h| h.as_f64()).unwrap_or(0.0);
+    let portrait = window.match_media("(orientation: portrait)").ok().flatten().is_some_and(|q| q.matches());
+    inset < 1.0 && portrait && screen - inner > 20.0
 }
 
 /// Repaints when the system switches between light and dark, as long as the mode remembered is `System`.
@@ -324,6 +366,7 @@ mod tests {
         // index.html reads the same key and sets the same attribute before the first paint, with the same rule.
         let html = include_str!("../index.html");
         assert!(html.contains(&format!("localStorage.getItem(\"{STATUS_BAR_KEY}\")")), "index.html reads another key");
+        assert!(html.contains(&format!("localStorage.getItem(\"{BACKGROUND_KEY}\")")), "index.html paints from another key");
         assert!(html.contains("const under = top === \"under\""), "index.html compares another value");
         assert!(html.contains("dataset.statusBar = under ? \"under\" : \"auto\""));
         assert!(html.contains("bar.content = dark || under ? \"black-translucent\" : \"default\""));
