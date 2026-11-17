@@ -1,7 +1,7 @@
 //! How many subagents an agent may run at once, in its row of the Agents card (the admin only): a number from 0, with no
 //! upper limit, typed or one less or one more a press away, saved at once. The agent is told it at each turn, and Polybius refuses more.
 
-use polybius_protocol::{Id, MAX_SUBAGENTS, SubagentLimit};
+use polybius_protocol::{Id, SubagentLimit};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -69,7 +69,7 @@ pub fn limit_stepper(store: Store, agent: Id) -> View {
                 (icon("minus-circle", "h-4 w-4"))
             }
             input(class="field w-14 text-center tabular-nums", r#type="number", inputmode="numeric", min="0", aria-label=tr("Subagents at once"), disabled=move || max.get().is_none(), bind:value=typed, on:change=typed_in)
-            button(r#type="button", class="btn btn-small btn-icon btn-glass", aria-label=tr("One more"), title=tr("One more"), disabled=move || max.get().is_none_or(|n| n >= MAX_SUBAGENTS), on:click=more) {
+            button(r#type="button", class="btn btn-small btn-icon btn-glass", aria-label=tr("One more"), title=tr("One more"), disabled=move || max.get().is_none_or(|n| n == u32::MAX), on:click=more) {
                 (icon("add-circle", "h-4 w-4"))
             }
         }
