@@ -506,6 +506,7 @@ fn channel_settings(store: Store, id: Id) -> View {
             }
             (crate::data_folder::settings_row(store, id))
             (crate::memory::channel_section(store, id))
+            (crate::mirror::settings_row(store, id))
             (if importing.get() {
                 untrack(|| crate::code::import_form(store, id, None))
             } else {
