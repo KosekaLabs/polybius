@@ -17,6 +17,7 @@
 //! Each agent's harness, provider, model and effort are a setting (`setting`): only Claude Code can be chosen yet, and
 //! OpenCode's driver is a stub (`opencode`) that says it is not available.
 
+pub mod acp;
 pub mod claude_code;
 pub mod opencode;
 pub mod setting;
@@ -77,14 +78,55 @@ pub trait Harness: Send + Sync {
     fn protocol(&self, resident: bool) -> Box<dyn Protocol>;
 }
 
-/// What goes into one of a harness's processes, and what comes out, in Polybius's terms.
+/// What goes into one of a harness's processes, and what comes out, in Polybius's terms. A harness that speaks over its
+/// input as well as its output (ACP: a handshake, answers to its requests) says so (`duplex`), and has more to write
+/// than its messages: what it writes first (`opening`), what comes of each line read or message given (`outgoing`), and
+/// events of its own making (`noted`: a turn that begins as its prompt is written).
 pub trait Protocol: Send {
     /// What is written on its input for a message, or Polybius's own word (all of it: a resident session's line, with
-    /// its end).
+    /// its end). A duplex harness may hold it (until its session is ready, or its turn ends): nothing is written then.
     fn input(&mut self, text: &str) -> Vec<u8>;
 
     /// What one line it wrote on its output means: nothing for a line that is no event of its (a warning, say).
     fn read(&mut self, line: &str) -> Vec<HarnessEvent>;
+
+    /// What is written first, as its process starts, before any message (a handshake): nothing for most.
+    fn opening(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    /// What is to be written now, after a line read (an answer to its request, the handshake's next step, the messages
+    /// held until its turn ended): taken.
+    fn outgoing(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    /// Events of its own making since last asked, not read from its output (a turn begun as `input` wrote its prompt):
+    /// taken.
+    fn noted(&mut self) -> Vec<HarnessEvent> {
+        Vec::new()
+    }
+
+    /// What is written to answer one of its requests (`HarnessEvent::Ask`, by its id), as Polybius decided it.
+    fn answer(&mut self, _ask: &str, _allowed: bool) -> Vec<u8> {
+        Vec::new()
+    }
+
+    /// What stops its turn under way without ending its process: nothing if it has no such word.
+    fn cancel(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    /// Whether it speaks over its input too: its input then stays open through a piece of work run once (until its turn
+    /// ends), else it is closed once what it is asked is written.
+    fn duplex(&self) -> bool {
+        false
+    }
+
+    /// Whether nothing more is to come of it (its handshake failed, or its one turn ended): its process is ended then.
+    fn ended(&self) -> bool {
+        false
+    }
 }
 
 /// What a session needs, named in Polybius's terms, whatever harness runs it.
@@ -127,6 +169,11 @@ pub enum HarnessEvent {
     Began,
     /// A message sent in was taken, into a turn of its own or the one under way.
     Taken,
+    /// It is thinking (a thought of its own, streamed): it shows it alive, at work on its turn.
+    Thinking,
+    /// It asks to be allowed to do something (its own permission request, see `Ask`): answered through the protocol's
+    /// `answer`.
+    Ask(Ask),
     /// A tool use: its own (`own`), or a subagent's; with the use's id, when the harness gives one.
     Tool { id: Option<String>, kind: ToolKind, own: bool },
     /// One of its own tool uses ended: its result came back.
@@ -143,6 +190,29 @@ pub enum HarnessEvent {
     Result { text: String, is_error: bool },
     /// Anything else it said: it shows it alive, and means nothing more.
     Other,
+}
+
+/// A harness's request to be allowed to do something, as Polybius decides it (a subagent by the agent's limit, see
+/// `subagents`; anything else by the people, see `approvals`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ask {
+    /// Its id, to answer it with.
+    pub id: String,
+    /// The id of the tool call it is about, when the harness gives one.
+    pub call: Option<String>,
+    /// What it asks to do.
+    pub kind: ToolKind,
+    /// The same, as a tool's name and input in the words the approvals know (Claude Code's: `Bash` and its `command`,
+    /// `Edit` and its `file_path`…), so its card reads the same whatever the harness.
+    pub tool: String,
+    pub input: serde_json::Value,
+}
+
+impl Ask {
+    /// Whether it asks to start a subagent.
+    pub fn subagent(&self) -> bool {
+        matches!(self.kind, ToolKind::Subagent { .. })
+    }
 }
 
 /// What a harness says of its subagents' tasks, as `subagents` counts them.
@@ -191,6 +261,42 @@ pub enum ToolKind {
     Mcp { server: String, tool: String },
     /// Any other tool, by its name (none: it works).
     Other { name: String },
+}
+
+/// What Polybius answers a harness's own request (`HarnessEvent::Ask`) in `place`, for the agent `agent`: a subagent as
+/// the agent's limit allows (see `subagents`), anything else as the people decide in the conversation (`desk`, see
+/// `approvals`), refused when nobody can be asked (bypass, which asks about nothing but subagents).
+pub async fn decide(
+    state: &crate::AppState,
+    agent: polybius_protocol::Id,
+    place: crate::jobs::Place,
+    desk: Option<&crate::approvals::Asking>,
+    ask: &Ask,
+) -> bool {
+    if ask.subagent() {
+        let request = serde_json::json!({ "tool_use_id": ask.call });
+        return crate::subagents::decide(state, agent, Some(place), &request).await["ok"] == true;
+    }
+    match desk {
+        Some(desk) => desk.ask(&ask.tool, &ask.input).await.is_ok(),
+        None => false,
+    }
+}
+
+/// Who decides a harness's own requests in one piece of work run once (see `decide`).
+#[derive(Clone)]
+pub struct Answers {
+    pub state: crate::AppState,
+    pub agent: polybius_protocol::Id,
+    pub place: crate::jobs::Place,
+    pub desk: Option<crate::approvals::Asking>,
+}
+
+impl Answers {
+    /// Whether `ask` is allowed (see `decide`).
+    pub async fn decide(&self, ask: &Ask) -> bool {
+        decide(&self.state, self.agent, self.place, self.desk.as_ref(), ask).await
+    }
 }
 
 /// The harness `kind` (the agent's setting, see `setting`), set up from the agent's configuration: Claude Code runs the

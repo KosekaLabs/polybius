@@ -1014,6 +1014,16 @@ impl Task {
                 // Its context, measured: the notice, or the safety net, once each (see `rollover`).
                 Wake::Happened(Some(Happening::Context { tokens })) => self.measured(tokens).await,
                 Wake::Happened(Some(Happening::Window { tokens })) => crate::rollover::reported(self.at, tokens),
+                // Its harness asks to be allowed something, over its own protocol: decided as the relay's requests are
+                // (or by the subagents' limit), then answered, the session going on meanwhile.
+                Wake::Happened(Some(Happening::Ask(asked))) => {
+                    let (state, agent, at) = (self.state.clone(), self.me.id, self.at);
+                    let desk = self.desk.as_ref().map(crate::approvals::Desk::asking);
+                    tokio::spawn(async move {
+                        let allowed = crate::harness::decide(&state, agent, at, desk.as_ref(), &asked).await;
+                        resident::answer(at, &asked.id, allowed).await;
+                    });
+                }
                 Wake::Happened(Some(Happening::Other)) => {}
                 // (Gone without saying it closed: its copies are kept, for the next session there to keep what they hold.)
                 Wake::Happened(None) => {

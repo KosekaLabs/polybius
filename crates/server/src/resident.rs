@@ -100,6 +100,8 @@ pub enum Happening {
     Reached,
     /// The session closed: why, if it was closed (none: it exited on its own).
     Closed { why: Option<Why> },
+    /// It asks to be allowed to do something (its harness's own request): answered with `answer`.
+    Ask(crate::harness::Ask),
     /// Anything else.
     Other,
 }
@@ -218,6 +220,8 @@ struct Session {
     tools: AtomicUsize,
     /// Its harness's protocol: what goes in on its input, what its output means.
     protocol: Mutex<Box<dyn Protocol>>,
+    /// Its protocol has events of its own making (a turn begun as a message was written, see `Protocol::noted`).
+    noted: Notify,
 }
 
 impl Session {
@@ -394,6 +398,7 @@ pub fn spawn(
         stderr: Mutex::new(Vec::new()),
         tools: AtomicUsize::new(0),
         protocol: Mutex::new(protocol),
+        noted: Notify::new(),
     });
     // What it says on its error output is read alongside (so it never waits on a full pipe), its end kept.
     if let Some(mut stream) = child.stderr.take() {
@@ -498,13 +503,41 @@ async fn write(place: Place, text: &str, ours: bool, turn_only: bool) -> Result<
     })
     .await;
     let problem = match written {
-        Ok(Ok(())) => return Ok(()),
+        Ok(Ok(())) => {
+            session.noted.notify_one();
+            return Ok(());
+        }
         Ok(Err(e)) => e.to_string(),
         Err(_) => "it took too long".to_owned(),
     };
     let mut state = session.state();
     state.pending = state.pending.saturating_sub(1);
     Err(Refused::Failed(problem))
+}
+
+/// Writes what a session's protocol has to write on its input of its own (its handshake, answers to its requests), in
+/// time or not at all. Whether it was written.
+async fn put(session: &Session, bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    let limits = session.limits();
+    let Ok(mut stdin) = tokio::time::timeout(limits.write, session.stdin.lock()).await else { return false };
+    let Some(pipe) = stdin.as_mut() else { return false };
+    let written = tokio::time::timeout(limits.write, async {
+        pipe.write_all(bytes).await?;
+        pipe.flush().await
+    })
+    .await;
+    matches!(written, Ok(Ok(())))
+}
+
+/// Answers a request of a place's session's harness (`Happening::Ask`, by its id), as Polybius decided it. Whether the
+/// answer was written (the session may have closed meanwhile).
+pub async fn answer(place: Place, ask: &str, allowed: bool) -> bool {
+    let Some(session) = find(place) else { return false };
+    let bytes = session.protocol().answer(ask, allowed);
+    put(&session, &bytes).await
 }
 
 /// Stops a place's session now (its process is killed). Returns whether one was live.
@@ -562,6 +595,7 @@ pub fn apply(state: &mut State, happening: &Happening, now: Instant) {
         | Happening::Nearing { .. }
         | Happening::Reached
         | Happening::Closed { .. }
+        | Happening::Ask(_)
         | Happening::Other => {}
     }
 }
@@ -630,7 +664,10 @@ pub fn happenings(events: Vec<HarnessEvent>, layout: &Layout) -> Vec<Happening> 
             HarnessEvent::Usage { context } => Happening::Context { tokens: context },
             HarnessEvent::Window { tokens } => Happening::Window { tokens },
             HarnessEvent::Result { text, is_error } => Happening::Result { text: text.trim().to_owned(), is_error },
-            HarnessEvent::ToolDone { .. } | HarnessEvent::Subagent(_) | HarnessEvent::Other => Happening::Other,
+            HarnessEvent::Ask(ask) => Happening::Ask(ask),
+            HarnessEvent::ToolDone { .. } | HarnessEvent::Subagent(_) | HarnessEvent::Thinking | HarnessEvent::Other => {
+                Happening::Other
+            }
         })
         .collect()
 }
@@ -649,6 +686,18 @@ fn own_tools(events: &[HarnessEvent]) -> (usize, usize) {
 fn take(session: &Session, place: Place, line: &str, layout: &Layout, events: &mpsc::UnboundedSender<(Place, Happening)>) {
     session.state().last = Instant::now();
     let said = session.protocol().read(line);
+    take_events(session, place, said, layout, events);
+}
+
+/// Takes what a session's harness said (read from its output, or of its protocol's own making): its state follows, and
+/// what it means goes to `events`.
+fn take_events(
+    session: &Session,
+    place: Place,
+    said: Vec<HarnessEvent>,
+    layout: &Layout,
+    events: &mpsc::UnboundedSender<(Place, Happening)>,
+) {
     for event in &said {
         crate::subagents::took(place, event);
     }
@@ -706,6 +755,10 @@ async fn run(
     let mut lines: Lines<BufReader<ChildStdout>> = BufReader::new(stdout).lines();
     let mut tick = tokio::time::interval(limits.tick);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // What its harness writes first (a handshake), before anything else. (A message given meanwhile is held by such a
+    // harness until its session is ready.)
+    let opening = session.protocol().opening();
+    put(&session, &opening).await;
     let (why, stdin) = loop {
         // (What it has written already is read before it looks at whether to close: a background task's end and the
         // turn it begins for it come together, and it is idle only in between.)
@@ -715,6 +768,19 @@ async fn run(
             line = lines.next_line() => {
                 let Ok(Some(line)) = line else { break (None, session.stdin.lock().await.take()) };
                 take(&session, place, &line, &layout, &events);
+                // (What comes of it for its input: an answer to its request, its handshake's next step, the messages it
+                // held until its turn ended.)
+                let outgoing = session.protocol().outgoing();
+                put(&session, &outgoing).await;
+                // Its harness has nothing more to do (its handshake failed): it is as if its output had ended.
+                if session.protocol().ended() {
+                    break (None, session.stdin.lock().await.take());
+                }
+                None
+            }
+            () = session.noted.notified() => {
+                let noted = session.protocol().noted();
+                take_events(&session, place, noted, &layout, &events);
                 None
             }
             () = session.check.notified() => look(&session, place, &events),
