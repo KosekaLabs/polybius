@@ -89,6 +89,10 @@ pub enum Happening {
     Result { text: String, is_error: bool },
     /// Its background tasks changed: whether any are still running.
     Background { running: bool },
+    /// A request of its own (not a subagent's) reported its context: how many tokens it held (see `rollover`).
+    Context { tokens: u64 },
+    /// A turn's end said the window its model works in, in tokens (see `rollover`).
+    Window { tokens: u64 },
     /// Its limit is near and it is at work: it is to be told to round things up, its limit coming at `ends_at` (a time,
     /// in milliseconds). Once at most.
     Nearing { ends_at: i64 },
@@ -154,6 +158,9 @@ pub enum Why {
     Retired,
     /// It was stopped, and killed.
     Stopped,
+    /// It rolled over (its context nearly full, see `rollover`): once its turn ended, with its overtime at most for its
+    /// background tasks.
+    Rolled,
 }
 
 /// Why a message was not sent into a session.
@@ -163,6 +170,8 @@ pub enum Refused {
     Gone,
     /// It is ending (closing, retiring, or near its limit): the message goes to a new one.
     Ending,
+    /// No turn runs, and what was to go into one would begin one.
+    NoTurn,
     /// The message could not be written to it.
     Failed(String),
 }
@@ -172,6 +181,7 @@ impl std::fmt::Display for Refused {
         match self {
             Refused::Gone => f.write_str("no session is live there"),
             Refused::Ending => f.write_str("the session is ending"),
+            Refused::NoTurn => f.write_str("no turn is under way"),
             Refused::Failed(problem) => write!(f, "the message could not be written: {problem}"),
         }
     }
@@ -194,6 +204,10 @@ struct Session {
     state: Mutex<State>,
     /// It is asked to end once idle.
     retiring: AtomicBool,
+    /// It is asked to roll over: to end once its turn ends, its background tasks having its overtime at most.
+    rolling: AtomicBool,
+    /// When it was first found rolling with no turn under way: its overtime runs from then.
+    wrapped: Mutex<Option<Instant>>,
     stop: Notify,
     /// Its reader looks again at whether it should close.
     check: Notify,
@@ -221,9 +235,21 @@ impl Session {
     /// Whether it should close now, and why.
     fn closing(&self, state: &State, now: Instant) -> Option<Why> {
         match closing(state, now, &self.limits(), self.working()) {
+            None | Some(Why::Idle) if self.rolling.load(Ordering::SeqCst) => self.rolled(state, now),
             None if self.retiring.load(Ordering::SeqCst) && state.idle() => Some(Why::Retired),
             why => why,
         }
+    }
+
+    /// Whether a session asked to roll over closes now: once its turn has ended, at once if it has nothing else to do,
+    /// else once its overtime is over (its background tasks end with it then).
+    fn rolled(&self, state: &State, now: Instant) -> Option<Why> {
+        let mut wrapped = self.wrapped.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if wrapped.is_none() && !state.running && state.pending == 0 {
+            *wrapped = Some(now);
+        }
+        let over = wrapped.is_some_and(|since| now.saturating_duration_since(since) >= self.limits().overtime);
+        (state.idle() || over).then_some(Why::Rolled)
     }
 
     /// What its limit asks now, if anything: marked as done, to be said once.
@@ -352,6 +378,8 @@ pub fn spawn_with(
         stdin: tokio::sync::Mutex::new(Some(stdin)),
         state: Mutex::new(State::new(Instant::now())),
         retiring: AtomicBool::new(false),
+        rolling: AtomicBool::new(false),
+        wrapped: Mutex::new(None),
         stop: Notify::new(),
         check: Notify::new(),
         phase: watch::Sender::new(Phase::Starting),
@@ -382,21 +410,36 @@ pub fn spawn_with(
 }
 
 /// Sends a message to a place's session, as one user message line. A session about to close (idle too long, stuck,
-/// retiring, or near its limit) takes none: the message goes to a new session.
+/// retiring, rolling over, or near its limit) takes none: the message goes to a new session.
 pub async fn send(place: Place, text: &str) -> Result<(), Refused> {
-    write(place, text, false).await
+    write(place, text, false, false).await
 }
 
 /// Tells a place's session something of Polybius's own (that a restart waits, that its limit nears), as one user
 /// message line. Unlike a message, it goes in even near the session's limit, or while it retires: only a session
 /// closing takes none.
 pub async fn tell(place: Place, text: &str) -> Result<(), Refused> {
-    write(place, text, true).await
+    write(place, text, true, false).await
 }
 
-/// Writes one user message line to a place's session: a message (refused near its limit, or while it retires), or
-/// Polybius's own word (`ours`).
-async fn write(place: Place, text: &str, ours: bool) -> Result<(), Refused> {
+/// Tells a place's session something of Polybius's own as `tell` does, but only into the turn under way: refused
+/// (`Refused::NoTurn`) if none runs, so it never begins one.
+pub async fn slip(place: Place, text: &str) -> Result<(), Refused> {
+    write(place, text, true, true).await
+}
+
+/// Asks a place's session to roll over (see `rollover`): it takes no more messages, and closes once its turn ends (its
+/// background tasks have its overtime). Returns whether one was live.
+pub fn roll(place: Place) -> bool {
+    let Some(session) = find(place) else { return false };
+    session.rolling.store(true, Ordering::SeqCst);
+    session.check.notify_one();
+    true
+}
+
+/// Writes one user message line to a place's session: a message (refused near its limit, while it retires, or while it
+/// rolls over), or Polybius's own word (`ours`), only into a turn under way (`turn_only`) or not.
+async fn write(place: Place, text: &str, ours: bool, turn_only: bool) -> Result<(), Refused> {
     let Some(session) = find(place) else { return Err(Refused::Gone) };
     let limits = session.limits();
     let mut line = user_line(text);
@@ -416,8 +459,12 @@ async fn write(place: Place, text: &str, ours: bool) -> Result<(), Refused> {
         let last_call = limits
             .limit
             .is_some_and(|limit| now.saturating_duration_since(state.spawned) >= limit.saturating_sub(limits.last_call));
-        if closing || (!ours && (last_call || session.retiring.load(Ordering::SeqCst))) {
+        let ending = session.retiring.load(Ordering::SeqCst) || session.rolling.load(Ordering::SeqCst);
+        if closing || (!ours && (last_call || ending)) {
             return Err(Refused::Ending);
+        }
+        if turn_only && !state.running {
+            return Err(Refused::NoTurn);
         }
         // (Counted before it is written, so a quick answer finds it counted.)
         state.pending += 1;
@@ -492,7 +539,13 @@ pub fn apply(state: &mut State, happening: &Happening, now: Instant) {
         Happening::Taken => state.pending = state.pending.saturating_sub(1),
         Happening::Result { .. } => state.running = false,
         Happening::Background { running } => state.background = *running,
-        Happening::Step(_) | Happening::Nearing { .. } | Happening::Reached | Happening::Closed { .. } | Happening::Other => {}
+        Happening::Step(_)
+        | Happening::Context { .. }
+        | Happening::Window { .. }
+        | Happening::Nearing { .. }
+        | Happening::Reached
+        | Happening::Closed { .. }
+        | Happening::Other => {}
     }
 }
 
@@ -554,11 +607,12 @@ pub fn parse(line: &str, layout: &Layout) -> Vec<Happening> {
     match event["type"].as_str() {
         Some("assistant") => {
             let blocks = event["message"]["content"].as_array().cloned().unwrap_or_default();
-            blocks
+            let steps = blocks
                 .iter()
                 .filter(|b| b["type"] == "tool_use")
-                .map(|b| Happening::Step(step(b["name"].as_str().unwrap_or_default(), &b["input"], layout)))
-                .collect()
+                .map(|b| Happening::Step(step(b["name"].as_str().unwrap_or_default(), &b["input"], layout)));
+            let context = crate::rollover::context_of(&event).map(|tokens| Happening::Context { tokens });
+            steps.chain(context).collect()
         }
         Some("result") => {
             let is_error = event["is_error"].as_bool().unwrap_or(false);
@@ -566,7 +620,8 @@ pub fn parse(line: &str, layout: &Layout) -> Vec<Happening> {
             let errors: Vec<&str> =
                 event["errors"].as_array().map(|e| e.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
             let text = event["result"].as_str().map(str::to_owned).unwrap_or_else(|| errors.join("; "));
-            vec![Happening::Result { text: text.trim().to_owned(), is_error }]
+            let window = crate::rollover::window_of(&event).map(|tokens| Happening::Window { tokens });
+            window.into_iter().chain([Happening::Result { text: text.trim().to_owned(), is_error }]).collect()
         }
         // (Its echo of a message sent in. The news of a background task taken into a turn is echoed too, and is not
         // one.)
@@ -616,8 +671,8 @@ fn take(session: &Session, place: Place, line: &str, layout: &Layout, events: &m
             apply(&mut state, &happening, Instant::now());
             (state.idle(), first)
         };
-        // (A retiring session that has nothing left to do closes now.)
-        if idle && session.retiring.load(Ordering::SeqCst) {
+        // (A retiring session, or one rolling over, that has nothing left to do closes now.)
+        if idle && (session.retiring.load(Ordering::SeqCst) || session.rolling.load(Ordering::SeqCst)) {
             session.check.notify_one();
         }
         if first {
@@ -677,7 +732,7 @@ async fn run(
             break (Some(why), session.stdin.lock().await.take());
         }
         let Ok(mut stdin) = session.stdin.try_lock() else {
-            if matches!(why, Why::Limit | Why::Silent) {
+            if matches!(why, Why::Limit | Why::Silent | Why::Rolled) {
                 let _ = child.start_kill();
                 break (Some(why), session.stdin.lock().await.take());
             }
@@ -997,6 +1052,12 @@ while IFS= read -r line; do
     *"is waiting to restart Polybius"*)
       answer 'Noted.'
       ;;
+    *fill*)
+      echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Working."}],"usage":{"input_tokens":3,"cache_creation_input_tokens":1000,"cache_read_input_tokens":871997}},"parent_tool_use_id":null}'
+      IFS= read -r more
+      echo_it
+      echo '{"type":"result","subtype":"success","is_error":false,"result":"Saved.","modelUsage":{"claude-opus-5-5":{"inputTokens":3,"cacheReadInputTokens":871997,"cacheCreationInputTokens":1000,"contextWindow":1000000}}}'
+      ;;
     *background*)
       step 'sleep 1' null
       started b1 local_bash
@@ -1121,6 +1182,49 @@ done
         assert!(!is_live(place));
         assert!(send(place, "anyone?").await.is_err());
         std::fs::remove_dir_all(folder("idle")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_notice_goes_only_into_a_turn_and_a_rollover_closes_once_it_ends() {
+        let place = (9010, None);
+        let (sender, mut events) = mpsc::unbounded_channel();
+        spawn_with(place, 7, fake_claude("roll"), data(), sender, QUICK).unwrap();
+        // With no turn under way, what may only go into one is refused: it begins none.
+        assert_eq!(slip(place, "A notice.").await, Err(Refused::NoTurn));
+        send(place, "fill").await.unwrap();
+        assert_eq!(next(&mut events).await, Happening::Turn);
+        assert_eq!(next(&mut events).await, Happening::Taken);
+        // Its own request's context: input, cache creation and cache read.
+        assert_eq!(next(&mut events).await, Happening::Context { tokens: 873_000 });
+        slip(place, "Your context holds about 873,000 of 1,000,000 tokens.").await.unwrap();
+        assert_eq!(next(&mut events).await, Happening::Taken, "taken into the turn under way");
+        assert_eq!(next(&mut events).await, Happening::Window { tokens: 1_000_000 });
+        assert_eq!(next(&mut events).await, Happening::Result { text: "Saved.".into(), is_error: false });
+        // Asked to roll over while a background task of its runs: it takes no more messages, and closes once its
+        // overtime is over (the task ends with it).
+        send(place, "hold").await.unwrap();
+        while !matches!(next(&mut events).await, Happening::Result { .. }) {}
+        assert!(in_background(place));
+        assert!(roll(place));
+        assert_eq!(send(place, "anyone?").await, Err(Refused::Ending));
+        assert!(tell(place, "Polybius's own word still goes in.").await.is_ok());
+        let closed = loop {
+            if let Happening::Closed { why } = next(&mut events).await {
+                break why;
+            }
+        };
+        assert_eq!(closed, Some(Why::Rolled));
+        assert!(!is_live(place));
+        // One with nothing to do closes at once.
+        let idle = (9011, None);
+        let (sender, mut events) = mpsc::unbounded_channel();
+        spawn_with(idle, 7, fake_claude("roll"), data(), sender, QUICK).unwrap();
+        send(idle, "hello").await.unwrap();
+        while !matches!(next(&mut events).await, Happening::Result { .. }) {}
+        assert!(roll(idle));
+        assert_eq!(next(&mut events).await, Happening::Closed { why: Some(Why::Rolled) });
+        assert!(!roll(idle), "no session there any more");
+        let _ = std::fs::remove_dir_all(folder("roll"));
     }
 
     #[tokio::test]

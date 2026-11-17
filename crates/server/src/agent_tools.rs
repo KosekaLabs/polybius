@@ -438,6 +438,7 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "downloads" => lookups::downloads(state, caller, arguments).await,
         "presence" => lookups::presence(state, caller, arguments).await,
         "session" => lookups::session(state, caller).await,
+        "rollover" => crate::rollover::tool(state, caller, arguments).await,
         "unmerged" => lookups::unmerged(state, caller).await,
         "notices" => lookups::notices(state, caller, arguments).await,
         "edits" => history::edits(state, caller, arguments).await,
@@ -1214,8 +1215,29 @@ fn workspace_listing() -> Value {
             "description": "Where your session stands: whether it stays between messages or is a piece of work run \
                 once, when it started, its limit (the admin's setting), when it ends and the time left (you are told \
                 twenty minutes before to round things up), your subagents running (here, in all, and the most you may \
-                run), your background tasks, and an update or restart under way.",
+                run), your background tasks, how full your context is (its tokens, its window, where you are noticed \
+                and where Polybius rolls over by itself, and whether a rollover is due), and an update or restart under \
+                way.",
             "inputSchema": { "type": "object", "properties": {} },
+        },
+        {
+            "name": "rollover",
+            "description": "Ends this session once your turn ends, and starts a fresh one here: on the next input, or \
+                at once when work is in progress (`go_on`). The fresh session gets your memory's core, your latest \
+                handoff for this place, and reads the last messages if it needs them. Polybius manages your context, not \
+                Claude Code (its compaction is off): it tells you when your context nears full, and rolls over by \
+                itself just before. Save what matters with your memory tools first. Subagents of this session still \
+                running have ten minutes after the turn ends to finish, then stop.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "handoff": { "type": "string", "description": "Your handoff for the fresh session, plainly: where \
+                        the work stands, what is next, what to read first (kept as an episode for this place, as \
+                        `remember` with the key `handoff` does). Not given: the latest you wrote." },
+                    "go_on": { "type": "boolean", "description": "true: work is in progress, named in the handoff: the \
+                        fresh session starts at once and carries it on. Not given: it starts with the next input here." },
+                },
+            },
         },
         {
             "name": "unmerged",
@@ -1422,21 +1444,22 @@ pub(crate) mod tests {
                 "downloads",
                 "presence",
                 "session",
+                "rollover",
                 "unmerged",
                 "notices",
                 "edits"
             ]
         );
-        assert_eq!(listed["tools"][16]["inputSchema"]["required"], json!(["message"]));
+        assert_eq!(listed["tools"][17]["inputSchema"]["required"], json!(["message"]));
         // The tools that read the server, only when offered.
         let with = listing(true, Offered::Workspace);
         let names: Vec<&str> = with["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names[17..], ["server_list", "server_read", "server_run"]);
+        assert_eq!(names[18..], ["server_list", "server_read", "server_run"]);
         // The memory tools, when its memory is Polybius's; alone, in an import.
         let named = |listed: Value| -> Vec<String> {
             listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
         };
-        assert_eq!(named(listing(true, Offered::WithMemory))[20..], ["remember", "recall", "forget", "memory_core"]);
+        assert_eq!(named(listing(true, Offered::WithMemory))[21..], ["remember", "recall", "forget", "memory_core"]);
         assert_eq!(named(listing(false, Offered::MemoryOnly)), ["remember", "recall", "forget", "memory_core"]);
         assert_eq!(
             server_with(false, Offered::WithMemory).1["args"],
@@ -1446,7 +1469,7 @@ pub(crate) mod tests {
             server_with(true, Offered::MemoryOnly).1["args"],
             json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server", "--memory-only"])
         );
-        assert_eq!(with["tools"][19]["inputSchema"]["required"], json!(["command"]));
+        assert_eq!(with["tools"][20]["inputSchema"]["required"], json!(["command"]));
         assert_eq!(server_with(true, Offered::Workspace).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server"]));
         assert_eq!(server_with(false, Offered::Workspace).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER]));
         assert_eq!(listed["tools"][5]["inputSchema"]["required"], json!(["to", "path"]));

@@ -555,6 +555,22 @@ pub const SESSION_HOURS: [u32; 6] = [1, 2, 3, 6, 12, 24];
 pub const DEFAULT_SESSION_HOURS: u32 = 3;
 pub const MAX_SESSION_HOURS: u32 = 24;
 
+/// How large an agent's context window is (`GET` and `PUT /api/agents/{id}/context-window`, the heads only): a number
+/// of tokens, from `MIN_CONTEXT_WINDOW` to `MAX_CONTEXT_WINDOW`, or none for automatic (what its harness says for its
+/// model, else what its model's name says). `automatic` is only said, never taken: what automatic means for it now.
+/// Polybius rolls its sessions over before the window is full (see the server's `rollover`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextWindow {
+    pub tokens: Option<u64>,
+    #[serde(default)]
+    pub automatic: u64,
+}
+
+/// The context windows the settings offer, in tokens (and automatic).
+pub const CONTEXT_WINDOWS: [u64; 3] = [200_000, 500_000, 1_000_000];
+pub const MIN_CONTEXT_WINDOW: u64 = 100_000;
+pub const MAX_CONTEXT_WINDOW: u64 = 10_000_000;
+
 /// How long a person must have been offline for their return to be told to the agent, in minutes.
 pub const WAKE_AWAY_MINUTES: i64 = 5;
 
