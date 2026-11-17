@@ -956,7 +956,19 @@ pub fn undo_move(data: &Path) -> Result<Journal, String> {
     let journal = read_journal(&record).ok_or_else(|| format!("{} has no record of a move to undo.", data.display()))?;
     undo_all(&journal)?;
     let _ = std::fs::remove_file(&record);
-    let _ = std::fs::remove_dir(data);
+    // (What serving from the new folders made there, which the move did not: the lock, the .gitignore, folders left
+    // empty (pictures, terminals). Gone, so a later move finds the folders empty again; anything else stays there, and
+    // the move that finds it says so.)
+    for folder in [data, journal.plan.to.home.as_path()] {
+        remove_empty_folders(folder);
+        let left = entries(folder);
+        if left.iter().all(|(name, _)| name == ".lock" || name == ".gitignore") {
+            for (_, path) in left {
+                let _ = std::fs::remove_file(path);
+            }
+            let _ = std::fs::remove_dir(folder);
+        }
+    }
     let _ = std::fs::write(
         journal.plan.from.join(HELD),
         "Moved back by `polybius layout undo`: `polybius layout migrate` moves it again.\n",
@@ -1573,7 +1585,13 @@ mod tests {
         assert_eq!(found, Layout::v2(&h, &d, "atlas", "claude", Some(old.clone())));
         assert_eq!(Layout::found_with(d.clone(), None, true), found);
         assert!(super::super::guard(&found).is_ok());
-        // Undone, everything is as it was (but the folders it made, and what the old folder holds it with).
+        // Undone, everything is as it was (but the folders it made, and what the old folder holds it with), even once
+        // served from the new folders (which leaves its lock, its .gitignore and empty folders there).
+        for made in [d.join("avatars"), h.join("terminals")] {
+            std::fs::create_dir_all(made).unwrap();
+        }
+        std::fs::write(d.join(".lock"), "").unwrap();
+        std::fs::write(d.join(".gitignore"), "*\n").unwrap();
         undo_move(&d).unwrap();
         let mut after = Sandbox::files(&sandbox.home);
         after.retain(|(path, _)| !path.ends_with(HELD));
