@@ -644,7 +644,7 @@ pub fn edit_box(
             let set = |name: &str, value: &JsValue| {
                 let _ = js_sys::Reflect::set(&options, &JsValue::from_str(name), value);
             };
-            set("placeholder", &JsValue::from_str(tr("Edit the message")));
+            set("placeholder", &JsValue::from_str(tr("Edit the message…")));
             set("tools", &JsValue::FALSE);
             // Saving, not sending: a check in place of the arrow (on a phone, Enter goes to a new line and this saves).
             set("submitIcon", &JsValue::from_str("check"));

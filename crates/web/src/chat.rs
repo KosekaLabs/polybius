@@ -1256,10 +1256,7 @@ fn conversation_body(
     if channel.kind == ChannelKind::Direct && store.other_member(&channel).is_none() {
         return crate::self_notes::notes(store, channel.id);
     }
-    let placeholder = match channel.kind {
-        ChannelKind::Channel => trf("Message {channel}", &[("channel", &channel.shown_name())]),
-        ChannelKind::Direct => trf("Message {name}", &[("name", &store.title(&channel))]),
-    };
+    let placeholder = box_words(store, &channel);
     let hint = match channel.kind {
         ChannelKind::Channel => match store.agent() {
             Some(agent) => trf(
@@ -1394,7 +1391,7 @@ pub fn ThreadPanel() -> View {
         untrack(move || {
             let place = store.channel(channel_id).map(|c| store.title(&c)).unwrap_or_default();
             let root_view = message_view(store, root.clone(), true, true, editing, receipts);
-            let composer_view = composer(store, channel_id, Some(root_id), tr("Reply").to_string());
+            let composer_view = composer(store, channel_id, Some(root_id), thread_box_words());
             let drafts_view = crate::drafts::live_bubbles(store, channel_id, Some(root_id));
             follow_drafts(store, channel_id, Some(root_id), list);
             hold_bottom(list);
@@ -1443,6 +1440,20 @@ pub fn ThreadPanel() -> View {
         })
     };
     view! { (panel()) }
+}
+
+/// What the message box says while it is empty, in each kind of place: a channel ("Write in Engine…"), a direct
+/// conversation ("Message Ada…"), a thread (`thread_box_words`). Its words are here alone, so a change is one line.
+pub fn box_words(store: Store, channel: &Channel) -> String {
+    match channel.kind {
+        ChannelKind::Channel => trf("Write in {channel}…", &[("channel", &channel.shown_name())]),
+        ChannelKind::Direct => trf("Message {name}…", &[("name", &store.title(channel))]),
+    }
+}
+
+/// What a thread's message box says while it is empty (see `box_words`).
+pub fn thread_box_words() -> String {
+    tr("Reply in the thread…").to_owned()
 }
 
 #[cfg(test)]

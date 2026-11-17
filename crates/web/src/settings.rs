@@ -237,7 +237,7 @@ fn profile(store: Store) -> View {
             }
             label(class="block") {
                 span(class="label") { (tr("Bio")) }
-                textarea(class="field", rows="3", maxlength="300", placeholder=tr("A few words about you"), aria-invalid=move || bio_problem.get().is_some().to_string(), bind:value=bio)
+                textarea(class="field", rows="3", maxlength="300", placeholder=tr("A few words about you…"), aria-invalid=move || bio_problem.get().is_some().to_string(), bind:value=bio)
                 (match bio_problem.get() {
                     Some(problem) => view! { p(class="hint text-record", aria-live="polite") { (problem) } },
                     None => view! { p(class="hint") { (tr("Shown on your profile, to everyone here. 300 characters and 5 lines at most.")) } },
@@ -1148,7 +1148,7 @@ fn agent_card(store: Store) -> View {
                         choose(EditAgent { model: Some(model_text.get_clone()), ..EditAgent::default() });
                     }) {
                         label(class="block min-w-0 flex-1") {
-                            input(class="field", placeholder=tr("The model's name"), list="agent-models", autocomplete="off", bind:value=model_text)
+                            input(class="field", placeholder=tr("The model's name…"), list="agent-models", autocomplete="off", bind:value=model_text)
                             datalist(id="agent-models") { (offered) }
                         }
                         button(r#type="submit", class="btn btn-primary h-11") { (tr("Use this model")) }

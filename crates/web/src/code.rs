@@ -452,7 +452,7 @@ pub(crate) fn import_form(store: Store, channel: Id, info: Option<Signal<Load<Re
                 p(class="text-xs text-muted") { (tr("Its branches and their history come in once, from its address, with a token if it is private (used for this import only, never kept), beside what the channel already holds. From then on it lives here, not there.")) }
             }
             input(class="field", r#type="url", inputmode="url", autocapitalize="off", autocomplete="off", "spellcheck"="false", placeholder="https://github.com/team/project", aria-label=tr("The repository's address"), bind:value=url)
-            input(class="field", r#type="password", autocomplete="off", placeholder=tr("Token (a private one only)"), aria-label=tr("A token for a private repository"), bind:value=token)
+            input(class="field", r#type="password", autocomplete="off", placeholder=tr("Token (a private one only)…"), aria-label=tr("A token for a private repository"), bind:value=token)
             (error_line)
             div(class="flex flex-wrap items-center gap-1") {
                 button(r#type="submit", class="btn btn-primary", disabled=move || busy.get() || url.with(|u| u.trim().is_empty())) {

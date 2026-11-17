@@ -399,7 +399,7 @@ pub fn icon_picker(selected: Signal<Option<String>>, styles: bool, hint: String)
                 span(class="pointer-events-none absolute top-[50%] left-1 -translate-y-1/2 text-faint") { (icon("magnifier", "h-4 w-4")) }
                 input(
                     class="field h-10 pl-4 text-sm",
-                    placeholder=tr("Describe the icon"),
+                    placeholder=tr("Describe the icon…"),
                     aria-label=tr("Describe the icon"),
                     autocomplete="off",
                     on:input=move |e: web_sys::Event| query.set(input_value(&e)),

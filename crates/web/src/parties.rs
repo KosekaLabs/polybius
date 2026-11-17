@@ -602,7 +602,7 @@ pub fn new_conversation(store: Store) -> View {
     };
     view! {
         div(class="space-y-1") {
-            input(class="field", placeholder=tr("Search people"), autocomplete="off", on:input=move |e: web_sys::Event| query.set(input_value(&e)))
+            input(class="field", placeholder=tr("Search people…"), autocomplete="off", on:input=move |e: web_sys::Event| query.set(input_value(&e)))
             div(class="space-y-1/5") {
                 Keyed(
                     list=people,

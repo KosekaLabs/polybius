@@ -511,7 +511,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
             form(class="block", on:submit=save_bio) {
                 label(class="block") {
                     span(class="label") { (tr("Bio")) }
-                    textarea(class="field", rows="3", maxlength="300", placeholder=tr("A few words about it"), aria-invalid=move || bio_problem.get().is_some().to_string(), bind:value=bio)
+                    textarea(class="field", rows="3", maxlength="300", placeholder=tr("A few words about it…"), aria-invalid=move || bio_problem.get().is_some().to_string(), bind:value=bio)
                 }
                 (match bio_problem.get() {
                     Some(problem) => view! { p(class="hint text-record", aria-live="polite") { (problem) } },
