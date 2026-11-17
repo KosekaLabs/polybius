@@ -40,6 +40,7 @@ mod live;
 mod looks;
 mod memory;
 mod message_edits;
+mod mirror;
 mod monitor;
 mod notices;
 mod order;
@@ -285,6 +286,10 @@ fn api() -> Router<AppState> {
         .route("/channels/{id}/data", get(channel_data::view))
         .route("/channels/{id}/data/list", get(channel_data::list))
         .route("/channels/{id}/data/file", get(channel_data::file))
+        .route("/channels/{id}/mirror", get(mirror::view).patch(mirror::edit))
+        .route("/channels/{id}/mirror/key", post(mirror::new_key))
+        .route("/channels/{id}/mirror/dry-run", post(mirror::dry_run_now))
+        .route("/channels/{id}/mirror/publish", post(mirror::publish_by_hand))
         .route("/channels/{id}/repository", get(repos::view))
         .route("/channels/{id}/repository/import", post(repos::import))
         .route("/channels/{id}/repository/tree", get(repos::tree))

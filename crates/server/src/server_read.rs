@@ -31,7 +31,7 @@
 
 mod exec;
 mod rules;
-mod secrets;
+pub(crate) mod secrets;
 
 use std::{
     collections::HashMap,

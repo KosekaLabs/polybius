@@ -16,7 +16,8 @@
 //! while it is where the work left it).
 //!
 //! What is signed here is only ever what comes in now, once: a history already in a repository is never signed, made
-//! again or rewritten, and nothing may be added that would (no setting, right or command).
+//! again or rewritten, and nothing may be added that would (no setting, right or command). (A channel's published
+//! copy, `mirror`, is another repository: each of its commits is made once, beside the channel's, from it.)
 
 use std::{collections::HashMap, path::Path as FsPath};
 
@@ -135,14 +136,14 @@ async fn has(state: &AppState, repo: &FsPath, id: &str) -> bool {
 }
 
 /// A commit as git keeps it: its header's fields (each with its continuation lines), and its message.
-struct Raw {
-    fields: Vec<(String, Vec<u8>)>,
-    message: Vec<u8>,
+pub(crate) struct Raw {
+    pub(crate) fields: Vec<(String, Vec<u8>)>,
+    pub(crate) message: Vec<u8>,
 }
 
 impl Raw {
     /// Reads a commit object.
-    fn parse(bytes: &[u8]) -> Result<Self, String> {
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Self, String> {
         let unreadable = || "a commit could not be read".to_owned();
         let end = bytes.windows(2).position(|w| w == b"\n\n").ok_or_else(unreadable)?;
         let (header, message) = (&bytes[..=end], &bytes[end + 2..]);
@@ -164,7 +165,7 @@ impl Raw {
     }
 
     /// A field's first value, as text.
-    fn field(&self, key: &str) -> Option<String> {
+    pub(crate) fn field(&self, key: &str) -> Option<String> {
         self.fields.iter().find(|(k, _)| k == key).map(|(_, v)| String::from_utf8_lossy(v).into_owned())
     }
 
@@ -215,7 +216,7 @@ impl Raw {
 }
 
 /// `Name <address> when` as git writes a person in a commit: the name and address, and the rest (the time and zone).
-fn person_in(line: &str) -> Option<(&str, &str, &str)> {
+pub(crate) fn person_in(line: &str) -> Option<(&str, &str, &str)> {
     let open = line.rfind(" <")?;
     let close = line.rfind('>')?;
     (close > open).then(|| (line[..open].trim(), &line[open + 2..close], line[close + 1..].trim()))
@@ -223,7 +224,7 @@ fn person_in(line: &str) -> Option<(&str, &str, &str)> {
 
 /// Inserts an SSH signature into a commit object as git does: a `gpgsig` field (`gpgsig-sha256` in a repository of
 /// SHA-256 ids) at the end of its header, each line after the first starting with a space.
-fn with_signature(payload: &[u8], signature: &str, sha256: bool) -> Vec<u8> {
+pub(crate) fn with_signature(payload: &[u8], signature: &str, sha256: bool) -> Vec<u8> {
     let end = payload.windows(2).position(|w| w == b"\n\n").map_or(payload.len(), |at| at + 1);
     let mut field = String::from(if sha256 { "gpgsig-sha256" } else { "gpgsig" });
     for line in signature.lines() {

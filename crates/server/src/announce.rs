@@ -74,6 +74,9 @@ pub async fn said_in_channel(state: &AppState, user: &User, channel_id: Id, name
 /// too (`Message::is_own`).
 pub async fn post(state: &AppState, channel_id: Id, made_by: &User, push: Push) {
     let push = Push { made_by: Some(made_by.id), ..push };
+    // (A branch the channel publishes moved: its publication follows, once changes settle.)
+    let moved: Vec<String> = push.refs.iter().filter(|u| !u.tag && u.after.is_some()).map(|u| u.name.clone()).collect();
+    crate::mirror::moved(state, channel_id, &moved).await;
     let channel = crate::chat::channel_by_id(&state.db, channel_id).await.ok().flatten();
     let members = channel.map(|c| c.members).unwrap_or_default();
     let users = crate::auth::all_users(&state.db).await.unwrap_or_default();

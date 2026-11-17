@@ -212,6 +212,56 @@ pub fn redact(text: &str) -> String {
     out
 }
 
+/// Whether one line (without its end) holds what is surely a secret: what the scan before a channel's code is
+/// published refuses (see `mirror`). Stricter than `redact`, which hides whatever might be one (source code names its
+/// keys and tokens on every other line): a private key's start, a token's shape, a password in an address, what follows
+/// `Authorization:` or `Bearer`, and the value of a setting named as secret only when the value itself looks like one
+/// (a literal of 16 characters or more, letters and digits mixed, in a token's alphabet: never an expression, a
+/// variable or a word).
+pub fn looks_secret(line: &str) -> bool {
+    if line.contains("-----BEGIN") && line.contains("PRIVATE KEY") {
+        return true;
+    }
+    if hide_authorization(&hide_tokens(&hide_address_passwords(line))) != line {
+        return true;
+    }
+    let named = hide_named_values(line);
+    named != line && hidden_values(line, &named).into_iter().any(random_looking)
+}
+
+/// The values `redacted` (`line` with values hidden) hid, in order.
+fn hidden_values<'a>(line: &'a str, redacted: &str) -> Vec<&'a str> {
+    let pieces: Vec<&str> = redacted.split(REDACTED).collect();
+    let mut values = Vec::new();
+    let mut at = pieces[0].len().min(line.len());
+    for (i, next) in pieces.iter().enumerate().skip(1) {
+        let last = i == pieces.len() - 1;
+        let end = if next.is_empty() && last {
+            line.len()
+        } else if next.is_empty() {
+            at
+        } else {
+            match line.get(at..).and_then(|rest| rest.find(next)) {
+                Some(found) => at + found,
+                None => break,
+            }
+        };
+        values.push(&line[at..end]);
+        at = (end + next.len()).min(line.len());
+    }
+    values
+}
+
+/// Whether a value looks like a secret itself: 16 characters or more once unquoted, letters and digits mixed, only
+/// those of tokens and encodings (so never an expression, a variable's use, a path with spaces, or words).
+fn random_looking(value: &str) -> bool {
+    let value = value.trim().trim_matches(['"', '\'', '`']);
+    value.chars().count() >= 16
+        && value.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-' | '.' | '~'))
+        && value.chars().any(|c| c.is_ascii_alphabetic())
+        && value.chars().any(|c| c.is_ascii_digit())
+}
+
 /// Whether `line` may be a line of a private key's body: base64 alone (after grep's `file:line:` if any), blank, or
 /// one of its headers.
 fn key_line(line: &str) -> bool {
@@ -747,5 +797,32 @@ mod tests {
             cut,
             "/srv/a:2:-----BEGIN RSA PRIVATE KEY-----\n[redacted]\n/srv/b:1:password = [redacted]\n/srv/c:4:hello there\n"
         );
+    }
+    #[test]
+    fn a_scan_takes_only_what_is_surely_a_secret() {
+        for secret in [
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "export GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            "url = \"https://ada:hunter2@example.com/x\"",
+            "Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345",
+            "API_KEY=\"q8Zt2LmN4pXr7VbK9sQw\"",
+            "  \"secret\": \"0123456789abcdef0123\",",
+        ] {
+            assert!(looks_secret(secret), "{secret}");
+        }
+        for code in [
+            "  key-duplicates: {}",
+            "cookie = \"0.18\"",
+            "          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}",
+            "\t--pkb-key: rgb(var(--surface));",
+            "\t\"Keyboard\": \"Clavier\",",
+            "\t\t\t\tconst KEYBOARD_MS = 1000",
+            "    tokens: Option<u64>,",
+            "    Ok(Json(ContextWindow { tokens: setting(&state, agent.id).await }))",
+            "let key = compute();",
+            "PASSWORD=",
+        ] {
+            assert!(!looks_secret(code), "{code}");
+        }
     }
 }

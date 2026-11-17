@@ -543,6 +543,19 @@ impl Layout {
         self.keys().join("signing")
     }
 
+    /// The deploy keys that push channels' published copies, one per channel (`<channel id>` and `.pub`), and the hosts'
+    /// keys they trust (see `mirror`).
+    pub fn mirror_keys(&self) -> PathBuf {
+        self.keys().join("mirror")
+    }
+
+    /// Where a channel's published copy is made before it is pushed (see `mirror`): a repository of its own in the
+    /// channel's directory, beside its data folder, never given to an agent. It is made again from the channel's
+    /// repository if it goes, so it is not in the backups.
+    pub fn mirror_repository(&self, channel: &Channel) -> Option<PathBuf> {
+        self.channel(channel).map(|own| own.join("mirror.git"))
+    }
+
     /// The server's environment file, which its service reads (kept in the backups).
     pub fn environment(&self) -> PathBuf {
         match self {
