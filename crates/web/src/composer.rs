@@ -273,6 +273,69 @@ fn parties(store: Store, channel_id: Id) -> Vec<Party> {
     })
 }
 
+/// How many of a conversation's latest messages its keyboard's suggestions learn from.
+const CORPUS_MESSAGES: usize = 400;
+
+/// A message's words for the keyboard's suggestions: its text without its files' marks, and whether it is one's own.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+struct CorpusItem {
+    text: String,
+    mine: bool,
+}
+
+/// The words around a message box, for its keyboard's suggestions (`public/prompt/keyboard.js`): the latest messages
+/// shown (`CORPUS_MESSAGES`), people's only (an agent's long prose and code would crowd out one's own words), one's
+/// own marked; and their version, which changes as a message comes, goes or is edited.
+fn corpus_of(messages: &[Message], me: Id, is_agent: impl Fn(Id) -> bool) -> (String, Vec<CorpusItem>) {
+    let last = messages.last();
+    let version = format!(
+        "{}:{}:{}",
+        messages.len(),
+        last.map_or(0, |m| m.id),
+        messages.iter().filter_map(|m| m.edited_at).max().unwrap_or(0)
+    );
+    let start = messages.len().saturating_sub(CORPUS_MESSAGES);
+    let items = messages[start..]
+        .iter()
+        .filter(|m| !is_agent(m.author_id) && !m.by_polybius && m.push.is_none())
+        .map(|m| {
+            let text = marks::parts(&m.body)
+                .into_iter()
+                .filter_map(|part| match part {
+                    marks::Part::Text(words) => Some(words),
+                    marks::Part::File(_) => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            CorpusItem { text, mine: m.author_id == me }
+        })
+        .filter(|item| !item.text.trim().is_empty())
+        .collect();
+    (version, items)
+}
+
+/// The words around a conversation's (or a thread's) message box for its keyboard: null while they are still the
+/// version `known`, else `{version, items}`.
+fn corpus(store: Store, channel_id: Id, thread_root: Option<Id>, known: &JsValue) -> JsValue {
+    let me = store.me.with_untracked(|m| m.as_ref().map_or(0, |u| u.id));
+    let agents: Vec<Id> = store.users.with_untracked(|users| users.iter().filter(|u| u.is_agent).map(|u| u.id).collect());
+    let messages: Vec<Message> = match thread_root {
+        Some(root) => store.thread.with_untracked(|t| {
+            t.as_ref()
+                .filter(|t| t.root.id == root)
+                .map(|t| std::iter::once(t.root.clone()).chain(t.replies.iter().cloned()).collect())
+                .unwrap_or_default()
+        }),
+        None if store.current.get_untracked() == Some(channel_id) => store.messages.get_clone_untracked(),
+        None => Vec::new(),
+    };
+    let (version, items) = corpus_of(&messages, me, |id| agents.contains(&id));
+    if known.as_string().as_deref() == Some(version.as_str()) {
+        return JsValue::NULL;
+    }
+    to_js(&serde_json::json!({ "version": version, "items": items }))
+}
+
 fn to_js<T: Serialize>(value: &T) -> JsValue {
     serde_json::to_string(value).ok().and_then(|json| js_sys::JSON::parse(&json).ok()).unwrap_or(JsValue::NULL)
 }
@@ -601,9 +664,14 @@ pub fn edit_box(
                     }
                 });
             });
+            // (The conversation's words, for the keyboard's suggestions, whether the message is in a thread or not.)
+            let on_corpus = Closure::<dyn FnMut(JsValue) -> JsValue>::new(move |known: JsValue| {
+                if handle.is_alive() { corpus(store, channel_id, None, &known) } else { JsValue::NULL }
+            });
             set("onChange", &on_change.into_js_value());
             set("onSubmit", &on_submit.into_js_value());
             set("onEscape", &on_escape.into_js_value());
+            set("onCorpus", &on_corpus.into_js_value());
             match mount.call2(&api_object, &element, &options) {
                 Ok(prompt) if handle.is_alive() => {
                     call(&prompt, "setParties", &[to_js(&parties(store, channel_id))]);
@@ -822,11 +890,16 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                     record();
                 }
             });
+            // (Polybius's own keyboard, on a phone where it is on: the words it suggests from.)
+            let on_corpus = Closure::<dyn FnMut(JsValue) -> JsValue>::new(move |known: JsValue| {
+                if handle.is_alive() { corpus(store, channel_id, thread_root, &known) } else { JsValue::NULL }
+            });
             set("onSubmit", &on_submit.into_js_value());
             set("onChange", &on_change.into_js_value());
             set("onAttach", &on_attach.into_js_value());
             set("onFiles", &on_files.into_js_value());
             set("onRecord", &on_record.into_js_value());
+            set("onCorpus", &on_corpus.into_js_value());
             match mount.call2(&api_object, &element, &options) {
                 Ok(prompt) if handle.is_alive() => {
                     PROMPTS.with(|p| p.borrow_mut().insert(key, prompt.clone()));
@@ -999,6 +1072,36 @@ mod tests {
         let written = Content { text: " Look at \u{FFFC} and tell me \u{FFFC}\n".into(), files: vec![picture, voice] };
         // (A voice message is the message's voice, sent with it but never placed.)
         assert_eq!(written.marked(), format!("Look at {} and tell me", mark(4)));
+    }
+
+    fn message(id: Id, author: Id, body: &str) -> Message {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "channel_id": 1, "author_id": author, "thread_root": null, "body": body, "created_at": 0,
+            "edited_at": null, "reply_count": 0,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_keyboard_learns_from_people_s_words() {
+        let messages = [
+            message(1, 2, &format!("Look at {} please", mark(4))),
+            message(2, 3, "Mine"),
+            message(3, 9, "An agent's long answer"),
+        ];
+        let (version, items) = corpus_of(&messages, 2, |id| id == 9);
+        assert_eq!(
+            items,
+            [CorpusItem { text: "Look at   please".into(), mine: true }, CorpusItem { text: "Mine".into(), mine: false }]
+        );
+        // A message more, or one edited, is a new version.
+        let mut more = messages.to_vec();
+        more.push(message(4, 3, "Later"));
+        assert_ne!(corpus_of(&more, 2, |_| false).0, version);
+        let mut edited = messages.to_vec();
+        edited[0].edited_at = Some(5);
+        assert_ne!(corpus_of(&edited, 2, |_| false).0, version);
+        assert_eq!(corpus_of(&messages, 2, |id| id == 9).0, version);
     }
 
     #[test]
