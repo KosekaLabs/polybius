@@ -49,6 +49,10 @@ Commands:
                                hold, and the last clean.
   builds clean [--dry-run]     Cleans them now: what was not used for a while, and what is over each folder's
                                limit, goes in whole pieces (--dry-run: only says what would go).
+  conduct                      Shows the agents' conduct: the rules every agent gets first, before its workspace's
+                               own instructions (Polybius's default, the admins' own text, or none).
+  conduct edit FILE            Gives the agents the conduct written in FILE instead of the default.
+  conduct reset                Gives them Polybius's default again (the text given before is forgotten).
   port [N]                     Shows the address and its port, or moves Polybius to port N.
   export CHANNEL FILE          Writes a channel's repository, its branches and tags, to a git bundle.
   keys                         Lists everyone's public signing keys: Polybius signs the commits it brings in from
@@ -147,9 +151,9 @@ pub async fn run(args: Vec<String>) -> Result<()> {
                 }
                 words.push("--yes".to_owned());
             }
-            if words.first().is_some_and(|w| w == "import" || w == "export")
-                && let Some(path) = words.get_mut(2)
-            {
+            let takes_path = matches!(words.first().map(String::as_str), Some("import" | "export"))
+                || (words.first().is_some_and(|w| w == "conduct") && words.get(1).is_some_and(|w| w == "edit"));
+            if takes_path && let Some(path) = words.get_mut(2) {
                 *path = std::path::absolute(&*path).context(format!("Could not find {path}."))?.to_string_lossy().into_owned();
             }
             // A source given as a folder here (not an address) is the command line's too.
@@ -559,6 +563,7 @@ async fn execute(state: &AppState, words: &[String], serving: bool) -> std::resu
             backups::set(state, None, Some(count)).await.map_err(said)?;
             Ok(format!("The last {count} backups are kept."))
         }
+        ("conduct", rest) => crate::conduct::command(state, rest).await,
         ("builds", []) => crate::builds::described(state).await.map_err(said),
         ("builds", ["clean"]) => {
             crate::builds::clean(state, true, false).await.map(|r| crate::builds::report_in_words(&r)).map_err(|r| r.said())

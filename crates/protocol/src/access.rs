@@ -9,11 +9,11 @@
 //!
 //! **Powers** are not roles and show no badge: they are what a party was granted over the server Polybius runs on.
 //! **Admin** is access to the server itself (a terminal, the updates and where they come from, backups, build folders,
-//! the address, the agent's server folders and graphics card); several people may hold it, granted from the server's
-//! command line (`polybius admin grant USER`), or in the app by an admin who types their password again. **May update**
-//! lets someone who is not an admin update Polybius. **May monitor** lets someone watch the server's resources: an admin
-//! grants it, and a head who holds it from an admin may pass it on to the workspace's members and agents (one level: it
-//! lapses when that head no longer holds it, or is no longer a head).
+//! the address, the agent's server folders and graphics card, the agents' conduct); several people may hold it, granted
+//! from the server's command line (`polybius admin grant USER`), or in the app by an admin who types their password
+//! again. **May update** lets someone who is not an admin update Polybius. **May monitor** lets someone watch the
+//! server's resources: an admin grants it, and a head who holds it from an admin may pass it on to the workspace's
+//! members and agents (one level: it lapses when that head no longer holds it, or is no longer a head).
 //!
 //! Every act has a scope: the installation's acts take a power, the workspace's take a head, a channel's take one of its
 //! leads or a head. An agent never holds a role above its own, nor admin; what it does for someone is checked against
@@ -38,6 +38,7 @@
 //! | `channel_data.rs` `view` (the folder's path on the server) | `SeeServerPaths` | admins |
 //! | `monitor.rs` view, live, still watching | `WatchServer` | admins, and those granted it |
 //! | `monitor.rs` `set_grant` | `GrantMonitor` | admins; heads holding it from an admin, for members and agents |
+//! | `conduct.rs` view, edit, reset (the agents' conduct, installation-wide); `cli.rs` `conduct` | `SetAgentConduct` | admins (the command line: the server's holder) |
 //! | `space.rs` edit, icon | `EditWorkspace` | heads |
 //! | `auth.rs` `invite` | `Invite` | heads |
 //! | `parties.rs` `list` | `SeeParties` | heads |
@@ -175,6 +176,7 @@ pub enum Act {
     SeeServerPaths,
     WatchServer,
     GrantMonitor,
+    SetAgentConduct,
     // The workspace's.
     EditWorkspace,
     Invite,
@@ -214,7 +216,8 @@ impl Act {
             | SignInAgent
             | SeeServerPaths
             | WatchServer
-            | GrantMonitor => Scope::Installation,
+            | GrantMonitor
+            | SetAgentConduct => Scope::Installation,
             EditWorkspace | Invite | SeeParties | MakeHead | CreateChannel | OrderChannels | SeeArchived | UnarchiveChannel
             | DeleteChannel | ManageAgent | StopAgentWork | DecideForHeads | ReachEveryChannel => Scope::Workspace,
             EditChannel | ManageChannelMembers | GrantLead | ArchiveChannel | Moderate => Scope::Channel,
@@ -238,6 +241,7 @@ impl Act {
             SeeServerPaths => "see where things are on the server",
             WatchServer => "watch the server",
             GrantMonitor => "let someone watch the server",
+            SetAgentConduct => "set the agents' conduct",
             EditWorkspace => "change the workspace",
             Invite => "invite people",
             SeeParties => "see everyone's channels",
@@ -363,7 +367,7 @@ mod tests {
         }
     }
 
-    const INSTALLATION: [Act; 13] = [
+    const INSTALLATION: [Act; 14] = [
         Act::UseTerminal,
         Act::ChangeUpdateSource,
         Act::Update,
@@ -377,6 +381,7 @@ mod tests {
         Act::SeeServerPaths,
         Act::WatchServer,
         Act::GrantMonitor,
+        Act::SetAgentConduct,
     ];
     const WORKSPACE: [Act; 13] = [
         Act::EditWorkspace,
