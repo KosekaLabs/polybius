@@ -1,9 +1,10 @@
 //! The settings: one's profile (picture, name, username, GitHub account), Polybius's updates (for the admins and those
-//! an admin lets update), password, the appearance on this device (theme, mode, top of the screen), one's devices
-//! (`devices.rs`), the workspace (for its heads: its name, invites, its agents and people, its archived channels, the
-//! agent), the server (for its admins: who is an admin, its backups, its build folders (`builds.rs`) and its address),
-//! and signing out. Each card shows to whoever may use it, by the rules the server checks (`access`). Polybius never
-//! asks for an email address.
+//! an admin lets update), how the commits made for one are made (`commits.rs`), password, the appearance on this device
+//! (theme, mode, top of the screen), one's devices (`devices.rs`), the workspace (for its heads: its name, invites, its
+//! agents and people, its archived channels, the agent), the server (for its admins: who is an admin, its backups, its
+//! build folders (`builds.rs`) and its address), and signing out. Each card shows to whoever may use it, by the rules
+//! the server checks (`access`). Polybius never asks for an email address, only the address on one's commits, which it
+//! suggests.
 
 use polybius_protocol::{
     Address, AgentCode, AgentSetup, AgentSignIn, Backup, Backups, ChangePassword, EditAddress, EditAgent, EditBackups,
@@ -1326,6 +1327,7 @@ pub fn Settings() -> View {
         view! {}
     };
     let profile_card = profile(store);
+    let commits = crate::commits::commits_card(store);
     let appearance = appearance_card();
     let devices = crate::devices::devices_card(store);
     let notifications = notifications_card(store);
@@ -1376,6 +1378,7 @@ pub fn Settings() -> View {
                 div(class="mx-auto w-full max-w-2xl space-y-[var(--space)]") {
                     (profile_card)
                     (updates)
+                    (commits)
                     (appearance)
                     (devices)
                     (notifications)
