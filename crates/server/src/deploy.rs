@@ -37,7 +37,10 @@ use std::{
 };
 
 use axum::{Json, extract::State};
-use polybius_protocol::{Id, UpdateNotice, UpdateState, User};
+use polybius_protocol::{
+    Id, UpdateNotice, UpdateState, User,
+    words::{Words, counted, words},
+};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
@@ -231,9 +234,9 @@ pub(crate) fn last_notice(layout: &Layout) -> Option<UpdateNotice> {
 }
 
 /// Keeps what was last said about an update or a rollback, for the Updates section.
-fn remember(layout: &Layout, text: &str) {
+fn remember(layout: &Layout, said: &Words) {
     let mut record = read_record(layout);
-    record.last = Some(UpdateNotice { text: text.to_owned(), at: now() });
+    record.last = Some(UpdateNotice { text: said.english(), at: now(), words: Some(said.clone()) });
     if let Err(e) = write_record(layout, &record) {
         tracing::warn!("Could not keep what was said about the update: {e}");
     }
@@ -296,7 +299,12 @@ fn set_step(now: &str) {
 
 /// "1 conversation", "3 conversations".
 fn conversations(count: usize) -> String {
-    if count == 1 { "1 conversation".to_owned() } else { format!("{count} conversations") }
+    conversations_said(count).english()
+}
+
+/// "1 conversation", "3 conversations", for each reader's language.
+fn conversations_said(count: usize) -> Words {
+    counted(count, "{n} conversation", "{n} conversations")
 }
 
 /// How a restart waits for the agent (`what`: "An update" or "A rollback", as the sessions are told).
@@ -335,7 +343,7 @@ fn waiting(stage: crate::work::Waiting) {
 /// What hears how a restart's wait goes: the update's state and log, and, once, its notice, which then says that it
 /// waits: "Updating to v1 · abc1234: waiting for the agent to finish in 2 conversations…" (`doing`: what the notice
 /// said, without its ellipsis).
-fn watcher(state: &AppState, notice: Option<Notice>, doing: String) -> impl FnMut(crate::work::Waiting) + use<> {
+fn watcher(state: &AppState, notice: Option<Notice>, doing: Words) -> impl FnMut(crate::work::Waiting) + use<> {
     let state = state.clone();
     let mut said = false;
     move |stage| {
@@ -344,9 +352,11 @@ fn watcher(state: &AppState, notice: Option<Notice>, doing: String) -> impl FnMu
             && !said
         {
             said = true;
-            let body = format!("{doing}: waiting for the agent to finish in {}…", conversations(count));
+            let body = words("{doing}: waiting for the agent to finish in {conversations}…")
+                .with("doing", doing.clone())
+                .with("conversations", conversations_said(count));
             let state = state.clone();
-            tokio::spawn(async move { tell(&state, notice, &body).await });
+            tokio::spawn(async move { tell(&state, notice, body).await });
         }
     }
 }
@@ -512,10 +522,10 @@ struct Notice {
 
 /// Posts the notice of an update or a rollback, as `by`, where updates are announced (if anywhere), and keeps it for
 /// the Updates section. A record among the messages, as a push is: neither the agent nor notifications answer it.
-async fn announce(state: &AppState, by: Id, body: &str) -> Option<Notice> {
-    remember(&state.layout, body);
+async fn announce(state: &AppState, by: Id, said: Words) -> Option<Notice> {
+    remember(&state.layout, &said);
     let channel = crate::updates::announce_channel(state).await?;
-    match crate::chat::insert_record(&state.db, channel.id, by, body, None).await {
+    match crate::chat::insert_notice(&state.db, channel.id, by, &said.into()).await {
         Ok(id) => {
             if let Err(e) = crate::chat::announce(state, &channel, id).await {
                 tracing::warn!("Could not tell #{} about the update: {e}", channel.name);
@@ -531,12 +541,10 @@ async fn announce(state: &AppState, by: Id, body: &str) -> Option<Notice> {
 
 /// Changes the notice of an update or a rollback in place (if one was posted), and keeps what it says for the Updates
 /// section.
-async fn tell(state: &AppState, notice: Option<Notice>, body: &str) {
-    remember(&state.layout, body);
+async fn tell(state: &AppState, notice: Option<Notice>, said: Words) {
+    remember(&state.layout, &said);
     let Some(Notice { message }) = notice else { return };
-    let body: String = body.chars().take(crate::chat::MAX_BODY).collect();
-    let changed = state.db.conn().await.execute("UPDATE messages SET body = ?1 WHERE id = ?2", (body.as_str(), message)).await;
-    match changed {
+    match crate::chat::change_notice(&state.db, message, &said.into()).await {
         Ok(_) => {
             if let Err(e) = crate::chat::retell(state, message).await {
                 tracing::warn!("Could not tell how the update goes: {e}");
@@ -547,9 +555,9 @@ async fn tell(state: &AppState, notice: Option<Notice>, body: &str) {
 }
 
 /// Says something in a conversation as `by`, among its messages: how an update an earlier version started went.
-async fn say(state: &AppState, channel: Id, by: Id, body: &str) {
+async fn say(state: &AppState, channel: Id, by: Id, said: Words) {
     let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, channel).await else { return };
-    match crate::chat::insert_record(&state.db, channel.id, by, body, None).await {
+    match crate::chat::insert_notice(&state.db, channel.id, by, &said.into()).await {
         Ok(id) => {
             if let Err(e) = crate::chat::announce(state, &channel, id).await {
                 tracing::warn!("Could not tell #{} about the update: {e}", channel.name);
@@ -559,9 +567,12 @@ async fn say(state: &AppState, channel: Id, by: Id, body: &str) {
     }
 }
 
-/// ", asked by Ada", when the agent updates for someone.
-fn asked_by(asker: Option<&User>) -> String {
-    asker.map(|asker| format!(", asked by {}", asker.display_name)).unwrap_or_default()
+/// What was done, and for whom, when the agent did it for someone: "Updated to v1 · abc1234, asked by Ada".
+fn asked_by(done: Words, asker: Option<&User>) -> Words {
+    match asker {
+        Some(asker) => words("{done}, asked by {name}").with("done", done).with("name", &asker.display_name),
+        None => done,
+    }
 }
 
 /// Starts an update to `target`, by `who` (for `asker`, when the agent updates): answers the commit it brings, and goes
@@ -576,8 +587,8 @@ pub async fn start(state: &AppState, who: &User, asker: Option<&User>, target: T
     let version = named(Some(&ready.target.followed), &commit);
     step(&commit, "Getting the source", started_at);
     tracing::info!("{} updates Polybius to {version}, from {}", who.username, ready.target.source);
-    let doing = format!("Updating to {version}{}", asked_by(asker));
-    let notice = announce(state, who.id, &format!("{doing}…")).await;
+    let doing = asked_by(words("Updating to {version}").with("version", &version), asker);
+    let notice = announce(state, who.id, words("{doing}…").with("doing", doing.clone())).await;
     let (state, who, asker, answer) = (state.clone(), who.clone(), asker.map(|a| a.id), commit.clone());
     tokio::spawn(async move {
         let _running = running;
@@ -592,7 +603,10 @@ pub async fn start(state: &AppState, who: &User, asker: Option<&User>, target: T
                 log: tail(&log),
                 at: now(),
             });
-            tell(&state, notice, &format!("The update to {version} failed: {problem}.")).await;
+            let failed = words("The update to {version} failed: {problem}.")
+                .with("version", &version)
+                .with("problem", crate::ended::perhaps_ours(&problem));
+            tell(&state, notice, failed).await;
         }
     });
     Ok(answer)
@@ -607,7 +621,7 @@ async fn run(
     ready: Ready,
     started_at: i64,
     notice: Option<Notice>,
-    doing: String,
+    doing: Words,
 ) -> Result<(), String> {
     let log = state.layout.update_log();
     let target = &ready.target;
@@ -987,7 +1001,7 @@ fn stage(binary: &Path, site: &Path, exe: &Path, web: &Path, commit: &str) -> st
 async fn restart(
     state: &AppState,
     notice: Option<Notice>,
-    doing: String,
+    doing: Words,
     what: &str,
     swap: impl FnOnce() -> Result<(), String>,
 ) -> String {
@@ -1049,8 +1063,8 @@ fn replace_process(layout: &Layout) -> std::io::Error {
 /// it could not (it does not come back otherwise).
 pub(crate) async fn restart_to_move(state: &AppState, by: Id, due: impl FnOnce() -> Result<(), String>) -> String {
     let Ok(running) = RUNNING.clone().try_lock_owned() else { return "an update is under way".into() };
-    let doing = "Moving Polybius's folders to their new places".to_owned();
-    let notice = announce(state, by, &format!("{doing}…")).await;
+    let doing = words("Moving Polybius's folders to their new places");
+    let notice = announce(state, by, words("{doing}…").with("doing", doing.clone())).await;
     set_phase(UpdateState::Running { commit: COMMIT.map(str::to_owned), step: "Moving the folders".into(), started_at: now() });
     let before = read_record(&state.layout);
     let record = Record {
@@ -1075,7 +1089,9 @@ pub(crate) async fn restart_to_move(state: &AppState, by: Id, due: impl FnOnce()
     let problem = restart(state, notice, doing, "Moving Polybius's folders", swap).await;
     let _ = write_record(&state.layout, &Record { last: read_record(&state.layout).last, ..before });
     set_phase(UpdateState::Failed { commit: None, problem: problem.clone(), log: String::new(), at: now() });
-    tell(state, notice, &format!("Polybius's folders could not be moved: {problem}.")).await;
+    let failed =
+        words("Polybius's folders could not be moved: {problem}.").with("problem", crate::ended::perhaps_ours(&problem));
+    tell(state, notice, failed).await;
     drop(running);
     problem
 }
@@ -1106,10 +1122,10 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>
     let before = read_record(&state.layout);
     let back = commit_in(&printed).or_else(|| before.previous.clone());
     let doing = match &back {
-        Some(commit) => format!("Rolling back to {}", short(commit)),
-        None => "Rolling back to the version before".to_owned(),
+        Some(commit) => words("Rolling back to {commit}").with("commit", short(commit)),
+        None => words("Rolling back to the version before"),
     };
-    let notice = announce(state, who.id, &format!("{doing}…")).await;
+    let notice = announce(state, who.id, words("{doing}…").with("doing", doing.clone())).await;
     tracing::info!("{} rolls back to {}", who.username, back.as_deref().unwrap_or("the version before"));
     let started_at = now();
     set_phase(UpdateState::Running { commit: back.clone(), step: "Rolling back".into(), started_at });
@@ -1168,7 +1184,8 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>
         };
         tracing::warn!("The rollback failed: {problem}");
         set_phase(UpdateState::Failed { commit, problem: problem.clone(), log: String::new(), at: now() });
-        tell(&state, notice, &format!("The rollback failed: {problem}.")).await;
+        let failed = words("The rollback failed: {problem}.").with("problem", crate::ended::perhaps_ours(&problem));
+        tell(&state, notice, failed).await;
     });
     Ok(back)
 }
@@ -1219,26 +1236,29 @@ pub fn recover(layout: &Layout) {
 }
 
 /// What a restart brought, in words: "Updated to v1 · abc1234", "Rolled back to abc1234"…
-fn outcome(restart: &Restart) -> String {
+fn outcome(restart: &Restart) -> Words {
     let followed = restart.followed.as_deref();
     match restart.why {
         Why::Update => match &restart.commit {
-            Some(commit) => format!("Updated to {}", named(followed, commit)),
-            None => "Updated to the new version".to_owned(),
+            Some(commit) => words("Updated to {version}").with("version", named(followed, commit)),
+            None => words("Updated to the new version"),
         },
         Why::Rollback => match &restart.commit {
-            Some(commit) => format!("Rolled back to {}", short(commit)),
-            None => "Rolled back to the version before".to_owned(),
+            Some(commit) => words("Rolled back to {commit}").with("commit", short(commit)),
+            None => words("Rolled back to the version before"),
         },
-        Why::Moved => "Moved Polybius's folders to their new places".to_owned(),
-        Why::Recovery => format!(
-            "{} did not start, so the version before{} is back",
-            restart
-                .failed
-                .as_deref()
-                .map_or_else(|| "The version just installed".to_owned(), |c| format!("The update to {}", named(followed, c))),
-            restart.commit.as_deref().map(|c| format!(" ({})", short(c))).unwrap_or_default()
-        ),
+        Why::Moved => words("Moved Polybius's folders to their new places"),
+        Why::Recovery => {
+            let failed = match restart.failed.as_deref() {
+                Some(c) => words("The update to {version}").with("version", named(followed, c)),
+                None => words("The version just installed"),
+            };
+            let said = match restart.commit.as_deref() {
+                Some(c) => words("{what} did not start, so the version before ({commit}) is back").with("commit", short(c)),
+                None => words("{what} did not start, so the version before is back"),
+            };
+            said.with("what", failed)
+        }
     }
 }
 
@@ -1252,15 +1272,14 @@ pub fn started(state: &AppState) {
     }
     let body = match restart.why {
         // (Where they are now; or, a move that failed and was undone, why, the server serving from the old folders.)
-        Why::Moved if state.layout.is_v2() => format!(
-            "{}: the data in {}, the program in {}",
-            outcome(&restart),
-            state.layout.data().display(),
-            state.layout.home().unwrap_or(state.layout.data()).display()
-        ),
+        Why::Moved if state.layout.is_v2() => words("{moved}: the data in {data}, the program in {program}")
+            .with("moved", outcome(&restart))
+            .with("data", state.layout.data().display().to_string())
+            .with("program", state.layout.home().unwrap_or(state.layout.data()).display().to_string()),
         Why::Moved => {
             let failed = std::fs::read_to_string(state.layout.data().join(crate::layout::migrate::FAILED)).unwrap_or_default();
-            format!("Polybius's folders were not moved ({}); it serves from the old ones", failed.trim().trim_end_matches('.'))
+            words("Polybius's folders were not moved ({problem}); it serves from the old ones")
+                .with("problem", crate::ended::perhaps_ours(failed.trim().trim_end_matches('.')))
         }
         _ => outcome(&restart),
     };
@@ -1276,12 +1295,12 @@ pub fn started(state: &AppState) {
             Some(id) => crate::auth::user_by_id(&state.db, id).await.ok().flatten(),
             None => None,
         };
-        let body = format!("{body}{}", asked_by(asker.as_ref()));
+        let body = asked_by(body, asker.as_ref());
         match (restart.notice, restart.channel) {
-            (Some(message), _) => tell(&state, Some(Notice { message }), &body).await,
+            (Some(message), _) => tell(&state, Some(Notice { message }), body).await,
             (None, Some(channel)) => {
                 remember(&state.layout, &body);
-                say(&state, channel, restart.by, &body).await;
+                say(&state, channel, restart.by, body).await;
             }
             (None, None) => remember(&state.layout, &body),
         }
@@ -1352,8 +1371,8 @@ pub(crate) mod tests {
             github_id: None,
             bio: String::new(),
         };
-        assert_eq!(asked_by(Some(&ada)), ", asked by Ada");
-        assert_eq!(asked_by(None), "");
+        assert_eq!(asked_by(words("Updated"), Some(&ada)).english(), "Updated, asked by Ada");
+        assert_eq!(asked_by(words("Updated"), None).english(), "Updated");
     }
 
     #[test]
@@ -1562,16 +1581,19 @@ pub(crate) mod tests {
             }
         };
         // Announced nowhere (the default): nothing is posted, but the Updates section knows.
-        assert!(announce(&state, ada, "Rolling back to the version before…").await.is_none());
+        assert!(
+            announce(&state, ada, words("{doing}…").with("doing", words("Rolling back to the version before"))).await.is_none()
+        );
         assert_eq!(last_notice(&state.layout).unwrap().text, "Rolling back to the version before…");
         assert!(said().await.is_empty());
         // Announced in #news: one notice, which says once that the update waits for the agent.
         crate::db::set_setting(&state.db, "update_announce", Some(&channel.to_string())).await.unwrap();
         let id = "0123456789abcdef0123456789abcdef01234567";
-        let notice = announce(&state, ada, "Updating to v1 · 0123456…").await;
+        let doing = words("Updating to {version}").with("version", "v1 · 0123456");
+        let notice = announce(&state, ada, words("{doing}…").with("doing", doing.clone())).await;
         assert!(notice.is_some());
         until(vec!["Updating to v1 · 0123456…"]).await;
-        let mut told = watcher(&state, notice, "Updating to v1 · 0123456".into());
+        let mut told = watcher(&state, notice, doing);
         for stage in [Waiting::Working(2), Waiting::Working(1), Waiting::Working(3), Waiting::LastCall(1), Waiting::Closing] {
             told(stage);
         }
@@ -1657,6 +1679,7 @@ pub(crate) mod tests {
             asked_by: None,
             notice: None,
         };
+        let outcome = |restart: &Restart| outcome(restart).english();
         assert_eq!(outcome(&restart(Why::Update, Some(one), None, Some("dev"))), "Updated to dev · 0123456");
         assert_eq!(outcome(&restart(Why::Rollback, Some(one), None, None)), "Rolled back to 0123456");
         assert_eq!(outcome(&restart(Why::Rollback, None, None, None)), "Rolled back to the version before");

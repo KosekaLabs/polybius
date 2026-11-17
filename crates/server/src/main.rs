@@ -186,7 +186,7 @@ async fn same_origin(
     // A change to the API comes from Polybius's own page, which says so in a header no form can send (a PDF's form, run
     // by the browser's viewer on our origin, included).
     if changes && request.uri().path().starts_with("/api/") && request.headers().get("x-polybius").is_none_or(|v| v != "1") {
-        let problem = polybius_protocol::Problem { error: "Polybius was updated: reload the page.".into() };
+        let problem = polybius_protocol::Problem::new("forbidden", "Polybius was updated: reload the page.".into());
         return (StatusCode::FORBIDDEN, Json(problem)).into_response();
     }
     if (changes || upgrade)
@@ -196,7 +196,8 @@ async fn same_origin(
         let host = request.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or_default().to_ascii_lowercase();
         let own = origin.split_once("://").is_some_and(|(_, rest)| !host.is_empty() && rest == host);
         if !own && origin != state.public_origin {
-            let problem = polybius_protocol::Problem { error: "This request did not come from Polybius itself.".into() };
+            let problem =
+                polybius_protocol::Problem::new("forbidden", "This request did not come from Polybius itself.".into());
             return (StatusCode::FORBIDDEN, Json(problem)).into_response();
         }
     }

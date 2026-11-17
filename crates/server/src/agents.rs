@@ -25,7 +25,7 @@ use std::process::Stdio;
 use axum::{Json, extract::State};
 use polybius_protocol::{
     AgentCode, AgentSetup, AgentSignIn, Channel, ChannelKind, Choice, EditAgent, Event, Id, LineAnchor, Message, NewMessage,
-    User,
+    User, words::words,
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -654,11 +654,13 @@ pub(crate) async fn look_in(state: &AppState, channel_id: Id, minutes: i64) -> R
         Some(id) if crate::chat::message_by_id(&state.db, id).await.map_err(said)?.is_some() => id,
         _ => {
             // (Polybius's words, as a notice of its own: the agent's come in the thread.)
-            let body = format!(
-                "{} looks in on #{name} here {every}, on its own, and says something when something needs a person.",
-                agent.display_name
-            );
-            let root = crate::chat::post_notice(state, channel.id, &agent, None, &body).await.map_err(said)?;
+            let body = words(
+                "{agent} looks in on #{channel} here {every}, on its own, and says something when something needs a person.",
+            )
+            .with("agent", &agent.display_name)
+            .with("channel", &name)
+            .with("every", crate::looks::every_words(minutes));
+            let root = crate::chat::post_notice(state, channel.id, &agent, None, &body.into()).await.map_err(said)?;
             crate::db::set_setting(&state.db, &key, Some(&root.id.to_string())).await.map_err(said)?;
             root.id
         }
@@ -692,7 +694,7 @@ pub(crate) async fn look_in(state: &AppState, channel_id: Id, minutes: i64) -> R
     let answer = if quiet || done.resumes { String::new() } else { done.answer };
     let notice = match (done.resumes, done.notice) {
         (true, _) if done.changes.is_empty() => None,
-        (true, _) => Some(format!("A restart of Polybius cut {}'s look short.", agent.display_name)),
+        (true, _) => Some(words("A restart of Polybius cut {agent}'s look short.").with("agent", &agent.display_name)),
         (false, notice) => notice,
     };
     let ending = Ending::of(answer, done.sent_here, notice, &done.changes);
@@ -1108,6 +1110,7 @@ mod tests {
             anchor: None,
             permission: None,
             by_polybius: false,
+            notice: None,
         };
         // The placed one in the text, the others after it.
         assert_eq!(
@@ -1234,6 +1237,7 @@ mod tests {
             anchor: None,
             permission: None,
             by_polybius: false,
+            notice: None,
         };
         // Read up to message 5 at the time 2,000.
         assert!(edited(&message(5, Some(2_001)), 5, 2_000));

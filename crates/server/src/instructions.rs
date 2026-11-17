@@ -301,18 +301,21 @@ pub async fn offer(state: &AppState, channel: &Channel, thread_root: Option<Id>,
             return;
         }
     };
+    use polybius_protocol::words::words;
     let content = match String::from_utf8(taken) {
-        Ok(text) if text.len() > MAX_PROPOSAL => Err("it is larger than 64 KB"),
-        Ok(text) if text.trim().is_empty() => Err("it is empty"),
+        Ok(text) if text.len() > MAX_PROPOSAL => Err(words("it is larger than 64 KB")),
+        Ok(text) if text.trim().is_empty() => Err(words("it is empty")),
         Ok(text) => Ok(text),
-        Err(_) => Err("it is not text (UTF-8)"),
+        Err(_) => Err(words("it is not text (UTF-8)")),
     };
     let content = match content {
         Ok(content) => content,
         Err(why) => {
-            let body =
-                format!("{} proposed a new {INSTRUCTIONS}, but {why}, so it was not put to the heads.", agent.display_name);
-            crate::ended::notice(state, channel, agent, thread_root, &body).await;
+            let body = words("{agent} proposed a new {file}, but {why}, so it was not put to the heads.")
+                .with("agent", &agent.display_name)
+                .with("file", INSTRUCTIONS)
+                .with("why", why);
+            crate::ended::notice(state, channel, agent, thread_root, &body.into()).await;
             return;
         }
     };

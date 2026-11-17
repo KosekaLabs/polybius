@@ -23,7 +23,10 @@
 
 use std::{collections::HashSet, path::Path as FsPath};
 
-use polybius_protocol::{HeldCommit, HeldCommits, Id, User};
+use polybius_protocol::{
+    HeldCommit, HeldCommits, Id, User,
+    words::{Words, counted, words},
+};
 use serde::{Deserialize, Serialize};
 
 use super::{Copy, Landed, Landing, SOMEONE_EARLIER, land_checked, side_branch, unmerged};
@@ -296,6 +299,14 @@ impl Held {
         }
     }
 
+    /// Who asked, for each reader's language.
+    fn asked_said(&self) -> Words {
+        match self.asked.as_deref() {
+            Some(asked) => words("asked by {name}").with("name", asked),
+            None => words("on its own"),
+        }
+    }
+
     /// Who asked, in words.
     fn asked_in_words(&self) -> String {
         self.asked.as_deref().map_or_else(|| "on its own".to_owned(), |asked| format!("asked by {asked}"))
@@ -350,6 +361,19 @@ fn names_in_words(names: &[String]) -> String {
         [one] => one.clone(),
         [first @ .., last] if names.len() <= 4 => format!("{} and {last}", first.join(", ")),
         _ => format!("{} and {} more", names[..3].join(", "), names.len() - 3),
+    }
+}
+
+/// People, for each reader's language: `A`, `A and B`, `A, B and C`, `A, B, C and 2 more`.
+fn names_said(names: &[String]) -> Words {
+    let names: Vec<String> = names.iter().map(|n| unmention(n)).collect();
+    match names.as_slice() {
+        [] => words("someone else"),
+        [one] => Words::from(one.as_str()),
+        [first @ .., last] if names.len() <= 4 => {
+            words("{names} and {last}").with("names", first.join(", ")).with("last", last)
+        }
+        _ => counted(names.len() - 3, "{names} and {n} more", "{names} and {n} more").with("names", names[..3].join(", ")),
     }
 }
 
@@ -434,29 +458,49 @@ pub(super) async fn hold(
     // Said where the work was asked and in the channel, in Polybius's words, of the agent in the third person.
     let (a, main, branch) = (&me.display_name, &copy.main, &side.branch);
     let (n, total) = (held.commits.len(), held.commits.len() + held.others);
-    let whom = names_in_words(&held.attributed_to);
-    let what = |at: String| match (held.others, n) {
-        (0, 1) => format!("1 commit {at} is attributed to {whom}"),
-        (0, _) => format!("{n} commits {at} are attributed to {whom}"),
-        _ => format!("{} {at} include {n} attributed to {whom}", count(total)),
+    let whom = names_said(&held.attributed_to);
+    let what = |at: Words| {
+        let what = match held.others {
+            0 => counted(
+                n,
+                "{agent}'s {n} commit {at} is attributed to {whom}",
+                "{agent}'s {n} commits {at} are attributed to {whom}",
+            ),
+            _ => words("{agent}'s {total} {at} include {count} attributed to {whom}")
+                .with("total", counted(total, "{n} commit", "{n} commits"))
+                .with("count", n),
+        };
+        what.with("agent", a).with("at", at).with("whom", whom.clone())
     };
-    let (they_are, them) = if total == 1 { ("it is", "it") } else { ("they are", "them") };
     let then = if refused {
-        format!(", which a head denied, so {they_are} on the branch {branch}")
+        counted(
+            total,
+            ", which a head denied, so it is on the branch {branch}",
+            ", which a head denied, so they are on the branch {branch}",
+        )
     } else if again {
-        format!(", which wait for a head's decision already, so {they_are} on the branch {branch} too")
+        counted(
+            total,
+            ", which wait for a head's decision already, so it is on the branch {branch} too",
+            ", which wait for a head's decision already, so they are on the branch {branch} too",
+        )
     } else {
-        format!(", so {they_are} on the branch {branch} until a head approves or denies {them}")
+        counted(
+            total,
+            ", so it is on the branch {branch} until a head approves or denies it",
+            ", so they are on the branch {branch} until a head approves or denies them",
+        )
     };
-    let here = what(format!("in #{}", copy.channel.name));
-    let there = what(format!("({})", held.asked_in_words()));
-    let landed = Landed {
-        said: format!("**Not on {main}:** {a}'s {here}{then}: it is not on {main}."),
-        onto_main: false,
-        notice: Some(format!("**Not on {main}:** {a}'s {there}{then}: it is not on {main}.")),
-        held: true,
-        tip: tip.to_owned(),
+    let then = then.with("branch", branch);
+    let here = what(words("in #{channel}").with("channel", &copy.channel.name));
+    let there = what(words("({asked})").with("asked", held.asked_said()));
+    let not_on = |what: Words| {
+        words("**Not on {main}:** {what}{then}: it is not on {main}.")
+            .with("main", main)
+            .with("what", what)
+            .with("then", then.clone())
     };
+    let landed = Landed { said: not_on(here), onto_main: false, notice: Some(not_on(there)), held: true, tip: tip.to_owned() };
     if again {
         return Ok(landed);
     }
@@ -490,7 +534,7 @@ pub(crate) enum Approved {
     /// Their branch changed or is gone since (or their channel): nothing came in.
     Outdated,
     /// They came in: where they went, in words.
-    Landed(String),
+    Landed(Words),
 }
 
 /// A head approved held commits: they come in as they would have, from where their branch is (which must not have
@@ -549,7 +593,7 @@ pub(crate) async fn approve(state: &AppState, held: &Held) -> Result<Approved, S
         own: None,
     };
     let landed = if state.git.contains(&repo, &held.tip, &now).await == Some(true) {
-        let already = format!("{}'s commits were on {main} already.", agent.display_name);
+        let already = words("{agent}'s commits were on {main} already.").with("agent", &agent.display_name).with("main", &main);
         Ok(Landed { said: already, onto_main: true, notice: None, held: false, tip: held.tip.clone() })
     } else {
         land_checked(state, &repo, &copy, &agent, &held.asked_by, &identity, &now, &held.tip, held.landing()).await
@@ -569,7 +613,7 @@ pub(crate) async fn approve(state: &AppState, held: &Held) -> Result<Approved, S
     let channel = crate::chat::add_member(state, channel.clone(), agent.id).await.unwrap_or(channel);
     crate::announce::said_in_channel(state, &agent, channel.id, &channel.name, &repo, &before).await;
     if let Some(notice) = &landed.notice {
-        crate::ended::notice(state, &channel, &agent, None, notice).await;
+        crate::ended::notice(state, &channel, &agent, None, &notice.clone().into()).await;
     }
     if landed.onto_main {
         unmerged::sweep(state, Some(channel.id)).await;

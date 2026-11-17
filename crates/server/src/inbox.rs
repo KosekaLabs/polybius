@@ -280,6 +280,7 @@ mod tests {
             anchor: None,
             permission: None,
             by_polybius: false,
+            notice: None,
         };
         let messages = vec![
             message(1, vec![attachment(10, "old.pdf", AttachmentKind::File, "application/octet-stream", MAX_TOTAL)]),
@@ -325,6 +326,7 @@ mod tests {
             anchor: None,
             permission: None,
             by_polybius: false,
+            notice: None,
         };
         let layout = Layout::legacy(&data);
         let mut inbox = Inbox::of_place(&layout, (4, Some(9)), FsPath::new("/home/claude/inbox"));

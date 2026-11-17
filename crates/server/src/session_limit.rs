@@ -65,6 +65,16 @@ pub fn in_words(limit: Option<Duration>) -> String {
     }
 }
 
+/// A duration in words, for each reader's language: `3 hours`, `1 hour`, `90 minutes`.
+pub fn duration_words(duration: Duration) -> polybius_protocol::words::Words {
+    use polybius_protocol::words::counted;
+    let minutes = duration.as_secs().div_ceil(60);
+    match (minutes / 60, minutes % 60) {
+        (hours, 0) if hours > 0 => counted(hours, "{n} hour", "{n} hours"),
+        _ => counted(minutes, "{n} minute", "{n} minutes"),
+    }
+}
+
 /// The agent `id`, for a head: refused to anyone else, not found if it is not an agent.
 async fn agent_for(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
     crate::access::require_role(me, polybius_protocol::access::Act::ManageAgent)?;

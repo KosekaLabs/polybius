@@ -10,8 +10,9 @@ use polybius_protocol::{
     AddMember, Attachment, AttachmentKind, Channel, ChannelKind, EditChannel, EditMessage, Event, Id, LineAnchor, Message,
     NewChannel, NewDirect, NewMessage, Push, Role, Thread, User, Workspace,
     access::{self, Act, Standing},
+    words::Notice,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     AppState,
@@ -32,12 +33,42 @@ const MESSAGE_COLUMNS: &str = "m.id, m.channel_id, m.author_id, m.thread_root, m
      (SELECT COUNT(*) FROM messages r WHERE r.thread_root = m.id), m.push,
      (SELECT COUNT(*) FROM message_edits e WHERE e.message_id = m.id AND e.n > 0)";
 
-/// What the `push` column of a notice of Polybius's own holds (see `post_notice`), instead of a push.
+/// What the `push` column of a notice of Polybius's own holds (see `post_notice`) when it keeps no words, instead of a
+/// push.
 pub(crate) const BY_POLYBIUS: &str = r#"{"by":"polybius"}"#;
 
+/// What the `push` column holds when it is not a push: a notice of Polybius's own (`by` "polybius"), what a notice
+/// says, kept so that each reader sees it in their language (`notice`), or both. An update's notice, said as whoever
+/// updated, has only its words.
+#[derive(Default, Serialize, Deserialize)]
+struct Record {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notice: Option<Notice>,
+}
+
+/// The `push` column of a notice: Polybius's own (`by_polybius`), and what it says.
+pub(crate) fn notice_record(by_polybius: bool, notice: &Notice) -> String {
+    let record = Record { by: by_polybius.then(|| "polybius".to_owned()), notice: Some(notice.clone()) };
+    serde_json::to_string(&record).unwrap_or_else(|_| BY_POLYBIUS.to_owned())
+}
+
+/// What a `push` column holds: the push, whether it is a notice of Polybius's own, and what a notice says. Words that
+/// cannot be read (written by a later version, say) are left out: the body says them in English.
+fn read_record(record: Option<&str>) -> (Option<Push>, bool, Option<Notice>) {
+    let Some(json) = record else { return (None, false, None) };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else { return (None, false, None) };
+    if value.get("repository").is_some() {
+        return (serde_json::from_value(value).ok(), false, None);
+    }
+    let by_polybius = value.get("by").and_then(|b| b.as_str()) == Some("polybius");
+    let notice = value.get("notice").and_then(|n| serde_json::from_value(n.clone()).ok());
+    (None, by_polybius, notice)
+}
+
 fn message_from(row: &turso::Row) -> turso::Result<Message> {
-    let record = row.get::<Option<String>>(8)?;
-    let by_polybius = record.as_deref() == Some(BY_POLYBIUS);
+    let (push, by_polybius, notice) = read_record(row.get::<Option<String>>(8)?.as_deref());
     Ok(Message {
         id: row.get(0)?,
         channel_id: row.get(1)?,
@@ -49,11 +80,12 @@ fn message_from(row: &turso::Row) -> turso::Result<Message> {
         edits: row.get(9)?,
         reply_count: row.get(7)?,
         attachments: Vec::new(),
-        push: record.filter(|_| !by_polybius).and_then(|json| serde_json::from_str(&json).ok()),
+        push,
         pull: None,
         anchor: None,
         permission: None,
         by_polybius,
+        notice,
     })
 }
 
@@ -964,16 +996,18 @@ pub async fn post_anchored(
 
 /// Says something of Polybius's own in a conversation, about the agent `about` (its work stopped, failed or was cut
 /// short, where its changes went): a notice, shown as Polybius's and read by the agents as Polybius's, never as the
-/// agent's words. It goes into the thread `thread_root` if given (outside threads if that thread is gone). Its
-/// members are notified as of any message, as from Polybius; nobody's read mark moves, and no agent answers it.
+/// agent's words. Its words are kept, for each reader to see it in their language, with its English as its body. It
+/// goes into the thread `thread_root` if given (outside threads if that thread is gone). Its members are notified as
+/// of any message, as from Polybius; nobody's read mark moves, and no agent answers it.
 pub async fn post_notice(
     state: &AppState,
     channel_id: Id,
     about: &User,
     thread_root: Option<Id>,
-    body: &str,
+    notice: &Notice,
 ) -> ApiResult<Message> {
-    let body: String = body.trim().chars().take(MAX_BODY).collect();
+    let body: String = notice.english().trim().chars().take(MAX_BODY).collect();
+    let record = notice_record(true, notice);
     let (channel, message_id, thread_root) = {
         // From here to the insert, nothing else changes: the thread checked below cannot be deleted meanwhile.
         let _gate = state.writes.lock().await;
@@ -988,7 +1022,7 @@ pub async fn post_notice(
         let conn = state.db.conn().await;
         conn.execute(
             "INSERT INTO messages (channel_id, author_id, thread_root, body, created_at, push) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            (channel.id, about.id, thread_root, body.as_str(), now(), BY_POLYBIUS),
+            (channel.id, about.id, thread_root, body.as_str(), now(), record.as_str()),
         )
         .await?;
         (channel, conn.last_insert_rowid(), thread_root)
@@ -1024,6 +1058,32 @@ pub async fn insert_record(db: &Db, channel_id: Id, author_id: Id, body: &str, p
     )
     .await?;
     Ok(conn.last_insert_rowid())
+}
+
+/// Writes a notice in a conversation as `author_id` (how an update goes, as whoever updated), not yet told to anyone
+/// (`announce` tells it): a record among the messages, as a push is, its words kept for each reader's language and its
+/// English as its body.
+pub async fn insert_notice(db: &Db, channel_id: Id, author_id: Id, notice: &Notice) -> ApiResult<Id> {
+    let body: String = notice.english().chars().take(MAX_BODY).collect();
+    let record = notice_record(false, notice);
+    let conn = db.conn().await;
+    conn.execute(
+        "INSERT INTO messages (channel_id, author_id, thread_root, body, created_at, push) VALUES (?1, ?2, NULL, ?3, ?4, ?5)",
+        (channel_id, author_id, body.as_str(), now(), record.as_str()),
+    )
+    .await?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Changes what a notice written by `insert_notice` says, in place (`retell` tells it).
+pub async fn change_notice(db: &Db, message_id: Id, notice: &Notice) -> ApiResult<()> {
+    let body: String = notice.english().chars().take(MAX_BODY).collect();
+    let record = notice_record(false, notice);
+    db.conn()
+        .await
+        .execute("UPDATE messages SET body = ?1, push = ?2 WHERE id = ?3", (body.as_str(), record.as_str(), message_id))
+        .await?;
+    Ok(())
 }
 
 /// Tells the conversation's members about a message just written.
@@ -1097,7 +1157,7 @@ pub async fn edit_message(
         if message.push.is_some() {
             return Err(ApiError::BadRequest("A push cannot be edited.".into()));
         }
-        if message.by_polybius {
+        if message.by_polybius || message.notice.is_some() {
             return Err(ApiError::BadRequest("A notice of Polybius's cannot be edited.".into()));
         }
         if message.pull.is_some() {

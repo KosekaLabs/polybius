@@ -1193,8 +1193,10 @@ async fn decide_proposal(state: &AppState, id: Id, me: &User, allow: bool) -> Ap
             (crate::chat::channel_by_id(&state.db, channel_id).await?, crate::auth::user_by_id(&state.db, agent_id).await?)
     {
         // (Polybius's word, as a notice of its own, not the agent's.)
-        let body = format!("{} updated, approved by {}.", crate::work::INSTRUCTIONS, me.display_name);
-        crate::ended::notice(state, &channel, &agent, thread_root, &body).await;
+        let body = polybius_protocol::words::words("{file} updated, approved by {name}.")
+            .with("file", crate::work::INSTRUCTIONS)
+            .with("name", &me.display_name);
+        crate::ended::notice(state, &channel, &agent, thread_root, &body.into()).await;
     }
     if outcome == "allowed" {
         // Each session under way is told: its container shows the new text already (written in place).
@@ -1231,7 +1233,7 @@ async fn decide_held_commits(state: &AppState, id: Id, me: &User, allow: bool) -
         match authorship::approve(state, &held).await {
             Ok(Approved::Landed(went)) => {
                 let said = format!("Approved by {}. {went}", me.display_name);
-                held.outcome = Some(went);
+                held.outcome = Some(went.english());
                 ("allowed", said)
             }
             Ok(Approved::Outdated) => ("outdated", format!("Outdated: the branch {branch} changed since, so nothing came in.")),

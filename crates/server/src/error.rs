@@ -48,7 +48,15 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.status(), Json(Problem { error: self.to_string() })).into_response()
+        let code = match self {
+            ApiError::Unauthorized => "unauthorized",
+            ApiError::Forbidden(_) => "forbidden",
+            ApiError::NotFound(_) => "not_found",
+            ApiError::BadRequest(_) => "bad_request",
+            ApiError::Conflict(_) => "conflict",
+            ApiError::Internal => "internal",
+        };
+        (self.status(), Json(Problem::new(code, self.to_string().into()))).into_response()
     }
 }
 

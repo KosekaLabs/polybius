@@ -9,7 +9,15 @@ Polybius's interface is written in English, in the code, and shown in the langua
 2. In a JavaScript island (`public/`), use the island's `tr("…")`, which reads the same translations (`window.polybiusStrings`); write the sentence in double quotes.
 3. Add the sentence and its translation to each file here. `cargo test -p polybius-web i18n` fails while a sentence has no translation, or while a translation drops a `{name}` or breaks the typography below; it warns about translations no code uses any more.
 
-Names (people, channels, files, the workspace), what people write, and what the server sends (its error messages, the notices it posts in conversations) are not translated by the client.
+Names (people, channels, files, the workspace) and what people write are not translated.
+
+## Polybius's own sentences, from the server
+
+What Polybius says itself in a conversation (a notice of how the agent's work ended, where its commits went, how an update goes) is kept with its words (`polybius_protocol::words`): its English sentence with its `{name}` places, and the values to put there (names, branches and commits as they are; a step or a reason as a sentence of its own, translated too). Each reader's client says it in their language through the same files: the English sentence is the key, as it is for `tr`. The message's text stays the English, for the agents and for clients that do not know the words; a notice from before the words were kept shows its text as it was.
+
+1. In the server, write each such sentence as a literal given to `words("…")`, its values with `.with("name", value)`, and a count with `counted(n, "{n} commit", "{n} commits")` (and `.with` for its other places). Whole sentences, as for `tr`: another language may order them otherwise.
+2. When English says one and several alike but another language does not ("a 3-hour limit"), the sentence for several names what it is said of before a `|`: `counted(n, "{n}-hour", "several|{n}-hour")`. English leaves it out.
+3. Add each sentence and its translation here, as for the client's own. The same test reads the server's and the protocol's sources (`words(` and `counted(`, outside tests and comments) and fails while one lacks a translation.
 
 ## Adding a language
 

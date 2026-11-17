@@ -174,6 +174,42 @@ pub fn decimal(value: f64, places: usize) -> String {
     }
 }
 
+/// How the language shown says Polybius's own sentences, those the server sends (see `polybius_protocol::words`): each
+/// found by its English, as `tr` finds the interface's.
+struct Shown;
+
+impl polybius_protocol::words::Language for Shown {
+    fn translate<'a>(&self, english: &'a str) -> &'a str {
+        TABLE.with(Cell::get).and_then(|t| t.get(english).copied()).unwrap_or(english)
+    }
+
+    fn singular(&self, n: i64) -> bool {
+        u64::try_from(n).is_ok_and(|n| current().singular(n))
+    }
+}
+
+/// A sentence of Polybius's the server sent with its values (a notice's, a problem's), in the language shown.
+pub fn said(words: &polybius_protocol::words::Words) -> String {
+    words.render(&Shown)
+}
+
+/// A notice of Polybius's (a message's), in the language shown.
+pub fn notice(notice: &polybius_protocol::words::Notice) -> String {
+    notice.render(&Shown)
+}
+
+/// A sentence the server sent as it is (an update's step, a problem, the name of a choice): in the language shown when
+/// it is one of Polybius's sentences word for word, else as it came.
+pub fn server(text: &str) -> String {
+    use polybius_protocol::words::Language;
+    Shown.translate(text).to_owned()
+}
+
+/// What a message says, as it shows: a notice in the language shown, else its text as written.
+pub fn body_of(message: &polybius_protocol::Message) -> String {
+    message.notice.as_ref().map_or_else(|| message.body.clone(), notice)
+}
+
 /// `words` with each `{name}` replaced by its value (an unknown name stays as written).
 fn fill(words: &str, values: &[(&str, &dyn Display)]) -> String {
     let mut filled = String::with_capacity(words.len() + 16);
@@ -409,8 +445,23 @@ mod tests {
     /// The sentences a source file asks to translate: the literal given to each `tr(` and `trf(`, and the two given to
     /// each `plural(` and `pluralf(` (after the count).
     fn keys_in(source: &str) -> Vec<String> {
+        keys_of(source, &[("tr(", 1), ("trf(", 1), ("plural(", 2), ("pluralf(", 2)])
+    }
+
+    /// The sentences the server and the protocol send for the client to say in the language shown (see
+    /// `polybius_protocol::words`): the literal given to each `words(` and the two given to each `counted(` (after the
+    /// count), outside tests and comments.
+    fn server_keys_in(source: &str) -> Vec<String> {
+        let code = source.split("#[cfg(test)]").next().unwrap_or_default();
+        let code: String = code.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+        keys_of(&code, &[("words(", 1), ("counted(", 2)])
+    }
+
+    /// The literals given to each of `calls` (a call, and how many literals it takes: one right after the
+    /// parenthesis, or two after a first argument).
+    fn keys_of(source: &str, calls: &[(&str, usize)]) -> Vec<String> {
         let mut keys = Vec::new();
-        for (call, literals) in [("tr(", 1), ("trf(", 1), ("plural(", 2), ("pluralf(", 2)] {
+        for &(call, literals) in calls {
             let mut from = 0;
             while let Some(found) = source[from..].find(call) {
                 let at = from + found;
@@ -441,6 +492,27 @@ mod tests {
             }
         }
         keys
+    }
+
+    /// The Rust sources of the server and the protocol, whose sentences the client says (see `server_keys_in`).
+    fn server_sources() -> Vec<(String, String)> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut found = Vec::new();
+        for dir in ["server/src", "protocol/src"] {
+            let mut stack = vec![root.join(dir)];
+            while let Some(dir) = stack.pop() {
+                let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+                for path in entries.flatten().map(|e| e.path()) {
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if path.extension().is_some_and(|e| e == "rs") {
+                        found.push((path.display().to_string(), std::fs::read_to_string(&path).unwrap_or_default()));
+                    }
+                }
+            }
+        }
+        assert!(found.len() > 10, "the server's sources are not beside the client's");
+        found
     }
 
     /// Every file of the client whose words are translated: the Rust sources and the JavaScript islands (not the
@@ -489,6 +561,13 @@ mod tests {
             }
             for key in keys_in(&source) {
                 let file = path.rsplit('/').next().unwrap_or_default().to_owned();
+                used.entry(key).or_insert(file);
+            }
+        }
+        // The server's sentences, which the client says too.
+        for (path, source) in server_sources() {
+            for key in server_keys_in(&source) {
+                let file = format!("server: {}", path.rsplit('/').next().unwrap_or_default());
                 used.entry(key).or_insert(file);
             }
         }
@@ -561,6 +640,40 @@ mod tests {
             keys_in(source),
             ["Save", "Line one and two \"quoted\"\u{a0}!", "From JavaScript", "Idle for {time}", "{n} file", "{n} files",]
         );
+    }
+
+    #[test]
+    fn the_servers_sentences_are_found_in_its_sources() {
+        let source = r#"
+            let a = words("{who} stopped {agent}.").with("who", who);
+            let b = counted(n, "{n} commit", "{n} commits");
+            // words("Not in a comment.")
+            let c = in_words(&files);
+            let d = polybius_protocol::words::words("Said {where}.");
+            #[cfg(test)]
+            let e = words("Only in a test.");
+        "#;
+        assert_eq!(server_keys_in(source), ["{who} stopped {agent}.", "Said {where}.", "{n} commit", "{n} commits"]);
+    }
+
+    #[test]
+    fn polybiuss_sentences_are_said_in_the_language_shown() {
+        use polybius_protocol::words::{Notice, counted, words};
+        let stopped = words("{who} stopped {agent} before it finished.").with("who", "Ada").with("agent", "Claude");
+        let commits = |n: i64| counted(n, "{n} conversation", "{n} conversations");
+        let both = Notice::from(stopped.clone()).paragraph(commits(0));
+        with_language(Language::English, || {
+            assert_eq!(said(&stopped), "Ada stopped Claude before it finished.");
+            assert_eq!(notice(&both), "Ada stopped Claude before it finished.\n\n0 conversations");
+            assert_eq!(server("Building the server"), "Building the server");
+        });
+        with_language(Language::French, || {
+            assert_eq!(said(&stopped), "Ada a arrêté Claude avant la fin.");
+            // French counts 0 as one.
+            assert_eq!(notice(&both), "Ada a arrêté Claude avant la fin.\n\n0 conversation");
+            assert_eq!(server("Building the server"), "Construction du serveur");
+            assert_eq!(server("Something no one translated."), "Something no one translated.");
+        });
     }
 
     #[test]

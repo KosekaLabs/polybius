@@ -238,6 +238,7 @@ where
         anchor: None,
         permission: None,
         by_polybius: false,
+        notice: None,
     };
     let place = (channel.id, thread_root);
     let job = Job::unseen(state, place, agent.id, person.id);
@@ -260,7 +261,10 @@ where
     let answer = if crate::agents::quiet(&done.answer) || done.resumes { String::new() } else { done.answer };
     let notice = match (done.changes.is_empty(), done.resumes) {
         (true, _) => None,
-        (false, true) => Some(format!("A restart of Polybius cut {}'s work short.", agent.display_name)),
+        (false, true) => Some(
+            polybius_protocol::words::words("A restart of Polybius cut {agent}'s work short.")
+                .with("agent", &agent.display_name),
+        ),
         (false, false) => done.notice,
     };
     let ending = Ending::of(answer, done.sent_here, notice, &done.changes);
