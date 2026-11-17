@@ -345,6 +345,12 @@ async fn git(state: &AppState, repo: &FsPath, args: &[&str], input: Option<Vec<u
     Ok(ran.text())
 }
 
+/// A text, in short (what the branches' `.internal` said when the twins were made).
+fn short_print(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// What the twins are made from, in short: what is left out, how addresses are rewritten, the texts replaced, whose
 /// each address is and which key signs for it.
 fn fingerprint(settings: &MirrorSettings, owners: &HashMap<String, Owner>, signers: &HashMap<String, PathBuf>) -> String {
@@ -417,12 +423,22 @@ async fn make(
     if chosen.is_empty() {
         return Err(format!("No branch of the repository is among those published ({}).", settings.branches.join(", ")));
     }
-    let exclude = Patterns::parse(&settings.exclude)?;
+    // What the published branches' `.internal` name now is left out of every commit, those made before it named them
+    // too (else an older version of a file it names would go out); each commit's own `.internal` adds to it.
+    let mut internal = String::new();
+    for (_, tip) in &chosen {
+        let at = format!("{tip}:{}", polybius_protocol::mirror::INTERNAL_FILE);
+        if let Ok(text) = git(state, &repo, &["cat-file", "blob", &at], None).await {
+            internal.push_str(&text);
+            internal.push('\n');
+        }
+    }
+    let exclude = Patterns::parse(&settings.exclude)?.with(&Patterns::from_file(&internal));
     let replacer = Replacer::new(&settings.replacements)?;
     let (owners, signers) = people(state).await;
     // What the twins are made from: published, they stand whatever changes (the new rules apply to what comes next);
     // until then, they are made again whenever it changed.
-    let made_from = fingerprint(settings, &owners, &signers);
+    let made_from = format!("{}\n{}", fingerprint(settings, &owners, &signers), short_print(&internal));
     let kept = std::fs::read_to_string(repo.join("polybius-made-from")).unwrap_or_default();
     let twins = if published_here(published, settings).is_some() || kept.trim() == made_from {
         export::remembered(&repo)
