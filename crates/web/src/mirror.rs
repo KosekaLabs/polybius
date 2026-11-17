@@ -1,0 +1,648 @@
+//! A channel's publication, in its settings: its code, without the team's notes, pushed to a public repository (see
+//! the server's `mirror`). The workspace's heads see it and set where it goes, which branches, what is left out, how
+//! addresses are rewritten and the words that must not go out; an admin turns it on, makes the deploy key (shown with
+//! Copy and the step on GitHub) and sets what the scan lets through. A dry run shows exactly what would go out (the
+//! commits, the files at the tip, the scan); the first publication to a repository is an admin's, confirmed with the
+//! number of commits it pushes.
+
+use polybius_protocol::{
+    ChannelKind, Id, RepositoryKind,
+    access::Act,
+    mirror::{AddressRewrite, EditMirror, Finding, FindingKind, GITHUB, Mirror, MirrorPlan, MirrorSettings, PublishMirror},
+};
+use sycamore::prelude::*;
+use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::spawn_local;
+
+use crate::{
+    api,
+    i18n::{plural, pluralf, tr, trf},
+    store::Store,
+    ui::icon,
+};
+
+/// A list, one entry a line.
+fn lines_of(list: &[String]) -> String {
+    list.join("\n")
+}
+
+/// The entries of a text, one a line, blanks dropped.
+fn list_of(text: &str) -> Vec<String> {
+    text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect()
+}
+
+/// The address rewrites, one a line: the pattern, then what it becomes.
+fn rewrites_text(rewrites: &[AddressRewrite]) -> String {
+    rewrites.iter().map(|r| format!("{} {}", r.from, r.to)).collect::<Vec<_>>().join("\n")
+}
+
+/// The address rewrites written one a line (a pattern alone becomes GitHub's address for the person).
+fn rewrites_of(text: &str) -> Vec<AddressRewrite> {
+    text.lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let from = words.next()?.to_owned();
+            let to = words.next().unwrap_or(GITHUB).to_owned();
+            Some(AddressRewrite { from, to })
+        })
+        .collect()
+}
+
+/// A commit's short id.
+fn short(id: &str) -> &str {
+    &id[..id.len().min(7)]
+}
+
+/// What the form holds, as the settings it would save.
+#[derive(Clone, Copy)]
+struct Form {
+    remote: Signal<String>,
+    branches: Signal<String>,
+    exclude: Signal<String>,
+    rewrites: Signal<String>,
+    fallback: Signal<String>,
+    words: Signal<String>,
+    allow: Signal<String>,
+    host_key: Signal<String>,
+}
+
+impl Form {
+    fn new() -> Self {
+        Form {
+            remote: create_signal(String::new()),
+            branches: create_signal(String::new()),
+            exclude: create_signal(String::new()),
+            rewrites: create_signal(String::new()),
+            fallback: create_signal(String::new()),
+            words: create_signal(String::new()),
+            allow: create_signal(String::new()),
+            host_key: create_signal(String::new()),
+        }
+    }
+
+    /// Puts the settings in the form.
+    fn fill(self, settings: &MirrorSettings) {
+        self.remote.set(settings.remote.clone());
+        self.branches.set(lines_of(&settings.branches));
+        self.exclude.set(lines_of(&settings.exclude));
+        self.rewrites.set(rewrites_text(&settings.rewrites));
+        self.fallback.set(settings.fallback.clone());
+        self.words.set(lines_of(&settings.words));
+        self.allow.set(lines_of(&settings.allow));
+        self.host_key.set(settings.host_key.clone());
+    }
+
+    /// What changed from `saved`, as an edit (the admin's fields only if `admin`).
+    fn changes(self, saved: &MirrorSettings, admin: bool) -> EditMirror {
+        let differs = |now: String, was: String| (now.trim() != was.trim()).then_some(now);
+        let remote = differs(self.remote.get_clone(), saved.remote.clone());
+        let branches = differs(self.branches.get_clone(), lines_of(&saved.branches)).map(|t| list_of(&t));
+        let exclude = differs(self.exclude.get_clone(), lines_of(&saved.exclude)).map(|t| list_of(&t));
+        let rewrites = differs(self.rewrites.get_clone(), rewrites_text(&saved.rewrites)).map(|t| rewrites_of(&t));
+        let fallback = differs(self.fallback.get_clone(), saved.fallback.clone());
+        let words = differs(self.words.get_clone(), lines_of(&saved.words)).map(|t| list_of(&t));
+        let (allow, host_key) = if admin {
+            (
+                differs(self.allow.get_clone(), lines_of(&saved.allow)).map(|t| list_of(&t)),
+                differs(self.host_key.get_clone(), saved.host_key.clone()),
+            )
+        } else {
+            (None, None)
+        };
+        EditMirror { remote, branches, exclude, rewrites, fallback, words, allow, host_key, on: None }
+    }
+}
+
+/// Whether an edit changes anything.
+fn changes_anything(edit: &EditMirror) -> bool {
+    *edit != EditMirror::default()
+}
+
+/// A labelled field of the form.
+fn field(label: &'static str, hint: &'static str, value: Signal<String>, rows: Option<&'static str>, locked: bool) -> View {
+    let control = match rows {
+        Some(rows) => view! {
+            textarea(class="field font-mono text-xs", rows=rows, "spellcheck"="false", autocapitalize="off", readonly=locked, bind:value=value)
+        },
+        None => view! {
+            input(class="field font-mono text-xs", "spellcheck"="false", autocapitalize="off", autocomplete="off", readonly=locked, bind:value=value)
+        },
+    };
+    view! {
+        label(class="block") {
+            span(class="label") { (label) }
+            (control)
+            p(class="hint") { (hint) }
+        }
+    }
+}
+
+/// A finding, in words.
+fn finding_row(finding: Finding) -> View {
+    let kind = match finding.kind {
+        FindingKind::Excluded => tr("Left out"),
+        FindingKind::Address => tr("Address"),
+        FindingKind::Secret => tr("Secret"),
+        FindingKind::Word => tr("Word"),
+    };
+    let place = match (&finding.path, finding.line, &finding.commit) {
+        (Some(path), Some(line), _) => trf("{path}, line {line}", &[("path", path), ("line", &line)]),
+        (Some(path), None, _) => path.clone(),
+        (None, _, Some(commit)) => trf("Commit {id}", &[("id", &short(commit))]),
+        _ => String::new(),
+    };
+    let what = finding.what;
+    view! {
+        li(class="py-1/3 text-xs") {
+            span(class="font-medium text-record") { (kind) } " " span(class="font-mono") { (place) }
+            span(class="block text-muted") { (what) }
+        }
+    }
+}
+
+/// A dry run's result: what would go out, the files at the tip, and the scan.
+fn plan_view(plan: MirrorPlan) -> View {
+    let summary = if plan.branches.is_empty() {
+        tr("Nothing new would go out.").to_owned()
+    } else {
+        pluralf(
+            plan.commits,
+            "{n} commit would go out to {remote}.",
+            "{n} commits would go out to {remote}.",
+            &[("remote", &plan.remote)],
+        )
+    };
+    let first = if plan.first && !plan.branches.is_empty() {
+        view! { p(class="hint mt-0") { (tr("The first publication there: an admin confirms it.")) } }
+    } else {
+        view! {}
+    };
+    let branches: Vec<View> = plan
+        .branches
+        .into_iter()
+        .map(|branch| {
+            let head = match &branch.from {
+                None => pluralf(
+                    branch.total,
+                    "{branch}: {n} commit, new there.",
+                    "{branch}: {n} commits, new there.",
+                    &[("branch", &branch.name)],
+                ),
+                Some(_) => pluralf(
+                    branch.total,
+                    "{branch}: {n} commit since the last publication.",
+                    "{branch}: {n} commits since the last publication.",
+                    &[("branch", &branch.name)],
+                ),
+            };
+            let more = branch.total.saturating_sub(branch.commits.len() as u64);
+            let rows: Vec<View> = branch
+                .commits
+                .into_iter()
+                .map(|commit| {
+                    let id = short(&commit.id).to_owned();
+                    let signed = if commit.signed {
+                        view! { span(class="text-faint") { " · " (tr("Signed")) } }
+                    } else {
+                        view! {}
+                    };
+                    view! {
+                        li(class="truncate text-xs") {
+                            span(class="font-mono text-faint") { (id) } " " (commit.summary) " "
+                            span(class="text-faint") { "(" (commit.author) ")" } (signed)
+                        }
+                    }
+                })
+                .collect();
+            let more = if more > 0 {
+                view! { li(class="text-xs text-faint") { (plural(more, "… and {n} more.", "… and {n} more.")) } }
+            } else {
+                view! {}
+            };
+            view! {
+                div {
+                    p(class="text-sm") { (head) }
+                    ul(class="max-h-40 space-y-1/5 overflow-y-auto pl-1") { (rows) (more) }
+                }
+            }
+        })
+        .collect();
+    let files = match plan.files_of {
+        Some(branch) => {
+            let title = trf("Files at the tip of {branch} · {count}", &[("branch", &branch), ("count", &plan.files_total)]);
+            let rows: Vec<View> =
+                plan.files.into_iter().map(|f| view! { li(class="truncate font-mono text-xs") { (f) } }).collect();
+            view! {
+                div {
+                    span(class="label") { (title) }
+                    ul(class="max-h-40 overflow-y-auto rounded bg-[var(--hover)] p-1/2") { (rows) }
+                }
+            }
+        }
+        None => view! {},
+    };
+    let scan = if plan.findings_total == 0 {
+        view! {
+            p(class="flex items-center gap-1/2 text-sm") {
+                (icon("shield-check", "h-4 w-4")) (tr("The scan found nothing that must not go out."))
+            }
+        }
+    } else {
+        let said = plural(
+            plan.findings_total,
+            "The scan found {n} thing that must not go out: nothing is published until none is left.",
+            "The scan found {n} things that must not go out: nothing is published until none is left.",
+        );
+        let rows: Vec<View> = plan.findings.into_iter().map(finding_row).collect();
+        view! {
+            div {
+                p(class="flex items-center gap-1/2 text-sm text-record") { (icon("shield-warning", "h-4 w-4")) (said) }
+                ul(class="max-h-48 divide-y divide-border overflow-y-auto") { (rows) }
+            }
+        }
+    };
+    view! {
+        div(class="space-y-1 rounded border border-border p-1") {
+            p(class="text-sm font-medium") { (summary) }
+            (first)
+            (branches)
+            (files)
+            (scan)
+        }
+    }
+}
+
+/// The deploy key's part (an admin): its public half with Copy and the step on GitHub, or the button that makes it.
+fn key_view(store: Store, channel: Id, key: Option<String>, info: Signal<Option<Mirror>>) -> View {
+    let busy = create_signal(false);
+    let make = move |_| {
+        if info.with_untracked(|i| i.as_ref().is_some_and(|i| i.public_key.is_some())) {
+            let sure = web_sys::window()
+                .and_then(|w| {
+                    w.confirm_with_message(tr("The repository needs the new key, and the old one stops working.")).ok()
+                })
+                .unwrap_or(false);
+            if !sure {
+                return;
+            }
+        }
+        busy.set(true);
+        spawn_local(async move {
+            let made = api::post::<Mirror>(&format!("/api/channels/{channel}/mirror/key"), &()).await;
+            if !busy.is_alive() {
+                return;
+            }
+            busy.set(false);
+            match made {
+                Ok(mirror) => info.set(Some(mirror)),
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    let shown = match key {
+        Some(key) => {
+            let copied = key.clone();
+            view! {
+                input(
+                    class="field font-mono text-xs",
+                    readonly=true,
+                    aria-label=tr("Deploy key"),
+                    value=key,
+                    on:focus=|e: web_sys::FocusEvent| {
+                        if let Some(input) = e.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()) {
+                            input.select();
+                        }
+                    },
+                )
+                p(class="hint") {
+                    (tr("Add it to the repository with write access: on GitHub, Settings, Deploy keys, Add deploy key, Allow write access."))
+                }
+                div(class="flex flex-wrap gap-1") {
+                    button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| crate::code::copy(store, copied.clone(), tr("The deploy key is copied."))) {
+                        (icon("copy", "h-4 w-4")) (tr("Copy"))
+                    }
+                    button(r#type="button", class="btn btn-small btn-glass", disabled=move || busy.get(), on:click=make) {
+                        (icon("refresh", "h-4 w-4")) (if busy.get() { tr("Making it…") } else { tr("Make a new key") })
+                    }
+                }
+            }
+        }
+        None => view! {
+            button(r#type="button", class="btn btn-small btn-glass w-fit", disabled=move || busy.get(), on:click=make) {
+                (icon("key", "h-4 w-4")) (if busy.get() { tr("Making it…") } else { tr("Make the deploy key") })
+            }
+        },
+    };
+    view! {
+        div(class="space-y-1/2") {
+            span(class="label") { (tr("Deploy key")) }
+            (shown)
+        }
+    }
+}
+
+/// The publication's panel, once its settings came.
+fn panel(store: Store, channel: Id, info: Signal<Option<Mirror>>) -> View {
+    let form = Form::new();
+    let saved = create_selector(move || info.with(|i| i.as_ref().map(|i| i.settings.clone())));
+    // The form follows what the server keeps, each time it changes.
+    create_effect(move || {
+        if let Some(settings) = saved.get_clone() {
+            untrack(|| form.fill(&settings));
+        }
+    });
+    let (may_set, may_allow) = info.with_untracked(|i| i.as_ref().map_or((false, false), |i| (i.may_set, i.may_allow)));
+    let plan = create_signal(None::<MirrorPlan>);
+    let running = create_signal(false);
+    let changed = create_memo(move || {
+        let Some(saved) = saved.get_clone() else { return false };
+        changes_anything(&form.changes(&saved, may_allow))
+    });
+    let send = move |edit: EditMirror| {
+        spawn_local(async move {
+            match api::patch::<Mirror>(&format!("/api/channels/{channel}/mirror"), &edit).await {
+                Ok(mirror) if info.is_alive() => {
+                    info.set(Some(mirror));
+                    plan.set(None);
+                }
+                Ok(_) => {}
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    let save = move |_| {
+        if let Some(saved) = saved.get_clone_untracked() {
+            send(form.changes(&saved, may_allow));
+        }
+    };
+    let undo = move |_| {
+        if let Some(saved) = saved.get_clone_untracked() {
+            form.fill(&saved);
+        }
+    };
+    let on = create_selector(move || saved.with(|s| s.as_ref().is_some_and(|s| s.on)));
+    let set_on = move |value: bool| {
+        if on.get_untracked() != value {
+            send(EditMirror { on: Some(value), ..EditMirror::default() });
+        }
+    };
+    let dry_run = move |_| {
+        running.set(true);
+        spawn_local(async move {
+            let found = api::post::<MirrorPlan>(&format!("/api/channels/{channel}/mirror/dry-run"), &()).await;
+            if !running.is_alive() {
+                return;
+            }
+            running.set(false);
+            match found {
+                Ok(found) => plan.set(Some(found)),
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    let publish = move |commits: Option<u64>| {
+        if let Some(n) = commits {
+            let remote = saved.with_untracked(|s| s.as_ref().map(|s| s.remote.clone()).unwrap_or_default());
+            let question = pluralf(
+                n,
+                "This pushes {n} commit to {remote}, for everyone to see. Publish it?",
+                "This pushes {n} commits to {remote}, for everyone to see. Publish them?",
+                &[("remote", &remote)],
+            );
+            if !web_sys::window().and_then(|w| w.confirm_with_message(&question).ok()).unwrap_or(false) {
+                return;
+            }
+        }
+        running.set(true);
+        spawn_local(async move {
+            let done =
+                api::post::<Mirror>(&format!("/api/channels/{channel}/mirror/publish"), &PublishMirror { commits }).await;
+            if !running.is_alive() {
+                return;
+            }
+            running.set(false);
+            plan.set(None);
+            match done {
+                Ok(mirror) => info.set(Some(mirror)),
+                Err(e) => {
+                    store.fail(e);
+                    // (What it said is kept as the last try.)
+                    if let Ok(mirror) = api::get::<Mirror>(&format!("/api/channels/{channel}/mirror")).await
+                        && info.is_alive()
+                    {
+                        info.set(Some(mirror));
+                    }
+                }
+            }
+        });
+    };
+
+    let status = move || {
+        let Some(mirror) = info.get_clone() else { return view! {} };
+        let state = if mirror.settings.on {
+            tr("On: each change to a branch it publishes goes out by itself, once a scan finds nothing that must not go out.")
+        } else {
+            tr("Off: nothing leaves the server until an admin turns it on.")
+        };
+        let published = match mirror.published.filter(|p| p.remote == mirror.settings.remote && !p.remote.is_empty()) {
+            Some(p) => trf("Published {when} to {remote}.", &[("when", &crate::updates::moment(p.at)), ("remote", &p.remote)]),
+            None => tr("Never published to this repository.").to_owned(),
+        };
+        let last = match mirror.last.filter(|l| !l.ok) {
+            Some(last) => view! { p(class="text-xs text-record") { (trf("Last try: {said}", &[("said", &last.said)])) } },
+            None => view! {},
+        };
+        view! {
+            p(class="text-sm text-muted") { (state) " " (published) }
+            (last)
+        }
+    };
+    let locked = !may_set;
+    let fields = view! {
+        (field(tr("Repository"), tr("Its SSH address, such as git@github.com:Org/repo.git."), form.remote, None, locked))
+        (field(
+            tr("Branches"),
+            tr("One a line, by name or pattern: dev and the version branches by default. No other branch goes out, and no tag."),
+            form.branches,
+            Some("2"),
+            locked,
+        ))
+        (field(
+            tr("Left out"),
+            tr("One pattern a line, as in a .gitignore: the team's notes by default. A branch's .internal file names more."),
+            form.exclude,
+            Some("5"),
+            locked,
+        ))
+        (field(
+            tr("Addresses"),
+            tr("One a line: a pattern, then github (GitHub's address for the person, if they linked their account) or an address."),
+            form.rewrites,
+            Some("2"),
+            locked,
+        ))
+        (field(tr("Otherwise"), tr("For someone with no GitHub account linked: {user} is their username."), form.fallback, None, locked))
+        (field(
+            tr("Words that must not go out"),
+            tr("One a line: the scan refuses any file, path or message that holds one."),
+            form.words,
+            Some("2"),
+            locked,
+        ))
+    };
+    let admin_fields = if may_allow {
+        view! {
+            (field(
+                tr("Not searched for secrets"),
+                tr("Files made to look like keys or tokens (test data), one pattern a line. Only an admin sets them."),
+                form.allow,
+                Some("2"),
+                false,
+            ))
+            (field(tr("Host key"), tr("For a server other than GitHub: its line of known_hosts."), form.host_key, Some("1"), false))
+        }
+    } else {
+        view! {}
+    };
+    let switch = if may_allow {
+        view! {
+            div(class="setting-row") {
+                span {
+                    span(class="block") { (tr("Publishing")) }
+                    span(class="block text-xs text-faint") { (tr("Off until an admin turns it on.")) }
+                }
+                (crate::ui::switch(move || on.get(), set_on, tr("Publishing")))
+            }
+        }
+    } else {
+        view! {}
+    };
+    let key = move || {
+        if !may_allow {
+            return view! {};
+        }
+        let key = info.with(|i| i.as_ref().and_then(|i| i.public_key.clone()));
+        untrack(|| key_view(store, channel, key, info))
+    };
+    let actions = move || {
+        let first =
+            info.with(|i| i.as_ref().is_none_or(|i| i.published.as_ref().is_none_or(|p| p.remote != i.settings.remote)));
+        let ready = plan.with(|p| p.as_ref().map(|p| (p.commits, p.findings_total == 0 && !p.branches.is_empty())));
+        let publish_button = match (on.get(), first, ready) {
+            // The first: an admin, after a dry run that found nothing.
+            (true, true, Some((n, true))) if may_allow => view! {
+                button(r#type="button", class="btn btn-small btn-primary", disabled=move || running.get(), on:click=move |_| publish(Some(n))) {
+                    (icon("cloud-upload", "h-4 w-4")) (plural(n, "Publish {n} commit", "Publish {n} commits"))
+                }
+            },
+            (true, false, _) => view! {
+                button(r#type="button", class="btn btn-small btn-glass", disabled=move || running.get(), on:click=move |_| publish(None)) {
+                    (icon("cloud-upload", "h-4 w-4")) (tr("Publish now"))
+                }
+            },
+            _ => view! {},
+        };
+        view! {
+            div(class="flex flex-wrap gap-1") {
+                button(r#type="button", class="btn btn-small btn-glass", disabled=move || running.get() || changed.get(), on:click=dry_run) {
+                    (icon("eye", "h-4 w-4")) (if running.get() { tr("Checking…") } else { tr("Dry run") })
+                }
+                (publish_button)
+            }
+        }
+    };
+    view! {
+        div(class="space-y-2 rounded bg-[var(--hover)] p-1") {
+            (status)
+            (if locked { view! { p(class="hint mt-0") { (tr("Only the workspace's heads change these.")) } } } else { view! {} })
+            (switch)
+            (key)
+            (fields)
+            (admin_fields)
+            (if changed.get() {
+                view! {
+                    div(class="flex justify-end gap-1") {
+                        button(r#type="button", class="btn", on:click=undo) { (tr("Undo")) }
+                        button(r#type="button", class="btn btn-primary", on:click=save) { (tr("Save")) }
+                    }
+                }
+            } else {
+                view! {}
+            })
+            (actions)
+            (move || match plan.get_clone() {
+                Some(found) => plan_view(found),
+                None => view! {},
+            })
+        }
+    }
+}
+
+/// The row in a channel's settings (the heads and the admins, for a channel whose repository is hosted here), opening
+/// its publication.
+pub fn settings_row(store: Store, channel: Id) -> View {
+    let hosted = untrack(|| {
+        store.channel(channel).is_some_and(|c| {
+            c.kind == ChannelKind::Channel && c.repository.as_ref().is_some_and(|r| r.kind == RepositoryKind::Hosted)
+        })
+    });
+    let may = untrack(|| store.may(Act::SetMirror) || store.may(Act::AllowMirror));
+    if !hosted || !may {
+        return view! {};
+    }
+    let open = create_signal(false);
+    let info = create_signal(None::<Mirror>);
+    create_effect(move || {
+        if !open.get() {
+            return;
+        }
+        spawn_local(async move {
+            match api::get::<Mirror>(&format!("/api/channels/{channel}/mirror")).await {
+                Ok(got) if info.is_alive() => info.set(Some(got)),
+                Ok(_) => {}
+                Err(e) => store.fail(e),
+            }
+        });
+    });
+    let loaded = create_selector(move || info.with(Option::is_some));
+    view! {
+        div(class="space-y-1") {
+            div(class="flex items-center gap-1 rounded bg-[var(--hover)] p-1 pl-2") {
+                span(class="channel-badge h-9 w-9") { (icon("cloud-upload", "h-[18px] w-[18px]")) }
+                div(class="min-w-0 flex-1") {
+                    p(class="text-sm font-medium") { (tr("Publish to GitHub")) }
+                    p(class="text-xs text-muted") { (tr("Its code, without the team's notes, in a public repository.")) }
+                }
+                button(r#type="button", class="btn btn-small btn-glass", aria-expanded=move || open.get().to_string(), on:click=move |_| open.set(!open.get())) {
+                    (if open.get() { tr("Hide") } else { tr("Show") })
+                }
+            }
+            (move || match (open.get(), loaded.get()) {
+                (false, _) => view! {},
+                (true, false) => view! { p(class="hint mt-0") { (tr("Loading…")) } },
+                (true, true) => untrack(|| panel(store, channel, info)),
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_and_rewrites_read_one_a_line() {
+        assert_eq!(list_of(" dev \n\nv[0-9]*\n"), ["dev", "v[0-9]*"]);
+        let rewrites = rewrites_of("*@host.example github\nteam@* noreply@example.org\n*@other.example\n");
+        assert_eq!(
+            rewrites,
+            [
+                AddressRewrite { from: "*@host.example".into(), to: "github".into() },
+                AddressRewrite { from: "team@*".into(), to: "noreply@example.org".into() },
+                AddressRewrite { from: "*@other.example".into(), to: "github".into() },
+            ]
+        );
+        assert_eq!(rewrites_text(&rewrites[..2]), "*@host.example github\nteam@* noreply@example.org");
+        assert_eq!(short("0123456789abcdef"), "0123456");
+    }
+}

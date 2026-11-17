@@ -34,6 +34,7 @@ mod markdown;
 mod memory;
 mod menu;
 mod message_history;
+mod mirror;
 mod monitor;
 mod notes;
 mod notify;
