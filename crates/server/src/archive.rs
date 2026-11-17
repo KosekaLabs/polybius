@@ -12,6 +12,7 @@
 //! (`space::agent_reads_own`), only the heads' requests get them, an archived channel having no one in it; else every
 //! request does.
 
+use polybius_protocol::words::words;
 use std::time::Duration;
 
 use axum::{
@@ -384,7 +385,9 @@ pub async fn edit_access(
         let archived = crate::chat::archived_channels(&state.db).await?;
         for channel in form.channels {
             if !archived.iter().any(|c| c.id == channel) {
-                return Err(ApiError::BadRequest(format!("Channel {channel} is not an archived channel.")));
+                return Err(ApiError::BadRequest(
+                    words("Channel {channel} is not an archived channel.").with("channel", channel),
+                ));
             }
             if !access.channels.contains(&channel) {
                 access.channels.push(channel);
@@ -438,7 +441,9 @@ pub async fn delete_channel(
     heads_only(&me, Act::DeleteChannel)?;
     let channel = channel_of(&state.db, id).await?;
     if form.confirm.trim() != channel.shown_name() {
-        return Err(ApiError::BadRequest(format!("Type the channel's name, {}, to delete it.", channel.shown_name())));
+        return Err(ApiError::BadRequest(
+            words("Type the channel's name, {name}, to delete it.").with("name", channel.shown_name()),
+        ));
     }
     to_completion(async move { delete(&state, &me, id).await.map(|_| StatusCode::NO_CONTENT) }).await
 }

@@ -9,6 +9,7 @@
 //! `agent_conduct_text`, the admins' own text (kept when they go back to the default, until they reset it).
 
 use axum::{Json, extract::State};
+use polybius_protocol::words::words;
 use polybius_protocol::{AgentConduct, ConductMode, EditConduct, MAX_CONDUCT, access::Act};
 
 use crate::{
@@ -93,7 +94,7 @@ pub async fn set(db: &Db, form: &EditConduct) -> ApiResult<AgentConduct> {
     let mut mode = form.mode;
     if let Some(text) = &form.text {
         if text.chars().count() > MAX_CONDUCT {
-            return Err(ApiError::BadRequest(format!("The conduct is {MAX_CONDUCT} characters at most.")));
+            return Err(ApiError::BadRequest(words("The conduct is {max} characters at most.").with("max", MAX_CONDUCT)));
         }
         crate::db::set_setting(db, TEXT, Some(text)).await?;
         mode = mode.or(Some(ConductMode::Edited));

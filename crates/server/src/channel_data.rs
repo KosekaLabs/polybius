@@ -14,6 +14,7 @@
 //! The agent writes there while people read it, so the server never follows a link in it: each folder and file is
 //! opened from the one holding it, refusing links (`open_folder`, `child_file`), and links are not listed.
 
+use polybius_protocol::words::words;
 use std::{
     collections::HashMap,
     ffi::{CString, OsStr, OsString},
@@ -316,7 +317,7 @@ async fn data_of(state: &AppState, id: Id, me: &User) -> ApiResult<(Channel, Pat
 fn not_there(path: &str, e: &std::io::Error) -> ApiError {
     match e.raw_os_error() {
         Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP | libc::EISDIR | libc::EACCES) => {
-            ApiError::NotFound(format!("{path} is not in the data folder."))
+            ApiError::NotFound(words("{path} is not in the data folder.").with("path", path))
         }
         _ => {
             tracing::error!("A data folder could not be read at {path}: {e}");
@@ -388,10 +389,12 @@ pub async fn file(
     if let Some(largest) = query.largest {
         let size = file.metadata().map_err(|e| not_there(&query.path, &e))?.len();
         if size > largest {
-            return Err(ApiError::BadRequest(format!(
-                "{} is too large to read here: {size} bytes, more than {largest}.",
-                query.path
-            )));
+            return Err(ApiError::BadRequest(
+                words("{path} is too large to read here: {size} bytes, more than {largest}.")
+                    .with("path", &query.path)
+                    .with("size", size)
+                    .with("largest", largest),
+            ));
         }
     }
     // Read in pieces as it is sent, never whole in memory.
@@ -583,7 +586,7 @@ mod tests {
         // Asked for no more than it can hold (a page reading it), a file larger is refused, one as large is sent.
         let refused = download_at_most(bo, "Models/unit.genes", Some(999)).await;
         assert!(
-            matches!(&refused, Err(ApiError::BadRequest(e)) if e.contains("1000 bytes")),
+            matches!(&refused, Err(ApiError::BadRequest(e)) if e.english().contains("1000 bytes")),
             "{:?}",
             refused.as_ref().err().map(ToString::to_string)
         );

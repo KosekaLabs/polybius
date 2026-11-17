@@ -18,6 +18,7 @@ use axum::{
     Json,
     extract::{Path, Query, State},
 };
+use polybius_protocol::words::words;
 use polybius_protocol::{
     Id, User,
     access::Act,
@@ -74,22 +75,23 @@ pub struct MemoryQuery {
 
 /// Memories as asked: of a kind, an audience and a state, searched (best first) or the newest first.
 fn filtered(memories: Vec<Memory>, query: &MemoryQuery, users: &[User]) -> ApiResult<Vec<Memory>> {
-    let bad = |what: &str| ApiError::BadRequest(format!("There is no such {what}."));
+    let bad =
+        |what: polybius_protocol::words::Words| ApiError::BadRequest(words("There is no such {what}.").with("what", what));
     let kind = query
         .kind
         .as_deref()
         .filter(|k| !k.is_empty())
-        .map(|k| MemoryKind::from_id(k).ok_or_else(|| bad("kind")))
+        .map(|k| MemoryKind::from_id(k).ok_or_else(|| bad(words("kind"))))
         .transpose()?;
     let audience = query
         .audience
         .as_deref()
         .filter(|a| !a.is_empty())
-        .map(|a| Audience::from_id(a).ok_or_else(|| bad("audience")))
+        .map(|a| Audience::from_id(a).ok_or_else(|| bad(words("audience"))))
         .transpose()?;
     let status = match query.status.as_deref().unwrap_or("active") {
         "all" => None,
-        status => Some(MemoryStatus::from_id(status).ok_or_else(|| bad("state"))?),
+        status => Some(MemoryStatus::from_id(status).ok_or_else(|| bad(words("state")))?),
     };
     let mut kept: Vec<Memory> = memories
         .into_iter()
@@ -241,7 +243,7 @@ pub async fn import(
     Path(id): Path<Id>,
 ) -> ApiResult<Json<MemorySource>> {
     let agent = agent_for_head(&state, &me, id).await?;
-    super::import::start(&state, &agent, &me, None, false).await.map_err(ApiError::Conflict)?;
+    super::import::start(&state, &agent, &me, None, false).await.map_err(|e| ApiError::Conflict(e.into()))?;
     Ok(Json(source_of(&state, &agent).await))
 }
 

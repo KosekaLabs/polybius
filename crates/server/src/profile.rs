@@ -15,6 +15,7 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use polybius_protocol::words::words;
 use polybius_protocol::{ChangePassword, EditProfile, Event, Id, LinkGithub, User};
 
 use crate::{
@@ -110,7 +111,7 @@ pub async fn edit(
         if let Some(username) = username.as_deref().filter(|u| *u != me.username)
             && crate::accounts::username_taken(&state.accounts, username, Some(me.id)).await?
         {
-            return Err(ApiError::Conflict(format!("The username {username} is taken.")));
+            return Err(ApiError::Conflict(words("The username {username} is taken.").with("username", username)));
         }
         let change = crate::accounts::Change {
             username: username.as_deref(),
@@ -195,7 +196,7 @@ fn github_account(answer: &serde_json::Value) -> ApiResult<(String, i64)> {
         return Err(ApiError::BadRequest("GitHub's answer could not be read. Try again in a moment.".into()));
     };
     if answer["type"].as_str().is_some_and(|kind| kind != "User") {
-        return Err(ApiError::BadRequest(format!("{login} is not a person's account on GitHub.")));
+        return Err(ApiError::BadRequest(words("{login} is not a person's account on GitHub.").with("login", login)));
     }
     Ok((login.to_owned(), id))
 }
@@ -220,9 +221,9 @@ async fn find_on_github(login: &str) -> ApiResult<(String, i64)> {
         StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS => Err(ApiError::BadRequest(
             "GitHub is not answering this server for now (it limits how often it is asked). Try again later.".into(),
         )),
-        status if !status.is_success() => {
-            Err(ApiError::BadRequest(format!("GitHub answered with an error ({status}). Try again in a moment.")))
-        }
+        status if !status.is_success() => Err(ApiError::BadRequest(
+            words("GitHub answered with an error ({status}). Try again in a moment.").with("status", status.as_u16()),
+        )),
         _ => github_account(&response.json().await.map_err(unreachable)?),
     }
 }
@@ -239,7 +240,9 @@ pub async fn link_github(
         let _gate = state.writes.lock().await;
         // One account for one person on the server, so nobody's commits show as another's.
         if crate::accounts::github_taken(&state.accounts, id, me.id).await? {
-            return Err(ApiError::Conflict(format!("Someone here has linked the GitHub account {login} already.")));
+            return Err(ApiError::Conflict(
+                words("Someone here has linked the GitHub account {login} already.").with("login", login),
+            ));
         }
         let change = crate::accounts::Change { github: Some(Some((login.as_str(), id))), ..Default::default() };
         crate::accounts::change(&state.accounts, me.id, change).await?;
@@ -267,14 +270,14 @@ fn avatar_path(state: &AppState, id: Id) -> std::path::PathBuf {
 
 /// A picture sent in a request's body, kept aside in the pictures' folder until it is put in its place: a PNG, JPEG, GIF
 /// or WebP image, not empty. `what` names it in the problem (`A profile picture`).
-pub async fn received_picture(state: &AppState, body: Body, what: &str) -> ApiResult<TempFile> {
+pub async fn received_picture(state: &AppState, body: Body, what: polybius_protocol::words::Words) -> ApiResult<TempFile> {
     let (size, temporary) = store_body(body, &state.layout.avatars().join(temporary_name("avatar")), MAX_AVATAR).await?;
     if size == 0 {
         return Err(ApiError::BadRequest("The picture is empty.".into()));
     }
     let head = head_of(temporary.path()).await.unwrap_or_default();
     if sniff_image(&head).is_none() {
-        return Err(ApiError::BadRequest(format!("{what} is a PNG, JPEG, GIF or WebP image.")));
+        return Err(ApiError::BadRequest(words("{what} is a PNG, JPEG, GIF or WebP image.").with("what", what)));
     }
     Ok(temporary)
 }
@@ -294,7 +297,7 @@ pub async fn picture_response(path: &std::path::Path, not_found: impl Fn() -> Ap
 
 /// Sets `id`'s profile picture from a request's body (a PNG, JPEG, GIF or WebP image), and tells everyone.
 pub async fn put_avatar(state: AppState, id: Id, body: Body) -> ApiResult<Json<User>> {
-    let temporary = received_picture(&state, body, "A profile picture").await?;
+    let temporary = received_picture(&state, body, words("A profile picture")).await?;
     to_completion(async move {
         let _gate = state.writes.lock().await;
         temporary.persist(&avatar_path(&state, id)).await.map_err(|e| {
@@ -427,7 +430,7 @@ mod tests {
         assert_eq!(github_account(&answer).unwrap(), ("AdaL".to_owned(), 1_234_567));
         // An organisation never authors a commit.
         let org = serde_json::json!({ "login": "Engines", "id": 99, "type": "Organization" });
-        assert!(matches!(github_account(&org), Err(ApiError::BadRequest(m)) if m.contains("Engines")));
+        assert!(matches!(github_account(&org), Err(ApiError::BadRequest(m)) if m.english().contains("Engines")));
         // What is not an account's description is refused.
         for odd in [
             serde_json::json!({ "message": "Not Found" }),

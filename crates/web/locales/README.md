@@ -17,7 +17,13 @@ What Polybius says itself in a conversation (a notice of how the agent's work en
 
 1. In the server, write each such sentence as a literal given to `words("…")`, its values with `.with("name", value)`, and a count with `counted(n, "{n} commit", "{n} commits")` (and `.with` for its other places). Whole sentences, as for `tr`: another language may order them otherwise.
 2. When English says one and several alike but another language does not ("a 3-hour limit"), the sentence for several names what it is said of before a `|`: `counted(n, "{n}-hour", "several|{n}-hour")`. English leaves it out.
-3. Add each sentence and its translation here, as for the client's own. The same test reads the server's and the protocol's sources (`words(` and `counted(`, outside tests and comments) and fails while one lacks a translation.
+3. A refusal the API answers with is such a sentence too: written as a literal (`ApiError::Forbidden("Only its author can edit it.".into())`) it is its own key; with values, `ApiError::NotFound(words("{path} does not exist.").with("path", path))`. The answer keeps its English (`error`), says what kind of refusal it is (`code`: `forbidden`, `not_found`…) and, when it holds values, its words, which the client says in the person's language. A sentence made with `format!` cannot be translated: it shows in English.
+4. A phrase the server sends as it is, the name of a choice say, is written `phrase("Accept edits")`; the client finds it by its English.
+5. Add each sentence and its translation here, as for the client's own. The same test reads the server's and the protocol's sources (`words(`, `counted(`, `phrase(` and the refusals written as literals, outside tests and comments) and fails while one lacks a translation.
+
+The server says the same sentences itself in what reaches a person with no page of theirs open, their notifications: it reads these files when it is built (`crates/server/src/languages.rs`), and uses the language chosen in their profile (English when they let the browser choose, which it cannot see). A new language's file is added to its list there too.
+
+The whiteboard (Excalidraw) has its own strings: `crates/web/whiteboard/src/index.jsx` maps the interface's language to Excalidraw's (`fr` to `fr-FR`), and `crates/web/whiteboard/build.mjs` keeps that language's strings in the bundle; a new language is added to both, and the bundle built again (`npm ci && npm run build` there).
 
 ## Adding a language
 

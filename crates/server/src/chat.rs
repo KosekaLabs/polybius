@@ -6,6 +6,7 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
 };
+use polybius_protocol::words::words;
 use polybius_protocol::{
     AddMember, Attachment, AttachmentKind, Channel, ChannelKind, EditChannel, EditMessage, Event, Id, LineAnchor, Message,
     NewChannel, NewDirect, NewMessage, Push, Role, Thread, User, Workspace,
@@ -250,7 +251,7 @@ fn clean_body(body: &str) -> ApiResult<String> {
         return Err(ApiError::BadRequest("A message cannot be empty.".into()));
     }
     if body.chars().count() > MAX_BODY {
-        return Err(ApiError::BadRequest(format!("A message is at most {MAX_BODY} characters.")));
+        return Err(ApiError::BadRequest(words("A message is at most {max} characters.").with("max", MAX_BODY)));
     }
     Ok(body.to_owned())
 }
@@ -287,7 +288,7 @@ async fn free_slug(conn: &turso::Connection, display_name: &str) -> ApiResult<St
             return Ok(candidate);
         }
     }
-    Err(ApiError::Conflict(format!("Too many channels are called {display_name}.")))
+    Err(ApiError::Conflict(words("Too many channels are called {display_name}.").with("display_name", display_name)))
 }
 
 /// A channel's topic: at most 250 characters, on one line.
@@ -553,7 +554,8 @@ pub async fn set_picture(
     body: axum::body::Body,
 ) -> ApiResult<Json<Channel>> {
     channel_to_manage(&state.db, id, &me, Act::EditChannel).await?;
-    let temporary = crate::profile::received_picture(&state, body, "A channel's picture").await?;
+    let temporary =
+        crate::profile::received_picture(&state, body, polybius_protocol::words::words("A channel's picture")).await?;
     to_completion(async move {
         let _gate = state.writes.lock().await;
         temporary.persist(&picture_path(&state, id)).await.map_err(|e| {

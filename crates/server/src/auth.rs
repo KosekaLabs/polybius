@@ -2,6 +2,7 @@
 //! hashed with Argon2id), and joining takes an invite. A session is a random token in an HTTP-only cookie; the database
 //! keeps only its SHA-256, so a stolen database opens no session.
 
+use polybius_protocol::words::words;
 use std::sync::OnceLock;
 
 use argon2::{
@@ -123,7 +124,7 @@ pub fn clean_username(raw: &str) -> ApiResult<String> {
     }
     // The agents' handles are theirs, so a mention of @claude always reaches Claude.
     if crate::agents::reserved(&username) {
-        return Err(ApiError::Conflict(format!("The username {username} is taken.")));
+        return Err(ApiError::Conflict(words("The username {username} is taken.").with("username", username)));
     }
     Ok(username)
 }
@@ -349,7 +350,7 @@ async fn create_account(
         drop(rows);
         let mut rows = conn.query("SELECT 1 FROM users WHERE username = ?1", [username]).await?;
         if rows.next().await?.is_some() {
-            return Err(ApiError::Conflict(format!("The username {username} is taken.")));
+            return Err(ApiError::Conflict(words("The username {username} is taken.").with("username", username)));
         }
         drop(rows);
         let mut rows = conn.query("SELECT COUNT(*) FROM users WHERE is_agent = 0", ()).await?;

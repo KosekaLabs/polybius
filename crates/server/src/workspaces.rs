@@ -12,6 +12,7 @@
 //! (`Installation::of_channel`), and a request in one workspace never finds anything of another: everything it reads is
 //! in its own database, and only its parties are there (anyone else gets `404`).
 
+use polybius_protocol::words::words;
 use std::sync::{Arc, RwLock};
 
 use axum::{
@@ -289,11 +290,11 @@ pub async fn create(
         ));
     }
     if accounts::workspaces(&install.accounts).await?.iter().any(|w| w.slug == slug || w.folder == slug) {
-        return Err(ApiError::Conflict(format!("There is a workspace called {slug} already.")));
+        return Err(ApiError::Conflict(words("There is a workspace called {slug} already.").with("slug", slug)));
     }
     let folder = first.layout.data().join("workspaces").join(&slug);
     if !crate::layout::empty_or_absent(&folder) {
-        return Err(ApiError::Conflict(format!("{} has something in it already.", folder.display())));
+        return Err(ApiError::Conflict(format!("{} has something in it already.", folder.display()).into()));
     }
     // Its row: its number, then its ids' range from it.
     let row = {

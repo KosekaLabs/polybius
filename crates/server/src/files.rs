@@ -5,6 +5,7 @@
 //! anything else is served as plain bytes to download, under a sandbox policy, so no uploaded file ever runs as a page
 //! on our origin. Who fetches a file an agent sent, and how, is kept for it (see `downloads`).
 
+use polybius_protocol::words::words;
 use std::path::{Path as FsPath, PathBuf};
 
 use axum::{
@@ -107,7 +108,7 @@ pub async fn store_body(body: Body, path: &FsPath, limit: usize) -> ApiResult<(u
         };
         size += chunk.len();
         if size > limit {
-            return Err(ApiError::BadRequest(format!("A file is at most {} MB.", limit / 1024 / 1024)));
+            return Err(ApiError::BadRequest(words("A file is at most {size} MB.").with("size", limit / 1024 / 1024)));
         }
         if let Err(e) = file.write_all(&chunk).await {
             tracing::error!("Could not write {}: {e}", path.display());

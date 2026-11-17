@@ -32,14 +32,20 @@ async fn read<T: DeserializeOwned>(response: Response) -> ApiResult<T> {
             message: tr("The server answered something this version of the app does not understand. Reload it.").into(),
         });
     }
-    // Said in the language shown: by its words when it holds values, else found by its English (as it came, when it
-    // is not one of Polybius's sentences).
     let message = match response.json::<Problem>().await {
-        Ok(Problem { words: Some(words), .. }) => crate::i18n::said(&words),
-        Ok(problem) => crate::i18n::server(&problem.error),
+        Ok(problem) => problem_said(&problem),
         Err(_) => trf("The server answered with an error ({status}).", &[("status", &response.status())]),
     };
     Err(ApiError { status: response.status(), message })
+}
+
+/// What the server refused, in the language shown: by its words when its sentence holds values, else found by its
+/// English (as it came, when it is not one of Polybius's sentences).
+pub fn problem_said(problem: &Problem) -> String {
+    match &problem.words {
+        Some(words) => crate::i18n::said(words),
+        None => crate::i18n::server(&problem.error),
+    }
 }
 
 /// The header every change carries: only Polybius's own page sends it (no form, or a PDF's, can), and the server takes

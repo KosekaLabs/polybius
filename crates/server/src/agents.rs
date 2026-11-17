@@ -25,7 +25,8 @@ use std::process::Stdio;
 use axum::{Json, extract::State};
 use polybius_protocol::{
     AgentCode, AgentSetup, AgentSignIn, Channel, ChannelKind, Choice, EditAgent, Event, HarnessChoice, Id, LineAnchor, Message,
-    NewMessage, User, words::words,
+    NewMessage, User,
+    words::{phrase, words},
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -47,13 +48,22 @@ pub const MODELS: [(&str, &str); 4] = [
 ];
 
 /// How hard the agent thinks (Claude's effort), as people read it.
-pub const EFFORTS: [(&str, &str); 5] =
-    [("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra"), ("max", "Max")];
+pub const EFFORTS: [(&str, &str); 5] = [
+    ("low", phrase("Low")),
+    ("medium", phrase("Medium")),
+    ("high", phrase("High")),
+    ("xhigh", phrase("Extra")),
+    ("max", phrase("Max")),
+];
 
 /// What the agent may do on its own while it works (Claude Code's permission modes, one each), as people read it. What a
 /// mode would ask about is asked in the conversation (see `approvals`).
-pub const PERMISSIONS: [(&str, &str); 4] =
-    [("plan", "Plan"), ("accept-edits", "Accept edits"), ("auto", "Auto"), ("bypass", "Bypass permissions")];
+pub const PERMISSIONS: [(&str, &str); 4] = [
+    ("plan", phrase("Plan")),
+    ("accept-edits", phrase("Accept edits")),
+    ("auto", phrase("Auto")),
+    ("bypass", phrase("Bypass permissions")),
+];
 
 /// The permission mode when none is chosen: anything, its container being the limit.
 pub const DEFAULT_PERMISSIONS: &str = "bypass";
@@ -334,7 +344,7 @@ async fn claude_bin(state: &AppState, me: &User) -> ApiResult<String> {
 /// `POST /api/agent/sign-in`: starts signing the agent in to Claude; answers Claude's page.
 pub async fn sign_in(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<AgentSignIn>> {
     let bin = claude_bin(&state, &me).await?;
-    let url = crate::work::start_sign_in(&bin, &state.layout).await.map_err(ApiError::Conflict)?;
+    let url = crate::work::start_sign_in(&bin, &state.layout).await.map_err(|e| ApiError::Conflict(e.into()))?;
     Ok(Json(AgentSignIn { url }))
 }
 
@@ -345,7 +355,7 @@ pub async fn sign_in_code(
     Json(form): Json<AgentCode>,
 ) -> ApiResult<Json<AgentSetup>> {
     let bin = claude_bin(&state, &me).await?;
-    crate::work::finish_sign_in(&bin, &state.layout, &form.code).await.map_err(ApiError::BadRequest)?;
+    crate::work::finish_sign_in(&bin, &state.layout, &form.code).await.map_err(|e| ApiError::BadRequest(e.into()))?;
     tracing::info!("{} signed the agent in to Claude", me.username);
     setup(&state).await?.map(Json).ok_or_else(|| ApiError::NotFound("There is no agent in this workspace.".into()))
 }
@@ -360,7 +370,7 @@ pub async fn cancel_sign_in(State(state): State<AppState>, CurrentUser(me): Curr
 /// `POST /api/agent/sign-out`: signs the agent out of Claude.
 pub async fn sign_out(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<AgentSetup>> {
     let bin = claude_bin(&state, &me).await?;
-    crate::work::sign_out(&bin, &state.layout).await.map_err(ApiError::Conflict)?;
+    crate::work::sign_out(&bin, &state.layout).await.map_err(|e| ApiError::Conflict(e.into()))?;
     tracing::info!("{} signed the agent out of Claude", me.username);
     setup(&state).await?.map(Json).ok_or_else(|| ApiError::NotFound("There is no agent in this workspace.".into()))
 }
@@ -376,7 +386,7 @@ pub async fn choose(state: &AppState, model: Option<&str>, effort: Option<&str>,
         let sane = model.len() <= 100 && model.chars().all(|c| c.is_ascii_alphanumeric() || "._:/-".contains(c));
         let fits = !claude || MODELS.iter().any(|(id, _)| *id == model) || model.starts_with("claude-");
         if !model.is_empty() && !(sane && fits) {
-            return Err(ApiError::BadRequest(format!("{model} is not a model the agent can use.")));
+            return Err(ApiError::BadRequest(words("{model} is not a model the agent can use.").with("model", model)));
         }
     }
     if let Some(effort) = effort.map(str::trim)
@@ -428,10 +438,10 @@ fn harness_for(backend: &Backend, harness: &str) -> ApiResult<Kind> {
         return Err(ApiError::BadRequest("The agent answers through an API: it works through no harness.".into()));
     }
     let Some(kind) = Kind::of(harness) else {
-        return Err(ApiError::BadRequest(format!("{} is not a harness Polybius knows.", harness.trim())));
+        return Err(ApiError::BadRequest(words("{harness} is not a harness Polybius knows.").with("harness", harness.trim())));
     };
     if !kind.ready() {
-        return Err(ApiError::BadRequest(format!("{} is not available yet.", kind.name())));
+        return Err(ApiError::BadRequest(words("{harness} is not available yet.").with("harness", kind.name())));
     }
     Ok(kind)
 }

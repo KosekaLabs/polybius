@@ -386,7 +386,7 @@ async fn only_heads_set_it_and_only_admins_turn_it_on() {
     // An admin turns it on once the deploy key is made.
     let admin = standing(&state, ada).await;
     let on = EditMirror { on: Some(true), ..EditMirror::default() };
-    assert!(matches!(change(&state, 1, &admin, &on).await, Err(ApiError::BadRequest(p)) if p.contains("deploy key")));
+    assert!(matches!(change(&state, 1, &admin, &on).await, Err(ApiError::BadRequest(p)) if p.english().contains("deploy key")));
     let key = make_key(&state, &channel).await.unwrap();
     assert!(key.starts_with("ssh-ed25519 ") && key.ends_with(" polybius publishes site"), "{key}");
     #[cfg(unix)]

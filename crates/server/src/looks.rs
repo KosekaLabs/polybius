@@ -7,6 +7,7 @@
 //! goes on across restarts and changes: the next look comes one interval after the last one started, or soon when that
 //! is past.
 
+use polybius_protocol::words::words;
 use std::{
     collections::HashSet,
     sync::{Arc, LazyLock, Mutex, PoisonError},
@@ -265,7 +266,7 @@ pub async fn view(
 /// 5 minutes to a week.
 fn check(form: &AgentLooks, channels: &[Channel]) -> ApiResult<Plan> {
     if form.looks.len() > MAX_LOOKS {
-        return Err(ApiError::BadRequest(format!("An agent looks in on {MAX_LOOKS} channels at most.")));
+        return Err(ApiError::BadRequest(words("An agent looks in on {max} channels at most.").with("max", MAX_LOOKS)));
     }
     let mut looks: Vec<Look> = Vec::new();
     for look in &form.looks {

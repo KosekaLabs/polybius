@@ -7,6 +7,7 @@
 //! files in its data folder's `fonts/`, all unused.
 
 use axum::{Json, body::Body, extract::State, response::Response};
+use polybius_protocol::words::words;
 use polybius_protocol::{EditSpace, Event, Space};
 
 use crate::{
@@ -24,10 +25,10 @@ const ICON_SETTING: &str = "space_icon";
 const DEFAULT_NAME: &str = "Polybius";
 
 /// A name: trimmed, 1 to `max` characters, no control characters.
-fn clean_name(raw: &str, max: usize, what: &str) -> ApiResult<String> {
+fn clean_name(raw: &str, max: usize, what: polybius_protocol::words::Words) -> ApiResult<String> {
     let name = raw.trim();
     if name.is_empty() || name.chars().count() > max || name.chars().any(char::is_control) {
-        return Err(ApiError::BadRequest(format!("{what} is 1 to {max} characters.")));
+        return Err(ApiError::BadRequest(words("{what} is 1 to {max} characters.").with("what", what).with("max", max)));
     }
     Ok(name.to_owned())
 }
@@ -39,7 +40,7 @@ pub async fn space(db: &Db) -> ApiResult<Space> {
         None => std::env::var("POLYBIUS_WORKSPACE_NAME")
             .or_else(|_| std::env::var("POLYBIUS_SPACE_NAME"))
             .ok()
-            .and_then(|n| clean_name(&n, 64, "A workspace's name").ok())
+            .and_then(|n| clean_name(&n, 64, words("A workspace's name")).ok())
             .unwrap_or_else(|| DEFAULT_NAME.to_owned()),
     };
     let icon = setting(db, ICON_SETTING).await?.and_then(|v| v.parse::<i64>().ok());
@@ -90,12 +91,12 @@ pub async fn edit(
 ) -> ApiResult<Json<Space>> {
     admin_only(&me)?;
     to_completion(async move {
-        let name = form.name.as_deref().map(|n| clean_name(n, 64, "A workspace's name")).transpose()?;
+        let name = form.name.as_deref().map(|n| clean_name(n, 64, words("A workspace's name"))).transpose()?;
         let branch = form.default_branch.as_deref().map(str::trim);
         if let Some(branch) = branch
             && (branch.is_empty() || branch.len() > 100 || !state.git.valid_branch(branch).await)
         {
-            return Err(ApiError::BadRequest(format!("{branch} cannot be a branch's name.")));
+            return Err(ApiError::BadRequest(words("{branch} cannot be a branch's name.").with("branch", branch)));
         }
         let _gate = state.writes.lock().await;
         if let Some(name) = &name {
@@ -126,7 +127,7 @@ fn admin_only(me: &polybius_protocol::User) -> ApiResult<()> {
 /// by the app).
 pub async fn set_icon(State(state): State<AppState>, CurrentUser(me): CurrentUser, body: Body) -> ApiResult<Json<Space>> {
     admin_only(&me)?;
-    let temporary = crate::profile::received_picture(&state, body, "A workspace's icon").await?;
+    let temporary = crate::profile::received_picture(&state, body, words("A workspace's icon")).await?;
     to_completion(async move {
         let _gate = state.writes.lock().await;
         temporary.persist(&icon_path(&state)).await.map_err(|e| {

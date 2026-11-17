@@ -1073,7 +1073,8 @@ fn agent_card(store: Store) -> View {
                       current: Option<String>,
                       make: fn(String) -> EditAgent,
                       name: &'static str| {
-        let options = choices.into_iter().map(|choice| (choice.id, choice.label)).collect();
+        // (Each choice's name is the server's, in the language shown when it is one of Polybius's phrases.)
+        let options = choices.into_iter().map(|choice| (choice.id, crate::i18n::server(&choice.label))).collect();
         crate::ui::choice(options, move || current.clone(), move |id| choose(make(id)), "", name, name)
     };
     let body = move || match info.get_clone() {

@@ -278,12 +278,14 @@ pub async fn person_named(state: &AppState, username: &str) -> ApiResult<User> {
     let is_agent = crate::auth::user_where(&state.db, "username = ?1 AND is_agent = 1", username.as_str()).await?.is_some();
     match found {
         Some((user, _)) => Ok(user),
-        None if is_agent => Err(ApiError::BadRequest(format!("@{username} is an agent: only a person can be that."))),
+        None if is_agent => {
+            Err(ApiError::BadRequest(words("@{username} is an agent: only a person can be that.").with("username", username)))
+        }
         None => match crate::accounts::person_by_username(&state.accounts, &username).await? {
             Some((id, _)) => {
                 crate::accounts::user(&state.accounts, Some(state.workspace.id), id).await?.ok_or(ApiError::Internal)
             }
-            None => Err(ApiError::NotFound(format!("No one on this server is called @{username}."))),
+            None => Err(ApiError::NotFound(words("No one on this server is called @{username}.").with("username", username))),
         },
     }
 }
@@ -300,14 +302,13 @@ pub async fn set_admin(state: &AppState, user: &User, on: bool, by: Option<Id>) 
         let admins = admins(&state.db).await?;
         let holds = admins.iter().any(|a| a.id == user.id);
         if holds == on {
-            let already = if on { "an admin already" } else { "not an admin" };
-            return Err(ApiError::BadRequest(format!("{} is {already}.", user.display_name)));
+            let already = if on { words("{name} is an admin already.") } else { words("{name} is not an admin.") };
+            return Err(ApiError::BadRequest(already.with("name", &user.display_name)));
         }
         if !on && admins.len() <= 1 {
-            return Err(ApiError::BadRequest(format!(
-                "{} is the last admin: make someone else an admin first.",
-                user.display_name
-            )));
+            return Err(ApiError::BadRequest(
+                words("{name} is the last admin: make someone else an admin first.").with("name", &user.display_name),
+            ));
         }
         set_grant(state, user.id, ADMIN, on, by).await?;
         crate::access::admins(&state.db).await?
@@ -397,14 +398,13 @@ pub async fn set_head(state: &AppState, user: &User, on: bool) -> ApiResult<User
         let heads = heads(&state.db).await?;
         let is = heads.iter().any(|h| h.id == user.id);
         if is == on {
-            let already = if on { "a head already" } else { "not a head" };
-            return Err(ApiError::BadRequest(format!("{} is {already}.", user.display_name)));
+            let already = if on { words("{name} is a head already.") } else { words("{name} is not a head.") };
+            return Err(ApiError::BadRequest(already.with("name", &user.display_name)));
         }
         if !on && heads.len() <= 1 {
-            return Err(ApiError::BadRequest(format!(
-                "{} is the workspace's last head: make someone else a head first.",
-                user.display_name
-            )));
+            return Err(ApiError::BadRequest(
+                words("{name} is the workspace's last head: make someone else a head first.").with("name", &user.display_name),
+            ));
         }
         let role = if on { Role::Head } else { Role::Member };
         crate::accounts::join(&state.accounts, state.workspace.id, user.id, role).await?;
@@ -451,18 +451,18 @@ pub async fn set_lead(state: &AppState, channel: &Channel, user_id: Id, on: bool
         return Err(ApiError::BadRequest("An agent never leads a channel.".into()));
     }
     if !channel.members.contains(&user_id) {
-        return Err(ApiError::BadRequest(format!("{} is not in this channel.", user.display_name)));
+        return Err(ApiError::BadRequest(words("{name} is not in this channel.").with("name", &user.display_name)));
     }
     let leads = access::leads(channel, user_id);
     if leads == on {
-        let already = if on { "leads this channel already" } else { "does not lead this channel" };
-        return Err(ApiError::BadRequest(format!("{} {already}.", user.display_name)));
+        let already =
+            if on { words("{name} leads this channel already.") } else { words("{name} does not lead this channel.") };
+        return Err(ApiError::BadRequest(already.with("name", &user.display_name)));
     }
     if !on && channel.leads.iter().filter(|l| channel.members.contains(l)).count() <= 1 {
-        return Err(ApiError::BadRequest(format!(
-            "{} is the channel's last lead: make someone else its lead first.",
-            user.display_name
-        )));
+        return Err(ApiError::BadRequest(
+            words("{name} is the channel's last lead: make someone else its lead first.").with("name", &user.display_name),
+        ));
     }
     let role = if on { Role::Lead } else { Role::Member };
     state

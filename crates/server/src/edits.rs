@@ -5,6 +5,7 @@
 //! (`GIT_INDEX_FILE`), the changes are applied to that index, git writes its tree and then the commit, and the branch
 //! moves only if it is still where it was found, under the repository's push lock.
 
+use polybius_protocol::words::words;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path as FsPath, PathBuf},
@@ -87,16 +88,18 @@ pub async fn commit(
         let edits = clean_edits(form.changes)?;
         let branch = form.branch.trim().to_owned();
         if !state.git.valid_branch(&branch).await {
-            return Err(ApiError::BadRequest(format!("{branch} cannot be a branch's name.")));
+            return Err(ApiError::BadRequest(words("{branch} cannot be a branch's name.").with("branch", branch)));
         }
         let new_branch = match form.new_branch.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
             Some(name) if !state.git.valid_branch(name).await => {
-                return Err(ApiError::BadRequest(format!(
-                    "{name} cannot be a branch's name: use letters, digits and - _ . / (no spaces)."
-                )));
+                return Err(ApiError::BadRequest(
+                    words("{name} cannot be a branch's name: use letters, digits and - _ . / (no spaces).").with("name", name),
+                ));
             }
             Some(name) if name == branch => {
-                return Err(ApiError::BadRequest(format!("The new branch needs a name other than {branch}.")));
+                return Err(ApiError::BadRequest(
+                    words("The new branch needs a name other than {branch}.").with("branch", branch),
+                ));
             }
             other => other.map(str::to_owned),
         };
@@ -125,9 +128,11 @@ pub async fn commit(
             && let Some(clash) = clashing_branch(&before, name)
         {
             return Err(ApiError::Conflict(if clash == *name {
-                format!("A branch named {name} exists already.")
+                words("A branch named {name} exists already.").with("name", name)
             } else {
-                format!("A branch cannot be named {name} while the branch {clash} exists.")
+                words("A branch cannot be named {name} while the branch {clash} exists.")
+                    .with("name", name)
+                    .with("clash", clash)
             }));
         }
         let parent = match (&base, &tip) {
@@ -137,7 +142,9 @@ pub async fn commit(
             }
             (None, None) => None,
             (None, Some(_)) => {
-                return Err(ApiError::Conflict(format!("{branch} has commits now: open it again to start from them.")));
+                return Err(ApiError::Conflict(
+                    words("{branch} has commits now: open it again to start from them.").with("branch", branch),
+                ));
             }
             (Some(base), _) if state.git.kind_of(&repo, base).await.as_deref() != Some("commit") => {
                 return Err(ApiError::Conflict(
@@ -145,7 +152,9 @@ pub async fn commit(
                 ));
             }
             (Some(base), None) if new_branch.is_some() => Some(base.clone()),
-            (Some(_), None) => return Err(ApiError::NotFound(format!("The branch {branch} no longer exists."))),
+            (Some(_), None) => {
+                return Err(ApiError::NotFound(words("The branch {branch} no longer exists.").with("branch", branch)));
+            }
             (Some(base), Some(tip)) if base == tip => Some(tip.clone()),
             (Some(base), Some(tip)) => {
                 let touched: Vec<&String> = edits.iter().flat_map(Edit::paths).collect();
@@ -156,10 +165,14 @@ pub async fn commit(
                     Some(base.clone())
                 } else {
                     let shown = changed.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
-                    return Err(ApiError::Conflict(format!(
-                        "{shown} changed on {branch} since you began: commit to a new branch to propose your version, \
-                         or open it again."
-                    )));
+                    return Err(ApiError::Conflict(
+                        words(
+                            "{shown} changed on {branch} since you began: commit to a new branch to propose your version, \
+                         or open it again.",
+                        )
+                        .with("shown", shown)
+                        .with("branch", branch),
+                    ));
                 }
             }
         };
@@ -175,7 +188,7 @@ pub async fn commit(
             .await?;
         if !moved.ok {
             tracing::warn!("git update-ref failed: {}", moved.stderr);
-            return Err(ApiError::Conflict(format!("{target} moved meanwhile: try again.")));
+            return Err(ApiError::Conflict(words("{target} moved meanwhile: try again.").with("target", target)));
         }
         crate::announce::said_in_channel(&state, &me, id, &repository.name, &repo, &before).await;
         let summary = message.lines().next().unwrap_or_default().chars().take(300).collect();
@@ -216,7 +229,7 @@ fn clean_message(raw: &str) -> ApiResult<String> {
         return Err(ApiError::BadRequest("Say what the change is: a commit needs a message.".into()));
     }
     if text.chars().count() > MAX_MESSAGE {
-        return Err(ApiError::BadRequest(format!("A commit's message holds at most {MAX_MESSAGE} characters.")));
+        return Err(ApiError::BadRequest(words("A commit's message holds at most {max} characters.").with("max", MAX_MESSAGE)));
     }
     Ok(format!("{text}\n"))
 }
@@ -243,14 +256,14 @@ fn clean_target(raw: &str) -> ApiResult<String> {
             .split('/')
             .all(|name| !name.is_empty() && name.len() <= MAX_NAME && name != "." && name != ".." && !is_git_name(name));
     if !valid {
-        return Err(ApiError::BadRequest(format!("“{path}” cannot be a file's path.")));
+        return Err(ApiError::BadRequest(words("“{path}” cannot be a file's path.").with("path", path)));
     }
     Ok(path.to_owned())
 }
 
 /// The path of a file that exists (to delete or move): any path the repository may hold.
 fn clean_existing(raw: &str) -> ApiResult<String> {
-    let path = clean_path(raw).map_err(|_| ApiError::BadRequest(format!("“{raw}” is not a file's path.")))?;
+    let path = clean_path(raw).map_err(|_| ApiError::BadRequest(words("“{raw}” is not a file's path.").with("raw", raw)))?;
     if path.is_empty() {
         return Err(ApiError::BadRequest("Name the file.".into()));
     }
@@ -263,9 +276,9 @@ fn clean_edits(changes: Vec<FileEdit>) -> ApiResult<Vec<Edit>> {
         return Err(ApiError::BadRequest("Nothing to commit.".into()));
     }
     if changes.len() > MAX_EDITS {
-        return Err(ApiError::BadRequest(format!(
-            "At most {MAX_EDITS} files change in one commit from here: push the rest with git."
-        )));
+        return Err(ApiError::BadRequest(
+            words("At most {max} files change in one commit from here: push the rest with git.").with("max", MAX_EDITS),
+        ));
     }
     let mut seen = HashSet::new();
     let mut edits = Vec::with_capacity(changes.len());
@@ -284,7 +297,7 @@ fn clean_edits(changes: Vec<FileEdit>) -> ApiResult<Vec<Edit>> {
         };
         for path in edit.paths() {
             if !seen.insert(path.clone()) {
-                return Err(ApiError::BadRequest(format!("{path} is changed twice in this commit.")));
+                return Err(ApiError::BadRequest(words("{path} is changed twice in this commit.").with("path", path)));
             }
         }
         edits.push(edit);
@@ -364,21 +377,23 @@ async fn write_commit(
         match edit {
             Edit::Write { path, content, new } => {
                 if *new && existing.contains_key(path) {
-                    return Err(ApiError::Conflict(format!("{path} exists already.")));
+                    return Err(ApiError::Conflict(words("{path} exists already.").with("path", path)));
                 }
                 let mode = match existing.get(path) {
                     None => "100644".to_owned(),
                     Some(entry) if matches!(entry.mode.as_str(), "100644" | "100755") => entry.mode.clone(),
                     Some(entry) if entry.kind == "tree" => {
-                        return Err(ApiError::Conflict(format!("{path} is a folder: a file cannot take its name.")));
+                        return Err(ApiError::Conflict(
+                            words("{path} is a folder: a file cannot take its name.").with("path", path),
+                        ));
                     }
                     Some(entry) if entry.mode == "120000" => {
-                        return Err(ApiError::BadRequest(format!("{path} is a link: change it with git.")));
+                        return Err(ApiError::BadRequest(words("{path} is a link: change it with git.").with("path", path)));
                     }
                     Some(_) => {
-                        return Err(ApiError::BadRequest(format!(
-                            "{path} is another repository (a submodule): change it with git."
-                        )));
+                        return Err(ApiError::BadRequest(
+                            words("{path} is another repository (a submodule): change it with git.").with("path", path),
+                        ));
                     }
                 };
                 let object = match content {
@@ -394,15 +409,17 @@ async fn write_commit(
             }
             Edit::Delete { path } => match existing.get(path) {
                 Some(entry) if entry.kind != "tree" => removed.push(path),
-                Some(_) => return Err(ApiError::BadRequest(format!("{path} is a folder: delete its files instead."))),
-                None => return Err(ApiError::NotFound(format!("{path} does not exist (any more)."))),
+                Some(_) => {
+                    return Err(ApiError::BadRequest(words("{path} is a folder: delete its files instead.").with("path", path)));
+                }
+                None => return Err(ApiError::NotFound(words("{path} does not exist (any more).").with("path", path))),
             },
             Edit::Move { from, to } => {
                 let Some(entry) = existing.get(from).filter(|e| e.kind == "blob") else {
-                    return Err(ApiError::NotFound(format!("{from} does not exist (any more).")));
+                    return Err(ApiError::NotFound(words("{from} does not exist (any more).").with("from", from)));
                 };
                 if existing.contains_key(to) {
-                    return Err(ApiError::Conflict(format!("{to} exists already.")));
+                    return Err(ApiError::Conflict(words("{to} exists already.").with("to", to)));
                 }
                 removed.push(from);
                 added.push((entry.mode.clone(), entry.object.clone(), to));
@@ -468,10 +485,10 @@ pub(crate) async fn tree_with(
             .lines()
             .find_map(|l| l.strip_prefix("Ignoring path ").or_else(|| l.split_once("unable to update ").map(|(_, p)| p)))
             .unwrap_or("A path");
-        return Err(ApiError::BadRequest(format!(
-            "{} cannot be written: git refuses its name, or a file and a folder there would share one.",
-            path.trim()
-        )));
+        return Err(ApiError::BadRequest(
+            words("{path} cannot be written: git refuses its name, or a file and a folder there would share one.")
+                .with("path", path.trim()),
+        ));
     }
     let written = git.run_with(repo, &["write-tree"], None, 1024, &env).await?;
     let tree = written.text().trim().to_owned();
@@ -491,9 +508,9 @@ pub(crate) async fn tree_with(
             let path = path.to_owned();
             let expected = if status == "D" { asked_gone.contains(&path) } else { asked_written.contains(&path) };
             if !expected || diff.truncated || !diff.ok {
-                return Err(ApiError::BadRequest(format!(
-                    "This would change {path} too: a file and a folder cannot share a name."
-                )));
+                return Err(ApiError::BadRequest(
+                    words("This would change {path} too: a file and a folder cannot share a name.").with("path", path),
+                ));
             }
         }
     }

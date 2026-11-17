@@ -26,6 +26,7 @@
 //! by itself (on unless turned off), after how many days unused a piece goes (14), and how large each folder may grow
 //! (20 GB), in the settings table.
 
+use polybius_protocol::words::words;
 use std::{
     collections::HashSet,
     os::unix::fs::MetadataExt,
@@ -128,12 +129,14 @@ pub(crate) async fn set(state: &AppState, form: &EditBuilds) -> ApiResult<Settin
     if let Some(days) = form.unused_days
         && !(1..=MAX_BUILD_UNUSED_DAYS).contains(&days)
     {
-        return Err(ApiError::BadRequest(format!("Remove what was not used for 1 to {MAX_BUILD_UNUSED_DAYS} days.")));
+        return Err(ApiError::BadRequest(
+            words("Remove what was not used for 1 to {max} days.").with("max", MAX_BUILD_UNUSED_DAYS),
+        ));
     }
     if let Some(limit) = form.limit_gb
         && !(1..=MAX_BUILD_LIMIT_GB).contains(&limit)
     {
-        return Err(ApiError::BadRequest(format!("Keep each folder under 1 to {MAX_BUILD_LIMIT_GB} GB.")));
+        return Err(ApiError::BadRequest(words("Keep each folder under 1 to {max} GB.").with("max", MAX_BUILD_LIMIT_GB)));
     }
     if let Some(on) = form.on {
         set_setting(&state.accounts, ON, Some(if on { "1" } else { "0" })).await?;
@@ -531,7 +534,7 @@ impl From<Refused> for ApiError {
                 tracing::warn!("{}", refused.said());
                 ApiError::Internal
             }
-            _ => ApiError::Conflict(refused.said()),
+            _ => ApiError::Conflict(refused.said().into()),
         }
     }
 }

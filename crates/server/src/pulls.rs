@@ -13,6 +13,7 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
+use polybius_protocol::words::words;
 use polybius_protocol::{
     Channel, EditPull, Id, MergeMethod, MergePull, Mergeable, Message, NewPull, NewReview, PullRef, PullRequest, PullState,
     PullView, Push, RefUpdate, Review, User, Verdict,
@@ -144,7 +145,7 @@ pub async fn accessible_pull(state: &AppState, id: Id, me: &User) -> ApiResult<(
 fn clean_title(raw: &str) -> ApiResult<String> {
     let title = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if title.is_empty() || title.chars().count() > MAX_TITLE {
-        return Err(ApiError::BadRequest(format!("A pull request's title is 1 to {MAX_TITLE} characters.")));
+        return Err(ApiError::BadRequest(words("A pull request's title is 1 to {max} characters.").with("max", MAX_TITLE)));
     }
     Ok(title)
 }
@@ -152,7 +153,9 @@ fn clean_title(raw: &str) -> ApiResult<String> {
 fn clean_description(raw: &str) -> ApiResult<String> {
     let body = raw.trim().to_owned();
     if body.chars().count() > MAX_DESCRIPTION {
-        return Err(ApiError::BadRequest(format!("A pull request's description is at most {MAX_DESCRIPTION} characters.")));
+        return Err(ApiError::BadRequest(
+            words("A pull request's description is at most {max} characters.").with("max", MAX_DESCRIPTION),
+        ));
     }
     Ok(body)
 }
@@ -196,7 +199,9 @@ pub async fn create(
         let authors = crate::contributions::Authors::load(&state).await;
         let compared = state.git.compare(&repo, &target, &source, &authors).await?;
         if compared.mergeable == Mergeable::Nothing {
-            return Err(ApiError::BadRequest(format!("{} has nothing that {} lacks.", form.source, form.target)));
+            return Err(ApiError::BadRequest(
+                words("{source} has nothing that {target} lacks.").with("source", &form.source).with("target", &form.target),
+            ));
         }
         let _gate = state.writes.lock().await;
         let open = pulls_where(
@@ -206,10 +211,12 @@ pub async fn create(
         )
         .await?;
         if let Some(existing) = open.first() {
-            return Err(ApiError::Conflict(format!(
-                "#{} already proposes {} for {}.",
-                existing.number, form.source, form.target
-            )));
+            return Err(ApiError::Conflict(
+                words("#{number} already proposes {source} for {target}.")
+                    .with("number", existing.number)
+                    .with("source", &form.source)
+                    .with("target", &form.target),
+            ));
         }
         let number: i64 = {
             let conn = state.db.conn().await;
@@ -374,7 +381,11 @@ pub async fn edit(
                 let target = state.git.branch(&repo, &pull.target).await?;
                 let source = state.git.branch(&repo, &pull.source).await?;
                 if state.git.new_commits(&repo, &source, std::slice::from_ref(&target)).await.1 == 0 {
-                    return Err(ApiError::BadRequest(format!("{} has nothing left that {} lacks.", pull.source, pull.target)));
+                    return Err(ApiError::BadRequest(
+                        words("{source} has nothing left that {target} lacks.")
+                            .with("source", &pull.source)
+                            .with("target", &pull.target),
+                    ));
                 }
             }
         }
@@ -407,10 +418,12 @@ pub async fn edit(
                 )
                 .await?;
                 if let Some(other) = others.first() {
-                    return Err(ApiError::Conflict(format!(
-                        "#{} proposes {} for {} already.",
-                        other.number, pull.source, pull.target
-                    )));
+                    return Err(ApiError::Conflict(
+                        words("#{number} proposes {source} for {target} already.")
+                            .with("number", other.number)
+                            .with("source", &pull.source)
+                            .with("target", &pull.target),
+                    ));
                 }
                 let reopened = state
                     .db
@@ -539,23 +552,26 @@ pub async fn merge(
         let source = state.git.branch(&repo, &pull.source).await?;
         let (commits, total) = state.git.new_commits(&repo, &source, std::slice::from_ref(&target)).await;
         if total == 0 {
-            return Err(ApiError::BadRequest(format!("{} has nothing that {} lacks.", pull.source, pull.target)));
+            return Err(ApiError::BadRequest(
+                words("{source} has nothing that {target} lacks.").with("source", &pull.source).with("target", &pull.target),
+            ));
         }
         let tree = match state.git.merge_tree(&repo, &target, &source).await? {
             Ok(tree) => tree,
             Err(files) => {
                 let shown = files.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
-                return Err(ApiError::Conflict(format!(
-                    "It does not merge without resolving conflicts{}: resolve them here, or merge {} into {} on your machine, then push.",
-                    if shown.is_empty() { String::new() } else { format!(" in {shown}") },
-                    pull.target,
-                    pull.source
-                )));
+                let said = if shown.is_empty() {
+                    words("It does not merge without resolving conflicts: resolve them here, or merge {target} into {source} on your machine, then push.")
+                } else {
+                    words("It does not merge without resolving conflicts in {files}: resolve them here, or merge {target} into {source} on your machine, then push.")
+                        .with("files", shown)
+                };
+                return Err(ApiError::Conflict(said.with("target", &pull.target).with("source", &pull.source)));
             }
         };
         // Its changes are in the target already (squashed there before, say): nothing is left to merge.
         if state.git.tree_of(&repo, &target).await.is_some_and(|t| t == tree) {
-            return Err(ApiError::BadRequest(format!("{} has these changes already.", pull.target)));
+            return Err(ApiError::BadRequest(words("{target} has these changes already.").with("target", &pull.target)));
         }
         let base = state.git.merge_base(&repo, &target, &source).await?;
         let identity = Identity::of(&me, &state.public_origin);
@@ -594,7 +610,7 @@ pub async fn merge(
             .run_as(&repo, &["update-ref", "-m", &reason, &branch, &commit, &target], None, 1024, Some(&identity))
             .await?;
         if !moved.ok {
-            return Err(ApiError::Conflict(format!("{} moved meanwhile: try again.", pull.target)));
+            return Err(ApiError::Conflict(words("{branch} moved meanwhile: try again.").with("branch", &pull.target)));
         }
         // Merged it is, even if someone closed it in the meantime; never merged twice.
         state

@@ -24,6 +24,7 @@
 //! was deployed from) becomes the source, its branch (`deploy_branch`, else `dev`) what is followed, and updates are
 //! announced in it.
 
+use polybius_protocol::words::words;
 use std::{
     collections::BTreeMap,
     path::Path,
@@ -723,7 +724,7 @@ pub async fn choose(state: &AppState, who: Option<&User>, form: &EditUpdates) ->
         let source = if source.trim().is_empty() {
             DEFAULT_SOURCE.to_owned()
         } else {
-            checked_source(source).map_err(ApiError::BadRequest)?
+            checked_source(source).map_err(|e| ApiError::BadRequest(e.into()))?
         };
         set_setting(&state.accounts, SOURCE, Some(&source)).await?;
     }
@@ -732,10 +733,13 @@ pub async fn choose(state: &AppState, who: Option<&User>, form: &EditUpdates) ->
             set_setting(&state.accounts, FOLLOWS, None).await?;
         } else {
             let follow = Follow::parse(follows).ok_or_else(|| {
-                ApiError::BadRequest(format!(
-                    "{} is neither a version branch (v1), dev, another branch, nor a tag (v1-alameda.0).",
-                    follows.trim()
-                ))
+                ApiError::BadRequest(
+                    format!(
+                        "{} is neither a version branch (v1), dev, another branch, nor a tag (v1-alameda.0).",
+                        follows.trim()
+                    )
+                    .into(),
+                )
             })?;
             set_setting(&state.accounts, FOLLOWS, Some(&follow.name())).await?;
         }
@@ -762,21 +766,22 @@ pub async fn choose(state: &AppState, who: Option<&User>, form: &EditUpdates) ->
 /// commit now, then builds it in the background. Answers the commit. Who may update is checked before.
 pub async fn apply(state: &AppState, who: &User, asker: Option<&User>) -> ApiResult<String> {
     if let Some(why) = managed(&state.layout) {
-        return Err(ApiError::BadRequest(why));
+        return Err(ApiError::BadRequest(why.into()));
     }
     let source = source(state).await?;
     let follow = follows(state).await?;
-    let refs =
-        look(state, &source).await.map_err(|why| ApiError::BadRequest(format!("The source could not be reached: {why}.")))?;
+    let refs = look(state, &source)
+        .await
+        .map_err(|why| ApiError::BadRequest(words("The source could not be reached: {why}.").with("why", why)))?;
     let commit = refs
         .get(&follow.reference())
         .cloned()
-        .ok_or_else(|| ApiError::BadRequest(format!("The source has no {}.", follow.described())))?;
+        .ok_or_else(|| ApiError::BadRequest(format!("The source has no {}.", follow.described()).into()))?;
     if deploy::COMMIT.is_some_and(|running| running.eq_ignore_ascii_case(&commit)) {
-        return Err(ApiError::BadRequest(format!(
-            "Polybius runs {} already: there is nothing to update.",
-            named(Some(&follow.name()), &commit)
-        )));
+        return Err(ApiError::BadRequest(
+            words("Polybius runs {version} already: there is nothing to update.")
+                .with("version", named(Some(&follow.name()), &commit)),
+        ));
     }
     let target = Target { source, reference: follow.reference(), followed: follow.name(), commit };
     deploy::start(state, who, asker, target).await
@@ -852,7 +857,7 @@ pub async fn described(state: &AppState) -> ApiResult<String> {
                 lines.push(format!("It cannot update: {problem}"));
             }
         }
-        UpdateState::Running { commit, step, started_at } => {
+        UpdateState::Running { commit, step, started_at, .. } => {
             let minutes = (now() - started_at).max(0) / 60_000;
             let what = commit.as_deref().map(short).unwrap_or_default();
             lines.push(format!("Updating to {what}: {}, for {minutes} min so far.", step.to_lowercase()));
@@ -981,7 +986,7 @@ pub async fn update_now(State(state): State<AppState>, CurrentUser(me): CurrentU
 /// Rolls back to the version before, by `who`, unless updates are managed outside Polybius here.
 pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>> {
     if let Some(why) = managed(&state.layout) {
-        return Err(ApiError::BadRequest(why));
+        return Err(ApiError::BadRequest(why.into()));
     }
     deploy::roll_back(state, who).await
 }
@@ -1301,7 +1306,7 @@ mod tests {
             assert!(check_now(State(state.clone()), as_now(&state, who).await).await.is_ok());
             let updated = update_now(State(state.clone()), as_now(&state, who).await).await;
             assert!(
-                matches!(&updated, Err(ApiError::BadRequest(said)) if said.starts_with("The source could not be reached")),
+                matches!(&updated, Err(ApiError::BadRequest(said)) if said.english().starts_with("The source could not be reached")),
                 "{:?}",
                 updated.err()
             );

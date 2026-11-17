@@ -319,7 +319,7 @@ pub async fn edit_folders(
     // (Read first, so the variable never gives a first value over what the admin sets.)
     let already = folders_with(&state, agent.id, None).await?;
     let folders = cleaned(form.folders, &already, &channels, &layout, server_home().as_deref(), &reserved)
-        .map_err(ApiError::BadRequest)?;
+        .map_err(|e| ApiError::BadRequest(e.into()))?;
     store_folders(&state, agent.id, &folders).await?;
     tracing::info!("{} set the server folders {} reaches ({} of them)", me.username, agent.username, folders.len());
     Ok(Json(AgentFolders { folders }))
