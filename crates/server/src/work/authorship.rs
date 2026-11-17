@@ -363,7 +363,7 @@ pub(crate) struct Held {
     pub landing: String,
     /// Who asked, as the merge's message and the notices say it.
     pub asked_by: String,
-    /// Who asked, as the card names them (none: the agent did it on its own, a scheduled look say).
+    /// Who asked, as the card names them (none: the agent did it on its own, a scheduled wake-up say).
     pub asked: Option<String>,
     /// Whose name, besides the agent's, their commits could carry: the person the work was for.
     pub author: Option<Id>,

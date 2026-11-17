@@ -8,7 +8,7 @@
 //! What is new to the agent in a place is what came after its read mark there (see `reads`), its own messages
 //! included, and what it read there and was edited since. Its mark moves only when it reads, so what is new stays right
 //! however many notices came before it read, and each notice counts all that is new then. Polybius's own words (the
-//! scheduled looks, a restart coming, approvals, reminders) are not notices: they come as they are.
+//! scheduled wake-ups, a restart coming, approvals, reminders) are not notices: they come as they are.
 
 use std::collections::HashSet;
 

@@ -588,33 +588,42 @@ pub struct EditParty {
     pub bio: Option<String>,
 }
 
-/// An agent's scheduled looks (`GET` and `PUT /api/agents/{id}/looks`, the heads only): whether it looks in on
-/// channels on its own at all, and how often at each. A change applies at once; each look still comes one interval
-/// after the last one started (soon, when that is past).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentLooks {
+/// An agent's scheduled wake-ups (`GET` and `PUT /api/agents/{id}/wake-ups`, the heads only): whether it wakes up on
+/// its own, and how often. At each, it works in a thread of its own in its direct conversation with the head who turned
+/// them on, with that head's rights, and does what is due by its memory and the workspace's instructions; it says
+/// something only through its tools. A change applies at once; each wake-up still comes one interval after the last one
+/// started (soon, when that is past).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentWakeUps {
     pub on: bool,
-    pub looks: Vec<ScheduledLook>,
-    /// Whether this agent is the one that works in this workspace (only its looks run). Ignored when sent.
+    /// Every how many minutes (`MIN_WAKE_MINUTES` at least, `MAX_WAKE_MINUTES` at most).
+    pub minutes: i64,
+    /// When the last one started. Ignored when sent.
+    #[serde(default)]
+    pub last: Option<Timestamp>,
+    /// When the next one comes, while they are on and the agent works here. Ignored when sent.
+    #[serde(default)]
+    pub next: Option<Timestamp>,
+    /// The head who turned them on (whose rights they have, and in whose conversation with the agent they happen; the
+    /// workspace's first head if none, or if they are no longer a head). Ignored when sent: it is who turns them on.
+    #[serde(default)]
+    pub by: Option<Id>,
+    /// Whether this agent is the one that works in this workspace (only its wake-ups run). Ignored when sent.
     #[serde(default)]
     pub works: bool,
 }
 
-/// A channel an agent looks in on, every `minutes` (`MIN_LOOK_MINUTES` at least, `MAX_LOOK_MINUTES` at most).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScheduledLook {
-    pub channel_id: Id,
-    pub minutes: i64,
-    /// When its last look started. Ignored when sent.
-    #[serde(default)]
-    pub last: Option<Timestamp>,
+impl Default for AgentWakeUps {
+    fn default() -> Self {
+        Self { on: false, minutes: DEFAULT_WAKE_MINUTES, last: None, next: None, by: None, works: false }
+    }
 }
 
-/// The shortest and the longest time between two scheduled looks at a channel, in minutes (5 minutes, a week).
-pub const MIN_LOOK_MINUTES: i64 = 5;
-/// How often a look added in the settings, or named without minutes in `POLYBIUS_AGENT_SCHEDULE`, comes at first.
-pub const DEFAULT_LOOK_MINUTES: i64 = 30;
-pub const MAX_LOOK_MINUTES: i64 = 7 * 24 * 60;
+/// The shortest and the longest time between two scheduled wake-ups, in minutes (5 minutes, a week).
+pub const MIN_WAKE_MINUTES: i64 = 5;
+/// How often wake-ups come when first turned on, or when `POLYBIUS_AGENT_WAKE` is set without minutes.
+pub const DEFAULT_WAKE_MINUTES: i64 = 30;
+pub const MAX_WAKE_MINUTES: i64 = 7 * 24 * 60;
 
 /// How many subagents an agent may run at once, for all its work together (`GET` and `PUT /api/agents/{id}/subagents`,
 /// the heads only): from 0, with no upper limit (`MAX_SUBAGENTS` is only `u32::MAX`), `DEFAULT_SUBAGENTS` until a head sets it. The agent is told it at each
@@ -672,7 +681,7 @@ pub struct AgentGpu {
 }
 
 /// A folder of the server the admins let an agent reach, at the same path in its container: read only, or written to
-/// when `writable`, for the admins' requests (and the scheduled looks), or, with `channel`, for the requests of anyone
+/// when `writable`, for the admins' requests (and the scheduled wake-ups), or, with `channel`, for the requests of anyone
 /// who may change that channel (read only for the others).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentFolder {
@@ -1288,7 +1297,7 @@ pub struct PermissionRequest {
 }
 
 /// The agent's commits held for their authorship: where (the channel, as `#name`, and the branch they wait on), who
-/// asked for the work (none: the agent did it on its own, a scheduled look say), whom they are attributed to, the
+/// asked for the work (none: the agent did it on its own, a scheduled wake-up say), whom they are attributed to, the
 /// commits so attributed (the first few), how many more there are, how many other commits of the same work wait with
 /// them, and once approved, where they went.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

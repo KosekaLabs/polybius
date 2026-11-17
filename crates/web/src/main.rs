@@ -29,7 +29,6 @@ mod icons;
 mod keep;
 mod keyboard;
 mod live;
-mod looks;
 mod manage;
 mod markdown;
 mod memory;
@@ -63,6 +62,7 @@ mod transition;
 mod ui;
 mod updates;
 mod version;
+mod wakeups;
 mod welcome;
 mod workspaces;
 

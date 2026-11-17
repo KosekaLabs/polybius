@@ -3,7 +3,7 @@
 //! are the admin's alone, on the server as in the interface, and apply from the agent's next piece of work.
 //!
 //! **Server folders.** Each is bound into the agent's container at its own path (its real one, links resolved): read
-//! only, or written to, for the admin's requests (and the scheduled looks, which work for the admin), or for those of
+//! only, or written to, for the admin's requests (and the scheduled wake-ups, which work for the admin), or for those of
 //! anyone who may change a channel the admin names (read only for the others). Nested folders are bound parents first,
 //! so a read-only folder may sit inside one written to; Polybius's backups folder shows empty inside them. Never the
 //! root, the server's home or a folder holding it, a hidden folder of the home (keys, settings), the workspace's own

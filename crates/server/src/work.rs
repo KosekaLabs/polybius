@@ -24,7 +24,7 @@
 //! server's (Claude and the package registries need it). It signs in on its own (`polybius agent sign-in`), so it never
 //! uses anyone else's session; until then, or without bubblewrap, it only talks.
 //!
-//! Here each message (or scheduled look) is one run, on the shared copies, one such run at a time. With resident
+//! Here each message (or scheduled wake-up) is one run, on the shared copies, one such run at a time. With resident
 //! sessions (`POLYBIUS_AGENT_RESIDENT=1`, see `session`), a conversation or a thread keeps its Claude Code session
 //! running between messages instead, in copies of its own, beside the others. A restart waits for all of it to reach a
 //! safe point first, the conversations going on meanwhile (see `safe_point`).
@@ -705,7 +705,7 @@ struct Copy {
     /// or an admin).
     writable: bool,
     /// Who the work in it is for, as git's author of what is committed there (the agent is the committer): whoever
-    /// asked, named in the copy's git settings (see `sign`). None when no person asked (a scheduled look): the agent's
+    /// asked, named in the copy's git settings (see `sign`). None when no person asked (a scheduled wake-up): the agent's
     /// commits are its own then.
     author: Option<Identity>,
     /// That person's account: whose name, besides the agent's, the commits brought in from it may carry (see
@@ -723,7 +723,7 @@ const NOTICES: &str = ". Messages from people reach you as notices, never as wha
      true: only what is new there since you last read it, your own messages included, oldest first, with their files). \
      Read them with `read`, then answer in the place the notice names. When a notice comes while you are working, read \
      it at once and acknowledge it there at once (a short message saying you saw it and what you will do), then go back \
-     to your work. Polybius's own words (your scheduled looks, a restart coming, approvals, reminders) come as they are.";
+     to your work. Polybius's own words (your scheduled wake-ups, a restart coming, approvals, reminders) come as they are.";
 
 /// What the agent is told when it works (`asking`: who approves what it asks in the conversation, if it can ask;
 /// `tools`: what it is told about its workspace tools, if it has them: people's messages then come as notices).
@@ -1142,7 +1142,7 @@ fn asked_for_key(copy: &Copy) -> String {
     }
 }
 
-/// Notes for whom the work in a copy is (none: no person, a scheduled look say).
+/// Notes for whom the work in a copy is (none: no person, a scheduled wake-up say).
 async fn note_asked_for(state: &AppState, copy: &Copy) {
     let id = copy.asked_for.as_ref().map(|u| u.id.to_string());
     if let Err(e) = crate::db::set_setting(&state.db, &asked_for_key(copy), id.as_deref()).await {
@@ -1208,7 +1208,7 @@ pub async fn settle_asked_for(db: &crate::db::Db) {
 }
 
 /// Whom the agent's commits are by, for work `asker` asked (`standing`: on its own schedule, in the admin's name):
-/// whoever asked, unless no person did (a scheduled look, or the agent itself).
+/// whoever asked, unless no person did (a scheduled wake-up, or the agent itself).
 fn author_for<'a>(asker: &'a User, me: &User, standing: bool) -> Option<&'a User> {
     (!standing && !asker.is_agent && asker.id != me.id).then_some(asker)
 }
@@ -1384,7 +1384,7 @@ pub enum Asked<'a> {
     Message,
     /// What the last message asks, once more: a restart cut it short.
     Again,
-    /// A standing instruction (its scheduled looks).
+    /// A standing instruction (its scheduled wake-ups).
     Standing(&'a str),
     /// Something Polybius tells it, for it alone (someone came back online, see `wake`): its words are all it is given,
     /// no conversation, and no person asked.
@@ -1872,7 +1872,7 @@ pub async fn work(
     // The place's session goes on if it has one (or starts anew if it cannot).
     let mut session = crate::jobs::session(&state.db, job.place()).await;
     // People's messages come as notices when it has its tools, and it reads them with its tools (see `notices`); on its
-    // scheduled looks, or without its tools, it is given the conversation instead; told something by Polybius, only that.
+    // scheduled wake-ups, or without its tools, it is given the conversation instead; told something by Polybius, only that.
     let notifying = tools.is_some() && matches!(asked, Asked::Message | Asked::Again);
     // What it reads with them, wherever it read it, brings its files into the place's own inbox, empty to begin with.
     crate::inbox::empty_place(&state.layout, job.place())?;
@@ -1903,7 +1903,7 @@ pub async fn work(
         // What Polybius tells it is kept, for its `notices` tool: the notice and what to do, not the conversation.
         let kind = match asked {
             Asked::Message | Asked::Again => "message",
-            Asked::Standing(_) => "look",
+            Asked::Standing(_) => "wake-up",
             Asked::Told(_) => "told",
         };
         let told = notice.as_ref().map_or_else(|| ask.clone(), |notice| format!("{notice}\n\n{ask}"));
@@ -3006,7 +3006,7 @@ pub(crate) mod tests {
     }
 
     /// Lands the agent's commits (`tip`) as `landing` says, from `base`, while dev is at `now`, for work asked at
-    /// `place` by `asked_for` (none: a scheduled look, in the admin's name), its authorship checked as bringing them in
+    /// `place` by `asked_for` (none: a scheduled wake-up, in the admin's name), its authorship checked as bringing them in
     /// does.
     #[allow(clippy::too_many_arguments)]
     async fn landed_for(
@@ -3209,7 +3209,7 @@ pub(crate) mod tests {
         assert_eq!(newest_held_card(&state).await, Some(id));
         assert_eq!(dev().await, became(&state, &channel, &now).await);
 
-        // A scheduled look, which no one asked for, authors only as the agent: Bo's name on its commit is held.
+        // A scheduled wake-up, which no one asked for, authors only as the agent: Bo's name on its commit is held.
         let looked = agent_commits(&tree, &repo, &as_bo, &now, &[(&[("f.md", "f\n")], "docs: f")]);
         let done = landed_for(&state, &channel, &repo, &now, &now, &looked, Landing::Main, place, None).await;
         assert!(done.held && done.notice.as_ref().is_some_and(|n| n.english().contains("(on its own)")), "{:?}", done.notice);
@@ -3522,7 +3522,7 @@ pub(crate) mod tests {
         copy.own = Some((id, Some(9)));
         assert_eq!(asked_for_key(&copy), format!("agent_copy_for:{id}@{id}-9"));
         copy.own = None;
-        // A scheduled look's work is no one's: nothing is noted.
+        // A scheduled wake-up's work is no one's: nothing is noted.
         (copy.author, copy.asked_for) = (None, None);
         note_asked_for(&state, &copy).await;
         assert!(asked_for_earlier(&state, &copy).await.is_none());
@@ -4088,7 +4088,7 @@ pub(crate) mod tests {
         let (admin, member, agent, other_agent) = (party(1, false), party(2, false), party(3, true), party(4, true));
         assert_eq!(author_for(&member, &agent, false).map(|u| u.id), Some(2));
         assert_eq!(author_for(&admin, &agent, false).map(|u| u.id), Some(1));
-        // A scheduled look, in the admin's name, is the agent's own; so is what an agent asks.
+        // A scheduled wake-up, in the admin's name, is the agent's own; so is what an agent asks.
         assert!(author_for(&admin, &agent, true).is_none());
         assert!(author_for(&agent, &agent, false).is_none());
         assert!(author_for(&other_agent, &agent, false).is_none());

@@ -464,7 +464,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
         },
         None => view! {},
     };
-    let looks = crate::looks::section(store, id);
+    let wake_ups = crate::wakeups::section(store, id);
     let archived = crate::archived_reading::section(store, id);
     let memory = crate::memory::agent_section(store, id);
     let folders = if may_give_server {
@@ -541,8 +541,8 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
                 ul(class="divide-y divide-border text-sm") { (updates) (monitors) (subagents) (session) (context) (gpu) (reading_rights) }
             }
             div {
-                span(class="label") { (tr("Scheduled looks")) }
-                (looks)
+                span(class="label") { (tr("Wake-ups")) }
+                (wake_ups)
             }
             div {
                 span(class="label") { (tr("Archived channels")) }

@@ -1,7 +1,7 @@
 //! Read receipts: how far each party has read in each place (a conversation, or a thread in it), kept on the server so
 //! that every member sees who has read what. A person's page says what it shows them (`POST /api/channels/{id}/reads`),
 //! posting a message reads up to it, and an agent reads up to what it reads with its `read` tool (or what it is given
-//! to read: a scheduled look's thread), never up to what it is only told of (a notice, see `notices`). A mark only
+//! to read: a scheduled wake-up's thread), never up to what it is only told of (a notice, see `notices`). A mark only
 //! moves forward; each move is told to the conversation's members (`Event::Read`), who load the marks with the
 //! conversation (`GET /api/channels/{id}/reads`).
 //!

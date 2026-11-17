@@ -10,7 +10,7 @@
 //! there (`jobs::Job::unseen`); the agent's status says it is at work, never where. The agent may answer nothing, and
 //! Polybius says nothing of the work unless it changed something (where the changes went). What it writes there with
 //! its tools is posted as its own words, as usual; nothing else it writes is (see `speaking`). A session of its at work there takes it into its turn; other work under way there goes first (the
-//! notice waits for it, ten minutes at most); otherwise it runs as a scheduled look does (one run, going on from that
+//! notice waits for it, ten minutes at most); otherwise it runs as a scheduled wake-up does (one run, going on from that
 //! conversation's session), and what they ask of the agent there meanwhile goes first: the run gives way (stopped, as
 //! from the settings), so their message never waits on it, and the session goes on with it.
 //!

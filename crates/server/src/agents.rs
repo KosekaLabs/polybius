@@ -725,8 +725,11 @@ pub(crate) async fn carry_again(state: AppState, pending: crate::pending::Pendin
     carry(&state, &config, &agent, channel, message, true).await;
 }
 
-/// One scheduled look at a channel (see `looks`). A channel archived or deleted meanwhile is not looked in on.
-pub(crate) async fn look_in(state: &AppState, channel_id: Id, minutes: i64) -> Result<(), String> {
+/// One scheduled wake-up (see `wakeups`): the agent starts on its own, tied to no channel, with the rights of the head
+/// who turned its wake-ups on (`by`, while they are a head; else the workspace's first head), in a thread of its direct
+/// conversation with them, which goes on from one wake-up to the next. It says something only with its tools: its final
+/// text is never posted, only where its changes went.
+pub(crate) async fn wake_up(state: &AppState, minutes: i64, by: Option<Id>) -> Result<(), String> {
     let config = configured_in(&state.db).await.ok_or("there is no agent")?;
     if let Some(problem) = crate::work::unable(state, &config).await {
         return Err(problem);
@@ -736,79 +739,70 @@ pub(crate) async fn look_in(state: &AppState, channel_id: Id, minutes: i64) -> R
         .await
         .map_err(said)?
         .ok_or("the agent has no account")?;
-    let channel = crate::chat::channel_by_id(&state.db, channel_id).await.map_err(said)?;
-    let Some(channel) = channel.filter(|c| c.kind == ChannelKind::Channel && c.archived_at.is_none()) else {
-        tracing::info!("The agent does not look in on channel {channel_id}: it is gone or archived");
-        return Ok(());
-    };
-    // The look is for one of the channel's leads (the first of them in it), else the workspace's first head: its work
-    // has their rights.
     let users = crate::auth::all_users(&state.db).await.map_err(said)?;
-    let lead = channel
-        .members
-        .iter()
-        .find_map(|m| users.iter().find(|u| u.id == *m && !u.is_agent && polybius_protocol::access::leads(&channel, u.id)));
-    let head = || users.iter().find(|u| polybius_protocol::access::workspace_role(u) == polybius_protocol::Role::Head);
-    let admin = lead.or_else(head).cloned().ok_or("the workspace has no head")?;
-    let name = channel.name.clone();
-    let every = crate::looks::every(minutes);
-    let channel = crate::chat::add_member(state, channel, agent.id).await.map_err(said)?;
-    // Its thread there, made the first time (and again if it was deleted).
-    let key = format!("agent_schedule_thread_{}", channel.id);
-    let kept = crate::db::setting(&state.db, &key).await.map_err(said)?.and_then(|id| id.parse::<Id>().ok());
+    let head_of = |u: &&User| !u.is_agent && polybius_protocol::access::workspace_role(u) == polybius_protocol::Role::Head;
+    let head = by
+        .and_then(|id| users.iter().filter(head_of).find(|u| u.id == id))
+        .or_else(|| users.iter().find(head_of))
+        .cloned()
+        .ok_or("the workspace has no head")?;
+    let every = crate::wakeups::every(minutes);
+    let (channel, _) = crate::chat::direct_between(state, agent.id, head.id).await.map_err(said)?;
+    // Its thread there, made the first time (and again if it was deleted, or when they are another head's).
+    let key = crate::wakeups::place_key(agent.id);
+    let kept = crate::db::setting(&state.db, &key).await.map_err(said)?.and_then(|place| {
+        let (channel_id, root) = place.split_once(' ')?;
+        Some((channel_id.parse::<Id>().ok()?, root.parse::<Id>().ok()?))
+    });
     let root = match kept {
-        Some(id) if crate::chat::message_by_id(&state.db, id).await.map_err(said)?.is_some() => id,
+        Some((channel_id, id))
+            if channel_id == channel.id && crate::chat::message_by_id(&state.db, id).await.map_err(said)?.is_some() =>
+        {
+            id
+        }
         _ => {
             // (Polybius's words, as a notice of its own: the agent's come in the thread.)
-            let body = words(
-                "{agent} looks in on #{channel} here {every}, on its own, and says something when something needs a person.",
-            )
-            .with("agent", &agent.display_name)
-            .with("channel", &name)
-            .with("every", crate::looks::every_words(minutes));
+            let body = crate::wakeups::opening_words(&agent.display_name, &head.display_name, minutes);
             let root = crate::chat::post_notice(state, channel.id, &agent, None, &body.into()).await.map_err(said)?;
-            crate::db::set_setting(&state.db, &key, Some(&root.id.to_string())).await.map_err(said)?;
+            crate::db::set_setting(&state.db, &key, Some(&format!("{} {}", channel.id, root.id))).await.map_err(said)?;
             root.id
         }
     };
-    // The look goes on from the thread's newest message, in the name of whom it is for (whose rights it has).
+    // It goes on from the thread's newest message, in the name of the head it is for (whose rights it has).
     let thread = crate::chat::thread_messages(&state.db, root).await.map_err(said)?;
     let mut message = thread.last().cloned().ok_or("the thread is empty")?;
-    message.author_id = admin.id;
+    message.author_id = head.id;
     let standing = format!(
-        "No one has written: this is your scheduled look at #{name}, {every}, set up by the workspace's heads, for \
-         {admin}. Do what the workspace's {instructions} says to do on these looks for this channel: follow what \
-         is under way and act on what is due. If nothing needs a person, send nothing and answer only the word quiet; \
-         otherwise send here, with your workspace tools, a short message saying what they should know or decide (what \
-         is for someone in particular may go to them directly).",
-        admin = admin.display_name,
+        "No one has written: this is your scheduled wake-up, {every}, set up by {head}, a head of the workspace, with \
+         their rights. It is tied to no channel. Do what is due by your memory and the workspace's {instructions}: \
+         follow what is under way and act on what needs it. Say something only with your workspace tools (send here, \
+         or post where it belongs, to whoever should know); nothing you write otherwise is posted. If nothing needs a \
+         person, send nothing and answer only the word quiet.",
+        head = head.display_name,
         instructions = crate::work::INSTRUCTIONS
     );
     let place = (channel.id, Some(root));
-    let job = crate::jobs::Job::begin(state, &channel, place, agent.id, admin.id);
+    let job = crate::jobs::Job::begin(state, &channel, place, agent.id, head.id);
     let thinking = |active| Event::Thinking { channel_id: place.0, thread_root: place.1, user_id: agent.id, active };
     state.live.send(crate::chat::audience(&channel), thinking(true));
     let done =
         crate::work::work(state, &config, &agent, &channel, &message, &job, crate::work::Asked::Standing(&standing)).await;
-    // (Its members' progress line goes away even when the look was quiet and nothing is posted.)
+    // (The progress line goes away even when the wake-up was quiet and nothing is posted.)
     state.live.send(crate::chat::audience(&channel), thinking(false));
     let done = done?;
-    let quiet = quiet(&done.answer);
-    // (A look a restart cut short does not run again: the next one comes on time, so it is said only when it left
-    // changes. A quiet look says nothing, and only where its changes went is said, as when the agent sent what it had
-    // to say itself, through its tools: its final text has nothing to post then, see `speaking`.)
-    let answer = if quiet || done.resumes { String::new() } else { done.answer };
+    // (A wake-up a restart cut short does not run again: the next one comes on time, so it is said only when it left
+    // changes. Only where its changes went is said, as when the agent sent what it had to say itself.)
     let notice = match (done.resumes, done.notice) {
         (true, _) if done.changes.is_empty() => None,
-        (true, _) => Some(words("A restart of Polybius cut {agent}'s look short.").with("agent", &agent.display_name)),
+        (true, _) => Some(words("A restart of Polybius cut {agent}'s wake-up short.").with("agent", &agent.display_name)),
         (false, notice) => notice,
     };
-    let ending = Ending::of(answer, done.sent_here, notice, &done.changes);
+    let ending = Ending::of(String::new(), done.sent_here, notice, &done.changes);
     crate::ended::post(state, &channel, &agent, Some(root), None, ending).await;
     Ok(())
 }
 
-/// Whether the agent's answer says nothing: empty, or only the word quiet (on its scheduled looks, or when told someone
+/// Whether the agent's answer says nothing: empty, or only the word quiet (on its scheduled wake-ups, or when told someone
 /// came back, it answers so when nothing needs a person, and nothing is posted; nor is a turn that ends so text written
 /// outside a tool call, see `speaking`).
 pub(crate) fn quiet(answer: &str) -> bool {
