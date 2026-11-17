@@ -300,7 +300,7 @@ fn asked(by: &str, file: &str, at: usize, of: usize, part: &str) -> String {
     format!(
         "Here is part {at} of {of} of your old memory file ({file}), as it is, between the lines.\n\n-----\n{part}\n-----\n\n\
          Sort what is still worth knowing in it into your memory with `remember`, one memory for each thing:\n\
-         - a fact: what is true now, under a key that names it (`polybius.release.status`, `qwent.language`); one fact \
+         - a fact: what is true now, under a key that names it (`polybius.release.status`, `ada.language`); one fact \
          per thing, the latest state only;\n\
          - an episode: what happened, in a sentence or two, with its date, who and where;\n\
          - a skill: how something is done here, under a short slug as its key, as Markdown steps.\n\

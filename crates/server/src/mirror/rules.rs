@@ -356,7 +356,7 @@ impl Rewriter {
         self.rules.iter().any(|r| glob(&r.from, &lower, true))
     }
 
-    /// The domains the rewrites name, as patterns (`mainframe.example`, `*.ts.example`), those naming a host by at least
+    /// The domains the rewrites name, as patterns (`intranet.example`, `*.ts.example`), those naming a host by at least
     /// two of its parts (never `*.*`, which any file's name would match): a host named in a file is internal too.
     pub fn internal_hosts(&self) -> Vec<String> {
         self.rules

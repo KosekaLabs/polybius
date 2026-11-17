@@ -275,13 +275,13 @@ mod tests {
     #[test]
     fn a_text_is_searched_line_by_line() {
         let rewriter = Rewriter::new(
-            vec![AddressRewrite { from: "*@mainframe.example".into(), to: "github".into() }],
+            vec![AddressRewrite { from: "*@intranet.example".into(), to: "github".into() }],
             "x@users.noreply.invalid".into(),
             Default::default(),
         );
         let rules = Rules { words: vec!["garden".into()], rewriter, ..Rules::default() };
         let hosts = rules.rewriter.internal_hosts();
-        let body = "fine\nTOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789\nmail ada@mainframe.example\nsee https://mainframe.example:4444/\nthe Garden plan\ngardening\n";
+        let body = "fine\nTOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789\nmail ada@intranet.example\nsee https://intranet.example:4444/\nthe Garden plan\ngardening\n";
         let (found, total) = text(&rules, &hosts, Some("a.txt"), None, body, true);
         let kinds: Vec<(FindingKind, Option<u32>)> = found.iter().map(|f| (f.kind, f.line)).collect();
         assert_eq!(

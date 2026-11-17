@@ -8,7 +8,7 @@
 //! - `Layout::Legacy`, as every version before the new folders kept a workspace: everything in one data folder
 //!   (`POLYBIUS_DATA`), its database at the top, everything else in folders beside it, the program and its web client
 //!   wherever they were installed.
-//! - `Layout::V2`, the new folders (Amon, 2026-11-16): the program in its own folder, `~/.polybius/` (`bin/`, `web/`,
+//! - `Layout::V2`, the new folders: the program in its own folder, `~/.polybius/` (`bin/`, `web/`,
 //!   `env`, `keys/`, `logs/`, `build/`, `run/`, `terminals/`: see `program`), and the data in another, `~/polybius/`,
 //!   each workspace in `workspaces/<workspace>/` there: its `workspace.db`, `AGENTS.md`, `instructions-history/`,
 //!   `files/`, `avatars/`, `folders/`, `.removed/`, each agent's folder in `agents/<agent>/` (`home/`, `sessions/`,
@@ -1203,11 +1203,11 @@ pub(crate) mod tests {
     fn the_new_layout_puts_each_thing_in_its_place() {
         let (home, data) = (PathBuf::from("/home/ada/.polybius"), PathBuf::from("/home/ada/polybius"));
         let before = PathBuf::from("/home/ada/polybius-data");
-        let layout = Layout::v2(&home, &data, "koseka", "claude", Some(before.clone()));
-        let w = |name: &str| data.join("workspaces/koseka").join(name);
+        let layout = Layout::v2(&home, &data, "atlas", "claude", Some(before.clone()));
+        let w = |name: &str| data.join("workspaces/atlas").join(name);
         let h = |name: &str| home.join(name);
         let design = channel(7, "design", ChannelKind::Channel);
-        assert_eq!(layout.root(), data.join("workspaces/koseka"));
+        assert_eq!(layout.root(), data.join("workspaces/atlas"));
         assert_eq!(layout.shown_before(), before.as_path());
         assert_eq!(layout.before(), Layout::legacy(&before));
         for (path, expected) in [
@@ -1312,7 +1312,7 @@ pub(crate) mod tests {
         assert_eq!(Layout::found_with(other.clone(), home.clone(), true), Layout::legacy(&other));
         // Recorded: as it says (its program's folder recorded, not the one given).
         let recorded = root.join("recorded");
-        let layout = Layout::v2(root.join("elsewhere"), &recorded, "koseka", "claude", Some(old.clone()));
+        let layout = Layout::v2(root.join("elsewhere"), &recorded, "atlas", "claude", Some(old.clone()));
         std::fs::create_dir_all(&recorded).unwrap();
         write_record(&recorded, &layout.record().unwrap()).unwrap();
         assert_eq!(Layout::found_with(recorded.clone(), home.clone(), true), layout);
@@ -1321,10 +1321,10 @@ pub(crate) mod tests {
         assert_eq!(Layout::found_with(old.clone(), home.clone(), true), layout);
         // A data folder with its workspace and no record (restored, say): its one workspace and agent.
         let restored = root.join("restored");
-        std::fs::create_dir_all(restored.join("workspaces/koseka/agents/ada")).unwrap();
+        std::fs::create_dir_all(restored.join("workspaces/atlas/agents/ada")).unwrap();
         assert_eq!(
             Layout::found_with(restored.clone(), home.clone(), true),
-            Layout::v2(root.join("home"), &restored, "koseka", "ada", None)
+            Layout::v2(root.join("home"), &restored, "atlas", "ada", None)
         );
         // No program's folder given: `.polybius` in the data folder.
         assert_eq!(Layout::found_with(new.clone(), None, true).home(), Some(new.join(".polybius").as_path()));
@@ -1365,7 +1365,7 @@ pub(crate) mod tests {
 
     #[test]
     fn names_make_folder_names() {
-        assert_eq!(folder_slug("Koseka").as_deref(), Some("koseka"));
+        assert_eq!(folder_slug("Atlas").as_deref(), Some("atlas"));
         assert_eq!(folder_slug("  My team / 2026 ").as_deref(), Some("my-team-2026"));
         assert_eq!(folder_slug("…"), None);
     }

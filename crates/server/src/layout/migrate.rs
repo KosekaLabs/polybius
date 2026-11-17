@@ -1386,11 +1386,11 @@ mod tests {
             ("instructions-history/1.md", "# Old rules"),
             ("backups/2026-11-01-000000/polybius.db", "copy"),
             ("repositories/4.git/HEAD", "polybius"),
-            ("repositories/2.git/HEAD", "onyame"),
+            ("repositories/2.git/HEAD", "engine"),
             ("repositories/9.git/HEAD", "orphan"),
             ("repositories/.removed/direct-5.git/HEAD", "set aside"),
-            ("channels/onyame/data/runs/loss.log", "0.5"),
-            ("channels/onyame/notes.txt", "own"),
+            ("channels/engine/data/runs/loss.log", "0.5"),
+            ("channels/engine/notes.txt", "own"),
             ("agent/home/.claude/CLAUDE.md", "memory"),
             ("agent/proposals/AGENTS.md", "# Proposed"),
             ("agent/tmp/plan.md", "plan"),
@@ -1400,7 +1400,7 @@ mod tests {
             ("agent/work/polybius-kept-17/.git/HEAD", "kept"),
             ("agent/work/gone/.git/HEAD", "gone"),
             ("agent-sessions-work/4-9/polybius/.git/HEAD", "session copy"),
-            ("agent-sessions-work/aside/4-9-onyame-kept-18/.git/HEAD", "session kept"),
+            ("agent-sessions-work/aside/4-9-engine-kept-18/.git/HEAD", "session kept"),
             ("agent-targets/polybius/CACHEDIR.TAG", "cache"),
             ("agent-sessions/4-9/projects/-workspace/1.jsonl", "transcript"),
             ("agent-inbox/4-9/file.png", "png"),
@@ -1439,9 +1439,9 @@ mod tests {
             "[Service]\nExecStart=%h/polybius-release/polybius\nEnvironmentFile=%h/polybius-data/env\nRestart=on-failure\n",
         );
         let facts = Facts {
-            channels: vec![(2, "onyame".into(), true), (4, "polybius".into(), true), (5, String::new(), false)],
-            repositories: vec![("onyame".into(), 2), ("polybius".into(), 4)],
-            name: Some("Koseka".into()),
+            channels: vec![(2, "engine".into(), true), (4, "polybius".into(), true), (5, String::new(), false)],
+            repositories: vec![("engine".into(), 2), ("polybius".into(), 4)],
+            name: Some("Atlas".into()),
             backup_folder: Some(home.join("backups/polybius").display().to_string()),
         };
         let installed = Installed {
@@ -1460,7 +1460,7 @@ mod tests {
             Target {
                 home: self.home.join(".polybius"),
                 data: self.home.join("polybius"),
-                workspace: "koseka".into(),
+                workspace: "atlas".into(),
                 agent: "claude".into(),
             }
         }
@@ -1499,7 +1499,7 @@ mod tests {
         println!("{said}");
         execute(&plan, None, None).unwrap();
         let (h, d) = (sandbox.home.join(".polybius"), sandbox.home.join("polybius"));
-        let w = d.join("workspaces/koseka");
+        let w = d.join("workspaces/atlas");
         let text = |path: &Path| std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         for (path, expected) in [
             (w.join("workspace.db"), "db"),
@@ -1511,11 +1511,11 @@ mod tests {
             (w.join("instructions-history/1.md"), "# Old rules"),
             (w.join("backups/2026-11-01-000000/polybius.db"), "copy"),
             (w.join("channels/polybius/repository.git/HEAD"), "polybius"),
-            (w.join("channels/onyame/repository.git/HEAD"), "onyame"),
+            (w.join("channels/engine/repository.git/HEAD"), "engine"),
             (w.join(".removed/9.git/HEAD"), "orphan"),
             (w.join(".removed/direct-5.git/HEAD"), "set aside"),
-            (w.join("channels/onyame/data/runs/loss.log"), "0.5"),
-            (w.join("channels/onyame/notes.txt"), "own"),
+            (w.join("channels/engine/data/runs/loss.log"), "0.5"),
+            (w.join("channels/engine/notes.txt"), "own"),
             (w.join("agents/claude/home/.claude/CLAUDE.md"), "memory"),
             (w.join("agents/claude/home/proposals/AGENTS.md"), "# Proposed"),
             (w.join("agents/claude/home/tmp/plan.md"), "plan"),
@@ -1523,7 +1523,7 @@ mod tests {
             (w.join("channels/polybius/copies/claude@kept-17/.git/HEAD"), "kept"),
             (w.join("agents/claude/leftovers/work/gone/.git/HEAD"), "gone"),
             (w.join("channels/polybius/copies/claude@4-9/.git/HEAD"), "session copy"),
-            (w.join("channels/onyame/copies/claude@4-9-kept-18/.git/HEAD"), "session kept"),
+            (w.join("channels/engine/copies/claude@4-9-kept-18/.git/HEAD"), "session kept"),
             (w.join("channels/polybius/copies/claude@cache/CACHEDIR.TAG"), "cache"),
             (w.join("agents/claude/sessions/4-9/projects/-workspace/1.jsonl"), "transcript"),
             (w.join("agents/claude/inbox/4-9/file.png"), "png"),
@@ -1560,8 +1560,8 @@ mod tests {
         let old = &sandbox.data;
         assert_eq!(std::fs::read_link(old.join("env")).unwrap(), h.join("env"));
         assert_eq!(text(&old.join("env")), text(&h.join("env")));
-        assert_eq!(std::fs::read_link(old.join("channels/onyame/data")).unwrap(), w.join("channels/onyame/data"));
-        assert_eq!(text(&old.join("channels/onyame/data/runs/loss.log")), "0.5", "the old path still leads there");
+        assert_eq!(std::fs::read_link(old.join("channels/engine/data")).unwrap(), w.join("channels/engine/data"));
+        assert_eq!(text(&old.join("channels/engine/data/runs/loss.log")), "0.5", "the old path still leads there");
         assert_eq!(text(&old.join("repositories/4.git/HEAD")), "polybius");
         assert!(old.join("polybius.db").is_dir() && d.join("polybius.db").is_dir());
         assert_eq!(super::super::read_moved(old), Some(d.clone()));
@@ -1570,7 +1570,7 @@ mod tests {
         assert!(!old.join(JOURNAL).exists() && !d.join(UNDER_WAY).exists() && d.join(RECORD).is_file());
         // Found from either folder, the workspace is in its new place.
         let found = Layout::found_with(old.clone(), None, true);
-        assert_eq!(found, Layout::v2(&h, &d, "koseka", "claude", Some(old.clone())));
+        assert_eq!(found, Layout::v2(&h, &d, "atlas", "claude", Some(old.clone())));
         assert_eq!(Layout::found_with(d.clone(), None, true), found);
         assert!(super::super::guard(&found).is_ok());
         // Undone, everything is as it was (but the folders it made, and what the old folder holds it with).
@@ -1609,7 +1609,7 @@ mod tests {
         let mut again = cut.clone();
         again.done.truncate(halfway.saturating_sub(3));
         execute(&cut.plan, Some(again), None).unwrap();
-        let w = sandbox.home.join("polybius/workspaces/koseka");
+        let w = sandbox.home.join("polybius/workspaces/atlas");
         assert_eq!(std::fs::read_to_string(w.join("channels/polybius/repository.git/HEAD")).unwrap(), "polybius");
         assert_eq!(std::fs::read_to_string(sandbox.home.join(".polybius/keys/push.key")).unwrap(), "push");
         assert!(!sandbox.data.join(JOURNAL).exists());

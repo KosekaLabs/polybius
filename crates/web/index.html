@@ -48,8 +48,6 @@
 					top = localStorage.getItem("polybius-status-bar") || top
 					sidebar = localStorage.getItem("polybius-sidebar-width")
 				} catch {}
-				// The default theme had another name before it was "mono".
-				if (theme === "koseka") theme = "mono"
 				const dark = mode === "dark" || (mode === "system" && matchMedia("(prefers-color-scheme: dark)").matches)
 				document.documentElement.dataset.theme = theme
 				document.documentElement.dataset.mode = dark ? "dark" : "light"

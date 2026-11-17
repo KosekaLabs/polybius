@@ -140,7 +140,7 @@ struct Notice<'a> {
     who: &'a str,
     /// What they did, and where ("wrote to you in your direct conversation").
     whereabouts: &'a str,
-    /// The place as `read` takes it (`@amon`, `#design`).
+    /// The place as `read` takes it (`@ada`, `#design`).
     from: &'a str,
     thread: Option<Id>,
     /// The message that asks.
@@ -185,7 +185,7 @@ impl Notice<'_> {
     }
 }
 
-/// Names in a list: "Kai", "Kai and Qwent", "Kai, Qwent and Amon".
+/// Names in a list: "Ada", "Ada and Bo", "Ada, Bo and Cy".
 fn listed(names: &[String]) -> String {
     match names {
         [] => String::new(),
@@ -223,20 +223,20 @@ mod tests {
     #[test]
     fn notices_say_who_where_how_many_and_when() {
         let direct = Notice {
-            who: "Amon",
+            who: "Ada",
             whereabouts: "wrote to you in your direct conversation",
-            from: "@amon",
+            from: "@ada",
             thread: None,
             request: 812,
             hint: false,
         };
         assert_eq!(
-            said(&direct, &summary(2, &["Amon"], 0)),
-            "Amon wrote to you in your direct conversation (2 new messages, the last at 18:00 UTC). Read them with your \
-             `read` tool: {\"from\": \"@amon\", \"new\": true}."
+            said(&direct, &summary(2, &["Ada"], 0)),
+            "Ada wrote to you in your direct conversation (2 new messages, the last at 18:00 UTC). Read them with your \
+             `read` tool: {\"from\": \"@ada\", \"new\": true}."
         );
         let thread = Notice {
-            who: "Kai",
+            who: "Bo",
             whereabouts: "mentioned you in a thread of #design",
             from: "#design",
             thread: Some(123),
@@ -244,29 +244,29 @@ mod tests {
             hint: false,
         };
         assert_eq!(
-            said(&thread, &summary(1, &["Kai"], 0)),
-            "Kai mentioned you in a thread of #design (1 new message, the last at 18:00 UTC). Read it with your `read` \
+            said(&thread, &summary(1, &["Bo"], 0)),
+            "Bo mentioned you in a thread of #design (1 new message, the last at 18:00 UTC). Read it with your `read` \
              tool: {\"from\": \"#design\", \"thread\": 123, \"new\": true}."
         );
         // Several people, edits, a new session: one notice says it all.
-        let several = said(&Notice { hint: true, ..thread }, &summary(3, &["Qwent", "Kai", "Amon"], 1));
+        let several = said(&Notice { hint: true, ..thread }, &summary(3, &["Cy", "Bo", "Ada"], 1));
         assert_eq!(
             several,
-            "Kai mentioned you in a thread of #design (3 new messages and 1 message you had read, edited since, from \
-             Qwent, Kai and Amon, the last at 18:00 UTC). Read them with your `read` tool: {\"from\": \"#design\", \
+            "Bo mentioned you in a thread of #design (3 new messages and 1 message you had read, edited since, from \
+             Cy, Bo and Ada, the last at 18:00 UTC). Read them with your `read` tool: {\"from\": \"#design\", \
              \"thread\": 123, \"new\": true}. Your session there is new: if you need what came before, read it too \
              (`new` false, and `before` to page back)."
         );
         // Only an edit; or nothing new left (it read it already, with `read`).
         assert_eq!(
             said(&thread, &summary(0, &[], 2)),
-            "Kai mentioned you in a thread of #design (2 messages you had read, edited since). Read them with your \
+            "Bo mentioned you in a thread of #design (2 messages you had read, edited since). Read them with your \
              `read` tool: {\"from\": \"#design\", \"thread\": 123, \"new\": true}."
         );
         assert_eq!(
             said(&direct, &summary(0, &[], 0)),
-            "Amon wrote to you in your direct conversation (message 812, which you have read already). Read it again \
-             with your `read` tool if you need to: {\"from\": \"@amon\"}."
+            "Ada wrote to you in your direct conversation (message 812, which you have read already). Read it again \
+             with your `read` tool if you need to: {\"from\": \"@ada\"}."
         );
         assert_eq!(listed(&["A".into(), "B".into()]), "A and B");
     }

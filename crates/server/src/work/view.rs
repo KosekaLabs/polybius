@@ -753,7 +753,7 @@ mod tests {
             assert_eq!(view.shown(&host), Some(PathBuf::from(shown)), "{shown}");
         }
         // Nothing else: not the server's other paths, nor what is hidden, nor what another bind covers.
-        for shown in ["/etc/passwd", "/workspace", "/workspace/other", "/srv/runs/backups/polybius.db", "/home/amon"] {
+        for shown in ["/etc/passwd", "/workspace", "/workspace/other", "/srv/runs/backups/polybius.db", "/home/ops"] {
             assert_eq!(view.host_of(Path::new(shown)), None, "{shown}");
         }
         for host in [at("polybius.db"), at("agent/home/tmp/old.png"), at("agent/work/other"), at("agent/inbox/3/a.png")] {
@@ -917,14 +917,14 @@ mod tests {
 
     #[test]
     fn the_home_and_the_reserved_paths() {
-        let root = Path::new("/home/amon/space");
-        let server = Some(Path::new("/home/amon"));
+        let root = Path::new("/home/ops/space");
+        let server = Some(Path::new("/home/ops"));
         assert_eq!(home_with(root, server, "claude"), PathBuf::from("/home/claude"));
         // A name that leads to the server's home or the workspace, or names no folder of its own: a plain one.
-        for odd in ["amon", "..", ".hidden", "", "a/b", "Claude"] {
+        for odd in ["ops", "..", ".hidden", "", "a/b", "Claude"] {
             assert_eq!(home_with(root, server, odd), PathBuf::from("/home/agent"), "{odd:?}");
         }
-        assert_eq!(home_with(Path::new("/home/agent/space"), server, "amon"), PathBuf::from("/home/polybius-agent"));
+        assert_eq!(home_with(Path::new("/home/agent/space"), server, "ops"), PathBuf::from("/home/polybius-agent"));
         let layout = Layout::legacy("/srv/space");
         let reserved = reserved(&layout, "claude");
         for path in ["/workspace", "/opt/polybius", "/run/polybius", "/opt/node", "/opt/cargo"] {

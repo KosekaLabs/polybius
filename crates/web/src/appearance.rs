@@ -95,11 +95,7 @@ pub fn current() -> Appearance {
 /// The choice remembered on this device, or the defaults (the house style, following the system).
 pub fn remembered() -> (Theme, Mode) {
     let get = |key| storage().and_then(|s| s.get_item(key).ok().flatten());
-    // The default theme had another name before it was "mono"; a device that chose it keeps it.
-    let theme = get(THEME_KEY)
-        .map(|id| if id == "koseka" { "mono".to_owned() } else { id })
-        .and_then(|id| Theme::of_id(&id))
-        .unwrap_or_default();
+    let theme = get(THEME_KEY).and_then(|id| Theme::of_id(&id)).unwrap_or_default();
     let mode = match get(MODE_KEY).as_deref() {
         Some("light") => Mode::Light,
         Some("dark") => Mode::Dark,
