@@ -652,6 +652,15 @@ fn appearance_card() -> View {
             p(class="hint") {
                 (tr("For the app on an iPhone's home screen, on this device. Automatic: the app goes under the status bar in a dark mode only. Always under the app: in a light mode too, to see how iOS draws the clock there. Close the app and open it again for a change to apply."))
             }
+            (if crate::appearance::bar_drawn_by_ios() {
+                view! {
+                    p(class="hint text-text") {
+                        (tr("On this device, iOS draws its status bar above the app, whatever is chosen here: nothing can go under the clock. Some versions of iOS do this to every home-screen app (since iOS 26.1)."))
+                    }
+                }
+            } else {
+                view! {}
+            })
         }
     };
     card(tr("Appearance"), "", content)

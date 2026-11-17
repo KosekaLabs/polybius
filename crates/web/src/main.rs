@@ -73,5 +73,9 @@ fn main() {
     i18n::start();
     api::start_workspace();
     appearance::register_service_worker();
+    // What index.html shows while the app loads goes: the app takes its place (its own "Connecting…" first).
+    if let Some(boot) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id("boot")) {
+        boot.remove();
+    }
     sycamore::render(app::App);
 }
