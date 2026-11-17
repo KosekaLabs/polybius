@@ -128,13 +128,13 @@ pub async fn grant(state: &AppState, by: Option<&Access>, user_id: Id, on: bool)
                         return Err(ApiError::Forbidden("Only an admin, or the head who let them, takes this back.".into()));
                     }
                 }
-                crate::access::set_grant(&state.db, user_id, crate::access::MONITOR_PASSED, on, Some(by.me.id)).await?;
+                crate::access::set_grant(state, user_id, crate::access::MONITOR_PASSED, on, Some(by.me.id)).await?;
             }
             _ => {
                 let by = by.map(|b| b.me.id);
-                crate::access::set_grant(&state.db, user_id, crate::access::MONITOR, on, by).await?;
+                crate::access::set_grant(state, user_id, crate::access::MONITOR, on, by).await?;
                 if !on {
-                    crate::access::set_grant(&state.db, user_id, crate::access::MONITOR_PASSED, false, None).await?;
+                    crate::access::set_grant(state, user_id, crate::access::MONITOR_PASSED, false, None).await?;
                 }
             }
         }
@@ -177,7 +177,7 @@ pub async fn live(
         Err(refused) => return refused.into_response(),
     };
     let session = crate::auth::session_hash(&headers).unwrap_or_default();
-    upgrade.on_upgrade(move |socket| watch(socket, state.db, session))
+    upgrade.on_upgrade(move |socket| watch(socket, state, session))
 }
 
 /// The monitor's routes.
@@ -186,16 +186,15 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// Whether the session (by its token's hash) is still open, and its person may still watch.
-async fn still_watching(db: &Db, session: &str) -> bool {
-    let condition = format!("id = (SELECT user_id FROM sessions WHERE token_hash = ?1 AND expires_at > {})", now());
-    match crate::auth::user_where(db, &condition, session).await {
-        Ok(Some((user, _))) => may_monitor(db, &user).await,
+async fn still_watching(state: &AppState, session: &str) -> bool {
+    match crate::auth::session_person(state, session).await {
+        Ok(Some(user)) => may_monitor(&state.db, &user).await,
         _ => false,
     }
 }
 
 /// Shows the server to one viewer: what was kept, then each sample, until they leave or may no longer watch.
-async fn watch(socket: WebSocket, db: Db, session: String) {
+async fn watch(socket: WebSocket, state: AppState, session: String) {
     let monitor = shared();
     let mut frames = monitor.frames.subscribe();
     let _watching = monitor.watch();
@@ -210,7 +209,7 @@ async fn watch(socket: WebSocket, db: Db, session: String) {
     loop {
         tokio::select! {
             _ = check.tick() => {
-                if !still_watching(&db, &session).await {
+                if !still_watching(&state, &session).await {
                     break;
                 }
             },

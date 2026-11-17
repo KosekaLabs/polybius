@@ -2714,6 +2714,61 @@
 		text-overflow: ellipsis;
 	}
 
+	/* A "new" marker in a menu of actions (a workspace with something unread, in the switcher). */
+	.menu-dot {
+		margin-left: calc(var(--space) / 2);
+	}
+
+	/* The switcher (workspaces.rs): the workspace's picture and name at the top of the sidebar, a pill that lights
+	   under the pointer and opens the menu of one's workspaces. Its picture keeps the inset of the rows' below. */
+	.workspace-switch {
+		display: flex;
+		min-width: 0;
+		flex: 1 1 auto;
+		align-items: center;
+		gap: var(--space);
+		margin-left: calc(var(--space) / 2);
+		padding-right: var(--space);
+		border-radius: 999px;
+		color: rgb(var(--text));
+		text-align: left;
+		transition: background-color var(--fast) var(--ease);
+	}
+
+	.workspace-switch:hover,
+	.workspace-switch:focus-visible,
+	.workspace-switch[aria-expanded="true"] {
+		background-color: var(--hover);
+	}
+
+	.workspace-chevron {
+		display: inline-grid;
+		flex: none;
+		place-items: center;
+		color: rgb(var(--muted));
+	}
+
+	/* Something unread in another workspace: the "new" marker on the switcher's picture, at its upper right. */
+	.workspace-dot {
+		position: absolute;
+		top: -0.0625rem;
+		right: -0.0625rem;
+		width: 0.5625rem;
+		height: 0.5625rem;
+		pointer-events: none;
+		animation: appear var(--fast) var(--ease);
+	}
+
+	/* A group of the settings (Workspace, Installation): its title over its cards. */
+	.settings-group {
+		padding: var(--space) var(--space) 0;
+		color: rgb(var(--muted));
+		font-size: 0.8125rem;
+		font-weight: 600;
+		letter-spacing: 0.04em;
+		text-transform: uppercase;
+	}
+
 	/* A tooltip (tips.js): a small pill of glass saying what the control under the mouse, or at the keyboard's focus,
 	   does. It fades in a little after the pointer comes to rest, above the control or below it, inside the window. */
 	.tooltip {

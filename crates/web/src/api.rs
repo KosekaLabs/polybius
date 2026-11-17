@@ -46,7 +46,107 @@ async fn read<T: DeserializeOwned>(response: Response) -> ApiResult<T> {
 /// no change without it.
 pub const FROM_POLYBIUS: (&str, &str) = ("x-polybius", "1");
 
+thread_local! {
+    /// The workspace this page shows (its slug), once known: from the address (`?w=<slug>`), else the one this device
+    /// showed last, else the one the server answers first. Every call to the API goes to it.
+    static WORKSPACE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Where this device keeps the workspace it showed last.
+const LAST_WORKSPACE: &str = "polybius-workspace";
+
+/// The workspace this page shows, if known.
+pub fn workspace() -> Option<String> {
+    WORKSPACE.with(|w| w.borrow().clone())
+}
+
+/// Shows `slug` from now on: the API's calls go to it, the address names it (`?w=<slug>`) and this device remembers
+/// it.
+pub fn set_workspace(slug: &str) {
+    WORKSPACE.with(|w| *w.borrow_mut() = Some(slug.to_owned()));
+    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+        let _ = storage.set_item(LAST_WORKSPACE, slug);
+    }
+    name_in_address(slug);
+}
+
+/// The address with `?w=<slug>` in it (the rest kept), so a reload or a shared link opens the same workspace.
+fn name_in_address(slug: &str) {
+    let Some(window) = web_sys::window() else { return };
+    let Ok(href) = window.location().href() else { return };
+    let Ok(url) = web_sys::Url::new(&href) else { return };
+    if url.search_params().get("w").as_deref() == Some(slug) {
+        return;
+    }
+    url.search_params().set("w", slug);
+    if let Ok(history) = window.history() {
+        let _ = history.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&url.href()));
+    }
+}
+
+/// Reads the workspace the page is to show when it starts: the address's `?w=`, else the one this device showed last.
+pub fn start_workspace() {
+    let Some(window) = web_sys::window() else { return };
+    let named = window
+        .location()
+        .search()
+        .ok()
+        .and_then(|search| web_sys::UrlSearchParams::new_with_str(&search).ok())
+        .and_then(|params| params.get("w"))
+        .filter(|slug| valid_slug(slug));
+    let remembered = || {
+        window.local_storage().ok().flatten().and_then(|s| s.get_item(LAST_WORKSPACE).ok().flatten()).filter(|s| valid_slug(s))
+    };
+    if let Some(slug) = named.or_else(remembered) {
+        WORKSPACE.with(|w| *w.borrow_mut() = Some(slug));
+    }
+}
+
+/// Forgets the workspace this device showed (one the person is not, or no longer, in), and opens Polybius without it.
+pub fn forget_workspace() {
+    WORKSPACE.with(|w| *w.borrow_mut() = None);
+    let Some(window) = web_sys::window() else { return };
+    if let Some(storage) = window.local_storage().ok().flatten() {
+        let _ = storage.remove_item(LAST_WORKSPACE);
+    }
+    let _ = window.location().set_href("/");
+}
+
+/// Asks the API with no workspace named (signing in: the person's own first one answers), and this device forgets
+/// the one it showed (another person's, maybe).
+pub fn unset_workspace() {
+    WORKSPACE.with(|w| *w.borrow_mut() = None);
+    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+        let _ = storage.remove_item(LAST_WORKSPACE);
+    }
+}
+
+/// Opens another workspace: the page loads again, showing it.
+pub fn open_workspace(slug: &str) {
+    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+        let _ = storage.set_item(LAST_WORKSPACE, slug);
+    }
+    if let Some(window) = web_sys::window() {
+        let _ = window.location().set_href(&format!("/?w={}", crate::markdown::encode(slug)));
+    }
+}
+
+/// Whether a workspace's slug could be one (what the server makes them of), before any is sent.
+fn valid_slug(slug: &str) -> bool {
+    (2..=32).contains(&slug.len()) && slug.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// A path of the API (`/api/...`) as this page asks it: in the workspace it shows (`/api/w/<slug>/...`), once known.
+/// Anything else is left as it is.
+pub fn ws_path(path: &str) -> String {
+    match (path.strip_prefix("/api/"), workspace()) {
+        (Some(rest), Some(slug)) if !rest.starts_with("w/") => format!("/api/w/{slug}/{rest}"),
+        _ => path.to_owned(),
+    }
+}
+
 async fn send<T: DeserializeOwned>(request: RequestBuilder, body: Option<&impl Serialize>) -> ApiResult<T> {
+    // (The path was put in the workspace by the functions below.)
     let request = request.header(FROM_POLYBIUS.0, FROM_POLYBIUS.1);
     let request = match body {
         Some(body) => request.json(body).map_err(|_| ApiError::offline())?,
@@ -59,12 +159,12 @@ async fn send<T: DeserializeOwned>(request: RequestBuilder, body: Option<&impl S
 const NO_BODY: Option<&()> = None;
 
 pub async fn get<T: DeserializeOwned>(path: &str) -> ApiResult<T> {
-    send(Request::get(path), NO_BODY).await
+    send(Request::get(&ws_path(path)), NO_BODY).await
 }
 
 /// A file's bytes (a repository's file, say), or the sentence the server gave.
 pub async fn get_bytes(path: &str) -> ApiResult<Vec<u8>> {
-    let response = Request::get(path).send().await.map_err(|_| ApiError::offline())?;
+    let response = Request::get(&ws_path(path)).send().await.map_err(|_| ApiError::offline())?;
     if !response.ok() {
         return read::<()>(response).await.map(|()| Vec::new());
     }
@@ -72,20 +172,20 @@ pub async fn get_bytes(path: &str) -> ApiResult<Vec<u8>> {
 }
 
 pub async fn post<T: DeserializeOwned>(path: &str, body: &impl Serialize) -> ApiResult<T> {
-    send(Request::post(path), Some(body)).await
+    send(Request::post(&ws_path(path)), Some(body)).await
 }
 
 pub async fn patch<T: DeserializeOwned>(path: &str, body: &impl Serialize) -> ApiResult<T> {
-    send(Request::patch(path), Some(body)).await
+    send(Request::patch(&ws_path(path)), Some(body)).await
 }
 
 pub async fn delete<T: DeserializeOwned>(path: &str) -> ApiResult<T> {
-    send(Request::delete(path), NO_BODY).await
+    send(Request::delete(&ws_path(path)), NO_BODY).await
 }
 
 /// DELETE with a body (what to forget).
 pub async fn delete_with<T: DeserializeOwned>(path: &str, body: &impl Serialize) -> ApiResult<T> {
-    send(Request::delete(path), Some(body)).await
+    send(Request::delete(&ws_path(path)), Some(body)).await
 }
 
 /// Uploads a file (a `Blob` or a `File`) to send with a message.
@@ -95,7 +195,7 @@ pub async fn upload(blob: &web_sys::Blob, name: &str, voice_ms: Option<i64>) -> 
         path.push_str(&format!("&kind=voice&duration_ms={ms}"));
     }
     let mime = blob.type_();
-    let request = Request::post(&path)
+    let request = Request::post(&ws_path(&path))
         .header(FROM_POLYBIUS.0, FROM_POLYBIUS.1)
         .header("content-type", if mime.is_empty() { "application/octet-stream" } else { &mime })
         .body(wasm_bindgen::JsValue::from(blob.clone()))
@@ -107,7 +207,7 @@ pub async fn upload(blob: &web_sys::Blob, name: &str, voice_ms: Option<i64>) -> 
 /// Adds a file to a conversation's project folder.
 pub async fn upload_to_folder(channel_id: i64, path: &str, blob: &web_sys::Blob) -> ApiResult<()> {
     let url = format!("/api/channels/{channel_id}/raw?path={}", crate::markdown::encode(path));
-    let request = Request::post(&url)
+    let request = Request::post(&ws_path(&url))
         .header(FROM_POLYBIUS.0, FROM_POLYBIUS.1)
         .header("content-type", "application/octet-stream")
         .body(wasm_bindgen::JsValue::from(blob.clone()))
@@ -118,15 +218,16 @@ pub async fn upload_to_folder(channel_id: i64, path: &str, blob: &web_sys::Blob)
 
 /// PUT, for notes.
 pub async fn put<T: DeserializeOwned>(path: &str, body: &impl Serialize) -> ApiResult<T> {
-    send(Request::put(path), Some(body)).await
+    send(Request::put(&ws_path(path)), Some(body)).await
 }
 
 /// Sends raw bytes (a picture) with `method`, and decodes the answer.
 pub async fn send_blob<T: DeserializeOwned>(method: &str, path: &str, blob: &web_sys::Blob) -> ApiResult<T> {
     let mime = blob.type_();
+    let path = ws_path(path);
     let builder = match method {
-        "PUT" => Request::put(path),
-        _ => Request::post(path),
+        "PUT" => Request::put(&path),
+        _ => Request::post(&path),
     };
     let request = builder
         .header(FROM_POLYBIUS.0, FROM_POLYBIUS.1)

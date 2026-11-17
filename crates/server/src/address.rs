@@ -192,14 +192,14 @@ pub async fn change(state: &AppState, port: u16) -> ApiResult<String> {
     if port == 0 {
         return Err(ApiError::BadRequest("A port is a number from 1 to 65535.".into()));
     }
-    let old = port_in(&state.db).await?;
+    let old = port_in(&state.accounts).await?;
     let own = own_address().map_err(|_| ApiError::Internal)?;
     if through_tailscale() {
         if port == own.port() && !own.ip().is_loopback() {
             return Err(ApiError::BadRequest(format!("Port {port} is Polybius's own: choose another.")));
         }
         point_tailscale(port, own).await.map_err(ApiError::Conflict)?;
-        set_setting(&state.db, port_setting(), Some(&port.to_string())).await?;
+        set_setting(&state.accounts, port_setting(), Some(&port.to_string())).await?;
         // The old port is let go only if it passed on to Polybius (never someone else's).
         if old != port
             && tailscale_on(old).await.ok().flatten().is_some_and(|proxy| proxy == format!("http://{own}"))
@@ -211,7 +211,7 @@ pub async fn change(state: &AppState, port: u16) -> ApiResult<String> {
         // Something in front of Polybius (a web server, a tunnel) has the address people open: its port is set there.
         return Err(ApiError::Conflict(format!(
             "People reach Polybius through {}, which passes them on to it: change the port there.",
-            url_in(&state.db).await?
+            url_in(&state.accounts).await?
         )));
     } else if let Some(listeners) = LISTENERS.get() {
         if port != old {
@@ -219,16 +219,16 @@ pub async fn change(state: &AppState, port: u16) -> ApiResult<String> {
             let listener = tokio::net::TcpListener::bind(at)
                 .await
                 .map_err(|e| ApiError::Conflict(format!("Polybius cannot listen on port {port}: {e}.")))?;
-            set_setting(&state.db, port_setting(), Some(&port.to_string())).await?;
+            set_setting(&state.accounts, port_setting(), Some(&port.to_string())).await?;
             let _ = listeners.send(listener);
         }
     } else {
-        set_setting(&state.db, port_setting(), Some(&port.to_string())).await?;
+        set_setting(&state.accounts, port_setting(), Some(&port.to_string())).await?;
     }
     if port != old {
         tracing::info!("Polybius moved from port {old} to port {port}.");
     }
-    url_in(&state.db).await
+    url_in(&state.accounts).await
 }
 
 /// What an admin sees of the address.
@@ -239,7 +239,7 @@ async fn overview(db: &Db) -> ApiResult<Address> {
 /// `GET /api/address`: where people reach Polybius (admins only).
 pub async fn view(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Address>> {
     crate::access::require_of(&state.db, &me, polybius_protocol::access::Act::SetAddress).await?;
-    Ok(Json(overview(&state.db).await?))
+    Ok(Json(overview(&state.accounts).await?))
 }
 
 /// `PUT /api/address`: an admin moves Polybius to another port.
@@ -251,7 +251,7 @@ pub async fn edit(
     crate::access::require_of(&state.db, &me, polybius_protocol::access::Act::SetAddress).await?;
     to_completion(async move {
         change(&state, form.port).await?;
-        Ok(Json(overview(&state.db).await?))
+        Ok(Json(overview(&state.accounts).await?))
     })
     .await
 }

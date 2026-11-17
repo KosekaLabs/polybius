@@ -343,7 +343,8 @@ pub async fn workspace(State(state): State<AppState>, CurrentUser(me): CurrentUs
     let version = crate::deploy::running(&state.layout);
     let update_available = crate::updates::mark_for(&me);
     let read_states = crate::reads::states(&state.db, me.id).await?;
-    let language = crate::db::setting(&state.db, &crate::profile::language_key(me.id)).await?;
+    let language = crate::db::setting(&state.accounts, &crate::profile::language_key(me.id)).await?;
+    let workspaces = crate::workspaces::entries_for(&state.install, me.id).await?;
     Ok(Json(Workspace {
         me,
         users,
@@ -362,6 +363,8 @@ pub async fn workspace(State(state): State<AppState>, CurrentUser(me): CurrentUs
         update_available,
         read_states,
         language,
+        slug: state.workspace.slug.clone(),
+        workspaces,
     }))
 }
 

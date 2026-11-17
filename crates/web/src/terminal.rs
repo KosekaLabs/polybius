@@ -302,7 +302,7 @@ fn options() -> JsValue {
 fn socket_url(id: Id) -> Option<String> {
     let location = web_sys::window()?.location();
     let scheme = if location.protocol().ok()? == "https:" { "wss" } else { "ws" };
-    Some(format!("{scheme}://{}/api/terminal/sessions/{id}/ws", location.host().ok()?))
+    Some(format!("{scheme}://{}{}", location.host().ok()?, crate::api::ws_path(&format!("/api/terminal/sessions/{id}/ws"))))
 }
 
 /// Sends what is typed into a terminal to the server.

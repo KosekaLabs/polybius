@@ -205,7 +205,12 @@ impl Files<'_> {
 
 /// A repository's file, as the browser asks for it.
 fn repo_file(repo: &RepoContext, path: &str) -> String {
-    format!("/api/channels/{}/repository/blob?rev={}&path={}", repo.channel_id, encode(repo.rev), encode(path))
+    crate::api::ws_path(&format!(
+        "/api/channels/{}/repository/blob?rev={}&path={}",
+        repo.channel_id,
+        encode(repo.rev),
+        encode(path)
+    ))
 }
 
 /// An attribute's value in an HTML tag's text (`img src="x" alt='y'`), if it has it.
@@ -559,11 +564,11 @@ fn render_in(source: &str, usernames: &[String], context: Context, files: &mut F
             }
             Event::Start(Tag::Image { link_type, dest_url, title, id }) => {
                 let url = match (note, repo) {
-                    (Some(note), _) if !dest_url.contains(':') => format!(
+                    (Some(note), _) if !dest_url.contains(':') => crate::api::ws_path(&format!(
                         "/api/channels/{}/raw?path={}",
                         note.channel_id,
                         encode(&resolve(folder_of(note.path), &dest_url))
-                    ),
+                    )),
                     (_, Some(repo)) if !dest_url.contains(':') => repo_file(repo, &repo_path(repo, &dest_url)),
                     _ if safe_url(&dest_url) => dest_url.into_string(),
                     _ => String::new(),

@@ -238,7 +238,7 @@ impl Party {
             username: user.username.clone(),
             name: user.display_name.clone(),
             role,
-            picture: user.avatar.map(|version| format!("/api/users/{}/avatar?v={version}", user.id)),
+            picture: user.avatar.map(|version| crate::api::ws_path(&format!("/api/users/{}/avatar?v={version}", user.id))),
             initials: crate::ui::initials(&user.display_name),
             tone: user.id.rem_euclid(3),
             agent: user.is_agent,

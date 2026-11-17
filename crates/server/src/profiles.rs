@@ -189,7 +189,29 @@ pub async fn profile(
             manages: false,
         })
         .collect();
-    Ok(Json(PartyProfile { party: party.id, projects, project: query.project, commits }))
+    let workspaces = shared_workspaces(&state, &me, party.id).await?;
+    Ok(Json(PartyProfile { party: party.id, projects, project: query.project, commits, workspaces }))
+}
+
+/// The workspaces `me` and `party` are both in (the first first), the party's role in each, and the channels they lead
+/// there that `me` sees (those `me` is in; every one for a head there).
+async fn shared_workspaces(state: &AppState, me: &User, party: Id) -> ApiResult<Vec<polybius_protocol::SharedWorkspace>> {
+    let mine = crate::accounts::memberships(&state.accounts, me.id).await?;
+    let mut shared = Vec::new();
+    for (row, role) in crate::accounts::memberships(&state.accounts, party).await? {
+        let Some((_, my_role)) = mine.iter().find(|(w, _)| w.id == row.id) else { continue };
+        let Some(workspace) = state.install.by_id(row.id) else { continue };
+        let name = crate::space::space(&workspace.db).await?.name;
+        let head = *my_role == polybius_protocol::Role::Head;
+        let leads = crate::chat::all_channels(&workspace.db)
+            .await?
+            .into_iter()
+            .filter(|c| polybius_protocol::access::leads(c, party) && (head || c.members.contains(&me.id)))
+            .map(|c| c.shown_name().to_owned())
+            .collect();
+        shared.push(polybius_protocol::SharedWorkspace { slug: row.slug, name, role, leads });
+    }
+    Ok(shared)
 }
 
 #[cfg(test)]

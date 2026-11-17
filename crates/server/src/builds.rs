@@ -136,15 +136,15 @@ pub(crate) async fn set(state: &AppState, form: &EditBuilds) -> ApiResult<Settin
         return Err(ApiError::BadRequest(format!("Keep each folder under 1 to {MAX_BUILD_LIMIT_GB} GB.")));
     }
     if let Some(on) = form.on {
-        set_setting(&state.db, ON, Some(if on { "1" } else { "0" })).await?;
+        set_setting(&state.accounts, ON, Some(if on { "1" } else { "0" })).await?;
     }
     if let Some(days) = form.unused_days {
-        set_setting(&state.db, UNUSED_DAYS, Some(&days.to_string())).await?;
+        set_setting(&state.accounts, UNUSED_DAYS, Some(&days.to_string())).await?;
     }
     if let Some(limit) = form.limit_gb {
-        set_setting(&state.db, LIMIT_GB, Some(&limit.to_string())).await?;
+        set_setting(&state.accounts, LIMIT_GB, Some(&limit.to_string())).await?;
     }
-    settings(&state.db).await
+    settings(&state.accounts).await
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -607,7 +607,7 @@ pub(crate) async fn clean(state: &AppState, asked: bool, dry: bool) -> Result<Re
     }
     let Ok(_cleaning) = CLEANING.try_lock() else { return Err(Refused::Cleaning) };
     let _under_way = UnderWay::new();
-    let settings = settings(&state.db).await.map_err(|e| Refused::Failed(e.to_string()))?;
+    let settings = settings(&state.accounts).await.map_err(|e| Refused::Failed(e.to_string()))?;
     let policy = Policy::of(settings, now());
     let layout = state.layout.clone();
     let report = tokio::task::spawn_blocking(move || clean_folders(&layout, &folders(&layout), policy, dry))
@@ -622,7 +622,7 @@ pub(crate) async fn clean(state: &AppState, asked: bool, dry: bool) -> Result<Re
             asked,
         };
         let kept = serde_json::to_string(&done).unwrap_or_default();
-        set_setting(&state.db, LAST, Some(&kept)).await.map_err(|e| Refused::Failed(e.to_string()))?;
+        set_setting(&state.accounts, LAST, Some(&kept)).await.map_err(|e| Refused::Failed(e.to_string()))?;
         *MEASURED.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
     Ok(report)
@@ -668,12 +668,12 @@ pub fn start(state: &AppState) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(CHECK).await;
-            let Ok(settings) = settings(&state.db).await else { continue };
+            let Ok(settings) = settings(&state.accounts).await else { continue };
             if !settings.on {
                 DUE.store(false, Ordering::SeqCst);
                 continue;
             }
-            let Ok(last) = last(&state.db).await else { continue };
+            let Ok(last) = last(&state.accounts).await else { continue };
             let due = DUE.load(Ordering::SeqCst) || last.is_none_or(|last| now() - last.at >= DAY);
             if !due || !quiet() {
                 continue;
@@ -724,7 +724,7 @@ async fn measured(layout: &Layout, again: bool) -> ApiResult<Vec<BuildFolder>> {
 
 /// The build folders, their settings and the last clean.
 pub(crate) async fn overview(state: &AppState) -> ApiResult<Builds> {
-    let settings = settings(&state.db).await?;
+    let settings = settings(&state.accounts).await?;
     let folders = measured(&state.layout, false).await?;
     Ok(Builds {
         on: settings.on,
@@ -732,7 +732,7 @@ pub(crate) async fn overview(state: &AppState) -> ApiResult<Builds> {
         limit_gb: settings.limit_gb,
         size: folders.iter().map(|f| f.size).sum(),
         folders,
-        last: last(&state.db).await?,
+        last: last(&state.accounts).await?,
         cleaning: UNDER_WAY.load(Ordering::SeqCst),
     })
 }
@@ -782,7 +782,7 @@ fn ago(at: i64) -> String {
 
 /// The build folders, in words, for `polybius builds`.
 pub(crate) async fn described(state: &AppState) -> ApiResult<String> {
-    let settings = settings(&state.db).await?;
+    let settings = settings(&state.accounts).await?;
     let folders = measured(&state.layout, true).await?;
     let total: i64 = folders.iter().map(|f| f.size).sum();
     let how = if settings.on { "by itself, once a day and after each update" } else { "only when asked" };
@@ -802,7 +802,7 @@ pub(crate) async fn described(state: &AppState) -> ApiResult<String> {
         let path = state.layout.root().join(&folder.path);
         lines.push(format!("  {:<16} {:>9}  {}{used}", folder.name, crate::cli::size(folder.size), path.display()));
     }
-    lines.push(match last(&state.db).await? {
+    lines.push(match last(&state.accounts).await? {
         None => "Not cleaned yet.".into(),
         Some(last) => last_in_words(&last),
     });

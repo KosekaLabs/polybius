@@ -219,24 +219,44 @@ pub async fn monitor_holders(db: &Db) -> ApiResult<Vec<MonitorHolder>> {
     Ok(holders)
 }
 
-/// Gives `user_id` the grant `power`, made by `by` (none: from the server's command line), or takes it back.
-pub async fn set_grant(db: &Db, user_id: Id, power: &str, on: bool, by: Option<Id>) -> ApiResult<()> {
-    let conn = db.conn().await;
-    if on {
-        conn.execute(
-            "INSERT OR REPLACE INTO grants (user_id, power, granted_by, granted_at) VALUES (?1, ?2, ?3, ?4)",
-            (user_id, power, by, now()),
-        )
-        .await?;
-    } else {
-        conn.execute("DELETE FROM grants WHERE user_id = ?1 AND power = ?2", (user_id, power)).await?;
+/// Gives `user_id` the grant `power`, made by `by` (none: from the server's command line), or takes it back. A power
+/// over the server is the installation's (kept in its accounts, then copied into every workspace); passing watching on
+/// is the workspace's own.
+pub async fn set_grant(state: &AppState, user_id: Id, power: &str, on: bool, by: Option<Id>) -> ApiResult<()> {
+    let server = crate::accounts::SERVER_POWERS.contains(&power);
+    {
+        let db = if server { &state.accounts } else { &state.db };
+        let conn = db.conn().await;
+        if on {
+            conn.execute(
+                "INSERT OR REPLACE INTO grants (user_id, power, granted_by, granted_at) VALUES (?1, ?2, ?3, ?4)",
+                (user_id, power, by, now()),
+            )
+            .await?;
+        } else {
+            conn.execute("DELETE FROM grants WHERE user_id = ?1 AND power = ?2", (user_id, power)).await?;
+        }
+    }
+    if server {
+        state.install.mirror_grants().await?;
     }
     Ok(())
 }
 
-/// Tells each party whose powers may have changed what they hold now (`Event::PowersChanged`, to them alone), and those
-/// who may grant watching the server who holds it.
+/// Tells each party of every workspace whose powers may have changed what they hold now (`Event::PowersChanged`, to them
+/// alone), and those who may grant watching the server who holds it (the powers over the server reach every workspace).
 pub async fn tell_powers(state: &AppState) {
+    for workspace in state.install.all() {
+        tell_powers_in(&workspace).await;
+    }
+    // (A state the installation does not serve: a test's, or the command line's.)
+    if state.install.by_id(state.workspace.id).is_none() {
+        tell_powers_in(state).await;
+    }
+}
+
+/// `tell_powers`, in one workspace.
+async fn tell_powers_in(state: &AppState) {
     let (Ok(grants), Ok(users)) = (grants(&state.db).await, all_users(&state.db).await) else { return };
     let parties = Parties::of(&users);
     for user in &users {
@@ -250,15 +270,21 @@ pub async fn tell_powers(state: &AppState) {
 // ---------------------------------------------------------------------------------------------------------------------
 // Admins.
 
-/// The person `username` (an `@` before it is fine), not an agent.
-pub async fn person_named(db: &Db, username: &str) -> ApiResult<User> {
+/// The person `username` (an `@` before it is fine), not an agent: as the workspace `state` knows them, else as the
+/// installation does (someone in another workspace, for the server's powers).
+pub async fn person_named(state: &AppState, username: &str) -> ApiResult<User> {
     let username = username.trim().trim_start_matches('@').to_lowercase();
-    let found = crate::auth::user_where(db, "username = ?1 AND is_agent = 0", username.as_str()).await?;
-    let is_agent = crate::auth::user_where(db, "username = ?1 AND is_agent = 1", username.as_str()).await?.is_some();
+    let found = crate::auth::user_where(&state.db, "username = ?1 AND is_agent = 0", username.as_str()).await?;
+    let is_agent = crate::auth::user_where(&state.db, "username = ?1 AND is_agent = 1", username.as_str()).await?.is_some();
     match found {
         Some((user, _)) => Ok(user),
         None if is_agent => Err(ApiError::BadRequest(format!("@{username} is an agent: only a person can be that."))),
-        None => Err(ApiError::NotFound(format!("No one in the workspace is called @{username}."))),
+        None => match crate::accounts::person_by_username(&state.accounts, &username).await? {
+            Some((id, _)) => {
+                crate::accounts::user(&state.accounts, Some(state.workspace.id), id).await?.ok_or(ApiError::Internal)
+            }
+            None => Err(ApiError::NotFound(format!("No one on this server is called @{username}."))),
+        },
     }
 }
 
@@ -283,7 +309,7 @@ pub async fn set_admin(state: &AppState, user: &User, on: bool, by: Option<Id>) 
                 user.display_name
             )));
         }
-        set_grant(&state.db, user.id, ADMIN, on, by).await?;
+        set_grant(state, user.id, ADMIN, on, by).await?;
         crate::access::admins(&state.db).await?
     };
     tracing::info!("@{} {} an admin", user.username, if on { "is now" } else { "is no longer" });
@@ -315,7 +341,7 @@ pub async fn edit_admin(
         if form.password.chars().count() > crate::auth::MAX_PASSWORD {
             return Err(ApiError::Forbidden("That password is wrong.".into()));
         }
-        let hash = crate::auth::user_where(&state.db, "id = ?1", access.me.id).await?.map(|(_, hash)| hash);
+        let hash = crate::accounts::password_hash(&state.accounts, access.me.id).await?;
         if !crate::auth::verify_password(form.password, hash).await {
             return Err(ApiError::Forbidden("That password is wrong.".into()));
         }
@@ -381,7 +407,8 @@ pub async fn set_head(state: &AppState, user: &User, on: bool) -> ApiResult<User
             )));
         }
         let role = if on { Role::Head } else { Role::Member };
-        state.db.conn().await.execute("UPDATE users SET role = ?1 WHERE id = ?2", (role.id(), user.id)).await?;
+        crate::accounts::join(&state.accounts, state.workspace.id, user.id, role).await?;
+        crate::accounts::mirror_parties(&state.accounts, &state.db, state.workspace.id, Some(user.id)).await?;
     }
     let user = user_by_id(&state.db, user.id).await?.ok_or(ApiError::Internal)?;
     tracing::info!("@{} {} a head", user.username, if on { "is now" } else { "is no longer" });
@@ -495,7 +522,8 @@ async fn change_lead(state: AppState, access: Access, id: Id, user_id: Id, on: b
 /// Brings the workspace to what always holds, at each start: a head if it has people but none (its first admin, else
 /// its first person), and a lead in each channel left without one (its creator if they are in it, else the person in
 /// it longest); and the watchers granted before grants were kept become grants, by its first admin.
-pub async fn settle(db: &Db) -> ApiResult<()> {
+pub async fn settle(state: &AppState) -> ApiResult<()> {
+    let db = &state.db;
     let users = all_users(db).await?;
     let grants = grants(db).await?;
     let parties = Parties::of(&users);
@@ -503,7 +531,8 @@ pub async fn settle(db: &Db) -> ApiResult<()> {
     if parties.heads.is_empty()
         && let Some(head) = first_admin.or_else(|| users.iter().find(|u| !u.is_agent).map(|u| u.id))
     {
-        db.conn().await.execute("UPDATE users SET role = 'head' WHERE id = ?1", [head]).await?;
+        crate::accounts::join(&state.accounts, state.workspace.id, head, Role::Head).await?;
+        crate::accounts::mirror_parties(&state.accounts, db, state.workspace.id, Some(head)).await?;
         tracing::info!("The workspace had no head: party {head} is one now.");
     }
     let people: HashSet<Id> = users.iter().filter(|u| !u.is_agent).map(|u| u.id).collect();
@@ -524,7 +553,9 @@ pub async fn settle(db: &Db) -> ApiResult<()> {
     if let Some(kept) = crate::db::setting(db, crate::monitor::GRANTS_KEY).await? {
         let known: HashSet<Id> = users.iter().map(|u| u.id).collect();
         for id in kept.split(',').filter_map(|s| s.trim().parse::<Id>().ok()).filter(|id| known.contains(id)) {
-            db.conn()
+            state
+                .accounts
+                .conn()
                 .await
                 .execute(
                     "INSERT OR IGNORE INTO grants (user_id, power, granted_by, granted_at) VALUES (?1, 'monitor', ?2, ?3)",
@@ -532,6 +563,7 @@ pub async fn settle(db: &Db) -> ApiResult<()> {
                 )
                 .await?;
         }
+        crate::accounts::mirror_grants(&state.accounts, db).await?;
         crate::db::set_setting(db, crate::monitor::GRANTS_KEY, None).await?;
     }
     Ok(())
@@ -603,8 +635,9 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
         }
-        let db = Db::open(&path).await.unwrap();
-        settle(&db).await.unwrap();
+        // (Opened as the server opens it: migrated, adopted into the installation's accounts, settled.)
+        let state = crate::open_workspace(crate::layout::Layout::legacy(&folder)).await.unwrap();
+        let db = state.db.clone();
         let users = all_users(&db).await.unwrap();
         let roles: Vec<Role> = users.iter().map(|u| u.role).collect();
         assert_eq!(roles, [Role::Head, Role::Member, Role::Member, Role::Agent]);
@@ -635,7 +668,7 @@ pub(crate) mod tests {
         // A channel left without a lead gets one at the next start: its creator, if in it, else whoever has been in it
         // longest; a workspace with people but no head, its first admin.
         db.conn().await.execute_batch("UPDATE members SET role = 'member' WHERE channel_id = 2;").await.unwrap();
-        settle(&db).await.unwrap();
+        settle(&state).await.unwrap();
         assert_eq!(channel(2).await.leads, [3]);
         db.conn()
             .await
@@ -645,14 +678,14 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
-        settle(&db).await.unwrap();
+        settle(&state).await.unwrap();
         assert_eq!(channel(2).await.leads, [1]);
         assert_eq!(heads(&db).await.unwrap().iter().map(|u| u.id).collect::<Vec<_>>(), [1]);
         let mut leads = channel(1).await.leads;
         leads.sort_unstable();
         assert_eq!(leads, [2], "Bo made #design");
-        drop(db);
-        std::fs::remove_dir_all(&folder).unwrap();
+        drop((db, state));
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[tokio::test]
@@ -689,7 +722,7 @@ pub(crate) mod tests {
         let (state, data, users) = crate::deploy::tests::people("access-endpoints").await;
         let (ada, bo, cy) = (&users[0], &users[1], &users[2]);
         let hash = crate::auth::hash_password("correct horse battery".into()).await.unwrap();
-        state.db.conn().await.execute("UPDATE users SET password_hash = ?1 WHERE id = ?2", (hash, ada.id)).await.unwrap();
+        state.accounts.conn().await.execute("UPDATE users SET password_hash = ?1 WHERE id = ?2", (hash, ada.id)).await.unwrap();
         // A member makes no one a head, sees no admins and makes no one an admin.
         let head = |by: User, id: Id, on: bool| {
             let state = state.clone();

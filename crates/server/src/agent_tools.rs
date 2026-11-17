@@ -223,7 +223,16 @@ impl Tools {
                 }
             }
         });
-        Ok(Tools { socket, program, listening, state: state.clone(), agent, calls, reads_server: false, offered: Offered::Workspace })
+        Ok(Tools {
+            socket,
+            program,
+            listening,
+            state: state.clone(),
+            agent,
+            calls,
+            reads_server: false,
+            offered: Offered::Workspace,
+        })
     }
 
     /// The same tools, with the memory tools offered or not (the agent's memory is Polybius's).
@@ -1380,6 +1389,7 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
+        crate::accounts::take_in(&state).await.unwrap();
         let users = crate::auth::all_users(&state.db).await.unwrap();
         (state, data, users)
     }

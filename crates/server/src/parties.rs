@@ -67,11 +67,13 @@ pub async fn edit(
         let name = form.display_name.as_deref().map(profile::clean_display_name).transpose()?;
         let bio = form.bio.as_deref().map(profile::clean_bio).transpose()?;
         if let Some(bio) = bio {
-            state.db.conn().await.execute("UPDATE users SET bio = ?1 WHERE id = ?2", (bio.as_str(), id)).await?;
+            crate::accounts::change(&state.accounts, id, crate::accounts::Change { bio: Some(&bio), ..Default::default() })
+                .await?;
         }
         if let Some(name) = name {
             let _gate = state.writes.lock().await;
-            state.db.conn().await.execute("UPDATE users SET display_name = ?1 WHERE id = ?2", (name.as_str(), id)).await?;
+            let change = crate::accounts::Change { display_name: Some(&name), ..Default::default() };
+            crate::accounts::change(&state.accounts, id, change).await?;
             // The agent configured keeps it across restarts, and is told it in its instructions.
             if crate::agents::configured().is_some_and(|a| a.username == agent.username) {
                 crate::db::set_setting(&state.db, crate::agents::NAME_SETTING, Some(&name)).await?;

@@ -19,22 +19,34 @@ self.addEventListener("push", (event) => {
 			// A newer notification from the same conversation (or thread) replaces the one before it.
 			tag: data.tag || undefined,
 			renotify: Boolean(data.tag),
-			data: {channel: data.channel || null, thread: data.thread || null},
+			data: {channel: data.channel || null, thread: data.thread || null, workspace: data.workspace || null},
 		})
 	)
 })
 
-// Tapping a notification brings Polybius forward (or opens it) on the conversation it came from.
+// Tapping a notification brings Polybius forward (or opens it) on the conversation it came from, in its workspace: a
+// window showing that workspace opens the conversation; one showing another goes to it.
 self.addEventListener("notificationclick", (event) => {
 	event.notification.close()
-	const {channel, thread} = event.notification.data || {}
-	const url = channel ? `/?c=${channel}${thread ? `&t=${thread}` : ""}` : "/"
+	const {channel, thread, workspace} = event.notification.data || {}
+	const params = new URLSearchParams()
+	if (workspace) params.set("w", workspace)
+	if (channel) params.set("c", channel)
+	if (channel && thread) params.set("t", thread)
+	const url = params.toString() ? `/?${params}` : "/"
 	event.waitUntil(
 		(async () => {
 			const windows = await self.clients.matchAll({type: "window", includeUncontrolled: true})
 			for (const client of windows) {
-				if (new URL(client.url).origin !== self.location.origin) continue
-				if (channel) client.postMessage({type: "open", channel, thread})
+				const shown = new URL(client.url)
+				if (shown.origin !== self.location.origin) continue
+				// (A window that names no workspace shows the person's first: it is told, and goes on if it is the one.)
+				const there = !workspace || !shown.searchParams.get("w") || shown.searchParams.get("w") === workspace
+				if (!there && "navigate" in client) {
+					await client.focus()
+					return client.navigate(url)
+				}
+				if (channel) client.postMessage({type: "open", channel, thread, workspace})
 				return client.focus()
 			}
 			return self.clients.openWindow(url)

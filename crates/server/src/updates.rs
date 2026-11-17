@@ -271,11 +271,11 @@ async fn look(state: &AppState, source: &str) -> Result<BTreeMap<String, String>
 
 /// The source followed: as chosen, else set the first time (see `establish`).
 pub async fn source(state: &AppState) -> ApiResult<String> {
-    if let Some(source) = setting(&state.db, SOURCE).await?.filter(|s| !s.is_empty()) {
+    if let Some(source) = setting(&state.accounts, SOURCE).await?.filter(|s| !s.is_empty()) {
         return Ok(source);
     }
     establish(state).await?;
-    Ok(setting(&state.db, SOURCE).await?.filter(|s| !s.is_empty()).unwrap_or_else(|| DEFAULT_SOURCE.to_owned()))
+    Ok(setting(&state.accounts, SOURCE).await?.filter(|s| !s.is_empty()).unwrap_or_else(|| DEFAULT_SOURCE.to_owned()))
 }
 
 /// What is followed unless someone chooses: the version branch the running build came from, else `v1`.
@@ -288,13 +288,13 @@ fn default_follow() -> Follow {
 
 /// What is followed: as chosen, else the default.
 pub async fn follows(state: &AppState) -> ApiResult<Follow> {
-    Ok(setting(&state.db, FOLLOWS).await?.and_then(|f| Follow::parse(&f)).unwrap_or_else(default_follow))
+    Ok(setting(&state.accounts, FOLLOWS).await?.and_then(|f| Follow::parse(&f)).unwrap_or_else(default_follow))
 }
 
 /// The channel this workspace deployed itself from before, if it did: the one chosen then, else the channel named
 /// polybius, if Polybius was ever deployed here.
 async fn deployed_from(state: &AppState) -> ApiResult<Option<Channel>> {
-    if let Some(id) = setting(&state.db, "deploy_channel").await?.and_then(|id| id.parse::<Id>().ok())
+    if let Some(id) = setting(&state.accounts, "deploy_channel").await?.and_then(|id| id.parse::<Id>().ok())
         && let Some(channel) = crate::chat::channel_by_id(&state.db, id).await?
         && channel.kind == ChannelKind::Channel
     {
@@ -326,20 +326,20 @@ async fn deployed_from(state: &AppState) -> ApiResult<Option<Channel>> {
 /// before (with what it deployed from it followed, and updates announced in it), else `POLYBIUS_UPDATE_SOURCE`, else
 /// the project's own repository.
 pub async fn establish(state: &AppState) -> ApiResult<()> {
-    if setting(&state.db, SOURCE).await?.is_some_and(|s| !s.is_empty()) {
+    if setting(&state.accounts, SOURCE).await?.is_some_and(|s| !s.is_empty()) {
         return Ok(());
     }
     if let Some(channel) = deployed_from(state).await? {
         let repo = state.git.path_of(channel.id);
         let repo = std::path::absolute(&repo).unwrap_or(repo);
         if repo.is_dir() {
-            let branch = setting(&state.db, "deploy_branch").await?.and_then(|b| Follow::parse(&b));
+            let branch = setting(&state.accounts, "deploy_branch").await?.and_then(|b| Follow::parse(&b));
             let follow = branch.unwrap_or_else(|| Follow::Branch("dev".into()));
-            set_setting(&state.db, SOURCE, Some(&repo.to_string_lossy())).await?;
-            set_setting(&state.db, FOLLOWS, Some(&follow.name())).await?;
-            set_setting(&state.db, ANNOUNCE, Some(&channel.id.to_string())).await?;
-            set_setting(&state.db, "deploy_channel", None).await?;
-            set_setting(&state.db, "deploy_branch", None).await?;
+            set_setting(&state.accounts, SOURCE, Some(&repo.to_string_lossy())).await?;
+            set_setting(&state.accounts, FOLLOWS, Some(&follow.name())).await?;
+            set_setting(&state.accounts, ANNOUNCE, Some(&channel.id.to_string())).await?;
+            set_setting(&state.accounts, "deploy_channel", None).await?;
+            set_setting(&state.accounts, "deploy_branch", None).await?;
             tracing::info!(
                 "Polybius follows {} of the repository of #{} ({}), as it deployed itself from it before",
                 follow.name(),
@@ -358,13 +358,14 @@ pub async fn establish(state: &AppState) -> ApiResult<()> {
         }
         None => DEFAULT_SOURCE.to_owned(),
     };
-    set_setting(&state.db, SOURCE, Some(&first)).await
+    set_setting(&state.accounts, SOURCE, Some(&first)).await
 }
 
-/// The channel updates are announced in, if one is chosen and it is still there (not archived).
+/// The channel updates are announced in, if one is chosen and it is still there (not archived), in whichever workspace
+/// it is (`AppState::in_workspace_of`).
 pub async fn announce_channel(state: &AppState) -> Option<Channel> {
-    let id = setting(&state.db, ANNOUNCE).await.ok()??.parse::<Id>().ok()?;
-    let channel = crate::chat::channel_by_id(&state.db, id).await.ok()??;
+    let id = setting(&state.accounts, ANNOUNCE).await.ok()??.parse::<Id>().ok()?;
+    let channel = crate::chat::channel_by_id(&state.in_workspace_of(id).db, id).await.ok()??;
     (channel.kind == ChannelKind::Channel && channel.archived_at.is_none()).then_some(channel)
 }
 
@@ -478,12 +479,15 @@ pub async fn check(state: &AppState) {
     *LAST.lock().unwrap_or_else(PoisonError::into_inner) = Some(checked);
     drop(turn);
     if before != now_something {
-        match crate::auth::all_users(&state.db).await {
-            Ok(users) => {
-                let told: Vec<Id> = users.iter().filter(|u| may_update(u)).map(|u| u.id).collect();
-                state.live.send(Some(told), Event::UpdateAvailable { available: now_something });
+        // (Those who may update, in every workspace.)
+        for workspace in state.install.all() {
+            match crate::auth::all_users(&workspace.db).await {
+                Ok(users) => {
+                    let told: Vec<Id> = users.iter().filter(|u| may_update(u)).map(|u| u.id).collect();
+                    workspace.live.send(Some(told), Event::UpdateAvailable { available: now_something });
+                }
+                Err(e) => tracing::warn!("Could not tell who may update about the check: {e}"),
             }
-            Err(e) => tracing::warn!("Could not tell who may update about the check: {e}"),
         }
     }
 }
@@ -721,11 +725,11 @@ pub async fn choose(state: &AppState, who: Option<&User>, form: &EditUpdates) ->
         } else {
             checked_source(source).map_err(ApiError::BadRequest)?
         };
-        set_setting(&state.db, SOURCE, Some(&source)).await?;
+        set_setting(&state.accounts, SOURCE, Some(&source)).await?;
     }
     if let Some(follows) = &form.follows {
         if follows.trim().is_empty() {
-            set_setting(&state.db, FOLLOWS, None).await?;
+            set_setting(&state.accounts, FOLLOWS, None).await?;
         } else {
             let follow = Follow::parse(follows).ok_or_else(|| {
                 ApiError::BadRequest(format!(
@@ -733,12 +737,12 @@ pub async fn choose(state: &AppState, who: Option<&User>, form: &EditUpdates) ->
                     follows.trim()
                 ))
             })?;
-            set_setting(&state.db, FOLLOWS, Some(&follow.name())).await?;
+            set_setting(&state.accounts, FOLLOWS, Some(&follow.name())).await?;
         }
     }
     match form.announce {
         None => {}
-        Some(Announce::Nowhere) => set_setting(&state.db, ANNOUNCE, None).await?,
+        Some(Announce::Nowhere) => set_setting(&state.accounts, ANNOUNCE, None).await?,
         Some(Announce::In(id)) => {
             let channel = crate::chat::channel_by_id(&state.db, id).await?.filter(|c| {
                 c.kind == ChannelKind::Channel
@@ -748,7 +752,7 @@ pub async fn choose(state: &AppState, who: Option<&User>, form: &EditUpdates) ->
             if channel.is_none() {
                 return Err(ApiError::NotFound("There is no such channel.".into()));
             }
-            set_setting(&state.db, ANNOUNCE, Some(&id.to_string())).await?;
+            set_setting(&state.accounts, ANNOUNCE, Some(&id.to_string())).await?;
         }
     }
     Ok(())
@@ -906,7 +910,7 @@ pub async fn grant(state: &AppState, user_id: Id, on: bool, by: Option<Id>) -> A
     if crate::access::powers(&state.db, &user).await?.admin {
         return Err(ApiError::BadRequest("An admin always may update.".into()));
     }
-    crate::access::set_grant(&state.db, user_id, crate::access::UPDATE, on, by).await?;
+    crate::access::set_grant(state, user_id, crate::access::UPDATE, on, by).await?;
     let user = crate::auth::user_by_id(&state.db, user_id).await?.ok_or(ApiError::Internal)?;
     tracing::info!("@{} {} update Polybius", user.username, if on { "may now" } else { "may no longer" });
     state.live.send_all(Event::UserUpdated(user.clone()));
@@ -1218,7 +1222,7 @@ mod tests {
         assert_eq!(follows(&state).await.unwrap(), Follow::Branch("dev".into()));
         assert_eq!(announce_channel(&state).await.map(|c| c.id), Some(polybius.id));
         // Kept from then on.
-        set_setting(&state.db, "deploy_channel", Some("99")).await.unwrap();
+        set_setting(&state.accounts, "deploy_channel", Some("99")).await.unwrap();
         establish(&state).await.unwrap();
         assert_eq!(source(&state).await.unwrap(), repo.to_string_lossy());
         drop(state);
@@ -1228,12 +1232,12 @@ mod tests {
         crate::chat::make_channel(&state, &users[0], "polybius", "", None, Vec::new()).await.unwrap();
         let tools = crate::chat::make_channel(&state, &users[0], "tools", "", None, Vec::new()).await.unwrap();
         std::fs::create_dir_all(state.git.path_of(tools.id)).unwrap();
-        set_setting(&state.db, "deploy_channel", Some(&tools.id.to_string())).await.unwrap();
-        set_setting(&state.db, "deploy_branch", Some("main")).await.unwrap();
+        set_setting(&state.accounts, "deploy_channel", Some(&tools.id.to_string())).await.unwrap();
+        set_setting(&state.accounts, "deploy_branch", Some("main")).await.unwrap();
         let repo = std::path::absolute(state.git.path_of(tools.id)).unwrap();
         assert_eq!(source(&state).await.unwrap(), repo.to_string_lossy());
         assert_eq!(follows(&state).await.unwrap(), Follow::Branch("main".into()));
-        assert_eq!(setting(&state.db, "deploy_channel").await.unwrap(), None);
+        assert_eq!(setting(&state.accounts, "deploy_channel").await.unwrap(), None);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
         // Never deployed (a channel named polybius is just a channel): the project's own repository, v1, announced

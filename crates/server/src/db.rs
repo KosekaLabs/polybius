@@ -572,20 +572,28 @@ const MIGRATIONS: &[&str] = &[
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<turso::Connection>>,
+    /// Its schema's steps (a workspace's `MIGRATIONS`, or the installation's accounts' own: see `accounts`).
+    migrations: &'static [&'static str],
 }
 
 impl Db {
     /// Opens (or creates) the database file at `path` and runs the migrations it lacks.
     pub async fn open(path: &str) -> Result<Self> {
-        Self::open_at(path, MIGRATIONS.len()).await
+        Self::open_at(path, MIGRATIONS, MIGRATIONS.len()).await
+    }
+
+    /// Opens (or creates) the database file at `path` with a schema of its own, `migrations` (the installation's
+    /// accounts: see `accounts`), and runs the steps it lacks.
+    pub async fn open_with(path: &str, migrations: &'static [&'static str]) -> Result<Self> {
+        Self::open_at(path, migrations, migrations.len()).await
     }
 
     /// Opens the database file at `path` with the schema of its first `steps` migrations (a test's older workspace).
-    async fn open_at(path: &str, steps: usize) -> Result<Self> {
+    async fn open_at(path: &str, migrations: &'static [&'static str], steps: usize) -> Result<Self> {
         let db = turso::Builder::new_local(path).build().await.context(format!("Could not open the database {path}."))?;
         let conn = db.connect().context("Could not connect to the database.")?;
         conn.busy_timeout(Duration::from_secs(5)).context("Could not set the database's busy timeout.")?;
-        let db = Self { conn: Arc::new(Mutex::new(conn)) };
+        let db = Self { conn: Arc::new(Mutex::new(conn)), migrations };
         db.migrate(steps).await?;
         Ok(db)
     }
@@ -593,7 +601,7 @@ impl Db {
     /// A workspace's database as it was before migration `version` (a test's older workspace).
     #[cfg(test)]
     pub async fn open_before(path: &str, version: usize) -> Result<Self> {
-        Self::open_at(path, version - 1).await
+        Self::open_at(path, MIGRATIONS, version - 1).await
     }
 
     /// The connection, for one request's statements.
@@ -610,7 +618,7 @@ impl Db {
         };
         drop(rows);
         let done = usize::try_from(done).unwrap_or(0);
-        for (step, sql) in MIGRATIONS.iter().enumerate().take(steps).skip(done) {
+        for (step, sql) in self.migrations.iter().enumerate().take(steps).skip(done) {
             let version = step + 1;
             conn.execute_batch(format!("BEGIN; {sql} PRAGMA user_version = {version}; COMMIT;"))
                 .await

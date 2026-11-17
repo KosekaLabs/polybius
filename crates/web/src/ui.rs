@@ -37,7 +37,7 @@ pub fn avatar(store: Store, user_id: Id, size: &'static str) -> View {
     view! {
         (match who.get_clone() {
             Some((name, Some(version), _)) => {
-                let src = format!("/api/users/{user_id}/avatar?v={version}");
+                let src = crate::api::ws_path(&format!("/api/users/{user_id}/avatar?v={version}"));
                 view! { img(class=format!("avatar {size}"), src=src, alt=name, loading="lazy", draggable="false") }
             }
             Some((name, None, true)) => view! {
@@ -60,7 +60,7 @@ pub fn workspace_icon(store: Store, size: &'static str, mark: &'static str) -> V
     view! {
         (match version.get() {
             Some(version) => {
-                let src = format!("/api/space/icon?v={version}");
+                let src = crate::api::ws_path(&format!("/api/space/icon?v={version}"));
                 view! { img(class=format!("face-picture rounded-full {size}"), src=src, alt="", draggable="false") }
             }
             None => view! {
@@ -89,7 +89,7 @@ pub fn channel_face(
 ) -> View {
     match picture {
         Some(version) => {
-            let src = format!("/api/channels/{channel_id}/picture?v={version}");
+            let src = crate::api::ws_path(&format!("/api/channels/{channel_id}/picture?v={version}"));
             view! { img(class=format!("face-picture rounded-full {size}"), src=src, alt="", loading="lazy", draggable="false") }
         }
         None => channel_badge(icon_name, size, icon_size),

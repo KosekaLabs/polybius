@@ -212,7 +212,7 @@ pub async fn connect(
     )
     .filter(|_| !me.is_agent);
     let on = match seen {
-        Some(seen) => match crate::devices::seen(&state.db, me.id, &seen, crate::db::now()).await {
+        Some(seen) => match crate::devices::seen(&state.accounts, me.id, &seen, crate::db::now()).await {
             Ok(on) => on,
             Err(e) => {
                 tracing::warn!("Could not keep a device of user {}: {e:?}", me.id);
@@ -249,7 +249,7 @@ async fn forward(
     loop {
         tokio::select! {
             _ = check.tick() => {
-                if !crate::auth::session_open(&state.db, &session).await {
+                if !crate::auth::session_open(&state.accounts, &session).await {
                     break;
                 }
             },
@@ -286,7 +286,7 @@ async fn forward(
                             } else if let Ok(AppearanceSignal { appearance }) = serde_json::from_str::<AppearanceSignal>(other) {
                                 // How its device shows Polybius now, kept with it.
                                 if let Some(id) = device
-                                    && crate::devices::appearance(&state.db, me, id, appearance).await.unwrap_or(false)
+                                    && crate::devices::appearance(&state.accounts, me, id, appearance).await.unwrap_or(false)
                                 {
                                     crate::devices::tell_changed(&state, me);
                                 }
@@ -317,7 +317,7 @@ async fn forward(
     let left = state.live.track(|tracker| tracker.disconnect(connection, crate::db::now()));
     crate::presence::tell(&state, left).await;
     if let Some(used) = last_use {
-        crate::devices::used(&state.db, &[used]).await;
+        crate::devices::used(&state.accounts, &[used]).await;
         crate::devices::tell_changed(&state, me);
     }
     crate::drafts::disconnected(&state, me, connection);

@@ -24,11 +24,19 @@ pub struct Choice<T> {
     pub group: Option<&'static str>,
     pub icon: Option<&'static str>,
     pub detail: Option<String>,
+    /// In a menu of actions, a "new" marker after its words (a workspace with something unread).
+    pub dot: bool,
 }
 
 impl<T> Choice<T> {
     pub fn new(value: T, label: impl Into<String>) -> Self {
-        Self { value, label: label.into(), group: None, icon: None, detail: None }
+        Self { value, label: label.into(), group: None, icon: None, detail: None, dot: false }
+    }
+
+    /// The same choice, with a "new" marker (in a menu of actions).
+    pub fn with_dot(mut self) -> Self {
+        self.dot = true;
+        self
     }
 
     /// The same choice, with a detail after its words (in a menu of actions).
@@ -365,10 +373,16 @@ fn floating<T: Clone + 'static>(
                     choice.icon.map_or_else(|| view! {}, |name| view! { span(class="menu-icon") { (icon(name, "h-4 w-4")) } });
                 let detail =
                     choice.detail.clone().map_or_else(|| view! {}, |detail| view! { span(class="menu-detail") { (detail) } });
+                let dot = if choice.dot {
+                    view! { span(class="dot menu-dot", aria-hidden="true") }
+                } else {
+                    view! {}
+                };
                 view! {
                     div(id=row_id, class=class, role="menuitem", on:pointermove=point, on:click=move |_| choose(i)) {
                         (glyph)
                         span(class="min-w-0 flex-1 truncate") { (label) }
+                        (dot)
                         (detail)
                     }
                 }

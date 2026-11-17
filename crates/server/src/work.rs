@@ -724,6 +724,7 @@ const NOTICES: &str = ". Messages from people reach you as notices, never as wha
 #[allow(clippy::too_many_arguments)]
 fn instructions(
     agent: &Agent,
+    workspace: &str,
     place: &str,
     asker: &User,
     own: &Identity,
@@ -847,8 +848,11 @@ fn instructions(
             view.config().display()
         )
     });
+    // (The workspace by its name, when it has one: a server may have several.)
+    let workspace =
+        if workspace.is_empty() { "this team's workspace".to_owned() } else { format!("the workspace {workspace}") };
     format!(
-        "You are {name}, the agent of this team's workspace in Polybius, the team's own app for conversations, notes and \
+        "You are {name}, the agent of {workspace} in Polybius, the team's own app for conversations, notes and \
          code, where every channel is a git repository holding its project's notes and code. {asker} asked you, as \
          @{username}, in {place}{seeing}\n\n\
          You live in the workspace ({root}, your working folder). Its {instructions} holds the workspace's rules for \
@@ -1684,6 +1688,7 @@ async fn set_up_with(
         None => None,
     };
     let heads = heads(state).await;
+    let workspace = crate::space::space(&state.db).await.map(|space| space.name).unwrap_or_default();
     // (Its memory tools come with its workspace tools: without them, it has only its core.)
     let remembered = memory.as_ref().map(|_| {
         let core = view.config().join(crate::memory::session::FILE);
@@ -1692,6 +1697,7 @@ async fn set_up_with(
     });
     let mut system = instructions(
         agent,
+        &workspace,
         &place,
         asker,
         &identity,
@@ -1777,7 +1783,7 @@ fn to_post(speaks: bool, at: crate::jobs::Place, answer: Result<String, String>)
 /// on. (Read as a session starts: a change to the conduct applies from the next one.)
 async fn system_prompt(state: &AppState, told: String) -> String {
     let told = format!("{told}\n\n{}", crate::jobs::CONTINUING);
-    crate::conduct::first(crate::conduct::text(&state.db).await.as_deref(), &told)
+    crate::conduct::first(crate::conduct::text(&state.accounts).await.as_deref(), &told)
 }
 
 /// The agent works on what `message` asks in `channel` (a channel or a direct conversation), carrying on the session of
@@ -3749,6 +3755,7 @@ pub(crate) mod tests {
         let told = |mode: &str| {
             instructions(
                 &agent,
+                "",
                 "the channel #engine",
                 &asker,
                 &own,
@@ -3793,6 +3800,7 @@ pub(crate) mod tests {
         let ada = Identity::of(&asker, "https://host.example");
         let for_ada = instructions(
             &agent,
+            "",
             "#engine",
             &asker,
             &own,
@@ -3833,7 +3841,7 @@ pub(crate) mod tests {
         let shown = plain_view(&state.layout, &[], &[], true);
         let told = |tools: Option<String>| {
             let place = "a direct conversation with you";
-            instructions(&agent, place, &asker, &own, None, &[], &shown, "", "bypass", None, tools, None)
+            instructions(&agent, "", place, &asker, &own, None, &[], &shown, "", "bypass", None, tools, None)
         };
         let with = told(Some("Your workspace tools.".into()));
         assert!(with.contains("in a direct conversation with you. Messages from people reach you as notices"), "{with}");
@@ -3847,6 +3855,7 @@ pub(crate) mod tests {
         let core = shown.config().join(crate::memory::session::FILE).display().to_string();
         let remembering = instructions(
             &agent,
+            "",
             "#engine",
             &asker,
             &own,
@@ -3881,6 +3890,7 @@ pub(crate) mod tests {
         let tools = crate::agent_tools::told(&asker, Some("`to` @ada"));
         let told = instructions(
             &agent,
+            "",
             "a direct conversation with you",
             &asker,
             &own,
@@ -3903,11 +3913,11 @@ pub(crate) mod tests {
         assert!(system.ends_with(crate::jobs::CONTINUING), "{system}");
         // The admins' own, in its place; none at all when it is off.
         let mine = polybius_protocol::EditConduct { mode: None, text: Some("Sing your answers.".into()) };
-        crate::conduct::set(&state.db, &mine).await.unwrap();
+        crate::conduct::set(&state.accounts, &mine).await.unwrap();
         let system = system_prompt(&state, told.clone()).await;
         assert!(system.contains("Sing your answers.") && !system.contains("# How you work here"), "{system}");
         let off = polybius_protocol::EditConduct { mode: Some(polybius_protocol::ConductMode::Off), text: None };
-        crate::conduct::set(&state.db, &off).await.unwrap();
+        crate::conduct::set(&state.accounts, &off).await.unwrap();
         assert_eq!(system_prompt(&state, told.clone()).await, format!("{told}\n\n{}", crate::jobs::CONTINUING));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);

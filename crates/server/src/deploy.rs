@@ -525,6 +525,8 @@ struct Notice {
 async fn announce(state: &AppState, by: Id, said: Words) -> Option<Notice> {
     remember(&state.layout, &said);
     let channel = crate::updates::announce_channel(state).await?;
+    // (In the channel's own workspace.)
+    let state = &state.in_workspace_of(channel.id);
     match crate::chat::insert_notice(&state.db, channel.id, by, &said.into()).await {
         Ok(id) => {
             if let Err(e) = crate::chat::announce(state, &channel, id).await {
@@ -544,6 +546,7 @@ async fn announce(state: &AppState, by: Id, said: Words) -> Option<Notice> {
 async fn tell(state: &AppState, notice: Option<Notice>, said: Words) {
     remember(&state.layout, &said);
     let Some(Notice { message }) = notice else { return };
+    let state = &state.in_workspace_of(message);
     match crate::chat::change_notice(&state.db, message, &said.into()).await {
         Ok(_) => {
             if let Err(e) = crate::chat::retell(state, message).await {
@@ -556,6 +559,7 @@ async fn tell(state: &AppState, notice: Option<Notice>, said: Words) {
 
 /// Says something in a conversation as `by`, among its messages: how an update an earlier version started went.
 async fn say(state: &AppState, channel: Id, by: Id, said: Words) {
+    let state = &state.in_workspace_of(channel);
     let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, channel).await else { return };
     match crate::chat::insert_notice(&state.db, channel.id, by, &said.into()).await {
         Ok(id) => {
@@ -1335,6 +1339,7 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
+        crate::accounts::take_in(&state).await.unwrap();
         let users = crate::auth::all_users(&state.db).await.unwrap();
         (state, data, users)
     }
@@ -1587,7 +1592,7 @@ pub(crate) mod tests {
         assert_eq!(last_notice(&state.layout).unwrap().text, "Rolling back to the version before…");
         assert!(said().await.is_empty());
         // Announced in #news: one notice, which says once that the update waits for the agent.
-        crate::db::set_setting(&state.db, "update_announce", Some(&channel.to_string())).await.unwrap();
+        crate::db::set_setting(&state.accounts, "update_announce", Some(&channel.to_string())).await.unwrap();
         let id = "0123456789abcdef0123456789abcdef01234567";
         let doing = words("Updating to {version}").with("version", "v1 · 0123456");
         let notice = announce(&state, ada, words("{doing}…").with("doing", doing.clone())).await;

@@ -215,7 +215,7 @@ thread_local! {
 fn live_url() -> Option<String> {
     let location = web_sys::window()?.location();
     let scheme = if location.protocol().ok()? == "https:" { "wss" } else { "ws" };
-    Some(format!("{scheme}://{}/api/monitor/live", location.host().ok()?))
+    Some(format!("{scheme}://{}{}", location.host().ok()?, crate::api::ws_path("/api/monitor/live")))
 }
 
 /// Closes the live connection, if one is open.
