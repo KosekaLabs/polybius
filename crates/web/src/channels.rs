@@ -121,7 +121,7 @@ fn identity_fields(
                 }
                 label(class="block") {
                     span(class="label") { (tr("Topic")) }
-                    input(class="field", placeholder=tr("What this channel is for"), maxlength="250", disabled=locked, bind:value=topic)
+                    input(class="field", placeholder=tr("What this channel is for…"), maxlength="250", disabled=locked, bind:value=topic)
                 }
             }
         }

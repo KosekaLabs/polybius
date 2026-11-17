@@ -661,7 +661,7 @@ fn browse(store: Store, agent: Id) -> View {
                 (showing_menu)
             }
             form(class="flex items-center gap-1/2", on:submit=search) {
-                input(class="field min-w-0 flex-1", r#type="search", placeholder=tr("Search its memory"), aria-label=tr("Search its memory"), bind:value=words)
+                input(class="field min-w-0 flex-1", r#type="search", placeholder=tr("Search its memory…"), aria-label=tr("Search its memory"), bind:value=words)
                 button(r#type="submit", class="btn btn-icon btn-glass shrink-0", aria-label=tr("Search"), title=tr("Search")) {
                     (icon("magnifier", "h-[18px] w-[18px]"))
                 }
