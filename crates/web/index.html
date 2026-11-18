@@ -115,14 +115,18 @@
 					// and the composer sits right on the keyboard. Measured against the window, and against the tallest the
 					// visible part has been at this width, since some browsers (iOS, in a home-screen app) shrink the
 					// window with the keyboard. (Elsewhere a shorter view leaves the bottom inset 0 anyway.)
-					const keyboard = own > 0 || Math.max(window.innerHeight, full) - seen > 120
-					const state = `${height} ${top} ${overlaid} ${keyboard}`
+					// (The system's own, which shrinks the window or covers the page, apart: styles.css asks for the whole
+					// screen only without it.)
+					const system = Math.max(window.innerHeight, full) - seen > 120
+					const keyboard = own > 0 || system
+					const state = `${height} ${top} ${overlaid} ${keyboard} ${system}`
 					if (state === written) return false
 					written = state
 					root.style.setProperty("--app-height", `${height}px`)
 					root.style.setProperty("--app-top", `${top}px`)
 					root.classList.toggle("overlaid", overlaid)
 					root.classList.toggle("keyboard", keyboard)
+					root.classList.toggle("system-keyboard", system)
 					return true
 				}
 				// While the keyboard comes or goes, the visible part is read at every frame (iOS may tell the page only
