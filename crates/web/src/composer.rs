@@ -1017,6 +1017,9 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         agents && store.live_drafts.get() && store.drafts.with(|d| d.contains_key(&key))
     });
 
+    // Recording now (not paused): the controls take the box's place.
+    let recording_now = move || recorder.busy() && !recorder.paused.get();
+
     view! {
         div(
             class="composer-zone absolute inset-x-0 bottom-0 z-10 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
@@ -1026,16 +1029,17 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                 (here)
                 div(class="draft-bubble px-1 pt-1") {
                     // While a voice message records, its controls take the message box's place (the box, its + and its
-                    // record button hide; what is written in it stays, sent with the recording or back with the box).
-                    div(class=move || if recorder.busy() { "min-w-0 recording" } else { "min-w-0" }) {
+                    // record button hide; what is written in it stays). Paused, the box comes back, the recording in it
+                    // as a chip: one types, adds files, and the box's own send sends it all together.
+                    div(class=move || if recording_now() { "min-w-0 recording" } else { "min-w-0" }) {
                         (if watched.get() {
                             view! { p(class="pl-1 text-xs text-faint", title=tr("You can turn this off in Settings, Profile.")) { (tr("Agents here can read what you write before you send it.")) } }
                         } else {
                             view! {}
                         })
-                        // A voice message under way, its controls centred in the box's place: throw it away, its sound
-                        // bars and length (a tap pauses it, another resumes it), and send it (with what is written).
-                        (if recorder.busy() {
+                        // A voice message being recorded, its controls centred in the box's place, on its line: throw it
+                        // away, and its sound bars and length (a tap pauses it). No send of its own: paused, the box's.
+                        (if recording_now() {
                             view! {
                                 div(class="rec-row", role="group", aria-label=move || trf("Recording {time}", &[("time", &recorder.elapsed_text())])) {
                                     button(
@@ -1056,13 +1060,31 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                                         span(class="rec-bars", aria-hidden="true") { span {} span {} span {} span {} span {} }
                                         span(class="rec-time") { (recorder.elapsed_text()) }
                                     }
+                                }
+                            }
+                        } else if recorder.busy() {
+                            // Paused: the recording, in the box as a chip (one per message): a tap carries on recording
+                            // into the same audio, its × throws it away.
+                            view! {
+                                div(class="rec-chip", role="group", aria-label=move || trf("Voice message, {time}", &[("time", &recorder.elapsed_text())])) {
                                     button(
                                         r#type="button",
-                                        class="rec-round rec-send",
-                                        aria-label=tr("Send"),
-                                        title=tr("Send"),
-                                        on:click=move |_| send(handle.get_clone_untracked().map(|p| content(&p)).unwrap_or_default()),
-                                    ) { (icon("arrow-up", "h-5 w-5")) }
+                                        class="rec-chip-main",
+                                        aria-label=tr("Carry on recording"),
+                                        title=tr("Carry on recording"),
+                                        on:click=move |_| recorder.toggle_pause(),
+                                    ) {
+                                        (icon("microphone", "h-4 w-4"))
+                                        span(class="rec-bars still", aria-hidden="true") { span {} span {} span {} span {} span {} }
+                                        span(class="rec-time") { (recorder.elapsed_text()) }
+                                    }
+                                    button(
+                                        r#type="button",
+                                        class="rec-chip-remove",
+                                        aria-label=tr("Throw the recording away"),
+                                        title=tr("Throw the recording away"),
+                                        on:click=move |_| recorder.stop(true),
+                                    ) { (icon("close-circle", "h-4 w-4")) }
                                 }
                             }
                         } else {

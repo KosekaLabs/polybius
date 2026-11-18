@@ -1957,5 +1957,9 @@
 	"Not woken up yet. Next {next}.": "Pas encore réveillé. Prochain réveil {next}.",
 	"Last woke up {last}.": "Dernier réveil {last}.",
 	"Not woken up yet.": "Pas encore réveillé.",
-	"This agent does not work here now: its wake-ups wait until it does.": "Cet agent ne travaille pas ici pour l’instant : ses réveils attendent qu’il y travaille."
+	"This agent does not work here now: its wake-ups wait until it does.": "Cet agent ne travaille pas ici pour l’instant : ses réveils attendent qu’il y travaille.",
+	"On this device, iOS draws its status bar above the app, whatever is chosen here: nothing can go under the clock. Some versions of iOS do this to every home-screen app (since iOS 26.1).": "Sur cet appareil, iOS dessine sa barre d’état au-dessus de l’app, quel que soit le choix ici : rien ne peut passer sous l’horloge. Certaines versions d’iOS le font pour toutes les apps de l’écran d’accueil (depuis iOS 26.1).",
+	"Carry on recording": "Reprendre l’enregistrement",
+	"Voice message, {time}": "Message vocal, {time}",
+	"What it works through on the server. OpenCode, for models through an API and local ones, is coming.": "Ce par quoi il travaille sur le serveur. OpenCode, pour les modèles par une API et les modèles locaux, arrive bientôt."
 }
