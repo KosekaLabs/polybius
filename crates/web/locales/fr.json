@@ -1955,6 +1955,7 @@
 	"Show older notes": "Afficher les notes plus anciennes",
 	"The note's actions": "Actions de la note",
 	"The voice note could not be added. It was kept as a note of its own.": "La note vocale n’a pas pu être ajoutée. Elle a été gardée comme une note à part.",
+	"{name} could not be added.": "Impossible d’ajouter {name}.",
 	"Voice note": "Note vocale",
 	"{name}, {day}": "{name}, {day}",
 	"On this device, iOS draws its status bar above the app, whatever is chosen here: nothing can go under the clock. Some versions of iOS do this to every home-screen app (since iOS 26.1).": "Sur cet appareil, iOS dessine sa barre d’état au-dessus de l’app, quel que soit le choix ici : rien ne peut passer sous l’horloge. Certaines versions d’iOS le font pour toutes les apps de l’écran d’accueil (depuis iOS 26.1).",
