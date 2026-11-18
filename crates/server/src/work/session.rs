@@ -1059,7 +1059,7 @@ impl Task {
             self.thinking(false);
         }
         if let Some(desk) = self.desk.take() {
-            desk.close(&self.state).await;
+            desk.close();
         }
         self.empty_inbox();
         // Its own copies go, once all they held came in (removed inside a container: a link in them is never followed).

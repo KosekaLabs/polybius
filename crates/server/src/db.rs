@@ -602,6 +602,44 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE agent_pending_next RENAME TO agent_pending;
     ALTER TABLE users ADD COLUMN removed_at INTEGER;
     ",
+    // 36: requests wait until someone decides them (see `approvals`): for each request, the agent that made it, for
+    // whom (who asked its work) and where (the conversation and thread it worked in, where it is told of a decision
+    // that came after its call stopped waiting), a hash of what it asked (a tool's input), and for a terminal's read
+    // approved, the snapshot it was given (its secret-looking values hidden). The requests from before take their
+    // card's author, conversation and thread; those still waiting, but the proposals and held commits, were made by
+    // the server before this one, whose start expired them, and expire as they would have (they hold no hash to grant).
+    // Then the one-time grants of the requests approved once their call had stopped waiting: the agent, the place, the
+    // tool and the hash, until the agent asks the same again there.
+    "
+    ALTER TABLE agent_requests ADD COLUMN agent_id INTEGER;
+    ALTER TABLE agent_requests ADD COLUMN asked_by INTEGER;
+    ALTER TABLE agent_requests ADD COLUMN asked_in INTEGER;
+    ALTER TABLE agent_requests ADD COLUMN asked_thread INTEGER;
+    ALTER TABLE agent_requests ADD COLUMN input_hash TEXT;
+    ALTER TABLE agent_requests ADD COLUMN result TEXT;
+    UPDATE agent_requests SET
+        agent_id = (SELECT m.author_id FROM messages m WHERE m.id = agent_requests.message_id),
+        asked_in = (SELECT m.channel_id FROM messages m WHERE m.id = agent_requests.message_id),
+        asked_thread = (SELECT m.thread_root FROM messages m WHERE m.id = agent_requests.message_id);
+    UPDATE messages SET body = body || '
+
+Expired: nobody answered in time.'
+        WHERE id IN (SELECT message_id FROM agent_requests WHERE state = 'pending' AND kind IN ('permission', 'terminal'));
+    UPDATE agent_requests SET state = 'expired', decided_at = created_at
+        WHERE state = 'pending' AND kind IN ('permission', 'terminal');
+    CREATE INDEX agent_requests_by_agent ON agent_requests(agent_id, request_id);
+    CREATE TABLE agent_grants (
+        request_id INTEGER PRIMARY KEY,
+        agent_id INTEGER NOT NULL,
+        channel_id INTEGER NOT NULL,
+        thread_root INTEGER,
+        tool TEXT NOT NULL,
+        input_hash TEXT NOT NULL,
+        granted_at INTEGER NOT NULL,
+        used_at INTEGER
+    );
+    CREATE INDEX agent_grants_by_use ON agent_grants(agent_id, channel_id, tool, input_hash);
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:

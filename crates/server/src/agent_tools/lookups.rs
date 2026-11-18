@@ -1,8 +1,8 @@
 //! The tools the agent looks things up with, so that whatever Polybius tells it on its own it can also ask for itself
 //! (the Blueprint's "Agents: notices and tools"): who has read a message (`seen`), who viewed or downloaded a file it
 //! sent (`downloads`), whether a party is here (`presence`), where its session stands (`session`), its work on branches
-//! not merged yet (`unmerged`), and what Polybius told it lately (`notices`). Each answers only what the person it
-//! works for may see, as `read` does.
+//! not merged yet (`unmerged`), what Polybius told it lately (`notices`), and its requests and what became of them
+//! (`requests`). Each answers only what the person it works for may see, as `read` does.
 
 use polybius_protocol::{Activity, Attachment, Channel, ChannelKind, Id, Message, Presence, User, WritingTo, access};
 use serde_json::{Value, json};
@@ -13,6 +13,10 @@ use crate::{AppState, db::now};
 /// How many notices `notices` gives when not told, and at most.
 const NOTICES_DEFAULT: i64 = 20;
 const NOTICES_MAX: i64 = 100;
+
+/// How many requests `requests` gives when not told, and at most.
+const REQUESTS_DEFAULT: i64 = 20;
+const REQUESTS_MAX: i64 = 50;
 
 /// Whether the agent may look into `channel` for whom it works, as `read` may read it: its direct conversation with a
 /// party (for that party, or a head), a channel it is in (for a member, or a head), an archived channel the heads let
@@ -614,6 +618,91 @@ pub(super) async fn notices(state: &AppState, caller: &Caller, arguments: &Value
         (false, n) => format!("Oldest first: {n} older ones left out (`since` a number gives those after it)."),
     };
     Ok(json!({ "notices": listed, "note": note }))
+}
+
+/// `requests`: the agent's requests (what it asked to do as it works, its proposals for the workspace's instructions,
+/// its reads of a terminal, and its commits held for their authorship), newest first, the newest `limit` (only those
+/// still waiting, with `open`; or one, `request`): what each asks, where, for whom, how it stands, who decided it and
+/// when, and for a terminal's read approved, its snapshot (its secret-looking values hidden: in full for one asked
+/// for). Only those of work asked by whom it works for now, where they can still see (all of them, for a head).
+pub(super) async fn requests(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Value, String> {
+    let limit = arguments["limit"].as_i64().unwrap_or(REQUESTS_DEFAULT).clamp(1, REQUESTS_MAX);
+    let one = id_in(arguments, "request")?;
+    let open = arguments["open"].as_bool().unwrap_or(false);
+    let head = crate::access::reaches_every_channel(&caller.asker);
+    let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
+    // (A few hundred at most: then those it may show, the newest of them.)
+    let kept = crate::approvals::of_agent(&state.db, caller.agent.id, one, 500).await.map_err(failed)?;
+    let mut places: std::collections::HashMap<Id, Option<String>> = std::collections::HashMap::new();
+    let mut listed = Vec::new();
+    for request in kept.iter().filter(|r| head || r.asked_by == Some(caller.asker.id)) {
+        if open && request.state != "pending" {
+            continue;
+        }
+        let said = match places.get(&request.asked_in) {
+            Some(said) => said.clone(),
+            None => {
+                let channel = crate::chat::channel_by_id(&state.db, request.asked_in).await.ok().flatten();
+                let said = match channel {
+                    Some(channel) => place_for(state, caller, &channel).await.ok(),
+                    None => None,
+                };
+                places.insert(request.asked_in, said.clone());
+                said
+            }
+        };
+        let Some(said) = said else { continue };
+        let name = |id: Option<Id>| users.iter().find(|u| Some(u.id) == id).map(|u| u.display_name.clone());
+        let state_now = match request.state.as_str() {
+            "pending" => "waiting",
+            "allowed" => "approved",
+            other => other,
+        };
+        let mut shown = json!({
+            "request": request.id,
+            "kind": request.kind,
+            "what": request.what(),
+            "in": said,
+            "thread": request.asked_thread,
+            "for": name(request.asked_by),
+            "made": time(request.made_at, false),
+            "state": state_now,
+        });
+        if let Some(by) = &request.decided_by {
+            shown["decided_by"] = json!(by);
+        }
+        if let Some(at) = request.decided_at.filter(|_| request.state != "pending") {
+            shown["decided"] = json!(time(at, false));
+        }
+        if let Some(unused) = request.grant_unused {
+            shown["allowed_once"] = json!(if unused {
+                "Approved after your call stopped waiting: do it again, exactly as you asked it, and it goes through once."
+            } else {
+                "Approved after your call stopped waiting, and used since."
+            });
+        }
+        if let Some(result) = &request.result {
+            if one.is_some() {
+                shown["snapshot"] = json!(result);
+                shown["note"] = json!(
+                    "One read-only snapshot, for this request, its secret-looking values hidden. Never \
+                                       pass on a secret it shows."
+                );
+            } else {
+                shown["snapshot"] =
+                    json!(format!("Kept: ask for this request alone to read it ({{\"request\": {}}}).", request.id));
+            }
+        }
+        listed.push(shown);
+    }
+    listed.truncate(limit as usize);
+    if let Some(one) = one
+        && listed.is_empty()
+    {
+        return Err(format!("You have no request {one} that {} can see.", caller.asker.display_name));
+    }
+    let note = if listed.is_empty() { "None." } else { "Newest first." };
+    Ok(json!({ "requests": listed, "note": note }))
 }
 
 #[cfg(test)]
