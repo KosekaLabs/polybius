@@ -5475,9 +5475,17 @@
 		border-radius: 9999px;
 	}
 
-	/* A note open: the way back and when it was saved, above the note and scrolling with it (kept in view, they
-	   covered the title and the text whenever the keyboard scrolled the note up); then its title and its text, written
-	   in place, like a page. */
+	/* A note open: the way back and when it was saved take the conversation's header's place, on its line (the header
+	   hides meanwhile: the menu, the picture and "Notes to yourself"), over the blur the note scrolls under; then the
+	   note's title and its text, written in place, like a page. */
+	.note-head {
+		padding-top: calc(var(--edge-axis) + env(safe-area-inset-top, 0px) - var(--entry-height) / 2);
+	}
+
+	section:has(.view-layer:not(.away) > .note-open-layer) > .main-head {
+		visibility: hidden;
+	}
+
 	.note-bar {
 		display: flex;
 		align-items: center;

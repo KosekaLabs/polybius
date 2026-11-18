@@ -955,21 +955,6 @@ fn editor(store: Store, channel_id: Id, opened: Opened, open: Signal<Option<Open
                 style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--space-3)); scroll-padding-top: calc(var(--header-height, 64px) + var(--header-ramp));",
             ) {
                 div(class="mx-auto w-full max-w-[44rem]") {
-                    div(class="note-bar") {
-                        button(
-                            r#type="button",
-                            class="btn btn-glass pl-1/2",
-                            aria-label=tr("Back to your notes"),
-                            on:click=move |_| back(),
-                        ) {
-                            (icon("alt-arrow-left", "h-5 w-5"))
-                            (tr("Notes"))
-                        }
-                        span(
-                            class=move || if said.with(String::is_empty) { "note-when invisible" } else { "note-when glass-chip" },
-                            aria-live="polite",
-                        ) { (said.get_clone()) }
-                    }
                     div(class="note-sheet") {
                         input(
                             r#ref=title_input,
@@ -996,6 +981,25 @@ fn editor(store: Store, channel_id: Id, opened: Opened, open: Signal<Option<Open
                         )
                         div(class="note-files") { (files) }
                     }
+                }
+            }
+            // The way back and when it was saved take the conversation's header's place (it hides while a note is
+            // open), on its line and over its blur, so they never cover the note however it scrolls.
+            header(class="note-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3") {
+                div(class="note-bar mx-auto h-[var(--entry-height)] w-full max-w-[60rem] pl-1/3") {
+                    button(
+                        r#type="button",
+                        class="btn btn-glass pl-1/2",
+                        aria-label=tr("Back to your notes"),
+                        on:click=move |_| back(),
+                    ) {
+                        (icon("alt-arrow-left", "h-5 w-5"))
+                        (tr("Notes"))
+                    }
+                    span(
+                        class=move || if said.with(String::is_empty) { "note-when invisible" } else { "note-when glass-chip" },
+                        aria-live="polite",
+                    ) { (said.get_clone()) }
                 }
             }
             div(class="menu-blur lower", data-blur="to bottom", aria-hidden="true")
