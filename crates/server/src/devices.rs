@@ -398,6 +398,16 @@ async fn move_pages(state: &AppState, from: Id, key: Option<&str>, to: &Row) {
     crate::presence::tell(state, changes).await;
 }
 
+/// A person's devices as anyone sees them on their profile (no keys, no browsers), the one used last first: for the
+/// agent's `profile` tool.
+pub async fn of_party(state: &AppState, user: Id) -> ApiResult<Vec<KnownDevice>> {
+    let now = crate::db::now();
+    let mut list: Vec<KnownDevice> =
+        rows(&state.accounts, user).await?.into_iter().map(|row| told(state, row, None, now)).collect();
+    list.sort_by(|a, b| b.last_active.cmp(&a.last_active).then(b.id.cmp(&a.id)));
+    Ok(list)
+}
+
 /// `GET /api/parties/{id}/devices`: a person's devices, for anyone signed in (as their profile is), the one used last
 /// first. None for an agent.
 pub async fn list(

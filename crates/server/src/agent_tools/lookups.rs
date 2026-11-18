@@ -289,6 +289,156 @@ pub(super) async fn presence(state: &AppState, caller: &Caller, arguments: &Valu
     }))
 }
 
+/// How far back the contribution calendar goes: its 53 weeks, and a day more for time zones (as the profile has it).
+const CALENDAR_DAYS: i64 = 53 * 7 + 1;
+
+/// `profile`: what a party's profile shows, whoever asks and whatever channels the agent shares with them (the agent
+/// may talk about anyone), so it answers as the Profile page does for a head: who they are (name, username, role,
+/// whether an agent, bio, GitHub account, and for a person when they joined and who invited them), the channels they
+/// are in and their role in each, a person's devices and how each shows Polybius, the commits that count as theirs over
+/// the last year (the contribution calendar's numbers, by project) and their time connected (the last 7 and 30 days and
+/// all that is kept, by kind of device, and by day over the last week).
+pub(super) async fn profile(state: &AppState, arguments: &Value) -> Result<Value, String> {
+    let ask = || "Give a party, as @username.".to_owned();
+    let given = arguments["party"].as_str().map(str::trim).filter(|p| !p.is_empty()).ok_or_else(ask)?;
+    let Target::Party(user) = target(state, given).await? else { return Err(ask()) };
+    let now = now();
+    let mut shown = named(&user);
+    shown["agent"] = json!(user.is_agent);
+    if !user.bio.trim().is_empty() {
+        shown["bio"] = json!(user.bio);
+    }
+    if let Some(login) = &user.github_login {
+        shown["github"] = json!(format!("https://github.com/{login}"));
+    }
+    if !user.is_agent
+        && let Some((at, by)) = crate::joined::joined_at(state, user.id).await.map_err(failed)?
+    {
+        shown["joined"] = json!(time(at, false));
+        if let Some(by) = by {
+            shown["invited_by"] = json!(format!("@{}", by.username));
+        }
+    }
+    let channels = crate::chat::all_channels(&state.db).await.map_err(failed)?;
+    let theirs: Vec<&Channel> =
+        channels.iter().filter(|c| c.kind == ChannelKind::Channel && c.members.contains(&user.id)).collect();
+    shown["channels"] = json!(
+        theirs
+            .iter()
+            .map(|c| json!({ "channel": format!("#{}", c.name), "role": access::role_in(&user, Some(c)).id() }))
+            .collect::<Vec<_>>()
+    );
+    if !user.is_agent {
+        let devices = crate::devices::of_party(state, user.id).await.map_err(failed)?;
+        shown["devices"] = json!(devices.iter().map(device_shown).collect::<Vec<_>>());
+    }
+    shown["commits"] = commits_shown(state, &user, &theirs, now).await;
+    shown["time_connected"] = time_shown(state, &user, now).await?;
+    Ok(shown)
+}
+
+/// A device as `profile` shows it: its name and kind, its theme and mode as chosen there (and whether it shows dark),
+/// whether it is open now and when it was last used.
+fn device_shown(device: &polybius_protocol::KnownDevice) -> Value {
+    json!({
+        "name": device.name,
+        "kind": device.kind.as_str(),
+        "theme": device.appearance.theme.id(),
+        "mode": device.appearance.mode.id(),
+        "shows": if device.appearance.dark { "dark" } else { "light" },
+        "presence": match device.presence {
+            Presence::Online => "online",
+            Presence::Idle => "idle",
+            Presence::Offline => "offline",
+        },
+        "last_active": time(device.last_active, false),
+    })
+}
+
+/// The contribution calendar's numbers for `user`, as their profile counts them (the commits they wrote or asked for,
+/// an agent's those it committed, in the projects they are in, each once): over the last year, 30 and 7 days, by
+/// project, on how many days, the busiest day and the latest.
+async fn commits_shown(state: &AppState, user: &User, theirs: &[&Channel], now: i64) -> Value {
+    use crate::screentime::DAY;
+    let hosted: Vec<&Channel> = theirs
+        .iter()
+        .copied()
+        .filter(|c| c.repository.as_ref().is_some_and(|r| r.kind == polybius_protocol::RepositoryKind::Hosted))
+        .collect();
+    let address = crate::signing::choices(state, user).await.identity.address;
+    let whom = crate::contributions::Whom::of(user, &state.public_origin).with_address(&address);
+    let from = now - CALENDAR_DAYS * DAY;
+    let ids: Vec<Id> = hosted.iter().map(|c| c.id).collect();
+    let all = crate::contributions::commits(state, &whom, &ids, from).await;
+    let mut by_project = Vec::new();
+    for channel in &hosted {
+        let n = crate::contributions::commits(state, &whom, &[channel.id], from).await.len();
+        if n > 0 {
+            by_project.push(json!({ "channel": format!("#{}", channel.name), "commits": n }));
+        }
+    }
+    let mut days: std::collections::BTreeMap<i64, usize> = std::collections::BTreeMap::new();
+    for at in &all {
+        *days.entry(at.div_euclid(DAY)).or_default() += 1;
+    }
+    let since = |days: i64| all.iter().filter(|at| **at >= now - days * DAY).count();
+    let mut shown = json!({
+        "last_year": all.len(),
+        "last_30_days": since(30),
+        "last_7_days": since(7),
+        "days_with_commits": days.len(),
+        "by_project": by_project,
+    });
+    if let Some((day, n)) = days.iter().max_by_key(|(day, n)| (**n, std::cmp::Reverse(**day))) {
+        shown["busiest_day"] = json!({ "day": &crate::db::utc(day * DAY)[..10], "commits": n });
+    }
+    if let Some(latest) = all.iter().max() {
+        shown["latest"] = json!(time(*latest, false));
+    }
+    shown
+}
+
+/// `user`'s time connected, as their profile tells it (all of it, whatever conversation): over the last 7 and 30 days
+/// and all that is kept, each with how much was on a phone and on a computer, and by day over the last week (UTC days).
+async fn time_shown(state: &AppState, user: &User, now: i64) -> Result<Value, String> {
+    use crate::screentime::{DAY, KEPT};
+    let buckets = crate::screentime::read(&state.db, user.id, now - KEPT, now + 1).await.map_err(failed)?;
+    let since = crate::screentime::since(&state.db).await;
+    let period = |days: i64| {
+        let told = crate::profiles::time_connected(&buckets, |_| true, (now - days * DAY, now + 1), since, None);
+        let total: i64 = told.buckets.iter().map(|(_, seconds)| i64::from(*seconds)).sum();
+        let ms = |seconds: u64| i64::try_from(seconds).unwrap_or(i64::MAX).saturating_mul(1000);
+        let mut shown = json!({ "total": span(total * 1000) });
+        if !user.is_agent {
+            shown["phone"] = json!(span(ms(told.phone)));
+            shown["computer"] = json!(span(ms(told.computer)));
+        }
+        shown
+    };
+    let mut by_day: std::collections::BTreeMap<i64, i64> = std::collections::BTreeMap::new();
+    for (start, _, _, ms) in buckets.iter().filter(|(start, ..)| *start >= now - 7 * DAY) {
+        *by_day.entry(start.div_euclid(DAY)).or_default() += ms;
+    }
+    let mut shown = json!({
+        "last_7_days": period(7),
+        "last_30_days": period(30),
+        "all_kept": period(KEPT / DAY),
+        "by_day_last_7_days": by_day
+            .iter()
+            .map(|(day, ms)| json!({ "day": &crate::db::utc(day * DAY)[..10], "time": span(*ms) }))
+            .collect::<Vec<_>>(),
+        "note": if user.is_agent {
+            "An agent counts while its turns run."
+        } else {
+            "A person counts while a Polybius page of theirs is open and in front of them, used or not."
+        },
+    });
+    if let Some(since) = since {
+        shown["recorded_since"] = json!(time(since, false));
+    }
+    Ok(shown)
+}
+
 /// A length of time in words, to the minute: `2 hours 10 minutes`, `45 minutes`, `less than a minute`.
 fn span(ms: i64) -> String {
     let minutes = ms.max(0) / 60_000;
@@ -697,5 +847,68 @@ mod tests {
         assert_eq!(span(60_000), "1 minute");
         assert_eq!(span(2 * 3_600_000 + 10 * 60_000), "2 hours 10 minutes");
         assert_eq!(span(3_600_000), "1 hour");
+    }
+
+    #[tokio::test]
+    async fn a_profile_says_what_the_profile_page_shows_to_anyone() {
+        use polybius_protocol::Device;
+        let (state, data, users) = workspace("profile").await;
+        let calls = Calls::default();
+        let (ada, bo) = (&users[0], &users[1]);
+        let now = now();
+        // Bo: a bio, an iPhone in Sage, two minutes connected on it an hour ago, and Ada's invite.
+        state.db.conn().await.execute("UPDATE users SET bio = 'Draws the boards.' WHERE id = ?1", [bo.id]).await.unwrap();
+        let phone = crate::devices::Seen::from_opening(
+            Some("bo-phone-key"),
+            Device::Phone,
+            Some("iPhone"),
+            Some("sage"),
+            Some("dark"),
+            true,
+        )
+        .unwrap();
+        crate::devices::seen(&state.accounts, bo.id, &phone, now - 60_000).await.unwrap();
+        let invited = "INSERT INTO invites (token_hash, workspace_id, created_by, created_at, expires_at, used_by)
+                       VALUES ('bo-invite', ?1, ?2, 1, 9999999999999, ?3)";
+        state.accounts.conn().await.execute(invited, (state.workspace.id, ada.id, bo.id)).await.unwrap();
+        let hour = now - now % 3_600_000 - 3_600_000;
+        let connected =
+            "INSERT INTO connected_time (user_id, start, channel_id, device, ms) VALUES (?1, ?2, 3, 'phone', 120000)";
+        state.db.conn().await.execute(connected, (bo.id, hour)).await.unwrap();
+
+        // Cy asks: Bo's whole profile, #general included though Cy is not in it.
+        let got = call(&state, &caller(&users, 2), &calls, "profile", &json!({ "party": "@bo" })).await.unwrap();
+        assert_eq!(
+            (got["username"].as_str(), got["role"].as_str(), got["agent"].as_bool()),
+            (Some("bo"), Some("member"), Some(false))
+        );
+        assert_eq!((got["bio"].as_str(), got["invited_by"].as_str()), (Some("Draws the boards."), Some("@ada")));
+        assert!(got["joined"].as_str().unwrap().ends_with(" UTC"));
+        let channels: Vec<&str> = got["channels"].as_array().unwrap().iter().map(|c| c["channel"].as_str().unwrap()).collect();
+        assert_eq!(channels, ["#general", "#team"]);
+        let device = &got["devices"][0];
+        assert_eq!(
+            (device["name"].as_str(), device["kind"].as_str(), device["theme"].as_str(), device["shows"].as_str()),
+            (Some("iPhone"), Some("phone"), Some("sage"), Some("dark"))
+        );
+        // No repository here: no commits, said as such.
+        assert_eq!(
+            (got["commits"]["last_year"].as_u64(), got["commits"]["by_project"].as_array().map(Vec::len)),
+            (Some(0), Some(0))
+        );
+        let week = &got["time_connected"]["last_7_days"];
+        assert_eq!((week["total"].as_str(), week["phone"].as_str()), (Some("2 minutes"), Some("2 minutes")));
+        assert_eq!(week["computer"], "less than a minute");
+        assert_eq!(got["time_connected"]["by_day_last_7_days"].as_array().unwrap().len(), 1);
+
+        // An agent: no devices, no joining, its time from its turns; a channel or nothing is no party.
+        let got = call(&state, &caller(&users, 1), &calls, "profile", &json!({ "party": "@claude" })).await.unwrap();
+        assert_eq!(got["agent"], true);
+        assert!(got.get("devices").is_none() && got.get("joined").is_none());
+        assert!(got["time_connected"]["last_7_days"].get("phone").is_none());
+        assert!(call(&state, &caller(&users, 1), &calls, "profile", &json!({ "party": "#general" })).await.is_err());
+        assert!(call(&state, &caller(&users, 1), &calls, "profile", &json!({})).await.is_err());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 }

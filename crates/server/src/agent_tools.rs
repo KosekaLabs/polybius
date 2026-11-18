@@ -357,6 +357,7 @@ pub fn told(asker: &User, here: Option<&str>) -> String {
          restarts only once your work ends, so after calling it, say that it started and end your turn at once. \
          Whatever Polybius tells you on its own, you can also look up: `seen` says who has read up to a message, \
          `downloads` who viewed or downloaded a file you sent, `presence` whether a party is online, idle or offline, \
+         `profile` what anyone's profile shows (their role, bio, devices, commits, time connected, channels), \
          `session` how long your session has left and how many subagents run, `unmerged` your work not on a main branch \
          yet, `drafts` (without `from`) who is writing where now, `notices` what Polybius told you lately (a notice \
          you missed, say), and `edits` what changed in an edited message, and when.{terminal}"
@@ -441,6 +442,7 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "seen" => lookups::seen(state, caller, arguments).await,
         "downloads" => lookups::downloads(state, caller, arguments).await,
         "presence" => lookups::presence(state, caller, arguments).await,
+        "profile" => lookups::profile(state, arguments).await,
         "session" => lookups::session(state, caller).await,
         "rollover" => crate::rollover::tool(state, caller, arguments).await,
         "unmerged" => lookups::unmerged(state, caller).await,
@@ -1225,6 +1227,21 @@ fn workspace_listing() -> Value {
             },
         },
         {
+            "name": "profile",
+            "description": "What a party's profile shows, for anyone, whatever channels you share with them: their \
+                name, username, role, whether an agent, bio and GitHub account; for a person, when they joined the \
+                workspace and who invited them; the channels they are in, with their role in each; a person's devices, \
+                each with its theme and mode and whether it is open; the commits that count as theirs over the last \
+                year (the contribution calendar's numbers: in all, the last 30 and 7 days, by project, the busiest day, \
+                the latest); and their time connected (the last 7 and 30 days and all that is kept, on a phone and on a \
+                computer, and by day over the last week).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "party": { "type": "string", "description": "A party, as @username." } },
+                "required": ["party"],
+            },
+        },
+        {
             "name": "session",
             "description": "Where your session stands: whether it stays between messages or is a piece of work run \
                 once, when it started, its limit (the admin's setting), when it ends and the time left (you are told \
@@ -1463,6 +1480,7 @@ pub(crate) mod tests {
                 "seen",
                 "downloads",
                 "presence",
+                "profile",
                 "session",
                 "rollover",
                 "unmerged",
@@ -1470,16 +1488,17 @@ pub(crate) mod tests {
                 "edits"
             ]
         );
-        assert_eq!(listed["tools"][17]["inputSchema"]["required"], json!(["message"]));
+        assert_eq!(listed["tools"][18]["inputSchema"]["required"], json!(["message"]));
+        assert_eq!(listed["tools"][13]["inputSchema"]["required"], json!(["party"]));
         // The tools that read the server, only when offered.
         let with = listing(true, Offered::Workspace);
         let names: Vec<&str> = with["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names[18..], ["server_list", "server_read", "server_run"]);
+        assert_eq!(names[19..], ["server_list", "server_read", "server_run"]);
         // The memory tools, when its memory is Polybius's; alone, in an import.
         let named = |listed: Value| -> Vec<String> {
             listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
         };
-        assert_eq!(named(listing(true, Offered::WithMemory))[21..], ["remember", "recall", "forget", "memory_core"]);
+        assert_eq!(named(listing(true, Offered::WithMemory))[22..], ["remember", "recall", "forget", "memory_core"]);
         assert_eq!(named(listing(false, Offered::MemoryOnly)), ["remember", "recall", "forget", "memory_core"]);
         assert_eq!(
             server_with(false, Offered::WithMemory).1["args"],
@@ -1489,7 +1508,7 @@ pub(crate) mod tests {
             server_with(true, Offered::MemoryOnly).1["args"],
             json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server", "--memory-only"])
         );
-        assert_eq!(with["tools"][20]["inputSchema"]["required"], json!(["command"]));
+        assert_eq!(with["tools"][21]["inputSchema"]["required"], json!(["command"]));
         assert_eq!(server_with(true, Offered::Workspace).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server"]));
         assert_eq!(server_with(false, Offered::Workspace).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER]));
         assert_eq!(listed["tools"][5]["inputSchema"]["required"], json!(["to", "path"]));
