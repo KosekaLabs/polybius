@@ -538,6 +538,13 @@ function build() {
 	document.body.append(panel)
 }
 
+// The keyboard lies in the app's own layer (`.app-root`, the box's), among its panes, so that the sidebar sliding in, its
+// veil and the dialogs come over it as they come over the message box (keyboard.css); the body only without one.
+function home(hooks) {
+	const root = hooks?.root?.closest?.(".app-root") ?? document.body
+	if (panel.parentNode !== root) root.append(panel)
+}
+
 // A suggestion chosen, or the keyboard put away.
 function pressBar(button) {
 	if (button.classList.contains("pkb-hide")) shown?.blur()
@@ -1104,6 +1111,7 @@ function show(hooks) {
 	whenStyled(() => {
 		if (shown !== hooks) return
 		if (!panel) build()
+		home(hooks)
 		const layout = layoutFor(settings.layout, window.polybiusLanguage || document.documentElement.lang)
 		panel.setAttribute("aria-label", tr("Keyboard"))
 		parts.hide.setAttribute("aria-label", tr("Hide the keyboard"))
@@ -1160,7 +1168,8 @@ function hide(hooks, now = false) {
 // A tap outside the keyboard and the box, on what takes no focus of its own (a message's text, the background), puts
 // the keyboard away, as the system's goes; a finger that scrolls, or holds, leaves it.
 function onOutsideDown(event) {
-	if (!shown || panel.contains(event.target) || shown.root.contains(event.target)) {
+	// (The sidebar's veil, over the keyboard while the sidebar is in, only closes the sidebar: the keyboard is there again.)
+	if (!shown || panel.contains(event.target) || shown.root.contains(event.target) || event.target.closest?.(".sidebar-veil")) {
 		tap = null
 		return
 	}

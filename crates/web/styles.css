@@ -524,6 +524,11 @@
 			border-bottom-left-radius: var(--radius-foot);
 		}
 
+		/* (Over Polybius's own keyboard, which lies over the conversation and a thread: keyboard.css.) */
+		.sidebar-pane {
+			z-index: 48;
+		}
+
 		.sidebar-pane.closed {
 			transform: translateX(calc(-100% - var(--space-2)));
 			box-shadow: none;
@@ -554,7 +559,7 @@
 			--drawer: 0;
 			position: fixed;
 			inset: 0;
-			z-index: 39;
+			z-index: 47;
 			visibility: hidden;
 			pointer-events: none;
 			background-color: color-mix(in srgb, var(--tint) calc(var(--drawer) * 100%), transparent);
