@@ -234,7 +234,7 @@ fn grid(store: Store, open: Signal<Option<Opened>>, new_note: impl Fn() + Copy +
         div(
             r#ref=scroller,
             class="absolute inset-0 overflow-y-auto overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-            style="padding-top: calc(var(--header-height, 64px) + var(--space)); padding-bottom: calc(var(--composer-height, 90px) + var(--space));",
+            style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--space));",
             on:scroll=move |_| more(),
         ) {
             div(class="mx-auto w-full max-w-[60rem]") {
@@ -266,10 +266,13 @@ fn grid(store: Store, open: Signal<Option<Opened>>, new_note: impl Fn() + Copy +
         }
         div(class="menu-blur lower", data-blur="to bottom", aria-hidden="true")
         div(class="notes-foot", data-size-var="--composer-height") {
-            button(r#type="button", class="btn notes-new", on:click=move |_| new_note()) {
-                (icon("bold/add-circle", "h-5 w-5"))
-                (tr("New note"))
-            }
+            button(
+                r#type="button",
+                class="btn btn-icon btn-glass notes-new",
+                aria-label=tr("New note"),
+                title=tr("New note"),
+                on:click=move |_| new_note(),
+            ) { (icon("add", "h-5 w-5")) }
         }
         (actions)
     }
@@ -331,7 +334,7 @@ fn card(
                 (title)
                 div(class="note-body") {
                     div(class="note-fade") { (voices) (files) (words) }
-                    div(class="note-fog") { span {} span {} span {} }
+                    div(class="note-fog") { span {} span {} span {} span {} }
                 }
                 div(class="note-foot") {
                     span(class="note-date") { (day) }
@@ -854,7 +857,7 @@ fn editor(store: Store, channel_id: Id, opened: Opened, open: Signal<Option<Open
         div(class="view-layer note-open-layer") {
             div(
                 class="absolute inset-0 overflow-y-auto overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-                style="padding-top: var(--header-height, 64px); padding-bottom: calc(var(--composer-height, 90px) + var(--space-3));",
+                style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--space-3)); scroll-padding-top: calc(var(--header-height, 64px) + var(--header-ramp));",
             ) {
                 div(class="mx-auto w-full max-w-[44rem]") {
                     div(class="note-bar") {
