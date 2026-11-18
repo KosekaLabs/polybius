@@ -38,6 +38,10 @@ pub fn follow_link(e: web_sys::MouseEvent) {
     let href = anchor.get_attribute("href").unwrap_or_default();
     let Some(window) = web_sys::window() else { return };
     e.prevent_default();
+    // A channel's document (its chip in a message, a link to it) opens here, in its channel's files.
+    if crate::doc_links::follow(&href, &e) {
+        return;
+    }
     if let Some(path) = href.strip_prefix("#note:") {
         let decoded = js_sys::decode_uri_component(path).map(String::from).unwrap_or_else(|_| path.to_owned());
         let init = web_sys::CustomEventInit::new();
@@ -180,6 +184,20 @@ pub fn listen_for_note_links(store: Store) {
 
 fn name_of(path: &str) -> &str {
     path.rsplit_once('/').map_or(path, |(_, name)| name)
+}
+
+/// Opens a file of the open conversation's folder in its Files pane, as its row in the tree does: a note, a board, a
+/// page, a PDF or a picture as Polybius shows it, any other file in the repository's view, on the main branch.
+pub(crate) fn open_in_files(store: Store, path: &str) {
+    if entry_kind_of(path) == EntryKind::File && !is_image(path) {
+        store.code_rev.set(None);
+        store.code.set(CodeView::File { path: path.to_owned() });
+        crate::code::show_in_files(store);
+    } else {
+        store.files_repo.set(false);
+        store.open_path.set(Some(path.to_owned()));
+        store.pane.set(crate::store::Pane::Folder);
+    }
 }
 
 fn parent_of(path: &str) -> &str {

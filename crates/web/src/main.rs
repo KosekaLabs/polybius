@@ -20,6 +20,7 @@ mod context_window;
 mod crash;
 mod data_folder;
 mod devices;
+mod doc_links;
 mod drafts;
 mod edit;
 mod highlight;

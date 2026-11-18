@@ -294,6 +294,7 @@ pub fn App() -> View {
     crate::chat::listen_for_reorder(store);
     crate::attachments::listen_for_chips();
     crate::notes::listen_for_note_links(store);
+    crate::doc_links::listen(store);
     crate::notify::listen_for_taps(store);
     store.start();
     // Selectors, not the signals themselves: a signal notifies whenever it is set, even to the value it has, and these

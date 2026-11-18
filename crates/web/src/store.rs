@@ -70,6 +70,9 @@ pub enum Dialog {
     NewWorkspace,
     /// Joining the workspace of the invite opened while signed in (`Store::invite`).
     JoinWorkspace,
+    /// A channel's document whose link was followed by someone not in that channel: they have no access
+    /// (`doc_links`).
+    NoAccess,
 }
 
 /// What a conversation shows: its messages, or its files (its notes, and its repository's code, history and branches).
@@ -701,6 +704,16 @@ impl Store {
         if !initial && let Some(id) = self.current.get_untracked().filter(|id| self.channel(*id).is_some()) {
             self.refresh_conversation(id);
             return;
+        }
+        // A link to a channel's document opened the app: the document, in its channel's files (or, outside the channel,
+        // a word that there is no access, over the conversation open last time).
+        if let Some(link) = crate::doc_links::in_address() {
+            crate::doc_links::forget_address();
+            let reachable = crate::doc_links::channel_of(*self, &link).is_some();
+            crate::doc_links::open_here(*self, link);
+            if reachable {
+                return;
+            }
         }
         // A tapped notification opened the app on its conversation (and thread); else the one open last time here.
         let notified = crate::notify::opened_from_address().filter(|(id, _)| self.channel(*id).is_some());

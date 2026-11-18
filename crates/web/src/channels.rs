@@ -627,6 +627,7 @@ pub fn Dialogs() -> View {
                 }
                 Dialog::NewWorkspace => dialog(close, tr("New workspace"), false, crate::workspaces::new_workspace(store)),
                 Dialog::JoinWorkspace => dialog(close, tr("Join a workspace"), false, crate::workspaces::join_workspace(store)),
+                Dialog::NoAccess => dialog(close, tr("No access"), false, crate::doc_links::no_access(store)),
             }),
         })
         }

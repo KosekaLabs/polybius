@@ -1995,11 +1995,11 @@
 		padding-bottom: var(--msg-join);
 	}
 
-	.msg-follow:has(.msg-blocks > .msg-text:first-child > .message-body:first-child > :first-child :is(.file-chip, img)) {
+	.msg-follow:has(.msg-blocks > .msg-text:first-child > .message-body:first-child > :first-child :is(.file-chip, .doc-chip, img)) {
 		padding-top: var(--msg-inset);
 	}
 
-	.msg:not(:has(> .receipts)):has(+ .msg-follow):has(.msg-blocks > .msg-text:last-child > .message-body:last-child > :last-child :is(.file-chip, img)) {
+	.msg:not(:has(> .receipts)):has(+ .msg-follow):has(.msg-blocks > .msg-text:last-child > .message-body:last-child > :last-child :is(.file-chip, .doc-chip, img)) {
 		padding-bottom: var(--msg-inset);
 	}
 
@@ -2221,8 +2221,10 @@
 
 	/* A file in a message's text, where it was placed, as the message box shows it (`attachments::chip_html`): a pill
 	   with its miniature or icon and its type, wrapping like a word. Its name and size show in its preview (a mouse
-	   resting on it, or a tap); a click opens it. */
-	a.file-chip {
+	   resting on it, or a tap); a click opens it. A channel's document named in a message (`doc_links::chip_html`) is
+	   the same pill, with its icon and its name; a click opens it in place. */
+	a.file-chip,
+	a.doc-chip {
 		position: relative;
 		display: inline-block;
 		height: 1.36em;
@@ -2249,7 +2251,8 @@
 	}
 
 	/* The accent over the whole pill, while it is pointed at or its preview shows. */
-	a.file-chip::before {
+	a.file-chip::before,
+	a.doc-chip::before {
 		content: "";
 		position: absolute;
 		inset: 0;
@@ -2265,12 +2268,14 @@
 	}
 
 	@media (hover: hover) {
-		a.file-chip:hover::before {
+		a.file-chip:hover::before,
+		a.doc-chip:hover::before {
 			opacity: 0.12;
 		}
 	}
 
-	a.file-chip:focus-visible {
+	a.file-chip:focus-visible,
+	a.doc-chip:focus-visible {
 		outline: none;
 		box-shadow: 0 0 0 2px rgb(var(--accent) / 0.55);
 	}
@@ -2300,6 +2305,17 @@
 		display: block;
 		width: 100%;
 		height: 100%;
+	}
+
+	/* A document's chip says its name (a file's says its type): in the text's colour, cut short with an ellipsis. */
+	a.doc-chip {
+		max-width: min(100%, 22em);
+		color: rgb(var(--text));
+		text-overflow: ellipsis;
+	}
+
+	a.doc-chip .file-chip-face {
+		color: rgb(var(--muted));
 	}
 
 	/* Its type (PNG, PDF…), drawn rather than written: copying the text does not take it. */
