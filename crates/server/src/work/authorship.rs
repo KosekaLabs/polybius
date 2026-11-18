@@ -825,7 +825,7 @@ mod tests {
 
     #[test]
     fn an_author_line_among_the_trailers_credits_whom_it_names() {
-        assert_eq!(credit("feat: a\n\nBody.\n\nAuthor: @Kai\nAsked-by: Ada\n"), Credit::Named("kai".into()));
+        assert_eq!(credit("feat: a\n\nBody.\n\nAuthor: @Cy\nAsked-by: Ada\n"), Credit::Named("cy".into()));
         assert_eq!(credit("feat: a\n\nauthor:@bo\nAuthor: @bo"), Credit::Named("bo".into()));
         // Only among the trailers (the last paragraph), never in the subject or the body.
         assert_eq!(credit("Author: @bo"), Credit::Nobody);
