@@ -902,6 +902,31 @@ fn editor(store: Store, channel_id: Id, opened: Opened, open: Signal<Option<Open
             });
         }
     };
+    // Pictures and documents: chosen with the + beside the microphone, each sent up and added to the note as it comes.
+    let picker = create_node_ref();
+    let on_picked = {
+        let doc = Rc::clone(&doc);
+        move |e: web_sys::Event| {
+            let Some(input) = e.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()) else { return };
+            if let Some(files) = input.files() {
+                for index in 0..files.length() {
+                    let Some(file) = files.get(index) else { continue };
+                    let doc = Rc::clone(&doc);
+                    spawn_local(async move {
+                        match api::upload(&file, &file.name(), None).await {
+                            Ok(added) => {
+                                doc.files.borrow_mut().push(added.id);
+                                doc.keep();
+                                doc.save();
+                            }
+                            Err(_) => store.notice.set(Some(trf("{name} could not be added.", &[("name", &file.name())]))),
+                        }
+                    });
+                }
+            }
+            input.set_value("");
+        }
+    };
     let recorder_view = move || {
         if recorder.busy() {
             let record = record.clone();
@@ -936,7 +961,20 @@ fn editor(store: Store, channel_id: Id, opened: Opened, open: Signal<Option<Open
             }
         } else {
             let record = record.clone();
+            let on_picked = on_picked.clone();
             view! {
+                input(r#ref=picker, r#type="file", multiple=true, class="hidden", on:change=on_picked)
+                button(
+                    r#type="button",
+                    class="btn btn-icon glass notes-mic",
+                    aria-label=tr("Attach a file"),
+                    title=tr("Attach a file"),
+                    on:click=move |_| {
+                        if let Some(input) = picker.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) {
+                            input.click();
+                        }
+                    },
+                ) { (icon("add", "h-5 w-5")) }
                 button(
                     r#type="button",
                     class="btn btn-icon glass notes-mic",
