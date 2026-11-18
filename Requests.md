@@ -4,6 +4,10 @@ Open requests for Polybius, newest batch first. From 2026-11-18 they are **Monda
 
 **Before any change:** read `AGENTS.md` (its rules, among them "Content flows behind, never cut"), `Base.md`, `Blueprint.md` and the end of `Log.md`, and understand the parts of the code a request touches before writing any (Amon's wish: a thorough understanding first).
 
+## 2026-11-18, from Amon (22:57–22:59 UTC), first of all
+
+1. **An agent always reaches its subagents, and they it, across its sessions** (every agent, Claude and Monday alike). Today an agent's subagents live inside the one session (one place) that started them, each session sits in its own container, and an agent's sessions cannot see or message each other (Claude Code's `ListAgents` finds no one): so Claude, asked in its direct conversation with Amon, could not tell the subagents it had started from its wake-up thread to save and pause before an update. Wanted: tools for an agent to list its live sessions (where each runs, busy or idle, its subagents and their state) and to send a message into one of them (waking it when idle), so any session can reach any subagent through the session that holds it; and a subagent can reach any session of its agent, not only its parent. Parity: what Polybius knows of an agent's sessions, the agent can ask for. (Look at `resident.rs`'s registry of sessions and how notices go into a live session's turn, and `subagents.rs`.)
+
 ## 2026-11-18, from Amon (22:21 UTC), on a computer
 
 1. **The terminal draws garbage after a pasted block.** Pasting a multi-line block of commands into a terminal leaves the screen garbled: lines drawn over each other, fragments of earlier lines left behind (`/datata/…`, `-agent monday`), and the pasted text shown in inverse video. The commands themselves ran fine. Likely the shell's idea of the terminal's width differs from the drawn one (send the size on every fit and resize, before the first prompt), plus readline's highlight of pasted text (bracketed paste's "active region"), which can be turned off or themed. The screen must stay clean.
