@@ -37,6 +37,19 @@
 		overscroll-behavior: none;
 	}
 
+	/* An iPhone's home-screen app since iOS 26 (WebKit bug 301108): with the status bar over the app, iOS makes the
+	   window shorter than the screen by the bar's height, and draws nothing of the page's in that strip at the screen's
+	   bottom, so the app stopped a bar's height above it, over a flat band of the page's background. iOS gives the page
+	   the whole screen as soon as the page is at least that much taller than its window: so the page asks for the
+	   bar's height more, never more than the screen's height (100lvh), which it then fills exactly. Where the bar is
+	   above the app (its inset 0), or the window already the screen's height, this changes nothing. Not while the
+	   system's keyboard is up (index.html), whose window is short on purpose. */
+	@media (display-mode: standalone) {
+		:root:not(.system-keyboard) {
+			min-height: min(100lvh, calc(100% + env(safe-area-inset-top, 0px)));
+		}
+	}
+
 	body {
 		position: relative;
 		overflow: hidden;
