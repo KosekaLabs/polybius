@@ -1007,15 +1007,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
     // What the others are doing here, when their drafts do not show.
     let here = crate::parties::here(store, channel_id, thread_root);
 
-    // No picture, name or role: one knows who is writing. Only, while one writes where an agent can read it before it is
-    // sent, that it can (other people never see it), on the line the others' "Writing…" starts at, over the box's +.
-    let me = store.me_id();
-    let watched = create_selector(move || {
-        let agents = store
-            .channel(channel_id)
-            .is_some_and(|c| c.members.iter().any(|m| *m != me && store.user(*m).is_some_and(|u| u.is_agent)));
-        agents && store.live_drafts.get() && store.drafts.with(|d| d.contains_key(&key))
-    });
+    // No picture, name or role: one knows who is writing.
 
     // Recording now (not paused): the controls take the box's place.
     let recording_now = move || recorder.busy() && !recorder.paused.get();
@@ -1032,11 +1024,6 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                     // record button hide; what is written in it stays). Paused, the box comes back, the recording in it
                     // as a chip: one types, adds files, and the box's own send sends it all together.
                     div(class=move || if recording_now() { "min-w-0 recording" } else { "min-w-0" }) {
-                        (if watched.get() {
-                            view! { p(class="pl-1 text-xs text-faint", title=tr("You can turn this off in Settings, Profile.")) { (tr("Agents here can read what you write before you send it.")) } }
-                        } else {
-                            view! {}
-                        })
                         // A voice message being recorded, its controls centred in the box's place, on its line: throw it
                         // away, and its sound bars and length (a tap pauses it). No send of its own: paused, the box's.
                         (if recording_now() {
