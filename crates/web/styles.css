@@ -1647,8 +1647,22 @@
 		width: 0.5rem;
 		height: 0.5rem;
 		border-radius: 9999px;
-		box-shadow: 0 0 0 2px rgb(var(--surface));
 		transition: background-color var(--mid) var(--ease);
+	}
+
+	/* The dot has no ring of its own: the picture gives way around it, a circle 2px wider than the dot cut out of it
+	   (a mask), so whatever lies behind shows in the gap: the sidebar's glass, a row's hover, any theme. The dot's
+	   centre is 3px in from the picture's corner (it stands 1px past its edges); the same cut goes through the unread
+	   ring around the picture (4px out, so 7px in from its own corner) and a voice message's veil over it. */
+	.face.present > :not(.presence),
+	.ring-frame:has(> .face.present) > .voice-veil {
+		-webkit-mask: radial-gradient(circle 6.25px at calc(100% - 3px) calc(100% - 3px), #0000 5.75px, #000 6.25px);
+		mask: radial-gradient(circle 6.25px at calc(100% - 3px) calc(100% - 3px), #0000 5.75px, #000 6.25px);
+	}
+
+	.ring-frame:has(> .face.present)::before {
+		-webkit-mask: radial-gradient(circle 6.25px at calc(100% - 7px) calc(100% - 7px), #0000 5.75px, #000 6.25px);
+		mask: radial-gradient(circle 6.25px at calc(100% - 7px) calc(100% - 7px), #0000 5.75px, #000 6.25px);
 	}
 
 	.presence.online {

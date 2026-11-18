@@ -63,13 +63,17 @@ pub fn role_tag_in(store: Store, user_id: Id, channel: Option<Id>) -> View {
 }
 
 /// A party's picture, with a dot while they are here, person or agent: green while they are online, grey while they are
-/// idle. None while they are offline.
+/// idle. None while they are offline. The dot sits in a cut-out of the picture, so what lies behind shows around it.
 pub fn face(store: Store, user_id: Id, size: &'static str) -> View {
     let presence =
         create_selector(move || store.statuses.with(|all| all.get(&user_id).map(|s| s.presence).unwrap_or_default()));
     let picture = avatar(store, user_id, size);
+    // (While a dot shows, the picture gives way around it: styles.css, `.face.present`.)
+    let class = move || {
+        if presence.get() == Presence::Offline { "face relative inline-flex flex-none" } else { "face present relative inline-flex flex-none" }
+    };
     view! {
-        span(class="relative inline-flex flex-none") {
+        span(class=class) {
             (picture)
             (match presence.get() {
                 Presence::Online => view! { span(class="presence online", aria-hidden="true") },
