@@ -239,6 +239,21 @@
 	display: inline-block;
 }
 
+/* The send key (the box's send: it has none of its own while this keyboard types): quiet while there is nothing to
+   send, in the text's colour once there is, as the box's send button. */
+.pkb-key[data-kind="send"] .pkb-face {
+	color: rgb(var(--faint));
+}
+
+.pkb-key[data-kind="send"][data-ready] .pkb-face {
+	background-color: rgb(var(--text));
+	color: rgb(var(--bg));
+}
+
+.pkb-key[data-kind="send"][data-ready][data-pressed] .pkb-face {
+	background-color: color-mix(in srgb, rgb(var(--text)) 78%, rgb(var(--bg)));
+}
+
 /* (An arrow pointing down then left, turned a quarter: the return's.) */
 .pkb-return {
 	transform: rotate(90deg);
