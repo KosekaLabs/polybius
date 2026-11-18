@@ -325,7 +325,7 @@ async fn send_in(
     again: bool,
 ) -> Result<Option<Done>, String> {
     let asker =
-        crate::auth::user_by_id(&state.db, message.author_id).await.map_err(|e| e.to_string())?.ok_or("the asker left")?;
+        crate::agents::asker_of(state, message).await?;
     let stopped =
         |who: String| Ok(Some(Done::ended(crate::ended::stopped_before_it_began(&who, &me.display_name), Vec::new())));
     loop {

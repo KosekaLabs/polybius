@@ -1393,13 +1393,13 @@ pub enum Asked<'a> {
     Told(&'a str),
 }
 
-/// What the agent is told to do about the message that asks, `asker`'s: the last of the conversation it is given, or
+/// What the agent is told to do about the message that asks, `who`'s (the asker, or the agent writing for them): the last of the conversation it is given, or
 /// the message `notified` that a notice told it of (`again`: a restart cut its work on it short; `unsent`: what it is
 /// told of its drafts not sent yet, see `agent_tools::unsent`, which comes last).
-pub(crate) fn asking(asker: &User, me: &User, notified: Option<Id>, again: bool, unsent: Option<&str>) -> String {
+pub(crate) fn asking(who: &str, me: &User, notified: Option<Id>, again: bool, unsent: Option<&str>) -> String {
     let ask = match notified {
-        Some(id) => format!("Do what {} asks in message {id}, then answer it.", asker.display_name),
-        None => format!("Do what the last message, {}'s, asks, then answer it.", asker.display_name),
+        Some(id) => format!("Do what {who} asks in message {id}, then answer it."),
+        None => format!("Do what the last message, {who}'s, asks, then answer it."),
     };
     let unsent = unsent.map(|unsent| format!("\n\n{unsent}")).unwrap_or_default();
     if !again {
@@ -1431,7 +1431,8 @@ pub(crate) async fn ask_for(
     let unmerged = unmerged::told(state, asker, place).await;
     let subagents = crate::subagents::told(state, me.id).await;
     let first = view::notice(state, &me.username).await;
-    let ask = asking(asker, me, notified.then_some(message.id), again, None);
+    let who = crate::notices::writer(state, asker, message).await;
+    let ask = asking(&who, me, notified.then_some(message.id), again, None);
     [first, Some(ask), unmerged, unsent, Some(subagents)].into_iter().flatten().collect::<Vec<_>>().join("\n\n")
 }
 
@@ -1870,7 +1871,7 @@ pub async fn work(
     let (model, effort) = agent.backend.chosen();
     let bwrap = bubblewrap().ok_or("no bubblewrap")?;
     let asker =
-        crate::auth::user_by_id(&state.db, message.author_id).await.map_err(|e| e.to_string())?.ok_or("the asker left")?;
+        crate::agents::asker_of(state, message).await?;
     let stopped = |who: String| Ok(Done::ended(crate::ended::stopped_before_it_began(&who, &me.display_name), Vec::new()));
     // The place is this work's alone meanwhile (no resident session starts there), and a resident session of this
     // place ends first, once it has finished what it was doing: both would carry on the place's Claude Code session.

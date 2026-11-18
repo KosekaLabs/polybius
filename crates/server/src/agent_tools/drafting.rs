@@ -869,10 +869,10 @@ mod tests {
         let told = unsent(&state, agent, asker, (1, None), Some(0)).await.unwrap();
         assert!(told.contains("draft of the answer there, not sent yet"), "{told}");
         assert!(told.contains("14 characters and the file plot.png, reading:\n> Half an answer"), "{told}");
-        let again = crate::work::asking(asker, agent, None, true, Some(&told));
+        let again = crate::work::asking(&asker.display_name, agent, None, true, Some(&told));
         assert!(again.starts_with("Polybius restarted") && again.ends_with(&format!("\n\n{told}")), "{again}");
         assert!(unsent(&state, agent, asker, (1, None), None).await.unwrap().contains("never sent"));
-        assert!(!crate::work::asking(asker, agent, None, true, None).contains("draft"));
+        assert!(!crate::work::asking(&asker.display_name, agent, None, true, None).contains("draft"));
         // Until the agent discards it, its file too.
         let got = call(&state, &bo, &calls, "draft", &json!({ "to": "#general", "discard": true })).await.unwrap();
         assert_eq!(got["draft"], "empty, so gone");
