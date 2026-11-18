@@ -677,6 +677,8 @@ async fn record(state: &AppState, calls: &Calls, asker: &User, posted: &Message,
         tracing::error!("The agent's message {} could not be recorded: {e}", posted.id);
     }
     tracing::info!("The agent wrote message {} to {said}, for {}", posted.id, asker.username);
+    // Another agent it writes to is asked, as by a person, and works for the same person.
+    crate::agents::consider_from_agent(state, posted, asker);
 }
 
 /// `post`: a message from the agent at once, to a party or in a channel, recorded with who asked. Answers its id.
@@ -1675,6 +1677,27 @@ pub(crate) mod tests {
         let design = channels.iter().find(|c| c["name"] == "#design").unwrap();
         assert_eq!(design["members"], json!([{ "name": "Cy", "username": "cy", "role": "member" }]));
         assert!(call(&state, &caller(&users, 1), &calls, "nothing", &json!({})).await.is_err());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_message_an_agent_wrote_works_for_whom_it_wrote_it() {
+        let (state, data, users) = workspace("agent-asker").await;
+        let calls = Calls::default();
+        let bo = caller(&users, 1);
+        // The agent writes for Bo: an agent asked by that message works for Bo, with Bo's rights, and is told who wrote.
+        let sent = call(&state, &bo, &calls, "post", &json!({ "to": "@cy", "text": "Bo asks: have a look?" })).await.unwrap();
+        let message = crate::chat::message_by_id(&state.db, sent["id"].as_i64().unwrap()).await.unwrap().unwrap();
+        assert_eq!(message.author_id, users[3].id);
+        assert_eq!(crate::agents::asker_of(&state, &message).await.unwrap().id, users[1].id);
+        let who = crate::notices::writer(&state, &users[1], &message).await;
+        assert_eq!(who, format!("{} (an agent, for {})", users[3].display_name, users[1].display_name));
+        // A person's own message works for its author, named as they are.
+        let mut own = message.clone();
+        own.author_id = users[2].id;
+        assert_eq!(crate::agents::asker_of(&state, &own).await.unwrap().id, users[2].id);
+        assert_eq!(crate::notices::writer(&state, &users[2], &own).await, users[2].display_name);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

@@ -1035,6 +1035,96 @@ pub fn consider_edit(state: &AppState, channel: &Channel, before: &str, message:
     });
 }
 
+/// Called after an agent posted or sent a message with its workspace tools, for `asker` (whom its work is for): each
+/// other agent the message addresses (the other agent of a direct conversation, each agent it mentions in a channel)
+/// is asked, as a person's message would ask it, and works for that same person, with their rights (see `asker_of`).
+/// Agents keep from waking each other without end by their own judgement; a loose net (see `wake_allowed`) only stops
+/// a fault.
+pub fn consider_from_agent(state: &AppState, message: &Message, asker: &User) {
+    if configured().is_none() || asker.is_agent {
+        return;
+    }
+    let (state, message, asker) = (state.clone(), message.clone(), asker.id);
+    tokio::spawn(async move {
+        let channel = match crate::chat::channel_by_id(&state.db, message.channel_id).await {
+            Ok(Some(channel)) => channel,
+            _ => return,
+        };
+        for agent in all(&state).await {
+            if agent.id == message.author_id || !addressed(&message.body, &channel, agent.id, &agent.username) {
+                continue;
+            }
+            if !wake_allowed(message.author_id, agent.id) {
+                tracing::warn!(
+                    "Agent {} has woken {} {AGENT_WAKES} times within the hour: message {} does not wake it",
+                    message.author_id,
+                    agent.username,
+                    message.id
+                );
+                continue;
+            }
+            tokio::spawn(ask(state.clone(), agent, channel.clone(), message.clone(), asker));
+        }
+    });
+}
+
+/// How many times one agent may wake another within `AGENT_WAKE_WINDOW`: far more than any exchange needs, so it only
+/// stops two agents caught answering each other by a fault.
+const AGENT_WAKES: usize = 30;
+const AGENT_WAKE_WINDOW: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// The times one agent woke another, oldest first, within the window.
+type Wakes = std::collections::VecDeque<std::time::Instant>;
+
+/// When each agent last woke each other agent, by (from, to), within the window.
+static WAKES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<(Id, Id), Wakes>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Whether the agent `from` may wake the agent `to` now (and counts it if so).
+fn wake_allowed(from: Id, to: Id) -> bool {
+    let mut wakes = WAKES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    may_wake(wakes.entry((from, to)).or_default(), std::time::Instant::now())
+}
+
+/// Whether one more wake fits in `log` (the wakes within the window, oldest first) at `now`; counts it if so.
+fn may_wake(log: &mut Wakes, now: std::time::Instant) -> bool {
+    while log.front().is_some_and(|at| now.duration_since(*at) >= AGENT_WAKE_WINDOW) {
+        log.pop_front();
+    }
+    if log.len() >= AGENT_WAKES {
+        return false;
+    }
+    log.push_back(now);
+    true
+}
+
+/// Whom the work a message asks for is for: its author, or, for a message an agent wrote with its workspace tools,
+/// whom that agent's work was for then (its `agent_posts` record), so an agent asked by another works with that
+/// person's rights, never with an agent's.
+pub(crate) async fn asker_of(state: &AppState, message: &Message) -> Result<User, String> {
+    let user = |id| async move {
+        crate::auth::user_by_id(&state.db, id).await.map_err(|e| e.to_string())?.ok_or_else(|| "the asker left".to_owned())
+    };
+    let author = user(message.author_id).await?;
+    if !author.is_agent {
+        return Ok(author);
+    }
+    let asked_by = {
+        let conn = state.db.conn().await;
+        match conn.query("SELECT asked_by FROM agent_posts WHERE message_id = ?1", [message.id]).await {
+            Ok(mut rows) => match rows.next().await {
+                Ok(Some(row)) => row.get::<Id>(0).ok(),
+                _ => None,
+            },
+            Err(_) => None,
+        }
+    };
+    match asked_by {
+        Some(id) => user(id).await,
+        None => Ok(author),
+    }
+}
+
 /// Each agent `asks` says the message asks for answers it in the background, if the author is a person.
 fn ask_if<F>(state: &AppState, channel: &Channel, message: &Message, author: &User, asks: F)
 where
@@ -1048,7 +1138,8 @@ where
     tokio::spawn(async move {
         for agent in all(&state).await {
             if asks(&agent, &channel, &message) {
-                tokio::spawn(ask(state.clone(), agent, channel.clone(), message.clone()));
+                let asker = message.author_id;
+                tokio::spawn(ask(state.clone(), agent, channel.clone(), message.clone(), asker));
             }
         }
     });
@@ -1056,7 +1147,7 @@ where
 
 /// The agent `agent` answers `message`: a mention in a channel it is not in invites it there; the request is kept
 /// until its answer is posted.
-async fn ask(state: AppState, agent: User, channel: Channel, message: Message) {
+async fn ask(state: AppState, agent: User, channel: Channel, message: Message, asker: Id) {
     let Some(config) = config_of(&state.db, &agent).await else { return };
     // Mentioned in a channel it is not in: the mention invites it.
     let channel = match crate::chat::add_member(&state, channel, agent.id).await {
@@ -1066,7 +1157,7 @@ async fn ask(state: AppState, agent: User, channel: Channel, message: Message) {
             return;
         }
     };
-    crate::pending::accept(&state.db, message.id, place_of(&channel, &message), message.author_id, agent.id).await;
+    crate::pending::accept(&state.db, message.id, place_of(&channel, &message), asker, agent.id).await;
     carry(&state, &config, &agent, channel, message, false).await;
 }
 
@@ -1094,7 +1185,8 @@ async fn carry(state: &AppState, config: &Agent, agent: &User, channel: Channel,
     let worked = match &unable {
         None => {
             // Its members see how the work goes, and the admin may stop it.
-            let job = crate::jobs::Job::begin(state, &channel, place, agent.id, message.author_id);
+            let asker = asker_of(state, &message).await.map_or(message.author_id, |asker| asker.id);
+            let job = crate::jobs::Job::begin(state, &channel, place, agent.id, asker);
             if crate::resident::enabled() {
                 match crate::work::resident_work(state, config, agent, &channel, &message, job, again).await {
                     // The place's session answers, as each turn ends, and forgets the request then.
@@ -1700,6 +1792,20 @@ mod tests {
         assert_eq!(fitted.chars().count(), crate::chat::MAX_BODY);
         assert!(fitted.ends_with("Polybius cut it here.)"));
         assert_eq!(fit("short".into()), "short");
+    }
+
+    #[test]
+    fn an_agent_wakes_another_freely_and_a_fault_is_stopped() {
+        let start = std::time::Instant::now();
+        let mut log = Wakes::new();
+        for i in 0..AGENT_WAKES {
+            assert!(may_wake(&mut log, start + std::time::Duration::from_secs(i as u64)), "wake {i}");
+        }
+        // One more within the hour is a fault: it is stopped, and not counted.
+        assert!(!may_wake(&mut log, start + std::time::Duration::from_secs(600)));
+        assert_eq!(log.len(), AGENT_WAKES);
+        // An hour after the first, there is room again.
+        assert!(may_wake(&mut log, start + AGENT_WAKE_WINDOW));
     }
 
     #[test]

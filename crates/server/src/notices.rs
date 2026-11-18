@@ -90,8 +90,9 @@ pub async fn notice(
         (ChannelKind::Channel, Some(_)) => format!("mentioned you in a thread of {from}"),
         (ChannelKind::Channel, None) => format!("mentioned you in {from}"),
     };
+    let who = writer(state, asker, request).await;
     let notice = Notice {
-        who: &asker.display_name,
+        who: &who,
         whereabouts: &whereabouts,
         from: &from,
         thread: place.1,
@@ -99,6 +100,18 @@ pub async fn notice(
         hint: !resuming && summary.read_before,
     };
     Some(notice.in_words(&summary, &clock))
+}
+
+/// Who asked, as a notice names them: the asker, or the agent that wrote the request for them ("Claude (an agent, for
+/// Ada)").
+pub(crate) async fn writer(state: &AppState, asker: &User, request: &Message) -> String {
+    if request.author_id == asker.id {
+        return asker.display_name.clone();
+    }
+    match crate::auth::user_by_id(&state.db, request.author_id).await {
+        Ok(Some(author)) if author.is_agent => format!("{} (an agent, for {})", author.display_name, asker.display_name),
+        _ => asker.display_name.clone(),
+    }
 }
 
 /// What is new to `reader` in a place, as a notice says it.
