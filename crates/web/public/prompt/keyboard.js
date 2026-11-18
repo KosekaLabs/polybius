@@ -562,6 +562,7 @@ function drawKeys() {
 		})
 	)
 	parts.keys.dataset.layer = state.layer
+	remeasure()
 	drawShift()
 }
 
@@ -638,7 +639,32 @@ function setLayer(layer) {
 
 // ---- Keys pressed --------------------------------------------------------------------------------------------------
 
-const keyAt = (x, y) => document.elementFromPoint(x, y)?.closest?.(".pkb-key") ?? null
+// Where the keys are, measured once for the layer shown and the keyboard's place (`null` until needed again: a
+// layer drawn, the keyboard moved or resized), so that a key pressed or a finger sliding asks for no layout of the
+// page: each such read came right after the box's text changed, and made the browser lay the page out again, once or
+// twice a key.
+let geometry = null
+function measured() {
+	if (geometry) return geometry
+	const frame = panel.getBoundingClientRect()
+	const keys = []
+	for (const button of parts.keys.querySelectorAll(".pkb-key")) {
+		const box = button.getBoundingClientRect()
+		const face = button.firstChild.getBoundingClientRect()
+		keys.push({button, box, face: {left: face.left - frame.left, top: face.top - frame.top, width: face.width, height: face.height}})
+	}
+	geometry = {keys, width: panel.clientWidth, previewHeight: 0}
+	return geometry
+}
+const remeasure = () => {
+	geometry = null
+}
+
+// The key under a finger at (x, y), by the measured places (a finger on the gap between two faces is on its key).
+function keyAt(x, y) {
+	for (const {button, box} of measured().keys) if (x >= box.left && x < box.right && y >= box.top && y < box.bottom) return button
+	return null
+}
 
 function onKeyDown(event) {
 	if (!shown) return
@@ -866,7 +892,10 @@ function stopRepeat() {
 
 // ---- The preview of a key, and the accents of one held ------------------------------------------------------------
 
+// A key's face, as measured, in the keyboard's own frame.
 function faceBox(button) {
+	const known = measured().keys.find((key) => key.button === button)
+	if (known) return known.face
 	const face = button.firstChild.getBoundingClientRect()
 	const frame = panel.getBoundingClientRect()
 	return {left: face.left - frame.left, top: face.top - frame.top, width: face.width, height: face.height}
@@ -878,9 +907,12 @@ function showPreview(button) {
 	preview.textContent = button.firstChild.textContent
 	preview.hidden = false
 	const width = Math.max(box.width + 16, 44)
+	const room = measured()
+	// (Its height is the same for every key: read once.)
+	if (!room.previewHeight) room.previewHeight = preview.offsetHeight
 	preview.style.width = `${Math.round(width)}px`
-	preview.style.left = `${Math.round(clampTo(box.left + box.width / 2 - width / 2, 2, panel.clientWidth - width - 2))}px`
-	preview.style.top = `${Math.round(box.top - preview.offsetHeight - 6)}px`
+	preview.style.left = `${Math.round(clampTo(box.left + box.width / 2 - width / 2, 2, room.width - width - 2))}px`
+	preview.style.top = `${Math.round(box.top - room.previewHeight - 6)}px`
 }
 
 function hidePreview() {
@@ -908,7 +940,7 @@ function showAlternatives(press) {
 	strip.hidden = false
 	const box = faceBox(press.button)
 	const width = strip.offsetWidth
-	strip.style.left = `${Math.round(clampTo(box.left + box.width / 2 - 22, 2, panel.clientWidth - width - 2))}px`
+	strip.style.left = `${Math.round(clampTo(box.left + box.width / 2 - 22, 2, measured().width - width - 2))}px`
 	strip.style.top = `${Math.round(box.top - strip.offsetHeight - 6)}px`
 	markAlternative(press)
 	buzz()
@@ -1078,6 +1110,7 @@ function paint() {
 // Slides the keyboard in (`up`) or out, the app's room following it frame by frame, so the message box rides on it.
 function move(up) {
 	cancelAnimationFrame(slide.frame)
+	remeasure()
 	if (up) slide.inset = measure()
 	const from = slide.progress
 	const to = up ? 1 : 0
@@ -1094,6 +1127,8 @@ function move(up) {
 			return
 		}
 		slide.frame = 0
+		// (Measured again once still: the keys were moving.)
+		remeasure()
 		if (!up) {
 			panel.hidden = true
 			panel.removeAttribute("data-shown")
@@ -1197,6 +1232,7 @@ function watchOutside(on) {
 }
 
 function onResize() {
+	remeasure()
 	if (!shown || !panel || panel.hidden || slide.frame) return
 	slide.inset = measure()
 	paint()

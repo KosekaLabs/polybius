@@ -384,5 +384,41 @@ await test("without tools (a message edited): no files taken, Escape heard", () 
 	box.destroy()
 })
 
+await test("Polybius's own keyboard types in place: the same text node, the caret right after it, a mark drawn anew", () => {
+	let hooks = null
+	linux.window.polybiusKeyboard = {wanted: () => true, show: (given) => (hooks = given), hide() {}}
+	try {
+		const b = mount(linux, "hello")
+		if (!hooks) b.editor.dispatch("focus", {})
+		assert.ok(hooks, "the box hands the keyboard its hooks")
+		assert.ok(b.editor.parentNode.closest(".pbx").hasAttribute("data-own-keyboard"), "the box draws its caret")
+		const node = b.editor.childNodes[0]
+		hooks.insert(" world")
+		b.flush()
+		assert.equal(b.content(), "hello world")
+		assert.equal(b.editor.childNodes[0], node, "typed into the text node that was there")
+		assert.equal(b.at(), 11)
+		hooks.backspace(false)
+		b.flush()
+		assert.equal(b.content(), "hello worl")
+		assert.equal(b.editor.childNodes[0], node, "deleted in it too")
+		assert.equal(b.at(), 10)
+		// A mark changes how the text is drawn: drawn anew, the text and the caret right.
+		hooks.insert(" **x**")
+		b.flush()
+		assert.equal(b.content(), "hello worl **x**")
+		assert.equal(b.at(), 16)
+		assert.ok(b.editor.childNodes.length > 1, "the bold drawn")
+		hooks.enter()
+		b.flush()
+		assert.equal(b.content(), "hello worl **x**\n")
+		assert.equal(b.at(), 17)
+		assert.equal(b.changes.at(-1).text, "hello worl **x**\n", "every change is told")
+		b.box.destroy()
+	} finally {
+		delete linux.window.polybiusKeyboard
+	}
+})
+
 console.log(`${checks} passed, ${failures} failed`)
 process.exit(failures ? 1 : 0)

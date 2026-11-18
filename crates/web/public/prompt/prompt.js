@@ -1186,6 +1186,8 @@ function mount(host, options) {
 	let preferUpper = false // after End: a wrapped line's end, not the next line's start
 	let clickY = null // after a click: the line nearest to it
 	let breath = "a"
+	let drawsCaret = false // Polybius's own keyboard types here: the box draws its caret on a touch screen too
+	let scrollEdge = null // how far from the text's faded edges the caret is kept (--pbx-scroll-edge, read once)
 
 	const bandStates = [
 		{band: bandTop, direction: "to top", layers: [], tint: null, reach: -1},
@@ -1372,7 +1374,7 @@ function mount(host, options) {
 		model = {text: prior.slice(0, start) + text + prior.slice(end), files: nextFiles}
 		const after = range ?? collapsed(start + text.length)
 		remembered = after
-		render(true, after)
+		if (files.length || !typeInPlace(prior, start, end, text, after)) render(true, after)
 		record(kind, before)
 		if (kind === "paste" || kind === "newline") closeFence(prior)
 		emit()
@@ -1413,6 +1415,36 @@ function mount(host, options) {
 		remembered = caretRange
 		render(true, caretRange)
 		record("fence", caretRange)
+	}
+
+	// Puts plain text in place of [start, end) of `prior` right in the text node of the screen that holds it, as the
+	// browser's own typing does, when the content's drawing would then be the same (no mark, line or chip changes:
+	// else it is drawn again, as ever). Drawing the whole content again at every key (Polybius's own keyboard, which
+	// types through `edit`) was slow on a phone, and iOS lost track of its caret. Whether it did.
+	function typeInPlace(prior, start, end, text, range) {
+		if (lifting || composing || !focused() || text.includes("\n") || text.includes(OBJECT)) return false
+		const state = scan()
+		if (state.text !== prior) return false
+		const item = state.items.find((candidate) => candidate.kind === "text" && candidate.from <= start && end <= candidate.from + candidate.len)
+		if (!item) return false
+		const node = item.node
+		const was = node.data
+		const from = rawIndex(item, start - item.from)
+		const to = rawIndex(item, end - item.from)
+		node.data = was.slice(0, from) + text + was.slice(to)
+		if (treePrint(layoutOf(model.text, model.files)) !== domPrint(editor)) {
+			node.data = was
+			return false
+		}
+		// Right after what was put in, in that node (the usual end of an edit); else where the edit says.
+		const past = from + text.length
+		if (range.start === range.end && range.end === start + text.length) {
+			try {
+				getSelection()?.setBaseAndExtent(node, past, node, past)
+			} catch {}
+		} else writeSelection(range)
+		refresh()
+		return true
 	}
 
 	function selectionOrRemembered() {
@@ -1999,7 +2031,9 @@ function mount(host, options) {
 	function keepInView(spot) {
 		if (editor.scrollHeight <= editor.clientHeight) return false
 		const view = editor.getBoundingClientRect()
-		const edge = cssNumber(getComputedStyle(root), "--pbx-scroll-edge", 10)
+		// (Read once: a style read at every frame of typing made the browser work out the page's styles again.)
+		if (scrollEdge === null) scrollEdge = cssNumber(getComputedStyle(root), "--pbx-scroll-edge", 10)
+		const edge = scrollEdge
 		let delta = 0
 		if (spot.top < view.top + edge) delta = spot.top - (view.top + edge)
 		else if (spot.top + spot.height > view.bottom - edge) delta = spot.top + spot.height - (view.bottom - edge)
@@ -2011,7 +2045,7 @@ function mount(host, options) {
 
 	function placeCaret(follow) {
 		if (destroyed) return
-		if (isTouch() || lifting || !focused()) return hideCaret()
+		if ((isTouch() && !drawsCaret) || lifting || !focused()) return hideCaret()
 		const selection = selectionInEditor()
 		if (!selection || !selection.isCollapsed) return hideCaret()
 		const state = scan()
@@ -2048,7 +2082,13 @@ function mount(host, options) {
 		const own = keyboardWanted()
 		if (own) editor.setAttribute("inputmode", "none")
 		else editor.removeAttribute("inputmode")
+		// With it, the box draws its caret, as with a mouse (styles in prompt.css): it follows what the keyboard types
+		// frame by frame, where the system's (iOS's, which this keyboard never calls up) could stay behind, on a line
+		// below the text.
+		drawsCaret = own
+		root.toggleAttribute("data-own-keyboard", own)
 		if (own && focused()) ownKeyboard().show(keyboardHooks)
+		scheduleCaret(false)
 	}
 
 	// Scrolls the text so the caret is in view, as the browser does for its own typing.
@@ -2065,7 +2105,9 @@ function mount(host, options) {
 	// After the keyboard changed the text: the list of parties follows, the caret stays in view.
 	function typed() {
 		updateMentions(true)
-		revealCaret()
+		// (The drawn caret, placed at the next frame, scrolls the text to it itself.)
+		if (drawsCaret) scheduleCaret(true)
+		else revealCaret()
 	}
 
 	const keyboardHooks = {
@@ -2080,12 +2122,14 @@ function mount(host, options) {
 		// Writes `text` in place of the selection, as typing does (one step to undo for a run of it).
 		insert(text) {
 			if (disabled) return
+			markTyping()
 			insertPlain(text, "type")
 			typed()
 		},
 		// Deletes the selection, else the character (or, `byWord`, the word) before the caret, a file being one.
 		backspace(byWord) {
 			if (disabled) return
+			markTyping()
 			const text = current().text
 			const range = selectionOrRemembered()
 			if (range.start !== range.end) edit(range.start, range.end, "", [], "delete", collapsed(range.start))
@@ -2511,6 +2555,7 @@ function mount(host, options) {
 		scheduleCaret(false)
 	})
 	listen(window, "resize", () => {
+		scrollEdge = null
 		placePreview()
 		scheduleCaret(false)
 	})

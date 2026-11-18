@@ -998,7 +998,8 @@
 	cursor: default;
 }
 
-/* Touch: type that iOS never zooms into, the system's caret (its handles and magnifier work), no drawn one. */
+/* Touch: type that iOS never zooms into, the system's caret (its handles and magnifier work), no drawn one (unless
+   Polybius's own keyboard types here). */
 @media (pointer: coarse) {
 	.pbx {
 		font-size: max(16px, 1em);
@@ -1008,8 +1009,14 @@
 		caret-color: var(--pbx-accent);
 	}
 
-	.pbx-caret {
+	.pbx:not([data-own-keyboard]) .pbx-caret {
 		display: none;
+	}
+
+	/* Polybius's own keyboard types here (keyboard.js): the box's drawn caret instead of the system's, which could stay
+	   behind as the box moved with the keyboard. */
+	.pbx[data-own-keyboard] .pbx-editor {
+		caret-color: transparent;
 	}
 
 	/* Rows a finger finds, their faces still one half-space from the pill's edge. */
