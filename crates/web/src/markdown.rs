@@ -1,7 +1,9 @@
 //! Markdown, rendered to HTML for messages, notes and a repository's documents. Raw HTML in the source is shown as text,
 //! never run (in a repository's document, only its text and its relative images are kept, as GitHub-style READMEs are
 //! full of it); links keep only safe schemes; `@username` mentions of people in the workspace are marked; in notes,
-//! `[[wiki links]]` open other notes of the folder and relative images come from it; in a repository's document,
+//! `[[wiki links]]` open other notes of the folder (or, as `[[#channel/path]]`, another channel's document) and relative
+//! images come from it; in a message, a channel's document named as `[[#channel/path]]`, or by its address written out,
+//! shows as its chip and opens in place (`doc_links`); in a repository's document,
 //! relative links open in the repository and relative images come from it. A fenced code block whose language is known
 //! is highlighted, and every code block has a Copy button (and a Run button, for the admin's terminal, when its language
 //! is a shell's: `terminal.rs` shows it and acts on both).
@@ -136,8 +138,28 @@ fn url_end(text: &str) -> usize {
     end
 }
 
-/// Splits text on bare web addresses (`https://…`), making them links; the rest goes on to the mentions.
-fn autolinks(text: &str, usernames: &[String], out: &mut Vec<Event<'static>>) {
+/// Splits text on `[[#channel/path]]` links to a channel's documents, each shown as its chip (`doc_links`); the rest
+/// goes on to the web addresses, where one of a channel's documents shows as its chip too.
+fn doc_chips(text: &str, usernames: &[String], out: &mut Vec<Event<'static>>) {
+    let mut rest = text;
+    while let Some(start) = rest.find("[[#") {
+        let inside = &rest[start + 2..];
+        let found = inside.find("]]").and_then(|end| Some((end, crate::doc_links::parse_wiki(&inside[..end])?)));
+        let Some((end, (link, words))) = found else {
+            autolinks(&rest[..start + 3], usernames, true, out);
+            rest = &rest[start + 3..];
+            continue;
+        };
+        autolinks(&rest[..start], usernames, true, out);
+        out.push(Event::InlineHtml(CowStr::from(crate::doc_links::chip_html(&link, words.as_deref()))));
+        rest = &inside[end + 2..];
+    }
+    autolinks(rest, usernames, true, out);
+}
+
+/// Splits text on bare web addresses (`https://…`), making them links (one of a channel's documents on this server, as
+/// its chip, when `chips`); the rest goes on to the mentions.
+fn autolinks(text: &str, usernames: &[String], chips: bool, out: &mut Vec<Event<'static>>) {
     let mut rest = text;
     loop {
         let start = ["https://", "http://"].iter().filter_map(|scheme| rest.find(scheme)).min();
@@ -150,6 +172,11 @@ fn autolinks(text: &str, usernames: &[String], out: &mut Vec<Event<'static>>) {
         }
         mentions(&rest[..start], usernames, out);
         let url = rest[start..start + len].to_owned();
+        if let Some(link) = crate::doc_links::from_href(&url).filter(|_| chips) {
+            out.push(Event::InlineHtml(CowStr::from(crate::doc_links::chip_html(&link, None))));
+            rest = &rest[start + len..];
+            continue;
+        }
         out.push(Event::Start(Tag::Link {
             link_type: LinkType::Autolink,
             dest_url: CowStr::from(url.clone()),
@@ -182,15 +209,20 @@ impl Files<'_> {
     }
 
     /// Text of a paragraph: each file placed in it as its chip (a voice message, a file the message does not carry,
-    /// or one placed already, as nothing), the rest on to the links and mentions.
+    /// or one placed already, as nothing), the rest on to the links and mentions (in a message, the channels'
+    /// documents it names as their chips first).
     fn text(&mut self, text: &str, usernames: &[String], out: &mut Vec<Event<'static>>) {
+        let linked = |text: &str, out: &mut Vec<Event<'static>>| match self.list {
+            Some(_) => doc_chips(text, usernames, out),
+            None => autolinks(text, usernames, false, out),
+        };
         let Some(list) = self.list.filter(|_| marks::has_marks(text)) else {
-            autolinks(text, usernames, out);
+            linked(text, out);
             return;
         };
         for part in marks::parts(text) {
             match part {
-                marks::Part::Text(text) => autolinks(text, usernames, out),
+                marks::Part::Text(text) => linked(text, out),
                 marks::Part::File(id) => {
                     let file = list.iter().find(|a| a.id == id && a.kind != AttachmentKind::Voice);
                     if let Some(file) = file.filter(|_| !self.placed.contains(&id)) {
@@ -531,6 +563,10 @@ fn render_in(source: &str, usernames: &[String], context: Context, files: &mut F
             }
             Event::Start(Tag::Link { link_type, dest_url, title, id }) => {
                 let url = match (link_type, note) {
+                    // Another channel's document (`[[#channel/path]]`): its address, which opens it in place.
+                    (LinkType::WikiLink { .. }, Some(_)) if let Some((link, _)) = crate::doc_links::parse_wiki(&dest_url) => {
+                        crate::doc_links::address(&link)
+                    }
                     (LinkType::WikiLink { .. }, Some(note)) => {
                         let target = dest_url.split('|').next().unwrap_or_default().trim();
                         // `[[Note]]` means `Note.md`; a name with its own extension (`[[plan.excalidraw]]`) stays.
@@ -629,6 +665,35 @@ mod tests {
         assert!(html.contains(r#"href="/api/files/4?download=1""#), "{html}");
         // Outside a message, the text is left as it is.
         assert!(render(&format!("a{}", mark(1)), &[], None).contains('\u{FFFC}'));
+    }
+
+    #[test]
+    fn a_channel_s_documents_named_in_a_message_show_as_chips() {
+        crate::doc_links::set_origin("https://chat.example.com");
+        let (html, _) = render_message(
+            "See [[#garden/Base.md]] and [[#hq/Log.md#Today|the log]], `[[#hq/Log.md]]`, [[Plain]] and [[#hq/../x.md]].",
+            &[],
+            &[],
+        );
+        assert_eq!(html.matches(r#"<a class="doc-chip""#).count(), 2, "{html}");
+        assert!(html.contains(r#"href="/?c=garden&amp;file=Base.md""#), "{html}");
+        assert!(html.contains(r#"href="/?c=hq&amp;file=Log.md#Today""#) && html.contains(">the log</span>"), "{html}");
+        // In code, and what names no channel's document, stay as written.
+        assert!(html.contains("<code>[[#hq/Log.md]]</code>") && html.contains("[[Plain]] and [[#hq/../x.md]]."), "{html}");
+        // A document's address written out shows as its chip; any other address stays a link.
+        let (html, _) = render_message(
+            "Open https://chat.example.com/?w=team&c=hq&file=Plans%2FNext.md, or https://example.com/?c=hq&file=x.md.",
+            &[],
+            &[],
+        );
+        assert!(html.contains(r#"<a class="doc-chip" href="/?w=team&amp;c=hq&amp;file=Plans/Next.md""#), "{html}");
+        assert!(html.contains(r#"<a href="https://example.com/?c=hq&amp;file=x.md">"#), "{html}");
+        // Outside a message, no chips; in a note, `[[#channel/path]]` is a link to it.
+        assert!(!render("[[#garden/Base.md]]", &[], None).contains("doc-chip"));
+        let note = NoteContext { channel_id: 1, path: "docs/Plan.md" };
+        let html = render("Read [[#hq/Log.md#Today]] and [[Other]].", &[], Some(&note));
+        assert!(html.contains(r##"<a href="/?c=hq&amp;file=Log.md#Today">"##), "{html}");
+        assert!(html.contains(r##"href="#note:docs/Other.md""##), "{html}");
     }
 
     #[test]

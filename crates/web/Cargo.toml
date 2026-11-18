@@ -85,4 +85,5 @@ web-sys = { version = "0.3.107", features = [
   "MutationObserver",
   "MutationObserverInit",
   "AddEventListenerOptions",
+  "NodeList",
 ] }
