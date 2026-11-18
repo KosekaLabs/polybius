@@ -4,13 +4,16 @@
 //! if it names none) and how many of its last lines, with the agent's reason, and puts them on a card for an admin
 //! alone to decide (whoever asked, if an admin, else the first admin), whatever the approvals setting or the permission
 //! mode, and whoever asked the agent's work (see `approvals::ask_terminal`; when someone else asked, the card says so,
-//! since what the agent reads may reach them in its answer). The call waits for the answer, 10 minutes at most and no
-//! longer than the work. Approved, it answers one snapshot of those lines, taken then, as plain text as the terminal
-//! shows them, for this request alone: no live stream, no keystroke, nothing kept; an ended terminal's says when it
-//! ended. Denied, unanswered, or the terminal closed or deleted meanwhile, it answers a refusal. Terminals off, or none
-//! kept, it refuses without asking. One request waits at a time in a piece of work, and 20 at most are made in it.
-//! Each request and its outcome are logged, never what the terminal showed, and kept among the agent's latest calls
-//! (see `server_read`).
+//! since what the agent reads may reach them in its answer). The call waits a few minutes for the answer (`QUICK`), and
+//! no longer than the work. Approved then, it answers one snapshot of those lines, taken then, as plain text as the
+//! terminal shows them, for this request alone: no live stream, no keystroke; an ended terminal's says when it ended.
+//! Denied, or the terminal closed or deleted meanwhile, it answers a refusal. No answer by then, the card stays open
+//! until an admin decides, whenever: the call answers that it still waits, and once an admin decides, the agent is told
+//! where it asked (approved, the snapshot is taken then, its secret-looking values hidden, and given in the notice:
+//! see `approvals::late`). Terminals off, or none kept, it refuses without asking. One request waits at a time in a
+//! call, and 20 at most are made in a piece of work. Each request and its outcome are logged, never what the terminal
+//! showed, and kept among the agent's latest calls (see `server_read`); a snapshot approved is kept with its request,
+//! its secret-looking values hidden, for the agent's `requests` tool.
 //!
 //! When an admin lets the agent read terminals without asking (see `server_read::reads_terminals_for`: for an admin's
 //! requests, or anyone's if an admin lets it), the snapshot is given at once, with no card, its secrets hidden as
@@ -23,15 +26,16 @@ use serde_json::{Value, json};
 use super::{Caller, Calls, failed, held, time};
 use crate::{
     AppState,
-    approvals::{Place, TerminalAnswer, TerminalAsk},
+    approvals::{Place, TerminalAnswer, TerminalAsk, last_lines},
     terminal::{Picked, READ_DEFAULT, READ_MAX, Snapshot, Terminals, Unpicked},
 };
 
-/// How long a request waits for the admin.
-const WAIT: Duration = Duration::from_secs(10 * 60);
+/// How long a request's call waits for a quick answer from the admin: past that, the card waits on, and the agent is
+/// told when an admin decides.
+const QUICK: Duration = Duration::from_secs(3 * 60);
 
 /// The longest a workspace tool's call waits for a person (Claude Code is told to wait that long, and a minute more).
-pub const LONGEST_WAIT: Duration = WAIT;
+pub const LONGEST_WAIT: Duration = QUICK;
 
 /// How many requests a piece of work may make.
 const MAX_ASKS: usize = 20;
@@ -44,10 +48,11 @@ const MAX_REASON: usize = 500;
 
 /// What the agent is told of the tool, when terminals are on.
 pub(super) const TOLD: &str = " `terminal` asks an admin to let you read one of the server's terminals, once: \
-    say why (`reason`); a card puts it to an admin alone, your call waits for the answer (10 minutes at most), and an \
-    approval gives you one read-only snapshot of its last lines. A terminal whose shell ended (it exited, or Polybius \
-    restarted) stays readable, as it last was, until an admin deletes it. Ask only when the request needs what a \
-    terminal shows, and never pass on a secret you read there.";
+    say why (`reason`); a card puts it to an admin alone, your call waits a few minutes for the answer, and an \
+    approval gives you one read-only snapshot of its last lines. If no admin answers by then, the card stays open: do \
+    not ask again, carry on, and Polybius tells you when one decides (an approval brings the snapshot with it). A \
+    terminal whose shell ended (it exited, or Polybius restarted) stays readable, as it last was, until an admin deletes \
+    it. Ask only when the request needs what a terminal shows, and never pass on a secret you read there.";
 
 /// A request waiting for the admin, in a piece of work: forgotten when its call ends, however it ends.
 struct Waiting<'a>(&'a Calls);
@@ -66,10 +71,10 @@ pub(super) async fn terminal(
     arguments: &Value,
     terminals: &Arc<Terminals>,
 ) -> Result<Value, String> {
-    terminal_with(state, caller, calls, arguments, terminals, WAIT).await
+    terminal_with(state, caller, calls, arguments, terminals, QUICK).await
 }
 
-/// `terminal`, waiting `wait` at most for the admin.
+/// `terminal`, waiting `wait` at most for the admin's answer.
 async fn terminal_with(
     state: &AppState,
     caller: &Caller,
@@ -146,6 +151,15 @@ async fn terminal_with(
             );
             let outcome = format!("approved by {by}");
             crate::server_read::record_terminal(state, caller, &shown, &outcome, snapshot.text.len() as u64).await;
+            // (Kept for its `requests` tool, its secret-looking values hidden.)
+            let kept = format!(
+                "{} ({}, taken {})\n{}",
+                snapshot.name,
+                last_lines(snapshot.lines),
+                time(snapshot.at, true),
+                crate::server_read::redact(&snapshot.text)
+            );
+            crate::approvals::keep_result(&state.db, request, &kept).await;
             let mut answer = json!({
                 "terminal": snapshot.name,
                 "taken": time(snapshot.at, true),
@@ -166,12 +180,19 @@ async fn terminal_with(
                  admin asks you to."
             ))
         }
-        TerminalAnswer::Expired => {
-            tracing::info!("The agent's request to read {name} expired, for {asker}");
-            crate::server_read::record_terminal(state, caller, &shown, "unanswered", 0).await;
-            Err(format!("No admin answered in time, so {name} was not read. Go on without it, or ask them in words."))
+        TerminalAnswer::Waiting { request, admin } => {
+            tracing::info!("The agent's request {request} to read {name} waits for {admin}, for {asker}");
+            crate::server_read::record_terminal(state, caller, &shown, "waiting", 0).await;
+            Err(format!(
+                "Still waiting for {admin}: the card stays open (request {request}), and Polybius tells you when an admin \
+                 decides; approved, the snapshot comes with it. Do not ask again: carry on with other work, or end your \
+                 turn. Your `requests` tool shows where it stands: {{\"request\": {request}}}."
+            ))
         }
-        TerminalAnswer::Ended => Err("Your work ended before an admin answered, so the terminal was not read.".into()),
+        TerminalAnswer::Ended { request } => Err(format!(
+            "Your work ended before an admin answered: the card stays open (request {request}), and Polybius tells you \
+             when an admin decides."
+        )),
         TerminalAnswer::Unposted => Err("The request could not be put to an admin, so the terminal was not read.".into()),
     }
 }
@@ -301,9 +322,8 @@ mod tests {
         error::ApiError,
     };
 
-    /// Held by the tests that post cards: the cards waiting are known by their message's id, server-wide, and two test
-    /// workspaces number their messages alike.
-    static CARDS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    /// Held by the tests that post cards (see `approvals::CARDS_IN_TESTS`).
+    use crate::approvals::CARDS_IN_TESTS as CARDS;
 
     /// The newest request's card: its id, its conversation, its text and its state.
     async fn newest(state: &AppState) -> Option<(Id, Id, String, String)> {
@@ -384,6 +404,7 @@ mod tests {
         // For Bo in #general, where the admin is: the card there names the terminal, the lines and why, and for whom.
         let asking = ask(&bo_here, json!({ "reason": "To see   why\nthe build failed.", "lines": 5000 }));
         let (card, channel, body) = card_after(&state, 0).await;
+        let bos_card = card;
         assert_eq!(channel, 1);
         assert_eq!(
             body,
@@ -427,18 +448,60 @@ mod tests {
         let refused = asking.await.unwrap().unwrap_err();
         assert!(refused.starts_with("Ada denied reading Terminal 1."), "{refused}");
 
-        // Unanswered in time: a refusal, and the card says it expired.
+        // No answer while the call waits: it is told the card stays open, and the card waits on.
+        crate::approvals::late::told_in_tests().clear();
         let refused = terminal_with(&state, &ada_here, &calls, &reason, &on, quick).await.unwrap_err();
-        assert!(refused.starts_with("No admin answered in time"), "{refused}");
-        let (expired, _, body, now) = newest(&state).await.unwrap();
-        assert!(expired > card && now == "expired" && body.ends_with("Expired: nobody answered in time."), "{body}");
-        assert!(matches!(decide(&state, ada, expired, true).await, Err(ApiError::Conflict(_))));
+        let (late, _, body, now) = newest(&state).await.unwrap();
+        assert!(refused.starts_with(&format!("Still waiting for Ada: the card stays open (request {late})")), "{refused}");
+        assert!(late > card && now == "pending" && !body.contains("Expired"), "{body}");
+        // Its own `requests` shows it waiting.
+        let mine = |who: &Caller, arguments: Value| {
+            let (state, who, calls) = (state.clone(), who.clone(), calls.clone());
+            async move { crate::agent_tools::call(&state, &who, &calls, "requests", &arguments).await }
+        };
+        let listed = mine(&ada_here, json!({ "open": true })).await.unwrap();
+        assert_eq!(listed["requests"][0]["request"], late);
+        assert_eq!(listed["requests"][0]["state"], "waiting");
+        assert_eq!(listed["requests"][0]["kind"], "terminal");
+        assert_eq!(listed["requests"][0]["what"], "read Terminal 1, its last 200 lines");
+        // Approved later: the snapshot is taken then, its secret-looking values hidden, and given in a notice where it
+        // was asked; the agent's `requests` gives it again, for that request alone.
+        let decided = crate::approvals::decide_with(&state, ada, late, true, &on).await.unwrap().0;
+        assert_eq!(decided.state, "allowed");
+        let told =
+            crate::approvals::late::told_in_tests().iter().find(|(_, _, s)| s.contains(&format!("request {late} "))).cloned();
+        let (agent, at, said) = told.expect("the agent is told");
+        assert_eq!((agent, at), (claude.id, (1, None)));
+        assert!(said.starts_with(&format!("Ada approved your request {late} to read Terminal 1, after your call")), "{said}");
+        assert!(said.contains("build failed: code 42") && !said.contains('\x1b'), "{said}");
+        let one = mine(&ada_here, json!({ "request": late })).await.unwrap();
+        let snapshot = one["requests"][0]["snapshot"].as_str().unwrap();
+        assert!(
+            snapshot.starts_with("Terminal 1 (last ")
+                && snapshot.contains(", taken ")
+                && snapshot.contains("build failed: code 42"),
+            "{snapshot}"
+        );
+        assert_eq!(
+            (one["requests"][0]["state"].as_str(), one["requests"][0]["decided_by"].as_str()),
+            (Some("approved"), Some("Ada"))
+        );
+        let listed = mine(&ada_here, json!({})).await.unwrap();
+        assert!(listed["requests"][0]["snapshot"].as_str().unwrap().starts_with("Kept: ask for this request alone"));
+        // (The one approved while its call waited keeps its snapshot too.)
+        let cy_here = Caller { place: Some((3, None)), ..caller(&users, 2) };
+        let first = mine(&cy_here, json!({ "request": bos_card })).await;
+        assert!(first.unwrap_err().starts_with(&format!("You have no request {bos_card} that Cy can see")), "Bo's, not Cy's");
+        let bos = mine(&bo_here, json!({ "request": bos_card })).await.unwrap();
+        assert!(bos["requests"][0]["snapshot"].as_str().unwrap().contains("build failed: code 42"));
+        assert!(matches!(decide(&state, ada, late, true).await, Err(ApiError::Conflict(_))));
+        let last = late;
 
         // For Bo in #team, where the admin is not: the card goes to the admin's own conversation with the agent, saying
         // where and for whom, and nothing is posted in #team.
         let bo_team = Caller { place: Some((3, None)), ..caller(&users, 1) };
         let asking = ask(&bo_team, json!({ "reason": "To check the server.", "session": "terminal 1", "lines": "1" }));
-        let (card, channel, body) = card_after(&state, expired).await;
+        let (card, channel, body) = card_after(&state, last).await;
         let direct = crate::chat::direct_of(&state.db, claude.id, ada.id).await.unwrap().unwrap();
         assert_eq!(channel, direct.id);
         assert_eq!(
@@ -449,12 +512,21 @@ mod tests {
         );
         let mut rows = state.db.conn().await.query("SELECT COUNT(*) FROM messages WHERE channel_id = 3", ()).await.unwrap();
         assert_eq!(rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(), 2, "nothing more in #team");
-        // The work ends first: the request stops waiting, and expires.
+        // The work ends first: the call stops waiting, the card waits on; denied later, the agent is told, where it
+        // asked.
         calls.end();
         let refused = asking.await.unwrap().unwrap_err();
-        assert!(refused.starts_with("Your work ended before an admin answered"), "{refused}");
-        assert_eq!(newest(&state).await.unwrap().3, "expired");
-        assert!(matches!(decide(&state, ada, card, true).await, Err(ApiError::Conflict(_))));
+        assert!(
+            refused.starts_with(&format!("Your work ended before an admin answered: the card stays open (request {card})")),
+            "{refused}"
+        );
+        assert_eq!(newest(&state).await.unwrap().3, "pending");
+        assert_eq!(decide(&state, ada, card, false).await.unwrap().state, "denied");
+        let told =
+            crate::approvals::late::told_in_tests().iter().find(|(_, _, s)| s.contains(&format!("request {card} "))).cloned();
+        let (_, at, said) = told.expect("the agent is told");
+        assert_eq!(at, (3, None));
+        assert!(said.starts_with(&format!("Ada denied your request {card} to read Terminal 1, its last line.")), "{said}");
 
         on.close_for_tests(id).await;
         drop(state);
@@ -481,9 +553,9 @@ mod tests {
             async move { crate::db::set_setting(&state.db, &key, on.then_some("1")).await.unwrap() }
         };
 
-        // Off: the card flow, as before (unanswered here).
+        // Off: the card flow, as before (no answer while the call waits here).
         let refused = terminal_with(&state, &ada_here, &calls, &reason, &on, quick).await.unwrap_err();
-        assert!(refused.starts_with("No admin answered in time"), "{refused}");
+        assert!(refused.starts_with("Still waiting for Ada"), "{refused}");
         let (asked, _, _, _) = newest(&state).await.unwrap();
 
         // On, for the admin: the snapshot at once, no card, its secrets hidden.
@@ -497,7 +569,7 @@ mod tests {
 
         // For a member: the card flow still, unless an admin lets the agent work for anyone.
         let refused = terminal_with(&state, &bo_here, &calls, &reason, &on, quick).await.unwrap_err();
-        assert!(refused.starts_with("No admin answered in time"), "{refused}");
+        assert!(refused.starts_with("Still waiting for Ada"), "{refused}");
         let (asked, _, _, _) = newest(&state).await.unwrap();
         set("agent_server_read_anyone", true).await;
         assert_eq!(terminal_with(&state, &bo_here, &calls, &reason, &on, quick).await.unwrap()["without_asking"], true);
@@ -510,9 +582,9 @@ mod tests {
             seen,
             [
                 ("terminal", "read without asking", users[1].id),
-                ("terminal", "unanswered", users[1].id),
+                ("terminal", "waiting", users[1].id),
                 ("terminal", "read without asking", users[0].id),
-                ("terminal", "unanswered", users[0].id),
+                ("terminal", "waiting", users[0].id),
             ]
         );
         assert_eq!(recorded[0].arguments, "Terminal 1, last 20 lines: To see the deploy's error.");
@@ -536,9 +608,9 @@ mod tests {
         let id = on.open_running("echo build-$((40 + 2)) failed; exit", "build-42").await;
         on.ended_for_tests(id).await;
 
-        // With a card: it says the terminal ended (unanswered here).
+        // With a card: it says the terminal ended (no answer while the call waits here).
         let refused = terminal_with(&state, &ada_here, &calls, &reason, &on, quick).await.unwrap_err();
-        assert!(refused.starts_with("No admin answered in time"), "{refused}");
+        assert!(refused.starts_with("Still waiting for Ada"), "{refused}");
         let (card, _, body, _) = newest(&state).await.unwrap();
         assert!(body.contains("(session \"Terminal 1\", ended, last 200 lines): To see the build."), "{body}");
         let request = crate::chat::message_by_id(&state.db, card).await.unwrap().unwrap().permission.unwrap();

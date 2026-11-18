@@ -5,9 +5,10 @@
 //! asks to read one of the server's terminals (`terminal`). It looks up for itself whatever Polybius tells it on its
 //! own (see `lookups`): who read a message (`seen`), who downloaded a file it sent (`downloads`), who is here
 //! (`presence`), where its session stands (`session`), its branches not merged yet (`unmerged`), what Polybius told
-//! it lately (`notices`), and what changed in an edited message (`edits`, see `history`). Everyone in the workspace, person or agent, is a party, and each has a role: a head, a member
-//! or an agent (and in a channel, a lead). When its memory is Polybius's, it keeps it with them too (`remember`,
-//! `recall`, `forget`, `memory_core`: see `memory::tools`).
+//! it lately (`notices`), what changed in an edited message (`edits`, see `history`), and its requests and what became
+//! of them (`requests`: its cards never expire, see `approvals`). Everyone in the workspace, person or agent, is a
+//! party, and each has a role: a head, a member or an agent (and in a channel, a lead). When its memory is Polybius's,
+//! it keeps it with them too (`remember`, `recall`, `forget`, `memory_core`: see `memory::tools`).
 //!
 //! They reach Claude Code as an MCP server, which is this very program (`polybius mcp-workspace SOCKET`, bound read
 //! only into the container), beside the approvals relay: each call goes over a socket the server opens for that piece
@@ -360,7 +361,8 @@ pub fn told(asker: &User, here: Option<&str>) -> String {
          `profile` what anyone's profile shows (their role, bio, devices, commits, time connected, channels), \
          `session` how long your session has left and how many subagents run, `unmerged` your work not on a main branch \
          yet, `drafts` (without `from`) who is writing where now, `notices` what Polybius told you lately (a notice \
-         you missed, say), and `edits` what changed in an edited message, and when.{terminal}"
+         you missed, say), `edits` what changed in an edited message, and when, and `requests` your requests and what \
+         became of them (approved, denied or still waiting).{terminal}"
     )
 }
 
@@ -447,6 +449,7 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "rollover" => crate::rollover::tool(state, caller, arguments).await,
         "unmerged" => lookups::unmerged(state, caller).await,
         "notices" => lookups::notices(state, caller, arguments).await,
+        "requests" => lookups::requests(state, caller, arguments).await,
         "edits" => history::edits(state, caller, arguments).await,
         "terminal" => terminal_read::terminal(state, caller, calls, arguments, &crate::terminal::shared()).await,
         tool if crate::server_read::TOOLS.contains(&tool) => crate::server_read::call(state, caller, tool, arguments).await,
@@ -1311,6 +1314,25 @@ fn workspace_listing() -> Value {
                 "required": ["message"],
             },
         },
+        {
+            "name": "requests",
+            "description": "Your requests and what became of them, newest first: what you asked to do as you worked (a \
+                command, a file, a plan…), your proposals for the workspace's AGENTS.md, your reads of a terminal, and \
+                your commits held for a head. Each with its number, what it asks, where, for whom, whether it waits or \
+                was approved or denied, by whom and when; a request approved after your call stopped waiting is allowed \
+                once, and a terminal's read approved keeps its snapshot (ask for that request alone to read it). Cards \
+                never expire: what Polybius tells you of a decision, you find here too. Only those of work asked by the \
+                person you work for (all, for a head).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "request": { "type": "integer", "description": "One request, by its number: with its snapshot, for a \
+                        terminal's read approved." },
+                    "open": { "type": "boolean", "description": "true: only those still waiting." },
+                    "limit": { "type": "integer", "description": "How many, the newest: 20 if not given, at most 50." },
+                },
+            },
+        },
     ] })
 }
 
@@ -1487,7 +1509,8 @@ pub(crate) mod tests {
                 "rollover",
                 "unmerged",
                 "notices",
-                "edits"
+                "edits",
+                "requests"
             ]
         );
         assert_eq!(listed["tools"][18]["inputSchema"]["required"], json!(["message"]));
@@ -1495,12 +1518,12 @@ pub(crate) mod tests {
         // The tools that read the server, only when offered.
         let with = listing(true, Offered::Workspace);
         let names: Vec<&str> = with["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names[19..], ["server_list", "server_read", "server_run"]);
+        assert_eq!(names[20..], ["server_list", "server_read", "server_run"]);
         // The memory tools, when its memory is Polybius's; alone, in an import.
         let named = |listed: Value| -> Vec<String> {
             listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
         };
-        assert_eq!(named(listing(true, Offered::WithMemory))[22..], ["remember", "recall", "forget", "memory_core"]);
+        assert_eq!(named(listing(true, Offered::WithMemory))[23..], ["remember", "recall", "forget", "memory_core"]);
         assert_eq!(named(listing(false, Offered::MemoryOnly)), ["remember", "recall", "forget", "memory_core"]);
         assert_eq!(
             server_with(false, Offered::WithMemory).1["args"],
@@ -1510,7 +1533,7 @@ pub(crate) mod tests {
             server_with(true, Offered::MemoryOnly).1["args"],
             json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server", "--memory-only"])
         );
-        assert_eq!(with["tools"][21]["inputSchema"]["required"], json!(["command"]));
+        assert_eq!(with["tools"][22]["inputSchema"]["required"], json!(["command"]));
         assert_eq!(server_with(true, Offered::Workspace).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server"]));
         assert_eq!(server_with(false, Offered::Workspace).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER]));
         assert_eq!(listed["tools"][5]["inputSchema"]["required"], json!(["to", "path"]));

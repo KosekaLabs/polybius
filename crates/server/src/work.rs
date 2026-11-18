@@ -2054,9 +2054,9 @@ pub async fn work(
         }
         break Some(run);
     };
-    // What still waits for an answer then is denied, and its card says it expired.
+    // What still waits for an answer then is told it stays open: its card waits on (see `approvals`).
     if let Some(desk) = desk {
-        desk.close(state).await;
+        desk.close();
     }
     // Its context nearly full (it asked, or the safety net): the next piece of work here starts a fresh session, or one
     // carries the work on at once (see `rollover`).
@@ -3189,8 +3189,7 @@ pub(crate) mod tests {
         );
         assert_eq!(newest_held_card(&state).await, Some(id));
         let on_top = unmerged::held(&state, channel.id).await.into_iter().find(|u| u.branch != branch).unwrap().branch;
-        // A restart leaves it waiting; neither Bo, who asked, nor the agent decides it.
-        crate::approvals::expire_left(&state).await;
+        // Neither Bo, who asked, nor the agent decides it.
         assert!(matches!(decide_as(&bo, id, true).await, Err(crate::error::ApiError::Forbidden(_))));
         assert!(matches!(decide_as(&claude, id, true).await, Err(crate::error::ApiError::Forbidden(_))));
         // The admin approves it: it comes in, its branch goes, and the card says where it went.

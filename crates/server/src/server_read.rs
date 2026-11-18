@@ -142,6 +142,22 @@ pub async fn record_terminal(state: &AppState, caller: &Caller, shown: &str, out
     record(state, caller.agent.id, call).await;
 }
 
+/// `record_terminal`, for a read approved after the agent's call stopped waiting (by then, no call: the agent and
+/// whom it worked for, by id).
+pub async fn record_terminal_of(state: &AppState, agent: Id, asker: Id, shown: &str, outcome: &str, bytes: u64) {
+    let shown = shortened(redact(shown).trim(), 300);
+    tracing::info!("Agent {agent} read a terminal for party {asker}: {shown}: {outcome}, {bytes} bytes");
+    let call = ServerCall {
+        at: crate::db::now(),
+        asked_by: asker,
+        tool: "terminal".to_owned(),
+        arguments: shown,
+        outcome: outcome.to_owned(),
+        bytes,
+    };
+    record(state, agent, call).await;
+}
+
 /// What the agent is told of its `terminal` tool, when it reads terminals without asking for this request.
 pub const TOLD_TERMINALS: &str = "
 

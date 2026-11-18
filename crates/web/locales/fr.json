@@ -1986,5 +1986,6 @@
 	"Without its text and its files, the message would be empty: delete it instead.": "Sans son texte ni ses fichiers, le message serait vide : supprimez-le plutôt.",
 	"Delete this voice note?": "Supprimer cette note vocale ?",
 	"Delete this voice note": "Supprimer cette note vocale",
-	"Delete this file": "Supprimer ce fichier"
+	"Delete this file": "Supprimer ce fichier",
+	"{file} updated, approved by {name} and merged with the changes made since.": "{file} mis à jour, approuvé par {name} et fusionné avec les changements faits depuis."
 }

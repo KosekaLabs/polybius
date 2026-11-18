@@ -3,13 +3,15 @@
 //! (`proposals/AGENTS.md`). When its work ends, Polybius takes that proposal (moved aside, so it is never proposed
 //! twice) and, if it differs from the file, posts a card with the diff in the conversation, for a head to
 //! decide, whatever the approvals setting or the permission mode. The proposal is kept in the database as the card
-//! shows it, so what is written is exactly what the head approved. Approved, the new version is written over the old
-//! in place (see `write`), so the agent's sessions under way read it at once where their containers show the file, and
-//! each is told to read it again (see `changed`); the version before is kept in `instructions-history/` beside the
-//! database, out of the agent's reach. A card nobody decides expires after a week; one whose file changed meanwhile no
-//! longer applies.
+//! shows it, with the file as it was then, so what is written is exactly what the head approved. Approved, the new
+//! version is written over the old in place (see `write`), so the agent's sessions under way read it at once where
+//! their containers show the file, and each is told to read it again (see `changed`); the version before is kept in
+//! `instructions-history/` beside the database, out of the agent's reach. A card waits until a head decides it, however
+//! long that takes. If the file changed meanwhile, the proposal is merged into it as it is now (see `merge`: the
+//! changes made since and the proposal's, line by line, as git merges): where the two touch the same lines, it no longer
+//! applies, and nothing is written.
 
-use std::{fmt::Write as _, io::Write as _, path::Path, time::Duration};
+use std::{fmt::Write as _, io::Write as _, path::Path};
 
 use polybius_protocol::{Channel, Id, User};
 
@@ -17,9 +19,6 @@ use crate::{AppState, layout::Layout, work::INSTRUCTIONS};
 
 /// The most a proposal may hold, in bytes.
 pub const MAX_PROPOSAL: usize = 64 * 1024;
-
-/// How long a proposal's card can be decided.
-pub const LIFE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// How many lines around each change the diff shows.
 const CONTEXT: usize = 3;
@@ -36,9 +35,81 @@ pub fn current(layout: &Layout) -> std::io::Result<Option<String>> {
 /// Why an approved proposal was not written.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Unwritten {
-    /// The file changed since the card was made: the proposal no longer applies.
+    /// The file changed since the card was made, and the change clashes with the proposal: it no longer applies.
     Changed,
     Failed(String),
+}
+
+/// How an approved proposal was written: the file made (there was none), written over the version it was made on, or
+/// merged with the changes made since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Applied {
+    Made,
+    Written,
+    Merged,
+}
+
+/// Writes an approved proposal (`content`, made on `base`, the file as it was then; none: there was none) at `at`: as
+/// it is, if the file is still `base`; else merged with the changes made since (see `merge`), unless the two clash.
+pub fn apply(layout: &Layout, base: Option<&str>, content: &str, at: i64) -> Result<Applied, Unwritten> {
+    let now = current(layout).map_err(|e| Unwritten::Failed(format!("could not read it: {e}")))?;
+    if now.as_deref() == base {
+        write(layout, base, content, at)?;
+        return Ok(if base.is_none() { Applied::Made } else { Applied::Written });
+    }
+    // (Gone since: nothing to merge into.)
+    let Some(now) = now else { return Err(Unwritten::Changed) };
+    let merged = merge(base.unwrap_or_default(), &now, content).ok_or(Unwritten::Changed)?;
+    // (The same change was made meanwhile: nothing to write.)
+    if merged != now {
+        write(layout, Some(&now), &merged, at)?;
+    }
+    Ok(Applied::Merged)
+}
+
+/// A three-way merge, line by line: the changes from `base` to `ours` and those from `base` to `theirs`, together, as
+/// git merges a file. None if they clash: both change the same lines (or lines next to each other) differently.
+pub fn merge(base: &str, ours: &str, theirs: &str) -> Option<String> {
+    let (base, ours, theirs): (Vec<&str>, Vec<&str>, Vec<&str>) =
+        (base.split_inclusive('\n').collect(), ours.split_inclusive('\n').collect(), theirs.split_inclusive('\n').collect());
+    let (to_ours, to_theirs) = (matched(&base, &ours), matched(&base, &theirs));
+    let mut merged = String::new();
+    let (mut b, mut o, mut t) = (0, 0, 0);
+    loop {
+        // The next line of the base that both kept, and what each has before it.
+        let next = (b..base.len()).find_map(|i| Some((i, to_ours[i]?, to_theirs[i]?)));
+        let (b_end, o_end, t_end) = next.unwrap_or((base.len(), ours.len(), theirs.len()));
+        let (was, our, their) = (&base[b..b_end], &ours[o..o_end], &theirs[t..t_end]);
+        let kept = if our == was || our == their {
+            their
+        } else if their == was {
+            our
+        } else {
+            return None;
+        };
+        merged.extend(kept.iter().copied());
+        let Some((i, j, k)) = next else { break };
+        merged.push_str(base[i]);
+        (b, o, t) = (i + 1, j + 1, k + 1);
+    }
+    Some(merged)
+}
+
+/// For each line of `old`, the line of `new` it stays as, if it does (the longest common run of lines, see `script`).
+fn matched(old: &[&str], new: &[&str]) -> Vec<Option<usize>> {
+    let mut stays = vec![None; old.len()];
+    let (mut i, mut j) = (0, 0);
+    for (line, _) in script(old, new) {
+        match line {
+            Line::Same => {
+                stays[i] = Some(j);
+                (i, j) = (i + 1, j + 1);
+            }
+            Line::Gone => i += 1,
+            Line::New => j += 1,
+        }
+    }
+    stays
 }
 
 /// The new text beside the file while it is written over the old (see `write`): there whole, or not at all.
@@ -400,6 +471,52 @@ mod tests {
         assert_eq!(write(&layout, Some("two\n"), "four\n", 1_784_000_001_000), Err(Unwritten::Changed));
         assert_eq!(write(&layout, None, "four\n", 1_784_000_001_000), Err(Unwritten::Changed));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "three\n");
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn changes_made_meanwhile_merge_with_a_proposal_unless_they_clash() {
+        let base = "a\nb\nc\nd\ne\nf\n";
+        // Apart: both kept.
+        assert_eq!(merge(base, "a\nB\nc\nd\ne\nf\n", "a\nb\nc\nd\ne\nF\n").as_deref(), Some("a\nB\nc\nd\ne\nF\n"));
+        assert_eq!(merge(base, "a\nb\nc\nd\ne\nf\ng\n", "z\na\nb\nc\nd\ne\nf\n").as_deref(), Some("z\na\nb\nc\nd\ne\nf\ng\n"));
+        assert_eq!(merge(base, "a\nc\nd\ne\nf\n", "a\nb\nc\nd\ne\nf\nx\n").as_deref(), Some("a\nc\nd\ne\nf\nx\n"));
+        // The same change on both sides, or none on one.
+        assert_eq!(merge(base, "a\nB\nc\nd\ne\nf\n", "a\nB\nc\nd\ne\nf\n").as_deref(), Some("a\nB\nc\nd\ne\nf\n"));
+        assert_eq!(merge(base, base, "x\n").as_deref(), Some("x\n"));
+        assert_eq!(merge(base, "x\n", base).as_deref(), Some("x\n"));
+        // The same lines, or lines next to each other, changed differently: they clash.
+        assert_eq!(merge(base, "a\nX\nc\nd\ne\nf\n", "a\nY\nc\nd\ne\nf\n"), None);
+        assert_eq!(merge(base, "a\nX\nc\nd\ne\nf\n", "a\nb\nY\nd\ne\nf\n"), None);
+        // From no file: only if one side stays empty.
+        assert_eq!(merge("", "x\n", "y\n"), None);
+        assert_eq!(merge("", "", "y\n").as_deref(), Some("y\n"));
+    }
+
+    #[test]
+    fn an_approved_proposal_is_written_or_merged_or_no_longer_applies() {
+        let data = std::env::temp_dir().join(format!("polybius-instructions-apply-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let layout = Layout::legacy(&data);
+        let file = data.join(INSTRUCTIONS);
+        let read = || std::fs::read_to_string(&file).unwrap();
+        assert_eq!(apply(&layout, None, "one\ntwo\nthree\n", 1_000), Ok(Applied::Made));
+        assert_eq!(apply(&layout, Some("one\ntwo\nthree\n"), "one\n2\nthree\n", 2_000), Ok(Applied::Written));
+        // Proposed on the version before: merged with what changed since.
+        assert_eq!(apply(&layout, Some("one\ntwo\nthree\n"), "zero\none\ntwo\nthree\n", 3_000), Ok(Applied::Merged));
+        assert_eq!(read(), "zero\none\n2\nthree\n");
+        assert_eq!(std::fs::read_dir(layout.instructions_history()).unwrap().count(), 2);
+        // The same change made meanwhile: nothing more to write.
+        assert_eq!(apply(&layout, Some("one\ntwo\nthree\n"), "one\n2\nthree\n", 4_000), Ok(Applied::Merged));
+        assert_eq!(std::fs::read_dir(layout.instructions_history()).unwrap().count(), 2);
+        // Clashing with what changed since: nothing is written.
+        assert_eq!(apply(&layout, Some("one\ntwo\nthree\n"), "one\nTWO\nthree\n", 5_000), Err(Unwritten::Changed));
+        assert_eq!(read(), "zero\none\n2\nthree\n");
+        // Gone since: nothing to merge into.
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(apply(&layout, Some("one\n"), "one\ntwo\n", 6_000), Err(Unwritten::Changed));
+        assert!(!file.exists());
         std::fs::remove_dir_all(&data).unwrap();
     }
 

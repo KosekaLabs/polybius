@@ -712,7 +712,8 @@ mod tests {
         let server = &settings["mcp"]["servers"]["polybius-workspace"];
         assert_eq!(server["command"], json!(["/opt/polybius/polybius", "mcp-workspace", "/run/polybius/workspace.sock"]));
         assert_eq!(server["codemode"], false);
-        assert!(server["timeout"]["execution"].as_u64().unwrap() > 30 * 60 * 1000);
+        // (Long enough for a call waiting on a card: a few minutes, then the card waits on without it.)
+        assert!(server["timeout"]["execution"].as_u64().unwrap() > 3 * 60 * 1000);
         assert!(
             settings["permissions"]
                 .as_array()
