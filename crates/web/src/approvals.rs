@@ -1,7 +1,9 @@
 //! What the agent asks to be allowed to do as it works, the new versions of the workspace's instructions it proposes,
 //! its requests to read one of the server's terminals, and its commits attributed to someone else, which Polybius holds
 //! for the heads: their cards in the conversation, where whoever may decide approves or denies them (`access`), and
-//! which then say who did.
+//! which then say who did, and when. A card never expires: it waits, with its two buttons, until someone who may
+//! decides it, however far back in the conversation it is, and every page showing it changes as soon as one does.
+//! (Cards from before that rule may say they expired: they stay so.)
 
 use polybius_protocol::{Decide, HeldCommits, Id, PermissionRequest, TerminalRead, access::Act};
 use sycamore::prelude::*;
@@ -16,8 +18,8 @@ use crate::{
 
 /// A request's card (it looks like a pull request's): what the agent wants to do, Approve and Deny for whoever may
 /// decide (anyone in the conversation or a head, or the heads only, as the heads chose; a proposal or held commits, the
-/// heads always; a terminal's read, an admin), then what was decided. `author`: the agent who asks (the card's
-/// message's author).
+/// heads always; a terminal's read, an admin) for as long as it waits, and whom it waits for; then who decided, and
+/// when. `author`: the agent who asks (the card's message's author).
 pub fn card(store: Store, request: PermissionRequest, author: Id) -> View {
     let id = request.id;
     let me = store.me.with_untracked(Clone::clone);
@@ -79,16 +81,25 @@ pub fn card(store: Store, request: PermissionRequest, author: Id) -> View {
     }
     let file = &request.tool;
     let by = request.decided_by.as_deref().unwrap_or(tr("someone"));
+    // (`when` opens with its space: ` at 14:05`, or nothing.)
+    let when = request.decided_at.map(|at| format!(" {}", crate::reads::when(at))).unwrap_or_default();
     let said = match request.state.as_str() {
-        "allowed" if proposal => trf("Approved by {name}: {file} is updated.", &[("name", &by), ("file", file)]),
-        "denied" if proposal => trf("Denied by {name}: {file} stays as it was.", &[("name", &by), ("file", file)]),
+        "allowed" if proposal => {
+            trf("Approved by {name}{when}: {file} is updated.", &[("name", &by), ("when", &when), ("file", file)])
+        }
+        "denied" if proposal => {
+            trf("Denied by {name}{when}: {file} stays as it was.", &[("name", &by), ("when", &when), ("file", file)])
+        }
+        // (Cards from before requests waited until someone decided: they expired.)
         "expired" if proposal => trf("Nobody answered in time: {file} stays as it was.", &[("file", file)]),
-        "outdated" => trf("{file} changed since this was proposed, so nothing was written.", &[("file", file)]),
-        "allowed" => trf("Approved by {name}.", &[("name", &by)]),
-        "denied" => trf("Denied by {name}.", &[("name", &by)]),
+        "outdated" => {
+            trf("{file} changed since this was proposed, and the two clash, so nothing was written.", &[("file", file)])
+        }
+        "allowed" => trf("Approved by {name}{when}.", &[("name", &by), ("when", &when)]),
+        "denied" => trf("Denied by {name}{when}.", &[("name", &by), ("when", &when)]),
         "expired" => tr("Nobody answered in time, so it was not allowed.").to_owned(),
-        _ if heads_only => tr("Only a head can approve or deny this.").to_owned(),
-        _ => tr("Anyone in this conversation, or a head, can approve or deny this.").to_owned(),
+        _ if heads_only => tr("Waiting for a head. It stays open until one decides.").to_owned(),
+        _ => tr("Waiting for anyone in this conversation, or a head. It stays open until one decides.").to_owned(),
     };
     // A plan reads as the text it is; a proposal, as its diff; anything else, exactly as it would run.
     let what = if request.summary.is_empty() {
@@ -162,8 +173,9 @@ fn terminal_card(
     let said = match request.state.as_str() {
         "allowed" => trf("Approved by {name}{when}, for one read-only snapshot.", &[("name", &by), ("when", &when)]),
         "denied" => trf("Denied by {name}{when}: nothing was read.", &[("name", &by), ("when", &when)]),
+        // (Cards from before requests waited until someone decided: they expired.)
         "expired" => trf("Expired{when} without an answer: nothing was read.", &[("when", &when)]),
-        _ => tr("Only an admin can approve or deny this.").to_owned(),
+        _ => tr("Waiting for an admin. It stays open until one decides.").to_owned(),
     };
     let warning = if pending {
         let warned = trf(
@@ -182,7 +194,11 @@ fn terminal_card(
     let reason = request.summary.clone();
     let session = read.session;
     // (An ended terminal's: what it showed last, kept until an admin deletes it.)
-    let ended = if read.ended { view! { span(class="text-faint") { (tr("ended")) } } } else { view! {} };
+    let ended = if read.ended {
+        view! { span(class="text-faint") { (tr("ended")) } }
+    } else {
+        view! {}
+    };
     view! {
         div(class="pull-card") {
             div(class="flex flex-wrap items-center gap-1") {
@@ -240,7 +256,7 @@ fn held_card(store: Store, request: &PermissionRequest, held: HeldCommits, autho
             }
         }
         "outdated" => trf("The branch {branch} changed since, so nothing came in.", &[("branch", &branch)]),
-        _ => tr("Only a head can approve or deny this.").to_owned(),
+        _ => tr("Waiting for a head. It stays open until one decides.").to_owned(),
     };
     let warning = if request.state == "pending" {
         let warned = if n == 1 {
