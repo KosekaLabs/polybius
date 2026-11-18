@@ -234,7 +234,7 @@ fn grid(store: Store, open: Signal<Option<Opened>>, new_note: impl Fn() + Copy +
     view! {
         div(
             r#ref=scroller,
-            class="absolute inset-0 overflow-y-auto overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
+            class="absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
             style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--space));",
             on:scroll=move |_| more(),
         ) {
@@ -951,7 +951,7 @@ fn editor(store: Store, channel_id: Id, opened: Opened, open: Signal<Option<Open
     view! {
         div(class="view-layer note-open-layer") {
             div(
-                class="absolute inset-0 overflow-y-auto overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
+                class="absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
                 style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--space-3)); scroll-padding-top: calc(var(--header-height, 64px) + var(--header-ramp));",
             ) {
                 div(class="mx-auto w-full max-w-[44rem]") {
