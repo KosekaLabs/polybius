@@ -953,8 +953,14 @@
 }
 
 .pbx[data-look="bubble"] .pbx-record[hidden],
-.pbx[data-look="bubble"][data-ready] .pbx-record,
+.pbx[data-look="bubble"][data-ready]:not([data-own-keyboard]) .pbx-record,
 .pbx[data-look="bubble"]:not([data-ready]) .pbx-send {
+	display: none;
+}
+
+/* Polybius's own keyboard types here (keyboard.js): its send key sends (or saves), so the box has no send button, only
+   its + at the start and its record button at the end (a message edited: neither). */
+.pbx[data-own-keyboard] .pbx-send {
 	display: none;
 }
 

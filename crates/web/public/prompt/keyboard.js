@@ -10,7 +10,7 @@
 // the finger; held, a letter offers its accents. Shift, twice quickly for capitals; the delete key repeats while held,
 // then by words; two spaces end a sentence; held and slid, the space bar moves the caret. A sentence starts with a
 // capital. The return key breaks the line (or chooses in the list of parties an @ opened), as Enter does on a touch
-// screen; the box's send button sends.
+// screen; the send key beside it sends.
 //
 // Above the keys, three suggestions: words of this conversation and of its person's own messages that start with what
 // is being typed, or that tend to follow the word before (worked out here, from what the box's host gives:
@@ -20,7 +20,10 @@
 //
 //   {root, editor, text() → {before, after, code}, insert(text), backspace(byWord), enter(),
 //    replace(before, after, text), move(steps) → moved, corpus(known) → null | {version, items: [{text, mine}]},
-//    suggest(before) → Promise<string[]> | null, blur()}
+//    suggest(before) → Promise<string[]> | null, blur(), send(), sendLabel, sendIcon, ready() → something to send}
+//
+// With `send`, the bottom row has a send key, which sends what the box holds (or saves a message edited): the box shows
+// no send button of its own then; the return key still breaks the line. The box says when it may send (`changed`).
 //
 // Login and password fields never see it: only the message box asks for it. Its stylesheet (keyboard.css) sits beside
 // it and loads the first time it shows.
@@ -138,13 +141,14 @@ const char = (value, extra) => ({kind: "char", char: value, w: 1, ...extra})
 
 // The rows of a layer ("letters", "digits", "symbols" or "emoji") of a layout, as keys: {kind, w, lead, trail} and,
 // for a character, `char`; for a layer's key, `to` and `label`.
-function rowsOf(layout, layer) {
+// With `send`, the bottom row ends with a send key (the box's send: it has no button of its own then), beside a narrower
+// return key, which still breaks the line.
+function rowsOf(layout, layer, send = false) {
 	const qwerty = layout !== "azerty"
 	const bottom = (back) => [
 		{kind: "layer", to: back ? "letters" : "digits", label: back ? "ABC" : "123", w: 1.25},
 		layer === "emoji" ? {kind: "backspace", w: 1.25} : {kind: "layer", to: "emoji", w: 1.25},
-		{kind: "space", w: 5},
-		{kind: "return", w: 2.5},
+		...(send ? [{kind: "space", w: 4}, {kind: "return", w: 1.75}, {kind: "send", w: 1.75}] : [{kind: "space", w: 5}, {kind: "return", w: 2.5}]),
 	]
 	if (layer === "emoji") {
 		const rows = EMOJI.map((row) => row.map((value) => char(value, {w: 10 / row.length})))
@@ -409,7 +413,7 @@ let sheet = null
 let panel = null
 let parts = null
 let shown = null // the box's hooks, while the keyboard types into it
-let state = {layout: "qwerty", layer: "letters", shift: "off", autoShift: false}
+let state = {layout: "qwerty", layer: "letters", shift: "off", autoShift: false, send: false, sendLabel: "", sendIcon: ""}
 let settings = {...DEFAULTS}
 let lastShift = 0
 let lastSpace = 0
@@ -553,7 +557,7 @@ function pressBar(button) {
 
 // Draws the keys of the layer shown.
 function drawKeys() {
-	const rows = rowsOf(state.layout, state.layer)
+	const rows = rowsOf(state.layout, state.layer, state.send)
 	parts.keys.replaceChildren(
 		...rows.map((row) => {
 			const line = element("div", "pkb-row")
@@ -597,6 +601,10 @@ function keyButton(key) {
 		case "return":
 			face.append(icon("arrow-to-down-left", "pkb-return"))
 			button.setAttribute("aria-label", tr("New line"))
+			break
+		case "send":
+			face.append(icon(state.sendIcon || "arrow-up"))
+			button.setAttribute("aria-label", state.sendLabel || tr("Send"))
 			break
 		case "layer":
 			if (key.to === "emoji") {
@@ -771,6 +779,10 @@ function onKeyUp(event) {
 			shown.enter()
 			afterEdit()
 			break
+		case "send":
+			shown.send?.()
+			afterEdit()
+			break
 		case "layer":
 			setLayer(press.key.to)
 			break
@@ -810,6 +822,10 @@ function onKeyClick(event) {
 			break
 		case "return":
 			shown.enter()
+			afterEdit()
+			break
+		case "send":
+			shown.send?.()
 			afterEdit()
 			break
 		case "layer":
@@ -980,6 +996,7 @@ function afterEdit() {
 
 function refresh() {
 	if (!shown) return
+	drawReady()
 	const {before, after, code} = shown.text()
 	// A capital to start a sentence (never in code), unless Shift was set by hand.
 	if (state.shift !== "lock") {
@@ -995,6 +1012,15 @@ function refresh() {
 		}
 	}
 	suggest(before, after, code)
+}
+
+// The send key, lit while the box has something to send.
+function drawReady() {
+	const key = parts.keys.querySelector('.pkb-key[data-kind="send"]')
+	if (!key) return
+	const ready = typeof shown?.ready === "function" ? !!shown.ready() : true
+	key.toggleAttribute("data-ready", ready)
+	key.setAttribute("aria-disabled", String(!ready))
 }
 
 // Draws the suggestions: the best in the middle, the next ones on each side, each in the case of what is typed.
@@ -1152,7 +1178,14 @@ function show(hooks) {
 		parts.hide.setAttribute("aria-label", tr("Hide the keyboard"))
 		parts.hide.title = tr("Hide the keyboard")
 		panel.toggleAttribute("data-quiet", settings.suggestions === "off")
-		if (layout !== state.layout || !parts.keys.firstChild || fresh) {
+		const send = typeof hooks.send === "function"
+		const sendLabel = hooks.sendLabel || tr("Send")
+		const sendIcon = hooks.sendIcon || "arrow-up"
+		const sendChanged = send !== state.send || sendLabel !== state.sendLabel || sendIcon !== state.sendIcon
+		state.send = send
+		state.sendLabel = sendLabel
+		state.sendIcon = sendIcon
+		if (layout !== state.layout || !parts.keys.firstChild || fresh || sendChanged) {
 			state.layout = layout
 			state.layer = "letters"
 			drawKeys()
@@ -1250,6 +1283,11 @@ window.addEventListener(CHANGED, () => {
 	}
 })
 
-window.polybiusKeyboard = {wanted, show, hide}
+// The box's state changed on its own (something to send now, or no more): the keys follow, at the next frame.
+function changed(hooks) {
+	if (shown === hooks) afterEdit()
+}
+
+window.polybiusKeyboard = {wanted, show, hide, changed}
 // (Boxes mounted before this script ran take it up now.)
 window.dispatchEvent(new CustomEvent(CHANGED))

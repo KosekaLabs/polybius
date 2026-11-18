@@ -115,9 +115,11 @@ const letters = (rows) => rows.map((row) => row.filter((key) => key.kind === "ch
 test("every row of every layer is ten units wide", () => {
 	for (const layout of ["qwerty", "azerty"]) {
 		for (const layer of ["letters", "digits", "symbols", "emoji"]) {
-			K.rowsOf(layout, layer).forEach((row, index) => {
-				assert.ok(Math.abs(width(row) - 10) < 1e-9, `${layout} ${layer} row ${index}: ${width(row)}`)
-			})
+			for (const send of [false, true]) {
+				K.rowsOf(layout, layer, send).forEach((row, index) => {
+					assert.ok(Math.abs(width(row) - 10) < 1e-9, `${layout} ${layer} ${send ? "with send " : ""}row ${index}: ${width(row)}`)
+				})
+			}
 		}
 	}
 })
@@ -133,6 +135,11 @@ test("QWERTY and AZERTY lay their letters out as phones do", () => {
 	const kinds = (row) => row.map((key) => key.kind).join(" ")
 	assert.equal(kinds(K.rowsOf("azerty", "letters")[2]), "shift char char char char char char char backspace")
 	assert.equal(kinds(K.rowsOf("qwerty", "letters")[3]), "layer layer space return")
+	// The box's send on the keyboard: a send key after return, in every layer.
+	for (const layer of ["letters", "digits", "symbols", "emoji"]) {
+		const last = K.rowsOf("qwerty", layer, true).at(-1)
+		assert.equal(kinds(last.slice(-2)), "return send", layer)
+	}
 	assert.equal(K.rowsOf("qwerty", "letters")[3][0].to, "digits")
 	assert.equal(K.rowsOf("qwerty", "letters")[3][1].to, "emoji")
 })

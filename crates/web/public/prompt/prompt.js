@@ -1292,6 +1292,8 @@ function mount(host, options) {
 		const ready = canSend()
 		root.toggleAttribute("data-ready", ready)
 		send.setAttribute("aria-disabled", String(!ready))
+		// (Polybius's keyboard's send key says it too.)
+		if (drawsCaret) ownKeyboard()?.changed?.(keyboardHooks)
 	}
 
 	function markSelectedChips() {
@@ -2154,6 +2156,16 @@ function mount(host, options) {
 			edit(Math.max(0, range.start - before), Math.min(length, range.end + after), text, [], "type")
 			typed()
 		},
+		// Sends what the box holds (its words, files and a recording paused, together), as its own send button does: the
+		// box shows no send button while this keyboard types (prompt.css), whose send key does it. Its name and icon are
+		// the button's (a message edited saves, with a check).
+		send() {
+			if (!disabled) submit()
+		},
+		sendLabel: labels.send,
+		sendIcon: typeof options.submitIcon === "string" ? options.submitIcon : "arrow-up",
+		// Whether there is something to send.
+		ready: () => canSend(),
 		// Moves the caret by `steps` characters (back if negative). Whether it moved.
 		move(steps) {
 			const text = current().text
