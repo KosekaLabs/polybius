@@ -1441,13 +1441,16 @@ pub struct MarkRead {
     pub message_id: Id,
 }
 
-/// What `PATCH /api/messages/{id}` takes: the new text, and files uploaded beforehand by its author to add to the
-/// message (a voice recording added to a note), if any; its files stay with it.
+/// What `PATCH /api/messages/{id}` takes: the new text, files uploaded beforehand by its author to add to the message
+/// (a voice recording added to a note), if any, and files of the message to take off it (deleted for good), if any;
+/// its other files stay with it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EditMessage {
     pub body: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Id>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove: Vec<Id>,
 }
 
 /// What a signed-in client loads first (`GET /api/workspace`): who it is, who else is here, and the channels it can see.

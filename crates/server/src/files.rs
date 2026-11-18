@@ -361,7 +361,7 @@ pub async fn delete_for(db: &Db, files: &FsPath, message_ids: &[Id]) -> ApiResul
         }
         drop(rows);
         // (Where people stopped in its voice messages goes with them, and who fetched them.)
-        for table in ["voice_positions", "file_fetches"] {
+        for table in KEPT_OF_ATTACHMENTS {
             conn.execute(
                 format!(
                     "DELETE FROM {table} WHERE attachment_id IN \
@@ -377,10 +377,35 @@ pub async fn delete_for(db: &Db, files: &FsPath, message_ids: &[Id]) -> ApiResul
         )
         .await?;
     }
-    for id in ids {
-        let _ = tokio::fs::remove_file(file_path(files, id)).await;
-    }
+    remove_stored(files, &ids).await;
     Ok(())
+}
+
+/// What is kept of each attachment beside it (where people stopped in a voice message, who fetched a file): it goes
+/// with the attachment.
+const KEPT_OF_ATTACHMENTS: [&str; 2] = ["voice_positions", "file_fetches"];
+
+/// Takes the attachments `ids` off the message `message_id`, on `conn`, which the caller holds (in its transaction):
+/// their rows and what is kept of them. Says whether each was that message's (none is left half taken off: the caller
+/// rolls back when one was not). Their files are deleted once the change is in (`remove_stored`).
+pub(crate) async fn take_off(conn: &turso::Connection, message_id: Id, ids: &[Id]) -> turso::Result<bool> {
+    for id in ids {
+        let gone = conn.execute("DELETE FROM attachments WHERE id = ?1 AND message_id = ?2", (*id, message_id)).await?;
+        if gone == 0 {
+            return Ok(false);
+        }
+        for table in KEPT_OF_ATTACHMENTS {
+            conn.execute(format!("DELETE FROM {table} WHERE attachment_id = ?1"), [*id]).await?;
+        }
+    }
+    Ok(true)
+}
+
+/// Deletes the stored files of the attachments `ids` (their rows gone).
+pub async fn remove_stored(files: &FsPath, ids: &[Id]) {
+    for id in ids {
+        let _ = tokio::fs::remove_file(file_path(files, *id)).await;
+    }
 }
 
 #[derive(Deserialize)]

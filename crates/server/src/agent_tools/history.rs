@@ -101,7 +101,7 @@ mod tests {
         let never = ask(1, json!({ "message": posted.id })).await.unwrap();
         assert_eq!((never["edits"].as_array().map(Vec::len), never["note"].as_str()), (Some(0), Some("It was never edited.")));
         for body in ["Can you fix the build?", "Can you fix the build on dev?"] {
-            let form = Json(EditMessage { body: body.into(), attachments: Vec::new() });
+            let form = Json(EditMessage { body: body.into(), attachments: Vec::new(), remove: Vec::new() });
             let _ =
                 crate::chat::edit_message(State(state.clone()), CurrentUser(bo.clone()), Path(posted.id), form).await.unwrap();
         }
@@ -141,7 +141,7 @@ mod tests {
         assert!(first["messages"].as_array().unwrap().iter().any(|m| m["text"] == "Meet at noon."));
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         for body in ["Meet at one.", "Meet at one, in the hall."] {
-            let form = Json(EditMessage { body: body.into(), attachments: Vec::new() });
+            let form = Json(EditMessage { body: body.into(), attachments: Vec::new(), remove: Vec::new() });
             let _ =
                 crate::chat::edit_message(State(state.clone()), CurrentUser(bo.clone()), Path(posted.id), form).await.unwrap();
         }
@@ -160,7 +160,7 @@ mod tests {
         assert_eq!((latest["text"].as_str(), latest["edits"].as_i64()), (Some("Meet at one, in the hall."), Some(2)));
         // Edited again: `whole` gives the text as it is now, with the mark that it was edited since.
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        let form = Json(EditMessage { body: "Meet at two.".into(), attachments: Vec::new() });
+        let form = Json(EditMessage { body: "Meet at two.".into(), attachments: Vec::new(), remove: Vec::new() });
         let _ = crate::chat::edit_message(State(state.clone()), CurrentUser(bo.clone()), Path(posted.id), form).await.unwrap();
         let got = read(json!({ "from": "#team", "new": true, "whole": true })).await;
         let shown = &got["messages"][0];

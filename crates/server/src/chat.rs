@@ -1143,7 +1143,7 @@ pub async fn thread(
 }
 
 /// `PATCH /api/messages/{id}`: its author edits a message, and may add files they uploaded to it (a voice recording
-/// added to a note); none is taken away.
+/// added to a note), and take files off it (deleted for good); a message is never left with no text and no file.
 pub async fn edit_message(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -1164,37 +1164,57 @@ pub async fn edit_message(
         if message.pull.is_some() {
             return Err(ApiError::BadRequest("A pull request is edited in the repository, not here.".into()));
         }
+        // The files taken off: each once, and each this message's own.
+        let mut removed = form.remove.clone();
+        removed.sort_unstable();
+        removed.dedup();
+        let not_its_own = || ApiError::BadRequest("A file to take off is not one of this message's.".into());
+        if !removed.iter().all(|r| message.attachments.iter().any(|a| a.id == *r)) {
+            return Err(not_its_own());
+        }
         // The files added: each once, the author's own and not sent yet, and never more than a message carries.
         let mut added = form.attachments.clone();
         added.sort_unstable();
         added.dedup();
         added.retain(|a| !message.attachments.iter().any(|kept| kept.id == *a));
-        if message.attachments.len() + added.len() > 20 {
+        if message.attachments.len() - removed.len() + added.len() > 20 {
             return Err(ApiError::BadRequest("A message carries at most 20 attachments.".into()));
         }
         crate::files::check_unsent(&state.db, me.id, &added).await?;
-        let mut files = message.attachments.clone();
+        let mut files: Vec<Attachment> = message.attachments.iter().filter(|a| !removed.contains(&a.id)).cloned().collect();
         files.extend(crate::files::unsent_of(&state.db, me.id, &added).await?);
-        // Its files stay with it: their marks are kept where the edit leaves them (a file whose mark goes shows after
-        // the text), and with files, the text may go.
+        // Its other files stay with it: their marks are kept where the edit leaves them (a file whose mark goes shows
+        // after the text; the marks of those taken off go), and with files, the text may go. Without text or files, it
+        // would be empty: its author deletes it instead.
         let bare = files.is_empty();
+        if bare && !removed.is_empty() && polybius_protocol::marks::clean(&form.body, |_| false).trim().is_empty() {
+            return Err(ApiError::BadRequest(
+                "Without its text and its files, the message would be empty: delete it instead.".into(),
+            ));
+        }
         let body = if bare || !form.body.trim().is_empty() { clean_body(&form.body)? } else { String::new() };
         let body = kept_marks(&body, &files, bare)?;
-        // The text it had and the edit are kept (see `message_edits`), with the new text and the files added, as one
-        // change, read and written under the gate so no other edit comes between. An edit that changes nothing is none.
+        // The text it had and the edit are kept (see `message_edits`), with the new text, the files added and those
+        // taken off, as one change, read and written under the gate so no other edit comes between. An edit that
+        // changes nothing is none.
         let before = {
             let _gate = state.writes.lock().await;
             let gone = || ApiError::NotFound("This message does not exist.".into());
             let current = message_by_id(&state.db, id).await?.ok_or_else(gone)?;
-            if current.body == body && added.is_empty() {
+            if current.body == body && added.is_empty() && removed.is_empty() {
                 return Ok(Json(current));
+            }
+            // (A file taken off by another edit meanwhile.)
+            if !removed.iter().all(|r| current.attachments.iter().any(|a| a.id == *r)) {
+                return Err(not_its_own());
             }
             let at = now();
             let conn = state.db.conn().await;
             conn.execute("BEGIN", ()).await?;
             let done = async {
                 if current.body == body {
-                    // Only files added: the text's history begins, if it had not, so it still says it was posted so.
+                    // Only files added or taken off: the text's history begins, if it had not, so it still says it was
+                    // posted so.
                     crate::message_edits::keep_first(&conn, &current).await?;
                 } else {
                     crate::message_edits::record(&conn, &current, &current.body, &body, at).await?;
@@ -1208,18 +1228,21 @@ pub async fn edit_message(
                         )
                         .await?;
                     if taken == 0 {
-                        return Ok(false);
+                        return Ok(Some(ApiError::BadRequest("An attachment was already sent, or is not yours.".into())));
                     }
                 }
-                Ok::<bool, turso::Error>(true)
+                if !crate::files::take_off(&conn, id, &removed).await? {
+                    return Ok(Some(not_its_own()));
+                }
+                Ok::<Option<ApiError>, turso::Error>(None)
             }
             .await;
             match done {
-                Ok(true) => conn.execute("COMMIT", ()).await.map(drop)?,
-                // (A file sent with another message meanwhile.)
-                Ok(false) => {
+                Ok(None) => conn.execute("COMMIT", ()).await.map(drop)?,
+                // (A file sent with another message meanwhile, or taken off.)
+                Ok(Some(refused)) => {
                     let _ = conn.execute("ROLLBACK", ()).await;
-                    return Err(ApiError::BadRequest("An attachment was already sent, or is not yours.".into()));
+                    return Err(refused);
                 }
                 Err(e) => {
                     let _ = conn.execute("ROLLBACK", ()).await;
@@ -1228,10 +1251,13 @@ pub async fn edit_message(
             }
             current.body
         };
+        // The files taken off go from the disk once the change is in.
+        crate::files::remove_stored(&state.layout.files(), &removed).await;
         let message = message_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?;
         state.live.send(audience(&channel), Event::MessageEdited(message.clone()));
         // An edit that newly mentions the agent asks it, as a new message would; an edit of a message addressed to it
-        // that it had read is told to it (once for edits close together). Files added alone change neither.
+        // that it had read is told to it (once for edits close together). Files added or taken off alone change
+        // neither.
         if before != message.body {
             crate::agents::consider_edit(&state, &channel, &before, &message, &me);
             crate::message_edits::notice::edited(&state, &channel, &message, &before, &me);
@@ -1596,7 +1622,7 @@ mod tests {
                 State(state.clone()),
                 CurrentUser(ada.clone()),
                 Path(message.id),
-                Json(EditMessage { body, attachments: Vec::new() }),
+                Json(EditMessage { body, attachments: Vec::new(), remove: Vec::new() }),
             )
         };
         let edited = edit(format!("{} first, then {} {}", mark(2), mark(1), mark(4))).await.unwrap().0;
@@ -1630,7 +1656,12 @@ mod tests {
         };
         let (note, _) = post("# Groceries", Vec::new()).await.unwrap();
         let edit = |who: &User, body: String, attachments: Vec<Id>| {
-            edit_message(State(state.clone()), CurrentUser(who.clone()), Path(note.id), Json(EditMessage { body, attachments }))
+            edit_message(
+                State(state.clone()),
+                CurrentUser(who.clone()),
+                Path(note.id),
+                Json(EditMessage { body, attachments, remove: Vec::new() }),
+            )
         };
 
         // A voice recording added, the text unchanged: the message carries it, dated anew, its text's history kept.
@@ -1672,9 +1703,137 @@ mod tests {
             )
             .await
             .unwrap();
-        let form = EditMessage { body: String::new(), attachments: vec![5] };
+        let form = EditMessage { body: String::new(), attachments: vec![5], remove: Vec::new() };
         let cleared = edit_message(State(state.clone()), CurrentUser(ada.clone()), Path(empty.id), Json(form)).await.unwrap().0;
         assert_eq!((cleared.body.as_str(), cleared.attachments.len()), ("", 1));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn an_edit_takes_a_voice_recording_off_ones_own_message() {
+        use polybius_protocol::marks::mark;
+        let (state, data, users) = crate::deploy::tests::people("edit-takes-files-off").await;
+        let (ada, bo) = (&users[0], &users[1]);
+        let channel = make_channel(&state, ada, "Design", "", None, vec![bo.id]).await.unwrap();
+        // Ada's voice recording (1) and picture (2), and a voice recording of hers she adds later (3), each stored.
+        state
+            .db
+            .conn()
+            .await
+            .execute_batch(
+                "INSERT INTO attachments (uploader_id, name, mime, size, kind, created_at)
+                 VALUES (1, 'voice.webm', 'audio/webm', 3, 'voice', 0), (1, 'plan.png', 'image/png', 3, 'image', 0),
+                        (1, 'later.webm', 'audio/webm', 3, 'voice', 0);",
+            )
+            .await
+            .unwrap();
+        let files = state.layout.files();
+        std::fs::create_dir_all(&files).unwrap();
+        for id in 1..=3 {
+            std::fs::write(crate::files::file_path(&files, id), "bytes").unwrap();
+        }
+        let body = format!("# Groceries\n\nThis {}", mark(2));
+        let form = NewMessage { body: body.clone(), thread_root: None, attachments: vec![1, 2], anchor: None };
+        let (note, _) = post_as(&state, channel.id, ada, form).await.unwrap();
+        // Where Bo stopped in the recording, and that he fetched it.
+        state
+            .db
+            .conn()
+            .await
+            .execute_batch(
+                "INSERT INTO voice_positions (user_id, attachment_id, position_ms, updated_at) VALUES (2, 1, 1500, 0);
+                 INSERT INTO file_fetches (attachment_id, user_id, kind, first_at, last_at, times)
+                 VALUES (1, 2, 'play', 0, 0, 1);",
+            )
+            .await
+            .unwrap();
+        let edit = |who: &User, body: String, attachments: Vec<Id>, remove: Vec<Id>| {
+            let form = EditMessage { body, attachments, remove };
+            edit_message(State(state.clone()), CurrentUser(who.clone()), Path(note.id), Json(form))
+        };
+        let kept_of = |table: &'static str| {
+            let state = state.clone();
+            async move {
+                let conn = state.db.conn().await;
+                let mut rows = conn.query(format!("SELECT COUNT(*) FROM {table} WHERE attachment_id = 1"), ()).await.unwrap();
+                rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
+            }
+        };
+
+        // Only someone else's: refused, nothing taken off.
+        assert!(matches!(edit(bo, body.clone(), Vec::new(), vec![1]).await, Err(ApiError::Forbidden(_))));
+
+        // The recording taken off, the text unchanged: it goes, its file, where people stopped in it and who fetched it
+        // with it; the message is dated anew, its text's history still as posted, and its members hear of it.
+        let mut heard = state.live.listen();
+        let edited = edit(ada, body.clone(), Vec::new(), vec![1, 1]).await.unwrap().0;
+        assert_eq!(edited.attachments.iter().map(|a| a.id).collect::<Vec<_>>(), [2]);
+        assert_eq!(edited.body, body);
+        assert!(edited.edited_at.is_some());
+        assert!(!crate::files::file_path(&files, 1).exists());
+        assert!(crate::files::file_path(&files, 2).exists());
+        assert_eq!((kept_of("voice_positions").await, kept_of("file_fetches").await), (0, 0));
+        let history = crate::message_edits::history(&state.db, &edited).await.unwrap();
+        assert!(history.as_posted() && history.edits.is_empty(), "no edit of its text, and still as posted");
+        assert!(heard.drain().iter().any(|(_, e)| *e == Event::MessageEdited(edited.clone())));
+
+        // Taking it off again: it is no longer the message's.
+        assert!(matches!(edit(ada, body.clone(), Vec::new(), vec![1]).await, Err(ApiError::BadRequest(_))));
+
+        // A recording added and the picture taken off in one edit: its mark goes from the text with it.
+        let edited = edit(ada, body.clone(), vec![3], vec![2]).await.unwrap().0;
+        assert_eq!(edited.attachments.iter().map(|a| a.id).collect::<Vec<_>>(), [3]);
+        assert_eq!(edited.body, "# Groceries\n\nThis");
+        assert!(!crate::files::file_path(&files, 2).exists());
+        let history = crate::message_edits::history(&state.db, &edited).await.unwrap();
+        assert_eq!(history.versions().unwrap().len(), 2);
+
+        // Never left with no text and no file: its author deletes it instead.
+        let refused = edit(ada, String::new(), Vec::new(), vec![3]).await.err();
+        assert!(matches!(&refused, Some(ApiError::BadRequest(_))));
+        assert!(refused.unwrap().to_string().contains("delete it instead"));
+        let unchanged = message_by_id(&state.db, note.id).await.unwrap().unwrap();
+        assert_eq!((unchanged.body.as_str(), unchanged.attachments.len()), ("# Groceries\n\nThis", 1));
+        assert!(crate::files::file_path(&files, 3).exists());
+        // With words left, its last file may go.
+        let edited = edit(ada, "# Groceries".into(), Vec::new(), vec![3]).await.unwrap().0;
+        assert_eq!((edited.body.as_str(), edited.attachments.len()), ("# Groceries", 0));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn an_edit_never_takes_off_another_messages_file() {
+        let (state, data, users) = crate::deploy::tests::people("edit-takes-others-off").await;
+        let (ada, bo) = (&users[0], &users[1]);
+        let channel = make_channel(&state, ada, "Design", "", None, vec![bo.id]).await.unwrap();
+        // Ada's recording (1) on one message of hers, Bo's picture (2) on his, and a file of Ada's not sent yet (3).
+        state
+            .db
+            .conn()
+            .await
+            .execute_batch(
+                "INSERT INTO attachments (uploader_id, name, mime, size, kind, created_at)
+                 VALUES (1, 'voice.webm', 'audio/webm', 3, 'voice', 0), (2, 'bo.png', 'image/png', 3, 'image', 0),
+                        (1, 'notes.pdf', 'application/pdf', 3, 'file', 0);",
+            )
+            .await
+            .unwrap();
+        let form =
+            |body: &str, attachments: Vec<Id>| NewMessage { body: body.into(), thread_root: None, attachments, anchor: None };
+        let (first, _) = post_as(&state, channel.id, ada, form("First", vec![1])).await.unwrap();
+        let _ = post_as(&state, channel.id, bo, form("Mine", vec![2])).await.unwrap();
+        let (second, _) = post_as(&state, channel.id, ada, form("Second", Vec::new())).await.unwrap();
+        for remove in [vec![1], vec![2], vec![3], vec![99]] {
+            let form = EditMessage { body: "Second, edited".into(), attachments: Vec::new(), remove };
+            let refused = edit_message(State(state.clone()), CurrentUser(ada.clone()), Path(second.id), Json(form)).await;
+            assert!(matches!(refused, Err(ApiError::BadRequest(_))));
+        }
+        // Nothing changed: neither the message edited nor the others' files.
+        let unchanged = message_by_id(&state.db, second.id).await.unwrap().unwrap();
+        assert_eq!((unchanged.body.as_str(), unchanged.edited_at), ("Second", None));
+        assert_eq!(message_by_id(&state.db, first.id).await.unwrap().unwrap().attachments.len(), 1);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
