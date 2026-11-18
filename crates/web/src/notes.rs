@@ -744,7 +744,7 @@ pub fn Folder() -> View {
                         (crate::ui::icon("history", "h-[18px] w-[18px]"))
                     }
                 }
-                div(class="under-bars from-top absolute inset-0 space-y-1/5 overflow-y-auto overscroll-contain px-1 pb-1", data-scroll-edges="fade") {
+                div(class="under-bars from-top absolute inset-0 space-y-1/5 overflow-y-auto overflow-x-hidden overscroll-contain px-1 pb-1", data-scroll-edges="fade") {
                     Keyed(list=visible, view=row, key=|e| (e.path.clone(), e.kind, e.icon.clone()))
                     // The channel's data folder, read only, under its documents. (Made again only for another
                     // conversation, never when the list of channels changes, so it stays as it was left.)
@@ -1160,7 +1160,7 @@ fn note_view(store: Store, channel_id: Id, path: String) -> View {
         } else {
             let html = rendered();
             view! {
-                div(class="under-bars from-top absolute inset-0 overflow-y-auto overscroll-contain") {
+                div(class="under-bars from-top absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain") {
                     div(class="note-body mx-auto max-w-3xl px-2 pb-2 text-[15px] leading-relaxed text-text", dangerously_set_inner_html=html, on:click=follow_link)
                 }
             }

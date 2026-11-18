@@ -301,7 +301,7 @@ pub fn Sidebar() -> View {
                 on:click=move |_| store.hide_sidebar(),
             ) { (icon("alt-arrow-left", "h-5 w-5")) }
         }
-        nav(class="under-bars from-top to-bottom absolute inset-0 overflow-y-auto overscroll-contain px-1", data-scroll-edges="fade") {
+        nav(class="under-bars from-top to-bottom absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain px-1", data-scroll-edges="fade") {
             div(class="side-heading") {
                 span(class="section-label") { (tr("Channels")) (section_count(move || channels.with(Vec::len))) }
                 // Making a channel is a head's.
@@ -1304,7 +1304,7 @@ fn conversation_body(
     view! {
         div(
             r#ref=list,
-            class="absolute inset-0 overflow-y-auto overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
+            class="absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
             style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--space-3) - var(--space));",
         ) {
             div(class="mx-auto w-full max-w-[60rem]") {
@@ -1427,7 +1427,7 @@ pub fn ThreadPanel() -> View {
                     div(class="absolute inset-0") {
                         div(
                             r#ref=list,
-                            class="under-bars from-top absolute inset-0 overflow-y-auto overscroll-contain px-1/2",
+                            class="under-bars from-top absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain px-1/2",
                             data-scroll-edges="fade",
                             style="padding-bottom: calc(var(--composer-height, 90px) + var(--space-3) - var(--space));",
                         ) {
