@@ -152,7 +152,7 @@ fn swipe_for_sidebar(store: Store) {
                 .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
                 .and_then(|el| {
                     el.closest(
-                        "input, textarea, select, [contenteditable], .pbx, [role='slider'], pre, table, .spark, .terminal-body",
+                        "input, textarea, select, [contenteditable], .pbx, .pkb, [role='slider'], pre, table, .spark, .terminal-body",
                     )
                     .ok()
                     .flatten()
@@ -166,14 +166,18 @@ fn swipe_for_sidebar(store: Store) {
                     Screen::Settings => false,
                 };
             let usable = crate::store::narrow() && !several && !elsewhere && (open || in_conversation);
-            // The way it travels: the pane's width and the gap it hides into past the window's edge.
-            let travel = pane().and_then(|p| {
-                let left = web_sys::window()?.get_computed_style(&p).ok()??.get_property_value("left").ok()?;
-                let left = left.trim_end_matches("px").parse::<f64>().ok()?;
-                Some(p.get_bounding_client_rect().width() + 2.0 * left)
-            });
-            *swipe.borrow_mut() = match (usable, spot(&e), travel) {
-                (true, Some((x0, y0)), Some(travel)) => {
+            // The way it travels: the pane's width and the gap it hides into past the window's edge. (Read only for a
+            // touch that may move it: reading it lays the page out, which a key of Polybius's keyboard paid for at
+            // every press.)
+            let travel = || {
+                pane().and_then(|p| {
+                    let left = web_sys::window()?.get_computed_style(&p).ok()??.get_property_value("left").ok()?;
+                    let left = left.trim_end_matches("px").parse::<f64>().ok()?;
+                    Some(p.get_bounding_client_rect().width() + 2.0 * left)
+                })
+            };
+            *swipe.borrow_mut() = match (usable, spot(&e)) {
+                (true, Some((x0, y0))) if let Some(travel) = travel() => {
                     let now = js_sys::Date::now();
                     Some(Swipe { x0, y0, open, travel, sideways: None, last: (x0, now), before: (x0, now) })
                 }
