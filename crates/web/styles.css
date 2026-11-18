@@ -5289,10 +5289,32 @@
 		overflow: hidden;
 	}
 
-	/* The text fades out downwards... */
+	/* The text fades out towards the foot on an eased curve, measured on what shows (on the whole text, which a long
+	   note cuts off, it left a hard edge), so it is gone before the card's edge... */
 	.note-fade {
-		-webkit-mask-image: linear-gradient(to bottom, #000 30%, transparent 100%);
-		mask-image: linear-gradient(to bottom, #000 30%, transparent 100%);
+		position: absolute;
+		inset: 0;
+		overflow: hidden;
+		-webkit-mask-image: linear-gradient(
+			to bottom,
+			#000 0%,
+			#000 30%,
+			rgb(0 0 0 / 0.88) 44%,
+			rgb(0 0 0 / 0.66) 58%,
+			rgb(0 0 0 / 0.4) 72%,
+			rgb(0 0 0 / 0.16) 86%,
+			transparent 100%
+		);
+		mask-image: linear-gradient(
+			to bottom,
+			#000 0%,
+			#000 30%,
+			rgb(0 0 0 / 0.88) 44%,
+			rgb(0 0 0 / 0.66) 58%,
+			rgb(0 0 0 / 0.4) 72%,
+			rgb(0 0 0 / 0.16) 86%,
+			transparent 100%
+		);
 	}
 
 	.note-words {
@@ -5314,11 +5336,12 @@
 		font-weight: 500;
 	}
 
-	/* ...under a blur that grows as it goes: three layers over its lower part, each blurring more, each shown from
-	   where the one before is fully in. Where a backdrop cannot be blurred, the fading alone. */
+	/* ...under a blur that grows as it goes: four layers over its lower part, each blurring more, each coming in while
+	   the one before is still coming in, so no step shows. They reach past the text's sides and foot (the card hides
+	   what overflows), so that no edge of a blur shows either. Where a backdrop cannot be blurred, the fading alone. */
 	.note-fog {
 		position: absolute;
-		inset: 25% 0 0;
+		inset: 20% -1.125rem -0.75rem;
 		pointer-events: none;
 	}
 
@@ -5328,24 +5351,31 @@
 	}
 
 	.note-fog > span:nth-child(1) {
-		-webkit-backdrop-filter: blur(1px);
-		backdrop-filter: blur(1px);
-		-webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 33%);
-		mask-image: linear-gradient(to bottom, transparent 0%, #000 33%);
+		-webkit-backdrop-filter: blur(0.75px);
+		backdrop-filter: blur(0.75px);
+		-webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 30%);
+		mask-image: linear-gradient(to bottom, transparent 0%, #000 30%);
 	}
 
 	.note-fog > span:nth-child(2) {
-		-webkit-backdrop-filter: blur(2.5px);
-		backdrop-filter: blur(2.5px);
-		-webkit-mask-image: linear-gradient(to bottom, transparent 33%, #000 66%);
-		mask-image: linear-gradient(to bottom, transparent 33%, #000 66%);
+		-webkit-backdrop-filter: blur(1.75px);
+		backdrop-filter: blur(1.75px);
+		-webkit-mask-image: linear-gradient(to bottom, transparent 20%, #000 52%);
+		mask-image: linear-gradient(to bottom, transparent 20%, #000 52%);
 	}
 
 	.note-fog > span:nth-child(3) {
-		-webkit-backdrop-filter: blur(5px);
-		backdrop-filter: blur(5px);
-		-webkit-mask-image: linear-gradient(to bottom, transparent 66%, #000 100%);
-		mask-image: linear-gradient(to bottom, transparent 66%, #000 100%);
+		-webkit-backdrop-filter: blur(3.5px);
+		backdrop-filter: blur(3.5px);
+		-webkit-mask-image: linear-gradient(to bottom, transparent 42%, #000 76%);
+		mask-image: linear-gradient(to bottom, transparent 42%, #000 76%);
+	}
+
+	.note-fog > span:nth-child(4) {
+		-webkit-backdrop-filter: blur(6px);
+		backdrop-filter: blur(6px);
+		-webkit-mask-image: linear-gradient(to bottom, transparent 64%, #000 100%);
+		mask-image: linear-gradient(to bottom, transparent 64%, #000 100%);
 	}
 
 	@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
@@ -5400,30 +5430,9 @@
 		pointer-events: auto;
 	}
 
-	/* "New note": a solid pill in the text's colour, as the button that sends a recording. */
+	/* "New note": a plain + on a round of glass, as the button that opens the menu. */
 	.btn.notes-new {
-		height: 2.75rem;
-		gap: var(--space-1-2);
-		padding: 0 1.25rem 0 1rem;
-		background-color: rgb(var(--text));
-		color: rgb(var(--bg));
-		font-size: 0.9375rem;
-		font-weight: 600;
-		box-shadow: var(--glass-lift);
 		animation: spawn var(--spawn) var(--ease-out) backwards;
-	}
-
-	.btn.notes-new:hover,
-	.btn.notes-new:focus-visible {
-		background-color: color-mix(in srgb, rgb(var(--text)) 86%, rgb(var(--bg)));
-		color: rgb(var(--bg));
-	}
-
-	.btn.notes-new:focus-visible {
-		outline: none;
-		box-shadow:
-			0 0 0 2px rgb(var(--bg)),
-			0 0 0 3.5px rgb(var(--accent) / 0.6);
 	}
 
 	.btn.notes-mic {
@@ -5441,17 +5450,14 @@
 		border-radius: 9999px;
 	}
 
-	/* A note open: the way back and when it was saved, kept in view under the header as the note scrolls; then its
-	   title and its text, written in place, like a page. */
+	/* A note open: the way back and when it was saved, above the note and scrolling with it (kept in view, they
+	   covered the title and the text whenever the keyboard scrolled the note up); then its title and its text, written
+	   in place, like a page. */
 	.note-bar {
-		position: sticky;
-		top: var(--header-height, 64px);
-		z-index: 2;
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
 		gap: var(--space);
-		padding-top: var(--space);
 	}
 
 	.note-when {
@@ -5486,7 +5492,7 @@
 
 	.note-text-field {
 		min-height: 50vh;
-		margin-top: var(--space);
+		margin-top: var(--space-2);
 		overflow: hidden;
 		font-size: 1rem;
 		line-height: 1.6;
