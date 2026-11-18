@@ -5504,12 +5504,40 @@
 		color: rgb(var(--faint));
 	}
 
+	/* Under the text, the note's files then its voice recordings, one to a line, each with the round button that deletes
+	   it at its end. */
 	.note-files {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-start;
+		gap: var(--space);
 		margin-top: var(--space-2);
 	}
 
 	.note-files:empty {
 		display: none;
+	}
+
+	.note-file {
+		display: flex;
+		align-items: center;
+		gap: var(--space-1-2);
+		max-width: 100%;
+	}
+
+	.note-file > :first-child {
+		min-width: 0;
+	}
+
+	/* A voice recording takes the line (its player keeps its own width at most), its button level with its pill (a
+	   2.25rem button inset by --space-1-2), not with the transcript under it. */
+	.note-file.voice {
+		align-items: flex-start;
+		width: 100%;
+	}
+
+	.note-file.voice > .note-delete {
+		margin-top: calc(var(--space-1-2) + (2.25rem - 1.875rem) / 2);
 	}
 }
 

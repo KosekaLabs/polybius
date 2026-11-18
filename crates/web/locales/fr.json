@@ -1963,5 +1963,8 @@
 	"Voice message, {time}": "Message vocal, {time}",
 	"What it works through on the server. OpenCode, for models through an API and local ones, is coming.": "Ce par quoi il travaille sur le serveur. OpenCode, pour les modèles par une API et les modèles locaux, arrive bientôt.",
 	"A file to take off is not one of this message's.": "Un fichier à retirer n’appartient pas à ce message.",
-	"Without its text and its files, the message would be empty: delete it instead.": "Sans son texte ni ses fichiers, le message serait vide : supprimez-le plutôt."
+	"Without its text and its files, the message would be empty: delete it instead.": "Sans son texte ni ses fichiers, le message serait vide : supprimez-le plutôt.",
+	"Delete this voice note?": "Supprimer cette note vocale ?",
+	"Delete this voice note": "Supprimer cette note vocale",
+	"Delete this file": "Supprimer ce fichier"
 }
