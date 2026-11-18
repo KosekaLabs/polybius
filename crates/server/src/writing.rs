@@ -73,17 +73,23 @@ async fn tell(state: &AppState, writer: Id, channel_id: Id, thread_root: Option<
         return;
     }
     let what = format!("that {} started writing", person.username);
-    let Some((config, agent)) = crate::told::working_agent(state, &what).await else { return };
-    if !channel.members.contains(&agent.id) {
-        return;
-    }
     let now = crate::db::now();
     let shared = crate::drafts::shares(&state.db, person.id).await;
-    let from = crate::agent_tools::place_name(state, &channel, agent.id).await.unwrap_or_else(|| format!("#{}", channel.id));
-    let say = |joined| words(&person, &channel, &from, thread_root, now, shared, joined);
-    // (Other work under way there and no session to take it: their message, once sent, reaches it.)
-    let wait = std::time::Duration::ZERO;
-    crate::told::deliver_as_work(state, &config, &agent, &person, &channel, thread_root, now, &say, wait, &what).await;
+    // (Each agent in that conversation.)
+    for (own, config, agent) in crate::told::working_agents(state, &what).await {
+        if !channel.members.contains(&agent.id) {
+            continue;
+        }
+        let (person, channel, what) = (person.clone(), channel.clone(), what.clone());
+        tokio::spawn(async move {
+            let from =
+                crate::agent_tools::place_name(&own, &channel, agent.id).await.unwrap_or_else(|| format!("#{}", channel.id));
+            let say = |joined| words(&person, &channel, &from, thread_root, now, shared, joined);
+            // (Other work under way there and no session to take it: their message, once sent, reaches it.)
+            let wait = std::time::Duration::ZERO;
+            crate::told::deliver_as_work(&own, &config, &agent, &person, &channel, thread_root, now, &say, wait, &what).await;
+        });
+    }
 }
 
 #[cfg(test)]

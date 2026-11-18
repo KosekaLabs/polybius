@@ -250,7 +250,8 @@ pub(super) async fn presence(state: &AppState, caller: &Caller, arguments: &Valu
             Target::Party(user) => vec![user],
             Target::Channel(_) => return Err("Give a party, as @username.".into()),
         },
-        None => users.into_iter().filter(|u| u.id != caller.agent.id).collect(),
+        // (An agent a head removed is no longer a party.)
+        None => users.into_iter().filter(|u| u.id != caller.agent.id && !u.removed).collect(),
     };
     let now = now();
     let listed: Vec<Value> = chosen
@@ -487,7 +488,7 @@ pub(super) async fn session(state: &AppState, caller: &Caller) -> Result<Value, 
     ));
     answer["subagents"] = json!({
         "here": place.map_or(0, crate::subagents::at_work_in),
-        "in_all": crate::subagents::at_work(),
+        "in_all": crate::subagents::at_work_of(agent),
         "at_most": crate::subagents::limit(state, agent).await,
     });
     answer["background_tasks"] = json!(place.is_some_and(crate::resident::in_background));

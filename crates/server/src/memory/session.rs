@@ -99,7 +99,8 @@ fn stamp(ms: i64) -> String {
 /// aside, or put back, at once (see the module's notes).
 pub async fn set(state: &AppState, agent: &User, polybius: bool, by: &User) -> ApiResult<()> {
     crate::db::set_setting(&state.db, &key(agent.id), Some(if polybius { "polybius" } else { "own" })).await?;
-    let config = state.layout.claude_config();
+    // (In the agent's own folders.)
+    let config = crate::agents::state_for(state, agent.id).await.layout.claude_config();
     if polybius {
         match set_aside(&config, &stamp(crate::db::now())) {
             Ok(Some(to)) => tracing::info!("The agent's own memory file was set aside as {}", to.display()),

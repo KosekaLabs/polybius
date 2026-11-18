@@ -242,9 +242,11 @@ pub(super) fn place_lock(at: Place) -> Arc<tokio::sync::Mutex<()>> {
     all.entry(at).or_default().clone()
 }
 
-/// A place's live session, if it works for `asker`.
-fn theirs(at: Place, asker: Id) -> Option<Arc<Handle>> {
-    if resident::asker(at) == Some(asker) { handle(at) } else { None }
+/// A place's live session, if it is the agent `agent`'s and works for `asker`. (A place has one live session at most:
+/// another agent asked there, or another person, ends it first, see `send_once`; each agent's own session there is kept
+/// apart, to go on later.)
+fn theirs(at: Place, asker: Id, agent: Id) -> Option<Arc<Handle>> {
+    if resident::asker(at) == Some(asker) { handle(at).filter(|h| h.agent == agent) } else { None }
 }
 
 /// Tells a place's members whether the agent is at work there.
@@ -358,7 +360,7 @@ async fn send_once(
     let lock = place_lock(at);
     let _sending = lock.lock().await;
     let mut slot = None;
-    if let Some(handle) = theirs(at, asker.id) {
+    if let Some(handle) = theirs(at, asker.id, me.id) {
         let mut delivered = deliver(state, me, asker, channel, message, again, at, &handle, &mut slot).await;
         if matches!(delivered, Err(Undelivered::Idle)) {
             match take_slot(job).await {
@@ -377,8 +379,8 @@ async fn send_once(
             Err(Undelivered::Idle) => {}
         }
     }
-    // The place's session, if any, ends first, once it has finished what it was doing: another person's, one near its
-    // limit, or one that failed.
+    // The place's session, if any, ends first, once it has finished what it was doing: another person's, another
+    // agent's, one near its limit, or one that failed.
     tokio::select! {
         () = retire(at) => {}
         who = job.stopped() => return Ok(Sent::Stopped(who)),
@@ -436,14 +438,14 @@ async fn deliver(
         gave
     };
     let sent = async {
-        let session = crate::jobs::session(&state.db, at).await.ok_or("the place's session is not kept")?;
+        let session = crate::jobs::session(&state.db, at, me.id).await.ok_or("the place's session is not kept")?;
         let (prompt, seen, seen_at) =
             read_in(state, me, asker, channel, message, again, at, Some(&session), handle.notices).await?;
         send_noted(at, &prompt, true).await.map_err(|refused| match refused {
             Refused::Ending => "it is ending".to_owned(),
             refused => refused.to_string(),
         })?;
-        crate::jobs::keep(&state.db, at, &session.id, seen, seen_at).await;
+        crate::jobs::keep(&state.db, at, me.id, &session.id, seen, seen_at).await;
         Ok::<(), String>(())
     }
     .await;
@@ -567,7 +569,7 @@ async fn start(
     let inbox = state.layout.session_inbox(at);
     real_folders(state.layout.root(), &inbox)?;
     // The place's session goes on if it has one. With its tools, people's messages go in as notices.
-    let session = crate::jobs::session(&state.db, at).await;
+    let session = crate::jobs::session(&state.db, at, me.id).await;
     let notices = tools.is_some();
     let (prompt, seen, seen_at) = read_in(state, me, asker, channel, message, again, at, session.as_ref(), notices).await?;
     let (id, resuming) = match &session {
@@ -648,7 +650,7 @@ async fn start(
         close(at).await;
         return Err("its session did not begin".into());
     }
-    crate::jobs::keep(&state.db, at, &id, seen, seen_at).await;
+    crate::jobs::keep(&state.db, at, me.id, &id, seen, seen_at).await;
     super::view::noticed(state).await;
     Ok(Sent::In)
 }
@@ -694,6 +696,13 @@ pub(super) async fn close_in(channel_id: Id) {
             places.push(at);
         }
     }
+    futures_util::future::join_all(places.iter().map(|at| close(*at))).await;
+}
+
+/// Closes every live session of the agent `agent` now (it is being removed), each bringing in what it can, and waits
+/// until their tasks have finished.
+pub(super) async fn close_of(agent: Id) {
+    let places: Vec<Place> = handles().iter().filter(|(_, h)| h.agent == agent).map(|(at, _)| *at).collect();
     futures_util::future::join_all(places.iter().map(|at| close(*at))).await;
 }
 
@@ -1144,7 +1153,7 @@ impl Task {
         let changes = self.bring_in(landing, leftovers).await;
         drop(held);
         self.offer().await;
-        crate::jobs::ended(&self.state.db, self.at, is_error && !stopped).await;
+        crate::jobs::ended(&self.state.db, self.at, self.me.id, is_error && !stopped).await;
         // (A turn that failed with its context near full may have failed for want of room, Claude Code's compaction
         // being off: every next one would too, in this session. It rolls over: the next input starts a fresh one.)
         if is_error && !stopped && crate::rollover::near_full(self.at) {
@@ -1185,7 +1194,7 @@ impl Task {
         self.rested();
         // Rolled over (or asked to, whatever closed it): the next input here starts a fresh session, with the handoff.
         let rolled = match crate::rollover::rolling(self.at) {
-            Some(_) => crate::rollover::rolled(&self.state, self.at).await,
+            Some(_) => crate::rollover::rolled(&self.state, self.at, self.me.id).await,
             None => None,
         };
         let (working, answered) = {
@@ -1220,7 +1229,7 @@ impl Task {
         };
         self.offer().await;
         if answer.is_some() && stopped.is_none() && !restarting {
-            crate::jobs::ended(&self.state.db, self.at, true).await;
+            crate::jobs::ended(&self.state.db, self.at, self.me.id, true).await;
         }
         match answer {
             Some(answer) => self.post(answered.anchor.clone(), Ending::notice(answer, &changes)).await,
@@ -1247,7 +1256,7 @@ impl Task {
         if again {
             crate::pending::set_aside(&answered.requests);
         } else {
-            crate::pending::answered(&self.state.db, &answered.requests).await;
+            crate::pending::answered(&self.state.db, self.me.id, &answered.requests).await;
         }
     }
 
@@ -1596,7 +1605,7 @@ mod tests {
         let (ada, agent) = (&users[0], &users[3]);
         let (direct, _) = crate::chat::direct_between(&state, agent.id, ada.id).await.unwrap();
         let place = (direct.id, Some(9461));
-        crate::jobs::keep(&state.db, place, "s1", 0, 0).await;
+        crate::jobs::keep(&state.db, place, agent.id, "s1", 0, 0).await;
         crate::rollover::begin(&state, place, "s1", agent.id, None).await;
         // The agent calls `rollover` with its handoff (no session stays here: it rolls over once its work ends).
         let caller = crate::agent_tools::Caller { place: Some(place), ..crate::agent_tools::tests::caller(&users, 0) };
@@ -1619,7 +1628,7 @@ mod tests {
         let mut task = task_for(&state, agent, ada, &direct, place, true);
         task.handle.shared().running = false;
         task.closed(Some(Why::Rolled), None).await;
-        assert!(crate::jobs::session(&state.db, place).await.is_none());
+        assert!(crate::jobs::session(&state.db, place, agent.id).await.is_none());
         assert_eq!(crate::rollover::rolling(place), None);
         // The fresh session gets the core (written for it, with the handoff among what happened lately) and, first,
         // the handoff whole.

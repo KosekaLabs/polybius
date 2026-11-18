@@ -18,12 +18,15 @@ use crate::{AppState, db::Db, jobs::Place};
 /// How long a request is kept to run again: one older than that (the server was down that long) is dropped.
 const KEPT_FOR: i64 = 24 * 60 * 60 * 1000;
 
-/// A request kept: its message, its place, who asked, and when it was accepted.
+/// A request kept: its message, its place, who asked, the agent asked (each agent mentioned in a message has its own),
+/// and when it was accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pending {
     pub message: Id,
     pub place: Place,
     pub asker: Id,
+    /// The agent's account (0, from a version rolled back to: the workspace's first agent).
+    pub agent: Id,
     pub at: i64,
 }
 
@@ -37,15 +40,15 @@ fn accepted_at() -> i64 {
     now.max(last + 1)
 }
 
-/// Keeps a request accepted: the agent works on (or answers) `message` in `place`, for `asker`.
-pub async fn accept(db: &Db, message: Id, place: Place, asker: Id) {
+/// Keeps a request accepted: the agent `agent` works on (or answers) `message` in `place`, for `asker`.
+pub async fn accept(db: &Db, message: Id, place: Place, asker: Id, agent: Id) {
     let at = accepted_at();
     let conn = db.conn().await;
     let kept = conn
         .execute(
-            "INSERT OR REPLACE INTO agent_pending (message_id, channel_id, thread_root, asked_by, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            (message, place.0, place.1.unwrap_or(0), asker, at),
+            "INSERT OR REPLACE INTO agent_pending (message_id, agent_id, channel_id, thread_root, asked_by, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            (message, agent, place.0, place.1.unwrap_or(0), asker, at),
         )
         .await;
     if let Err(e) = kept {
@@ -53,11 +56,14 @@ pub async fn accept(db: &Db, message: Id, place: Place, asker: Id) {
     }
 }
 
-/// Forgets requests: their answers are posted (or they are dropped).
-pub async fn answered(db: &Db, messages: &[Id]) {
+/// Forgets the agent `agent`'s requests: their answers are posted (or they are dropped). (One kept by a version rolled
+/// back to, for no agent, goes too.)
+pub async fn answered(db: &Db, agent: Id, messages: &[Id]) {
     let conn = db.conn().await;
     for message in messages {
-        if let Err(e) = conn.execute("DELETE FROM agent_pending WHERE message_id = ?1", [*message]).await {
+        let forgotten =
+            conn.execute("DELETE FROM agent_pending WHERE message_id = ?1 AND agent_id IN (?2, 0)", (*message, agent)).await;
+        if let Err(e) = forgotten {
             tracing::error!("Could not forget the request of message {message} to the agent: {e}");
         }
     }
@@ -76,8 +82,8 @@ pub async fn all(db: &Db) -> Vec<Pending> {
     let conn = db.conn().await;
     let rows = conn
         .query(
-            "SELECT message_id, channel_id, thread_root, asked_by, created_at FROM agent_pending
-             ORDER BY created_at, message_id",
+            "SELECT message_id, channel_id, thread_root, asked_by, created_at, agent_id FROM agent_pending
+             ORDER BY created_at, message_id, agent_id",
             (),
         )
         .await;
@@ -96,6 +102,7 @@ pub async fn all(db: &Db) -> Vec<Pending> {
                 message: row.get(0)?,
                 place: (row.get(1)?, (thread != 0).then_some(thread)),
                 asker: row.get(3)?,
+                agent: row.get(5)?,
                 at: row.get(4)?,
             })
         };
@@ -148,7 +155,7 @@ where
         }
         if now - pending.at > KEPT_FOR {
             tracing::warn!("The request of message {} to the agent is too old to run again: it is dropped", pending.message);
-            dropped.push(pending.message);
+            dropped.push(pending);
             continue;
         }
         match places.iter_mut().find(|(place, _)| *place == pending.place) {
@@ -156,7 +163,9 @@ where
             None => places.push((pending.place, vec![pending])),
         }
     }
-    answered(&state.db, &dropped).await;
+    for pending in dropped {
+        answered(&state.db, pending.agent, &[pending.message]).await;
+    }
     if !places.is_empty() {
         let count: usize = places.iter().map(|(_, list)| list.len()).sum();
         tracing::info!("Running again {count} request(s) to the agent that a restart cut short");
@@ -209,19 +218,19 @@ mod tests {
         // Three requests in a thread and one in a direct conversation, accepted in this order (kept so even within one
         // millisecond).
         let (thread, direct) = ((1, Some(10)), (2, None));
-        accept(&state.db, 11, thread, 1).await;
-        accept(&state.db, 20, direct, 2).await;
-        accept(&state.db, 12, thread, 2).await;
-        accept(&state.db, 13, thread, 1).await;
+        accept(&state.db, 11, thread, 1, 9).await;
+        accept(&state.db, 20, direct, 2, 9).await;
+        accept(&state.db, 12, thread, 2, 9).await;
+        accept(&state.db, 13, thread, 1, 9).await;
         // One kept since long ago.
-        accept(&state.db, 5, thread, 1).await;
+        accept(&state.db, 5, thread, 1, 9).await;
         state.db.conn().await.execute("UPDATE agent_pending SET created_at = 0 WHERE message_id = 5", ()).await.unwrap();
         let order: Vec<Id> = all(&state.db).await.iter().map(|p| p.message).collect();
         assert_eq!(order[0], 5);
         assert_eq!(all(&state.db).await.iter().find(|p| p.message == 20).unwrap().place, direct);
 
         // One is answered: it is forgotten.
-        answered(&state.db, &[12]).await;
+        answered(&state.db, 9, &[12]).await;
         let carried = std::sync::Arc::new(Mutex::new(Vec::new()));
         let record = {
             let carried = carried.clone();
@@ -247,6 +256,15 @@ mod tests {
         carried.lock().unwrap().clear();
         run_again(&state, Some(vec![13]), record).await;
         assert_eq!(*carried.lock().unwrap(), [13]);
+
+        // A message asking two agents is kept for each, and each answer forgets only its own.
+        accept(&state.db, 30, thread, 1, 9).await;
+        accept(&state.db, 30, thread, 1, 8).await;
+        let asked: Vec<Id> = all(&state.db).await.iter().filter(|p| p.message == 30).map(|p| p.agent).collect();
+        assert_eq!(asked, [9, 8], "in the order they were accepted");
+        answered(&state.db, 9, &[30]).await;
+        let asked: Vec<Id> = all(&state.db).await.iter().filter(|p| p.message == 30).map(|p| p.agent).collect();
+        assert_eq!(asked, [8]);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

@@ -161,8 +161,8 @@ async fn automatic(state: &AppState, agent: &User) -> u64 {
     if let Some((_, reported)) = reported {
         return reported;
     }
-    let model = match crate::agents::configured_in(&state.db).await {
-        Some(config) if config.username == agent.username => match config.backend {
+    let model = match crate::agents::config_of(&state.db, agent).await {
+        Some(config) => match config.backend {
             crate::agents::Backend::ClaudeCode { model, .. } => model,
             crate::agents::Backend::Anthropic { model, .. } | crate::agents::Backend::OpenAi { model, .. } => Some(model),
         },
@@ -397,13 +397,13 @@ pub fn rolling(place: Place) -> Option<Rolling> {
     trackers().get(&place).and_then(|t| t.rolling)
 }
 
-/// `place`'s session rolled over (it closed, or its piece of work ended): what was kept of it goes, its kept session
-/// is forgotten (the next one there starts fresh), and the next fresh session there gets the handoff. Answers why it
+/// `place`'s session, the agent `agent`'s, rolled over (it closed, or its piece of work ended): what was kept of it goes,
+/// its kept session is forgotten (the next one there starts fresh), and the next fresh session there gets the handoff. Answers why it
 /// rolled over.
-pub async fn rolled(state: &AppState, place: Place) -> Option<Rolling> {
+pub async fn rolled(state: &AppState, place: Place, agent: Id) -> Option<Rolling> {
     let rolling = trackers().remove(&place).and_then(|t| t.rolling);
     notes().remove(&place);
-    crate::jobs::forget(&state.db, place).await;
+    crate::jobs::forget(&state.db, place, agent).await;
     seeds().insert(place);
     tracing::info!("The agent's session in channel {} rolled over ({rolling:?})", place.0);
     rolling
@@ -578,10 +578,7 @@ pub fn carry_on(
     const WAIT_AT_MOST: std::time::Duration = std::time::Duration::from_secs(10 * 60);
     Box::pin(async move {
         let what = "to carry on after its rollover";
-        let Some((config, working)) = crate::told::working_agent(&state, what).await else { return };
-        if working.id != agent.id {
-            return;
-        }
+        let Some((state, config)) = crate::told::as_agent(&state, &agent, what).await else { return };
         let seeded = seed(&state, &agent, &asker, place).await;
         let carry = "Carry on with the work in progress your handoff names, here.";
         let words = move |_: bool| {

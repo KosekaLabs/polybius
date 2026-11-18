@@ -280,6 +280,27 @@ fn left_out_of_home(name: &std::ffi::OsStr) -> bool {
     matches!(name.to_str(), Some(".cache" | ".npm" | ".cargo" | ".rustup" | "target" | "node_modules"))
 }
 
+/// Every agent's home in the workspace: the first agent's, then each other agent's (`agents/<agent>/home`), each a real
+/// folder (none followed through a link).
+fn agent_homes(layout: &Layout) -> Vec<PathBuf> {
+    let first = layout.agent_home();
+    let mut homes = vec![first.clone()];
+    let agents = layout.agents();
+    if std::fs::symlink_metadata(&agents).is_ok_and(|m| m.is_dir()) {
+        let mut others: Vec<PathBuf> = std::fs::read_dir(&agents)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.path().join("home"))
+            .filter(|home| *home != first && std::fs::symlink_metadata(home).is_ok_and(|m| m.is_dir()))
+            .collect();
+        others.sort();
+        homes.extend(others);
+    }
+    homes
+}
+
 /// Where a part of the workspace (`path`) goes in a backup: its path from the legacy data folder; in the new layout, a
 /// mirror of the program's folder (`.polybius/…`) and of the data folder (`polybius/…`).
 fn in_backup(layout: &Layout, path: &FsPath) -> PathBuf {
@@ -522,11 +543,13 @@ async fn copy_parts(state: &AppState, target: &FsPath, last: Option<PathBuf>, in
                 copy_file(&from, &to, last.as_deref(), &meta, &mut copied)?;
             }
         }
-        // The agent's home (its memory, its own files), never through a link, without its caches.
-        let home = layout.agent_home();
-        if let Ok(from) = crate::channel_data::open_folder(&home, &[]) {
+        // Each agent's home (its memory, its own files), never through a link, without its caches: the first agent's,
+        // then each other's (in `agents/`).
+        for (n, home) in agent_homes(&layout).into_iter().enumerate() {
+            let Ok(from) = crate::channel_data::open_folder(&home, &[]) else { continue };
             let placed = in_backup(&layout, &home);
-            let last = in_last(last, &placed, Some(FsPath::new("agent/home"))).filter(|l| l.is_dir());
+            let legacy = (n == 0).then_some(FsPath::new("agent/home"));
+            let last = in_last(last, &placed, legacy).filter(|l| l.is_dir());
             copy_data(&from, &target_folder.join(&placed), last.as_deref(), &mut copied, 0, &left_out_of_home)?;
         }
         Ok::<_, std::io::Error>(copied)
@@ -749,15 +772,33 @@ impl Source {
         self.workspace.join(if self.mirror { "workspace.db-wal" } else { "polybius.db-wal" })
     }
 
-    /// The agent's home in it: `agents/<agent>/home` (the one agent's), or the legacy `agent/home`.
-    fn agent_home(&self) -> PathBuf {
+    /// The first agent's home in it (`first`: its folder's name in the new layout, if known): `agents/<first>/home`
+    /// (else the one agent's there), or the legacy `agent/home`.
+    fn agent_home(&self, first: Option<&str>) -> PathBuf {
         if !self.mirror {
             return self.workspace.join("agent").join("home");
         }
         let agents = self.workspace.join("agents");
+        if let Some(first) = first.filter(|f| agents.join(f).is_dir()) {
+            return agents.join(first).join("home");
+        }
         let agent =
             std::fs::read_dir(&agents).into_iter().flatten().flatten().find(|e| e.file_type().is_ok_and(|t| t.is_dir()));
         agent.map_or_else(|| agents.join("none"), |agent| agent.path().join("home"))
+    }
+
+    /// The other agents' homes in it, each with its folder's name: every `agents/<agent>/home` but the first agent's.
+    fn other_agent_homes(&self, first: &FsPath) -> Vec<(String, PathBuf)> {
+        let mut found: Vec<(String, PathBuf)> = std::fs::read_dir(self.workspace.join("agents"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path().join("home")))
+            .filter(|(_, home)| home != first && home.is_dir())
+            .collect();
+        found.sort();
+        found
     }
 
     /// The repositories in it, each with how it names its channel: by its number (`repositories/<id>.git`, legacy) or by
@@ -870,6 +911,12 @@ pub async fn restore(layout: &Layout, backup: &FsPath) -> std::io::Result<PathBu
             let _ = std::fs::remove_dir_all(base.join(format!(".restoring-{moment}")));
         }
     };
+    // (The first agent's home: in the new layout, the folder its layout names.)
+    let first_name = match layout {
+        Layout::V2 { agent, .. } => Some(agent.as_str()),
+        Layout::Legacy { .. } => None,
+    };
+    let first_home = source.agent_home(first_name);
     // What comes in, each from the backup to its place (none from the backup: only what is there goes aside).
     let mut parts: Vec<(Option<PathBuf>, PathBuf)> = vec![
         (Some(source.database()), layout.database()),
@@ -880,10 +927,14 @@ pub async fn restore(layout: &Layout, backup: &FsPath) -> std::io::Result<PathBu
         (Some(source.workspace.join("folders")), layout.folders()),
         (Some(source.workspace.join("instructions-history")), layout.instructions_history()),
         (Some(source.workspace.join(crate::work::INSTRUCTIONS)), layout.instructions()),
-        (Some(source.agent_home()), layout.agent_home()),
+        (Some(first_home.clone()), layout.agent_home()),
         (Some(source.program.join(crate::layout::program::ENV)), layout.environment()),
         (Some(source.program.join("keys")), layout.keys()),
     ];
+    // Each other agent's home, in its own folder.
+    for (name, home) in source.other_agent_homes(&first_home) {
+        parts.push((Some(home), layout.agents().join(name).join("home")));
+    }
     // (The push key, beside the keys in a backup of the legacy layout, in them in the new one's.)
     let push_key = if source.mirror { source.program.join("keys").join("push.key") } else { source.program.join("push.key") };
     parts.push((Some(push_key), layout.push_key()));

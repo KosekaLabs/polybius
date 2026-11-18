@@ -41,17 +41,28 @@ pub enum Delivered {
     Skipped,
 }
 
-/// The agent working in the workspace (the one configured), with its configuration, if it can work (Claude Code,
-/// contained, signed in); else nothing, and why is logged (`what`: what it would be told).
-pub async fn working_agent(state: &AppState, what: &str) -> Option<(Agent, User)> {
-    let config = crate::agents::configured_in(&state.db).await?;
-    let found = crate::auth::user_where(&state.db, "username = ?1 AND is_agent = 1", config.username.as_str()).await;
-    let Ok(Some((agent, _))) = found else { return None };
-    if let Some(problem) = crate::work::unable(state, &config).await {
+/// The agent `agent`, with the workspace as it works in it (its own folders, see `agents::state_for`) and its
+/// configuration, if it can work (Claude Code, contained, signed in); else nothing, and why is logged (`what`: what it
+/// would be told).
+pub async fn as_agent(state: &AppState, agent: &User, what: &str) -> Option<(AppState, Agent)> {
+    let config = crate::agents::config_of(&state.db, agent).await?;
+    let own = crate::agents::state_for(state, agent.id).await;
+    if let Some(problem) = crate::work::unable(&own, &config).await {
         tracing::info!("{} is not told {what}: {problem}", agent.username);
         return None;
     }
-    Some((config, agent))
+    Some((own, config))
+}
+
+/// Every agent of the workspace that can work, each as `as_agent` gives it, with its account.
+pub async fn working_agents(state: &AppState, what: &str) -> Vec<(AppState, Agent, User)> {
+    let mut working = Vec::new();
+    for agent in crate::agents::all(state).await {
+        if let Some((own, config)) = as_agent(state, &agent, what).await {
+            working.push((own, config, agent));
+        }
+    }
+    working
 }
 
 /// Tells `agent` something for it alone (`words`, given whether it comes into a turn under way) in `channel` (the

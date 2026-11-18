@@ -493,7 +493,7 @@ impl Store {
 
     /// The workspace's agent, if it has one (the first, if several): the one a mention brings into a channel.
     pub fn agent(&self) -> Option<User> {
-        self.users.with(|users| users.iter().find(|u| u.is_agent).cloned())
+        self.users.with(|users| users.iter().find(|u| u.is_agent && !u.removed).cloned())
     }
 
     pub fn channel(&self, id: Id) -> Option<Channel> {

@@ -911,6 +911,26 @@ pub async fn add_agent(accounts: &Db, workspace: Id, username: &str, display_nam
     Ok(id)
 }
 
+/// Takes the agent `agent` out of `workspace` for good (a head removed it): it is no longer a party there, its handle is
+/// free again (it is kept as `<handle>~<id>`, which no one can choose), and the workspace's copy keeps its row, marked
+/// removed, so its messages still show who wrote them.
+pub async fn remove_agent(accounts: &Db, db: &Db, workspace: Id, agent: Id) -> ApiResult<()> {
+    let conn = accounts.conn().await;
+    let mut rows = conn.query("SELECT username FROM users WHERE id = ?1 AND is_agent = 1", [agent]).await?;
+    let Some(row) = rows.next().await? else { return Err(ApiError::NotFound("There is no such agent.".into())) };
+    let handle: String = row.get(0)?;
+    drop(rows);
+    let kept = if handle.contains('~') { handle } else { format!("{handle}~{agent}") };
+    conn.execute("DELETE FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2", (workspace, agent)).await?;
+    conn.execute("UPDATE users SET username = ?2, workspace_id = NULL WHERE id = ?1", (agent, kept.as_str())).await?;
+    drop(conn);
+    db.conn()
+        .await
+        .execute("UPDATE users SET username = ?2, removed_at = ?3 WHERE id = ?1", (agent, kept.as_str(), now()))
+        .await?;
+    Ok(())
+}
+
 /// A party as the accounts keep them, with their role in `workspace` (else a member's), for an answer outside any
 /// workspace's copy (signing in, say).
 pub async fn user(accounts: &Db, workspace: Option<Id>, id: Id) -> ApiResult<Option<User>> {
@@ -938,6 +958,7 @@ pub async fn user(accounts: &Db, workspace: Option<Id>, id: Id) -> ApiResult<Opt
         github_login: row.get(5)?,
         github_id: row.get(6)?,
         bio: row.get(7)?,
+        removed: false,
     }))
 }
 

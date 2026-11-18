@@ -59,6 +59,9 @@ pub enum Layout {
     Legacy {
         /// The data folder.
         data: PathBuf,
+        /// Another agent's folder name, for that agent's own paths (`agents/<other>/` in the data folder, laid out as
+        /// in the new layout); none for the workspace's first agent, whose folders stay where they always were.
+        other: Option<String>,
     },
     /// The new folders: the program in `home`, the data in `data`, the workspace in `root`.
     V2 {
@@ -75,6 +78,9 @@ pub enum Layout {
         /// The data folder the workspace was in before it moved, if it moved (the paths the agent's container showed
         /// before its fixed view are that folder's: see `shown_before`).
         before: Option<PathBuf>,
+        /// Another agent's folder name, for that agent's own paths (`agents/<other>/`); none for the workspace's first
+        /// agent (`agent`).
+        other: Option<String>,
     },
 }
 
@@ -171,7 +177,7 @@ fn absolute(path: &Path) -> std::io::Result<PathBuf> {
 impl Layout {
     /// The layout of the workspace in the data folder `data`, as every version before the new folders kept it.
     pub fn legacy(data: impl Into<PathBuf>) -> Self {
-        Self::Legacy { data: data.into() }
+        Self::Legacy { data: data.into(), other: None }
     }
 
     /// The new layout: the program in `home`, the data in `data`, the workspace in its folder `workspace` there, the
@@ -185,7 +191,15 @@ impl Layout {
     ) -> Self {
         let data = data.into();
         let root = data.join("workspaces").join(workspace);
-        Self::V2 { home: home.into(), data, root, workspace: workspace.to_owned(), agent: agent.to_owned(), before }
+        Self::V2 {
+            home: home.into(),
+            data,
+            root,
+            workspace: workspace.to_owned(),
+            agent: agent.to_owned(),
+            before,
+            other: None,
+        }
     }
 
     /// The new layout as a data folder's `layout.json` records it.
@@ -261,10 +275,10 @@ impl Layout {
     /// data folder must be there.
     pub fn resolved(&self) -> std::io::Result<Self> {
         match self {
-            Self::Legacy { data } => Ok(Self::legacy(std::fs::canonicalize(data)?)),
-            Self::V2 { home, data, workspace, agent, before, .. } => {
+            Self::Legacy { data, other } => Ok(Self::legacy(std::fs::canonicalize(data)?).for_agent(other.as_deref())),
+            Self::V2 { home, data, workspace, agent, before, other, .. } => {
                 let before = before.as_deref().map(absolute).transpose()?;
-                Ok(Self::v2(absolute(home)?, absolute(data)?, workspace, agent, before))
+                Ok(Self::v2(absolute(home)?, absolute(data)?, workspace, agent, before).for_agent(other.as_deref()))
             }
         }
     }
@@ -277,7 +291,7 @@ impl Layout {
     /// The folder `--data` names: the legacy data folder, or the new layout's data folder (`~/polybius`).
     pub fn data(&self) -> &Path {
         match self {
-            Self::Legacy { data } | Self::V2 { data, .. } => data,
+            Self::Legacy { data, .. } | Self::V2 { data, .. } => data,
         }
     }
 
@@ -310,7 +324,7 @@ impl Layout {
     /// `work::view`).
     pub fn root(&self) -> &Path {
         match self {
-            Self::Legacy { data } => data,
+            Self::Legacy { data, .. } => data,
             Self::V2 { root, .. } => root,
         }
     }
@@ -319,7 +333,7 @@ impl Layout {
     /// workspace's root, else the program's folder, else the data folder.
     pub fn base_of(&self, path: &Path) -> &Path {
         match self {
-            Self::Legacy { data } => data,
+            Self::Legacy { data, .. } => data,
             Self::V2 { home, data, root, .. } => {
                 if path.starts_with(root) {
                     root
@@ -338,7 +352,7 @@ impl Layout {
     pub fn establish(&self) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         match self {
-            Self::Legacy { data } => std::fs::create_dir_all(data),
+            Self::Legacy { data, .. } => std::fs::create_dir_all(data),
             Self::V2 { home, data, root, .. } => {
                 for (folder, private) in
                     [(data, false), (root, false), (home, true), (&home.join("run"), true), (&home.join("logs"), false)]
@@ -365,7 +379,7 @@ impl Layout {
     /// never was in the legacy layout).
     pub fn shown_before(&self) -> &Path {
         match self {
-            Self::Legacy { data } => data,
+            Self::Legacy { data, .. } => data,
             Self::V2 { before, root, .. } => before.as_deref().unwrap_or(root),
         }
     }
@@ -381,7 +395,7 @@ impl Layout {
     /// builds its updates).
     pub fn overlaps(&self, path: &Path) -> bool {
         match self {
-            Self::Legacy { data } => overlap(path, data),
+            Self::Legacy { data, .. } => overlap(path, data),
             Self::V2 { home, data, .. } => {
                 overlap(path, data) || (overlap(path, home) && !path.starts_with(home.join("build")))
             }
@@ -392,7 +406,7 @@ impl Layout {
     /// the new layout's data folder and program's folder.
     pub fn private_folders(&self) -> Vec<PathBuf> {
         match self {
-            Self::Legacy { data } => vec![data.clone()],
+            Self::Legacy { data, .. } => vec![data.clone()],
             Self::V2 { home, data, .. } => vec![data.clone(), home.clone()],
         }
     }
@@ -412,7 +426,7 @@ impl Layout {
     /// The workspace's database.
     pub fn database(&self) -> PathBuf {
         match self {
-            Self::Legacy { data } => data.join("polybius.db"),
+            Self::Legacy { data, .. } => data.join("polybius.db"),
             Self::V2 { root, .. } => root.join("workspace.db"),
         }
     }
@@ -466,7 +480,7 @@ impl Layout {
     /// folders (each repository in its channel's).
     pub fn repositories(&self) -> PathBuf {
         match self {
-            Self::Legacy { data } => data.join("repositories"),
+            Self::Legacy { data, .. } => data.join("repositories"),
             Self::V2 { .. } => self.channels(),
         }
     }
@@ -505,7 +519,7 @@ impl Layout {
     /// Where repositories that are no longer a channel's are set aside, for an admin of the server to find.
     pub fn removed(&self) -> PathBuf {
         match self {
-            Self::Legacy { data } => data.join("repositories").join(".removed"),
+            Self::Legacy { data, .. } => data.join("repositories").join(".removed"),
             Self::V2 { root, .. } => root.join(".removed"),
         }
     }
@@ -539,7 +553,7 @@ impl Layout {
     /// The key that signs notifications to people's devices: in the data folder, or the new layout's `keys/`.
     pub fn push_key(&self) -> PathBuf {
         match self {
-            Self::Legacy { data } => data.join("push.key"),
+            Self::Legacy { data, .. } => data.join("push.key"),
             Self::V2 { .. } => self.keys().join("push.key"),
         }
     }
@@ -548,7 +562,7 @@ impl Layout {
     /// layout, the program's `keys/`, the push key in it.
     pub fn keys(&self) -> PathBuf {
         match self {
-            Self::Legacy { data } => data.join("keys"),
+            Self::Legacy { data, .. } => data.join("keys"),
             Self::V2 { home, .. } => home.join("keys"),
         }
     }
@@ -579,7 +593,7 @@ impl Layout {
     /// The server's environment file, which its service reads (kept in the backups).
     pub fn environment(&self) -> PathBuf {
         match self {
-            Self::Legacy { data } => data.join("env"),
+            Self::Legacy { data, .. } => data.join("env"),
             Self::V2 { home, .. } => home.join(program::ENV),
         }
     }
@@ -587,7 +601,7 @@ impl Layout {
     /// The command line's socket, while the server runs.
     pub fn command_socket(&self) -> PathBuf {
         match self {
-            Self::Legacy { data } => data.join("polybius.sock"),
+            Self::Legacy { data, .. } => data.join("polybius.sock"),
             Self::V2 { home, .. } => home.join("run").join("polybius.sock"),
         }
     }
@@ -595,7 +609,7 @@ impl Layout {
     /// What an update leaves for the server that comes after it.
     pub fn update_record(&self) -> PathBuf {
         match self {
-            Self::Legacy { data } => data.join("update.json"),
+            Self::Legacy { data, .. } => data.join("update.json"),
             Self::V2 { home, .. } => home.join("update.json"),
         }
     }
@@ -603,7 +617,7 @@ impl Layout {
     /// Where an earlier version kept the update's record (read when the new one is not there yet).
     pub fn earlier_update_record(&self) -> PathBuf {
         match self {
-            Self::Legacy { data } => data.join("deploy.json"),
+            Self::Legacy { data, .. } => data.join("deploy.json"),
             Self::V2 { home, .. } => home.join("deploy.json"),
         }
     }
@@ -611,7 +625,7 @@ impl Layout {
     /// The last update's log.
     pub fn update_log(&self) -> PathBuf {
         match self {
-            Self::Legacy { data } => data.join("update.log"),
+            Self::Legacy { data, .. } => data.join("update.log"),
             Self::V2 { home, .. } => home.join("logs").join("update.log"),
         }
     }
@@ -619,7 +633,7 @@ impl Layout {
     /// Where an earlier version kept the update's log.
     pub fn earlier_update_log(&self) -> PathBuf {
         match self {
-            Self::Legacy { data } => data.join("deploy.log"),
+            Self::Legacy { data, .. } => data.join("deploy.log"),
             Self::V2 { home, .. } => home.join("logs").join("deploy.log"),
         }
     }
@@ -635,19 +649,58 @@ impl Layout {
     /// the program's folder.
     pub fn terminals(&self) -> PathBuf {
         match self {
-            Self::Legacy { data } => data.join("terminals"),
+            Self::Legacy { data, .. } => data.join("terminals"),
             Self::V2 { home, .. } => home.join("terminals"),
         }
     }
 
     // The agent.
 
+    /// The same layout, for the agent whose own folder is `other` (made in the settings, see `agents::create`), or for
+    /// the workspace's first agent (none): the paths of the workspace are the same, those of the agent its own.
+    pub fn for_agent(&self, other: Option<&str>) -> Layout {
+        let mut layout = self.clone();
+        match &mut layout {
+            Self::Legacy { other: own, .. } | Self::V2 { other: own, .. } => *own = other.map(str::to_owned),
+        }
+        layout
+    }
+
+    /// The folder name of the agent this layout is for, if it is not the workspace's first agent.
+    pub fn other_agent(&self) -> Option<&str> {
+        match self {
+            Self::Legacy { other, .. } | Self::V2 { other, .. } => other.as_deref(),
+        }
+    }
+
+    /// Whether the agent's folders are laid out as the new layout lays them out (all in its folder, its copies in the
+    /// channels' folders): in the new layout, and for every agent but the first in the legacy one.
+    fn own_folders(&self) -> bool {
+        matches!(self, Self::V2 { .. } | Self::Legacy { other: Some(_), .. })
+    }
+
+    /// The agent's folder name, as its copies are named in the channels' folders (only where `own_folders`).
+    fn agent_name(&self) -> &str {
+        match self {
+            Self::V2 { agent, other, .. } => other.as_deref().unwrap_or(agent),
+            Self::Legacy { other, .. } => other.as_deref().unwrap_or(DEFAULT_AGENT),
+        }
+    }
+
+    /// The folder that holds the agents' own folders (each agent's but the first's in the legacy layout): `agents/`.
+    pub fn agents(&self) -> PathBuf {
+        match self {
+            Self::Legacy { data, .. } => data.join("agents"),
+            Self::V2 { root, .. } => root.join("agents"),
+        }
+    }
+
     /// The agent's folder: its home, its proposals, its own files, its places' sessions and inboxes in the new layout
-    /// (each shown where its view says, see `work::view`); its shared copies too in the legacy layout.
+    /// (each shown where its view says, see `work::view`); its shared copies too for the legacy layout's first agent.
     pub fn agent(&self) -> PathBuf {
         match self {
-            Self::Legacy { data } => data.join("agent"),
-            Self::V2 { root, agent, .. } => root.join("agents").join(agent),
+            Self::Legacy { data, other: None } => data.join("agent"),
+            _ => self.agents().join(self.agent_name()),
         }
     }
 
@@ -657,29 +710,29 @@ impl Layout {
     }
 
     /// Where Claude Code keeps the agent's sign-in, settings and memory: in its home, unless
-    /// `POLYBIUS_AGENT_CLAUDE_CONFIG` says otherwise.
+    /// `POLYBIUS_AGENT_CLAUDE_CONFIG` says otherwise for the workspace's first agent.
     pub fn claude_config(&self) -> PathBuf {
         match std::env::var("POLYBIUS_AGENT_CLAUDE_CONFIG") {
-            Ok(dir) if !dir.trim().is_empty() => PathBuf::from(dir.trim()),
+            Ok(dir) if !dir.trim().is_empty() && self.other_agent().is_none() => PathBuf::from(dir.trim()),
             _ => self.agent_home().join(".claude"),
         }
     }
 
-    /// The agent's own files, kept between pieces of work (its home's `tmp` in its container): beside its home in the
-    /// legacy layout, in it in the new one.
+    /// The agent's own files, kept between pieces of work (its home's `tmp` in its container): beside its home for the
+    /// legacy layout's first agent, in it otherwise.
     pub fn agent_tmp(&self) -> PathBuf {
         match self {
-            Self::Legacy { data } => data.join("agent").join("tmp"),
-            Self::V2 { .. } => self.agent_home().join("tmp"),
+            Self::Legacy { data, other: None } => data.join("agent").join("tmp"),
+            _ => self.agent_home().join("tmp"),
         }
     }
 
-    /// Where the agent writes what it proposes (the workspace's instructions): beside its home in the legacy layout, in
-    /// it in the new one.
+    /// Where the agent writes what it proposes (the workspace's instructions): beside its home for the legacy layout's
+    /// first agent, in it otherwise.
     pub fn proposals(&self) -> PathBuf {
         match self {
-            Self::Legacy { data } => data.join("agent").join("proposals"),
-            Self::V2 { .. } => self.agent_home().join("proposals"),
+            Self::Legacy { data, other: None } => data.join("agent").join("proposals"),
+            _ => self.agent_home().join("proposals"),
         }
     }
 
@@ -688,33 +741,32 @@ impl Layout {
         self.proposals().join(crate::work::INSTRUCTIONS)
     }
 
-    /// The shared inbox earlier versions gave the agent in its folder, emptied at the start (see `inbox::empty`); none
-    /// in the new layout, where each place has its own.
+    /// The shared inbox earlier versions gave the agent in its folder, emptied at the start (see `inbox::empty`): only
+    /// the legacy layout's first agent had one; each place has its own now.
     pub fn agent_inbox(&self) -> Option<PathBuf> {
         match self {
-            Self::Legacy { data } => Some(data.join("agent").join("inbox")),
-            Self::V2 { .. } => None,
+            Self::Legacy { data, other: None } => Some(data.join("agent").join("inbox")),
+            _ => None,
         }
     }
 
     /// Where the commits of a copy leave its container, as the bundle numbered `n`.
     pub fn outgoing(&self, n: u64) -> PathBuf {
         match self {
-            Self::Legacy { data } => data.join("agent").join(format!("outgoing-{n}.bundle")),
-            Self::V2 { .. } => self.agent().join("outgoing").join(format!("{n}.bundle")),
+            Self::Legacy { data, other: None } => data.join("agent").join(format!("outgoing-{n}.bundle")),
+            _ => self.agent().join("outgoing").join(format!("{n}.bundle")),
         }
     }
 
     /// The agent's folders made real before it works (see `work::ready_folders`): its home, its proposals, its own
-    /// files, where its bundles go; the shared copies' folder in the legacy layout, its places' sessions and inboxes in
-    /// the new one.
+    /// files, where its bundles go; the shared copies' folder for the legacy layout's first agent, its places' sessions
+    /// and inboxes otherwise.
     pub fn agent_folders(&self) -> Vec<PathBuf> {
         let mut folders = vec![self.agent_home(), self.proposals(), self.agent_tmp()];
-        match self {
-            Self::Legacy { .. } => folders.push(self.copies()),
-            Self::V2 { .. } => {
-                folders.extend([self.agent().join("outgoing"), self.sessions(), self.session_inboxes()]);
-            }
+        if self.own_folders() {
+            folders.extend([self.agent().join("outgoing"), self.sessions(), self.session_inboxes()]);
+        } else {
+            folders.push(self.copies());
         }
         folders
     }
@@ -722,52 +774,49 @@ impl Layout {
     // The agent's copies of the channels' repositories.
 
     /// Where the agent's copy of `channel` (named `name`, see `work::view::name`) is: its shared one (`session` none),
-    /// or a resident session's own, for that session's place. In the legacy layout, `agent/work/<name>` and
-    /// `agent-sessions-work/<channel>-<thread>/<name>`; in the new one, in the channel's folder,
+    /// or a resident session's own, for that session's place. For the legacy layout's first agent,
+    /// `agent/work/<name>` and `agent-sessions-work/<channel>-<thread>/<name>`; otherwise, in the channel's folder,
     /// `copies/<agent>` and `copies/<agent>@<channel>-<thread>`.
     pub fn copy_of(&self, channel: &Channel, name: &str, session: Option<Place>) -> PathBuf {
-        match (self, session) {
-            (Self::Legacy { .. }, None) => self.copy(name),
-            (Self::Legacy { .. }, Some(place)) => self.session_copies_of(place).join(name),
-            (Self::V2 { agent, .. }, None) => self.channel_copies(channel).join(agent),
-            (Self::V2 { agent, .. }, Some(place)) => {
-                self.channel_copies(channel).join(format!("{agent}@{}", place_name(place)))
-            }
+        match (self.own_folders(), session) {
+            (false, None) => self.copy(name),
+            (false, Some(place)) => self.session_copies_of(place).join(name),
+            (true, None) => self.channel_copies(channel).join(self.agent_name()),
+            (true, Some(place)) => self.channel_copies(channel).join(format!("{}@{}", self.agent_name(), place_name(place))),
         }
     }
 
     /// Where such a copy is set aside as it was, at `at`, when what it held could not be kept on a branch.
     pub fn copy_aside(&self, channel: &Channel, name: &str, session: Option<Place>, at: i64) -> PathBuf {
-        match (self, session) {
-            (Self::Legacy { .. }, None) => self.kept_copy(name, at),
-            (Self::Legacy { .. }, Some(place)) => {
-                self.session_copies_aside().join(format!("{}-{name}-kept-{at}", place_name(place)))
-            }
-            (Self::V2 { agent, .. }, None) => self.channel_copies(channel).join(format!("{agent}@kept-{at}")),
-            (Self::V2 { agent, .. }, Some(place)) => {
-                self.channel_copies(channel).join(format!("{agent}@{}-kept-{at}", place_name(place)))
-            }
+        let agent = self.agent_name();
+        match (self.own_folders(), session) {
+            (false, None) => self.kept_copy(name, at),
+            (false, Some(place)) => self.session_copies_aside().join(format!("{}-{name}-kept-{at}", place_name(place))),
+            (true, None) => self.channel_copies(channel).join(format!("{agent}@kept-{at}")),
+            (true, Some(place)) => self.channel_copies(channel).join(format!("{agent}@{}-kept-{at}", place_name(place))),
         }
     }
 
     /// The build cache the resident sessions share for their copies of `channel` (named `name`): `agent-targets/<name>`
-    /// in the legacy layout, `copies/<agent>@cache` in the channel's folder in the new one.
+    /// for the legacy layout's first agent, `copies/<agent>@cache` in the channel's folder otherwise.
     pub fn cache_of(&self, channel: &Channel, name: &str) -> PathBuf {
-        match self {
-            Self::Legacy { .. } => self.target(name),
-            Self::V2 { agent, .. } => self.channel_copies(channel).join(format!("{agent}@cache")),
+        if self.own_folders() {
+            self.channel_copies(channel).join(format!("{}@cache", self.agent_name()))
+        } else {
+            self.target(name)
         }
     }
 
-    /// The folder of the agent's copies of a channel, in the new layout's channel folder (by its number, should it
-    /// have none of its own).
+    /// The folder of the agents' copies of a channel, in its channel folder (by its number, should it have none of its
+    /// own).
     fn channel_copies(&self, channel: &Channel) -> PathBuf {
         let own = self.channel(channel).unwrap_or_else(|| self.channels().join(channel.id.to_string()));
         own.join("copies")
     }
 
-    /// Every copy of `channel` (named `name`) on disk, with its build caches and those set aside, for its deletion
-    /// (see `work::forget_copies`): in the new layout, its `copies/` folder whole.
+    /// Every copy of `channel` (named `name`) on disk, every agent's, with its build caches and those set aside, for its
+    /// deletion (see `work::forget_copies`): its channel folder's `copies/` whole (where every agent's are but the
+    /// legacy layout's first agent's), and the legacy layout's first agent's own.
     pub fn copies_of_channel(&self, channel: &Channel, name: &str) -> Vec<PathBuf> {
         let entries = |folder: &Path| -> Vec<(String, PathBuf)> {
             std::fs::read_dir(folder)
@@ -796,38 +845,39 @@ impl Layout {
                         found.push(path.join(name));
                     }
                 }
+                // (The other agents' copies, in the channel's folder.)
+                found.push(self.channel_copies(channel));
                 found
             }
         }
     }
 
     /// A resident session's own copies on disk, for its place, each to be removed whole once the session closes: the
-    /// legacy layout's folder of them (`agent-sessions-work/<channel>-<thread>`); in the new one, each channel's
-    /// `copies/<agent>@<channel>-<thread>` that is there (a real folder).
+    /// legacy layout's first agent's folder of them (`agent-sessions-work/<channel>-<thread>`); otherwise, each
+    /// channel's `copies/<agent>@<channel>-<thread>` that is there (a real folder).
     pub fn session_own_copies(&self, place: Place) -> Vec<PathBuf> {
         let real = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
-        match self {
-            Self::Legacy { .. } => Some(self.session_copies_of(place)).filter(|p| real(p)).into_iter().collect(),
-            Self::V2 { agent, .. } => {
-                let own = format!("{agent}@{}", place_name(place));
-                let mut found: Vec<PathBuf> = std::fs::read_dir(self.channels())
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-                    .map(|e| e.path().join("copies").join(&own))
-                    .filter(|path| real(path))
-                    .collect();
-                found.sort();
-                found
-            }
+        if !self.own_folders() {
+            return Some(self.session_copies_of(place)).filter(|p| real(p)).into_iter().collect();
         }
+        let own = format!("{}@{}", self.agent_name(), place_name(place));
+        let mut found: Vec<PathBuf> = std::fs::read_dir(self.channels())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.path().join("copies").join(&own))
+            .filter(|path| real(path))
+            .collect();
+        found.sort();
+        found
     }
 
-    /// The build folders the agent's copies may have, by name (their copy's, or their channel's folder's in the new
-    /// layout), for their clean (see `builds`): the resident sessions' build caches, then each shared copy's own
-    /// `target`. Folders only, not followed through a link; whether each is a real folder and a Cargo target is checked
-    /// there.
+    /// The build folders the agents' copies may have, by name (their copy's, or their channel's folder's), for their
+    /// clean (see `builds`): every agent's, whatever agent this layout is for. The resident sessions' build caches, then
+    /// each shared copy's own `target`: the legacy layout's first agent's in its own places, and in each channel's
+    /// folder, every other agent's (`copies/<agent>@cache`, `copies/<agent>/target`). Folders only, not followed through
+    /// a link; whether each is a real folder and a Cargo target is checked there.
     pub fn copy_build_folders(&self) -> Vec<(String, PathBuf)> {
         // (The real folders in a real folder, by name: no link followed, nothing hidden.)
         let folders_in = |folder: &Path| -> Vec<(String, PathBuf)> {
@@ -845,32 +895,32 @@ impl Layout {
             found.sort();
             found
         };
-        match self {
-            Self::Legacy { .. } => {
-                let mut found = folders_in(&self.targets());
-                found.extend(folders_in(&self.copies()).into_iter().map(|(name, copy)| (name, copy.join("target"))));
-                found
-            }
-            Self::V2 { agent, .. } => {
-                let channels = folders_in(&self.channels());
-                let cache = format!("{agent}@cache");
-                let mut found: Vec<(String, PathBuf)> = channels
-                    .iter()
-                    .map(|(name, folder)| (name.clone(), folder.join("copies").join(&cache)))
-                    .filter(|(_, path)| path.is_dir())
-                    .collect();
-                found.extend(
-                    channels.iter().map(|(name, folder)| (name.clone(), folder.join("copies").join(agent).join("target"))),
-                );
-                found
-            }
+        let mut found = Vec::new();
+        if let Self::Legacy { .. } = self {
+            found.extend(folders_in(&self.targets()));
+            found.extend(folders_in(&self.copies()).into_iter().map(|(name, copy)| (name, copy.join("target"))));
         }
+        // In each channel's folder, the agents' copies: their caches, then the shared copies' own builds.
+        let channels = folders_in(&self.channels());
+        let copies: Vec<(String, Vec<(String, PathBuf)>)> =
+            channels.iter().map(|(name, folder)| (name.clone(), folders_in(&folder.join("copies")))).collect();
+        for (channel, in_it) in &copies {
+            found.extend(
+                in_it.iter().filter(|(copy, _)| copy.ends_with("@cache")).map(|(_, path)| (channel.clone(), path.clone())),
+            );
+        }
+        for (channel, in_it) in &copies {
+            found.extend(
+                in_it.iter().filter(|(copy, _)| !copy.contains('@')).map(|(_, path)| (channel.clone(), path.join("target"))),
+            );
+        }
+        found
     }
 
     /// The folders a server chore in the agent's folders needs bound, each at its own path, written to (see
-    /// `work::view::chores`), for a chore in `dir`: the agent's folder; in the legacy layout, when `dir` is in one
-    /// resident session's own copies, those (never the others'); in the new one, when `dir` is in a channel's copies,
-    /// that channel's copies (the agent's alone: a channel's repository and data folder are never there).
+    /// `work::view::chores`), for a chore in `dir`: the agent's folder; for the legacy layout's first agent, when `dir`
+    /// is in one resident session's own copies, those (never the others'); otherwise, when `dir` is in a channel's
+    /// copies, that channel's copies (the agents' alone: a channel's repository and data folder are never there).
     pub fn chore_folders(&self, dir: &Path) -> Vec<PathBuf> {
         let mut folders = vec![self.agent()];
         let first_inside = |base: &Path| -> Option<PathBuf> {
@@ -879,15 +929,12 @@ impl Layout {
                 _ => None,
             }
         };
-        match self {
-            Self::Legacy { .. } => folders.extend(first_inside(&self.session_copies())),
-            Self::V2 { .. } => {
-                if let Some(channel) = first_inside(&self.channels())
-                    && dir.starts_with(channel.join("copies"))
-                {
-                    folders.push(channel.join("copies"));
-                }
-            }
+        if !self.own_folders() {
+            folders.extend(first_inside(&self.session_copies()));
+        } else if let Some(channel) = first_inside(&self.channels())
+            && dir.starts_with(channel.join("copies"))
+        {
+            folders.push(channel.join("copies"));
         }
         folders
     }
@@ -938,8 +985,8 @@ impl Layout {
     /// The places' own Claude Code sessions, outside the agent's home.
     pub fn sessions(&self) -> PathBuf {
         match self {
-            Self::Legacy { data } => data.join("agent-sessions"),
-            Self::V2 { .. } => self.agent().join("sessions"),
+            Self::Legacy { data, other: None } => data.join("agent-sessions"),
+            _ => self.agent().join("sessions"),
         }
     }
 
@@ -951,8 +998,8 @@ impl Layout {
     /// The places' own inboxes, outside the agent's home.
     pub fn session_inboxes(&self) -> PathBuf {
         match self {
-            Self::Legacy { data } => data.join("agent-inbox"),
-            Self::V2 { .. } => self.agent().join("inbox"),
+            Self::Legacy { data, other: None } => data.join("agent-inbox"),
+            _ => self.agent().join("inbox"),
         }
     }
 
@@ -964,15 +1011,15 @@ impl Layout {
     /// The server's settings for Claude Code, outside the agent's reach (read only in its containers).
     pub fn claude_settings(&self) -> PathBuf {
         match self {
-            Self::Legacy { data } => data.join(".agent-settings.json"),
-            Self::V2 { .. } => self.agent().join("claude-settings.json"),
+            Self::Legacy { data, other: None } => data.join(".agent-settings.json"),
+            _ => self.agent().join("claude-settings.json"),
         }
     }
 
     /// The build slot's programs, outside the agent's folder (read only in the containers).
     pub fn build_slot(&self) -> PathBuf {
         match self {
-            Self::Legacy { data } => data.join("agent-tools"),
+            Self::Legacy { data, .. } => data.join("agent-tools"),
             Self::V2 { home, .. } => home.join("build-slot"),
         }
     }
@@ -980,7 +1027,7 @@ impl Layout {
     /// The build slot's lock, outside the agent's folder (read only in the containers: a lock needs no more).
     pub fn build_lock(&self) -> PathBuf {
         match self {
-            Self::Legacy { data } => data.join("agent-locks").join("build.lock"),
+            Self::Legacy { data, .. } => data.join("agent-locks").join("build.lock"),
             Self::V2 { home, .. } => home.join("run").join("build.lock"),
         }
     }
@@ -988,7 +1035,7 @@ impl Layout {
     /// The server's private folder of the sockets each piece of work asks it through (approvals, workspace tools).
     pub fn request_sockets(&self) -> PathBuf {
         match self {
-            Self::Legacy { data } => data.join(".agent-requests"),
+            Self::Legacy { data, .. } => data.join(".agent-requests"),
             Self::V2 { home, .. } => home.join("run").join("agent"),
         }
     }
@@ -1290,6 +1337,102 @@ pub(crate) mod tests {
         assert_eq!(layout.data(), data.as_path());
         let recorded = layout.record().unwrap();
         assert_eq!(Layout::from_record(&data, &recorded), layout);
+    }
+
+    #[test]
+    fn another_agent_has_its_own_folders_in_both_layouts() {
+        let data = PathBuf::from("/srv/workspace");
+        let at = |name: &str| data.join(name);
+        let design = channel(7, "design", ChannelKind::Channel);
+        let first = Layout::legacy(&data);
+        let aria = first.for_agent(Some("aria"));
+        assert_eq!(aria.other_agent(), Some("aria"));
+        assert_eq!(aria.for_agent(None), first);
+        for (path, expected) in [
+            (aria.agent(), at("agents/aria")),
+            (aria.agent_home(), at("agents/aria/home")),
+            (aria.claude_config(), at("agents/aria/home/.claude")),
+            (aria.agent_tmp(), at("agents/aria/home/tmp")),
+            (aria.proposals(), at("agents/aria/home/proposals")),
+            (aria.outgoing(3), at("agents/aria/outgoing/3.bundle")),
+            (aria.copy_of(&design, "notes", None), at("channels/design/copies/aria")),
+            (aria.copy_of(&design, "notes", Some((4, Some(9)))), at("channels/design/copies/aria@4-9")),
+            (aria.copy_aside(&design, "notes", None, 19), at("channels/design/copies/aria@kept-19")),
+            (aria.cache_of(&design, "notes"), at("channels/design/copies/aria@cache")),
+            (aria.sessions(), at("agents/aria/sessions")),
+            (aria.session((1, None)), at("agents/aria/sessions/1-0")),
+            (aria.session_inbox((4, Some(9))), at("agents/aria/inbox/4-9")),
+            (aria.claude_settings(), at("agents/aria/claude-settings.json")),
+            // (What is the workspace's is the same for every agent: the build slot is shared.)
+            (aria.database(), first.database()),
+            (aria.repository(7, "design"), first.repository(7, "design")),
+            (aria.build_slot(), first.build_slot()),
+            (aria.build_lock(), first.build_lock()),
+            (aria.request_sockets(), first.request_sockets()),
+            (aria.instructions(), first.instructions()),
+        ] {
+            assert_eq!(path, expected);
+        }
+        assert_eq!(aria.agent_inbox(), None);
+        assert_eq!(
+            aria.agent_folders(),
+            vec![
+                at("agents/aria/home"),
+                at("agents/aria/home/proposals"),
+                at("agents/aria/home/tmp"),
+                at("agents/aria/outgoing"),
+                at("agents/aria/sessions"),
+                at("agents/aria/inbox")
+            ]
+        );
+        assert_eq!(
+            aria.chore_folders(&at("channels/design/copies/aria")),
+            vec![at("agents/aria"), at("channels/design/copies")]
+        );
+        // The first agent's folders are where they always were, and a channel's deletion finds the others' copies too.
+        assert_eq!(first.agent(), at("agent"));
+        assert_eq!(first.copy_of(&design, "notes", None), at("agent/work/notes"));
+        assert!(first.copies_of_channel(&design, "notes").contains(&at("channels/design/copies")));
+        // In the new layout, beside the first agent's folder.
+        let (home, root) = (PathBuf::from("/home/ada/.polybius"), PathBuf::from("/home/ada/polybius"));
+        let v2 = Layout::v2(&home, &root, "atlas", "claude", None);
+        let w = |name: &str| root.join("workspaces/atlas").join(name);
+        let bo = v2.for_agent(Some("bo"));
+        assert_eq!(bo.agent(), w("agents/bo"));
+        assert_eq!(bo.copy_of(&design, "notes", Some((4, None))), w("channels/design/copies/bo@4-0"));
+        assert_eq!(bo.claude_settings(), w("agents/bo/claude-settings.json"));
+        assert_eq!(v2.agent(), w("agents/claude"));
+        assert_eq!(bo.record(), v2.record(), "the record names the first agent");
+    }
+
+    #[test]
+    fn every_agents_build_folders_are_found() {
+        let data = std::env::temp_dir().join(format!("polybius-layout-builds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let layout = Layout::legacy(&data);
+        let design = channel(7, "design", ChannelKind::Channel);
+        let aria = layout.for_agent(Some("aria"));
+        for folder in [
+            layout.target("notes"),
+            layout.copy("notes"),
+            aria.cache_of(&design, "notes"),
+            aria.copy_of(&design, "notes", None),
+            aria.copy_of(&design, "notes", Some((4, None))),
+        ] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let found: Vec<PathBuf> = aria.copy_build_folders().into_iter().map(|(_, path)| path).collect();
+        assert_eq!(
+            found,
+            vec![
+                layout.target("notes"),
+                layout.copy("notes").join("target"),
+                aria.cache_of(&design, "notes"),
+                aria.copy_of(&design, "notes", None).join("target"),
+            ]
+        );
+        assert_eq!(layout.copy_build_folders().len(), 4, "the same, whichever agent asks");
+        std::fs::remove_dir_all(&data).unwrap();
     }
 
     #[test]

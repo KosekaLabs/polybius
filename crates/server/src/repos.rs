@@ -1882,6 +1882,7 @@ mod tests {
             github_login: github.map(|(login, _)| login.to_owned()),
             github_id: github.map(|(_, id)| id),
             bio: String::new(),
+            removed: false,
         }
     }
 

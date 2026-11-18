@@ -85,7 +85,14 @@ Commands:
                                Polybius's memory; or PATH): one job of the agent, the file read only, sorting it
                                into proposals for the heads to accept in the settings (--dry-run: only says what it
                                would do).
-  agent                        Says how the agent is set up, and whether it can work in repositories.
+  agent                        Says how the agent is set up, and whether it can work in repositories. Every agent
+                               command is for the workspace's first agent (the configured one), or the agent
+                               --agent HANDLE names.
+  agent list                   Lists the workspace's agents.
+  agent create HANDLE NAME     Makes another agent in the workspace, with its own folders, memory, sessions and
+                               rights (sign it in to its own Claude account in the settings, Agents).
+  agent remove HANDLE --yes [--erase-memory]
+                               Removes an agent made so (its messages stay; its memory is kept unless erased).
   agent model ID|default       Sets the agent's model (claude-opus-5-5, claude-fable-5-2, claude-sonnet-5-5…).
   agent effort LEVEL|default   Sets how hard it thinks: low, medium, high, xhigh (extra) or max.
   agent permissions MODE|default
@@ -95,8 +102,9 @@ Commands:
                                about is asked in the conversation.
   agent approvals WHO|default  Sets who approves what it asks in the conversation: members (the conversation's
                                members, or a head: the default) or heads (the heads only).
-  agent sign-in                Signs the agent in to Claude on its own (once, in a terminal), so it can work in the
-                               workspace's repositories, contained on the server.
+  agent sign-in                Signs the agent in to its own Claude account (once, in a terminal), so it can work
+                               in the workspace's repositories, contained on the server (--agent HANDLE: that agent;
+                               the settings do it too, Agents).
   update                       Checks Polybius's source for an update, and says what runs, what is out, and how the
                                last update went.
   update apply                 Builds the update on the server, then installs it and restarts into it (the server
@@ -168,7 +176,7 @@ pub async fn run(args: Vec<String>) -> Result<()> {
             Ok(())
         }
         Some("restore") => restore(&layout, &words[1..]).await,
-        Some("agent") if words.get(1).is_some_and(|w| w == "sign-in") => agent_sign_in(&layout).await,
+        Some("agent") if words.get(1).is_some_and(|w| w == "sign-in") => agent_sign_in(&layout, &words[2..]).await,
         Some(_) => {
             // (Which workspace, said apart from the command's own words while they are read here, then passed on.)
             let mut named = None;
@@ -488,6 +496,9 @@ async fn execute(state: &AppState, words: &[String], serving: bool) -> std::resu
 
 /// `execute`, in the workspace `state`.
 async fn execute_in(state: &AppState, words: &[String], serving: bool) -> std::result::Result<String, String> {
+    if words.first().is_some_and(|w| w == "agent") {
+        return agent_command(state, &words[1..]).await;
+    }
     let rest: Vec<&str> = words.iter().skip(1).map(String::as_str).collect();
     match (words.first().map(String::as_str).unwrap_or_default(), rest.as_slice()) {
         ("invite", []) => {
@@ -677,69 +688,6 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool) -> std::r
             } else {
                 format!("{} (@{}) may no longer watch the server.", party.display_name, party.username)
             })
-        }
-        ("agent", []) => {
-            let Some(setup) = crate::agents::setup(state).await.map_err(said)? else {
-                return Ok("No agent: POLYBIUS_AGENT is not set (see the README).".into());
-            };
-            let folder = state.layout.agent();
-            let label = |id: &Option<String>, list: &[polybius_protocol::Choice]| match id {
-                Some(id) => list.iter().find(|c| c.id == *id).map_or_else(|| id.clone(), |c| c.label.clone()),
-                None => "the default".to_owned(),
-            };
-            let mode = setup
-                .permission_modes
-                .iter()
-                .find(|c| c.id == setup.permissions)
-                .map_or_else(|| setup.permissions.clone(), |c| c.label.clone());
-            let can = match &setup.problem {
-                None => format!("It works in the workspace when asked, contained on the server, in {mode} mode."),
-                Some(reason) => format!("It only talks: {reason}. Working, it will be in {mode} mode."),
-            };
-            // (Outside bypass, what it would ask about is asked in the conversation.)
-            let can = if setup.permissions == "bypass" || setup.approval_choices.is_empty() {
-                can
-            } else {
-                let who = crate::approvals::deciders_in_words(&setup.approvals);
-                format!("{can} What it asks is approved in the conversation by {who}.")
-            };
-            Ok(format!(
-                "{} (@{}), through {}: {}, effort {}. Its folder: {}\n{can}",
-                setup.name,
-                setup.username,
-                setup.backend,
-                label(&setup.model, &setup.models),
-                label(&setup.effort, &setup.efforts).to_lowercase(),
-                folder.display()
-            ))
-        }
-        ("agent", ["model", model]) => {
-            let model = if *model == "default" { "" } else { model };
-            crate::agents::choose(state, Some(model), None, None).await.map_err(said)?;
-            Ok(if model.is_empty() { "The agent uses its default model.".into() } else { format!("The agent uses {model}.") })
-        }
-        ("agent", ["effort", effort]) => {
-            let effort = if *effort == "default" { "" } else { effort };
-            crate::agents::choose(state, None, Some(effort), None).await.map_err(said)?;
-            Ok(if effort.is_empty() {
-                "The agent thinks as hard as its model does by default.".into()
-            } else {
-                format!("The agent's effort is {effort}.")
-            })
-        }
-        ("agent", ["permissions", mode]) => {
-            let mode = if *mode == "default" { "" } else { mode };
-            crate::agents::choose(state, None, None, Some(mode)).await.map_err(said)?;
-            let chosen = crate::agents::permissions_in(&state.db).await;
-            let label = crate::agents::PERMISSIONS.iter().find(|(id, _)| *id == chosen).map_or(chosen, |(_, l)| l);
-            Ok(format!("The agent works in {label} mode{}.", if mode.is_empty() { ", the default" } else { "" }))
-        }
-        ("agent", ["approvals", who]) => {
-            let who = if *who == "default" { "" } else { who };
-            crate::approvals::choose(state, who).await.map_err(said)?;
-            let chosen = crate::approvals::approvals_in(&state.db).await;
-            let default = if who.is_empty() { " (the default)" } else { "" };
-            Ok(format!("What the agent asks is approved by {}{default}.", crate::approvals::deciders_in_words(chosen)))
         }
         ("import", [channel, path]) => {
             // (Checked before a channel is made for it.)
@@ -959,21 +907,200 @@ async fn channel_for(state: &AppState, who: Option<&User>, named: &str) -> std::
     }
 }
 
-/// Signs the agent in to Claude on its own (`polybius agent sign-in`): Claude Code's own sign-in, in this terminal,
-/// kept in the agent's folder. Polybius never sees what is typed or kept.
-async fn agent_sign_in(layout: &Layout) -> Result<()> {
-    let Some(agent) = crate::agents::configured() else { bail!("No agent: POLYBIUS_AGENT is not set (see the README).") };
-    let crate::agents::Backend::ClaudeCode { bin, .. } = &agent.backend else {
+/// The `agent` commands, in the workspace `state`: for the agent `--agent HANDLE` names, else the workspace's first;
+/// `agent list`, `agent create HANDLE NAME…` and `agent remove HANDLE [--erase-memory] --yes` (see `agents::create`
+/// and `agents::remove`).
+async fn agent_command(state: &AppState, words: &[String]) -> std::result::Result<String, String> {
+    let mut named = None;
+    let mut kept: Vec<&str> = Vec::new();
+    let mut given = words.iter();
+    while let Some(word) = given.next() {
+        if word == "--agent" {
+            named = Some(given.next().ok_or("--agent needs an agent's handle (see `polybius agent list`).")?.clone());
+        } else if let Some(handle) = word.strip_prefix("--agent=") {
+            named = Some(handle.to_owned());
+        } else {
+            kept.push(word.as_str());
+        }
+    }
+    let head = || async { first_head(state).await };
+    match kept.as_slice() {
+        ["list"] => {
+            let agents = crate::agents::all(state).await;
+            if agents.is_empty() {
+                return Ok("No agent is in the workspace.".into());
+            }
+            let mut lines = Vec::new();
+            for agent in agents {
+                let first = if crate::agents::is_first(&state.db, agent.id).await { "  (the configured one)" } else { "" };
+                lines.push(format!("@{}  {}{first}", agent.username, agent.display_name));
+            }
+            Ok(lines.join("\n"))
+        }
+        // (For `agent sign-in --agent HANDLE`, run in a terminal: the agent's handle, its own folder's name (none for
+        // the first agent's) and its name, apart by tabs.)
+        ["folder"] => {
+            let agent = match &named {
+                Some(handle) => agent_named(state, handle).await?,
+                None => crate::agents::first(state).await.ok_or("No agent: POLYBIUS_AGENT is not set (see the README).")?,
+            };
+            let folder = crate::agents::folder_of(&state.db, agent.id).await.unwrap_or_default();
+            Ok(format!("{}\t{folder}\t{}", agent.username, agent.display_name))
+        }
+        ["create", handle, name @ ..] if !name.is_empty() => {
+            let who = head().await?;
+            let form = polybius_protocol::NewAgent { name: name.join(" "), username: (*handle).to_owned(), harness: None };
+            let agent = crate::agents::create(state, &who, &form).await.map_err(said)?;
+            Ok(format!(
+                "Made {} (@{}): sign it in to its own Claude account in the settings (Agents), and it answers when mentioned and in its direct conversations.",
+                agent.display_name, agent.username
+            ))
+        }
+        ["create", ..] => Err("Say its handle and its name: `polybius agent create HANDLE NAME`.".into()),
+        ["remove", handle, flags @ ..] => {
+            if !flags.contains(&"--yes") {
+                return Err("Removing an agent is for good: add --yes (and --erase-memory to erase its memory too).".into());
+            }
+            let who = head().await?;
+            let agent = agent_named(state, handle).await?;
+            let erase = flags.contains(&"--erase-memory");
+            crate::agents::remove(state, &who, &agent, erase).await.map_err(said)?;
+            let memory = if erase { "its memory erased" } else { "its memory kept" };
+            Ok(format!("Removed {} (@{}), {memory}.", agent.display_name, agent.username))
+        }
+        rest => {
+            let agent = match &named {
+                Some(handle) => agent_named(state, handle).await?,
+                None => crate::agents::first(state).await.ok_or("No agent: POLYBIUS_AGENT is not set (see the README).")?,
+            };
+            match rest {
+                [] => {
+                    let Some(setup) = crate::agents::setup(state, &agent).await.map_err(said)? else {
+                        return Ok("No agent: POLYBIUS_AGENT is not set (see the README).".into());
+                    };
+                    let folder = crate::agents::state_for(state, agent.id).await.layout.agent();
+                    let label = |id: &Option<String>, list: &[polybius_protocol::Choice]| match id {
+                        Some(id) => list.iter().find(|c| c.id == *id).map_or_else(|| id.clone(), |c| c.label.clone()),
+                        None => "the default".to_owned(),
+                    };
+                    let mode = setup
+                        .permission_modes
+                        .iter()
+                        .find(|c| c.id == setup.permissions)
+                        .map_or_else(|| setup.permissions.clone(), |c| c.label.clone());
+                    let can = match &setup.problem {
+                        None => format!("It works in the workspace when asked, contained on the server, in {mode} mode."),
+                        Some(reason) => format!("It only talks: {reason}. Working, it will be in {mode} mode."),
+                    };
+                    // (Outside bypass, what it would ask about is asked in the conversation.)
+                    let can = if setup.permissions == "bypass" || setup.approval_choices.is_empty() {
+                        can
+                    } else {
+                        let who = crate::approvals::deciders_in_words(&setup.approvals);
+                        format!("{can} What it asks is approved in the conversation by {who}.")
+                    };
+                    Ok(format!(
+                        "{} (@{}), through {}: {}, effort {}. Its folder: {}\n{can}",
+                        setup.name,
+                        setup.username,
+                        setup.backend,
+                        label(&setup.model, &setup.models),
+                        label(&setup.effort, &setup.efforts).to_lowercase(),
+                        folder.display()
+                    ))
+                }
+                ["model", model] => {
+                    let model = if *model == "default" { "" } else { model };
+                    crate::agents::choose(state, &agent, Some(model), None, None).await.map_err(said)?;
+                    Ok(if model.is_empty() {
+                        format!("{} uses its default model.", agent.display_name)
+                    } else {
+                        format!("{} uses {model}.", agent.display_name)
+                    })
+                }
+                ["effort", effort] => {
+                    let effort = if *effort == "default" { "" } else { effort };
+                    crate::agents::choose(state, &agent, None, Some(effort), None).await.map_err(said)?;
+                    Ok(if effort.is_empty() {
+                        "The agent thinks as hard as its model does by default.".into()
+                    } else {
+                        format!("The agent's effort is {effort}.")
+                    })
+                }
+                ["permissions", mode] => {
+                    let mode = if *mode == "default" { "" } else { mode };
+                    crate::agents::choose(state, &agent, None, None, Some(mode)).await.map_err(said)?;
+                    let chosen = crate::agents::permissions_of(&state.db, agent.id).await;
+                    let label = crate::agents::PERMISSIONS.iter().find(|(id, _)| *id == chosen).map_or(chosen, |(_, l)| l);
+                    Ok(format!("The agent works in {label} mode{}.", if mode.is_empty() { ", the default" } else { "" }))
+                }
+                ["approvals", who] => {
+                    let who = if *who == "default" { "" } else { who };
+                    crate::approvals::choose(state, who).await.map_err(said)?;
+                    let chosen = crate::approvals::approvals_in(&state.db).await;
+                    let default = if who.is_empty() { " (the default)" } else { "" };
+                    Ok(format!("What the agent asks is approved by {}{default}.", crate::approvals::deciders_in_words(chosen)))
+                }
+                _ => Err(format!("Unknown command: agent {}. See `polybius help`.", rest.join(" "))),
+            }
+        }
+    }
+}
+
+/// The agent of the workspace with the handle `handle` (`@` before it or not).
+async fn agent_named(state: &AppState, handle: &str) -> std::result::Result<User, String> {
+    let handle = handle.trim().trim_start_matches('@').to_lowercase();
+    crate::agents::all(state)
+        .await
+        .into_iter()
+        .find(|a| a.username == handle)
+        .ok_or_else(|| format!("No agent here is called @{handle} (see `polybius agent list`)."))
+}
+
+/// Signs an agent in to its own Claude account (`polybius agent sign-in [--agent HANDLE]`): Claude Code's own sign-in,
+/// in this terminal, kept in that agent's folder (the workspace's first agent's, unless `--agent` names another). The
+/// server (or the workspace, the server stopped) says where the agent's folders are. Polybius never sees what is typed
+/// or kept.
+async fn agent_sign_in(layout: &Layout, words: &[String]) -> Result<()> {
+    let Some(config) = crate::agents::configured() else { bail!("No agent: POLYBIUS_AGENT is not set (see the README).") };
+    let crate::agents::Backend::ClaudeCode { bin, .. } = &config.backend else {
         bail!("The agent answers through an API, not Claude Code: it has nothing to sign in to.")
+    };
+    let named = match words {
+        [] => None,
+        [flag, handle] if flag == "--agent" => Some(handle.clone()),
+        [flag] if flag.starts_with("--agent=") => Some(flag["--agent=".len()..].to_owned()),
+        _ => bail!("Say which agent with --agent HANDLE (see `polybius agent list`), or nothing for the first."),
     };
     let data = layout.root();
     std::fs::create_dir_all(data).context(format!("Could not make {}.", data.display()))?;
     let layout = layout.resolved().context(format!("Could not find {}.", data.display()))?;
+    // Which agent, and where its own folders are (none for the first agent's, where they always were).
+    let (username, name, layout) = match named {
+        None => (config.username.clone(), config.name.clone(), layout),
+        Some(handle) => {
+            let asked = vec!["agent".to_owned(), "folder".to_owned(), "--agent".to_owned(), handle];
+            let answer = match ask_server(&layout, &asked).await? {
+                Some(answer) => answer,
+                None => run_directly(&layout, &asked).await?,
+            };
+            if !answer.ok {
+                bail!("{}", answer.text.trim_end());
+            }
+            let mut parts = answer.text.trim_end().splitn(3, '\t');
+            let (username, folder, name) = (parts.next(), parts.next(), parts.next());
+            let (Some(username), Some(folder), Some(name)) = (username, folder, name) else {
+                bail!("The server's answer about that agent was not understood.")
+            };
+            let folder = Some(folder).filter(|f| !f.is_empty());
+            (username.to_owned(), name.to_owned(), layout.for_agent(folder))
+        }
+    };
     // (Its folders are made by the container's setup, which never follows a link the agent left there.)
-    let config = layout.claude_config();
-    println!("Signing {} in to Claude on its own (kept in {}).", agent.name, config.display());
+    let claude = layout.claude_config();
+    println!("Signing {name} (@{username}) in to its own Claude account (kept in {}).", claude.display());
     // (Contained, like everything that reads the agent's folder: its settings are the agent's to change.)
-    let mut command = match crate::work::claude_with_folder(bin, &layout, &["auth", "login"]) {
+    let mut command = match crate::work::claude_with_folder(bin, &layout, &username, &["auth", "login"]) {
         Ok(command) => command,
         Err(e) => bail!("{e}"),
     };
@@ -984,10 +1111,10 @@ async fn agent_sign_in(layout: &Layout) -> Result<()> {
         .status()
         .await
         .context(format!("Could not start Claude Code ({bin})."))?;
-    if !status.success() || !crate::work::signed_in(bin, &layout).await {
-        bail!("{} is not signed in.", agent.name);
+    if !status.success() || !crate::work::signed_in(bin, &layout, &username).await {
+        bail!("{name} is not signed in.");
     }
-    println!("{} is signed in: asked in a channel or a direct conversation, it now works in the workspace.", agent.name);
+    println!("{name} is signed in: asked in a channel or a direct conversation, it now works in the workspace.");
     Ok(())
 }
 

@@ -325,21 +325,21 @@ fn waiting(stage: crate::work::Waiting) {
     use crate::work::Waiting;
     let now = match stage {
         Waiting::Working(count) => {
-            words("Waiting for the agent to finish in {conversations}").with("conversations", conversations_said(count))
+            words("Waiting for the agents to finish in {conversations}").with("conversations", conversations_said(count))
         }
         Waiting::LastCall(count) => {
-            words("Waiting for the agent: told it in {conversations} that Polybius restarts in {minutes} minutes")
+            words("Waiting for the agents: told them in {conversations} that Polybius restarts in {minutes} minutes")
                 .with("conversations", conversations_said(count))
                 .with("minutes", LAST_CALL.as_secs() / 60)
         }
-        Waiting::Closing => words("Closing the agent's sessions"),
+        Waiting::Closing => words("Closing the agents' sessions"),
     };
     tracing::info!("{now}");
     set_step(now);
 }
 
 /// What hears how a restart's wait goes: the update's state and log, and, once, its notice, which then says that it
-/// waits: "Updating to v1 · abc1234: waiting for the agent to finish in 2 conversations…" (`doing`: what the notice
+/// waits: "Updating to v1 · abc1234: waiting for the agents to finish in 2 conversations…" (`doing`: what the notice
 /// said, without its ellipsis).
 fn watcher(state: &AppState, notice: Option<Notice>, doing: Words) -> impl FnMut(crate::work::Waiting) + use<> {
     let state = state.clone();
@@ -350,7 +350,7 @@ fn watcher(state: &AppState, notice: Option<Notice>, doing: Words) -> impl FnMut
             && !said
         {
             said = true;
-            let body = words("{doing}: waiting for the agent to finish in {conversations}…")
+            let body = words("{doing}: waiting for the agents to finish in {conversations}…")
                 .with("doing", doing.clone())
                 .with("conversations", conversations_said(count));
             let state = state.clone();
@@ -684,7 +684,7 @@ async fn run(
         }),
         last: read_record(&state.layout).last,
     };
-    note(&log, "Ready to install: it goes in place at the restart, once the agent is done.");
+    note(&log, "Ready to install: it goes in place at the restart, once the agents are done.");
     step(commit, words("Restarting"), started_at);
     let mut installed = None;
     // The binary and the web client go in place together, at the restart (what the restart is for written then too).
@@ -1382,6 +1382,7 @@ pub(crate) mod tests {
             github_login: None,
             github_id: None,
             bio: String::new(),
+            removed: false,
         };
         assert_eq!(asked_by(words("Updated"), Some(&ada)).english(), "Updated, asked by Ada");
         assert_eq!(asked_by(words("Updated"), None).english(), "Updated");
@@ -1609,7 +1610,7 @@ pub(crate) mod tests {
         for stage in [Waiting::Working(2), Waiting::Working(1), Waiting::Working(3), Waiting::LastCall(1), Waiting::Closing] {
             told(stage);
         }
-        until(vec!["Updating to v1 · 0123456: waiting for the agent to finish in 2 conversations…"]).await;
+        until(vec!["Updating to v1 · 0123456: waiting for the agents to finish in 2 conversations…"]).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(said().await.len(), 1, "changed once, never posted again");
         // The new server, once it serves, changes the same notice.

@@ -216,10 +216,8 @@ fn words(person: &User, file: &str, message: Id, here: bool, from: &str, at: i64
 /// as `told::deliver` does, waiting ten minutes at most for other work there.
 async fn tell(state: &AppState, agent: &User, person: &User, file: &Attachment, message: &Message, at: i64) {
     let what = format!("that {} downloaded file {}", person.username, file.id);
-    let Some((config, working)) = crate::told::working_agent(state, &what).await else { return };
-    if working.id != agent.id {
-        return;
-    }
+    let Some((own, config)) = crate::told::as_agent(state, agent, &what).await else { return };
+    let state = &own;
     let Ok(Some(sent_in)) = crate::chat::channel_by_id(&state.db, message.channel_id).await else { return };
     let from = crate::agent_tools::place_name(state, &sent_in, agent.id).await.unwrap_or_else(|| "a conversation".into());
     let (channel, thread) = match where_told(state, agent, person, &sent_in, message.thread_root).await {
@@ -265,6 +263,7 @@ mod tests {
             github_login: None,
             github_id: None,
             bio: String::new(),
+            removed: false,
         };
         let at = crate::db::now();
         let told = words(&ada, "plot.png", 1234, true, "#general", at, false);

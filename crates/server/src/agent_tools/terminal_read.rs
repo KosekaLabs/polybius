@@ -140,7 +140,8 @@ async fn terminal_with(
             };
             // (What it showed is never logged: it may hold a secret.)
             tracing::info!(
-                "The agent was given {} lines of {name} (terminal {id}, request {request}), approved by {by}, for {asker}",
+                "{} was given {} lines of {name} (terminal {id}, request {request}), approved by {by}, for {asker}",
+                caller.agent.username,
                 snapshot.lines
             );
             let outcome = format!("approved by {by}");
@@ -200,7 +201,8 @@ async fn unasked(
     let text = crate::server_read::redact(&snapshot.text);
     // (What it showed is never logged: it may hold a secret.)
     tracing::info!(
-        "The agent was given {} lines of {name} (terminal {id}) without asking, as an admin lets it, for {}",
+        "{} was given {} lines of {name} (terminal {id}) without asking, as an admin lets it, for {}",
+        caller.agent.username,
         snapshot.lines,
         caller.asker.username
     );

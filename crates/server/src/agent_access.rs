@@ -381,10 +381,8 @@ fn gpu_found() -> bool {
 /// The agent `id`, for an admin: refused to anyone else, not found if it is not an agent.
 async fn agent_for(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
     crate::access::require_of(&state.db, me, Act::GiveAgentServerAccess).await?;
-    crate::auth::user_by_id(&state.db, id)
-        .await?
-        .filter(|u| u.is_agent)
-        .ok_or_else(|| ApiError::NotFound("There is no such agent.".into()))
+    // (Not one a head removed.)
+    crate::agents::agent_by_id(state, id).await
 }
 
 /// `GET /api/agents/{id}/gpu`: whether an agent may use the server's graphics cards, and whether it has any (the admin

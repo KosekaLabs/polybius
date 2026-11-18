@@ -1,9 +1,9 @@
 //! Telling the agents when someone joins the workspace, so an agent can welcome them. Someone joins with an invite:
 //! signing up with it (a new account), or, signed in already, accepting one to another workspace (`workspaces::join`).
-//! The agent working in the workspace (the one configured: one for now) is then told who joined and who invited them,
-//! in its direct conversation with the newcomer, for the newcomer (their rights: it may write to them there, and reads
-//! only what they may read), as Polybius tells it something for it alone (see `told`): nothing of it shows there, and
-//! the agent may answer only quiet. It is how Polybius works: no setting turns it off.
+//! Every agent of the workspace that can work is then told who joined and who invited them, each in its own direct
+//! conversation with the newcomer, for the newcomer (their rights: it may write to them there, and reads only what they
+//! may read), as Polybius tells it something for it alone (see `told`): nothing of it shows there, and the agent may
+//! answer only quiet. It is how Polybius works: no setting turns it off.
 //!
 //! The notice waits for the newcomer's first connection to the workspace (a welcome is for when they are there): until
 //! then it is kept (`joined_untold:<id>` in the workspace's settings, with when they joined), so a restart loses none;
@@ -67,12 +67,12 @@ pub async fn all_joined(state: &AppState) -> Result<Vec<(Id, i64, Option<Inviter
     Ok(all)
 }
 
-/// `user` joined the workspace `state`: the agent is told at their first connection (at once, if they are connected
+/// `user` joined the workspace `state`: the agents are told at their first connection (at once, if they are connected
 /// already).
 pub async fn joined(state: &AppState, user: Id) {
     let at = crate::db::now();
     if let Err(e) = crate::db::set_setting(&state.db, &untold_key(user), Some(&at.to_string())).await {
-        tracing::warn!("The agent will not be told that party {user} joined: {e:?}");
+        tracing::warn!("The agents will not be told that party {user} joined: {e:?}");
         return;
     }
     if state.live.track(|tracker| tracker.present().contains(&user)) {
@@ -81,17 +81,17 @@ pub async fn joined(state: &AppState, user: Id) {
 }
 
 /// `user` connected to the workspace while none of their pages was open (`presence::Back`): if they joined and the
-/// agent was not told yet, it is told now, in the background. Answers whether it was (their coming back online is then
-/// not told besides).
+/// agents were not told yet, they are told now, in the background. Answers whether they were (their coming back online
+/// is then not told besides).
 pub async fn first_connection(state: &AppState, user: Id) -> bool {
     let Some(at) = take_untold(state, user).await else { return false };
     let state = state.clone();
-    tokio::spawn(async move { tell_agent(&state, user, at).await });
+    tokio::spawn(async move { tell_agents(&state, user, at).await });
     true
 }
 
-/// When `user` joined, if the agent is still to be told, which it is now to be (taken once: two pages opening at once
-/// tell it once).
+/// When `user` joined, if the agents are still to be told, which they are now to be (taken once: two pages opening at
+/// once tell them once).
 async fn take_untold(state: &AppState, user: Id) -> Option<i64> {
     let key = untold_key(user);
     let at = crate::db::setting(&state.db, &key).await.ok().flatten()?;
@@ -99,9 +99,9 @@ async fn take_untold(state: &AppState, user: Id) -> Option<i64> {
     matches!(taken, Ok(n) if n > 0).then(|| at.parse().unwrap_or_else(|_| crate::db::now()))
 }
 
-/// Tells the agent working in the workspace (the one configured: one for now) that `user` joined at `at`, if it can
-/// work (Claude Code, contained, signed in).
-async fn tell_agent(state: &AppState, user: Id, at: i64) {
+/// Tells every agent of the workspace that can work (Claude Code, contained, signed in) that `user` joined at `at`, each
+/// in its own direct conversation with them, all at once.
+async fn tell_agents(state: &AppState, user: Id, at: i64) {
     let Ok(Some(person)) = crate::auth::user_by_id(&state.db, user).await else { return };
     if person.is_agent {
         return;
@@ -114,16 +114,24 @@ async fn tell_agent(state: &AppState, user: Id, at: i64) {
         }
     };
     let what = format!("that {} joined the workspace", person.username);
-    let Some((config, agent)) = crate::told::working_agent(state, &what).await else { return };
-    let run = async |c: &Channel, m: &Message, job: &Job, w: &str| {
-        crate::work::work(state, &config, &agent, c, m, job, crate::work::Asked::Told(w)).await
-    };
-    match tell(state, &agent, &person, inviter.as_ref(), at, WAIT_AT_MOST, run).await {
-        Ok(Delivered::Joined) => tracing::info!("{} is told in its session {what}", agent.username),
-        Ok(Delivered::Ran) => tracing::info!("{} was told {what}", agent.username),
-        Ok(Delivered::Skipped) => tracing::info!("{} is not told {what}: other work is under way there", agent.username),
-        Err(problem) => tracing::warn!("{} could not be told {what}: {problem}", agent.username),
+    let mut telling = tokio::task::JoinSet::new();
+    for (own, config, agent) in crate::told::working_agents(state, &what).await {
+        let (person, inviter, what) = (person.clone(), inviter.clone(), what.clone());
+        telling.spawn(async move {
+            let run = async |c: &Channel, m: &Message, job: &Job, w: &str| {
+                crate::work::work(&own, &config, &agent, c, m, job, crate::work::Asked::Told(w)).await
+            };
+            match tell(&own, &agent, &person, inviter.as_ref(), at, WAIT_AT_MOST, run).await {
+                Ok(Delivered::Joined) => tracing::info!("{} is told in its session {what}", agent.username),
+                Ok(Delivered::Ran) => tracing::info!("{} was told {what}", agent.username),
+                Ok(Delivered::Skipped) => {
+                    tracing::info!("{} is not told {what}: other work is under way there", agent.username);
+                }
+                Err(problem) => tracing::warn!("{} could not be told {what}: {problem}", agent.username),
+            }
+        });
     }
+    while telling.join_next().await.is_some() {}
 }
 
 /// Tells `agent` that `person` joined at `at`, invited by `inviter`: in its direct conversation with them (opened if
@@ -252,6 +260,27 @@ mod tests {
         assert_eq!((channel, place, asker), (9501, (9501, None), cy.id));
         assert!(words.starts_with("Cy (@cy) joined the workspace, invited by Ada (@ada)."), "{words}");
         assert!(crate::chat::messages_after(&state.db, direct.id, None, 0, 50).await.unwrap().is_empty());
+
+        // A second agent is told too, by itself, in its own direct conversation with Cy, working in its own folders.
+        let aria = crate::agents::another(&state, ada, "aria").await;
+        assert_eq!(crate::agents::all(&state).await.iter().map(|a| a.id).collect::<Vec<_>>(), [agent.id, aria.id]);
+        let own = crate::agents::state_for(&state, aria.id).await;
+        let mut given = None;
+        let delivered = tell(&own, &aria, cy, by.as_ref(), 1_000, Duration::ZERO, async |channel, asks, job, words| {
+            given = Some((channel.id, job.place(), asks.author_id, words.to_owned()));
+            Ok(Done::new("quiet".into(), Vec::new()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(delivered, Delivered::Ran);
+        let (channel, place, asker, words) = given.unwrap();
+        let hers = crate::chat::direct_of(&state.db, aria.id, cy.id).await.unwrap().unwrap();
+        assert_eq!((channel, place, asker), (hers.id, (hers.id, None), cy.id));
+        assert_ne!(hers.id, direct.id);
+        assert!(words.starts_with("Cy (@cy) joined the workspace"), "{words}");
+        // Once removed, it is no longer among the agents told.
+        crate::agents::remove(&state, ada, &aria, false).await.unwrap();
+        assert_eq!(crate::agents::all(&state).await.iter().map(|a| a.id).collect::<Vec<_>>(), [agent.id]);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

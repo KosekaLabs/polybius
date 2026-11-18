@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use crate::{
     AppState,
     auth::CurrentUser,
-    error::{ApiError, ApiResult},
+    error::ApiResult,
     harness::{HarnessEvent, SubagentEvent, ToolKind},
     jobs::Place,
 };
@@ -63,9 +63,14 @@ fn ledger() -> std::sync::MutexGuard<'static, Ledger> {
 }
 
 impl Ledger {
-    /// How many subagents count against the limit (those let in or in the background), but `except`.
-    fn at_work(&self, except: Option<&str>) -> usize {
-        self.uses.iter().filter(|(id, (_, stage))| *stage != Stage::Asked && Some(id.as_str()) != except).count()
+    /// How many subagents count against the limit (those let in or in the background), but `except`; only those in the
+    /// places of `places`, if given (an agent's: each agent's limit is for its own subagents).
+    fn at_work(&self, except: Option<&str>, places: Option<&[Place]>) -> usize {
+        self.uses
+            .iter()
+            .filter(|(id, (_, stage))| *stage != Stage::Asked && Some(id.as_str()) != except)
+            .filter(|(_, (place, _))| places.is_none_or(|places| places.contains(place)))
+            .count()
     }
 
     fn end(&mut self, id: &str) {
@@ -123,9 +128,9 @@ pub fn ended(place: Place) {
 
 /// Lets the subagent of the tool use `id` (in `place`) start if fewer than `limit` are at work, counting it from then
 /// on; else says how many are. Without an id, it is let in only if there is room, and not counted until it is seen.
-fn admit(place: Place, id: Option<&str>, limit: u32) -> Result<(), usize> {
+fn admit(place: Place, id: Option<&str>, limit: u32, places: Option<&[Place]>) -> Result<(), usize> {
     let mut ledger = ledger();
-    let at_work = ledger.at_work(id);
+    let at_work = ledger.at_work(id, places);
     if at_work >= usize::try_from(limit).unwrap_or(usize::MAX) {
         return Err(at_work);
     }
@@ -135,9 +140,16 @@ fn admit(place: Place, id: Option<&str>, limit: u32) -> Result<(), usize> {
     Ok(())
 }
 
-/// How many subagents are at work now.
+/// How many subagents are at work now, every agent's.
 pub fn at_work() -> usize {
-    ledger().at_work(None)
+    ledger().at_work(None, None)
+}
+
+/// How many of the agent `agent`'s subagents are at work now (those in the places where it works: a place has one
+/// agent at work at a time).
+pub fn at_work_of(agent: Id) -> usize {
+    let places = crate::jobs::places_of(agent);
+    ledger().at_work(None, Some(&places))
 }
 
 /// How many subagents are at work in `place`: what the sidebar and presence count, as the gate does.
@@ -148,7 +160,7 @@ pub fn at_work_in(place: Place) -> usize {
 /// What the agent is told of its limit as a turn begins.
 pub async fn told(state: &AppState, agent: Id) -> String {
     let limit = limit(state, agent).await;
-    let running = at_work();
+    let running = at_work_of(agent);
     match limit {
         0 => "You may not start subagents (the admin's setting): do the work yourself, and Polybius refuses any.".to_owned(),
         n => format!(
@@ -165,7 +177,12 @@ pub async fn told(state: &AppState, agent: Id) -> String {
 pub async fn decide(state: &AppState, agent: Id, place: Option<Place>, request: &Value) -> Value {
     let Some(place) = place else { return json!({ "ok": true }) };
     let limit = limit(state, agent).await;
-    match admit(place, request["tool_use_id"].as_str(), limit) {
+    // (Only its own count: each agent's limit is for its subagents. The place asking is its, whatever else is there.)
+    let mut places = crate::jobs::places_of(agent);
+    if !places.contains(&place) {
+        places.push(place);
+    }
+    match admit(place, request["tool_use_id"].as_str(), limit, Some(&places)) {
         Ok(()) => json!({ "ok": true }),
         Err(_) if limit == 0 => json!({
             "ok": false,
@@ -216,10 +233,8 @@ pub fn gate(socket: Option<&String>) -> mabe::Result<()> {
 /// The agent `id`, for a head: refused to anyone else, not found if it is not an agent.
 async fn agent_for(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
     crate::access::require_role(me, polybius_protocol::access::Act::ManageAgent)?;
-    crate::auth::user_by_id(&state.db, id)
-        .await?
-        .filter(|u| u.is_agent)
-        .ok_or_else(|| ApiError::NotFound("There is no such agent.".into()))
+    // (Not one a head removed.)
+    crate::agents::agent_by_id(state, id).await
 }
 
 /// `GET /api/agents/{id}/subagents`: how many subagents an agent may run at once (a head only).
@@ -248,6 +263,7 @@ pub async fn edit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::ApiError;
 
     impl Ledger {
         /// What one event of Claude Code's says of its subagents (read through its driver, see `harness::claude_code`).
@@ -290,9 +306,9 @@ mod tests {
         let here: Place = (1, None);
         // Three asked for at once, with a limit of two: the first two are let in, the third refused.
         ledger.saw(here, &uses(&["a", "b", "c"]));
-        assert_eq!(ledger.at_work(None), 0);
+        assert_eq!(ledger.at_work(None, None), 0);
         let mut admit = |id: &str, limit: usize| {
-            let at_work = ledger.at_work(Some(id));
+            let at_work = ledger.at_work(Some(id), None);
             if at_work >= limit {
                 return Err(at_work);
             }
@@ -305,7 +321,7 @@ mod tests {
         // The refused one's answer ends it; a foreground one's answer ends it.
         ledger.saw(here, &result("c"));
         ledger.saw(here, &result("a"));
-        assert_eq!(ledger.at_work(None), 1);
+        assert_eq!(ledger.at_work(None, None), 1);
         // One in the background: its tool answers at once, and it runs until its task ends.
         ledger.saw(here, &uses(&["d"]));
         ledger.uses.insert("d".into(), (here, Stage::Running));
@@ -314,16 +330,16 @@ mod tests {
             &line(r#"{"type":"system","subtype":"task_started","task_id":"t1","tool_use_id":"d","task_type":"local_agent","is_backgrounded":true}"#),
         );
         ledger.saw(here, &result("d"));
-        assert_eq!(ledger.at_work(None), 2);
+        assert_eq!(ledger.at_work(None, None), 2);
         // A command in the background is not a subagent.
         ledger.saw(
             here,
             &line(r#"{"type":"system","subtype":"task_started","task_id":"t2","tool_use_id":"e","task_type":"local_bash","is_backgrounded":true}"#),
         );
-        assert_eq!(ledger.at_work(None), 2);
+        assert_eq!(ledger.at_work(None, None), 2);
         // Its end, by its task alone.
         ledger.saw(here, &line(r#"{"type":"system","subtype":"task_updated","task_id":"t1","patch":{"status":"completed"}}"#));
-        assert_eq!(ledger.at_work(None), 1);
+        assert_eq!(ledger.at_work(None, None), 1);
         // A subagent's own events start nothing.
         let nested = json!({ "type": "assistant", "parent_tool_use_id": "b", "message": { "content": [
             { "type": "tool_use", "id": "x", "name": "Agent", "input": {} }
@@ -335,12 +351,17 @@ mod tests {
             here,
             &line(r#"{"type":"system","subtype":"task_started","task_id":"t3","tool_use_id":"f","task_type":"local_agent","is_backgrounded":true}"#),
         );
-        assert_eq!(ledger.at_work(None), 2);
+        assert_eq!(ledger.at_work(None, None), 2);
         ledger.saw(
             here,
             &line(r#"{"type":"system","subtype":"task_notification","task_id":"t3","tool_use_id":"f","status":"completed"}"#),
         );
-        assert_eq!(ledger.at_work(None), 1);
+        assert_eq!(ledger.at_work(None, None), 1);
+        // Each agent's limit counts its own: those in its places only.
+        let there: Place = (2, None);
+        ledger.uses.insert("g".into(), (there, Stage::Running));
+        assert_eq!((ledger.at_work(None, Some(&[here])), ledger.at_work(None, Some(&[there]))), (1, 1));
+        assert_eq!(ledger.at_work(None, None), 2);
     }
 
     #[test]
@@ -360,7 +381,7 @@ mod tests {
         // A subagent asked for but not let in yet does not count; one let in elsewhere counts there.
         saw(other, &uses(&["p3"]));
         assert_eq!((at_work_in(place), at_work_in(other)), (1, 0));
-        assert_eq!(admit(other, Some("p3"), 10), Ok(()));
+        assert_eq!(admit(other, Some("p3"), 10, None), Ok(()));
         assert_eq!(at_work_in(other), 1);
         saw(
             place,

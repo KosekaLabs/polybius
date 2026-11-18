@@ -494,6 +494,8 @@ async fn parties(state: &AppState, caller: &Caller) -> Result<Value, String> {
     let joined = crate::joined::all_joined(state).await.map_err(failed)?;
     let listed: Vec<Value> = users
         .iter()
+        // (An agent a head removed is no longer a party.)
+        .filter(|user| !user.removed)
         .map(|user| {
             let theirs: Vec<Value> = channels
                 .iter()

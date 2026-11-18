@@ -564,6 +564,44 @@ const MIGRATIONS: &[&str] = &[
     );
     INSERT OR IGNORE INTO settings (key, value) SELECT 'agent_memory_' || CAST(id AS TEXT), 'own' FROM users WHERE is_agent = 1;
     ",
+    // 35: several agents in a workspace. Each agent keeps its own session in each place (an agent's sessions, and the
+    // requests kept for it, by its id: the workspace's one agent until now takes those kept before; 0, from a version
+    // rolled back to, stands for the first agent), and a head may remove an agent made in the settings (when, kept so its
+    // messages still show who wrote them).
+    "
+    CREATE TABLE agent_sessions_next (
+        channel_id INTEGER NOT NULL,
+        thread_root INTEGER NOT NULL DEFAULT 0,
+        agent_id INTEGER NOT NULL DEFAULT 0,
+        session_id TEXT NOT NULL,
+        seen INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        seen_at INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (channel_id, thread_root, agent_id)
+    );
+    INSERT INTO agent_sessions_next (channel_id, thread_root, agent_id, session_id, seen, updated_at, seen_at)
+        SELECT channel_id, thread_root, COALESCE((SELECT MIN(id) FROM users WHERE is_agent = 1), 0), session_id, seen,
+               updated_at, seen_at
+        FROM agent_sessions;
+    DROP TABLE agent_sessions;
+    ALTER TABLE agent_sessions_next RENAME TO agent_sessions;
+    CREATE TABLE agent_pending_next (
+        message_id INTEGER NOT NULL,
+        agent_id INTEGER NOT NULL DEFAULT 0,
+        channel_id INTEGER NOT NULL,
+        thread_root INTEGER NOT NULL DEFAULT 0,
+        asked_by INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (message_id, agent_id)
+    );
+    INSERT INTO agent_pending_next (message_id, agent_id, channel_id, thread_root, asked_by, created_at)
+        SELECT message_id, COALESCE((SELECT MIN(id) FROM users WHERE is_agent = 1), 0), channel_id, thread_root, asked_by,
+               created_at
+        FROM agent_pending;
+    DROP TABLE agent_pending;
+    ALTER TABLE agent_pending_next RENAME TO agent_pending;
+    ALTER TABLE users ADD COLUMN removed_at INTEGER;
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:
