@@ -977,10 +977,11 @@ fn backups_card(store: Store) -> View {
     card(tr("Backups"), "", content)
 }
 
-/// The agent (heads; signing it in, admins): the harness it works through (Claude Code; OpenCode is shown as coming),
-/// the model it answers with and how hard it thinks, chosen among the backend's, and whether it can work in the
-/// workspace.
-fn agent_card(store: Store) -> View {
+/// An agent's setup, in its row of the Agents card (heads; signing it in to its own Claude account, admins): the
+/// harness it works through (Claude Code; OpenCode is shown as coming), the model it answers with and how hard it
+/// thinks, chosen among the backend's, and whether it can work in the workspace.
+pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
+    let path = move |rest: &str| format!("/api/agents/{id}/{rest}");
     let info = create_signal(None::<AgentSetup>);
     let model_text = create_signal(String::new());
     // Through OpenCode: the models its provider lists (for the provider asked last), offered as the model is typed.
@@ -994,7 +995,7 @@ fn agent_card(store: Store) -> View {
     let start = move |_| {
         busy.set(true);
         spawn_local(async move {
-            let started = api::post::<AgentSignIn>("/api/agent/sign-in", &()).await;
+            let started = api::post::<AgentSignIn>(&path("sign-in"), &()).await;
             if !busy.is_alive() {
                 return;
             }
@@ -1013,7 +1014,7 @@ fn agent_card(store: Store) -> View {
         let form = AgentCode { code: code.get_clone() };
         busy.set(true);
         spawn_local(async move {
-            let finished = api::post::<AgentSetup>("/api/agent/sign-in/code", &form).await;
+            let finished = api::post::<AgentSetup>(&path("sign-in/code"), &form).await;
             if !busy.is_alive() {
                 return;
             }
@@ -1031,13 +1032,13 @@ fn agent_card(store: Store) -> View {
     let cancel = move |_| {
         page.set(None);
         spawn_local(async move {
-            let _ = api::delete::<()>("/api/agent/sign-in").await;
+            let _ = api::delete::<()>(&path("sign-in")).await;
         });
     };
     let sign_out = move |_| {
         busy.set(true);
         spawn_local(async move {
-            let done = api::post::<AgentSetup>("/api/agent/sign-out", &()).await;
+            let done = api::post::<AgentSetup>(&path("sign-out"), &()).await;
             if !busy.is_alive() {
                 return;
             }
@@ -1051,7 +1052,7 @@ fn agent_card(store: Store) -> View {
     let signing = move || match page.get_clone() {
         Some(url) => view! {
             form(class="space-y-1", on:submit=finish) {
-                p(class="text-sm") { (tr("Sign in on Claude's page with the team's account; it then gives a code to paste here.")) }
+                p(class="text-sm") { (tr("Sign in on Claude's page with the account this agent is to use; it then gives a code to paste here.")) }
                 a(class="btn btn-glass w-fit", href=url, target="_blank", rel="noopener") {
                     (icon("square-arrow-right-up", "h-[18px] w-[18px]")) (tr("Open Claude's page"))
                 }
@@ -1070,7 +1071,7 @@ fn agent_card(store: Store) -> View {
         None => view! {},
     };
     spawn_local(async move {
-        match api::get::<AgentSetup>("/api/agent").await {
+        match api::get::<AgentSetup>(&path("setup")).await {
             Ok(setup) if info.is_alive() => {
                 model_text.set(setup.model.clone().unwrap_or_default());
                 info.set(Some(setup));
@@ -1081,7 +1082,7 @@ fn agent_card(store: Store) -> View {
     });
     let choose = move |form: EditAgent| {
         spawn_local(async move {
-            match api::put::<AgentSetup>("/api/agent", &form).await {
+            match api::put::<AgentSetup>(&path("setup"), &form).await {
                 Ok(setup) if info.is_alive() => {
                     model_text.set(setup.model.clone().unwrap_or_default());
                     info.set(Some(setup));
@@ -1350,7 +1351,7 @@ fn agent_card(store: Store) -> View {
             }
         }
     };
-    card(tr("Agent"), "", view! { div(class="space-y-2") { (body) } })
+    view! { div(class="space-y-2") { (body) } }
 }
 
 /// Where people open Polybius (admins): its address, and its port, which can change.
@@ -1485,10 +1486,6 @@ pub fn Settings() -> View {
         (shown(may(Act::ManageAgent), &|| crate::manage::agents_card(store)))
         (shown(may(Act::SeeParties), &|| crate::manage::members_card(store)))
         (shown(may(Act::SeeArchived), &|| crate::archive::archived_card(store)))
-        (shown(may(Act::ManageAgent), &|| {
-            let card = agent_card(store);
-            view! { div(id=crate::manage::AGENT_SETTINGS, class="scroll-mt-[calc(var(--header-height,64px)+var(--space))]") { (card) } }
-        }))
         (installation_title)
         (shown(may(Act::CreateWorkspace), &|| crate::workspaces::workspaces_card(store)))
         (shown(may(Act::ManageProviders) || may(Act::ShareProviders), &|| crate::providers::providers_card(store)))

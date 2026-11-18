@@ -56,13 +56,13 @@ pub struct Session {
     pub seen_at: i64,
 }
 
-/// The session kept for a place, if any.
-pub async fn session(db: &crate::db::Db, place: Place) -> Option<Session> {
+/// The session the agent `agent` keeps for a place, if any (each agent has its own there).
+pub async fn session(db: &crate::db::Db, place: Place, agent: Id) -> Option<Session> {
     let conn = db.conn().await;
     let mut rows = conn
         .query(
-            "SELECT session_id, seen, seen_at FROM agent_sessions WHERE channel_id = ?1 AND thread_root = ?2",
-            (place.0, place.1.unwrap_or(0)),
+            "SELECT session_id, seen, seen_at FROM agent_sessions WHERE channel_id = ?1 AND thread_root = ?2 AND agent_id = ?3",
+            (place.0, place.1.unwrap_or(0), agent),
         )
         .await
         .ok()?;
@@ -70,19 +70,19 @@ pub async fn session(db: &crate::db::Db, place: Place) -> Option<Session> {
     Some(Session { id: row.get(0).ok()?, seen: row.get(1).ok()?, seen_at: row.get(2).ok()? })
 }
 
-/// Keeps a place's session, read up to the message `seen` at the time `seen_at`. What the same session has read never
-/// goes back: a message sent in earlier may be kept after a later one.
-pub async fn keep(db: &crate::db::Db, place: Place, id: &str, seen: Id, seen_at: i64) {
-    let (seen, seen_at) = match session(db, place).await {
+/// Keeps the agent `agent`'s session in a place, read up to the message `seen` at the time `seen_at`. What the same
+/// session has read never goes back: a message sent in earlier may be kept after a later one.
+pub async fn keep(db: &crate::db::Db, place: Place, agent: Id, id: &str, seen: Id, seen_at: i64) {
+    let (seen, seen_at) = match session(db, place, agent).await {
         Some(kept) if kept.id == id && kept.seen > seen => (kept.seen, kept.seen_at),
         _ => (seen, seen_at),
     };
     let conn = db.conn().await;
     let kept = conn
         .execute(
-            "INSERT OR REPLACE INTO agent_sessions (channel_id, thread_root, session_id, seen, seen_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            (place.0, place.1.unwrap_or(0), id, seen, seen_at, crate::db::now()),
+            "INSERT OR REPLACE INTO agent_sessions (channel_id, thread_root, agent_id, session_id, seen, seen_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            (place.0, place.1.unwrap_or(0), agent, id, seen, seen_at, crate::db::now()),
         )
         .await;
     if let Err(e) = kept {
@@ -90,39 +90,43 @@ pub async fn keep(db: &crate::db::Db, place: Place, id: &str, seen: Id, seen_at:
     }
 }
 
-/// How many pieces of work in a row failed in each place (begun, then failed on their own: not stopped).
-static FAILED: LazyLock<Mutex<std::collections::HashMap<Place, u32>>> = LazyLock::new(Default::default);
+/// How many pieces of work in a row failed in each place, for each agent (begun, then failed on their own: not
+/// stopped).
+static FAILED: LazyLock<Mutex<std::collections::HashMap<(Place, Id), u32>>> = LazyLock::new(Default::default);
 
 /// Notes how a piece of work in `place` ended. Three failures in a row there (a session too long to go on, say, or one
 /// a broken run left unusable) and the place's session is forgotten: the next piece of work starts a fresh one, with
 /// the whole conversation, rather than failing again and again.
-pub async fn ended(db: &crate::db::Db, place: Place, failed: bool) {
+pub async fn ended(db: &crate::db::Db, place: Place, agent: Id, failed: bool) {
     let again = {
         let mut counts = FAILED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if !failed {
-            counts.remove(&place);
+            counts.remove(&(place, agent));
             return;
         }
-        let count = counts.entry(place).or_insert(0);
+        let count = counts.entry((place, agent)).or_insert(0);
         *count += 1;
         let again = *count >= 3;
         if again {
-            counts.remove(&place);
+            counts.remove(&(place, agent));
         }
         again
     };
     if again {
         tracing::warn!("The agent's session in channel {} failed three times in a row: the next starts anew", place.0);
-        forget(db, place).await;
+        forget(db, place, agent).await;
     }
 }
 
-/// Forgets a place's session: the next piece of work there starts a fresh one (after three failures in a row, or a
-/// rollover, see `rollover`).
-pub async fn forget(db: &crate::db::Db, place: Place) {
+/// Forgets the agent `agent`'s session in a place: its next piece of work there starts a fresh one (after three
+/// failures in a row, or a rollover, see `rollover`).
+pub async fn forget(db: &crate::db::Db, place: Place, agent: Id) {
     let conn = db.conn().await;
     let forgotten = conn
-        .execute("DELETE FROM agent_sessions WHERE channel_id = ?1 AND thread_root = ?2", (place.0, place.1.unwrap_or(0)))
+        .execute(
+            "DELETE FROM agent_sessions WHERE channel_id = ?1 AND thread_root = ?2 AND agent_id = ?3",
+            (place.0, place.1.unwrap_or(0), agent),
+        )
         .await;
     if let Err(e) = forgotten {
         tracing::error!("Could not forget the agent's session in channel {}: {e}", place.0);
@@ -402,6 +406,26 @@ pub async fn stop_agent(
     let places = stop_agent_work(&running(), agent.id, &me.display_name);
     tracing::info!("{} stopped the work of {} in {places} places", me.username, agent.username);
     Ok(Json(StoppedWork { places }))
+}
+
+/// Stops all of `agent`'s work under way, in every place, as `who` (it is being removed). Answers in how many places it
+/// stopped something.
+pub fn stop_all_of(agent: Id, who: &str) -> u32 {
+    stop_agent_work(&running(), agent, who)
+}
+
+/// The places where `agent` has work under way (each place has one agent's live session at a time).
+pub fn places_of(agent: Id) -> Vec<Place> {
+    let mut places: Vec<Place> =
+        running().iter().filter(|r| r.job.user_id == agent).map(|r| (r.job.channel_id, r.job.thread_root)).collect();
+    places.sort_unstable();
+    places.dedup();
+    places
+}
+
+/// Whether `agent` has work under way anywhere.
+pub fn agent_at_work(agent: Id) -> bool {
+    running().iter().any(|r| r.job.user_id == agent)
 }
 
 /// Stops every piece of work under way in a channel's places, as `who` (the channel is being archived or deleted).
@@ -930,16 +954,22 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let db = crate::db::Db::open(&folder.join("polybius.db").to_string_lossy()).await.unwrap();
         let place = (3, Some(4));
-        keep(&db, place, "one", 10, 100).await;
-        keep(&db, place, "one", 8, 90).await;
-        let kept = session(&db, place).await.unwrap();
+        keep(&db, place, 7, "one", 10, 100).await;
+        keep(&db, place, 7, "one", 8, 90).await;
+        let kept = session(&db, place, 7).await.unwrap();
         assert_eq!((kept.seen, kept.seen_at), (10, 100));
-        keep(&db, place, "one", 12, 120).await;
-        assert_eq!(session(&db, place).await.unwrap().seen, 12);
+        keep(&db, place, 7, "one", 12, 120).await;
+        assert_eq!(session(&db, place, 7).await.unwrap().seen, 12);
         // A new session has read only what it was given.
-        keep(&db, place, "two", 9, 130).await;
-        let kept = session(&db, place).await.unwrap();
+        keep(&db, place, 7, "two", 9, 130).await;
+        let kept = session(&db, place, 7).await.unwrap();
         assert_eq!((kept.id.as_str(), kept.seen), ("two", 9));
+        // Another agent's session in the same place is its own, and forgetting one leaves the other.
+        keep(&db, place, 8, "other", 3, 140).await;
+        assert_eq!(session(&db, place, 7).await.unwrap().id, "two");
+        forget(&db, place, 8).await;
+        assert!(session(&db, place, 8).await.is_none());
+        assert!(session(&db, place, 7).await.is_some());
         drop(db);
         std::fs::remove_dir_all(&folder).unwrap();
     }

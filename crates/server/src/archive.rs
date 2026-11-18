@@ -551,7 +551,7 @@ mod tests {
         let other = make_channel(&state, ada, "General", "", None, vec![bo.id, cy.id]).await.unwrap();
         let id = channel.id;
         let said = post(&state, bo, id, "Hello").await;
-        crate::pending::accept(&state.db, said, (id, Some(said)), bo.id).await;
+        crate::pending::accept(&state.db, said, (id, Some(said)), bo.id, 0).await;
         let mut heard = state.live.listen();
         archive(&state, ada, id).await.unwrap();
 
@@ -643,7 +643,7 @@ mod tests {
         for channel in [id, kept.id] {
             let said = post(&state, bo, channel, "Hello").await;
             crate::reads::mark(&state, ada.id, &channel_by_id(&state.db, channel).await.unwrap().unwrap(), None, said).await;
-            crate::pending::accept(&state.db, said, (channel, Some(said)), bo.id).await;
+            crate::pending::accept(&state.db, said, (channel, Some(said)), bo.id, 0).await;
             state
                 .db
                 .conn()

@@ -217,7 +217,7 @@ pub async fn source(
 async fn source_of(state: &AppState, agent: &User) -> MemorySource {
     MemorySource {
         polybius: super::session::polybius(state, agent.id).await,
-        old_file: super::session::old_file(&state.layout.claude_config()).is_some(),
+        old_file: super::session::old_file(&crate::agents::state_for(state, agent.id).await.layout.claude_config()).is_some(),
         import: super::import::status(state, agent.id).await,
     }
 }

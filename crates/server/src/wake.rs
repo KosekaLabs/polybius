@@ -99,19 +99,27 @@ pub fn back(state: &AppState, back: &[Back]) {
     }
 }
 
-/// Tells the agent working in the workspace (the one configured: one for now) that someone came back as `back`, if it
-/// can work (Claude Code, contained, signed in).
+/// Tells every agent working in the workspace that someone came back as `back`, each that can work (Claude Code,
+/// contained, signed in), each in its direct conversation with them.
 async fn tell_agent(state: &AppState, back: Back) {
     let Ok(Some(person)) = crate::auth::user_by_id(&state.db, back.user).await else { return };
     if person.is_agent {
         return;
     }
     let what = format!("that {} came back online", person.username);
-    let Some((config, agent)) = crate::told::working_agent(state, &what).await else { return };
+    for (own, config, agent) in crate::told::working_agents(state, &what).await {
+        let person = person.clone();
+        let what = what.clone();
+        tokio::spawn(async move { tell_one(&own, &config, &agent, &person, back, &what).await });
+    }
+}
+
+/// Tells one agent (`state`: the workspace as it works in it) that `person` came back as `back`.
+async fn tell_one(state: &AppState, config: &crate::agents::Agent, agent: &User, person: &User, back: Back, what: &str) {
     let run = async |c: &Channel, m: &Message, job: &Job, w: &str| {
-        crate::work::work(state, &config, &agent, c, m, job, crate::work::Asked::Told(w)).await
+        crate::work::work(state, config, agent, c, m, job, crate::work::Asked::Told(w)).await
     };
-    match tell(state, &agent, &person, &back, WAIT_AT_MOST, run).await {
+    match tell(state, agent, person, &back, WAIT_AT_MOST, run).await {
         Ok(Delivered::Joined) => tracing::info!("{} is told in its session {what}", agent.username),
         Ok(Delivered::Ran) => tracing::info!("{} was told {what}", agent.username),
         Ok(Delivered::Skipped) => tracing::info!("{} is not told {what}: other work is under way there", agent.username),

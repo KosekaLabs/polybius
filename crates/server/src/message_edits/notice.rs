@@ -74,17 +74,20 @@ fn gather(open: &mut HashMap<Id, Burst>, id: Id, at: i64, before: &str, asked: b
 /// `editor` edited `message` in `channel` (its text `before` the edit): the agent is told once the window of edits it
 /// opens or joins closes, if the message is addressed to it and it had read it. In the background.
 pub fn edited(state: &AppState, channel: &Channel, message: &Message, before: &str, editor: &User) {
-    let Some(agent) = crate::agents::configured() else { return };
-    if editor.is_agent || message.author_id != editor.id {
+    if crate::agents::configured().is_none() || editor.is_agent || message.author_id != editor.id {
         return;
     }
-    let asked = crate::agents::newly_addressed(before, &message.body, channel, &agent.username);
-    let at = message.edited_at.unwrap_or_else(crate::db::now);
-    if !gather(&mut open(), message.id, at, before, asked) {
-        return;
-    }
-    let (state, editor, id) = (state.clone(), editor.clone(), message.id);
+    let (state, channel, message, before, editor) =
+        (state.clone(), channel.clone(), message.clone(), before.to_owned(), editor.clone());
     tokio::spawn(async move {
+        // (An edit that newly mentions an agent asks it: that is a request, see `agents::consider_edit`.)
+        let agents = crate::agents::all(&state).await;
+        let asked = agents.iter().any(|a| crate::agents::newly_addressed(&before, &message.body, &channel, &a.username));
+        let at = message.edited_at.unwrap_or_else(crate::db::now);
+        if !gather(&mut open(), message.id, at, &before, asked) {
+            return;
+        }
+        let id = message.id;
         tokio::time::sleep(BURST).await;
         let Some(burst) = open().remove(&id) else { return };
         tell(&state, &editor, id, &burst).await;
@@ -98,15 +101,19 @@ async fn tell(state: &AppState, editor: &User, id: Id, burst: &Burst) {
         return;
     }
     let what = format!("that {} edited message {id}", editor.username);
-    let Some((config, agent)) = crate::told::working_agent(state, &what).await else { return };
-    let Some((channel, message, place)) = to_tell(state, &agent, &config.username, editor, id, burst, &work_of(agent.id)).await
-    else {
-        return;
-    };
-    let from = crate::agent_tools::place_name(state, &channel, agent.id).await.unwrap_or_else(|| format!("#{}", channel.id));
-    let say = |joined| words(editor, &channel, &from, &message, burst, joined);
-    let at = burst.last_at;
-    crate::told::deliver_as_work(state, &config, &agent, editor, &channel, place.1, at, &say, WAIT_AT_MOST, &what).await;
+    // (Each agent it was addressed to, that had read it.)
+    for (own, config, agent) in crate::told::working_agents(state, &what).await {
+        let state = &own;
+        let work = work_of(agent.id);
+        let Some((channel, message, place)) = to_tell(state, &agent, &config.username, editor, id, burst, &work).await else {
+            continue;
+        };
+        let from =
+            crate::agent_tools::place_name(state, &channel, agent.id).await.unwrap_or_else(|| format!("#{}", channel.id));
+        let say = |joined| words(editor, &channel, &from, &message, burst, joined);
+        let at = burst.last_at;
+        crate::told::deliver_as_work(state, &config, &agent, editor, &channel, place.1, at, &say, WAIT_AT_MOST, &what).await;
+    }
 }
 
 /// Whether, and where, `agent` (named `username`) is told of the edits `burst` of the message `id` by its author

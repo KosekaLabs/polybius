@@ -276,6 +276,7 @@ mod tests {
             github_login: None,
             github_id: None,
             bio: String::new(),
+            removed: false,
         }
     }
 

@@ -475,9 +475,10 @@ fn jail(bwrap: &FsPath, network: bool) -> tokio::process::Command {
     command
 }
 
-/// Claude Code, contained, with the agent's home as its container shows it (see `view::signing_in`), and the server's
-/// settings for Claude Code over its own, read only: for `auth status` and `auth login`.
-pub fn claude_with_folder(bin: &str, layout: &Layout, args: &[&str]) -> Result<tokio::process::Command, String> {
+/// Claude Code, contained, with the agent `agent`'s home (its username; `layout` is for it, see `agents::state_for`) as
+/// its container shows it (see `view::signing_in`), and the server's settings for Claude Code over its own, read only:
+/// for `auth status` and `auth login`.
+pub fn claude_with_folder(bin: &str, layout: &Layout, agent: &str, args: &[&str]) -> Result<tokio::process::Command, String> {
     let bwrap = bubblewrap().ok_or("the server has no bubblewrap")?;
     let claude = crate::harness::claude_code::program(bin)?;
     ready_folders(layout)?;
@@ -485,9 +486,7 @@ pub fn claude_with_folder(bin: &str, layout: &Layout, args: &[&str]) -> Result<t
     if let Some(versions) = claude.parent() {
         command.arg("--ro-bind").arg(versions.as_os_str()).arg(versions.as_os_str());
     }
-    // (The agent signed in is the one configured.)
-    let agent = crate::agents::configured().map(|agent| agent.username).unwrap_or_default();
-    let (binds, home, config) = view::signing_in(layout, &agent);
+    let (binds, home, config) = view::signing_in(layout, agent);
     for bind in &binds {
         command.args(bind.args());
     }
@@ -542,9 +541,10 @@ pub(crate) fn claude_for_memory_import(
     Ok(command)
 }
 
-/// Whether the agent is signed in to Claude on its own (`claude auth status` in its folder, contained).
-pub async fn signed_in(bin: &str, layout: &Layout) -> bool {
-    let Ok(mut command) = claude_with_folder(bin, layout, &["auth", "status", "--json"]) else { return false };
+/// Whether the agent `agent` (its username; `layout` is for it) is signed in to Claude on its own (`claude auth status`
+/// in its folder, contained).
+pub async fn signed_in(bin: &str, layout: &Layout, agent: &str) -> bool {
+    let Ok(mut command) = claude_with_folder(bin, layout, agent, &["auth", "status", "--json"]) else { return false };
     match tokio::time::timeout(Duration::from_secs(30), command.output()).await {
         Ok(Ok(output)) => serde_json::from_slice::<Value>(&output.stdout).is_ok_and(|s| s["loggedIn"] == true),
         _ => false,
@@ -559,18 +559,19 @@ struct SigningIn {
     began: std::time::Instant,
 }
 
-/// The one sign-in under way, if any.
-static SIGNING_IN: LazyLock<tokio::sync::Mutex<Option<SigningIn>>> = LazyLock::new(|| tokio::sync::Mutex::new(None));
+/// The sign-ins under way, one per agent at most.
+static SIGNING_IN: LazyLock<tokio::sync::Mutex<std::collections::HashMap<Id, SigningIn>>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(std::collections::HashMap::new()));
 
-/// Starts signing the agent in from the settings: Claude Code's own sign-in, contained, in the agent's folder. Answers
-/// Claude's page, where an admin signs in and gets the code that `finish_sign_in` passes on. Polybius never keeps the
-/// code nor sees what Claude Code keeps.
-pub async fn start_sign_in(bin: &str, layout: &Layout) -> Result<String, String> {
+/// Starts signing the agent `agent` in from the settings, to its own Claude account: Claude Code's own sign-in,
+/// contained, in the agent's folder (`layout` is for it). Answers Claude's page, where an admin signs in and gets the
+/// code that `finish_sign_in` passes on. Polybius never keeps the code nor sees what Claude Code keeps.
+pub async fn start_sign_in(bin: &str, layout: &Layout, agent: &User) -> Result<String, String> {
     let mut held = SIGNING_IN.lock().await;
-    if let Some(mut old) = held.take() {
+    if let Some(mut old) = held.remove(&agent.id) {
         let _ = old.child.kill().await;
     }
-    let mut command = claude_with_folder(bin, layout, &["auth", "login"])?;
+    let mut command = claude_with_folder(bin, layout, &agent.username, &["auth", "login"])?;
     command.stdin(Stdio::piped());
     let mut child = command.spawn().map_err(|e| format!("Claude Code could not be started: {e}"))?;
     let said = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
@@ -605,7 +606,7 @@ pub async fn start_sign_in(bin: &str, layout: &Layout) -> Result<String, String>
     loop {
         let found = page(&said.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         if let Some(url) = found {
-            *held = Some(SigningIn { child, said, began });
+            held.insert(agent.id, SigningIn { child, said, began });
             return Ok(url);
         }
         if began.elapsed() > Duration::from_secs(30) || child.try_wait().ok().flatten().is_some() {
@@ -618,14 +619,14 @@ pub async fn start_sign_in(bin: &str, layout: &Layout) -> Result<String, String>
     }
 }
 
-/// Finishes the sign-in under way with the code from Claude's page.
-pub async fn finish_sign_in(bin: &str, layout: &Layout, code: &str) -> Result<(), String> {
+/// Finishes the agent `agent`'s sign-in under way with the code from Claude's page.
+pub async fn finish_sign_in(bin: &str, layout: &Layout, agent: &User, code: &str) -> Result<(), String> {
     let code = code.trim();
     if code.is_empty() || code.len() > 2048 || code.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("That is not a code from Claude's page.".into());
     }
     let mut held = SIGNING_IN.lock().await;
-    let Some(mut signing) = held.take() else { return Err("No sign-in is under way: start again.".into()) };
+    let Some(mut signing) = held.remove(&agent.id) else { return Err("No sign-in is under way: start again.".into()) };
     if signing.began.elapsed() > Duration::from_secs(10 * 60) {
         let _ = signing.child.kill().await;
         return Err("The sign-in waited too long: start again.".into());
@@ -646,30 +647,31 @@ pub async fn finish_sign_in(bin: &str, layout: &Layout, code: &str) -> Result<()
         return Err(format!("Claude did not take the code ({last})"));
     }
     drop(held);
-    if signed_in(bin, layout).await {
+    if signed_in(bin, layout, &agent.username).await {
         Ok(())
     } else {
         Err("Claude Code finished, but the agent is not signed in: start again.".into())
     }
 }
 
-/// Gives up a sign-in under way.
-pub async fn cancel_sign_in() {
-    if let Some(mut signing) = SIGNING_IN.lock().await.take() {
+/// Gives up the agent `agent`'s sign-in under way.
+pub async fn cancel_sign_in(agent: Id) {
+    if let Some(mut signing) = SIGNING_IN.lock().await.remove(&agent) {
         let _ = signing.child.kill().await;
     }
 }
 
-/// Signs the agent out of Claude (`claude auth logout`, contained).
-pub async fn sign_out(bin: &str, layout: &Layout) -> Result<(), String> {
-    let mut command = claude_with_folder(bin, layout, &["auth", "logout"])?;
+/// Signs the agent `agent` (its username; `layout` is for it) out of Claude (`claude auth logout`, contained).
+pub async fn sign_out(bin: &str, layout: &Layout, agent: &str) -> Result<(), String> {
+    let mut command = claude_with_folder(bin, layout, agent, &["auth", "logout"])?;
     match tokio::time::timeout(Duration::from_secs(30), command.output()).await {
-        Ok(Ok(_)) if !signed_in(bin, layout).await => Ok(()),
+        Ok(Ok(_)) if !signed_in(bin, layout, agent).await => Ok(()),
         _ => Err("Claude Code could not sign the agent out".into()),
     }
 }
 
-/// Why the agent cannot work in the workspace, if it cannot: its backend, bubblewrap, or its sign-in.
+/// Why the agent cannot work in the workspace, if it cannot: its backend, bubblewrap, or its sign-in (`state` is the
+/// workspace as the agent works in it, see `agents::state_for`).
 pub async fn unable(state: &AppState, agent: &Agent) -> Option<String> {
     let Backend::ClaudeCode { bin, .. } = &agent.backend else {
         return Some("I only work in the repositories through Claude Code on the server, which is not how I am set up".into());
@@ -683,7 +685,7 @@ pub async fn unable(state: &AppState, agent: &Agent) -> Option<String> {
     if choice.kind() == crate::harness::Kind::OpenCode {
         return crate::harness::opencode::unable(state, me, &choice).await;
     }
-    if !signed_in(bin, &state.layout).await {
+    if !signed_in(bin, &state.layout, &agent.username).await {
         return Some("I am not signed in to Claude on my own yet: the admin does it in the settings (Agent)".into());
     }
     None
@@ -862,7 +864,7 @@ fn instructions(
     let workspace =
         if workspace.is_empty() { "this team's workspace".to_owned() } else { format!("the workspace {workspace}") };
     format!(
-        "You are {name}, the agent of {workspace} in Polybius, the team's own app for conversations, notes and \
+        "You are {name}, an agent of {workspace} in Polybius, the team's own app for conversations, notes and \
          code, where every channel is a git repository holding its project's notes and code. {asker} asked you, as \
          @{username}, in {place}{seeing}\n\n\
          You live in the workspace ({root}, your working folder). Its {instructions} holds the workspace's rules for \
@@ -1541,13 +1543,42 @@ pub async fn leave_channel(state: &AppState, channel_id: Id, who: &str, within: 
     }
 }
 
+/// Ends all of an agent's work (it is being removed): its pieces of work under way are stopped (what they did comes in
+/// onto a branch of their own, as with any stop) and its live sessions closed. Waits until they have ended, `within` at
+/// most.
+pub async fn end_agent_work(agent: Id, who: &str, within: Duration) {
+    crate::jobs::stop_all_of(agent, who);
+    let ended = async {
+        session::close_of(agent).await;
+        while crate::jobs::agent_at_work(agent) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    if tokio::time::timeout(within, ended).await.is_err() {
+        tracing::warn!("The work of agent {agent} did not end in time: it ends on its own");
+    }
+}
+
 /// Removes the agent's copies of a deleted channel, wherever they are: the shared one and those set aside beside it,
 /// each resident session's own clone and its build cache, and the inboxes and Claude Code sessions of the channel's
 /// places (they hold its messages and files). Nothing is followed through a link the agent left there.
 pub async fn forget_copies(state: &AppState, channel: &Channel) {
-    let (layout, channel, name) = (state.layout.clone(), channel.clone(), view::name(channel));
+    // (Every agent's: each has its own sessions and inboxes; the copies are found from any.)
+    let mut layouts = vec![state.layout.clone()];
+    for agent in crate::agents::all(state).await {
+        let layout = crate::agents::state_for(state, agent.id).await.layout;
+        if !layouts.contains(&layout) {
+            layouts.push(layout);
+        }
+    }
+    let (channel, name) = (channel.clone(), view::name(channel));
     let id = channel.id;
-    let removed = tokio::task::spawn_blocking(move || forget_copies_in(&layout, &channel, &name)).await;
+    let removed = tokio::task::spawn_blocking(move || {
+        for layout in &layouts {
+            forget_copies_in(layout, &channel, &name);
+        }
+    })
+    .await;
     if removed.is_err() {
         tracing::error!("The agent's copies of channel {id} could not all be removed");
     }
@@ -1611,7 +1642,7 @@ async fn set_up_with(
         note_asked_for(state, copy).await;
     }
     let place = place_in_words(channel);
-    let permissions = crate::agents::permissions_in(&state.db).await;
+    let permissions = crate::agents::permissions_of(&state.db, me.id).await;
     let thread_root = job.place().1;
     // Outside bypass, what the mode would ask about is asked in the conversation (see `approvals`).
     let desk = if permissions == "bypass" {
@@ -1728,6 +1759,23 @@ async fn set_up_with(
         told,
         remembered,
     );
+    // (Other agents may work here too, each for itself: it is told who they are, so it leaves them what is theirs.)
+    let others: Vec<String> = crate::agents::all(state)
+        .await
+        .iter()
+        .filter(|a| a.id != me.id)
+        .map(|a| format!("{} (@{})", a.display_name, a.username))
+        .collect();
+    if !others.is_empty() {
+        system.push_str(&format!(
+            "\n\nOther agents work in this workspace beside you: {}. Each has its own handle, memory, sessions and \
+             copies, and works on its own account. A message in a channel is for the agents it mentions, and a direct \
+             conversation for the agent it is with: leave to another agent what is asked of it, and never speak or act \
+             as it. Your own messages never ask another agent (a mention from you does not reach it): when its help is \
+             needed, say so to the person you work for.",
+            others.join(", ")
+        ));
+    }
     if !crate::access::reaches_every_channel(asker) && crate::space::agent_reads_own(&state.db).await {
         system.push_str(&format!(
             "\n\nAs the workspace's heads set it, you are given only the channels {} is in: the others are not yours to \
@@ -1870,7 +1918,7 @@ pub async fn work(
     let limit = crate::session_limit::limit(state, me.id).await;
     let limit_words = crate::session_limit::in_words(limit);
     // The place's session goes on if it has one (or starts anew if it cannot).
-    let mut session = crate::jobs::session(&state.db, job.place()).await;
+    let mut session = crate::jobs::session(&state.db, job.place(), me.id).await;
     // People's messages come as notices when it has its tools, and it reads them with its tools (see `notices`); on its
     // scheduled wake-ups, or without its tools, it is given the conversation instead; told something by Polybius, only that.
     let notifying = tools.is_some() && matches!(asked, Asked::Message | Asked::Again);
@@ -1989,7 +2037,7 @@ pub async fn work(
         }
         let Some(run) = followed else {
             // (Kept, so it goes on when it runs again: one that never began starts anew then.)
-            crate::jobs::keep(&state.db, job.place(), &id, seen, seen_at).await;
+            crate::jobs::keep(&state.db, job.place(), me.id, &id, seen, seen_at).await;
             break None;
         };
         if resuming && run.never_began() {
@@ -2001,7 +2049,7 @@ pub async fn work(
         // The session is kept once it began (a new one that never did is not: the one before stays, if any), with
         // what it has read. Pieces of work take turns, so nothing else changes it meanwhile.
         if run.began {
-            crate::jobs::keep(&state.db, job.place(), &id, seen, seen_at).await;
+            crate::jobs::keep(&state.db, job.place(), me.id, &id, seen, seen_at).await;
             view::noticed(state).await;
         }
         break Some(run);
@@ -2013,7 +2061,7 @@ pub async fn work(
     // Its context nearly full (it asked, or the safety net): the next piece of work here starts a fresh session, or one
     // carries the work on at once (see `rollover`).
     if run.as_ref().is_some_and(|run| run.began) && crate::rollover::rolling(job.place()).is_some() {
-        let rolled = crate::rollover::rolled(state, job.place()).await;
+        let rolled = crate::rollover::rolled(state, job.place(), me.id).await;
         if rolled == Some(crate::rollover::Rolling::Asked { go_on: true })
             && run.as_ref().is_some_and(|r| r.stopped_by().is_none())
         {
@@ -2030,7 +2078,7 @@ pub async fn work(
     if let Some(tools) = &tools {
         tools.rested();
     }
-    crate::jobs::ended(&state.db, job.place(), run.began && answer.is_err() && stopped.is_none()).await;
+    crate::jobs::ended(&state.db, job.place(), me.id, run.began && answer.is_err() && stopped.is_none()).await;
     // What was done comes in even if the work failed or was stopped, but then onto a branch of its own, for someone to
     // look at: half-done work never lands on the main branch.
     let landing = if answer.is_ok() { Landing::Main } else { Landing::Branch("stopped") };
@@ -4032,7 +4080,7 @@ pub(crate) mod tests {
         let system = system_prompt(&state, told.clone()).await;
         assert!(system.starts_with("# Agents' conduct\n\n"), "{system}");
         let conduct = system.find(crate::conduct::DEFAULT.lines().next().unwrap()).unwrap();
-        let rest = system.find("You are Claude, the agent of this team's workspace").unwrap();
+        let rest = system.find("You are Claude, an agent of this team's workspace").unwrap();
         let tools = system.find("Your workspace tools (`mcp__polybius-workspace__…`)").unwrap();
         assert!(conduct < rest && rest < tools, "{system}");
         assert!(system.ends_with(crate::jobs::CONTINUING), "{system}");

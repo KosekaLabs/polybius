@@ -399,6 +399,17 @@ pub fn plan(from: &Path, to: &Target, facts: &Facts, installed: &Installed) -> P
     rename(&mut steps, old.sessions(), new.sessions());
     rename(&mut steps, old.session_inboxes(), new.session_inboxes());
     rename(&mut steps, old.claude_settings(), new.claude_settings());
+    // The other agents' folders (made in the settings), each whole: they are laid out as the new layout lays them out
+    // already, and their copies are in the channels' folders. One named as the first agent's folder is now goes with the
+    // leftovers.
+    for (name, path) in entries(&old.agents()) {
+        if name == to.agent {
+            notes.push(format!("{} is named as the agent's folder: it goes with the leftovers.", path.display()));
+            steps.push(Step::Rename { from: path, to: new.agent().join("leftovers").join("agents").join(&name) });
+        } else {
+            steps.push(Step::Rename { from: path, to: new.agents().join(&name) });
+        }
+    }
     // Its copies, each into its channel's folder: the shared ones, those set aside, the sessions' own and their caches.
     let copy_place = |name: &str| {
         facts.channel_of_copy(name).and_then(|id| facts.folder_of(id)).map(|f| new.channels().join(f).join("copies"))
@@ -1152,7 +1163,7 @@ fn restart_into(plan: &Plan) -> ! {
 /// environment file in its data folder), not held there (`POLYBIUS_LAYOUT=legacy`, or `polybius layout undo`), and no
 /// move having failed.
 fn wanted(layout: &Layout) -> bool {
-    let Layout::Legacy { data } = layout else { return false };
+    let Layout::Legacy { data, .. } = layout else { return false };
     !super::held()
         && !data.join(HELD).exists()
         && !data.join(FAILED).exists()
@@ -1249,7 +1260,7 @@ pub async fn settle(state: &crate::AppState) {
 /// things in the old folder.
 pub fn described(layout: &Layout) -> String {
     match layout {
-        Layout::Legacy { data } => {
+        Layout::Legacy { data, .. } => {
             let mut lines = vec![format!(
                 "The workspace is in the legacy layout: everything in {} (its program where it was installed).",
                 data.display()
@@ -1290,7 +1301,7 @@ pub fn described(layout: &Layout) -> String {
 /// `polybius layout migrate` with the server stopped: moves the folders now (no restart: start the server again). The
 /// lock of the workspace is taken.
 pub async fn migrate_directly(layout: &Layout) -> Result<String, String> {
-    let Layout::Legacy { data } = layout else { return Err(described(layout)) };
+    let Layout::Legacy { data, .. } = layout else { return Err(described(layout)) };
     let _lock = crate::lock_workspace(layout).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(data.join(FAILED));
     let _ = std::fs::remove_file(data.join(HELD));

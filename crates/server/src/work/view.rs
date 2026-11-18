@@ -571,6 +571,10 @@ pub async fn settle_notice(db: &crate::db::Db, worked: bool) {
 /// Whether the paths the agent's container showed before still lead to their new places: until `OLD_PATHS_UNTIL`, for
 /// an agent that worked before the view.
 pub async fn old_paths(state: &AppState) -> bool {
+    // (Only the workspace's first agent ever saw them: `state` is the workspace as the agent works in it.)
+    if state.layout.other_agent().is_some() {
+        return false;
+    }
     let noted = crate::db::setting(&state.db, NOTICE_SETTING).await.ok().flatten();
     old_paths_at(noted.as_deref(), crate::db::now())
 }
@@ -583,12 +587,18 @@ fn old_paths_at(noted: Option<&str>, now: i64) -> bool {
 /// What the agent `agent` (its username) is told once, at the beginning of its first piece of work in the view, if it
 /// worked before it (and the old paths still lead to the new ones): where things are now.
 pub async fn notice(state: &AppState, agent: &str) -> Option<String> {
+    if state.layout.other_agent().is_some() {
+        return None;
+    }
     let due = crate::db::setting(&state.db, NOTICE_SETTING).await.ok().flatten();
     (due.as_deref() == Some("due") && crate::db::now() < OLD_PATHS_UNTIL).then(|| notice_text(&state.layout, agent))
 }
 
 /// The agent was told where things are now (if it was to be): it is not told again.
 pub async fn noticed(state: &AppState) {
+    if state.layout.other_agent().is_some() {
+        return;
+    }
     let due = crate::db::setting(&state.db, NOTICE_SETTING).await.ok().flatten();
     if due.as_deref() == Some("due")
         && let Err(e) = crate::db::set_setting(&state.db, NOTICE_SETTING, Some("told")).await

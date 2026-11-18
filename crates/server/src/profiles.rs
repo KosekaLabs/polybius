@@ -376,6 +376,7 @@ mod tests {
             github_login: None,
             github_id: None,
             bio: String::new(),
+            removed: false,
         };
         let ids = |list: Vec<&Channel>| list.iter().map(|c| c.id).collect::<Vec<_>>();
         assert_eq!(ids(shared_projects(&channels, &viewer(3, false), 2)), [1]);

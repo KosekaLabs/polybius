@@ -131,6 +131,9 @@ pub struct User {
     pub github_id: Option<i64>,
     /// A few words about them, shown on their profile (empty for none).
     pub bio: String,
+    /// An agent a head removed from the workspace: no longer a party (not listed, not mentioned, never asked), kept only
+    /// so its messages still show who wrote them.
+    pub removed: bool,
 }
 
 /// `User` as it is sent and read. It also says `is_admin`, for the pages of the release before roles, which cannot read
@@ -156,6 +159,8 @@ struct UserWire {
     github_id: Option<i64>,
     #[serde(default)]
     bio: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    removed: bool,
 }
 
 impl From<User> for UserWire {
@@ -172,6 +177,7 @@ impl From<User> for UserWire {
             github_login: u.github_login,
             github_id: u.github_id,
             bio: u.bio,
+            removed: u.removed,
         }
     }
 }
@@ -189,6 +195,7 @@ impl From<UserWire> for User {
             github_login: u.github_login,
             github_id: u.github_id,
             bio: u.bio,
+            removed: u.removed,
         }
     }
 }
@@ -2686,6 +2693,36 @@ pub struct AgentSetup {
     /// Whether it is signed in to Claude on its own (always, for an API), and whether an admin can sign it in here.
     pub signed_in: bool,
     pub can_sign_in: bool,
+    /// Its account.
+    #[serde(default)]
+    pub id: Id,
+    /// Whether it is the workspace's first agent, the one the server's configuration sets up: its handle is the
+    /// configuration's, and it cannot be removed here.
+    #[serde(default)]
+    pub first: bool,
+}
+
+/// What `POST /api/agents` takes (a head): a new agent's name, its handle, and the harness it works through (none:
+/// Claude Code).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewAgent {
+    pub name: String,
+    pub username: String,
+    #[serde(default)]
+    pub harness: Option<String>,
+}
+
+/// What `PATCH /api/agents/{id}` takes (a head): an agent's new handle (its name is changed as any party's is).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameAgent {
+    pub username: String,
+}
+
+/// What `POST /api/agents/{id}/remove` takes (a head): whether the agent's memory goes with it, or is kept.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveAgent {
+    #[serde(default)]
+    pub erase_memory: bool,
 }
 
 /// What `POST /api/agent/sign-in` answers: Claude's page where an admin signs the agent in, and gets the code to give

@@ -549,7 +549,7 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
 /// element sits apart, at the sidebar's bottom), the agents first, then people by name.
 fn listed_parties(users: &[polybius_protocol::User], me: Id) -> Vec<Id> {
     let mut list: Vec<(bool, String, Id)> =
-        users.iter().filter(|u| u.id != me).map(|u| (!u.is_agent, u.display_name.to_lowercase(), u.id)).collect();
+        users.iter().filter(|u| u.id != me && !u.removed).map(|u| (!u.is_agent, u.display_name.to_lowercase(), u.id)).collect();
     list.sort();
     list.into_iter().map(|(_, _, id)| id).collect()
 }
@@ -593,6 +593,7 @@ pub fn new_conversation(store: Store) -> View {
         store.users.with(|us| {
             let mut list: Vec<(u8, String, Id)> = us
                 .iter()
+                .filter(|u| !u.removed)
                 .filter(|u| q.is_empty() || u.display_name.to_lowercase().contains(&q) || u.username.contains(&q))
                 .map(|u| (if u.id == me { 2 } else { u8::from(!u.is_agent) }, u.display_name.to_lowercase(), u.id))
                 .collect();
@@ -685,6 +686,12 @@ mod tests {
         more.push(party(5, "Di", false));
         assert_eq!(listed_parties(&more, 1).len(), 4);
         assert!(listed_parties(&users[..1], 1).is_empty());
+        // Several agents, by name before the people; one removed is no longer a party.
+        more.push(party(6, "Aria", true));
+        let mut gone = party(7, "Zed", true);
+        gone.removed = true;
+        more.push(gone);
+        assert_eq!(listed_parties(&more, 1), [6, 3, 2, 4, 5]);
     }
 
     /// A moment some minutes before `now`.

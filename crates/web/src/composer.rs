@@ -271,7 +271,7 @@ fn parties(store: Store, channel_id: Id) -> Vec<Party> {
     store.users.with(|users| {
         users
             .iter()
-            .filter(|u| u.id != me && (members.contains(&u.id) || (kind == ChannelKind::Channel && u.is_agent)))
+            .filter(|u| u.id != me && !u.removed && (members.contains(&u.id) || (kind == ChannelKind::Channel && u.is_agent)))
             .map(Party::of)
             .collect()
     })

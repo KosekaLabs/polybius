@@ -905,7 +905,7 @@ mod tests {
         call(&state, &bo, &calls, "draft", &json!({ "to": "\u{FF20}cy", "text": "From Bo: lunch at noon?" })).await.unwrap();
         call(&state, &bo, &calls, "draft", &json!({ "to": "#team", "thread": 1, "text": "Noon works." })).await.unwrap();
         call(&state, &bo, &calls, "draft", &json!({ "to": "#team", "text": "Another request's answer" })).await.unwrap();
-        crate::pending::accept(&state.db, 99, (3, None), 3).await;
+        crate::pending::accept(&state.db, 99, (3, None), 3, 0).await;
 
         // A restart: the drafts are read back from the database, their files with them.
         crate::drafts::flush(&state).await;

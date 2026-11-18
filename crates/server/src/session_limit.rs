@@ -79,10 +79,8 @@ pub fn duration_words(duration: Duration) -> polybius_protocol::words::Words {
 /// The agent `id`, for a head: refused to anyone else, not found if it is not an agent.
 async fn agent_for(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
     crate::access::require_role(me, polybius_protocol::access::Act::ManageAgent)?;
-    crate::auth::user_by_id(&state.db, id)
-        .await?
-        .filter(|u| u.is_agent)
-        .ok_or_else(|| ApiError::NotFound("There is no such agent.".into()))
+    // (Not one a head removed.)
+    crate::agents::agent_by_id(state, id).await
 }
 
 /// `GET /api/agents/{id}/session-limit`: how long each of an agent's sessions may run (a head only).

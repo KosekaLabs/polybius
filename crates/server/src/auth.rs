@@ -158,10 +158,10 @@ async fn open_session(accounts: &Db, user_id: Id, secure: bool) -> ApiResult<Coo
 /// update, `access.rs`).
 pub const USER_COLUMNS: &str = "id, username, display_name, role, is_agent, avatar,
     (SELECT COUNT(*) FROM grants g WHERE g.user_id = users.id AND g.power IN ('admin', 'update')),
-    github_login, github_id, bio";
+    github_login, github_id, bio, removed_at IS NOT NULL";
 
 /// How many columns `USER_COLUMNS` names.
-const USER_COLUMN_COUNT: usize = 10;
+const USER_COLUMN_COUNT: usize = 11;
 
 /// A user from a row that starts with `USER_COLUMNS`. An admin always may update Polybius; an agent is never an admin,
 /// whatever was kept.
@@ -185,6 +185,7 @@ pub fn user_from(row: &turso::Row) -> turso::Result<User> {
         github_login: row.get(7)?,
         github_id: row.get(8)?,
         bio: row.get(9)?,
+        removed: row.get(10)?,
     })
 }
 

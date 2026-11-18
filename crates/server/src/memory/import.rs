@@ -105,7 +105,7 @@ fn read(file: &Path) -> Result<String, String> {
 /// Starts importing the agent `agent`'s old memory file (`file`, else its own: see `file_for`), for the head `by`, in the
 /// background; with `dry_run`, only says what it would do. Answers what it does, in a sentence.
 pub async fn start(state: &AppState, agent: &User, by: &User, file: Option<PathBuf>, dry_run: bool) -> Result<String, String> {
-    let file = file_for(state, file)?;
+    let file = file_for(&crate::agents::state_for(state, agent.id).await, file)?;
     let text = read(&file)?;
     let parts = parts(&text, PART);
     if parts.is_empty() {
@@ -123,10 +123,9 @@ pub async fn start(state: &AppState, agent: &User, by: &User, file: Option<PathB
             agent.display_name
         ));
     }
-    let config = crate::agents::configured_in(&state.db).await.ok_or("There is no agent to run the import.")?;
-    if config.username != agent.username {
-        return Err(format!("{} is not the agent that works in this workspace.", agent.display_name));
-    }
+    let config = crate::agents::config_of(&state.db, agent).await.ok_or("There is no agent to run the import.")?;
+    // (In the agent's own folders.)
+    let state = &crate::agents::state_for(state, agent.id).await;
     if let Some(problem) = crate::work::unable(state, &config).await {
         return Err(format!("{} cannot run the import: {problem}.", agent.display_name));
     }

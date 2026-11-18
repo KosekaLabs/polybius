@@ -1280,6 +1280,7 @@ mod tests {
             github_login: None,
             github_id: None,
             bio: String::new(),
+            removed: false,
         };
         let channel = |id: Id, name: &str, members: &[Id], leads: &[Id]| Channel {
             id,

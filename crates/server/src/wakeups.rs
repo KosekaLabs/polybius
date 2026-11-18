@@ -141,16 +141,16 @@ async fn last_wake(state: &AppState, agent: Id) -> Option<i64> {
     crate::db::setting(&state.db, &last_key(agent)).await.ok().flatten().and_then(|at| at.parse().ok())
 }
 
-/// The account of the agent that works in this workspace (the one configured), if there is one.
-async fn working_agent(state: &AppState) -> Option<User> {
-    let config = crate::agents::configured_in(&state.db).await?;
-    let found = crate::auth::user_where(&state.db, "username = ?1 AND is_agent = 1", config.username.as_str()).await;
-    found.ok().flatten().map(|(user, _)| user)
+/// Whether the agent `agent` works in this workspace: an agent can answer here, and it is one of the workspace's (not
+/// removed).
+async fn works(state: &AppState, agent: Id) -> bool {
+    crate::agents::configured_in(&state.db).await.is_some() && crate::agents::agent_by_id(state, agent).await.is_ok()
 }
 
 /// Gives the agent's wake-ups their first value when none is kept yet: from the per-channel looks of before (whose
-/// settings go, the latest look's time kept as the last wake-up's), else from the environment, else off. From then on
-/// the settings rule.
+/// settings go, the latest look's time kept as the last wake-up's), else from the environment (the workspace's first
+/// agent only: the environment is the configuration's, for the agent it sets up), else off. From then on the settings
+/// rule.
 async fn seed(state: &AppState, agent: Id) -> ApiResult<Plan> {
     if let Some(plan) = stored(state, agent).await? {
         return Ok(plan);
@@ -173,8 +173,9 @@ async fn seed(state: &AppState, agent: Id) -> ApiResult<Plan> {
         tracing::info!("The agent's looks at channels become wake-ups: on {}, every {} minutes", plan.on, plan.minutes);
         plan
     } else {
-        let wake = std::env::var("POLYBIUS_AGENT_WAKE").ok();
-        let schedule = std::env::var("POLYBIUS_AGENT_SCHEDULE").ok();
+        let first = crate::agents::is_first(&state.db, agent).await;
+        let wake = std::env::var("POLYBIUS_AGENT_WAKE").ok().filter(|_| first);
+        let schedule = std::env::var("POLYBIUS_AGENT_SCHEDULE").ok().filter(|_| first);
         match Plan::from_env(wake.as_deref(), schedule.as_deref()) {
             Some(plan) => {
                 tracing::info!("The agent's wake-ups start from the environment; the settings set them from now on");
@@ -187,16 +188,39 @@ async fn seed(state: &AppState, agent: Id) -> ApiResult<Plan> {
     Ok(plan)
 }
 
-/// The wake-ups the working agent is to have, as they change: sent by the settings to the task that wakes it.
-/// Each workspace's (by its number: each has its own agent).
-static PLANS: LazyLock<Mutex<std::collections::HashMap<Id, watch::Sender<Plan>>>> = LazyLock::new(Default::default);
+/// The wake-ups each agent is to have, as they change: sent by the settings to the task that wakes it. By workspace (by
+/// its number) and agent.
+static PLANS: LazyLock<Mutex<Plans>> = LazyLock::new(Default::default);
 
-/// Starts the working agent's wake-ups, and follows the settings as they change. A wake-up under way always finishes;
-/// a change meanwhile applies from the next.
+/// Each agent's plan, by workspace and agent.
+type Plans = std::collections::HashMap<(Id, Id), watch::Sender<Plan>>;
+
+/// Starts the wake-ups of every agent of the workspace (see `start_agent`).
 pub fn start(state: &AppState) {
     let state = state.clone();
     tokio::spawn(async move {
-        let Some(agent) = working_agent(&state).await else { return };
+        if crate::agents::configured_in(&state.db).await.is_none() {
+            return;
+        }
+        for agent in crate::agents::all(&state).await {
+            start_agent(&state, &agent);
+        }
+    });
+}
+
+/// Stops the agent `agent`'s wake-ups (it is being removed): a wake-up under way finishes.
+pub fn stop_agent(state: &AppState, agent: Id) {
+    let removed = PLANS.lock().unwrap_or_else(PoisonError::into_inner).remove(&(state.workspace.id, agent));
+    if let Some(tx) = removed {
+        tx.send_replace(Plan::default());
+    }
+}
+
+/// Starts the agent `agent`'s wake-ups, and follows the settings as they change (once: started again, it does
+/// nothing). A wake-up under way always finishes; a change meanwhile applies from the next.
+pub fn start_agent(state: &AppState, agent: &User) {
+    let (state, agent) = (state.clone(), agent.clone());
+    tokio::spawn(async move {
         let plan = match seed(&state, agent.id).await {
             Ok(plan) => plan,
             Err(e) => {
@@ -207,10 +231,10 @@ pub fn start(state: &AppState) {
         let (tx, mut rx) = watch::channel(plan);
         {
             let mut plans = PLANS.lock().unwrap_or_else(PoisonError::into_inner);
-            if plans.contains_key(&state.workspace.id) {
+            if plans.contains_key(&(state.workspace.id, agent.id)) {
                 return;
             }
-            plans.insert(state.workspace.id, tx);
+            plans.insert((state.workspace.id, agent.id), tx);
         }
         loop {
             let plan = rx.borrow_and_update().clone();
@@ -235,8 +259,10 @@ pub fn start(state: &AppState) {
             if let Err(problem) = crate::db::set_setting(&state.db, &last_key(agent.id), Some(&started.to_string())).await {
                 tracing::warn!("The agent could not note its wake-up: {problem}");
             }
-            if let Err(problem) = crate::agents::wake_up(&state, plan.minutes, plan.by).await {
-                tracing::warn!("The agent's scheduled wake-up failed: {problem}");
+            // (As the agent is now: renamed meanwhile, say; a removed agent's wake-ups end.)
+            let Ok(now_agent) = crate::agents::agent_by_id(&state, agent.id).await else { return };
+            if let Err(problem) = crate::agents::wake_up(&state, &now_agent, plan.minutes, plan.by).await {
+                tracing::warn!("{}'s scheduled wake-up failed: {problem}", now_agent.username);
             }
         }
     });
@@ -259,10 +285,10 @@ fn until_next_wake(last: Option<i64>, now: i64, period: Duration) -> Duration {
 }
 
 /// When the agent `agent` next wakes up (milliseconds since the Unix epoch) and every how many minutes, while its
-/// wake-ups are on and it is the agent working here.
+/// wake-ups are on and it works here.
 pub async fn next(state: &AppState, agent: Id) -> Option<(i64, i64)> {
     let plan = stored(state, agent).await.ok().flatten()?;
-    if !plan.on || !working_agent(state).await.is_some_and(|u| u.id == agent) {
+    if !plan.on || !works(state, agent).await {
         return None;
     }
     let now = now();
@@ -273,16 +299,14 @@ pub async fn next(state: &AppState, agent: Id) -> Option<(i64, i64)> {
 /// The agent `id`, for a head: refused to anyone else, not found if it is not an agent.
 async fn agent_for(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
     crate::access::require_role(me, polybius_protocol::access::Act::ManageAgent)?;
-    crate::auth::user_by_id(&state.db, id)
-        .await?
-        .filter(|u| u.is_agent)
-        .ok_or_else(|| ApiError::NotFound("There is no such agent.".into()))
+    // (Not one a head removed.)
+    crate::agents::agent_by_id(state, id).await
 }
 
 /// An agent's wake-ups as the settings show them.
 async fn shown(state: &AppState, agent: Id) -> ApiResult<AgentWakeUps> {
     let plan = stored(state, agent).await?.unwrap_or_default();
-    let works = working_agent(state).await.is_some_and(|u| u.id == agent);
+    let works = works(state, agent).await;
     Ok(AgentWakeUps {
         on: plan.on,
         minutes: plan.minutes,
@@ -324,11 +348,14 @@ pub async fn edit(
     let before = stored(&state, agent.id).await?.unwrap_or_default();
     let plan = check(&form, &before, me.id)?;
     store(&state, agent.id, &plan).await?;
-    let tx = PLANS.lock().unwrap_or_else(PoisonError::into_inner).get(&state.workspace.id).cloned();
-    if let Some(tx) = tx
-        && working_agent(&state).await.is_some_and(|u| u.id == agent.id)
-    {
-        tx.send_replace(plan);
+    let tx = PLANS.lock().unwrap_or_else(PoisonError::into_inner).get(&(state.workspace.id, agent.id)).cloned();
+    match tx {
+        Some(tx) => {
+            tx.send_replace(plan);
+        }
+        // (An agent whose wake-ups never started, made since the start, say.)
+        None if works(&state, agent.id).await => start_agent(&state, &agent),
+        None => {}
     }
     Ok(Json(shown(&state, agent.id).await?))
 }
@@ -467,6 +494,46 @@ mod tests {
         assert_eq!((shown.minutes, shown.by), (60, Some(ada.id)));
         // Once kept, nothing else is read again.
         assert_eq!(seed(&state, claude.id).await.unwrap(), Plan { on: true, minutes: 60, by: Some(ada.id) });
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn each_agent_has_its_own_wake_ups() {
+        let (state, data, users) = crate::agent_tools::tests::workspace("wakeups-each").await;
+        let (ada, claude) = (&users[0], &users[3]);
+        let aria = crate::agents::another(&state, ada, "aria").await;
+        let me = || CurrentUser(ada.clone());
+        // Turned on for one agent, the other's stay as they were.
+        let form = AgentWakeUps { on: true, minutes: 30, ..AgentWakeUps::default() };
+        let _ = edit(State(state.clone()), me(), Path(aria.id), Json(form)).await.unwrap();
+        let Json(hers) = view(State(state.clone()), me(), Path(aria.id)).await.unwrap();
+        let Json(mine) = view(State(state.clone()), me(), Path(claude.id)).await.unwrap();
+        assert_eq!((hers.on, hers.minutes, hers.by), (true, 30, Some(ada.id)));
+        assert!(!mine.on);
+        // Each its own last wake-up, and the environment seeds only the first agent's (the configuration's).
+        crate::db::set_setting(&state.db, &last_key(aria.id), Some("1000")).await.unwrap();
+        assert_eq!((last_wake(&state, aria.id).await, last_wake(&state, claude.id).await), (Some(1000), None));
+        // Each its own task, by workspace and agent: stopping one leaves the other's.
+        let (tx_aria, _rx_aria) = watch::channel(Plan { on: true, minutes: 30, by: Some(ada.id) });
+        let (tx_claude, _rx_claude) = watch::channel(Plan::default());
+        {
+            let mut plans = PLANS.lock().unwrap_or_else(PoisonError::into_inner);
+            plans.insert((state.workspace.id, aria.id), tx_aria);
+            plans.insert((state.workspace.id, claude.id), tx_claude);
+        }
+        stop_agent(&state, aria.id);
+        {
+            let plans = PLANS.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(!plans.contains_key(&(state.workspace.id, aria.id)));
+            assert!(plans.contains_key(&(state.workspace.id, claude.id)));
+        }
+        assert!(!_rx_aria.borrow().on, "a removed agent's wake-ups end");
+        PLANS.lock().unwrap_or_else(PoisonError::into_inner).remove(&(state.workspace.id, claude.id));
+        // A removed agent's wake-ups are no one's to set.
+        crate::agents::remove(&state, ada, &aria, false).await.unwrap();
+        let gone = view(State(state.clone()), me(), Path(aria.id)).await;
+        assert!(matches!(gone, Err(ApiError::NotFound(_))), "{gone:?}");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
