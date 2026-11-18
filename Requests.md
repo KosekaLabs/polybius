@@ -4,6 +4,13 @@ Open requests for Polybius, newest batch first. From 2026-11-18 they are **Monda
 
 **Before any change:** read `AGENTS.md` (its rules, among them "Content flows behind, never cut"), `Base.md`, `Blueprint.md` and the end of `Log.md`, and understand the parts of the code a request touches before writing any (Amon's wish: a thorough understanding first).
 
+## 2026-11-18, from Amon (22:21 UTC), on a computer
+
+1. **The terminal draws garbage after a pasted block.** Pasting a multi-line block of commands into a terminal leaves the screen garbled: lines drawn over each other, fragments of earlier lines left behind (`/datata/…`, `-agent monday`), and the pasted text shown in inverse video. The commands themselves ran fine. Likely the shell's idea of the terminal's width differs from the drawn one (send the size on every fit and resize, before the first prompt), plus readline's highlight of pasted text (bracketed paste's "active region"), which can be turned off or themed. The screen must stay clean.
+2. **Copy and Run on a one-line code block** sit too big and too low: on a single line they look far apart and close to the block's bottom edge (on blocks of several lines they look right). Centre them vertically on one-line blocks, with the same inset as on taller ones.
+3. **Number fields show the browser's up/down arrows and no value** (Settings → Agents → an agent's subagents field, and other number fields in Settings on a computer): the + and − beside it seem to do nothing visible, so nobody can tell how many subagents an agent may run. Hide the browser's spin arrows everywhere, always show the value (and a word such as "No limit" where that applies), and make + and − change it visibly.
+4. **A new agent starts with every setting filled in.** Adding Monday left the model unchosen (a choice to make before it could work). Every setting of a new agent gets its default at creation (the model, the effort, the permissions, the subagents, the session limit, the memory, and the rest), so it can be talked to at once, then changed.
+
 ## 2026-11-18, from Amon (21:49–21:51 UTC), for phones and computers
 
 1. **(Amon's 1) An unread mark that came back.** After an update notice, the unread ring on a channel's picture stayed: Amon opened the channel, went elsewhere, came back, and the ring came back for the very same message. It stopped later (maybe once Quentin posted). Find the cause (the update notice? a push posted in someone's name? the same person on a phone and a computer at once?) and make sure it cannot happen again.
