@@ -449,7 +449,7 @@ pub fn attachments_view(
 /// A voice message: play and pause, a bar whose knob one drags to seek, the speed (1× to 3×), and the transcript. It
 /// plays in the app's one player (`player.rs`), so it goes on while the person looks elsewhere, and it starts where they
 /// last stopped (`channel` and `author` are its message's).
-fn voice_player(
+pub(crate) fn voice_player(
     store: Store,
     attachment: Attachment,
     (channel, author): (Id, Id),
