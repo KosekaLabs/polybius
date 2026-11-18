@@ -513,7 +513,8 @@ async fn post_note(store: Store, channel_id: Id, body: String, attachments: Vec<
 
 /// Changes a note's message (and adds files to it).
 async fn patch_note(store: Store, id: Id, body: String, attachments: Vec<Id>) -> api::ApiResult<Message> {
-    let message = api::patch::<Message>(&format!("/api/messages/{id}"), &EditMessage { body, attachments }).await?;
+    let message =
+        api::patch::<Message>(&format!("/api/messages/{id}"), &EditMessage { body, attachments, remove: Vec::new() }).await?;
     show(store, &message);
     Ok(message)
 }

@@ -214,7 +214,7 @@ mod tests {
         // Its words are kept, for each reader to see it in their language.
         assert_eq!(again.notice, Some(words.into()));
         // Nobody edits it, not even its agent.
-        let edit = polybius_protocol::EditMessage { body: "Mine now.".into(), attachments: Vec::new() };
+        let edit = polybius_protocol::EditMessage { body: "Mine now.".into(), attachments: Vec::new(), remove: Vec::new() };
         let edited = crate::chat::edit_message(
             axum::extract::State(state.clone()),
             crate::auth::CurrentUser(agent.clone()),

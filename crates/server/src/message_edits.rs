@@ -238,7 +238,7 @@ mod tests {
                 State(state.clone()),
                 CurrentUser(ada.clone()),
                 Path(posted.id),
-                Json(EditMessage { body: body.into(), attachments: Vec::new() }),
+                Json(EditMessage { body: body.into(), attachments: Vec::new(), remove: Vec::new() }),
             )
         };
         // Never edited: its one version is its text, from its posting.
@@ -318,7 +318,7 @@ mod tests {
             State(state.clone()),
             CurrentUser(ada.clone()),
             Path(posted.id),
-            Json(EditMessage { body: "Third.".into(), attachments: Vec::new() }),
+            Json(EditMessage { body: "Third.".into(), attachments: Vec::new(), remove: Vec::new() }),
         )
         .await
         .unwrap()
