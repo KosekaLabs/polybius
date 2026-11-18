@@ -325,6 +325,9 @@ pub fn menu_button(store: Store) -> View {
             class=move || if store.sidebar_retracted.get() { "btn btn-icon btn-glass relative" } else { "btn btn-icon btn-glass relative md:hidden" },
             aria-label=tr("Open the menu"),
             title=tr("Open the menu"),
+            // (A press leaves the focus where it was: the message box keeps it, and Polybius's own keyboard stays,
+            // under the sidebar's veil, as the system's does.)
+            on:mousedown=|e: web_sys::MouseEvent| e.prevent_default(),
             on:click=move |_| store.show_sidebar(),
         ) {
             (icon("hamburger-menu", "h-5 w-5"))
@@ -452,6 +455,8 @@ pub fn App() -> View {
                     div(
                         class=move || if sidebar_open.get() { "sidebar-veil open" } else { "sidebar-veil" },
                         aria-hidden="true",
+                        // (The message box keeps the focus, and Polybius's own keyboard is there again.)
+                        on:mousedown=|e: web_sys::MouseEvent| e.prevent_default(),
                         on:click=move |_| store.sidebar_open.set(false),
                     )
                     aside(class=move || {
