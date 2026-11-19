@@ -749,7 +749,7 @@ fn message_view(
     } else if with_header {
         avatar(store, author, "h-9 w-9 text-xs")
     } else {
-        view! { span(class="block w-9 pt-1/3 text-center text-[10px] tabular-nums text-faint opacity-0 transition-opacity group-hover:opacity-100") { (time::clock(at)) } }
+        view! { span(class="block w-9 pt-1/3 text-center text-[10px] tabular-nums text-faint") { (time::clock(at)) } }
     };
     let header = if with_header && polybius_speaks {
         view! {
