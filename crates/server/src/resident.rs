@@ -1265,7 +1265,7 @@ done
 
     #[tokio::test]
     async fn a_notice_goes_only_into_a_turn_and_a_rollover_closes_once_it_ends() {
-        let place = (9010, None);
+        let place = (9013, None);
         let (sender, mut events) = mpsc::unbounded_channel();
         spawn_with(place, 7, fake_claude("roll"), data(), sender, QUICK).unwrap();
         // With no turn under way, what may only go into one is refused: it begins none.
@@ -1295,7 +1295,7 @@ done
         assert_eq!(closed, Some(Why::Rolled));
         assert!(!is_live(place));
         // One with nothing to do closes at once.
-        let idle = (9011, None);
+        let idle = (9014, None);
         let (sender, mut events) = mpsc::unbounded_channel();
         spawn_with(idle, 7, fake_claude("roll"), data(), sender, QUICK).unwrap();
         send(idle, "hello").await.unwrap();
