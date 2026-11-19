@@ -569,6 +569,28 @@ async fn say(state: &AppState, channel: Id, by: Id, said: Words) {
     }
 }
 
+/// Tells every agent something of an update or a restart (who started it, its build done, the restart beginning), as a
+/// small notice: into each session's turn under way, else with its next input, and kept for its `notices` tool (see
+/// `work::tell_every_session`); its `session` tool says how the update goes.
+async fn tell_agents(text: &str) {
+    let reached = crate::work::tell_every_session(text).await;
+    tracing::info!("The agents' sessions are told of the update ({reached})");
+}
+
+/// Who did something, in words for the agents: `Ada`, or `Claude, for Ada` when an agent did it for someone.
+fn by_whom(who: &User, asker: Option<&User>) -> String {
+    match asker {
+        Some(asker) if asker.id != who.id => format!("{}, for {}", who.display_name, asker.display_name),
+        _ => who.display_name.clone(),
+    }
+}
+
+/// The time of day now, as the agents read it (`14:05 UTC`).
+fn time_now() -> String {
+    let at = crate::db::utc(now());
+    format!("{} UTC", at.get(11..16).unwrap_or(&at))
+}
+
 /// What was done, and for whom, when the agent did it for someone: "Updated to v1 · abc1234, asked by Ada".
 fn asked_by(done: Words, asker: Option<&User>) -> Words {
     match asker {
@@ -591,6 +613,13 @@ pub async fn start(state: &AppState, who: &User, asker: Option<&User>, target: T
     tracing::info!("{} updates Polybius to {version}, from {}", who.username, ready.target.source);
     let doing = asked_by(words("Updating to {version}").with("version", &version), asker);
     let notice = announce(state, who.id, words("{doing}…").with("doing", doing.clone())).await;
+    tell_agents(&format!(
+        "{} started an update of Polybius to {version} at {}. It builds now (your `session` tool says how far it is); \
+         then Polybius restarts, once the work under way ends, and wakes every agent once it is back.",
+        by_whom(who, asker),
+        time_now()
+    ))
+    .await;
     let (state, who, asker, answer) = (state.clone(), who.clone(), asker.map(|a| a.id), commit.clone());
     tokio::spawn(async move {
         let _running = running;
@@ -658,6 +687,13 @@ async fn run(
     }
     let printed = try_binary(&binary).await?;
     note(&log, &format!("The new binary answers: {printed}"));
+    let version = named(Some(&target.followed), commit);
+    tell_agents(&format!(
+        "The update to {version} finished building at {}, and the new version answers: Polybius installs it and \
+         restarts next.",
+        time_now()
+    ))
+    .await;
     step(commit, words("Backing up the database"), started_at);
     let backed_up = back_up(state).await?;
     note(&log, &backed_up);
@@ -1008,6 +1044,15 @@ async fn restart(
     swap: impl FnOnce() -> Result<(), String>,
 ) -> String {
     let wait = agent_wait(what);
+    tell_agents(&format!(
+        "{what} restarts Polybius: the restart begins at {}. It waits for the work under way to end ({} minutes at most, \
+         then {} more for what is still at work), then restarts, and wakes every agent once it is back. Finish or commit \
+         what is under way, and start nothing long.",
+        time_now(),
+        AGENT_WAIT.as_secs() / 60,
+        LAST_CALL.as_secs() / 60
+    ))
+    .await;
     restart_with(state, &wait, watcher(state, notice, doing), swap, || replace_process(&state.layout)).await
 }
 
@@ -1273,11 +1318,24 @@ fn outcome(restart: &Restart) -> Words {
     }
 }
 
+/// A sentence of Polybius's own as part of another: its first letter lowered (`Updated to…` → `updated to…`).
+fn lowered(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_lowercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
 /// Called once the server serves: says what the restart brought, if an update or a rollback asked for it, changing its
 /// notice in place (or, for an update an earlier version started, in a message of its own where it told it began).
 pub fn started(state: &AppState) {
     let mut record = read_record(&state.layout);
-    let Some(restart) = record.restart.take() else { return };
+    let Some(restart) = record.restart.take() else {
+        // (Restarted on the server, not by an update: the agents are woken all the same.)
+        crate::wakeups::serving("restarted on the server".to_owned());
+        return;
+    };
     if let Err(e) = write_record(&state.layout, &record) {
         tracing::warn!("Could not note that the restart is done: {e}");
     }
@@ -1306,6 +1364,14 @@ pub fn started(state: &AppState) {
             Some(id) => crate::auth::user_by_id(&state.db, id).await.ok().flatten(),
             None => None,
         };
+        // Every agent is woken, told what the restart was and who did it (see `wakeups::after_restart`).
+        let who = crate::auth::user_by_id(&state.db, restart.by).await.ok().flatten();
+        let what = body.english();
+        let what = match &who {
+            Some(who) => format!("{} by {}", lowered(&what), by_whom(who, asker.as_ref())),
+            None => lowered(&what),
+        };
+        crate::wakeups::serving(what);
         let body = asked_by(body, asker.as_ref());
         match (restart.notice, restart.channel) {
             (Some(message), _) => tell(&state, Some(Notice { message }), body).await,
@@ -1321,6 +1387,21 @@ pub fn started(state: &AppState) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_restart_was_reads_within_a_sentence() {
+        assert_eq!(lowered("Updated to dev · abc1234"), "updated to dev · abc1234");
+        assert_eq!(lowered(""), "");
+        let someone = |id: i64, name: &str| -> User {
+            serde_json::from_value(serde_json::json!({ "id": id, "username": name.to_lowercase(), "display_name": name }))
+                .unwrap()
+        };
+        let (ada, claude) = (someone(1, "Ada"), someone(3, "Claude"));
+        assert_eq!(by_whom(&ada, None), "Ada");
+        assert_eq!(by_whom(&claude, Some(&ada)), "Claude, for Ada");
+        assert_eq!(by_whom(&ada, Some(&ada)), "Ada");
+        assert!(time_now().ends_with(" UTC") && time_now().len() == 9);
+    }
 
     /// The tests that start an update take turns: there is one update at a time.
     pub(crate) async fn one_update_at_a_time() -> tokio::sync::MutexGuard<'static, ()> {

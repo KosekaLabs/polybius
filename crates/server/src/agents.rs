@@ -836,6 +836,8 @@ pub(crate) async fn make(
     for person in crate::auth::all_users(&state.db).await?.into_iter().filter(|u| !u.is_agent) {
         open_direct_between(state, &user, person.id).await;
     }
+    // Its wake-ups on from the start, every hour, with the rights of the head who added it.
+    crate::wakeups::on_for_new_agent(state, user.id, me.id).await;
     crate::wakeups::start_agent(state, &user);
     tracing::info!("{} made the agent {} (@{})", me.username, user.display_name, user.username);
     Ok(user)
@@ -1285,6 +1287,17 @@ async fn carry_kept(state: AppState, pending: crate::pending::Pending, again: bo
 /// conversation with them, which goes on from one wake-up to the next. It says something only with its tools: its final
 /// text is never posted, only where its changes went.
 pub(crate) async fn wake_up(state: &AppState, agent: &User, minutes: i64, by: Option<Id>) -> Result<(), String> {
+    wake_up_with(state, agent, minutes, by, None).await
+}
+
+/// A wake-up of the agent `agent` in its wake-ups' thread (see `wake_up`) for something Polybius says (`words`): the
+/// server restarted, say (see `wakeups::after_restart`).
+pub(crate) async fn wake_up_saying(state: &AppState, agent: &User, by: Option<Id>, words: &str) -> Result<(), String> {
+    wake_up_with(state, agent, polybius_protocol::DEFAULT_WAKE_MINUTES, by, Some(words)).await
+}
+
+/// `wake_up`, told `told` rather than that it is its scheduled wake-up, when given.
+async fn wake_up_with(state: &AppState, agent: &User, minutes: i64, by: Option<Id>, told: Option<&str>) -> Result<(), String> {
     let config = config_of(&state.db, agent).await.ok_or("there is no agent")?;
     // (In its own folders.)
     let state = &state_for(state, agent.id).await;
@@ -1326,15 +1339,18 @@ pub(crate) async fn wake_up(state: &AppState, agent: &User, minutes: i64, by: Op
     let thread = crate::chat::thread_messages(&state.db, root).await.map_err(said)?;
     let mut message = thread.last().cloned().ok_or("the thread is empty")?;
     message.author_id = head.id;
-    let standing = format!(
-        "No one has written: this is your scheduled wake-up, {every}, set up by {head}, a head of the workspace, with \
-         their rights. It is tied to no channel. Do what is due by your memory and the workspace's {instructions}: \
-         follow what is under way and act on what needs it. Say something only with your workspace tools (send here, \
-         or post where it belongs, to whoever should know); nothing you write otherwise is posted. If nothing needs a \
-         person, send nothing and answer only the word quiet.",
-        head = head.display_name,
-        instructions = crate::work::INSTRUCTIONS
-    );
+    let standing = match told {
+        Some(told) => format!("{told} (With the rights of {head}, a head of the workspace.)", head = head.display_name),
+        None => format!(
+            "No one has written: this is your scheduled wake-up, {every}, set up by {head}, a head of the workspace, with \
+             their rights. It is tied to no channel. Do what is due by your memory and the workspace's {instructions}: \
+             follow what is under way and act on what needs it. Say something only with your workspace tools (send \
+             here, or post where it belongs, to whoever should know); nothing you write otherwise is posted. If nothing \
+             needs a person, send nothing and answer only the word quiet.",
+            head = head.display_name,
+            instructions = crate::work::INSTRUCTIONS
+        ),
+    };
     let place = (channel.id, Some(root));
     let job = crate::jobs::Job::begin(state, &channel, place, agent.id, head.id);
     let thinking = |active| Event::Thinking { channel_id: place.0, thread_root: place.1, user_id: agent.id, active };

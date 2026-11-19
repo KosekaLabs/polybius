@@ -1432,6 +1432,10 @@ impl Task {
             }),
             (None, false) => None,
         };
+        if restarting && working {
+            // It carries on here once the server is back (see `wakeups`).
+            crate::wakeups::cut_by_restart(&self.state, self.me.id, self.at, self.asker.id).await;
+        }
         let changes = if restarting && answer.is_some() {
             // What it committed in time comes onto the main branch.
             let mut changes = self.bring_in(Landing::Main, false).await;
