@@ -609,6 +609,15 @@ pub async fn serve(layout: Layout) -> Result<()> {
         .layer(TraceLayer::new_for_http());
 
     let first = tokio::net::TcpListener::bind(addr).await.context(format!("Could not listen on {addr}."))?;
+    // The sessions their keepers held through the restart are taken back first, before anything runs again (see
+    // `keeper`).
+    let said = deploy::restart_said(&state).await;
+    for workspace in install.all() {
+        let adopted = work::adopt_all(&workspace, &said).await;
+        if !adopted.is_empty() {
+            tracing::info!("{} of the agents' sessions were taken back after the restart", adopted.len());
+        }
+    }
     deploy::started(&state);
     // A workspace in the legacy layout moves to the new one once this version has served a while (see `migrate`).
     layout::migrate::schedule(&state);

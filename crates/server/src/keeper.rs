@@ -544,7 +544,10 @@ pub async fn end_left(sockets: &Path) -> usize {
     let mut ended = 0;
     for entry in entries.flatten() {
         let socket = entry.path().join(SOCKET);
-        if !entry.file_name().to_string_lossy().starts_with("session-") || !socket.exists() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(place) = name.strip_prefix("session-").and_then(place_named) else { continue };
+        // (A session the server took back is its own again.)
+        if !socket.exists() || crate::resident::is_live(place) {
             continue;
         }
         match Link::connect(&socket).await {
@@ -566,6 +569,13 @@ pub async fn end_left(sockets: &Path) -> usize {
         }
     }
     ended
+}
+
+/// The place a session's folder is named after (`<channel>-<thread or 0>`, see `layout::place_name`).
+fn place_named(name: &str) -> Option<crate::jobs::Place> {
+    let (channel, thread) = name.split_once('-')?;
+    let thread: polybius_protocol::Id = thread.parse().ok()?;
+    Some((channel.parse().ok()?, (thread != 0).then_some(thread)))
 }
 
 /// `systemd-run`, when the server runs under the user's systemd (its `XDG_RUNTIME_DIR` holds the user manager's bus):

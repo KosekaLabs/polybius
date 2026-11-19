@@ -60,6 +60,7 @@ pub(crate) mod unmerged;
 pub(crate) mod view;
 
 pub use session::{resident_told, resident_work};
+pub(crate) use session::{adopt_all, taken_back};
 
 /// The admin changed how long `agent`'s sessions may run: its sessions running have the new limit at once (a piece of
 /// work run once keeps the limit it started with).
@@ -305,6 +306,12 @@ pub async fn safe_point(wait: &Wait, mut told: impl FnMut(Waiting)) -> Quiet {
         };
     }
     tell(Waiting::Closing);
+    // The sessions their keepers hold are let go, at work or not: they live on through the restart, and the server back
+    // from it takes them again (see `keeper`, `session::adopt_all`).
+    let released = session::release_all(wait.among, wait.closing, RELEASED).await;
+    if released > 0 {
+        tracing::info!("{released} of the agent's sessions are let go for the restart, their keepers holding them on");
+    }
     if done {
         session::retire_all(wait.among, wait.closing).await;
     } else {
@@ -314,6 +321,10 @@ pub async fn safe_point(wait: &Wait, mut told: impl FnMut(Waiting)) -> Quiet {
     let turn = tokio::time::timeout(wait.closing, TURN.lock()).await.ok();
     Quiet { _turn: turn }
 }
+
+/// What a session its keeper holds is told as a restart lets it go, into its turn under way.
+const RELEASED: &str = "A note from Polybius: Polybius restarts now. Your session lives on through it (your subagents and \
+     background tasks too); for a few seconds your workspace tools do not answer, and Polybius tells you once it is back.";
 
 /// Holds a safe point if nothing is at work (among the places `among` takes): from then on nothing new starts. A
 /// request let in just before is seen, and then nothing is held. Answers whether it holds one.

@@ -153,6 +153,10 @@ where
         if only.as_ref().is_some_and(|only| !only.contains(&pending.message)) {
             continue;
         }
+        // (A session taken back after the restart answers it: see `work::session::adopt_all`.)
+        if crate::work::taken_back(pending.message) {
+            continue;
+        }
         if now - pending.at > KEPT_FOR {
             tracing::warn!("The request of message {} to the agent is too old to run again: it is dropped", pending.message);
             dropped.push(pending);

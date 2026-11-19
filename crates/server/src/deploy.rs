@@ -1318,6 +1318,22 @@ fn outcome(restart: &Restart) -> Words {
     }
 }
 
+/// What the restart the server starts from was, for the agents (`updated to dev · abc1234 by Ada`): from what the
+/// version before left (see `Record`), else that it was restarted on the server.
+pub async fn restart_said(state: &AppState) -> String {
+    let Some(restart) = read_record(&state.layout).restart else { return "restarted on the server".to_owned() };
+    let what = lowered(&outcome(&restart).english());
+    let user = |id: Id| async move { crate::auth::user_by_id(&state.db, id).await.ok().flatten() };
+    let asker = match restart.asked_by {
+        Some(id) => user(id).await,
+        None => None,
+    };
+    match user(restart.by).await {
+        Some(who) => format!("{what} by {}", by_whom(&who, asker.as_ref())),
+        None => what,
+    }
+}
+
 /// A sentence of Polybius's own as part of another: its first letter lowered (`Updated to…` → `updated to…`).
 fn lowered(text: &str) -> String {
     let mut chars = text.chars();

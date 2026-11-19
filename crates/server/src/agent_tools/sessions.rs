@@ -64,6 +64,10 @@ pub(super) async fn sessions(state: &AppState, caller: &Caller) -> Result<Value,
         if Some(place) == caller.place {
             shown["this_one"] = json!(true);
         }
+        // (Held by its keeper, it lives on through Polybius's restarts, its subagents and background tasks too.)
+        if crate::resident::is_kept(place) {
+            shown["lives_through_restarts"] = json!(true);
+        }
         let asker = crate::resident::asker(place).or(job.map(|j| j.asker_id));
         if let Some(asker) = asker.and_then(username) {
             shown["for"] = json!(asker);

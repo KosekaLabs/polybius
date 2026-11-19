@@ -75,9 +75,10 @@ pub async fn end(db: &Db, agent: Id, place: Place) {
     }
 }
 
-/// The agent `agent`'s work found under way, taken (the rows go): what a restart, a crash or anything else that
-/// stopped the server cut short, oldest first.
-pub async fn take(db: &Db, agent: Id) -> Vec<UnderWay> {
+/// The agent `agent`'s work found under way, taken (the rows go), but in the places `except` takes (its sessions taken
+/// back after the restart, whose work goes on): what a restart, a crash or anything else that stopped the server cut
+/// short, oldest first.
+pub async fn take(db: &Db, agent: Id, except: impl Fn(Place) -> bool) -> Vec<UnderWay> {
     let conn = db.conn().await;
     let read = async {
         let mut found = Vec::new();
@@ -90,16 +91,26 @@ pub async fn take(db: &Db, agent: Id) -> Vec<UnderWay> {
             .await?;
         while let Some(row) = rows.next().await? {
             let thread: Id = row.get(1)?;
+            let place: Place = (row.get(0)?, (thread != 0).then_some(thread));
+            if except(place) {
+                continue;
+            }
             let subagents: String = row.get(4)?;
             found.push(UnderWay {
-                place: (row.get(0)?, (thread != 0).then_some(thread)),
+                place,
                 asker: row.get(2)?,
                 since: row.get(3)?,
                 subagents: serde_json::from_str(&subagents).unwrap_or_default(),
             });
         }
         drop(rows);
-        conn.execute("DELETE FROM agent_under_way WHERE agent_id = ?1", [agent]).await?;
+        for taken in &found {
+            conn.execute(
+                "DELETE FROM agent_under_way WHERE agent_id = ?1 AND channel_id = ?2 AND thread_root = ?3",
+                (agent, taken.place.0, taken.place.1.unwrap_or(0)),
+            )
+            .await?;
+        }
         Ok::<_, turso::Error>(found)
     };
     read.await.unwrap_or_else(|e| {
@@ -172,10 +183,13 @@ mod tests {
         begin(&state.db, agent, there, bo).await;
         // One ended as usual.
         end(&state.db, agent, here).await;
-        let found = take(&state.db, agent).await;
+        // (Not where its session was taken back after the restart: its work goes on.)
+        begin(&state.db, agent, (8, None), ada).await;
+        let found = take(&state.db, agent, |place| place == (8, None)).await;
         assert_eq!(found.len(), 1);
         assert_eq!((found[0].place, found[0].asker, found[0].subagents.as_slice()), (there, bo, &running[..]));
-        assert!(take(&state.db, agent).await.is_empty(), "taken once");
+        assert!(take(&state.db, agent, |_| true).await.is_empty(), "taken once, and kept where the work goes on");
+        assert_eq!(take(&state.db, agent, |_| false).await.len(), 1);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

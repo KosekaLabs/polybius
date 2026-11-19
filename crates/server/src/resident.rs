@@ -130,7 +130,7 @@ pub struct State {
 }
 
 impl State {
-    fn new(now: Instant) -> Self {
+    pub fn new(now: Instant) -> Self {
         State {
             pending: 0,
             running: false,
@@ -165,6 +165,9 @@ pub enum Why {
     /// It rolled over (its context nearly full, see `rollover`): once its turn ended, with its overtime at most for its
     /// background tasks.
     Rolled,
+    /// The server let it go for a restart, its keeper holding it on (see `keeper`): it did not close, and the server
+    /// back from the restart takes it again.
+    Released,
 }
 
 /// Why a message was not sent into a session.
@@ -308,6 +311,10 @@ struct Session {
     /// When it was first found rolling with no turn under way: its overtime runs from then.
     wrapped: Mutex<Option<Instant>>,
     stop: Notify,
+    /// The server lets it go, its keeper holding it on (see `release`).
+    release: Notify,
+    /// Its keeper holds it, apart from the server (see `keeper`).
+    kept: bool,
     /// Its reader looks again at whether it should close.
     check: Notify,
     phase: watch::Sender<Phase>,
@@ -425,6 +432,59 @@ pub fn life(place: Place) -> Option<(Duration, Option<Duration>, bool)> {
     Some((Instant::now().saturating_duration_since(state.spawned), session.limits().limit, state.warned))
 }
 
+/// Whether a place's live session is held by its keeper, apart from the server (see `keeper`).
+pub fn is_kept(place: Place) -> bool {
+    find(place).is_some_and(|session| session.kept)
+}
+
+/// A place's session closes once it has nothing to do, as a retired one does, without waiting for it (one taken back
+/// after an update renews itself so: see `work::session::adopt`). Answers whether one was live there.
+pub fn renew_when_idle(place: Place) -> bool {
+    let Some(session) = find(place) else { return false };
+    session.retiring.store(true, Ordering::SeqCst);
+    session.check.notify_one();
+    true
+}
+
+/// Lets a place's kept session go, for a restart: it does not close, its keeper holding it on, and its happenings end
+/// with `Happening::Closed { why: Some(Why::Released) }`. Waits until it has let it go. Answers whether one was kept
+/// there.
+pub async fn release(place: Place) -> bool {
+    let Some(session) = find(place).filter(|s| s.kept) else { return false };
+    let mut phase = session.phase.subscribe();
+    session.release.notify_one();
+    let _ = phase.wait_for(|p| *p == Phase::Closed).await;
+    true
+}
+
+/// What a session's state is, to keep for the server back from a restart (see `adopt`): its state, how long it has
+/// lived, and its limit.
+pub fn kept_state(place: Place) -> Option<(State, Duration, Option<Duration>)> {
+    let session = find(place)?;
+    let state = *session.state();
+    Some((state, Instant::now().saturating_duration_since(state.spawned), session.limits().limit))
+}
+
+/// Takes back a session its keeper held through a restart (on `socket`), in the state it was kept in (`state`, and how
+/// long it had lived, `age`): its keeper says again what the server before had not taken.
+#[allow(clippy::too_many_arguments)]
+pub async fn adopt(
+    place: Place,
+    asker: Id,
+    protocol: Box<dyn Protocol>,
+    layout: Layout,
+    events: mpsc::UnboundedSender<(Place, Happening)>,
+    limits: Limits,
+    socket: &std::path::Path,
+    mut state: State,
+    age: Duration,
+) -> std::io::Result<()> {
+    let now = Instant::now();
+    state.spawned = now.checked_sub(age).unwrap_or(now);
+    state.last = now;
+    attach(place, asker, protocol, layout, events, limits, socket, state, true).await
+}
+
 /// Whom a place's live session works for now.
 pub fn asker(place: Place) -> Option<Id> {
     find(place).map(|session| session.asker.load(Ordering::SeqCst))
@@ -523,6 +583,7 @@ fn new_session(
     input: Input,
     state: State,
 ) -> Arc<Session> {
+    let kept = matches!(input, Input::Kept(_));
     Arc::new(Session {
         place,
         asker: std::sync::atomic::AtomicI64::new(asker),
@@ -533,6 +594,8 @@ fn new_session(
         rolling: AtomicBool::new(false),
         wrapped: Mutex::new(None),
         stop: Notify::new(),
+        release: Notify::new(),
+        kept,
         check: Notify::new(),
         phase: watch::Sender::new(Phase::Starting),
         stderr: Mutex::new(Vec::new()),
@@ -923,6 +986,7 @@ async fn run(
         let due = tokio::select! {
             biased;
             () = session.stop.notified() => Some(Why::Stopped),
+            () = session.release.notified(), if session.kept => Some(Why::Released),
             line = output.next(&session) => {
                 let Some((seq, line)) = line else { break (None, session.stdin.lock().await.take()) };
                 take(&session, place, &line, &layout, &events);
@@ -946,6 +1010,19 @@ async fn run(
             _ = tick.tick() => look(&session, place, &events),
         };
         let Some(why) = due else { continue };
+        // Let go for a restart: its keeper holds it on, as it is (nothing closed, nothing killed).
+        if why == Why::Released {
+            {
+                let mut live = live();
+                if live.get(&place).is_some_and(|s| Arc::ptr_eq(s, &session)) {
+                    live.remove(&place);
+                }
+            }
+            tracing::info!("The agent's session in channel {} is let go for a restart, its keeper holding it", place.0);
+            session.phase.send_replace(Phase::Closed);
+            let _ = events.send((place, Happening::Closed { why: Some(why) }));
+            return;
+        }
         // Stopped, it is killed now, which also ends a write under way. Otherwise its input is taken only between
         // messages: one being written is taken (it made the session busy again), and the session looked at again.
         if why == Why::Stopped {
@@ -1416,6 +1493,54 @@ done
         assert!(!is_live(place));
         tokio::time::timeout(Duration::from_secs(5), keeper).await.expect("the keeper ends").unwrap();
         std::fs::remove_dir_all(folder("kept")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_kept_session_let_go_for_a_restart_is_taken_back_where_it_was() {
+        let place = (9021, None);
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let sockets = folder("kept-restart").join("sockets");
+        std::fs::create_dir_all(&sockets).unwrap();
+        let socket = sockets.join(crate::keeper::SOCKET);
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let mut command = fake_claude("kept-restart");
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let keeper = tokio::spawn(crate::keeper::serve(listener, command.spawn().unwrap()));
+        use crate::harness::Harness;
+        let protocol = || crate::harness::claude_code::ClaudeCode::at(std::path::Path::new("claude")).protocol(true);
+        attach(place, 7, protocol(), data(), sender, QUICK, &socket, State::new(Instant::now()), false).await.unwrap();
+        assert!(is_kept(place));
+        // It starts a task in the background, answers, and is let go while the task runs.
+        send(place, "go on in the background").await.unwrap();
+        loop {
+            if next(&mut events).await == (Happening::Result { text: "Started it.".into(), is_error: false }) {
+                break;
+            }
+        }
+        let (kept, age, _) = kept_state(place).unwrap();
+        assert!(kept.background && kept.began, "{kept:?}");
+        assert!(release(place).await);
+        assert_eq!(next(&mut events).await, Happening::Closed { why: Some(Why::Released) });
+        assert!(!is_live(place), "let go");
+        // Meanwhile its task ends and it says so to no one: its keeper keeps it.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let (sender, mut events) = mpsc::unbounded_channel();
+        adopt(place, 7, protocol(), data(), sender, QUICK, &socket, kept, age).await.unwrap();
+        assert!(is_live(place) && is_kept(place));
+        assert!(state(place).unwrap().began);
+        // What it said while no server was there comes now, and it goes on: idle, it closes.
+        let mut seen = Vec::new();
+        let why = loop {
+            match next(&mut events).await {
+                Happening::Closed { why } => break why,
+                happening => seen.push(happening),
+            }
+        };
+        assert!(seen.contains(&Happening::Background { running: false }), "{seen:?}");
+        assert!(seen.contains(&Happening::Result { text: "It finished.".into(), is_error: false }), "{seen:?}");
+        assert_eq!(why, Some(Why::Idle));
+        tokio::time::timeout(Duration::from_secs(5), keeper).await.expect("the keeper ends").unwrap();
+        std::fs::remove_dir_all(folder("kept-restart")).unwrap();
     }
 
     #[tokio::test]

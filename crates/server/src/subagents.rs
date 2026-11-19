@@ -123,6 +123,48 @@ pub fn took(place: Place, event: &HarnessEvent) {
     ledger().took(place, event);
 }
 
+/// The subagents at work in `place`, as the ledger has them, for a session its keeper holds through a restart (see
+/// `restore`).
+pub fn snapshot(place: Place) -> Value {
+    let ledger = ledger();
+    let uses: Vec<Value> = ledger
+        .uses
+        .iter()
+        .filter(|(_, (at, _))| *at == place)
+        .map(|(id, (_, stage))| {
+            let stage = match stage {
+                Stage::Asked => "asked",
+                Stage::Running => "running",
+                Stage::Background => "background",
+            };
+            let tasks: Vec<&String> = ledger.tasks.iter().filter(|(_, use_id)| *use_id == id).map(|(t, _)| t).collect();
+            json!({ "id": id, "stage": stage, "tasks": tasks, "description": ledger.descriptions.get(id) })
+        })
+        .collect();
+    Value::Array(uses)
+}
+
+/// Puts back the subagents at work in `place` as `snapshot` kept them: the server back from a restart counts them, and
+/// knows when they end.
+pub fn restore(place: Place, kept: &Value) {
+    let mut ledger = ledger();
+    for kept in kept.as_array().into_iter().flatten() {
+        let Some(id) = kept["id"].as_str() else { continue };
+        let stage = match kept["stage"].as_str() {
+            Some("background") => Stage::Background,
+            Some("running") => Stage::Running,
+            _ => Stage::Asked,
+        };
+        ledger.uses.insert(id.to_owned(), (place, stage));
+        for task in kept["tasks"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            ledger.tasks.insert(task.to_owned(), id.to_owned());
+        }
+        if let Some(description) = kept["description"].as_str() {
+            ledger.descriptions.insert(id.to_owned(), description.to_owned());
+        }
+    }
+}
+
 /// The harness stopped in `place`: its subagents went with it.
 pub fn ended(place: Place) {
     let mut ledger = ledger();

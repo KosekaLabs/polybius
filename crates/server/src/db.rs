@@ -672,6 +672,18 @@ Expired: nobody answered in time.'
         PRIMARY KEY (agent_id, channel_id, thread_root)
     );
     ",
+    // 39: the resident sessions keepers hold (see `work::session::kept`), per agent and place (a conversation, and the
+    // thread in it or 0): what the server back from a restart takes them again with (JSON).
+    "
+    CREATE TABLE agent_kept_sessions (
+        agent_id INTEGER NOT NULL,
+        channel_id INTEGER NOT NULL,
+        thread_root INTEGER NOT NULL,
+        record TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (agent_id, channel_id, thread_root)
+    );
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:
