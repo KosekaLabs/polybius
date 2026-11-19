@@ -66,6 +66,7 @@ mod usage;
 mod version;
 mod wakeups;
 mod welcome;
+mod whereabouts;
 mod workspaces;
 
 fn main() {

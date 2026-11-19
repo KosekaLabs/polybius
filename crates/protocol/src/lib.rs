@@ -723,6 +723,24 @@ pub const CONTEXT_WINDOWS: [u64; 3] = [250_000, 500_000, 1_000_000];
 pub const MIN_CONTEXT_WINDOW: u64 = 100_000;
 pub const MAX_CONTEXT_WINDOW: u64 = 10_000_000;
 
+/// Where a person is, for their time (`PUT /api/me/whereabouts`): the time zone their device is set to (its IANA
+/// name, `Europe/Brussels`), and where it is if they let the app know (latitude and longitude in degrees, how sure in
+/// metres; kept rounded to about a kilometre). `no_location`: the app may not know it (the location kept is forgotten).
+/// What is left out is kept as it was. The answer is what is kept.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Whereabouts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latitude: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub longitude: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accuracy: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_location: bool,
+}
+
 /// How long a person must have been offline for their return to be told to the agent, in minutes.
 pub const WAKE_AWAY_MINUTES: i64 = 5;
 

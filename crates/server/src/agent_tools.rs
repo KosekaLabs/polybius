@@ -8,7 +8,8 @@
 //! (`presence`), where its session stands (`session`), its branches not merged yet (`unmerged`), what its commits
 //! became in a channel (`commits`), what Polybius told
 //! it lately (`notices`), what changed in an edited message (`edits`, see `history`), and its requests and what became
-//! of them (`requests`: its cards never expire, see `approvals`). Everyone in the workspace, person or agent, is a
+//! of them (`requests`: its cards never expire, see `approvals`), what time it is for a person (`time`), and where the
+//! person it works for is (`location`, see `whereabouts`). Everyone in the workspace, person or agent, is a
 //! party, and each has a role: a head, a member or an agent (and in a channel, a lead). When its memory is Polybius's,
 //! it keeps it with them too (`remember`, `recall`, `forget`, `memory_core`: see `memory::tools`).
 //!
@@ -529,6 +530,8 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "commits" => lookups::commits(state, arguments).await,
         "notices" => lookups::notices(state, caller, arguments).await,
         "requests" => lookups::requests(state, caller, arguments).await,
+        "time" => lookups::time_now(state, caller, arguments).await,
+        "location" => Ok(crate::whereabouts::place_of(state, caller.asker.id).await),
         "edits" => history::edits(state, caller, arguments).await,
         "terminal" => terminal_read::terminal(state, caller, calls, arguments, &crate::terminal::shared()).await,
         tool if crate::server_read::TOOLS.contains(&tool) => crate::server_read::call(state, caller, tool, arguments).await,
@@ -999,7 +1002,7 @@ async fn given(state: &AppState, caller: &Caller, messages: &[Message]) -> Optio
 }
 
 /// A time as the tools show it: in UTC, to the minute (`seconds`: to the second).
-fn time(at: i64, seconds: bool) -> String {
+pub(crate) fn time(at: i64, seconds: bool) -> String {
     let time = crate::db::utc(at);
     format!("{} UTC", &time[..if seconds { 19 } else { 16 }])
 }
@@ -1440,6 +1443,24 @@ fn workspace_listing() -> Value {
                 },
             },
         },
+        {
+            "name": "time",
+            "description": "What time it is now for a person, where they are: their time zone (as their device is set), \
+                its offset from UTC today (summer time included), and the date, day and time there; the time in UTC \
+                too. Give every time you write to someone in their own time, with its offset (`19:05 UTC+1`): this \
+                tells you which. Without `party`, the person you work for. Anyone's time zone may be told.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "party": { "type": "string", "description": "A person, as @username." } },
+            },
+        },
+        {
+            "name": "location",
+            "description": "Where the person you work for is, as their device last said it (if they let Polybius know \
+                their location): latitude and longitude, rounded to about a kilometre, how sure, their time zone and \
+                when it was said. Only theirs: never anyone else's, and never pass it on unless they ask.",
+            "inputSchema": { "type": "object", "properties": {} },
+        },
     ] })
 }
 
@@ -1620,7 +1641,9 @@ pub(crate) mod tests {
                 "commits",
                 "notices",
                 "edits",
-                "requests"
+                "requests",
+                "time",
+                "location"
             ]
         );
         assert_eq!(listed["tools"][21]["inputSchema"]["required"], json!(["message"]));
@@ -1629,12 +1652,12 @@ pub(crate) mod tests {
         // The tools that read the server, only when offered.
         let with = listing(true, Offered::Workspace);
         let names: Vec<&str> = with["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names[23..], ["server_list", "server_read", "server_run"]);
+        assert_eq!(names[25..], ["server_list", "server_read", "server_run"]);
         // The memory tools, when its memory is Polybius's; alone, in an import.
         let named = |listed: Value| -> Vec<String> {
             listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
         };
-        assert_eq!(named(listing(true, Offered::WithMemory))[26..], ["remember", "recall", "forget", "memory_core"]);
+        assert_eq!(named(listing(true, Offered::WithMemory))[28..], ["remember", "recall", "forget", "memory_core"]);
         assert_eq!(named(listing(false, Offered::MemoryOnly)), ["remember", "recall", "forget", "memory_core"]);
         assert_eq!(
             server_with(false, Offered::WithMemory).1["args"],
@@ -1644,7 +1667,7 @@ pub(crate) mod tests {
             server_with(true, Offered::MemoryOnly).1["args"],
             json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server", "--memory-only"])
         );
-        assert_eq!(with["tools"][25]["inputSchema"]["required"], json!(["command"]));
+        assert_eq!(with["tools"][27]["inputSchema"]["required"], json!(["command"]));
         assert_eq!(server_with(true, Offered::Workspace).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server"]));
         assert_eq!(server_with(false, Offered::Workspace).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER]));
         assert_eq!(listed["tools"][5]["inputSchema"]["required"], json!(["to", "path"]));

@@ -2033,5 +2033,7 @@
 	"Waiting for a head. It stays open until one decides.": "En attente d’un responsable. La demande reste ouverte jusqu’à ce que l’un d’eux décide.",
 	"Waiting for anyone in this conversation, or a head. It stays open until one decides.": "En attente d’une personne de cette conversation, ou d’un responsable. La demande reste ouverte jusqu’à ce que l’un d’eux décide.",
 	"Waiting for an admin. It stays open until one decides.": "En attente d’un administrateur. La demande reste ouverte jusqu’à ce que l’un d’eux décide.",
-	"{file} updated, approved by {name} and merged with the changes made since.": "{file} mis à jour, approuvé par {name} et fusionné avec les changements faits depuis."
+	"{file} updated, approved by {name} and merged with the changes made since.": "{file} mis à jour, approuvé par {name} et fusionné avec les changements faits depuis.",
+	"That is not a place on Earth.": "Ce n’est pas un lieu sur Terre.",
+	"That time zone is not one Polybius knows.": "Polybius ne connaît pas ce fuseau horaire."
 }

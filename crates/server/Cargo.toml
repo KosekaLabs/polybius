@@ -22,6 +22,8 @@ cookie = "0.18"
 futures-util = "0.3.34"
 getrandom = "0.4.3"
 hkdf = "0.12.4"
+# Each person's time, in their time zone (its rules bundled, so a server without them still has them).
+jiff = { version = "1.0.1", features = ["tzdb-bundle-always"] }
 libc = "0.2.191"
 mabe = { workspace = true }
 p256 = { version = "0.13.2", default-features = false, features = [
