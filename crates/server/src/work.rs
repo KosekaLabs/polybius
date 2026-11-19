@@ -1588,6 +1588,38 @@ pub(crate) async fn data_channels(state: &AppState, asker: &User) -> Result<Vec<
         .collect())
 }
 
+/// What a session's container and tools are made of for `asker` (see `set_up_with`), as far as their rights decide it:
+/// the channels it has a copy of (and may change), the data folders it is given (and may write in), the server folders
+/// it is given (and may write in), and whether it reads the server. A container is made once, as its session starts:
+/// a resident session takes another person's message only when what they would be given is the same (see
+/// `session`), and otherwise ends for a new one.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Fit {
+    copies: Vec<(Id, bool)>,
+    data: Vec<(Id, bool)>,
+    server: Vec<(PathBuf, bool)>,
+    reads_server: bool,
+}
+
+/// What the agent `me`'s container and tools are made of for `asker` (see `Fit`).
+pub(crate) async fn fit(state: &AppState, me: &User, asker: &User) -> Result<Fit, String> {
+    let given = data_channels(state, asker).await?;
+    let copies = given.iter().map(|(channel, _)| (channel.id, true)).collect();
+    let data = given
+        .iter()
+        .filter_map(|(channel, may)| crate::channel_data::access(channel, asker, *may).map(|writes| (channel.id, writes)))
+        .collect();
+    let channels = crate::chat::all_channels(&state.db).await.map_err(|e| e.to_string())?;
+    let folders = crate::agent_access::folders(state, me.id).await;
+    let standing = crate::access::standing(&state.db, asker).await.unwrap_or_else(|_| access::Standing::of(asker));
+    let server = crate::agent_access::mounts(&state.layout, &me.username, &standing, &channels, &folders)
+        .into_iter()
+        .map(|mount| (mount.path, mount.writable))
+        .collect();
+    let reads_server = crate::server_read::offered(state, me, asker).await;
+    Ok(Fit { copies, data, server, reads_server })
+}
+
 /// Stops the agent's work in a channel being archived or deleted, politely, as `who`: what was asked there and not
 /// answered yet is forgotten, its pieces of work under way there are stopped (what they did comes in onto a branch of
 /// its own, as with any stop, while the repository is there) and its sessions there closed. Waits until they have
