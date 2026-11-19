@@ -612,11 +612,7 @@ fn appearance_card() -> View {
         div {
             span(class="label") { (tr("Top of the screen")) }
             (crate::ui::choice(
-                vec![
-                    (ScreenTop::Automatic, tr("Automatic").to_owned()),
-                    (ScreenTop::Under, tr("Always under the app").to_owned()),
-                    (ScreenTop::Band, tr("Under the app, on a band of the background").to_owned()),
-                ],
+                vec![(ScreenTop::Automatic, tr("Automatic").to_owned()), (ScreenTop::Under, tr("Always under the app").to_owned())],
                 move || Some(top.get()),
                 pick_top,
                 "",
@@ -624,7 +620,7 @@ fn appearance_card() -> View {
                 tr("Top of the screen"),
             ))
             p(class="hint") {
-                (tr("For the app on an iPhone's home screen, on this device. Automatic: the app goes under the status bar in a dark mode only. Always under the app: in a light mode too, to see how iOS draws the clock there. On a band of the background: under the app, with a band of the app's background behind the clock, to try keeping iOS's blur off the top line. Close the app and open it again for a change to apply."))
+                (tr("For the app on an iPhone's home screen, on this device. Automatic: the app goes under the status bar in a dark mode only. Always under the app: in a light mode too, to see how iOS draws the clock there. Close the app and open it again for a change to apply."))
             }
             (if crate::appearance::bar_drawn_by_ios() {
                 view! {

@@ -21,10 +21,6 @@ pub enum ScreenTop {
     /// The status bar lies over the app in every mode, with nothing darkening behind it in a light one: a way to see
     /// how iOS really draws its clock over a light app.
     Under,
-    /// Over the app in every mode, on a band of the app's own background as tall as the bar (styles.css): a try at
-    /// keeping iOS 26's blur under its bar (which reaches a little below it, over the page) from the top line, iOS
-    /// taking the colour of what touches the screen's top where it can.
-    Band,
 }
 
 impl ScreenTop {
@@ -33,23 +29,18 @@ impl ScreenTop {
         match self {
             Self::Automatic => "auto",
             Self::Under => "under",
-            Self::Band => "band",
         }
     }
 
     fn of_id(id: Option<&str>) -> Self {
-        match id {
-            Some("under") => Self::Under,
-            Some("band") => Self::Band,
-            _ => Self::Automatic,
-        }
+        if id == Some("under") { Self::Under } else { Self::Automatic }
     }
 }
 
 /// The style an iPhone's status bar asks for: over the app (`black-translucent`, drawn in white) or above it
 /// (`default`, dark on light).
 fn bar_style(dark: bool, top: ScreenTop) -> &'static str {
-    if dark || top != ScreenTop::Automatic { "black-translucent" } else { "default" }
+    if dark || top == ScreenTop::Under { "black-translucent" } else { "default" }
 }
 
 /// The top of the screen this device asks for.
@@ -63,7 +54,7 @@ pub fn set_screen_top(top: ScreenTop) {
     if let Some(s) = storage() {
         let _ = match top {
             ScreenTop::Automatic => s.remove_item(STATUS_BAR_KEY),
-            ScreenTop::Under | ScreenTop::Band => s.set_item(STATUS_BAR_KEY, top.id()),
+            ScreenTop::Under => s.set_item(STATUS_BAR_KEY, top.id()),
         };
     }
     let Some(root) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.document_element()) else { return };
@@ -367,8 +358,6 @@ mod tests {
         assert_eq!(bar_style(false, ScreenTop::Automatic), "default");
         assert_eq!(bar_style(false, ScreenTop::Under), "black-translucent");
         assert_eq!(bar_style(true, ScreenTop::Under), "black-translucent");
-        assert_eq!(bar_style(false, ScreenTop::Band), "black-translucent");
-        assert_eq!(ScreenTop::of_id(Some(ScreenTop::Band.id())), ScreenTop::Band);
         // Kept under one key, one value; anything else is the default.
         assert_eq!(ScreenTop::of_id(Some(ScreenTop::Under.id())), ScreenTop::Under);
         assert_eq!(ScreenTop::of_id(Some("auto")), ScreenTop::Automatic);
@@ -378,13 +367,12 @@ mod tests {
         let html = include_str!("../index.html");
         assert!(html.contains(&format!("localStorage.getItem(\"{STATUS_BAR_KEY}\")")), "index.html reads another key");
         assert!(html.contains(&format!("localStorage.getItem(\"{BACKGROUND_KEY}\")")), "index.html paints from another key");
-        assert!(html.contains("const under = top === \"under\" || top === \"band\""), "index.html compares another value");
-        assert!(html.contains("dataset.statusBar = under ? top : \"auto\""));
+        assert!(html.contains("const under = top === \"under\""), "index.html compares another value");
+        assert!(html.contains("dataset.statusBar = under ? \"under\" : \"auto\""));
         assert!(html.contains("bar.content = dark || under ? \"black-translucent\" : \"default\""));
         // Asked for under the app, a light mode does not darken the top of the screen.
         let css = include_str!("../styles.css");
-        assert!(css.contains(":root[data-mode=\"light\"][data-status-bar=\"auto\"] body::after {"));
-        assert!(css.contains(":root[data-status-bar=\"band\"] body::before {"));
+        assert!(css.contains(":root[data-mode=\"light\"]:not([data-status-bar=\"under\"]) body::after {"));
         assert!(!css.contains(":root[data-mode=\"light\"] body::after"));
     }
 

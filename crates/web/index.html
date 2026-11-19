@@ -25,8 +25,7 @@
 		     screen softly behind the bar, so that its white still reads.
 		     A device may ask for the bar over the app in every mode (Settings, Appearance, "Top of the screen": "Always
 		     under the app", kept as polybius-status-bar = under): then nothing darkens behind it, to see how iOS really
-		     draws its clock over a light app. Or over the app on a band of its own background ("band"): a try at keeping
-		     iOS 26's blur under the bar, which reaches a little below it, off the top line. -->
+		     draws its clock over a light app. -->
 		<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
 		<!-- The browser's own bar (Android's status bar, an installed app's title bar) in the app's background: set from
 		     the theme's --bg as soon as the styles are in (the script after them), then by appearance.rs. -->
@@ -59,8 +58,8 @@
 				document.documentElement.style.backgroundColor = background || (dark ? "#141414" : "#fafafa")
 				// The status bar over the app in a dark mode, above it in a light one, or over it in both if this device
 				// asks (the meta's comment above).
-				const under = top === "under" || top === "band"
-				document.documentElement.dataset.statusBar = under ? top : "auto"
+				const under = top === "under"
+				document.documentElement.dataset.statusBar = under ? "under" : "auto"
 				const bar = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]')
 				if (bar) bar.content = dark || under ? "black-translucent" : "default"
 				// The sidebar's width chosen on this device, on a computer (sidebar_width.rs; themes.css keeps it within
