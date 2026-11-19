@@ -69,7 +69,6 @@ mod signing;
 mod space;
 mod speaking;
 mod subagents;
-mod suggest;
 mod terminal;
 mod told;
 mod under_way;
@@ -390,7 +389,6 @@ fn api() -> Router<AppState> {
         .route("/pulls/{id}/conflicts", get(conflicts::list))
         .route("/pulls/{id}/resolve", post(conflicts::resolve).layer(DefaultBodyLimit::max(32 * 1024 * 1024)))
         .route("/channels/{id}/messages", get(chat::list_messages).post(chat::post_message))
-        .route("/suggest", post(suggest::suggest_words))
         .route("/channels/{id}/reads", get(reads::list).post(reads::read))
         .route("/reads", get(reads::mine))
         .route("/channels/{id}/voice-positions", get(voice::positions))
