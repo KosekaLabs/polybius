@@ -20,13 +20,16 @@
 // for capitals; the delete key repeats while held, then by words; two spaces end a sentence; held and slid, the space
 // bar moves the caret. A sentence starts with a capital. New line breaks the line and tab writes a tab (either chooses
 // in the list of parties an @ opened, as Enter and Tab do). It suggests nothing. Swiped down, it follows the finger and
-// goes (or comes back up, let go early); a tap outside it and the box puts it away too. It has no send key: the box
-// shows its own, under itself, while this keyboard types (prompt.js).
+// goes (or comes back up, let go early); a tap outside it and the box puts it away too. It has no send key: a thin bar
+// lies right above it, across its width, as a phone's home indicator does. Swiped down from the bar, the keyboard
+// follows the finger and goes past a distance, else springs back; swiped up, a tint and a blur rise over everything
+// behind the keyboard, stronger as the finger goes, and let go past a distance the message is sent (the box's
+// `send()`; with nothing to send, the tint stays faint and nothing goes). A screen reader's tap on the bar sends.
 //
 // The box hands it what it needs while it has the focus (`show(hooks)`, `hide(hooks)`):
 //
 //   {root, editor, text() → {before, after, code}, insert(text), backspace(byWord), enter(), tab(),
-//    replace(before, after, text), move(steps) → moved, blur()}
+//    replace(before, after, text), move(steps) → moved, blur(), ready() → something to send, send()}
 //
 // and says when its text changed by itself (`changed(hooks)`: a message sent, a draft put back), so Shift follows.
 //
@@ -239,6 +242,11 @@ const SWIPE_AWAY = 64
 const SWIPE_FLICK = 0.45
 // How long the keyboard takes to come and go, unless the page says (`--keyboard-slide`, themes.css).
 const SLIDE_MS = 280
+// The bar above the keyboard: how far a finger goes before its way counts (pixels), how far up sends, and how strong
+// the tint grows when there is nothing to send.
+const GRIP_START = 6
+const SEND_PULL = 110
+const EMPTY_PULL = 0.3
 
 let sheet = null
 let panel = null
@@ -252,6 +260,8 @@ let lastSpace = 0
 const presses = new Map() // pointer id → {key, button, ...}
 let repeatTimer = 0
 let drag = null // a finger taking the keyboard down: {id, from, offset, trail}
+let grip = null // a finger on the bar above it: {id, y, way ("up", or none yet), armed}
+let gripLifted = 0 // when a finger last left the bar (its click sends nothing more)
 let slide = {up: false, timer: 0, room: 0}
 let tap = null // a finger down outside the keyboard and the box: {x, y, time, target}
 let refreshFrame = 0
@@ -310,8 +320,16 @@ function build() {
 	const alternatives = element("div", "pkb-alternatives")
 	alternatives.setAttribute("aria-hidden", "true")
 	alternatives.hidden = true
-	panel.append(keys, preview, alternatives)
-	parts = {keys, preview, alternatives}
+	// The bar right above the keys, and the tint it raises over everything behind the keyboard (beside the pane: a fixed
+	// element inside it would move with it).
+	const bar = element("div", "pkb-grip")
+	bar.setAttribute("role", "button")
+	bar.append(element("span", "pkb-grip-line"))
+	const pull = element("div", "pkb-pull")
+	pull.setAttribute("aria-hidden", "true")
+	pull.hidden = true
+	panel.append(bar, keys, preview, alternatives)
+	parts = {keys, preview, alternatives, bar, pull}
 
 	// Nothing here ever takes the focus from the message box.
 	for (const type of ["pointerdown", "mousedown", "touchstart"]) {
@@ -326,14 +344,14 @@ function build() {
 	// A key pressed without a finger (a screen reader's double tap, a switch): its click.
 	panel.addEventListener("click", onKeyClick)
 	panel.addEventListener("contextmenu", (event) => event.preventDefault())
-	document.body.append(panel)
+	document.body.append(pull, panel)
 }
 
 // The keyboard lies in the app's own layer (`.app-root`, the box's), above its panes, the sidebar and its veil (whose
 // sidebar stops above it), under the dialogs (keyboard.css); the body only without one.
 function home(hooks) {
 	const root = hooks?.root?.closest?.(".app-root") ?? document.body
-	if (panel.parentNode !== root) root.append(panel)
+	if (panel.parentNode !== root) root.append(parts.pull, panel)
 }
 
 // Made ahead, as soon as this device asks for the keyboard: its stylesheet and its pane, so the first tap in the box
@@ -496,7 +514,11 @@ function keyFor(event) {
 }
 
 function onKeyDown(event) {
-	if (!shown || drag) return
+	if (!shown || drag || grip) return
+	if (event.target?.closest?.(".pkb-grip")) {
+		startGrip(event)
+		return
+	}
 	const button = keyFor(event)
 	if (!button) return
 	try {
@@ -537,6 +559,10 @@ function onKeyDown(event) {
 }
 
 function onKeyMove(event) {
+	if (grip) {
+		if (grip.id === event.pointerId) moveGrip(event)
+		return
+	}
 	if (drag) {
 		if (drag.id === event.pointerId) follow(event)
 		return
@@ -588,6 +614,10 @@ function onKeyMove(event) {
 }
 
 function onKeyUp(event) {
+	if (grip && grip.id === event.pointerId) {
+		endGrip(true)
+		return
+	}
 	if (drag && drag.id === event.pointerId) {
 		presses.delete(event.pointerId)
 		endDrag(event)
@@ -626,6 +656,10 @@ function onKeyUp(event) {
 }
 
 function onKeyCancel(event) {
+	if (grip && grip.id === event.pointerId) {
+		endGrip(false)
+		return
+	}
 	if (drag && drag.id === event.pointerId) {
 		presses.delete(event.pointerId)
 		drag = null
@@ -642,6 +676,11 @@ function onKeyCancel(event) {
 let lastPressed = null
 
 function onKeyClick(event) {
+	// (The bar, tapped by a screen reader: it sends. A finger's lift from it sends nothing more.)
+	if (event.target.closest?.(".pkb-grip")) {
+		if (!grip && !drag && !presses.size && Date.now() - gripLifted > 800 && shown?.ready?.()) shown.send()
+		return
+	}
 	const button = event.target.closest?.(".pkb-key")
 	if (!button || !shown || !parts.keys.contains(button)) return
 	if (lastPressed && lastPressed.button === button && Date.now() - lastPressed.time < 800) return
@@ -885,6 +924,82 @@ function endDrag(event) {
 	})
 }
 
+// ---- The bar above the keyboard: down puts the keyboard away, up sends ---------------------------------------------
+
+function startGrip(event) {
+	try {
+		panel.setPointerCapture(event.pointerId)
+	} catch {}
+	grip = {id: event.pointerId, y: event.clientY, way: null, armed: false}
+	parts.bar.setAttribute("data-active", "")
+}
+
+function moveGrip(event) {
+	const dy = event.clientY - grip.y
+	if (!grip.way) {
+		if (dy > GRIP_START) {
+			// Down: the keyboard follows the finger, as a swipe on its keys takes it (from where the finger is now).
+			const id = grip.id
+			grip = null
+			parts.bar.removeAttribute("data-active")
+			drag = {id, from: event.clientY, offset: 0, trail: []}
+			panel.setAttribute("data-dragging", "")
+			follow(event)
+			return
+		}
+		if (dy > -GRIP_START) return
+		grip.way = "up"
+		grip.y = event.clientY
+		const pull = parts.pull
+		pull.removeAttribute("data-settling")
+		pull.hidden = false
+		document.documentElement.classList.add("own-keyboard-pulling")
+	}
+	// Up: the tint follows the finger, full at `SEND_PULL` (faint with nothing to send), and a tap says when it is far
+	// enough to send.
+	const amount = Math.min(Math.max(-(event.clientY - grip.y) / SEND_PULL, 0), 1)
+	const ready = Boolean(shown?.ready?.())
+	parts.pull.style.opacity = String(ready ? amount : amount * EMPTY_PULL)
+	parts.bar.style.setProperty("--pkb-pull", amount.toFixed(3))
+	const armed = ready && amount >= 1
+	if (armed !== grip.armed) {
+		grip.armed = armed
+		if (armed) buzz()
+	}
+}
+
+// The finger left the bar (`lifted`; else the browser took it): far enough up, the message goes, the tint flaring then
+// fading; else the tint fades back.
+function endGrip(lifted) {
+	const {way, armed} = grip
+	grip = null
+	gripLifted = Date.now()
+	const {bar, pull} = parts
+	bar.removeAttribute("data-active")
+	bar.style.removeProperty("--pkb-pull")
+	if (way !== "up") return
+	pull.setAttribute("data-settling", "")
+	const sends = lifted && armed && shown?.ready?.()
+	if (sends) {
+		pull.style.opacity = "1"
+		pull.setAttribute("data-sent", "")
+		shown.send()
+	}
+	setTimeout(
+		() => {
+			pull.style.opacity = "0"
+			setTimeout(() => {
+				if (grip) return
+				pull.hidden = true
+				pull.removeAttribute("data-settling")
+				pull.removeAttribute("data-sent")
+				document.documentElement.classList.remove("own-keyboard-pulling")
+			}, 360)
+		},
+		sends ? 120 : 0
+	)
+}
+
 function settleBack() {
 	if (!panel) return
 	panel.removeAttribute("data-dragging")
@@ -985,6 +1100,7 @@ function show(hooks) {
 		if (!panel) build()
 		home(hooks)
 		panel.setAttribute("aria-label", tr("Keyboard"))
+		parts.bar.setAttribute("aria-label", tr("Send"))
 		const layout = layoutFor(settings.layout, window.polybiusLanguage || document.documentElement.lang)
 		if (layout !== state.layout || !parts.keys.firstChild || drawnWith !== (window.polybiusStrings ?? null)) {
 			state.layout = layout
@@ -1011,6 +1127,7 @@ function hide(hooks, now = false) {
 		shown = null
 		for (const press of presses.values()) release(press)
 		presses.clear()
+		if (grip) endGrip(false)
 		stopRepeat()
 		watchOutside(false)
 		drag = null

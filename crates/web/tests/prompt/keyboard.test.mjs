@@ -306,6 +306,12 @@ function box() {
 			state.caret = Math.max(0, Math.min(state.text.length, state.caret + steps))
 			return true
 		},
+		ready: () => state.text.trim() !== "",
+		send: () => {
+			state.sent = (state.sent || 0) + 1
+			state.text = ""
+			state.caret = 0
+		},
 		blur() {},
 	}
 	return {hooks, state, editor}
@@ -412,6 +418,46 @@ test("the emoji's section, and back where it was opened from", () => {
 test("return breaks the line through the box", () => {
 	tap("New line")
 	assert.equal(state.entered, 1)
+})
+
+test("the bar above the keys: swiped up far enough it sends, not far enough or with nothing it does not", () => {
+	const bar = panel.childNodes.find((node) => node.className === "pkb-grip")
+	const pull = fakeDocument.body.childNodes.find((node) => node.className === "pkb-pull")
+	assert.ok(bar && pull, "the bar and its tint")
+	assert.equal(bar.getAttribute("aria-label"), "Send")
+	const swipe = (to, id) => {
+		panel.dispatch("pointerdown", {target: bar, pointerId: id, clientX: 100, clientY: 500})
+		panel.dispatch("pointermove", {target: panel, pointerId: id, clientX: 100, clientY: 500 - 10})
+		panel.dispatch("pointermove", {target: panel, pointerId: id, clientX: 100, clientY: 500 - 10 - to})
+		const shown = Number(pull.style.opacity)
+		panel.dispatch("pointerup", {target: panel, pointerId: id, clientX: 100, clientY: 500 - 10 - to})
+		for (const timer of timers.splice(0)) timer()
+		for (const timer of timers.splice(0)) timer()
+		return shown
+	}
+	const before = state.text
+	assert.ok(before.length > 0)
+	// Not far enough: the tint shows, half, and nothing goes; nothing was typed either.
+	assert.ok(Math.abs(swipe(55, 70) - 0.5) < 0.01)
+	assert.equal(state.sent, undefined)
+	assert.equal(state.text, before)
+	assert.equal(pull.hidden, true, "the tint gone once let go")
+	// Far enough: it goes.
+	assert.equal(swipe(200, 71), 1)
+	assert.equal(state.sent, 1)
+	// Nothing to send: the tint stays faint, and nothing goes.
+	assert.ok(swipe(200, 72) <= 0.31)
+	assert.equal(state.sent, 1)
+	// Down from the bar: the keyboard follows the finger, and nothing is typed.
+	panel.dispatch("pointerdown", {target: bar, pointerId: 73, clientX: 100, clientY: 500})
+	panel.dispatch("pointermove", {target: panel, pointerId: 73, clientX: 100, clientY: 520})
+	panel.dispatch("pointermove", {target: panel, pointerId: 73, clientX: 100, clientY: 540})
+	assert.ok(panel.hasAttribute("data-dragging"))
+	assert.equal(panel.style.transform, "translateY(20.0px)")
+	panel.dispatch("pointerup", {target: panel, pointerId: 73, clientX: 100, clientY: 540})
+	flush()
+	assert.ok(!panel.hasAttribute("data-dragging"), "not far: it springs back")
+	assert.equal(state.text, "")
 })
 
 test("it goes when the box loses the focus, and gives the app its room back", () => {
