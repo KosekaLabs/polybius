@@ -915,7 +915,9 @@ fn instructions(
          You live in the workspace ({root}, your working folder). Its {instructions} holds the workspace's rules for \
          agents, above every project's own; each repository may have its own {instructions} too. The workspace's \
          {instructions} is read only for you: to change it, write the whole new version to {proposal}; a head is \
-         asked to approve it when your work ends. Your copies of the channels' repositories, each on its own main branch \
+         asked to approve it when your work ends. The agents' conduct (the rules given before it, above) is the same: to \
+         change it, write its whole new version to {conduct}; an admin is asked to approve it when your work ends, and \
+         nothing changes until one does. Your copies of the channels' repositories, each on its own main branch \
          (named below), with each repository itself beside it, all its branches and history, to read:\n\
          {listed}\n\
          {doing} Use subagents for the work when it is large or splits well; never a swarm.\n\n\
@@ -936,6 +938,7 @@ fn instructions(
         root = view::WORKSPACE,
         instructions = INSTRUCTIONS,
         proposal = view.proposal().display(),
+        conduct = view.proposal().with_file_name(crate::conduct::FILE).display(),
         listed = listed.join("\n"),
         home = view.home().display(),
     )
@@ -985,6 +988,12 @@ async fn in_folder(
 /// so it is never proposed twice) and read, inside a container, as everything in its folder is (a link there leads
 /// nowhere the agent could not read itself). Its bytes, cut after `max` and one more (so a longer one shows).
 pub(crate) async fn take_proposal(state: &AppState, max: usize) -> Result<Option<Vec<u8>>, String> {
+    take_proposal_of(state, INSTRUCTIONS, max).await
+}
+
+/// The same, for the proposal in the file `file` of the agent's proposals (the workspace's instructions, or the agents'
+/// conduct: see `conduct::offer`).
+pub(crate) async fn take_proposal_of(state: &AppState, file: &str, max: usize) -> Result<Option<Vec<u8>>, String> {
     use base64::Engine;
     let (agent, proposals) = (state.layout.agent(), state.layout.proposals());
     // (Nothing there: no container to start.)
@@ -992,7 +1001,7 @@ pub(crate) async fn take_proposal(state: &AppState, max: usize) -> Result<Option
         return Ok(None);
     }
     let script = format!(
-        r#"f="$2/{INSTRUCTIONS}"; s="$2/sent/$1-{INSTRUCTIONS}"
+        r#"f="$2/{file}"; s="$2/sent/$1-{file}"
 [ -e "$f" ] || [ -L "$f" ] || exit 0
 mkdir -p "$2/sent" && mv -f -- "$f" "$s" || exit 1
 if [ -L "$s" ] || [ ! -f "$s" ]; then exit 0; fi
@@ -2227,6 +2236,7 @@ pub async fn work(
     }
     // A new version of the workspace's instructions it proposed goes to the admin.
     crate::instructions::offer(state, channel, job.place().1, &asker, me).await;
+    crate::conduct::offer(state, channel, job.place().1, &asker, me).await;
     under_way.done().await;
     match answer {
         Ok(answer) if !answer.is_empty() => Ok(Done { sent_here, ..Done::new(answer, changes) }),
@@ -2262,6 +2272,7 @@ async fn cut(state: &AppState, copies: &[Copy], me: &User, asker: &User, channel
         }
     }
     crate::instructions::offer(state, channel, job.place().1, asker, me).await;
+    crate::conduct::offer(state, channel, job.place().1, asker, me).await;
     Done { resumes: true, ..Done::ended(crate::ended::cut_short(&me.display_name), changes) }
 }
 
