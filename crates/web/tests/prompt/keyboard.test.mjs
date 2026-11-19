@@ -1,5 +1,5 @@
 // Headless checks of Polybius's own keyboard's pure parts (public/prompt/keyboard.js): its layouts, what a key held
-// offers, what a sentence starts with, and its suggestions. node crates/web/tests/prompt/keyboard.test.mjs [path]
+// offers and what a sentence starts with; then the keyboard driven on a fake phone. node crates/web/tests/prompt/keyboard.test.mjs [path]
 import assert from "node:assert/strict"
 import fs from "node:fs"
 import vm from "node:vm"
@@ -16,15 +16,7 @@ const NAMES = [
 	"startsSentence",
 	"endsSentence",
 	"inInlineCode",
-	"fold",
-	"contextOf",
-	"completion",
-	"matchCase",
-	"sentencesOf",
-	"buildVocabulary",
-	"rankLocal",
-	"draftWords",
-	"mergeSuggestions",
+	"nextLayer",
 	"DEFAULTS",
 ]
 
@@ -91,12 +83,13 @@ test("it hands its handle to the page, and listens for the settings", () => {
 test("the choices read back, each unknown one at its default", () => {
 	assert.deepEqual(plain(K.readPrefs(null)), plain(K.DEFAULTS))
 	assert.deepEqual(plain(K.readPrefs("oops")), plain(K.DEFAULTS))
-	assert.deepEqual(plain(K.readPrefs('{"on": true, "layout": "azerty", "suggestions": "smart", "haptics": false}')), {
+	assert.deepEqual(plain(K.readPrefs('{"on": true, "layout": "azerty", "haptics": false}')), {
 		on: true,
 		layout: "azerty",
-		suggestions: "smart",
 		haptics: false,
 	})
+	// (A choice of suggestions kept from before is passed over: it suggests nothing.)
+	assert.equal(plain(K.readPrefs('{"on": true, "suggestions": "smart"}')).suggestions, undefined)
 	assert.deepEqual(plain(K.readPrefs('{"on": "yes", "layout": "dvorak"}')), plain(K.DEFAULTS))
 })
 
@@ -112,51 +105,54 @@ test("the layout follows the interface's language unless chosen", () => {
 const width = (row) => row.reduce((sum, key) => sum + key.w, 0)
 const letters = (rows) => rows.map((row) => row.filter((key) => key.kind === "char").map((key) => key.char).join(""))
 
-test("every row of every layer is ten units wide", () => {
+test("every row of every section is ten units wide", () => {
 	for (const layout of ["qwerty", "azerty"]) {
-		for (const layer of ["letters", "digits", "symbols", "emoji"]) {
-			for (const send of [false, true]) {
-				K.rowsOf(layout, layer, send).forEach((row, index) => {
-					assert.ok(Math.abs(width(row) - 10) < 1e-9, `${layout} ${layer} ${send ? "with send " : ""}row ${index}: ${width(row)}`)
-				})
-			}
+		for (const layer of ["letters", "symbols", "emoji"]) {
+			K.rowsOf(layout, layer).forEach((row, index) => {
+				assert.ok(Math.abs(width(row) - 10) < 1e-9, `${layout} ${layer} row ${index}: ${width(row)}`)
+			})
 		}
 	}
 })
 
-test("QWERTY and AZERTY lay their letters out as phones do", () => {
-	assert.deepEqual(plain(letters(K.rowsOf("qwerty", "letters")).slice(0, 3)), ["qwertyuiop", "asdfghjkl", "zxcvbnm"])
-	assert.deepEqual(plain(letters(K.rowsOf("azerty", "letters")).slice(0, 3)), ["azertyuiop", "qsdfghjklm", "wxcvbn’"])
+const kinds = (row) => row.map((key) => key.kind).join(" ")
+
+test("QWERTY and AZERTY lay their letters out as phones do, under the digits", () => {
+	assert.deepEqual(plain(letters(K.rowsOf("qwerty", "letters")).slice(0, 4)), ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"])
+	assert.deepEqual(plain(letters(K.rowsOf("azerty", "letters")).slice(0, 4)), ["1234567890", "azertyuiop", "qsdfghjklm", "wxcvbn’"])
 	// QWERTY's middle row is indented by half a key at each end, the end keys keeping that room.
-	const middle = K.rowsOf("qwerty", "letters")[1]
+	const middle = K.rowsOf("qwerty", "letters")[2]
 	assert.equal(middle[0].lead, 0.5)
 	assert.equal(middle[8].trail, 0.5)
-	// The third row between Shift and delete, the last with the layers, space and return.
-	const kinds = (row) => row.map((key) => key.kind).join(" ")
-	assert.equal(kinds(K.rowsOf("azerty", "letters")[2]), "shift char char char char char char char backspace")
-	assert.equal(kinds(K.rowsOf("qwerty", "letters")[3]), "layer layer space return")
-	// The box's send on the keyboard: a send key after return, in every layer.
-	for (const layer of ["letters", "digits", "symbols", "emoji"]) {
-		const last = K.rowsOf("qwerty", layer, true).at(-1)
-		assert.equal(kinds(last.slice(-2)), "return send", layer)
-	}
-	assert.equal(K.rowsOf("qwerty", "letters")[3][0].to, "digits")
-	assert.equal(K.rowsOf("qwerty", "letters")[3][1].to, "emoji")
 })
 
-test("the digits and symbols give what code and chat need", () => {
-	const digits = letters(K.rowsOf("qwerty", "digits")).join("")
-	for (const char of "1234567890-/:;()$&@\".,?!'") assert.ok(digits.includes(char), char)
-	assert.ok(letters(K.rowsOf("azerty", "digits")).join("").includes("€"))
+test("Shift and delete sit above the sections' keys, in the corners of a bottom row that never moves", () => {
+	for (const layout of ["qwerty", "azerty"]) {
+		for (const layer of ["letters", "symbols", "emoji"]) {
+			const rows = K.rowsOf(layout, layer)
+			assert.equal(rows.length, 5)
+			assert.equal(letters(rows)[0], "1234567890", `${layout} ${layer}: the digits on top`)
+			const third = rows[3]
+			assert.equal(third[0].kind, "shift", `${layout} ${layer}`)
+			assert.equal(third.at(-1).kind, "backspace", `${layout} ${layer}`)
+			assert.equal(kinds(rows[4]), "layer tab space return layer", `${layout} ${layer}`)
+			assert.equal(rows[4][0].to, "symbols")
+			assert.equal(rows[4][4].to, "emoji")
+			// Every character's key is the same size.
+			for (const row of rows) for (const key of row.filter((k) => k.kind === "char")) assert.equal(key.w - (key.lead || 0) - (key.trail || 0), 1)
+		}
+	}
+})
+
+test("the symbols give what code and chat need, and each section leads back", () => {
 	const symbols = letters(K.rowsOf("qwerty", "symbols")).join("")
-	for (const char of "[]{}#%^*+=_\\|~<>`") assert.ok(symbols.includes(char), char)
-	// Each layer leads back to the letters and on to the other.
-	const back = K.rowsOf("qwerty", "symbols")
-	assert.equal(back[2][0].to, "digits")
-	assert.equal(back[3][0].to, "letters")
-	assert.equal(K.rowsOf("qwerty", "digits")[2][0].to, "symbols")
-	// The emoji: a delete key in the bottom row, and back to the letters.
-	assert.deepEqual(plain(K.rowsOf("qwerty", "emoji")[3].map((key) => key.kind)), ["layer", "backspace", "space", "return"])
+	for (const char of "-/:;()$&@\".,?!'[]#%*+=<>~_`") assert.ok(symbols.includes(char), char)
+	assert.ok(letters(K.rowsOf("azerty", "symbols")).join("").includes("€"))
+	assert.equal(K.nextLayer("symbols", "letters"), "symbols")
+	assert.equal(K.nextLayer("symbols", "symbols"), "letters")
+	assert.equal(K.nextLayer("emoji", "letters"), "emoji")
+	assert.equal(K.nextLayer("emoji", "emoji", "symbols"), "symbols", "back where the emoji were opened from")
+	assert.equal(K.nextLayer("symbols", "emoji"), "symbols")
 })
 
 test("a letter held offers its accents, in capitals with Shift", () => {
@@ -206,84 +202,6 @@ test("code inline is told apart", () => {
 	assert.equal(K.inInlineCode("one `a`\nthen `b"), true)
 })
 
-test("what is being typed: the word under way and the words before it", () => {
-	assert.deepEqual(plain(K.contextOf("See you to")), {partial: "to", start: 8, words: ["see", "you"]})
-	assert.deepEqual(plain(K.contextOf("See you ")), {partial: "", start: 8, words: ["see", "you"]})
-	// A sentence's end leaves its words out; an apostrophe or a hyphen inside a word is part of it.
-	assert.deepEqual(plain(K.contextOf("Fine. Aujourd’h")), {partial: "Aujourd’h", start: 6, words: []})
-	assert.deepEqual(plain(K.contextOf("c'est peut-ê")), {partial: "peut-ê", start: 6, words: ["c'est"]})
-	// A word starts with a letter or a digit.
-	assert.equal(K.contextOf("say 'hel").partial, "hel")
-	assert.equal(K.contextOf("").partial, "")
-})
-
-test("a suggestion takes the word under way's place, with a space", () => {
-	assert.deepEqual(plain(K.completion("See you to", "", "tomorrow")), {before: 2, after: 0, text: "tomorrow "})
-	// In the middle of a word, the whole of it goes.
-	assert.deepEqual(plain(K.completion("See you to", "mrw please", "tomorrow")), {before: 2, after: 3, text: "tomorrow"})
-	// No space before what follows already is one, or a mark.
-	assert.deepEqual(plain(K.completion("See you to", ".", "tomorrow")), {before: 2, after: 0, text: "tomorrow"})
-	// A word after the word before: after a space as it is, else with one.
-	assert.deepEqual(plain(K.completion("See you ", "", "soon")), {before: 0, after: 0, text: "soon "})
-	assert.deepEqual(plain(K.completion("See you,", "", "Ada")), {before: 0, after: 0, text: " Ada "})
-	assert.deepEqual(plain(K.completion("", "", "Hello")), {before: 0, after: 0, text: "Hello "})
-})
-
-test("a suggestion is written in the case of what is typed", () => {
-	assert.equal(K.matchCase("tomorrow", "to", false), "tomorrow")
-	assert.equal(K.matchCase("tomorrow", "To", false), "Tomorrow")
-	assert.equal(K.matchCase("tomorrow", "TO", false), "TOMORROW")
-	assert.equal(K.matchCase("tomorrow", "", true), "Tomorrow")
-	assert.equal(K.matchCase("Polybius", "po", false), "Polybius", "a name keeps its capital")
-	assert.equal(K.matchCase("déjà", "D", false), "Déjà")
-})
-
-test("the words of messages, sentence by sentence, without code, addresses or mentions", () => {
-	const sentences = plain(K.sentencesOf("Run `cargo test` now. See https://example.com and ask @ada!\n```\nfn main() {}\n```\nOK"))
-	assert.deepEqual(sentences, [["Run", "now"], ["See", "and", "ask"], ["OK"]])
-})
-
-const vocabulary = K.buildVocabulary([
-	{text: "See you tomorrow. See you soon. Tomorrow works.", mine: false},
-	{text: "I will see you tomorrow at the office", mine: true},
-	{text: "Polybius ships today. We ship Polybius.", mine: false},
-	{text: "On se voit demain. Déjà fait.", mine: false},
-])
-
-test("a vocabulary counts words, one's own twice, and which follows which", () => {
-	assert.equal(vocabulary.words.get("tomorrow").count, 4)
-	assert.equal(vocabulary.words.get("see").count, 4)
-	assert.equal(vocabulary.pairs.get("you").get("tomorrow"), 3)
-	assert.equal(vocabulary.pairs.get("you").get("soon"), 1)
-	// No pair across a sentence's end.
-	assert.equal(vocabulary.pairs.get("soon"), undefined)
-})
-
-test("suggestions: words starting with what is typed, those that follow the word before first", () => {
-	const rank = (before, extra) => plain(K.rankLocal(vocabulary, K.contextOf(before), 3, extra))
-	// (After "you", "soon" first; then the most used; then, as often used, the shorter.)
-	assert.deepEqual(rank("See you s"), ["soon", "see", "se"])
-	assert.deepEqual(rank("I will t"), ["tomorrow", "the", "today"])
-	// How a word is usually written, a name with its capital (not as it stands at a sentence's start).
-	assert.deepEqual(rank("we ship p"), ["Polybius"])
-	assert.deepEqual(rank("let's go t").slice(0, 1), ["tomorrow"])
-	// Accents aside: "deja" finds "déjà"; the word itself as typed is no suggestion.
-	assert.deepEqual(rank("c'est deja"), ["déjà"])
-	assert.deepEqual(rank("see you soon"), [])
-	// No word under way: the words that follow the one before.
-	assert.deepEqual(rank("Ok see you "), ["tomorrow", "soon"])
-	assert.deepEqual(rank(""), [])
-	// The message being written counts too.
-	const extra = K.draftWords("Bring the xylophone and the xy", "", "xy")
-	assert.deepEqual(rank("Bring the xylophone and the xy", extra), ["xylophone"])
-})
-
-test("this device's suggestions and the server's, by turns, each once", () => {
-	assert.deepEqual(plain(K.mergeSuggestions(["soon", "see"], ["Soon", "sometime", "seven"])), ["soon", "see", "sometime"])
-	assert.deepEqual(plain(K.mergeSuggestions([], ["a", "b", "c", "d"])), ["a", "b", "c"])
-	assert.deepEqual(plain(K.mergeSuggestions(["déjà"], ["deja", "demain"])), ["déjà", "demain"])
-})
-
 // ====================================================================================================================
 // The keyboard on a phone, driven: keys pressed with synthetic pointer events in the fake DOM, typing into a fake box.
 // ====================================================================================================================
@@ -307,7 +225,13 @@ FakeElement.prototype._all = function (selector) {
 	return out
 }
 
-// The island on a phone, turned on, with frames and timers run by hand.
+// The island on a phone, turned on, with frames and timers run by hand. (Its pane stands 300 pixels tall.)
+Object.defineProperty(FakeElement.prototype, "offsetHeight", {
+	get() {
+		return this.className === "pkb" ? 300 : 0
+	},
+	configurable: true,
+})
 function phone() {
 	let source = fs.readFileSync(file, "utf8")
 	source = source.replaceAll("import.meta.url", JSON.stringify("http://test/prompt/keyboard.js"))
@@ -323,8 +247,8 @@ function phone() {
 	}
 	const context = vm.createContext({
 		window,
-		document: Object.assign(fakeDocument, {documentElement: {lang: "en"}, elementFromPoint: () => null}),
-		localStorage: {getItem: () => JSON.stringify({on: true, layout: "auto", suggestions: "smart", haptics: true})},
+		document: Object.assign(fakeDocument, {documentElement: Object.assign(new FakeElement("html"), {lang: "en"}), elementFromPoint: () => null}),
+		localStorage: {getItem: () => JSON.stringify({on: true, layout: "auto", haptics: true})},
 		matchMedia: (query) => ({matches: /coarse|reduce/.test(query), addEventListener() {}}),
 		screen: {width: 390, height: 844},
 		navigator: {vibrate: (ms) => buzzes.push(ms)},
@@ -382,11 +306,6 @@ function box() {
 			state.caret = Math.max(0, Math.min(state.text.length, state.caret + steps))
 			return true
 		},
-		corpus: (known) => (known === "v1" ? null : {version: "v1", items: [{text: "See you tomorrow. See you tomorrow.", mine: true}]}),
-		suggest: (before) => {
-			state.asked.push(before)
-			return Promise.resolve(["tonight"])
-		},
 		blur() {},
 	}
 	return {hooks, state, editor}
@@ -401,7 +320,6 @@ for (const link of fakeDocument.head.childNodes) link.dispatch?.("load")
 flush()
 const panel = fakeDocument.body.childNodes.find((node) => node.className === "pkb")
 const keys = panel?.childNodes.find((node) => node.className === "pkb-keys")
-const bar = panel?.childNodes.find((node) => node.className === "pkb-bar")
 const keyOf = (label) => keys.querySelectorAll(".pkb-key").find((button) => button.getAttribute("aria-label") === label || button.firstChild.textContent === label)
 let pointer = 1
 // A finger down and up on a key (`hold` first: its timers run, as when it is held).
@@ -409,10 +327,10 @@ function tap(label, {hold = false, moveTo = null} = {}) {
 	const button = keyOf(label)
 	assert.ok(button, `no key ${label}`)
 	const id = pointer++
-	keys.dispatch("pointerdown", {target: button, pointerId: id, clientX: 0, clientY: 0})
+	panel.dispatch("pointerdown", {target: button, pointerId: id, clientX: 0, clientY: 0})
 	if (hold) for (const timer of timers.splice(0)) timer()
-	if (moveTo !== null) keys.dispatch("pointermove", {target: keys, pointerId: id, clientX: moveTo, clientY: 0})
-	keys.dispatch("pointerup", {target: keys, pointerId: id, clientX: 0, clientY: 0})
+	if (moveTo !== null) panel.dispatch("pointermove", {target: panel, pointerId: id, clientX: moveTo, clientY: 0})
+	panel.dispatch("pointerup", {target: panel, pointerId: id, clientX: 0, clientY: 0})
 	flush()
 }
 
@@ -444,9 +362,9 @@ test("two spaces end a sentence, and the next starts with a capital", () => {
 
 test("delete takes a character away as the finger comes down", () => {
 	const button = keyOf("Delete")
-	keys.dispatch("pointerdown", {target: button, pointerId: 99, clientX: 0, clientY: 0})
+	panel.dispatch("pointerdown", {target: button, pointerId: 99, clientX: 0, clientY: 0})
 	assert.equal(state.text, "Hi. O")
-	keys.dispatch("pointerup", {target: keys, pointerId: 99, clientX: 0, clientY: 0})
+	panel.dispatch("pointerup", {target: panel, pointerId: 99, clientX: 0, clientY: 0})
 	flush()
 	tap("Delete")
 	assert.equal(state.text, "Hi. ")
@@ -471,13 +389,24 @@ test("a letter held offers its accents, one chosen as the finger slides", () => 
 	assert.equal(state.text, "Hi. ABcè")
 })
 
-test("the digits' layer, and back to the letters after a space", () => {
-	tap("Digits and punctuation")
-	assert.equal(keys.dataset.layer, "digits")
-	tap("4")
+test("the symbols' section, and back to the letters after a space", () => {
+	tap("Symbols")
+	assert.equal(keys.dataset.layer, "symbols")
+	tap("#")
 	tap("Space")
 	assert.equal(keys.dataset.layer, "letters")
-	assert.equal(state.text, "Hi. ABcè4 ")
+	assert.equal(state.text, "Hi. ABcè# ")
+	tap("4")
+	assert.equal(state.text, "Hi. ABcè# 4", "the digits are always there")
+})
+
+test("the emoji's section, and back where it was opened from", () => {
+	tap("Emoji")
+	assert.equal(keys.dataset.layer, "emoji")
+	tap("🚀")
+	tap("Emoji")
+	assert.equal(keys.dataset.layer, "letters")
+	assert.equal(state.text, "Hi. ABcè# 4🚀")
 })
 
 test("return breaks the line through the box", () => {
@@ -485,33 +414,11 @@ test("return breaks the line through the box", () => {
 	assert.equal(state.entered, 1)
 })
 
-test("suggestions: the conversation's words at once, the server's once typing pauses", async () => {
-	state.text = "See you "
-	state.caret = state.text.length
-	state.asked = []
-	tap("t")
-	tap("o")
-	const slots = bar.childNodes.filter((node) => node.className === "pkb-suggestion")
-	assert.equal(slots[1].textContent, "tomorrow", "the best in the middle")
-	// The server is asked once typing pauses, and its words join this device's.
-	for (const timer of timers.splice(0)) timer()
-	assert.deepEqual(state.asked, ["See you to"])
-	await Promise.resolve()
-	await Promise.resolve()
-	assert.deepEqual(
-		slots.map((slot) => slot.textContent),
-		["tonight", "tomorrow", ""]
-	)
-	// Chosen, a suggestion takes the word under way's place, with a space.
-	bar.dispatch("pointerdown", {target: slots[1], pointerId: 50})
-	bar.dispatch("pointerup", {target: slots[1], pointerId: 50})
-	assert.equal(state.text, "See you tomorrow ")
-})
-
 test("it goes when the box loses the focus, and gives the app its room back", () => {
 	fakeDocument.activeElement = null
 	keyboard.hide(hooks)
 	flush()
+	for (const timer of timers.splice(0)) timer()
 	assert.equal(page.polybiusOwnKeyboard, 0)
 	assert.equal(panel.hidden, true)
 	// (Turned off, it is not wanted any more.)

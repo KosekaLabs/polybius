@@ -11,9 +11,10 @@
 //
 // One layout per language (QWERTY for English, AZERTY for French: the interface's language, unless the settings choose
 // one), under a row of digits that is always there. Three sections, the letters, the symbols and a few common emoji,
-// share the bottom row, whose five keys never move: Shift in the bottom-left corner, tab, the space bar in the middle,
-// new line, and delete in the bottom-right corner. Right above Shift, the key to the symbols; right above delete, the
-// key to the emoji; each leads back where it came from at a second tap. Every character's key is the same size.
+// share the bottom row, whose five keys never move: the key to the symbols in the bottom-left corner, tab, the space bar
+// in the middle, new line, and the key to the emoji in the bottom-right corner; each leads back where it came from at a
+// second tap. Right above the symbols' key, Shift; right above the emoji's, delete. Every character's key is the same
+// size.
 //
 // A key shows what it types above the finger; held, a letter offers its accents, a symbol its kin. Shift, twice quickly
 // for capitals; the delete key repeats while held, then by words; two spaces end a sentence; held and slid, the space
@@ -146,9 +147,9 @@ function layoutFor(choice, language) {
 const char = (value, extra) => ({kind: "char", char: value, w: 1, ...extra})
 
 // The rows of a section ("letters", "symbols" or "emoji") of a layout, as keys: {kind, w, lead, trail} and, for a
-// character, `char`; for a section's key, `to`. The digits on top, the keys at the third row's ends (the symbols' right
-// above Shift, the emoji's right above delete) and the bottom row are the same in every section: Shift and delete,
-// those two keys, tab and new line all a key and a half, around a space bar of four in the middle.
+// character, `char`; for a section's key, `to`. The digits on top, the keys at the third row's ends (Shift right above
+// the symbols' key, delete right above the emoji's) and the bottom row are the same in every section: Shift and
+// delete, the sections' keys, tab and new line all a key and a half, around a space bar of four in the middle.
 function rowsOf(layout, layer) {
 	const qwerty = layout !== "azerty"
 	const chars = (row) => [...row].map((value) => char(value))
@@ -164,13 +165,13 @@ function rowsOf(layout, layer) {
 		chars(DIGITS),
 		chars(first),
 		middle,
-		[{kind: "layer", to: "symbols", w: 1.5}, ...chars(third), {kind: "layer", to: "emoji", w: 1.5}],
+		[{kind: "shift", w: 1.5}, ...chars(third), {kind: "backspace", w: 1.5}],
 		[
-			{kind: "shift", w: 1.5},
+			{kind: "layer", to: "symbols", w: 1.5},
 			{kind: "tab", w: 1.5},
 			{kind: "space", w: 4},
 			{kind: "return", w: 1.5},
-			{kind: "backspace", w: 1.5},
+			{kind: "layer", to: "emoji", w: 1.5},
 		],
 	]
 }
