@@ -1875,8 +1875,10 @@ async fn set_up_with(
             "\n\nOther agents work in this workspace beside you: {}. Each has its own handle, memory, sessions and \
              copies, and works on its own account. A message in a channel is for the agents it mentions, and a direct \
              conversation for the agent it is with: leave to another agent what is asked of it, and never speak or act \
-             as it. Your own messages never ask another agent (a mention from you does not reach it): when its help is \
-             needed, say so to the person you work for.",
+             as it. Write to another agent yourself whenever its help or knowledge is needed, or something of yours \
+             concerns its work (in your direct conversation with it, or mentioning it in a channel): your message \
+             reaches it as a person's would, and it works on it for the same person as you, with their rights. Never \
+             wait for a person to pass it on, and never wake each other without need.",
             others.join(", ")
         ));
     }
