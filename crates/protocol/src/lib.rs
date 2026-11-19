@@ -1366,6 +1366,10 @@ pub struct HeldCommits {
     /// Once approved, where they went, in Polybius's words.
     #[serde(default)]
     pub outcome: Option<String>,
+    /// For whom they were made who may not change the channel (`Name (@username)`): held for that, when no one else
+    /// is named (`attributed_to`).
+    #[serde(default)]
+    pub not_allowed: Vec<String>,
 }
 
 /// One held commit: its short hash, its subject, its author (`Name (address)`), and its committer when that is not

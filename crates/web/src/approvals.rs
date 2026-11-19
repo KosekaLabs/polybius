@@ -227,13 +227,31 @@ fn held_card(store: Store, request: &PermissionRequest, held: HeldCommits, autho
         .with_untracked(|users| users.iter().find(|u| u.id == author).map(|u| u.display_name.clone()))
         .unwrap_or_else(|| tr("The agent").to_owned());
     let n = held.commits.len() + held.more as usize;
-    let names = names_in_words(&held.attributed_to);
-    let title = pluralf(
-        n,
-        "{agent} made {n} commit attributed to {names}",
-        "{agent} made {n} commits attributed to {names}",
-        &[("agent", &agent), ("names", &names)],
-    );
+    // Attributed to someone else; else made for someone who may not change the channel; else for no one known.
+    let title = if !held.attributed_to.is_empty() {
+        let names = names_in_words(&held.attributed_to);
+        pluralf(
+            n,
+            "{agent} made {n} commit attributed to {names}",
+            "{agent} made {n} commits attributed to {names}",
+            &[("agent", &agent), ("names", &names)],
+        )
+    } else if !held.not_allowed.is_empty() {
+        let names = names_in_words(&held.not_allowed);
+        pluralf(
+            n,
+            "{agent} made {n} commit for {names}, who may not change {channel}",
+            "{agent} made {n} commits for {names}, who may not change {channel}",
+            &[("agent", &agent), ("names", &names), ("channel", &held.channel)],
+        )
+    } else {
+        pluralf(
+            n,
+            "{agent} made {n} commit for no one known",
+            "{agent} made {n} commits for no one known",
+            &[("agent", &agent)],
+        )
+    };
     // (`when` opens with its space: ` at 14:05`, or nothing.)
     let when = request.decided_at.map(|at| format!(" {}", crate::reads::when(at))).unwrap_or_default();
     let by = request.decided_by.clone().unwrap_or_else(|| tr("someone").to_owned());
