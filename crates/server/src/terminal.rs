@@ -8,7 +8,8 @@
 //! secrets), and it runs as that user directly, outside the agent's container: `sudo` works there as in any terminal.
 //! They are the server's, not a page's: each opening, closing or ending is told live to the admin
 //! (`Event::TerminalsChanged`), so every device of theirs shows the same ones.
-//! At most 8 are open at once. Each keeps the last 256 KiB of what it printed, replayed to whoever opens it, then
+//! At most 8 are open at once. Each keeps the last 256 KiB of what it printed, replayed to whoever opens it (each part
+//! at the size the terminal had as it printed it, see `Scrollback::contents`; always one frame, even empty), then
 //! streams live to every viewer (`GET /api/terminal/sessions/{id}/ws`: binary frames carry the terminal's bytes both
 //! ways; text frames are JSON for the rest, `{"resize":{"cols":…,"rows":…}}` from a viewer, the device in use winning: the
 //! last to say its size, and a viewer again as it types; and `{"ended":true}` from the server). Its shell's line editor
@@ -306,16 +307,22 @@ fn spawn(shell: &Shell, inputrc: Option<&FsPath>, cols: u16, rows: u16) -> io::R
     Ok((master, child))
 }
 
-/// The end of what a terminal printed, at most `SCROLLBACK` bytes.
+/// The end of what a terminal printed, at most `SCROLLBACK` bytes, and the sizes it was printed at.
 #[derive(Default)]
 struct Scrollback {
     bytes: VecDeque<u8>,
     /// Whether older bytes were dropped (the replay then starts at a new line, not in the middle of one).
     dropped: bool,
+    /// How many bytes it was ever given.
+    total: u64,
+    /// The sizes the terminal took, each from where it took it (in `total`'s count): the one in effect where the bytes
+    /// kept begin, and those after.
+    sizes: Vec<(u64, u16, u16)>,
 }
 
 impl Scrollback {
     fn push(&mut self, bytes: &[u8]) {
+        self.total += bytes.len() as u64;
         let bytes = &bytes[bytes.len().saturating_sub(SCROLLBACK)..];
         let over = (self.bytes.len() + bytes.len()).saturating_sub(SCROLLBACK);
         if over > 0 {
@@ -323,18 +330,63 @@ impl Scrollback {
             self.dropped = true;
         }
         self.bytes.extend(bytes);
+        // (Of the sizes before the bytes kept, only the last still counts.)
+        let start = self.start();
+        let before = self.sizes.iter().take_while(|(at, ..)| *at <= start).count();
+        if before > 1 {
+            self.sizes.drain(..before - 1);
+        }
     }
 
-    /// What a viewer is shown first.
+    /// Where the bytes kept begin, in `total`'s count.
+    fn start(&self) -> u64 {
+        self.total - self.bytes.len() as u64
+    }
+
+    /// The terminal takes a size from here on (what it prints next is laid out at it).
+    fn sized(&mut self, cols: u16, rows: u16) {
+        if let Some(last) = self.sizes.last_mut().filter(|(at, ..)| *at == self.total) {
+            *last = (self.total, cols, rows);
+        } else {
+            self.sizes.push((self.total, cols, rows));
+        }
+    }
+
+    /// What a viewer is shown first: what was kept, from a line on, each part at the size it was printed at, a request
+    /// to take that size before it (`CSI 8 ; rows ; cols t`, which the viewer's terminal honours while it replays, then
+    /// fits itself to its own size, reflowing the lines). Replayed at another width, a line editor's moves (back to the
+    /// start of a line wrapped at the width it was drawn at, up a line, erase to its end) land elsewhere, and leave
+    /// pieces of earlier lines on the screen.
     fn contents(&self) -> Vec<u8> {
         let mut bytes: Vec<u8> = self.bytes.iter().copied().collect();
+        let mut start = self.start();
         if self.dropped
             && let Some(newline) = bytes.iter().take(4096).position(|b| *b == b'\n')
         {
             bytes.drain(..=newline);
+            start += newline as u64 + 1;
         }
-        bytes
+        let mut shown = Vec::with_capacity(bytes.len() + 16 * self.sizes.len());
+        let mut from = 0;
+        let in_effect = self.sizes.iter().rposition(|(at, ..)| *at <= start);
+        if let Some(first) = in_effect {
+            let (_, cols, rows) = self.sizes[first];
+            shown.extend(size_request(cols, rows));
+        }
+        for (at, cols, rows) in self.sizes.iter().skip(in_effect.map_or(0, |i| i + 1)) {
+            let to = usize::try_from(at - start).unwrap_or(usize::MAX).min(bytes.len());
+            shown.extend_from_slice(&bytes[from..to]);
+            shown.extend(size_request(*cols, *rows));
+            from = to;
+        }
+        shown.extend_from_slice(&bytes[from..]);
+        shown
     }
+}
+
+/// The request to a terminal to take a size (xterm's window manipulation, `CSI 8 ; rows ; cols t`).
+fn size_request(cols: u16, rows: u16) -> Vec<u8> {
+    format!("\x1b[8;{rows};{cols}t").into_bytes()
 }
 
 /// Whether the shell asked for bracketed paste, followed in what it prints (a sequence may be split across reads).
@@ -534,6 +586,13 @@ struct Screen {
 }
 
 impl Screen {
+    /// A new terminal's, at its first size.
+    fn sized(cols: u16, rows: u16) -> Self {
+        let mut screen = Screen::default();
+        screen.scrollback.sized(cols, rows);
+        screen
+    }
+
     /// Takes what the shell printed: kept, and followed for bracketed paste and the shell's line.
     fn take(&mut self, bytes: &[u8]) {
         self.scrollback.push(bytes);
@@ -709,6 +768,8 @@ impl Terminal {
         if *now == size {
             return false;
         }
+        // (What it prints from now on is laid out at that size: a replay takes it there too.)
+        lock(&self.screen).scrollback.sized(size.0, size.1);
         set_size(self.master.as_raw_fd(), size.0, size.1);
         *now = size;
         true
@@ -1060,7 +1121,7 @@ impl Terminals {
             master: Arc::clone(&master),
             input,
             output: broadcast::channel(1024).0,
-            screen: Mutex::default(),
+            screen: Mutex::new(Screen::sized(COLS, ROWS)),
             started: Instant::now(),
             home: std::fs::canonicalize(&self.shell.home).unwrap_or_else(|_| self.shell.home.clone()),
             used: AtomicI64::new(now()),
@@ -1816,7 +1877,8 @@ const ENDED_NOTICE: &str = r#"{"ended":true}"#;
 
 /// Shows an ended terminal to one viewer: what it printed last (`replay`), then that it ended.
 async fn show_ended(mut socket: WebSocket, replay: Vec<u8>) {
-    if !replay.is_empty() && socket.send(WsMessage::Binary(replay.into())).await.is_err() {
+    // (Always one frame, even empty: the viewer takes its first as the replay.)
+    if socket.send(WsMessage::Binary(replay.into())).await.is_err() {
         return;
     }
     let _ = socket.send(WsMessage::Text(ENDED_NOTICE.into())).await;
@@ -1833,7 +1895,8 @@ async fn view(socket: WebSocket, terminal: Arc<Terminal>, state: AppState, sessi
         return show_ended(socket, replay).await;
     }
     let (mut outgoing, mut incoming) = socket.split();
-    if !replay.is_empty() && outgoing.send(WsMessage::Binary(replay.into())).await.is_err() {
+    // (Always one frame, even empty: the viewer takes its first as the replay, then fits itself and says its size.)
+    if outgoing.send(WsMessage::Binary(replay.into())).await.is_err() {
         return;
     }
     let mut check = tokio::time::interval(CHECK_EVERY);
@@ -2468,6 +2531,33 @@ mod tests {
         scrollback.push(&vec![b'y'; SCROLLBACK + 10]);
         assert_eq!(scrollback.bytes.len(), SCROLLBACK);
         assert!(scrollback.bytes.iter().all(|b| *b == b'y'));
+    }
+
+    #[test]
+    fn the_replay_takes_each_size_the_terminal_had_where_it_took_it() {
+        let mut scrollback = Scrollback::default();
+        scrollback.sized(80, 24);
+        scrollback.push(b"one\n");
+        scrollback.sized(40, 10);
+        // (Two sizes at once: the last counts.)
+        scrollback.sized(50, 12);
+        scrollback.push(b"two\n");
+        let contents = String::from_utf8(scrollback.contents()).unwrap();
+        assert_eq!(contents, "\x1b[8;24;80tone\n\x1b[8;12;50ttwo\n");
+        // Its plain lines leave the requests out.
+        assert_eq!(plain_lines(contents.as_bytes()).0, ["one", "two"]);
+        // Once the bytes printed at the first size are dropped, only the size in effect where the kept ones begin.
+        let line = [b'x'; 1023].iter().copied().chain(*b"\n").collect::<Vec<u8>>();
+        for _ in 0..300 {
+            scrollback.push(&line);
+        }
+        scrollback.sized(100, 30);
+        scrollback.push(b"last");
+        assert_eq!(scrollback.sizes.len(), 2);
+        let contents = scrollback.contents();
+        assert!(contents.starts_with(b"\x1b[8;12;50t"));
+        assert!(contents.ends_with(b"\n\x1b[8;30;100tlast"));
+        assert_eq!(contents.windows(4).filter(|w| *w == b"8;12").count(), 1);
     }
 
     /// A workspace with an admin (`ada`), a member (`bo`) and an agent (`claude`), each signed in (`tok-<name>`).
