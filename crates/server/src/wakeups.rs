@@ -6,7 +6,7 @@
 //!
 //! They are kept in the settings (`agent_wake_{agent}`). At the first start with none kept, they come from the per-channel
 //! looks of the releases before (`agent_looks_{agent}`: on if any channel was looked in on, as often as the most frequent),
-//! else from `POLYBIUS_AGENT_WAKE` (minutes, or `on` for every 30 minutes), else from the older `POLYBIUS_AGENT_SCHEDULE`
+//! else from `POLYBIUS_AGENT_WAKE` (minutes, or `on` for every hour), else from the older `POLYBIUS_AGENT_SCHEDULE`
 //! (entries `CHANNEL:MINUTES`: on if any, as often as the most frequent), and from then on the settings rule. A change
 //! applies at once. When each wake-up starts is kept too, so the rhythm goes on across restarts and changes: the next one
 //! comes one interval after the last one started, or soon when that is past.
@@ -65,6 +65,9 @@ struct OldLook {
     minutes: i64,
 }
 
+/// How often a bare entry of the older `POLYBIUS_AGENT_SCHEDULE` looked in on its channel (every 30 minutes).
+const SCHEDULE_MINUTES: i64 = 30;
+
 fn sensible(minutes: i64) -> bool {
     (MIN_WAKE_MINUTES..=MAX_WAKE_MINUTES).contains(&minutes)
 }
@@ -99,7 +102,7 @@ impl Plan {
             .filter(|e| !e.is_empty())
             .filter_map(|entry| match entry.split_once(':') {
                 Some((_, minutes)) => minutes.trim().parse::<i64>().ok().filter(|m| sensible(*m)),
-                None => Some(DEFAULT_WAKE_MINUTES),
+                None => Some(SCHEDULE_MINUTES),
             })
             .min()?;
         Some(Self { on: true, minutes, by: None })
@@ -188,6 +191,24 @@ async fn seed(state: &AppState, agent: Id) -> ApiResult<Plan> {
     Ok(plan)
 }
 
+/// An agent a head (`by`) just added: its wake-ups on from the start, every hour (`DEFAULT_WAKE_MINUTES`), with that
+/// head's rights, unless some are kept for it already.
+pub async fn on_for_new_agent(state: &AppState, agent: Id, by: Id) {
+    let kept = match stored(state, agent).await {
+        Ok(kept) => kept,
+        Err(e) => {
+            tracing::warn!("The new agent's wake-ups could not be read: {e}");
+            return;
+        }
+    };
+    if kept.is_none() {
+        let plan = Plan { on: true, minutes: DEFAULT_WAKE_MINUTES, by: Some(by) };
+        if let Err(e) = store(state, agent, &plan).await {
+            tracing::warn!("The new agent's wake-ups could not be turned on: {e}");
+        }
+    }
+}
+
 /// The wake-ups each agent is to have, as they change: sent by the settings to the task that wakes it. By workspace (by
 /// its number) and agent.
 static PLANS: LazyLock<Mutex<Plans>> = LazyLock::new(Default::default);
@@ -195,7 +216,8 @@ static PLANS: LazyLock<Mutex<Plans>> = LazyLock::new(Default::default);
 /// Each agent's plan, by workspace and agent.
 type Plans = std::collections::HashMap<(Id, Id), watch::Sender<Plan>>;
 
-/// Starts the wake-ups of every agent of the workspace (see `start_agent`).
+/// Starts the wake-ups of every agent of the workspace, as the server starts (see `start_agent`): each is woken once
+/// the server serves, whatever its wake-ups (see `after_restart`).
 pub fn start(state: &AppState) {
     let state = state.clone();
     tokio::spawn(async move {
@@ -203,9 +225,115 @@ pub fn start(state: &AppState) {
             return;
         }
         for agent in crate::agents::all(&state).await {
-            start_agent(&state, &agent);
+            start_agent_with(&state, &agent, true);
         }
     });
+}
+
+/// What the agents are told of the server's start, once it serves (`serving`): none until then.
+static STARTED: LazyLock<watch::Sender<Option<String>>> = LazyLock::new(|| watch::channel(None).0);
+
+/// How long an agent's first wake-up after a start waits for the server to serve: past that, there is none.
+const SERVING_WAIT: Duration = Duration::from_secs(10 * 60);
+
+/// The server serves (see `deploy::started`): `said`, what the restart was (`updated to dev · abc1234 by Ada`), goes
+/// to every agent as it is woken.
+pub fn serving(said: String) {
+    STARTED.send_replace(Some(said));
+}
+
+/// The setting that keeps where a restart cut the agent's work short, as `[channel, thread or 0, asker]` triples.
+fn cut_key(agent: Id) -> String {
+    format!("agent_cut_by_restart_{agent}")
+}
+
+/// Notes that a restart cut the agent `agent`'s work in `place` short (for `asker`), for it to carry on there once the
+/// server is back (see `after_restart`).
+pub async fn cut_by_restart(state: &AppState, agent: Id, (channel, thread): crate::jobs::Place, asker: Id) {
+    let mut cut: Vec<(Id, Id, Id)> = crate::db::setting(&state.db, &cut_key(agent))
+        .await
+        .ok()
+        .flatten()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
+    let entry = (channel, thread.unwrap_or(0), asker);
+    if !cut.iter().any(|(c, t, _)| (*c, *t) == (entry.0, entry.1)) {
+        cut.push(entry);
+    }
+    let json = serde_json::to_string(&cut).unwrap_or_default();
+    if let Err(e) = crate::db::set_setting(&state.db, &cut_key(agent), Some(&json)).await {
+        tracing::warn!("Could not note where the restart cut the agent's work short: {e}");
+    }
+}
+
+/// Where a restart cut the agent's work short, taken (the note goes): each place, and for whom the work was.
+async fn take_cut(state: &AppState, agent: Id) -> Vec<(crate::jobs::Place, Id)> {
+    let kept = crate::db::setting(&state.db, &cut_key(agent)).await.ok().flatten();
+    if kept.is_some() {
+        let _ = crate::db::set_setting(&state.db, &cut_key(agent), None).await;
+    }
+    let cut: Vec<(Id, Id, Id)> = kept.and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
+    cut.into_iter().map(|(channel, thread, asker)| ((channel, (thread != 0).then_some(thread)), asker)).collect()
+}
+
+/// The agent's first wake-up after the server started, once it serves (`serving`), whatever its wake-ups: it carries on
+/// in each place where the restart cut its work short (unless a request kept there runs again by itself), and is woken
+/// in its wake-ups' thread when nothing of its was cut short. Answers whether it was woken there (the rhythm of its
+/// wake-ups goes on from then).
+async fn after_restart(state: &AppState, agent: &User, plan: &Plan) -> bool {
+    let mut serving = STARTED.subscribe();
+    let said = match tokio::time::timeout(SERVING_WAIT, serving.wait_for(Option::is_some)).await {
+        Ok(Ok(said)) => said.clone().unwrap_or_default(),
+        _ => return false,
+    };
+    if !works(state, agent.id).await {
+        return false;
+    }
+    let at = crate::db::utc(now());
+    let at = at.get(11..16).unwrap_or(&at).to_owned();
+    let pending = crate::pending::all(&state.db).await;
+    let mut carried = false;
+    for (place, asker) in take_cut(state, agent.id).await {
+        carried = true;
+        // (A request kept there runs again by itself, and carries the work on.)
+        if pending.iter().any(|p| p.place == place && (p.agent == agent.id || p.agent == 0)) {
+            continue;
+        }
+        let words = format!(
+            "Polybius restarted at {at} UTC ({said}), and the restart cut your work here short: what you had \
+             committed came in, what you left uncommitted is on a branch of its own (`unmerged`). Carry on with what was \
+             under way here, where your memory and this conversation say it stood."
+        );
+        let (state, agent) = (state.clone(), agent.clone());
+        tokio::spawn(async move { carry_on(&state, &agent, asker, place, &words).await });
+    }
+    if carried {
+        return false;
+    }
+    let words = format!(
+        "No one has written: Polybius restarted at {at} UTC ({said}), and wakes every agent after a restart. Your \
+         sessions ended with it, and nothing of yours was cut short. Follow up on what is under way, by your memory and \
+         the workspace's {instructions} (`sessions` shows what runs now, `unmerged` what waits). Say something only with \
+         your workspace tools; if nothing needs a person, send nothing and answer only the word quiet.",
+        instructions = crate::work::INSTRUCTIONS
+    );
+    if let Err(problem) = crate::db::set_setting(&state.db, &last_key(agent.id), Some(&now().to_string())).await {
+        tracing::warn!("The agent could not note its wake-up: {problem}");
+    }
+    if let Err(problem) = crate::agents::wake_up_saying(state, agent, plan.by, &words).await {
+        tracing::warn!("{} could not be woken after the restart: {problem}", agent.username);
+    }
+    true
+}
+
+/// Carries on the agent's work in `place` (for `asker`) that a restart cut short, told `words`.
+async fn carry_on(state: &AppState, agent: &User, asker: Id, place: crate::jobs::Place, words: &str) {
+    let what = "to carry on after the restart";
+    let Some((own, config)) = crate::told::as_agent(state, agent, what).await else { return };
+    let Ok(Some(asker)) = crate::auth::user_by_id(&own.db, asker).await else { return };
+    let Ok(Some(channel)) = crate::chat::channel_by_id(&own.db, place.0).await else { return };
+    let words = |_: bool| words.to_owned();
+    crate::told::deliver_as_work(&own, &config, agent, &asker, &channel, place.1, now(), &words, SERVING_WAIT, what).await;
 }
 
 /// Stops the agent `agent`'s wake-ups (it is being removed): a wake-up under way finishes.
@@ -219,6 +347,11 @@ pub fn stop_agent(state: &AppState, agent: Id) {
 /// Starts the agent `agent`'s wake-ups, and follows the settings as they change (once: started again, it does
 /// nothing). A wake-up under way always finishes; a change meanwhile applies from the next.
 pub fn start_agent(state: &AppState, agent: &User) {
+    start_agent_with(state, agent, false);
+}
+
+/// `start_agent`, as the server starts (`at_start`: the agent is woken first, once the server serves).
+fn start_agent_with(state: &AppState, agent: &User, at_start: bool) {
     let (state, agent) = (state.clone(), agent.clone());
     tokio::spawn(async move {
         let plan = match seed(&state, agent.id).await {
@@ -235,6 +368,10 @@ pub fn start_agent(state: &AppState, agent: &User) {
                 return;
             }
             plans.insert((state.workspace.id, agent.id), tx);
+        }
+        if at_start {
+            let plan = rx.borrow().clone();
+            after_restart(&state, &agent, &plan).await;
         }
         loop {
             let plan = rx.borrow_and_update().clone();
@@ -560,6 +697,27 @@ mod tests {
         for key in [format!("agent_looks_{}", claude.id), "agent_schedule_look_7".into(), "agent_schedule_look_8".into()] {
             assert_eq!(crate::db::setting(&state.db, &key).await.unwrap(), None);
         }
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_new_agent_wakes_up_every_hour_and_where_a_restart_cut_it_short_is_kept() {
+        let (state, data, users) = crate::deploy::tests::people("wakeups-new").await;
+        let (ada, claude) = (&users[0], &users[3]);
+        // Added by a head: on from the start, every hour, with that head's rights; a plan kept already stays.
+        on_for_new_agent(&state, claude.id, ada.id).await;
+        let plan = Plan { on: true, minutes: 60, by: Some(ada.id) };
+        assert_eq!(stored(&state, claude.id).await.unwrap(), Some(plan.clone()));
+        store(&state, claude.id, &Plan { on: false, minutes: 90, by: None }).await.unwrap();
+        on_for_new_agent(&state, claude.id, ada.id).await;
+        assert_eq!(stored(&state, claude.id).await.unwrap(), Some(Plan { on: false, minutes: 90, by: None }));
+        // Where a restart cut its work short, once each, taken once.
+        cut_by_restart(&state, claude.id, (5, None), ada.id).await;
+        cut_by_restart(&state, claude.id, (6, Some(60)), users[1].id).await;
+        cut_by_restart(&state, claude.id, (5, None), ada.id).await;
+        assert_eq!(take_cut(&state, claude.id).await, [((5, None), ada.id), ((6, Some(60)), users[1].id)]);
+        assert!(take_cut(&state, claude.id).await.is_empty());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

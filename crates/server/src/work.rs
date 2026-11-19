@@ -2198,8 +2198,9 @@ pub async fn work(
 /// What a piece of work on the shared copies leaves when a restart cuts it short: its commits come onto the main
 /// branch, what it left uncommitted onto a branch of its own, and it runs again once the server is back.
 async fn cut(state: &AppState, copies: &[Copy], me: &User, asker: &User, channel: &Channel, job: &crate::jobs::Job) -> Done {
-    // (A moment for its container to be gone.)
+    // (A moment for its container to be gone.) It carries on here once the server is back (see `wakeups`).
     tokio::time::sleep(Duration::from_secs(1)).await;
+    crate::wakeups::cut_by_restart(state, me.id, job.place(), asker.id).await;
     job.step("Bringing the changes in");
     let mut changes = Vec::new();
     for copy in copies.iter().filter(|c| c.writable) {

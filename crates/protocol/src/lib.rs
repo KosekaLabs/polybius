@@ -673,8 +673,9 @@ impl Default for AgentWakeUps {
 
 /// The shortest and the longest time between two scheduled wake-ups, in minutes (5 minutes, a week).
 pub const MIN_WAKE_MINUTES: i64 = 5;
-/// How often wake-ups come when first turned on, or when `POLYBIUS_AGENT_WAKE` is set without minutes.
-pub const DEFAULT_WAKE_MINUTES: i64 = 30;
+/// How often wake-ups come when first turned on (an agent a head adds has them on from the start), or when
+/// `POLYBIUS_AGENT_WAKE` is set without minutes: every hour.
+pub const DEFAULT_WAKE_MINUTES: i64 = 60;
 pub const MAX_WAKE_MINUTES: i64 = 7 * 24 * 60;
 
 /// How many subagents an agent may run at once, for all its work together (`GET` and `PUT /api/agents/{id}/subagents`,

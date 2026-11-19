@@ -1654,7 +1654,7 @@
 	"{agent}'s {n} commits {at} are for no one known": "{n} commits de {agent} {at} ne sont pour personne de connu",
 	"{agent}'s {total} {at} include {count} for no one known": "Les {total} de {agent} {at} en comptent {count} pour personne de connu",
 	"{whom} may not change that channel.": "{whom} ne peut pas modifier ce canal.",
-	"An `Asked-by:` line names {names}: no party of the workspace goes by that.": "Une ligne `Asked-by` nomme {names} : aucun participant de l’espace de travail ne porte ce nom.",
+	"An `Asked-by:` line names {names}: no party of the workspace goes by that.": "Une ligne `Asked-by` nomme {names} : aucun participant de l’espace de travail ne porte ce nom.",
 	"{said} {more}": "{said} {more}",
 	"{agent} made {n} commit for {names}, who may not change {channel}": "{agent} a fait {n} commit pour {names}, qui ne peut pas modifier {channel}",
 	"{agent} made {n} commits for {names}, who may not change {channel}": "{agent} a fait {n} commits pour {names}, qui ne peut pas modifier {channel}",
