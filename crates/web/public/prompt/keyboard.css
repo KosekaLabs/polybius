@@ -66,6 +66,78 @@
 	transition: none;
 }
 
+/* The bar right above the keys, across the pane's width, in the gap between the message box and the keyboard: a thin
+   line, as a phone's home indicator. Swiped down, the keyboard goes; swiped up, the message (keyboard.js). It widens
+   and darkens as a finger pulls it up. */
+.pkb-grip {
+	position: absolute;
+	left: 0;
+	right: 0;
+	bottom: 100%;
+	display: grid;
+	place-items: center;
+	height: 26px;
+	touch-action: none;
+	cursor: grab;
+}
+
+.pkb-grip-line {
+	width: 40px;
+	height: 4px;
+	border-radius: 2px;
+	background: color-mix(in srgb, rgb(var(--text)) 30%, transparent);
+	transform: scaleX(calc(1 + var(--pkb-pull, 0) * 0.6));
+	transition:
+		transform 0.32s var(--keyboard-curve, cubic-bezier(0.16, 1, 0.3, 1)),
+		background-color 0.2s ease;
+}
+
+.pkb-grip[data-active] .pkb-grip-line {
+	background: color-mix(in srgb, rgb(var(--text)) 55%, transparent);
+	transition: background-color 0.2s ease;
+}
+
+/* What a finger pulling the bar up raises over everything behind the keyboard: a tint of the accent rising from the
+   keyboard, under a blur, stronger as the finger goes (its opacity alone, set at each move, on the compositor). Let go,
+   it flares as the message goes, then fades. */
+.pkb-pull {
+	position: fixed;
+	inset: 0;
+	z-index: 49;
+	pointer-events: none;
+	opacity: 0;
+	background: linear-gradient(
+		to top,
+		color-mix(in srgb, rgb(var(--accent)) 34%, transparent) 0%,
+		color-mix(in srgb, rgb(var(--accent)) 14%, transparent) 45%,
+		transparent 100%
+	);
+	-webkit-backdrop-filter: blur(6px);
+	backdrop-filter: blur(6px);
+	-webkit-mask-image: linear-gradient(to top, black 35%, transparent 100%);
+	mask-image: linear-gradient(to top, black 35%, transparent 100%);
+	will-change: opacity;
+}
+
+.pkb-pull[hidden] {
+	display: none;
+}
+
+.pkb-pull[data-settling] {
+	transition: opacity 0.34s var(--keyboard-curve, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+.pkb-pull[data-sent] {
+	transition-duration: 0.12s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.pkb-pull[data-settling],
+	.pkb-grip-line {
+		transition: none;
+	}
+}
+
 :root[data-mode="dark"] .pkb {
 	--pkb-key: color-mix(in srgb, color-mix(in srgb, rgb(var(--surface)) 80%, rgb(var(--text))) 86%, transparent);
 	--pkb-key-other: color-mix(in srgb, color-mix(in srgb, rgb(var(--surface)) 92%, rgb(var(--text))) 86%, transparent);
