@@ -68,6 +68,12 @@ pub fn same_day(a: Timestamp, b: Timestamp) -> bool {
     a.get_full_year() == b.get_full_year() && a.get_month() == b.get_month() && a.get_date() == b.get_date()
 }
 
+/// The day a moment falls on in UTC, short, for counts kept by UTC day: `Tue, Nov 17` (as the language shown writes it).
+pub fn utc_day(at: Timestamp) -> String {
+    let parts = [("weekday", "short"), ("day", "numeric"), ("month", "short"), ("timeZone", "UTC")];
+    date(at).to_locale_date_string(&crate::i18n::locale(), &options(&parts)).into()
+}
+
 /// The day a moment fell on, short, for a note's card: `Today`, `Yesterday`, or `Thu, 4 May 23` (as the language shown
 /// writes it).
 pub fn short_day(at: Timestamp) -> String {

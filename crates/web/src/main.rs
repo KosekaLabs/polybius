@@ -61,6 +61,7 @@ mod time;
 mod transition;
 mod ui;
 mod updates;
+mod usage;
 mod version;
 mod wakeups;
 mod welcome;
