@@ -158,12 +158,9 @@ impl Drop for Guard {
     }
 }
 
-/// The subagents at work in `place` now, as the subagents' ledger has them.
-pub fn running_in(place: Place) -> Vec<Subagent> {
-    crate::subagents::in_place(place)
-        .into_iter()
-        .map(|(description, background)| Subagent { description, background })
-        .collect()
+/// The subagents at work in `seat` now, as the subagents' ledger has them.
+pub fn running_in(seat: crate::jobs::Seat) -> Vec<Subagent> {
+    crate::subagents::in_place(seat).into_iter().map(|(description, background)| Subagent { description, background }).collect()
 }
 
 #[cfg(test)]

@@ -1547,7 +1547,7 @@ pub(crate) mod tests {
         let staged = stage(&build.join("polybius"), &build.join("site"), &exe, &web, commit).unwrap();
         let in_place = || (std::fs::read_to_string(&exe).unwrap(), std::fs::read_to_string(web.join("index.html")).unwrap());
         // The agent is at work in a conversation, with a task in the background.
-        let place = (9111, None);
+        let place = crate::jobs::Seat::new((9111, None), 7);
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
         resident::spawn_with(place, 7, fake_claude("restart"), resident::tests::data(), sender, QUICK).unwrap();
         resident::send(place, "go on in the background").await.unwrap();

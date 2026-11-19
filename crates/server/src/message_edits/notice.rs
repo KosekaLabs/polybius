@@ -150,8 +150,8 @@ async fn to_tell(
 fn work_of(agent: Id) -> Vec<(Place, Id)> {
     let jobs = crate::jobs::snapshot().into_iter().filter(|job| job.user_id == agent);
     let mut work: Vec<(Place, Id)> = jobs.map(|job| ((job.channel_id, job.thread_root), job.asker_id)).collect();
-    let sessions = crate::resident::live_places().into_iter();
-    work.extend(sessions.filter_map(|place| crate::resident::asker(place).map(|asker| (place, asker))));
+    let sessions = crate::resident::live_seats().into_iter().filter(|seat| seat.agent == agent);
+    work.extend(sessions.filter_map(|seat| crate::resident::asker(seat).map(|asker| (seat.place, asker))));
     work
 }
 

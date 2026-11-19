@@ -29,7 +29,7 @@ use std::sync::OnceLock;
 use polybius_protocol::{Channel, Id};
 use serde::{Deserialize, Serialize};
 
-use crate::jobs::Place;
+use crate::jobs::{Place, Seat};
 
 /// The data folder, unless `POLYBIUS_DATA` says otherwise (and Polybius is not installed: see `program::default_data`).
 pub const DEFAULT_DATA: &str = "data";
@@ -1032,10 +1032,12 @@ impl Layout {
         }
     }
 
-    /// A resident session's own folder of sockets, in `request_sockets`: its workspace tools', its approvals' and its
-    /// keeper's, at fixed names, so the server back from a restart opens them again where the session reaches them.
-    pub fn session_sockets(&self, place: Place) -> PathBuf {
-        self.request_sockets().join(format!("session-{}", place_name(place)))
+    /// A resident session's own folder of sockets, in `request_sockets` (which every agent shares): its workspace tools',
+    /// its approvals' and its keeper's, at fixed names, so the server back from a restart opens them again where the
+    /// session reaches them. Named after its seat, `session-<agent>-<channel>-<thread, or 0>` (each agent's session in a
+    /// place apart; those kept before were `session-<channel>-<thread, or 0>`, see `keeper::seat_named`).
+    pub fn session_sockets(&self, seat: Seat) -> PathBuf {
+        self.request_sockets().join(format!("session-{}-{}", seat.agent, place_name(seat.place)))
     }
 
     /// The server's private folder of the sockets each piece of work asks it through (approvals, workspace tools).

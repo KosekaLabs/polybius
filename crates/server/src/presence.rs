@@ -577,21 +577,22 @@ impl Tracker {
 /// first place, so it does not change from one look to the next), and its subagents at work are counted (as
 /// `subagents` counts them for its limit, in live sessions and other work alike: never background commands).
 fn agents_at_work() -> HashMap<Id, AtWork> {
+    use crate::jobs::Seat;
     type Session = (bool, Option<ToolUse>, usize);
-    let sessions: HashMap<crate::jobs::Place, Session> =
-        crate::resident::activity().into_iter().map(|(place, turn, tool, tasks)| (place, (turn, tool, tasks))).collect();
-    let using_tools: HashMap<crate::jobs::Place, ToolUse> = crate::jobs::using_tools().into_iter().collect();
-    // Each place once, in order: its agent, and whether a piece of work of its there is not waiting.
-    let mut places: HashMap<crate::jobs::Place, (Id, bool)> = HashMap::new();
+    let sessions: HashMap<Seat, Session> =
+        crate::resident::activity().into_iter().map(|(seat, turn, tool, tasks)| (seat, (turn, tool, tasks))).collect();
+    let using_tools: HashMap<Seat, ToolUse> = crate::jobs::using_tools().into_iter().collect();
+    // Each agent's seat once, in order (an agent and a place: other agents in the same place are apart), and whether a
+    // piece of work of its there is not waiting.
+    let mut seats: HashMap<Seat, bool> = HashMap::new();
     for job in crate::jobs::snapshot() {
-        let place = places.entry((job.channel_id, job.thread_root)).or_insert((job.user_id, false));
-        place.1 |= !job.waiting;
+        *seats.entry(Seat::new((job.channel_id, job.thread_root), job.user_id)).or_default() |= !job.waiting;
     }
-    let mut places: Vec<(crate::jobs::Place, (Id, bool))> = places.into_iter().collect();
-    places.sort_unstable();
+    let mut seats: Vec<(Seat, bool)> = seats.into_iter().collect();
+    seats.sort_unstable_by_key(|(seat, _)| (seat.place, seat.agent));
     let mut agents: HashMap<Id, AtWork> = HashMap::new();
-    for (place, (agent, working)) in places {
-        let entry = agents.entry(agent).or_default();
+    for (place, working) in seats {
+        let entry = agents.entry(place.agent).or_default();
         match sessions.get(&place) {
             Some((turn, tool, tasks)) => {
                 entry.thinking |= working && *turn;

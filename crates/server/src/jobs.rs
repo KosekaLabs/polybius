@@ -37,6 +37,25 @@ use crate::{
 /// Where the agent is asked: the conversation, and the thread in it (none for a direct conversation's own flow).
 pub type Place = (Id, Option<Id>);
 
+/// An agent's seat in a place: each agent has its own session there (live, kept, or a piece of work under way), beside
+/// other agents' (two agents asked in one thread, or talking in their own direct conversation, each keep theirs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Seat {
+    pub place: Place,
+    pub agent: Id,
+}
+
+impl Seat {
+    pub fn new(place: Place, agent: Id) -> Self {
+        Self { place, agent }
+    }
+
+    /// The conversation it is in.
+    pub fn channel(&self) -> Id {
+        self.place.0
+    }
+}
+
 /// What the agent is told of its sessions, besides its instructions.
 pub const CONTINUING: &str = "Each place where you are asked (a channel's thread, a direct conversation) is one session \
      of yours that goes on: each new request there comes as a notice of what is new since you last read the place, which \
@@ -210,7 +229,7 @@ impl Job {
     /// Keeps the subagents its work runs as they change (see `under_way`): what is cut off is said once the server is
     /// back, whatever stopped it.
     pub async fn note_subagents(&self) {
-        let now = crate::under_way::running_in(self.place);
+        let now = crate::under_way::running_in(self.seat());
         let changed = {
             let mut kept = self.subagents.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let changed = *kept != now;
@@ -232,6 +251,11 @@ impl Job {
     /// Where the work is.
     pub fn place(&self) -> Place {
         self.place
+    }
+
+    /// Its agent's seat in its place.
+    pub fn seat(&self) -> Seat {
+        Seat::new(self.place, self.agent)
     }
 
     /// Its number, as its members are shown it (`AgentJob::id`).
@@ -324,12 +348,12 @@ pub fn snapshot() -> Vec<AgentJob> {
     running().iter().map(|r| r.job.clone()).collect()
 }
 
-/// The places where a piece of work under way, not waiting its turn, has a tool use of the agent's own under way, each
+/// The seats where a piece of work under way, not waiting its turn, has a tool use of the agent's own under way, each
 /// with the kind of the latest begun.
-pub fn using_tools() -> Vec<(Place, ToolUse)> {
+pub fn using_tools() -> Vec<(Seat, ToolUse)> {
     let list = running();
     let using = list.iter().filter(|r| !r.job.waiting);
-    using.filter_map(|r| Some(((r.job.channel_id, r.job.thread_root), r.tools.latest()?))).collect()
+    using.filter_map(|r| Some((Seat::new((r.job.channel_id, r.job.thread_root), r.job.user_id), r.tools.latest()?))).collect()
 }
 
 /// Whether a piece of work is in the workspace `state` (by its conversation's number: see `accounts::ID_SPAN`).
@@ -441,15 +465,6 @@ pub async fn stop_agent(
 /// stopped something.
 pub fn stop_all_of(agent: Id, who: &str) -> u32 {
     stop_agent_work(&running(), agent, who)
-}
-
-/// The places where `agent` has work under way (each place has one agent's live session at a time).
-pub fn places_of(agent: Id) -> Vec<Place> {
-    let mut places: Vec<Place> =
-        running().iter().filter(|r| r.job.user_id == agent).map(|r| (r.job.channel_id, r.job.thread_root)).collect();
-    places.sort_unstable();
-    places.dedup();
-    places
 }
 
 /// Whether `agent` has work under way anywhere.
@@ -600,7 +615,7 @@ pub async fn follow(
         let mut said = protocol.noted();
         loop {
             for event in said.drain(..) {
-                crate::subagents::took(job.place(), &event);
+                crate::subagents::took(job.seat(), &event);
                 if matches!(event, HarnessEvent::Subagent(_) | HarnessEvent::Tool { .. } | HarnessEvent::ToolDone { .. }) {
                     job.note_subagents().await;
                 }
@@ -615,11 +630,11 @@ pub async fn follow(
                     // Its context, measured (see `rollover`): a notice waits for its next input (this one has had its
                     // own); the safety net rolls it over once it ends.
                     HarnessEvent::Usage { context } => {
-                        if let crate::rollover::Due::Notice(words) = crate::rollover::measured(job.place(), context) {
-                            crate::rollover::queue_note(job.place(), &words);
+                        if let crate::rollover::Due::Notice(words) = crate::rollover::measured(job.seat(), context) {
+                            crate::rollover::queue_note(job.seat(), &words);
                         }
                     }
-                    HarnessEvent::Window { tokens } => crate::rollover::reported(job.place(), tokens),
+                    HarnessEvent::Window { tokens } => crate::rollover::reported(job.seat(), tokens),
                     HarnessEvent::Spent(spent) => job.spent(&spent).await,
                     // Its own request: decided meanwhile (refused when nobody decides), and answered.
                     HarnessEvent::Ask(ask) => {
@@ -681,7 +696,7 @@ pub async fn follow(
         } => Ended::TimedOut,
     };
     // (Its subagents end with it.)
-    crate::subagents::ended(job.place());
+    crate::subagents::ended(job.seat());
     // Stopped, a harness that can cancel its turn is told so first, its input closed after, and given a moment to end
     // cleanly (its session kept whole for the next piece of work).
     let cancel = if matches!(ended, Ended::Stopped(_)) { protocol.cancel() } else { Vec::new() };

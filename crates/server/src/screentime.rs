@@ -151,11 +151,12 @@ fn shares(total: i64, parts: usize) -> Vec<i64> {
 /// The agents at work, each with a conversation a turn of its runs in: a piece of work not waiting its turn, in a live
 /// session only while a turn runs there (or a message waits for one).
 fn agents_at_work() -> Vec<(Id, Id)> {
-    let turns: HashMap<crate::jobs::Place, bool> =
-        crate::resident::activity().into_iter().map(|(place, turn, _, _)| (place, turn)).collect();
+    let turns: HashMap<crate::jobs::Seat, bool> =
+        crate::resident::activity().into_iter().map(|(seat, turn, _, _)| (seat, turn)).collect();
+    let seat = |job: &polybius_protocol::AgentJob| crate::jobs::Seat::new((job.channel_id, job.thread_root), job.user_id);
     let mut working: Vec<(Id, Id)> = crate::jobs::snapshot()
         .into_iter()
-        .filter(|job| !job.waiting && turns.get(&(job.channel_id, job.thread_root)).copied().unwrap_or(true))
+        .filter(|job| !job.waiting && turns.get(&seat(job)).copied().unwrap_or(true))
         .map(|job| (job.user_id, job.channel_id))
         .collect();
     working.sort_unstable();
