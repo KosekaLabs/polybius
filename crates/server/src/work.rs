@@ -730,8 +730,8 @@ struct Copy {
     name: String,
     main: String,
     base: String,
-    /// Whether the copy may be changed, and what is committed there comes in (the person who asked is in the channel,
-    /// or an admin).
+    /// Whether the copy may be changed, and what is committed there comes in (each commit checked for whom it is, see
+    /// `authorship`): every copy of a piece of work; not a shared copy shown as it is, nor one held for a head.
     writable: bool,
     /// Who the work in it is for, as git's author of what is committed there (the agent is the committer): whoever
     /// asked, named in the copy's git settings (see `sign`). None when no person asked (a scheduled wake-up): the agent's
@@ -740,6 +740,13 @@ struct Copy {
     /// That person's account: whose name, besides the agent's, the commits brought in from it may carry (see
     /// `authorship`).
     asked_for: Option<User>,
+    /// Everyone the work in it is for, by id: whoever asked this piece of work (a scheduled look's person too), or each
+    /// person whose message a resident session took. A commit's `Asked-by:` line must name one of them (or the agent),
+    /// and one naming no one is for the only one, if there is only one (see `authorship`).
+    askers: Vec<Id>,
+    /// Whether the agent's commits for them come in as theirs (see `signed`): work a person asked for by a message,
+    /// not a scheduled look nor what Polybius told the agent, whose commits are the agent's own.
+    in_their_name: bool,
     /// The place the work in it was asked in, if known: a branch its commits go onto is kept with it (see `unmerged`).
     place: Option<crate::jobs::Place>,
     /// The resident session whose own copy it is, by its place (none: the shared copy). See `Layout::copy_of`.
@@ -763,7 +770,7 @@ fn instructions(
     place: &str,
     asker: &User,
     own: &Identity,
-    author: Option<&Identity>,
+    in_name_of: Option<&str>,
     copies: &[Copy],
     view: &view::View,
     heads: &str,
@@ -789,14 +796,15 @@ fn instructions(
         })
         .collect();
     let asker_name = &asker.display_name;
-    // Who its commits are by: whoever asked, with the agent as the committer (see `sign`), or the agent alone; and
-    // that Polybius holds anything else for the heads (see `authorship`).
-    let authored = match author {
-        Some(author) => format!(
-            "Your commits are authored by the person you work for, or by you for what you do on your own initiative: \
-             git is set so that your commits there are authored by {}, who asked, with you as the committer; what you \
-             commit on your own initiative, commit in your own name (`--author=\"{} <{}>\"`). ",
-            author.name, own.name, own.address
+    // Who its commits are by: the agent, as git is set; Polybius makes each the person's its `Asked-by:` names, when
+    // they asked for the work (see `signed`), and holds for the heads anything else (see `authorship`).
+    let authored = match in_name_of {
+        Some(person) => format!(
+            "Your commits are authored by you, as git is set ({} <{}>), and come in as the person's their `Asked-by:` \
+             line names, when that person asked you for the work ({person} here): authored by them, by the name, address \
+             and key they chose for the agents' commits in their name, with you as the committer. What you commit on \
+             your own initiative, credit to yourself with a trailer line `Author: @{}`: it comes in as yours. ",
+            own.name, own.address, agent.username
         ),
         None => {
             format!("Your commits are your own: git is set so that they are authored by you ({} <{}>). ", own.name, own.address)
@@ -805,8 +813,11 @@ fn instructions(
     let authored = format!(
         "{authored}Never set another author or committer, and never change who a commit is by. Attributing commits to \
          anyone else, re-attributing them or rewriting history is the workspace's heads' decision: if someone asks you \
-         for it, say so. Polybius checks every commit it brings in: one attributed to anyone else waits on a branch of \
-         its own, on a card, until a head approves or denies it (so when a head asks you for such commits, make them, and \
+         for it, say so. Polybius checks every commit it brings in, each on its own: it comes in only for someone who \
+         asked you for that work (its `Asked-by:` line, naming them by name or handle) and may change that channel (a \
+         member of it, or a head), never for another agent (name the person its request came from); one attributed to \
+         anyone else, or made for someone who may not change the channel, waits on a branch of its own, on a card, \
+         until a head approves or denies it, and you are told (so when a head asks you for such commits, make them, and \
          say they wait for that card). When the work carries someone else's idea or request (not the asker's own), \
          credit them with a trailer line `Author: @username` (their handle) beside `Asked-by`: Polybius makes them the \
          commit's author as it comes in, by their own name, address and key, so you never write anyone's address; asked \
@@ -1039,6 +1050,8 @@ async fn shared_as_it_is(state: &AppState, channel: Channel) -> Result<Option<Co
         writable: false,
         author: None,
         asked_for: None,
+        askers: Vec::new(),
+        in_their_name: false,
         place: None,
         own: None,
     }))
@@ -1079,6 +1092,8 @@ async fn prepare_in(
         writable,
         author: None,
         asked_for: None,
+        askers: Vec::new(),
+        in_their_name: false,
         place: None,
         own,
     };
@@ -1239,6 +1254,16 @@ pub async fn settle_asked_for(db: &crate::db::Db) {
     };
     if let Err(e) = settled.await {
         tracing::warn!("Could not name by their channels for whom the agent's copies work: {e:?}");
+    }
+}
+
+/// Whom the work in a copy was for, when it was for one person (see `Copy::askers`): for whom its commits naming no one
+/// are.
+async fn only_asker(state: &AppState, copy: &Copy) -> Option<User> {
+    match copy.askers.as_slice() {
+        [one] => crate::auth::user_by_id(&state.db, *one).await.ok().flatten(),
+        [] => copy.asked_for.clone(),
+        _ => None,
     }
 }
 
@@ -1545,16 +1570,29 @@ async fn set_up(
 
 /// The channels the agent has a copy of when it works for `asker`, each with whether it may change it: every channel
 /// (an archived one is left out, as a deleted one is), or only the asker's when the admin keeps it to them (all of
-/// them for a head), changed only where the asker is in it, or for a head.
+/// them for a head). It may change every copy it has: what it commits comes in only for someone who asked for it and
+/// may change that channel, else waits for a head (see `authorship`).
 pub(crate) async fn copied_channels(state: &AppState, asker: &User) -> Result<Vec<(Channel, bool)>, String> {
     let channels = crate::chat::all_channels(&state.db).await.map_err(|e| e.to_string())?;
     let own_only = crate::space::agent_reads_own(&state.db).await;
     let every = crate::access::reaches_every_channel(asker);
     Ok(channels
         .into_iter()
-        .filter_map(|channel| {
-            let theirs = every || channel.members.contains(&asker.id);
-            (theirs || !own_only).then_some((channel, theirs))
+        .filter(|channel| !own_only || every || channel.members.contains(&asker.id))
+        .map(|channel| (channel, true))
+        .collect())
+}
+
+/// The channels whose data folders the agent's container may have for `asker`, each with whether `asker` may change
+/// it (see `channel_data::access`): what is written there is never checked as commits are, so it follows the asker's
+/// own rights.
+pub(crate) async fn data_channels(state: &AppState, asker: &User) -> Result<Vec<(Channel, bool)>, String> {
+    let channels = copied_channels(state, asker).await?;
+    Ok(channels
+        .into_iter()
+        .map(|(channel, _)| {
+            let may = crate::access::may_change_channel(asker, &channel);
+            (channel, may)
         })
         .collect())
 }
@@ -1661,14 +1699,14 @@ async fn set_up_with(
     let identity = Identity::of(me, &state.public_origin);
     // What it commits in the copies it may change is by whoever asked (if anyone did), by the name and address they
     // chose, the agent the committer; unless they would rather the agents commit in their own names (see `signing`).
+    // The agent commits as itself; each commit is for whom its `Asked-by:` line names, and comes in as theirs when
+    // they asked for the work (see `authorship`, `signed`).
     let asked_for = author.cloned();
-    let author = match author {
-        Some(author) => crate::signing::author_for(state, author).await,
-        None => None,
-    };
     for copy in copies.iter_mut().filter(|c| c.writable) {
-        copy.author = author.clone();
+        copy.author = None;
         copy.asked_for = asked_for.clone();
+        copy.askers = vec![asker.id];
+        copy.in_their_name = asked_for.is_some();
         copy.place = Some(job.place());
         if let Err(problem) = sign(state, copy).await {
             tracing::warn!("The agent's copy of channel {} does not name who asked: {problem}", copy.channel.id);
@@ -1714,7 +1752,7 @@ async fn set_up_with(
         })
         .filter(|(_, repo)| repo.is_dir())
         .collect();
-    let given = copied_channels(state, asker).await.unwrap_or_default();
+    let given = data_channels(state, asker).await.unwrap_or_default();
     let data_folders = crate::channel_data::mounts(&state.layout, asker, &given);
     let sessions = place_sessions(&state.layout, job.place())?;
     let view = view::View::of(
@@ -1784,7 +1822,7 @@ async fn set_up_with(
         &place,
         asker,
         &identity,
-        author.as_ref(),
+        author.map(|person| person.display_name.as_str()),
         &copies,
         &view,
         &heads,
@@ -2428,7 +2466,12 @@ async fn land_checked(
     let (channel, main, base) = (&copy.channel, copy.main.as_str(), copy.base.as_str());
     // The commits coming in are signed first (see `signed`): what lands, wherever, is what they became. A signature
     // that cannot be made leaves them as they were made.
-    let signer = signed::signer(state, me, copy.asked_for.as_ref()).await;
+    // (Whose names they may carry: the people the work was for, when they asked for it; else, from an earlier version's
+    // copy, whom it named.)
+    let only = if copy.in_their_name { only_asker(state, copy).await } else { copy.asked_for.clone() };
+    let mut people = if copy.in_their_name { copy.askers.clone() } else { Vec::new() };
+    people.extend(copy.asked_for.as_ref().map(|u| u.id));
+    let signer = signed::signer(state, me, only.as_ref(), people).await;
     let signed_tip = match &signer {
         Some(signer) => signed::sign_new(state, repo, channel.id, signer, tip).await.unwrap_or_else(|problem| {
             tracing::error!("The agent's commits in channel {} come in unsigned: {problem}", channel.id);
@@ -2885,6 +2928,8 @@ pub(crate) mod tests {
             writable: true,
             author: None,
             asked_for: None,
+            askers: Vec::new(),
+            in_their_name: false,
             place: Some(place),
             own: None,
         };
@@ -3141,6 +3186,8 @@ pub(crate) mod tests {
                 None => None,
             },
             asked_for: asked_for.cloned(),
+            askers: asked_for.map(|u| vec![u.id]).unwrap_or_default(),
+            in_their_name: true,
             place: Some(place),
             own: None,
         };
@@ -3415,6 +3462,8 @@ pub(crate) mod tests {
             writable: true,
             author: for_bo.clone(),
             asked_for: Some(bo.clone()),
+            askers: vec![bo.id],
+            in_their_name: true,
             place: Some(place),
             own: None,
         };
@@ -3673,6 +3722,8 @@ pub(crate) mod tests {
             writable: true,
             author: Some(Identity::of(&bo, &state.public_origin)),
             asked_for: Some(bo.clone()),
+            askers: vec![bo.id],
+            in_their_name: true,
             place: None,
             own: None,
         };
@@ -3992,6 +4043,8 @@ pub(crate) mod tests {
             writable: true,
             author: None,
             asked_for: None,
+            askers: Vec::new(),
+            in_their_name: false,
             place: None,
             own: None,
         };
@@ -4005,9 +4058,11 @@ pub(crate) mod tests {
         for hidden in [work.join(&other), work.join(format!("{other}-kept-17"))] {
             assert_eq!(shown.shown(&hidden), None, "{}", hidden.display());
         }
-        // Open reading: every channel, changed only where the asker is in it, and nothing hidden.
+        // Open reading: every channel, each copy changed (each commit checked for whom it is), nothing hidden; the data
+        // folders written to only where the asker may change the channel.
         crate::db::set_setting(&state.db, crate::space::AGENT_READS_OWN, Some("0")).await.unwrap();
-        assert_eq!(given(copied_channels(&state, &member).await.unwrap()), [(ours.id, true), (theirs.id, false)]);
+        assert_eq!(given(copied_channels(&state, &member).await.unwrap()), [(ours.id, true), (theirs.id, true)]);
+        assert_eq!(given(data_channels(&state, &member).await.unwrap()), [(ours.id, true), (theirs.id, false)]);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -4028,6 +4083,8 @@ pub(crate) mod tests {
             writable: true,
             author: None,
             asked_for: None,
+            askers: Vec::new(),
+            in_their_name: false,
             place: None,
             own: None,
         };
@@ -4083,14 +4140,13 @@ pub(crate) mod tests {
             bypass
                 .contains(&format!("Your commits are your own: git is set so that they are authored by you (Claude <{host}>)"))
         );
-        let ada = Identity::of(&asker, "https://host.example");
         let for_ada = instructions(
             &agent,
             "",
             "#engine",
             &asker,
             &own,
-            Some(&ada),
+            Some("Ada"),
             std::slice::from_ref(&copy),
             &shown,
             "",
@@ -4099,14 +4155,14 @@ pub(crate) mod tests {
             None,
             None,
         );
-        assert!(for_ada.contains(
-            "Your commits are authored by the person you work for, or by you for what you do on your own initiative"
-        ));
-        assert!(for_ada.contains("authored by Ada, who asked, with you as the committer"), "{for_ada}");
+        assert!(for_ada.contains(&format!("Your commits are authored by you, as git is set (Claude <{host}>)")));
+        assert!(for_ada.contains("when that person asked you for the work (Ada here)"), "{for_ada}");
+        assert!(for_ada.contains("credit to yourself with a trailer line `Author: @claude`"), "{for_ada}");
         for words in [&bypass, &for_ada] {
             assert!(words.contains("Never set another author or committer"), "{words}");
             assert!(words.contains("re-attributing them or rewriting history is the workspace's heads' decision"), "{words}");
             assert!(words.contains("waits on a branch of its own, on a card, until a head approves or denies it"));
+            assert!(words.contains("made for someone who may not change the channel"), "{words}");
             assert!(words.contains("It only ever adds to a channel's history, never rewrites it."));
         }
         drop(state);

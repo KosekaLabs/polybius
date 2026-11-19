@@ -587,7 +587,7 @@ pub(super) async fn may(state: &AppState, caller: &Caller, arguments: &Value) ->
         let Target::Channel(channel) = target(state, place).await? else {
             return Err("`change` is a channel, as #name: the repository changed.".into());
         };
-        let changes = !person.is_agent && (channel.members.contains(&person.id) || head);
+        let changes = !person.is_agent && crate::access::may_change_channel(&person, &channel);
         answer["may_change"] = json!({ format!("#{}", channel.name): changes });
     }
     if let Some(id) = arguments["memory"].as_i64() {

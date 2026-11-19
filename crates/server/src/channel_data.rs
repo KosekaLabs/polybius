@@ -477,7 +477,7 @@ mod tests {
         let (ada, bo, cy) = (&users[0], &users[1], &users[2]);
         let given = |asker: &User| {
             let (state, asker) = (state.clone(), asker.clone());
-            async move { crate::work::copied_channels(&state, &asker).await.unwrap() }
+            async move { crate::work::data_channels(&state, &asker).await.unwrap() }
         };
         let shown = |mounts: Vec<(Channel, Mount)>| -> Vec<(String, bool)> {
             let mut shown: Vec<(String, bool)> = mounts.into_iter().map(|(c, m)| (c.name, m.writable)).collect();

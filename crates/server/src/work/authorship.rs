@@ -138,6 +138,46 @@ pub(crate) fn credit(message: &str) -> Credit {
     }
 }
 
+/// Reads for whom a commit's message says the work is: the values of its `Asked-by:` lines (the key in any case), among
+/// its trailers as `credit` reads them, each once, as written. Polybius's own word for work kept from an unknown request
+/// (`SOMEONE_EARLIER`) names no one.
+pub(crate) fn asked_by(message: &str) -> Vec<String> {
+    let lines: Vec<&str> = message.trim_end().lines().collect();
+    let Some(blank) = lines.iter().rposition(|line| line.trim().is_empty()) else { return Vec::new() };
+    let mut named: Vec<String> = Vec::new();
+    for line in &lines[blank + 1..] {
+        let Some((key, value)) = line.split_once(':') else { continue };
+        let value = value.trim();
+        let new = !named.iter().any(|n| n == value);
+        if key.trim().eq_ignore_ascii_case("asked-by") && !value.is_empty() && value != SOMEONE_EARLIER && new {
+            named.push(value.to_owned());
+        }
+    }
+    named
+}
+
+/// The party `Asked-by:` lines name (`written`, as `asked_by` reads them): each by their name or their username (with
+/// or without its `@`), in any case. An error, as written, when they name no party, or several.
+pub(crate) fn party_asking<'a>(written: &[String], parties: &'a [User]) -> Result<&'a User, String> {
+    let mut found: Vec<&User> = Vec::new();
+    for value in written {
+        let handle = value.strip_prefix('@').unwrap_or(value);
+        let party = parties.iter().filter(|p| !p.removed).find(|p| p.username.eq_ignore_ascii_case(handle)).or_else(|| {
+            let mut named = parties.iter().filter(|p| !p.removed && p.display_name.trim().eq_ignore_ascii_case(value));
+            named.next().filter(|_| named.next().is_none())
+        });
+        match party {
+            Some(party) if !found.iter().any(|f| f.id == party.id) => found.push(party),
+            Some(_) => {}
+            None => return Err(format!("Asked-by: {value}")),
+        }
+    }
+    match found.as_slice() {
+        [one] => Ok(one),
+        _ => Err(written.iter().map(|w| format!("Asked-by: {w}")).collect::<Vec<_>>().join(", ")),
+    }
+}
+
 /// A name or an address as git keeps it: without what it drops at either end (spaces and `.,:;<>"\'`).
 fn bare(text: &str) -> &str {
     text.trim_matches(|c: char| c <= ' ' || ".,:;<>\"\\'".contains(c))
@@ -152,6 +192,8 @@ struct Commit {
     subject: String,
     /// Whom its message credits with the work.
     credit: Credit,
+    /// For whom its message says the work is, as written (see `asked_by`).
+    asked_by: Vec<String>,
 }
 
 /// Reads git's list of commits (see `FORMAT`). Anything it cannot read is an error: no commit goes unchecked.
@@ -175,6 +217,7 @@ fn parse(text: &str) -> Result<Vec<Commit>, String> {
             committer: (committer_name.to_owned(), committer_address.to_owned()),
             subject: subject.trim_end().to_owned(),
             credit: credit(message),
+            asked_by: asked_by(message),
         });
     }
     Ok(commits)
@@ -249,7 +292,7 @@ fn written((name, address): &(String, String)) -> String {
 }
 
 /// What a check found: the commits attributed to someone they may not be, to whom (each `Name (address)`, in order),
-/// and how many other new commits come with them.
+/// made for someone who may not change the channel, and how many other new commits come with them.
 #[derive(Debug, Default)]
 pub(super) struct Hold {
     commits: Vec<HeldCommit>,
@@ -257,6 +300,10 @@ pub(super) struct Hold {
     others: usize,
     /// What `Author:` lines name that is no party of the workspace (a handle no one has, or several), as written.
     unknown: Vec<String>,
+    /// What `Asked-by:` lines name that is no party of the workspace (or several), as written.
+    unknown_asked: Vec<String>,
+    /// For whom commits were made who may not change the channel (each `Name (@username)`, in order).
+    not_allowed: Vec<String>,
 }
 
 /// Someone an `Author:` line credits, as a card names them: `Name (@username)`.
@@ -264,33 +311,71 @@ fn credited_as(user: &User) -> String {
     format!("{} (@{})", user.display_name, user.username)
 }
 
-/// Checks whom the commits that bringing `tip` in from `copy` would add are attributed to (`me`: the agent): their
-/// author must be whom the work was for, or the agent, and their committer the agent; a commit crediting someone else
-/// by its `Author:` line (see `credit`) must have been asked for by a head, or credit whom it was for or the agent.
-/// What was found, if anything is attributed otherwise.
+/// Adds `who` to `list`, once.
+fn add_once(list: &mut Vec<String>, who: &str) {
+    if !list.iter().any(|w| w == who) {
+        list.push(who.to_owned());
+    }
+}
+
+/// Checks the commits that bringing `tip` in from `copy` would add (`me`: the agent), each on its own. For whom each
+/// is: the party its `Asked-by:` line names (see `asked_by`), else whom the work was for when it was for one person
+/// (else the agent's own). That party must have asked the agent in this work (`Copy::askers`; or be the agent itself),
+/// and may change the channel (`access::may_change_channel`; never for another agent: the agent names the person a
+/// request came from). Its author must be the agent or that party, and its committer the agent (or that party, when
+/// Polybius commits for them what it signs); a commit crediting someone else by its `Author:` line (see `credit`) must
+/// have been asked for by a head, or credit that party or the agent. What was found, if anything is held.
 pub(super) async fn check(state: &AppState, repo: &FsPath, copy: &Copy, me: &User, tip: &str) -> Result<Option<Hold>, String> {
     let held: HashSet<String> = unmerged::held(state, copy.channel.id).await.into_iter().map(|u| u.branch).collect();
     let commits = new_commits(state, repo, copy.channel.id, tip, &held).await?;
+    if commits.is_empty() {
+        return Ok(None);
+    }
     let agent = Person::of(me, &state.public_origin);
-    // Whom the work was for, and whether Polybius commits it for them (they sign, and let the agents commit for them).
-    let (asked_for, commits_for) = match copy.asked_for.as_ref() {
-        Some(user) => {
-            let chosen = crate::signing::choices(state, user).await;
-            (Some(Person::of(user, &state.public_origin).also(&chosen.identity)), chosen.sign && chosen.agents_commit)
-        }
-        None => (None, false),
+    // The parties as they are now (their roles, not as when the work began), and the channel's members now.
+    let parties = crate::auth::all_users(&state.db).await.map_err(|e| e.to_string())?;
+    let channel = crate::chat::channel_by_id(&state.db, copy.channel.id)
+        .await
+        .map_err(|e| e.to_string())?
+        .unwrap_or_else(|| copy.channel.clone());
+    let now_of = |user: &User| parties.iter().find(|p| p.id == user.id).cloned().unwrap_or_else(|| user.clone());
+    let me_now = now_of(me);
+    // Whom the work was for, when it was for one person: whose commits name no one.
+    let only = match copy.askers.as_slice() {
+        [one] => parties.iter().find(|p| p.id == *one).cloned(),
+        [] => copy.asked_for.as_ref().map(now_of),
+        _ => None,
     };
-    // The parties an `Author:` line may name, read only when one does; and whether a head asked (their role as it is
-    // now, not as when the work began).
-    let parties = if commits.iter().any(|c| c.credit != Credit::Nobody) {
-        crate::auth::all_users(&state.db).await.map_err(|e| e.to_string())?
-    } else {
-        Vec::new()
-    };
-    let asker = copy.asked_for.as_ref().map(|user| parties.iter().find(|p| p.id == user.id).unwrap_or(user));
-    let asked_by_head = asker.is_some_and(|user| workspace_role(user) == Role::Head);
+    // Each party a commit is for, by name and addresses (as they chose for their commits), and whether Polybius
+    // commits for them (they sign, and let the agents commit in their name).
+    let mut known: std::collections::HashMap<Id, (Person, bool)> = std::collections::HashMap::new();
     let mut hold = Hold::default();
     for commit in commits {
+        // For whom it is.
+        let asked: Result<User, String> = match commit.asked_by.as_slice() {
+            [] => Ok(only.clone().unwrap_or_else(|| me_now.clone())),
+            written => party_asking(written, &parties).cloned(),
+        };
+        let party = asked.as_ref().ok();
+        if let Some(party) = party
+            && !known.contains_key(&party.id)
+        {
+            let chosen = crate::signing::choices(state, party).await;
+            let person = Person::of(party, &state.public_origin).also(&chosen.identity);
+            known.insert(party.id, (person, !party.is_agent && chosen.sign && chosen.agents_commit));
+        }
+        let (person, commits_for) = match party {
+            Some(party) if party.id != me.id => known.get(&party.id).map_or((None, false), |(p, c)| (Some(p), *c)),
+            _ => (None, false),
+        };
+        // Asked for by that party in this work (or the agent's own), and they may change the channel.
+        let asked_here = party.is_some_and(|p| {
+            p.id == me.id || copy.askers.contains(&p.id) || copy.asked_for.as_ref().is_some_and(|a| a.id == p.id)
+        });
+        let allowed = party.is_some_and(|p| {
+            (p.id == me.id || !p.is_agent) && crate::access::may_change_channel(p, &channel)
+        });
+        let asked_by_head = party.is_some_and(|p| p.id != me.id && workspace_role(p) == Role::Head);
         // Whom it credits, if anyone: the party (and how their commits name them), or what names no one, as written.
         let credited: Result<Option<(&User, Person)>, String> = match &commit.credit {
             Credit::Nobody => Ok(None),
@@ -303,22 +388,22 @@ pub(super) async fn check(state: &AppState, repo: &FsPath, copy: &Copy, me: &Use
             },
             Credit::Unclear(written) => Err(written.clone()),
         };
-        // (A head asked, or it credits whom the work was for or the agent itself: it stands without a card.)
+        // (A head asked, or it credits whom it is for or the agent itself: it stands without a card.)
         let credit_fits = match &credited {
             Ok(None) => true,
-            Ok(Some((user, _))) => asked_by_head || user.id == me.id || asker.is_some_and(|a| a.id == user.id),
+            Ok(Some((user, _))) => asked_by_head || user.id == me.id || party.is_some_and(|p| p.id == user.id),
             Err(_) => false,
         };
         let (name, address) = &commit.author;
-        let is_asker = |name: &str, address: &str| asked_for.as_ref().is_some_and(|p| p.is(name, address));
+        let is_party = |name: &str, address: &str| person.is_some_and(|p| p.is(name, address));
         let is_credited =
             |name: &str, address: &str| credit_fits && matches!(&credited, Ok(Some((_, p))) if p.is(name, address));
-        let author_fits = agent.is(name, address) || is_asker(name, address) || is_credited(name, address);
-        // (Committed by the agent, or by whom it worked for, as Polybius commits what it signs for them.)
+        let author_fits = agent.is(name, address) || is_party(name, address) || is_credited(name, address);
+        // (Committed by the agent, or by whom it is for, as Polybius commits what it signs for them.)
         let (committer_name, committer_address) = (&commit.committer.0, &commit.committer.1);
         let committer_fits =
-            agent.is(committer_name, committer_address) || (commits_for && is_asker(committer_name, committer_address));
-        if author_fits && committer_fits && credit_fits {
+            agent.is(committer_name, committer_address) || (commits_for && is_party(committer_name, committer_address));
+        if author_fits && committer_fits && credit_fits && asked_here && allowed {
             hold.others += 1;
             continue;
         }
@@ -326,9 +411,7 @@ pub(super) async fn check(state: &AppState, repo: &FsPath, copy: &Copy, me: &Use
             Ok(Some((user, _))) => Some(credited_as(user)),
             Ok(None) => None,
             Err(written) => {
-                if !hold.unknown.contains(written) {
-                    hold.unknown.push(written.clone());
-                }
+                add_once(&mut hold.unknown, written);
                 Some(written.clone())
             }
         };
@@ -337,9 +420,16 @@ pub(super) async fn check(state: &AppState, repo: &FsPath, copy: &Copy, me: &Use
         for (fits, who) in
             [(credit.is_none(), credit.as_ref()), (author_fits, Some(&author)), (committer_fits, Some(&committer))]
         {
-            if let Some(who) = who.filter(|who| !fits && !hold.attributed_to.contains(who)) {
-                hold.attributed_to.push(who.clone());
+            if let Some(who) = who.filter(|_| !fits) {
+                add_once(&mut hold.attributed_to, who);
             }
+        }
+        match (&asked, asked_here, allowed) {
+            (Err(written), ..) => add_once(&mut hold.unknown_asked, written),
+            // (Named by someone who did not ask: it would come in as theirs.)
+            (Ok(party), false, _) => add_once(&mut hold.attributed_to, &credited_as(party)),
+            (Ok(party), true, false) => add_once(&mut hold.not_allowed, &credited_as(party)),
+            _ => {}
         }
         let subject: String = commit.subject.chars().take(SUBJECT).collect();
         // (Shown as by whom it credits, when that is what holds it.)
@@ -377,6 +467,12 @@ pub(crate) struct Held {
     /// What their `Author:` lines name that is no party of the workspace, as written.
     #[serde(default)]
     pub unknown: Vec<String>,
+    /// What their `Asked-by:` lines name that is no party of the workspace (or several), as written.
+    #[serde(default)]
+    pub unknown_asked: Vec<String>,
+    /// For whom they were made who may not change the channel (`Name (@username)`).
+    #[serde(default)]
+    pub not_allowed: Vec<String>,
     /// Once approved, where they went.
     #[serde(default)]
     pub outcome: Option<String>,
@@ -395,6 +491,7 @@ impl Held {
             more: u32::try_from(self.commits.len().saturating_sub(SHOWN)).unwrap_or(u32::MAX),
             others: u32::try_from(self.others).unwrap_or(u32::MAX),
             outcome: self.outcome.clone(),
+            not_allowed: self.not_allowed.clone(),
         }
     }
 
@@ -420,6 +517,20 @@ impl Held {
         self.asked.as_deref().map_or_else(|| "on its own".to_owned(), |asked| format!("asked by {asked}"))
     }
 
+    /// Why they are held, in words: `attributed to A`, `for B, who may not change it`, both, or `for no one known`.
+    fn why_in_words(&self) -> String {
+        let attributed = (!self.attributed_to.is_empty())
+            .then(|| format!("attributed to {}", names_in_words(&self.attributed_to)));
+        let not_allowed = (!self.not_allowed.is_empty())
+            .then(|| format!("for {}, who may not change it", names_in_words(&self.not_allowed)));
+        match (attributed, not_allowed) {
+            (Some(a), Some(b)) => format!("{a}, and {b}"),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => "for no one known".to_owned(),
+        }
+    }
+
     /// What their card says (`agent`: the agent's name): that the agent made them, attributed to whom, where and for
     /// whom, then each (the first few), and the branch they wait on. What the agent wrote in them never mentions
     /// anyone.
@@ -427,9 +538,9 @@ impl Held {
         let n = self.commits.len();
         let them = if n == 1 { "it" } else { "them" };
         let mut text = format!(
-            "{agent} made {} attributed to {} in #{} ({}): approve to bring {them} in, or deny.",
+            "{agent} made {} {} in #{} ({}): approve to bring {them} in, or deny.",
             count(n),
-            names_in_words(&self.attributed_to),
+            self.why_in_words(),
             self.channel_name,
             self.asked_in_words()
         );
@@ -453,6 +564,10 @@ impl Held {
         if !self.unknown.is_empty() {
             let named = names_in_words(&self.unknown);
             text.push_str(&format!("\nAn `Author:` line names {named}: no party of the workspace goes by that."));
+        }
+        if !self.unknown_asked.is_empty() {
+            let named = names_in_words(&self.unknown_asked);
+            text.push_str(&format!("\n{named}: no party of the workspace goes by that, so it is for no one known."));
         }
         let wait = if n + self.others == 1 { "It waits" } else { "They wait" };
         text.push_str(&format!("\n{wait} on the branch {}.", self.branch));
@@ -542,10 +657,20 @@ pub(super) async fn hold(
     let refused = again && ids.iter().any(|id| denied.contains(id));
     let why = if refused { DENIED } else { HELD };
     let side = side_branch(state, repo, copy, me, identity, tip, why, ids).await?;
-    let asked = match &copy.asked_for {
-        Some(asker) => Some(asker.display_name.clone()),
-        None if asked_by == SOMEONE_EARLIER => Some(SOMEONE_EARLIER.to_owned()),
-        None => None,
+    // Who asked: the people the work was for (a session's, all of them), else whom its copy names.
+    let mut askers = Vec::new();
+    for id in &copy.askers {
+        if let Ok(Some(user)) = crate::auth::user_by_id(&state.db, *id).await
+            && user.id != me.id
+        {
+            askers.push(user.display_name);
+        }
+    }
+    let asked = match (&copy.asked_for, askers.is_empty()) {
+        (_, false) => Some(names_in_words(&askers)),
+        (Some(asker), true) => Some(asker.display_name.clone()),
+        (None, true) if asked_by == SOMEONE_EARLIER => Some(SOMEONE_EARLIER.to_owned()),
+        (None, true) => None,
     };
     let held = Held {
         channel: copy.channel.id,
@@ -566,23 +691,43 @@ pub(super) async fn hold(
         commits: hold.commits,
         others: hold.others,
         unknown: hold.unknown,
+        unknown_asked: hold.unknown_asked,
+        not_allowed: hold.not_allowed,
         outcome: None,
     };
     // Said where the work was asked and in the channel, in Polybius's words, of the agent in the third person.
     let (a, main, branch) = (&me.display_name, &copy.main, &side.branch);
     let (n, total) = (held.commits.len(), held.commits.len() + held.others);
-    let whom = names_said(&held.attributed_to);
+    // Why, first: attributed to someone else; else made for someone who may not change the channel; else for no one
+    // known (an `Asked-by:` line naming no party).
+    let attributed = !held.attributed_to.is_empty();
+    let whom = if attributed || held.not_allowed.is_empty() {
+        names_said(&held.attributed_to)
+    } else {
+        names_said(&held.not_allowed)
+    };
     let what = |at: Words| {
-        let what = match held.others {
-            0 => counted(
+        let what = match (attributed, held.not_allowed.is_empty(), held.others) {
+            (true, _, 0) => counted(
                 n,
                 "{agent}'s {n} commit {at} is attributed to {whom}",
                 "{agent}'s {n} commits {at} are attributed to {whom}",
             ),
-            _ => words("{agent}'s {total} {at} include {count} attributed to {whom}")
-                .with("total", counted(total, "{n} commit", "{n} commits"))
-                .with("count", n),
+            (true, _, _) => words("{agent}'s {total} {at} include {count} attributed to {whom}"),
+            (false, false, 0) => counted(
+                n,
+                "{agent}'s {n} commit {at} is for {whom}, who may not change that channel",
+                "{agent}'s {n} commits {at} are for {whom}, who may not change that channel",
+            ),
+            (false, false, _) => {
+                words("{agent}'s {total} {at} include {count} for {whom}, who may not change that channel")
+            }
+            (false, true, 0) => {
+                counted(n, "{agent}'s {n} commit {at} is for no one known", "{agent}'s {n} commits {at} are for no one known")
+            }
+            (false, true, _) => words("{agent}'s {total} {at} include {count} for no one known"),
         };
+        let what = what.with("total", counted(total, "{n} commit", "{n} commits")).with("count", n);
         what.with("agent", a).with("at", at).with("whom", whom.clone())
     };
     let then = if refused {
@@ -607,7 +752,8 @@ pub(super) async fn hold(
     let then = then.with("branch", branch);
     let here = what(words("in #{channel}").with("channel", &copy.channel.name));
     let there = what(words("({asked})").with("asked", held.asked_said()));
-    // (An `Author:` line naming no party is said plainly, for the agent to correct it.)
+    // (An `Author:` or `Asked-by:` line naming no party is said plainly, for the agent to correct it; and who may not
+    // change the channel, when that is not said first.)
     let not_on = |what: Words| {
         let said = match held.unknown.as_slice() {
             [] => words("**Not on {main}:** {what}{then}: it is not on {main}."),
@@ -617,7 +763,17 @@ pub(super) async fn hold(
             )
             .with("names", names_said(names)),
         };
-        said.with("main", main).with("what", what).with("then", then.clone())
+        let mut said = said.with("main", main).with("what", what).with("then", then.clone());
+        if attributed && !held.not_allowed.is_empty() {
+            let more = words("{whom} may not change that channel.").with("whom", names_said(&held.not_allowed));
+            said = words("{said} {more}").with("said", said).with("more", more);
+        }
+        if !held.unknown_asked.is_empty() {
+            let more = words("An `Asked-by:` line names {names}: no party of the workspace goes by that.")
+                .with("names", names_said(&held.unknown_asked));
+            said = words("{said} {more}").with("said", said).with("more", more);
+        }
+        said
     };
     let landed = Landed { said: not_on(here), onto_main: false, notice: Some(not_on(there)), held: true, tip: tip.to_owned() };
     if again {
@@ -625,16 +781,23 @@ pub(super) async fn hold(
     }
     // The agent is told, where the work was asked (its notice, beside the card and `requests`, `unmerged`).
     if let Some(at) = copy.place {
+        let listed: Vec<String> = held
+            .commits
+            .iter()
+            .take(SHOWN)
+            .map(|c| format!("`{}` {}", c.id.chars().take(7).collect::<String>(), unmention(&c.subject)))
+            .collect();
         let told = format!(
-            "{} A head approves or denies them on a card (your `requests` tool shows how it stands; `unmerged` lists the \
-             branch): do not build on them meanwhile.",
-            landed.said.english()
+            "{} The commits: {}. A head approves or denies them on a card (your `requests` tool shows how it stands; \
+             `unmerged` lists the branch): do not build on them meanwhile.",
+            landed.said.english(),
+            listed.join("; ")
         );
-        let asker = copy.asked_for.as_ref().map_or(me.id, |u| u.id);
+        let asker = copy.askers.last().copied().or(copy.asked_for.as_ref().map(|u| u.id)).unwrap_or(me.id);
         super::note_for(state, at, me.id, asker, &told).await;
     }
     let summary = serde_json::to_string(&held).map_err(|e| e.to_string())?;
-    let action = format!("Bring in {} attributed to {whom}", count(n));
+    let action = format!("Bring in {} {}", count(n), held.why_in_words());
     let place = card_place(state, copy, me).await;
     match crate::approvals::hold_commits(state, &place, &action, &summary, &held.text(a)).await {
         Ok(id) => tracing::info!("The agent's commits on {branch} wait for a head (request {id})"),
@@ -718,6 +881,8 @@ pub(crate) async fn approve(state: &AppState, held: &Held) -> Result<Approved, S
             None => None,
         },
         asked_for: author,
+        askers: Vec::new(),
+        in_their_name: true,
         place: held.place,
         own: None,
     };
