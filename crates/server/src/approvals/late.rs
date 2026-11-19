@@ -264,6 +264,23 @@ pub(super) async fn proposal_outdated(state: &AppState, id: Id, me: &User) {
     tell(state, &request, me, said);
 }
 
+/// Tells the agent that made the request `id` what became of it (`said`) where it asked, for whom it asked (else for
+/// `decider`), when it waits on nothing (a proposal for the workspace's instructions): into its session there, its turn
+/// under way or else its next input, never a turn of its own; kept for its `notices` tool.
+pub(super) async fn note(state: &AppState, id: Id, decider: &User, said: &str) {
+    let request = match kept(&state.db, id).await {
+        Ok(Some(request)) => request,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::error!("The agent's request {id} could not be read: {e}");
+            return;
+        }
+    };
+    let Some(agent) = request.agent else { return };
+    let at = (request.asked_in, request.asked_thread);
+    crate::work::note_for(state, at, agent, request.asked_by.unwrap_or(decider.id), said).await;
+}
+
 /// Grants `request` (approved after its call stopped waiting) once: the agent, where it asked, the tool and the hash.
 async fn grant(db: &Db, request: &Kept) -> ApiResult<()> {
     let (Some(agent), Some(hash)) = (request.agent, request.hash.as_deref()) else {

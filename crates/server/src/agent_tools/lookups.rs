@@ -641,7 +641,7 @@ pub(super) async fn may(state: &AppState, caller: &Caller, arguments: &Value) ->
 /// `unmerged`: the agent's work on branches of their own, not on their channel's main branch yet, in the channels it
 /// may change for whom it works (every channel, for a head): what it is told of as each turn begins.
 pub(super) async fn unmerged(state: &AppState, caller: &Caller) -> Result<Value, String> {
-    let listed: Vec<Value> = crate::work::unmerged::listed(state, &caller.asker, caller.place)
+    let listed: Vec<Value> = crate::work::unmerged::listed(state, &caller.agent, &caller.asker, caller.place)
         .await
         .into_iter()
         .map(|found| {

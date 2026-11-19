@@ -1358,7 +1358,8 @@ async fn wake_up_with(state: &AppState, agent: &User, minutes: i64, by: Option<I
     // With resident sessions, it is one: what it starts (subagents, background tasks) lives past its turn, and the next
     // wake-up, or any other session of the agent's, reaches it there. With nothing left running, it closes at once.
     if crate::resident::enabled() {
-        let run = crate::work::resident_told(state, &config, &agent, &channel, &head, &standing, "wake-up", job, true).await;
+        let run =
+            crate::work::resident_told(state, &config, &agent, &channel, &head, &standing, "wake-up", None, job, true).await;
         if let Err(problem) = &run {
             state.live.send(crate::chat::audience(&channel), thinking(false));
             tracing::warn!("{}'s wake-up could not go into its session: {problem}", agent.username);

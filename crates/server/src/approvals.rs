@@ -1288,6 +1288,27 @@ async fn decide_proposal(state: &AppState, id: Id, me: &User, allow: bool) -> Ap
         late::proposal_outdated(state, id, me).await;
         return Err(decided_already(&state.db, id).await);
     }
+    // The agent is told, where it proposed it (it waits on nothing: never a turn of its own).
+    let told = match (outcome, applied) {
+        ("denied", _) => format!(
+            "{} denied your proposal for the workspace's {file} (request {id}): nothing was written.",
+            me.display_name,
+            file = crate::work::INSTRUCTIONS
+        ),
+        (_, Some(Applied::Merged)) => format!(
+            "{} approved your proposal for the workspace's {file} (request {id}): it was merged with the changes made \
+             since, and is in your container now.",
+            me.display_name,
+            file = crate::work::INSTRUCTIONS
+        ),
+        _ => format!(
+            "{} approved your proposal for the workspace's {file} (request {id}): it is written, and in your container \
+             now.",
+            me.display_name,
+            file = crate::work::INSTRUCTIONS
+        ),
+    };
+    late::note(state, id, me, &told).await;
     if outcome == "allowed"
         && let (Some(channel), Some(agent)) =
             (crate::chat::channel_by_id(&state.db, channel_id).await?, crate::auth::user_by_id(&state.db, agent_id).await?)
@@ -1364,7 +1385,7 @@ async fn decide_held_commits(state: &AppState, id: Id, me: &User, allow: bool) -
         conn.execute("UPDATE agent_requests SET summary = ?1 WHERE request_id = ?2", (kept.as_str(), id)).await?;
     }
     let by = (outcome != "outdated").then_some(me);
-    if !settle_saying(&state.db, id, outcome, by, Some(said)).await? {
+    if !settle_saying(&state.db, id, outcome, by, Some(said.clone())).await? {
         return Err(decided_already(&state.db, id).await);
     }
     tracing::info!("{} {outcome} the agent's held commits {id} (branch {branch})", me.username);
@@ -1372,6 +1393,18 @@ async fn decide_held_commits(state: &AppState, id: Id, me: &User, allow: bool) -
     if outcome == "outdated" {
         return Err(outdated());
     }
+    // The agent is told, where the work was asked (it waits on nothing: never a turn of its own).
+    let leave = if outcome == "denied" {
+        " Leave that branch (never merge it yourself): if its changes are still wanted, ask whoever asked for them."
+    } else {
+        ""
+    };
+    let told = format!(
+        "A head decided your commits held for their authorship on {branch} in #{} (request {id}). {said}{leave}",
+        held.channel_name
+    );
+    let at = held.place.unwrap_or((held.channel, None));
+    crate::work::note_for(state, at, held.agent, held.author.unwrap_or(me.id), &told).await;
     let card = crate::chat::message_by_id(&state.db, id).await?;
     card.and_then(|m| m.permission).map(Json).ok_or(ApiError::Internal)
 }
@@ -1719,9 +1752,24 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), "Be kind.\n");
         assert!(matches!(decide_as(&ada, id, false).await, Err(ApiError::Conflict(_))));
-        // The conversation heard the approval.
+        // The conversation heard the approval, and the agent is told where it proposed it, for whom it worked.
         let said = crate::chat::message_by_id(&state.db, id + 1).await.unwrap().unwrap();
         assert_eq!(said.body, "AGENTS.md updated, approved by Ada.");
+        let told_of = |id: Id| {
+            let state = state.clone();
+            async move {
+                let request = format!("(request {id})");
+                crate::told::logged(&state, 3, None, None, 50).await.into_iter().find(|n| n.words.contains(&request)).unwrap()
+            }
+        };
+        let told = told_of(id).await;
+        assert_eq!((told.place, told.asker), ((1, None), bo.id));
+        assert_eq!(
+            told.words,
+            format!(
+                "Ada approved your proposal for the workspace's AGENTS.md (request {id}): it is written, and in your container now."
+            )
+        );
         // A proposal made on the version before, clashing with the change since, no longer applies: nothing is
         // written, and the agent is told where it proposed it.
         let stale = proposed("Be kind.\n", "Be loud.\n").await;
@@ -1743,6 +1791,8 @@ mod tests {
         let denied = proposed("Hello.\nBe kind.\nBe brief.\n", "Be.\n").await;
         assert_eq!(decide_as(&ada, denied, false).await.unwrap().0.state, "denied");
         assert_eq!(read(), "Hello.\nBe kind.\nBe brief.\n");
+        assert!(told_of(denied).await.words.starts_with("Ada denied your proposal"));
+        assert!(told_of(apart).await.words.contains("it was merged with the changes made since"));
         // A proposal waits as long as it takes: decided more than a week later, it takes effect at once.
         let waiting = proposed("Hello.\nBe kind.\nBe brief.\n", "Be.\n").await;
         let aged = "UPDATE agent_requests SET created_at = created_at - ?1 WHERE request_id = ?2";

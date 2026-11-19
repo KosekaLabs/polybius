@@ -95,10 +95,10 @@ pub fn live_sessions_of(agent: Id) -> Vec<crate::jobs::Place> {
     session::places_of(agent)
 }
 
-/// Sends a message from another of the agent's sessions into its live session in `at`, waking it if idle (see
-/// `session::message`). Answers whether it went in.
-pub async fn message_session(at: crate::jobs::Place, agent: Id, text: &str) -> bool {
-    session::message(crate::jobs::Seat::new(at, agent), text, "session").await
+/// Sends a message from another of the agent's sessions (in `from`, told when the turn that takes it ends) into its
+/// live session in `at`, waking it if idle (see `session::message`). Answers whether it went in.
+pub async fn message_session(at: crate::jobs::Place, agent: Id, text: &str, from: Option<crate::jobs::Place>) -> bool {
+    session::message(crate::jobs::Seat::new(at, agent), text, "session", from).await
 }
 
 /// Tells every live session something of Polybius's own that concerns them all (the workspace's instructions changed,
@@ -1483,7 +1483,7 @@ pub(crate) async fn ask_for(
 ) -> String {
     let since = again.then_some(message.created_at);
     let unsent = crate::agent_tools::unsent(state, me, asker, place, since).await;
-    let unmerged = unmerged::told(state, asker, place).await;
+    let unmerged = unmerged::told(state, me, asker, place).await;
     let subagents = crate::subagents::told(state, me.id).await;
     let first = view::notice(state, &me.username).await;
     let who = crate::notices::writer(state, asker, message).await;
@@ -3135,7 +3135,8 @@ pub(crate) mod tests {
         // marked as such.
         let admin = crate::auth::user_by_id(&state.db, 1).await.unwrap().unwrap();
         let member = crate::auth::user_by_id(&state.db, 2).await.unwrap().unwrap();
-        let told = unmerged::told(&state, &admin, here).await.unwrap();
+        let claude = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
+        let told = unmerged::told(&state, &claude, &admin, here).await.unwrap();
         // (Its repository as the agent's container shows it.)
         let shown = view::repository(&view::name(&channel));
         let repository = shown.display();
@@ -3152,7 +3153,7 @@ pub(crate) mod tests {
             )),
             "{told}"
         );
-        let told = unmerged::told(&state, &admin, elsewhere).await.unwrap();
+        let told = unmerged::told(&state, &claude, &admin, elsewhere).await.unwrap();
         assert!(
             told.contains(&format!(
                 "{} in {repository} (unfinished: stopped, failed or cut short by a restart; from this conversation)",
@@ -3162,17 +3163,56 @@ pub(crate) mod tests {
         );
         assert!(!told.contains(&format!("{branch} in {repository} (it clashed with dev in Log.md, a.rs; from")), "{told}");
         // Not where the asker may not change the channel.
-        assert!(unmerged::told(&state, &member, here).await.is_none());
+        assert!(unmerged::told(&state, &claude, &member, here).await.is_none());
 
-        // The clash merged into dev (by the agent, through its copy): no longer listed. The stopped branch, deleted: no
-        // longer listed either.
+        // Another agent's branch there is never this one's: it is told only of its own.
+        let other = "aria/clashing-1".to_owned();
+        git_in(&repo, &["--git-dir", &repo.to_string_lossy(), "update-ref", &format!("refs/heads/{other}"), &unfinished]);
+        let aria = unmerged::Unmerged {
+            channel: channel.id,
+            branch: other.clone(),
+            why: "clashing".into(),
+            files: vec![],
+            place: None,
+        };
+        unmerged::record(&state, &aria).await;
+        let told = unmerged::told(&state, &claude, &admin, here).await.unwrap();
+        assert!(!told.contains(&other), "{told}");
+
+        // The clash merged into dev by Ada (a push of hers): no longer listed, and the agent is told so, where its work
+        // was asked. The stopped branch, deleted by the agent itself: no longer listed either, and nothing to tell it.
+        let told_of = |words: &'static str| {
+            let state = state.clone();
+            async move {
+                crate::told::logged(&state, 3, None, None, 50)
+                    .await
+                    .into_iter()
+                    .filter(|n| n.words.contains(words))
+                    .collect::<Vec<_>>()
+            }
+        };
         git_in(&tree, &["fetch", "--quiet", &repo.to_string_lossy(), branch]);
         git_in(&tree, &["merge", "--quiet", "-s", "ours", "-m", "merge: the clash, set aside", "FETCH_HEAD"]);
         git_in(&tree, &["push", "--quiet", &repo.to_string_lossy(), "dev"]);
+        unmerged::after_change(&state, channel.id, &admin).await;
         let left: Vec<String> = unmerged::sweep(&state, Some(channel.id)).await.into_iter().map(|(u, _)| u.branch).collect();
-        assert_eq!(left, std::slice::from_ref(&stopped.branch));
+        assert_eq!(left, [stopped.branch.clone(), other.clone()]);
+        let brought = told_of("brought your branch").await;
+        assert_eq!(brought.len(), 1);
+        assert_eq!(brought[0].place, here);
+        assert!(
+            brought[0].words.starts_with(&format!("Ada brought your branch {branch} into dev in #polybius")),
+            "{}",
+            brought[0].words
+        );
         git_in(&repo, &["--git-dir", &repo.to_string_lossy(), "update-ref", "-d", &format!("refs/heads/{}", stopped.branch)]);
-        assert!(unmerged::told(&state, &admin, here).await.is_none());
+        unmerged::after_change(&state, channel.id, &claude).await;
+        assert!(told_of("deleted your branch").await.is_empty());
+        assert!(unmerged::told(&state, &claude, &admin, here).await.is_none());
+        // (A branch of no agent's, deleted: no one to tell.)
+        git_in(&repo, &["--git-dir", &repo.to_string_lossy(), "update-ref", "-d", &format!("refs/heads/{other}")]);
+        unmerged::after_change(&state, channel.id, &admin).await;
+        assert!(told_of("deleted your branch").await.is_empty());
         let rows = state
             .db
             .conn()
@@ -3340,9 +3380,25 @@ pub(crate) mod tests {
         assert_eq!(dev().await, became(&state, &channel, &forged).await);
         assert!(state.git.branch(&repo, &branch).await.is_err());
         assert!(card_of(id).await.body.ends_with(&format!("\n\nApproved by Ada. {went}")));
+        // The agent is told, where the work was asked.
+        let decided_told = |id: Id| {
+            let state = state.clone();
+            async move {
+                let request = format!("(request {id})");
+                crate::told::logged(&state, 3, None, None, 50).await.into_iter().find(|n| n.words.contains(&request))
+            }
+        };
+        let told = decided_told(id).await.unwrap();
+        assert_eq!(told.place, place);
+        assert_eq!(
+            told.words,
+            format!(
+                "A head decided your commits held for their authorship on {branch} in #guard (request {id}). Approved by Ada. {went}"
+            )
+        );
         // What was built on it is let go: the agent is told to merge it, as its other branches.
         assert!(unmerged::held(&state, channel.id).await.is_empty());
-        let told = unmerged::told(&state, &bo, place).await.unwrap();
+        let told = unmerged::told(&state, &claude, &bo, place).await.unwrap();
         assert!(
             told.contains(&format!(
                 "{on_top} in {} (held for the authorship of commits a head approved since",
@@ -3372,7 +3428,9 @@ pub(crate) mod tests {
         assert!(
             card_of(id).await.body.ends_with(&format!("\n\nDenied by Ada: it stays on the branch {branch}, not brought in."))
         );
-        let told = unmerged::told(&state, &ada, place).await.unwrap();
+        let told = decided_told(id).await.unwrap().words;
+        assert!(told.contains("Denied by Ada") && told.contains("Leave that branch (never merge it yourself)"), "{told}");
+        let told = unmerged::told(&state, &claude, &ada, place).await.unwrap();
         assert!(
             told.contains(&format!(
                 "- #guard: {branch} in {} (a head denied them; from this conversation)",
