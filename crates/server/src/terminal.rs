@@ -209,11 +209,11 @@ set enable-active-region off
 /// Writes the terminals' line editor settings (`INPUTRC`) into `folder`, if they are not there yet. Answers where.
 fn inputrc(folder: &FsPath) -> Option<PathBuf> {
     let path = folder.join("inputrc");
-    if std::fs::read_to_string(&path).ok().as_deref() != Some(INPUTRC) {
-        if let Err(e) = private_folder(folder).and_then(|()| write_private(&path, INPUTRC.as_bytes())) {
-            tracing::warn!("Could not write the terminals' line editor settings ({}): {e}", path.display());
-            return None;
-        }
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(INPUTRC)
+        && let Err(e) = private_folder(folder).and_then(|()| write_private(&path, INPUTRC.as_bytes()))
+    {
+        tracing::warn!("Could not write the terminals' line editor settings ({}): {e}", path.display());
+        return None;
     }
     Some(path)
 }

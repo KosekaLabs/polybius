@@ -260,6 +260,7 @@ fn api() -> Router<AppState> {
         .route("/health", get(health))
         .route("/version", get(deploy::current))
         .route("/session", get(auth::me).post(auth::sign_in).delete(auth::sign_out))
+        .route("/sessions", delete(auth::sign_out_everywhere))
         .route("/users", post(auth::sign_up))
         .route("/users/{id}/avatar", get(profile::avatar))
         .route("/me", patch(profile::edit))

@@ -276,6 +276,21 @@ pub async fn sign_out(State(state): State<AppState>, jar: CookieJar) -> ApiResul
     Ok(jar.remove(Cookie::build(SESSION_COOKIE).path("/")))
 }
 
+/// `DELETE /api/sessions`: signs the person out of every device, this one too. Every session of theirs ends (each page
+/// asks them to sign in again, its live connection closing within a minute), and no device of theirs gets a
+/// notification until it signs in again (each gives its subscription again then).
+pub async fn sign_out_everywhere(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    jar: CookieJar,
+) -> ApiResult<CookieJar> {
+    let conn = state.accounts.conn().await;
+    conn.execute("DELETE FROM sessions WHERE user_id = ?1", [me.id]).await?;
+    conn.execute("DELETE FROM push_subscriptions WHERE user_id = ?1", [me.id]).await?;
+    tracing::info!("{} signed out of every device", me.username);
+    Ok(jar.remove(Cookie::build(SESSION_COOKIE).path("/")))
+}
+
 /// `POST /api/users`: creates an account with an invite, and signs it in. It joins the invite's workspace (whichever
 /// workspace's router took the request): its first person is its head, and the installation's first person an admin
 /// too. An account joins no channel (heads and leads add people to channels), and gets a direct conversation with the
@@ -528,6 +543,44 @@ mod tests {
         assert_eq!(in_it.iter().map(|(w, role)| (w.id, *role)).collect::<Vec<_>>(), vec![(1, Role::Member)]);
         assert_eq!(count(&state.accounts, "SELECT COUNT(*) FROM invites WHERE used_by IS NOT NULL").await, 2);
         drop((db, state));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[tokio::test]
+    async fn signing_out_everywhere_ends_every_session_and_notification() {
+        use axum::extract::State;
+        let folder = std::env::temp_dir().join(format!("polybius-everywhere-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let state = crate::open_workspace(crate::layout::Layout::legacy(&folder)).await.unwrap();
+        let first = create_invite(&state, None).await.unwrap();
+        let ada = create_account(&state, "ada", "Ada", "!", &token_hash(&first.token)).await.unwrap();
+        let other = create_invite(&state, Some(ada.id)).await.unwrap();
+        let bo = create_account(&state, "bo", "Bo", "!", &token_hash(&other.token)).await.unwrap();
+        // Ada on two devices (one with notifications), Bo on one.
+        let (phone, computer, bos) = (
+            open_session(&state.accounts, ada.id, false).await.unwrap(),
+            open_session(&state.accounts, ada.id, false).await.unwrap(),
+            open_session(&state.accounts, bo.id, false).await.unwrap(),
+        );
+        state
+            .accounts
+            .conn()
+            .await
+            .execute(
+                "INSERT INTO push_subscriptions (endpoint, user_id, p256dh, auth, created_at) VALUES ('e', ?1, 'k', 'a', 0)",
+                [ada.id],
+            )
+            .await
+            .unwrap();
+        let jar = CookieJar::new().add(computer.clone());
+        let jar = sign_out_everywhere(State(state.clone()), CurrentUser(ada.clone()), jar).await.unwrap();
+        assert!(jar.get(SESSION_COOKIE).is_none_or(|c| c.value().is_empty()));
+        for (cookie, open) in [(&phone, false), (&computer, false), (&bos, true)] {
+            assert_eq!(session_open(&state.accounts, &token_hash(cookie.value())).await, open);
+        }
+        assert_eq!(count(&state.accounts, "SELECT COUNT(*) FROM push_subscriptions").await, 0);
+        drop(state);
         let _ = std::fs::remove_dir_all(&folder);
     }
 
