@@ -2123,7 +2123,7 @@ mod tests {
         assert_eq!(seen, second.id);
         assert!(crate::reads::last_read(&state.db, agent.id, direct.id, None).await.unwrap().is_none());
         // Sent while a turn runs, it is taken into that turn, which answers once for all.
-        let place = (9401, None);
+        let place = (9441, None);
         let (sender, mut events) = mpsc::unbounded_channel();
         resident::spawn_with(place, ada.id, fake_claude("notice"), data(), sender, QUICK).unwrap();
         resident::send(place, "slow down").await.unwrap();
