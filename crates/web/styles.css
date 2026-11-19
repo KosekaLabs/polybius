@@ -518,9 +518,11 @@
 			border-bottom-left-radius: var(--radius-foot);
 		}
 
-		/* (Over Polybius's own keyboard, which lies over the conversation and a thread: keyboard.css.) */
+		/* (Over a thread, which covers the conversation on a phone. With Polybius's own keyboard up, it stops above it, as
+		   the message box does: the keyboard stands over the sidebar and its veil, keyboard.css.) */
 		.sidebar-pane {
 			z-index: 48;
+			bottom: calc(var(--space) + var(--safe-bottom) + var(--keyboard-lift, 0px));
 		}
 
 		.sidebar-pane.closed {
@@ -581,8 +583,8 @@
 			transition: none;
 		}
 
-		/* Over the part that can be seen, as the app is (.app-root): with Polybius's own keyboard up, the veil stops at
-		   its top, as the sidebar does, and never blurs it (a keyboard of the system's is out of reach anyway). */
+		/* Over the part that can be seen, as the app is (.app-root), with a keyboard of the system's over a page it does
+		   not shrink. (Polybius's own keyboard stands over the veil, which never blurs it: keyboard.css.) */
 		:root.overlaid .sidebar-veil {
 			top: var(--app-top, 0px);
 			bottom: auto;
@@ -720,6 +722,18 @@
 		height: calc(var(--composer-height, 90px) + var(--space-3) - var(--space));
 	}
 
+	/* Polybius's own keyboard in the page (themes.css): the blur rises with the composer, on the compositor, and reaches
+	   down past the window's bottom all the while, so what passes behind the keyboard and around it is blurred too. */
+	:root.own-keyboard .menu-blur.lower {
+		bottom: calc(-1 * var(--own-keyboard, 0px));
+		height: calc(var(--composer-height, 90px) + var(--space-3) - var(--space) + var(--own-keyboard, 0px));
+		transform: translateY(calc(-1 * var(--keyboard-lift, 0px)));
+		transition:
+			left 0.42s var(--ease-out),
+			right 0.42s var(--ease-out),
+			transform var(--keyboard-slide) var(--keyboard-curve);
+	}
+
 	/* On a phone, a view that scrolls down to the window's bottom without a message box (the settings, the server's
 	   stats) passes under a blur there too, short, over the home indicator (and as tall as a bar of buttons more). */
 	.menu-blur.edge-blur {
@@ -745,6 +759,14 @@
 
 	.thread-pane .composer-zone {
 		padding-bottom: calc(var(--foot-axis) - var(--space) - var(--prompt-line) / 2);
+	}
+
+	/* Polybius's own keyboard lies over the app (themes.css): the composer rises onto it as it slides in, and goes back
+	   down with it, moved on the compositor alone (no layout at each frame); the conversation and the thread go on
+	   behind both, their lists making room for it (chat.rs). */
+	:root.own-keyboard .composer-zone {
+		transform: translateY(calc(-1 * var(--keyboard-lift, 0px)));
+		transition: transform var(--keyboard-slide) var(--keyboard-curve);
 	}
 
 	/* The layers blur.js builds. A field holds stacked blur layers and a tint; a band is a field placed over the top or

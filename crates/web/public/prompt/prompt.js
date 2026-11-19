@@ -7,8 +7,7 @@
 // lists the parties who may be mentioned, narrowed as the word grows.
 //
 //   const box = window.polybiusPrompt.mount(host, {placeholder, labels, look, tools, submitIcon, initial, onSubmit,
-//                                                  onChange, onAttach, onFiles, onRecord, onEscape, onCorpus,
-//                                                  onSuggest})
+//                                                  onChange, onAttach, onFiles, onRecord, onEscape})
 //   box.insertFile(file)  box.updateFile(key, patch)  box.removeFile(key)  box.getContent()  box.setContent(content)
 //   box.clear()  box.focus()  box.setRecording({state, label})  box.setDisabled(flag)  box.setParties(parties)
 //   box.destroy()
@@ -20,10 +19,13 @@
 // icon (an arrow pointing up by default; a message being edited takes a check); `onEscape`, if given, hears Escape.
 //
 // On a phone where its person turned it on, the box types with Polybius's own keyboard (keyboard.js) instead of the
-// system's, which it then never calls up (`inputmode="none"`): the keyboard types, deletes and breaks lines through
-// the box's own editing, so undo, files and mentions work as ever. For its suggestions, `onCorpus(known)` gives the
-// words around (null if they are still the version `known`, else {version, items: [{text, mine}]}) and
-// `onSuggest(before)` a promise of the server's (both optional).
+// system's, which it then never calls up (`inputmode="none"`): the keyboard types, deletes, breaks lines and writes
+// tabs through the box's own editing, so undo, files and mentions work as ever. The box then draws its own caret and
+// marks no spelling (nothing is suggested, anywhere). The keyboard has no send key, and a box with its tools no send
+// button at its end (only its + and its microphone): while the keyboard is up, it sends with a quiet control under
+// itself, between it and the keyboard (two chevrons pointing up, no outline, no background), the same whatever the
+// message holds (words, a recording, files), there while there is something to send. A box without tools (a message
+// edited) keeps its own button at its end.
 //
 // Content is {text, files}: the text holds one U+FFFC OBJECT REPLACEMENT CHARACTER where each file sits, and `files`
 // lists the files' descriptions ({key, name, mime, size, kind, url, pending, …}) in the order of those characters.
@@ -1115,6 +1117,8 @@ function mount(host, options) {
 	const recordingGlyph = element("span", "pbx-rec-glyph")
 	const recordingTime = element("span", "pbx-rec-time")
 	const send = roundButton("pbx-send", labels.send, typeof options.submitIcon === "string" ? options.submitIcon : "arrow-up")
+	// The send under the box while Polybius's own keyboard is up (it has no send key): quiet, two chevrons pointing up.
+	const sendUnder = element("button", "pbx-send-under")
 	const mentions = element("div", "pbx-mentions")
 	const preview = element("div", "pbx-preview")
 
@@ -1125,6 +1129,11 @@ function mount(host, options) {
 	recording.append(recordingGlyph, recordingTime)
 	tools.append(attachButton, ...(bubble ? [] : [recordButton]), recording)
 	send.setAttribute("aria-disabled", "true")
+	sendUnder.type = "button"
+	sendUnder.title = labels.send
+	sendUnder.setAttribute("aria-label", labels.send)
+	sendUnder.setAttribute("aria-disabled", "true")
+	sendUnder.append(icon("double-alt-arrow-up"))
 	mentions.id = `pbx-parties-${++boxesMounted}`
 	mentions.setAttribute("role", "listbox")
 	mentions.setAttribute("aria-label", labels.parties)
@@ -1144,7 +1153,7 @@ function mount(host, options) {
 	editor.spellcheck = true
 
 	root.append(glass, editor, placeholder, bandTop, bandBottom, caret, tools, ...(bubble ? [recordButton] : []), send)
-	root.append(mentions, preview)
+	root.append(...(takesFiles ? [sendUnder] : []), mentions, preview)
 
 	// ---- State -----------------------------------------------------------------------------------------------------
 
@@ -1292,7 +1301,8 @@ function mount(host, options) {
 		const ready = canSend()
 		root.toggleAttribute("data-ready", ready)
 		send.setAttribute("aria-disabled", String(!ready))
-		// (Polybius's keyboard's send key says it too.)
+		sendUnder.setAttribute("aria-disabled", String(!ready))
+		// (Polybius's keyboard puts Shift on again if the text now starts a sentence: sent, or put back.)
 		if (drawsCaret) ownKeyboard()?.changed?.(keyboardHooks)
 	}
 
@@ -2086,8 +2096,9 @@ function mount(host, options) {
 		else editor.removeAttribute("inputmode")
 		// With it, the box draws its caret, as with a mouse (styles in prompt.css): it follows what the keyboard types
 		// frame by frame, where the system's (iOS's, which this keyboard never calls up) could stay behind, on a line
-		// below the text.
+		// below the text. And it marks no spelling: nothing is suggested while this keyboard types.
 		drawsCaret = own
+		editor.spellcheck = !own
 		root.toggleAttribute("data-own-keyboard", own)
 		if (own && focused()) ownKeyboard().show(keyboardHooks)
 		scheduleCaret(false)
@@ -2148,6 +2159,18 @@ function mount(host, options) {
 			else insertNewline()
 			revealCaret()
 		},
+		// A tab, typed; with the list of parties showing, the one chosen, as Tab does.
+		tab() {
+			if (disabled) return
+			if (!mentions.hidden) {
+				chooseMention(chosen)
+				revealCaret()
+				return
+			}
+			markTyping()
+			insertPlain("\t", "type")
+			typed()
+		},
 		// Writes `text` in place of `before` characters before the selection, the selection, and `after` after it.
 		replace(before, after, text) {
 			if (disabled) return
@@ -2156,16 +2179,6 @@ function mount(host, options) {
 			edit(Math.max(0, range.start - before), Math.min(length, range.end + after), text, [], "type")
 			typed()
 		},
-		// Sends what the box holds (its words, files and a recording paused, together), as its own send button does: the
-		// box shows no send button while this keyboard types (prompt.css), whose send key does it. Its name and icon are
-		// the button's (a message edited saves, with a check).
-		send() {
-			if (!disabled) submit()
-		},
-		sendLabel: labels.send,
-		sendIcon: typeof options.submitIcon === "string" ? options.submitIcon : "arrow-up",
-		// Whether there is something to send.
-		ready: () => canSend(),
 		// Moves the caret by `steps` characters (back if negative). Whether it moved.
 		move(steps) {
 			const text = current().text
@@ -2178,24 +2191,6 @@ function mount(host, options) {
 			remembered = next
 			revealCaret()
 			return true
-		},
-		corpus(known) {
-			if (typeof options.onCorpus !== "function") return null
-			try {
-				return options.onCorpus(known ?? null)
-			} catch (error) {
-				console.error(error)
-				return null
-			}
-		},
-		suggest(before) {
-			if (typeof options.onSuggest !== "function") return null
-			try {
-				return options.onSuggest(before)
-			} catch (error) {
-				console.error(error)
-				return null
-			}
 		},
 		blur: () => editor.blur(),
 	}
@@ -2620,7 +2615,7 @@ function mount(host, options) {
 
 	// ---- Events: the buttons, which never take the focus from the text ---------------------------------------------
 
-	for (const control of [attachButton, recordButton, recording, send, mentions]) {
+	for (const control of [attachButton, recordButton, recording, send, sendUnder, mentions]) {
 		listen(control, "pointerdown", (event) => event.preventDefault())
 		listen(control, "mousedown", (event) => event.preventDefault())
 	}
@@ -2640,6 +2635,7 @@ function mount(host, options) {
 		markChosen(false)
 	})
 	listen(send, "click", () => submit())
+	listen(sendUnder, "click", () => submit())
 	listen(attachButton, "click", () => {
 		if (!disabled) notify("onAttach")
 	})
@@ -2833,6 +2829,7 @@ function mount(host, options) {
 			attachButton.disabled = flag
 			recordButton.disabled = flag
 			send.disabled = flag
+			sendUnder.disabled = flag
 			recording.disabled = flag
 			if (flag) hideMentions()
 			applyInputMode()

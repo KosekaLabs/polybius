@@ -79,10 +79,11 @@
 			// focused field above the keyboard: the root is then marked `overlaid`, and the app takes that part's place
 			// (--app-top) and height (--app-height), which are kept in any case for what is placed from them.
 			//
-			// Polybius's own keyboard (prompt/keyboard.js, on a phone where its person turned it on) takes the same place:
-			// it says how far its top stands above the window's bottom (polybiusOwnKeyboard), the app stands above that
-			// as above the system's keyboard, and it calls polybiusFit at each frame of its slide, so the message box rides
-			// on it.
+			// Polybius's own keyboard (prompt/keyboard.js, on a phone where its person turned it on) lies over the app
+			// instead, which keeps the whole window and goes on behind it: it says how far its top stands above the
+			// window's bottom (polybiusOwnKeyboard) once as it comes and once as it goes, and calls polybiusFit, which
+			// marks the root `keyboard` as for the system's (no room kept for a home indicator); the message box rises
+			// onto it by itself (styles.css, --keyboard-lift).
 			//
 			// Nothing here scrolls the page while the keyboard moves: iOS slides the page for its keyboard, and scrolling
 			// it back to the top at each of its steps fought that slide, frame after frame, the page drawn at two places
@@ -104,7 +105,7 @@
 					const scale = viewport.scale || 1
 					const seen = Math.round(viewport.height * scale)
 					const own = Math.max(0, Math.round(Number(window.polybiusOwnKeyboard) || 0))
-					const height = Math.max(0, seen - own)
+					const height = seen
 					const top = scale > 1.01 ? 0 : Math.max(0, Math.round(viewport.offsetTop))
 					const width = Math.round(window.innerWidth)
 					const full = Math.max(tallest.get(width) || 0, seen)

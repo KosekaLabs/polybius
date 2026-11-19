@@ -961,11 +961,57 @@ fn held_scroll_top(at_end: bool, last: f64, now: f64, end: f64, before: f64, aft
     (from + before - after).clamp(0.0, end.max(0.0))
 }
 
+/// While Polybius's own keyboard slides in or out (`own-keyboard-moving` on the page's root, `public/prompt/keyboard.js`),
+/// a list whose room changed glides to its new place with the keyboard and the message box rising onto it, rather than
+/// jumping there: its rows start where they stood (`moved`: how far the list scrolled down, the rows up) and move on the
+/// compositor alone, with the keyboard's time and curve (`--keyboard-slide`, `--keyboard-curve`), added to a glide
+/// still under way (the keyboard turned back halfway).
+fn glide(list: &web_sys::HtmlElement, moved: f64) {
+    let Some(window) = web_sys::window() else { return };
+    let Some(root) = window.document().and_then(|d| d.document_element()) else { return };
+    if moved.abs() < 1.0 || !root.class_list().contains("own-keyboard-moving") {
+        return;
+    }
+    if window.match_media("(prefers-reduced-motion: reduce)").ok().flatten().is_some_and(|m| m.matches()) {
+        return;
+    }
+    let style = window.get_computed_style(&root).ok().flatten();
+    let token = |name: &str| style.as_ref().and_then(|s| s.get_property_value(name).ok()).unwrap_or_default();
+    let Some(ms) = css_ms(&token("--keyboard-slide")).filter(|ms| *ms >= 1.0) else { return };
+    let curve = token("--keyboard-curve");
+    let curve = if curve.trim().is_empty() { "ease-out" } else { curve.trim() };
+    let frames = serde_json::json!([{ "transform": format!("translateY({moved:.1}px)") }, { "transform": "none" }]);
+    let options = serde_json::json!({ "duration": ms, "easing": curve, "composite": "add" });
+    let (Ok(frames), Ok(options)) = (js_sys::JSON::parse(&frames.to_string()), js_sys::JSON::parse(&options.to_string()))
+    else {
+        return;
+    };
+    let mut row = list.first_element_child();
+    while let Some(element) = row {
+        if let Ok(animate) = js_sys::Reflect::get(&element, &JsValue::from_str("animate"))
+            && let Some(animate) = animate.dyn_ref::<js_sys::Function>()
+        {
+            let _ = animate.call2(&element, &frames, &options);
+        }
+        row = element.next_element_sibling();
+    }
+}
+
+/// A CSS time (`0.28s`, `280ms`) in milliseconds.
+fn css_ms(value: &str) -> Option<f64> {
+    let value = value.trim();
+    match value.strip_suffix("ms") {
+        Some(ms) => ms.trim().parse().ok(),
+        None => value.strip_suffix('s')?.trim().parse::<f64>().ok().map(|s| s * 1000.0),
+    }
+}
+
 /// Holds a message list's bottom where it was as its room changes (a phone's keyboard coming up or going down, the
 /// window resized, the message box growing or shrinking by a line): a list read to its end stays at its end, its last
 /// message in view above the message box, and one scrolled up keeps the message at its bottom edge in place, as native
 /// apps do. A ResizeObserver runs once the page is laid out and before it is painted: the list shows at its new size
-/// and at its new place in the same frame, with no jump between.
+/// and at its new place in the same frame, with no jump between; as Polybius's own keyboard slides, it glides there with
+/// it (`glide`).
 fn hold_bottom(list: NodeRef) {
     struct Held {
         element: web_sys::HtmlElement,
@@ -1012,11 +1058,13 @@ fn hold_bottom(list: NodeRef) {
                         return;
                     }
                     let now = f64::from(element.scroll_top());
+                    // (Where it was last seen: the browser may have pulled it back already.)
+                    let seen = last_top.get();
                     #[allow(clippy::cast_possible_truncation)]
-                    let top =
-                        held_scroll_top(was_at_end.get(), last_top.get(), now, end(&element), before, after).round() as i32;
+                    let top = held_scroll_top(was_at_end.get(), seen, now, end(&element), before, after).round() as i32;
                     element.set_scroll_top(top);
                     last_top.set(f64::from(element.scroll_top()));
+                    glide(&element, f64::from(element.scroll_top()) - seen);
                 })
             };
             let _ = element.add_event_listener_with_callback("scroll", scrolled.as_ref().unchecked_ref());
@@ -1321,7 +1369,7 @@ fn conversation_body(
         div(
             r#ref=list,
             class="absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-            style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--space-3) - var(--space));",
+            style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--space-3) - var(--space) + var(--keyboard-lift, 0px));",
         ) {
             div(class="mx-auto w-full max-w-[60rem]") {
                 (if store.more_before.get() {
@@ -1445,7 +1493,7 @@ pub fn ThreadPanel() -> View {
                             r#ref=list,
                             class="under-bars from-top absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain px-1/2",
                             data-scroll-edges="fade",
-                            style="padding-bottom: calc(var(--composer-height, 90px) + var(--space-3) - var(--space));",
+                            style="padding-bottom: calc(var(--composer-height, 90px) + var(--space-3) - var(--space) + var(--keyboard-lift, 0px));",
                         ) {
                             (root_view)
                             div(class="day-pill glass-chip") {
@@ -1525,6 +1573,15 @@ mod tests {
         assert_eq!(held_scroll_top(true, 1_300.0, 1_300.0, 1_600.0, 700.0, 400.0), 1_600.0);
         // It goes: the browser has already pulled the list back to the new end.
         assert_eq!(held_scroll_top(true, 1_600.0, 1_300.0, 1_300.0, 400.0, 700.0), 1_300.0);
+    }
+
+    #[test]
+    fn the_keyboard_s_time_is_read_as_css_writes_it() {
+        assert_eq!(css_ms("0.28s"), Some(280.0));
+        assert_eq!(css_ms(" 280ms "), Some(280.0));
+        assert_eq!(css_ms("0.01ms"), Some(0.01));
+        assert_eq!(css_ms(""), None);
+        assert_eq!(css_ms("fast"), None);
     }
 
     #[test]
