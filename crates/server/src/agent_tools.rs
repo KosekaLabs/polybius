@@ -447,16 +447,19 @@ async fn serve(state: &AppState, caller: &Caller, calls: &Calls, stream: tokio::
         let _ = writer.write_all(format!("{answer}\n").as_bytes()).await;
         return;
     }
+    let tool = request.as_ref().and_then(|r| r["tool"].as_str()).unwrap_or_default().to_owned();
     let answer = match request {
-        Some(request) => {
-            let tool = request["tool"].as_str().unwrap_or_default();
-            call(state, caller, calls, tool, &request["arguments"]).await
-        }
+        Some(request) => call(state, caller, calls, &tool, &request["arguments"]).await,
         None => Err("The call was too large or could not be read.".to_owned()),
     };
     let answer = match answer {
         Ok(result) => json!({ "ok": true, "text": result.to_string() }),
-        Err(problem) => json!({ "ok": false, "text": problem }),
+        Err(problem) => {
+            // (Kept in the server's log, so a refusal the agent only reports can be found again.)
+            let place = caller.place.map_or_else(|| "no place".to_owned(), |(channel, _)| format!("channel {channel}"));
+            tracing::info!("{}'s call to `{tool}` ({place}) was refused: {problem}", caller.agent.username);
+            json!({ "ok": false, "text": problem })
+        }
     };
     let _ = writer.write_all(format!("{answer}\n").as_bytes()).await;
 }
