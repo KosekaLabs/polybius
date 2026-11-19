@@ -6,18 +6,23 @@
 //! 3-hour limit…"), and the agents read it as Polybius's too.
 
 use polybius_protocol::{
-    Channel, Id, LineAnchor, User,
+    Channel, ChannelKind, Id, LineAnchor, User,
     words::{Notice, Words, counted, words},
 };
 
 use crate::AppState;
 
 /// What a piece of work ends with: the agent's answer, its own words (none when it sent its answer itself, through its
-/// draft, or said nothing: no word stands in for it), and Polybius's notice, if it has something to say.
+/// draft, or said nothing: no word stands in for it), and Polybius's word on how it ended, if it ended badly, and where
+/// its changes went. Where the changes went is said only in a channel: a direct conversation hears none of it (the
+/// channel the commits land in is told, and the agent says what it did in its own answer).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Ending {
     pub answer: Option<String>,
-    pub notice: Option<Notice>,
+    /// How the work ended, if it ended badly.
+    pub ended: Option<Words>,
+    /// Where its changes went.
+    pub changes: Vec<Words>,
 }
 
 impl Ending {
@@ -25,17 +30,24 @@ impl Ending {
     /// if it ended badly (`notice`), and where the changes went (`changes`, Polybius's words too).
     pub fn of(answer: String, sent_here: bool, notice: Option<Words>, changes: &[Words]) -> Self {
         let answer = (!sent_here && !answer.trim().is_empty()).then(|| crate::agents::fit(answer));
-        Ending { answer, notice: notice_body(notice, changes) }
+        Ending { answer, ended: notice, changes: changes.to_vec() }
     }
 
     /// Only Polybius's word (and where the changes went).
     pub fn notice(notice: Words, changes: &[Words]) -> Self {
-        Ending { answer: None, notice: notice_body(Some(notice), changes) }
+        Ending { answer: None, ended: Some(notice), changes: changes.to_vec() }
     }
 
     /// What a piece of work came to, as it ends.
     pub fn of_done(done: crate::work::Done) -> Self {
         Ending::of(done.answer, done.sent_here, done.notice, &done.changes)
+    }
+
+    /// Polybius's notice in a place of the kind `kind`: how the work ended, then where its changes went (in a channel
+    /// only). None when it has nothing to say there.
+    pub fn notice_in(&self, kind: ChannelKind) -> Option<Notice> {
+        let changes: &[Words] = if kind == ChannelKind::Direct { &[] } else { &self.changes };
+        notice_body(self.ended.clone(), changes)
     }
 }
 
@@ -62,10 +74,11 @@ pub async fn post(
     anchor: Option<LineAnchor>,
     ending: Ending,
 ) {
+    let notice = ending.notice_in(channel.kind);
     if let Some(answer) = ending.answer {
         crate::agents::post_answer(state, channel, agent, thread_root, anchor, answer).await;
     }
-    if let Some(notice) = ending.notice {
+    if let Some(notice) = notice {
         self::notice(state, channel, agent, thread_root, &notice).await;
     }
 }
@@ -172,26 +185,32 @@ mod tests {
     fn an_ending_keeps_the_agents_words_and_polybius_apart() {
         let said = vec![words("{agent}'s commit went onto {branch}.").with("agent", "Claude").with("branch", "dev")];
         let notice = |w: &[Words]| notice_body(None, w);
+        let channel = ChannelKind::Channel;
         // Its answer is its own; where its changes went is Polybius's.
-        assert_eq!(
-            Ending::of("Done.".into(), false, None, &said),
-            Ending { answer: Some("Done.".into()), notice: notice(&said) }
-        );
-        assert_eq!(Ending::of("Done.".into(), false, None, &[]), Ending { answer: Some("Done.".into()), notice: None });
+        let done = Ending::of("Done.".into(), false, None, &said);
+        assert_eq!((done.answer.as_deref(), done.notice_in(channel)), (Some("Done."), notice(&said)));
+        assert_eq!(Ending::of("Done.".into(), false, None, &[]).notice_in(channel), None);
         // A turn that said nothing, or sent its answer itself, posts no answer: only where its changes went, if anywhere.
         assert_eq!(Ending::of(" ".into(), false, None, &[]), Ending::default());
         assert_eq!(Ending::of("Sent.".into(), true, None, &[]), Ending::default());
-        assert_eq!(Ending::of("Sent.".into(), true, None, &said), Ending { answer: None, notice: notice(&said) });
+        let sent = Ending::of("Sent.".into(), true, None, &said);
+        assert_eq!((sent.notice_in(channel), sent.answer.as_deref()), (notice(&said), None));
         // Work that ended badly: Polybius says so, then where the changes went (each in a sentence of its own).
         let two = [said[0].clone(), words("Nothing else.")];
         let ended = Ending::notice(stopped("Ada", "Claude", "Running cargo test"), &two);
         assert_eq!(ended.answer, None);
         assert_eq!(
-            ended.notice.map(|n| n.english()).as_deref(),
+            ended.notice_in(channel).map(|n| n.english()).as_deref(),
             Some(
                 "Ada stopped Claude before it finished. Its last step: Running cargo test.\n\nClaude's commit went onto dev. Nothing else."
             )
         );
+        // A direct conversation hears how it ended, but not where the changes went: the channel they land in is told.
+        assert_eq!(
+            ended.notice_in(ChannelKind::Direct).map(|n| n.english()).as_deref(),
+            Some("Ada stopped Claude before it finished. Its last step: Running cargo test.")
+        );
+        assert_eq!(sent.notice_in(ChannelKind::Direct), None);
     }
 
     #[tokio::test]
@@ -201,7 +220,7 @@ mod tests {
         let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
         let words = words("{agent}'s commit went onto {branch}.").with("agent", "Claude").with("branch", "dev");
         let said = "Claude's commit went onto dev.";
-        let ending = Ending { answer: Some("Here it is.".into()), notice: Some(words.clone().into()) };
+        let ending = Ending { answer: Some("Here it is.".into()), ended: None, changes: vec![words.clone()] };
         post(&state, &general, agent, None, None, ending).await;
         let posted = crate::chat::messages_after(&state.db, general.id, None, 0, 50).await.unwrap();
         let [answer, notice] = &posted[posted.len() - 2..] else { panic!("{posted:?}") };
