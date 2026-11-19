@@ -11,14 +11,6 @@
 @tailwind components;
 @tailwind utilities;
 
-/* How far the sidebar is in on a phone (0 closed, 1 open: app.rs, `.sidebar-veil`), registered so that the veil's blur
-   and tint glide with it. */
-@property --drawer {
-	syntax: "<number>";
-	inherits: true;
-	initial-value: 0;
-}
-
 /* A key number's share (server.rs, `.summary-gauge`), registered so that its ring turns smoothly to the next sample. */
 @property --share {
 	syntax: "<number>";
@@ -552,38 +544,47 @@
 			pointer-events: none;
 		}
 
-		/* The veil behind it: its blur and tint grow with how far it is in (--drawer), following its edge as a finger
-		   drags it (set at each move, no transition then), and gliding with it as it settles or as a tap opens or
-		   closes it (the same time and curve as the sidebar's). Unseen and untouchable at rest, closed. */
+		/* The veil behind it: blurred and tinted, it comes in as the sidebar does, fading in with how far the sidebar is
+		   in, following its edge as a finger drags it (its opacity set at each move, no transition then), and gliding
+		   with it as it settles or as a tap opens or closes it (the same time and curve as the sidebar's). Only its
+		   opacity moves, which the compositor draws alone: a blur whose radius changed at each frame was drawn anew
+		   each time, and the sidebar let go by a finger stalled before it moved. Unseen and untouchable at rest,
+		   closed. */
 		.sidebar-veil {
-			--drawer: 0;
 			position: fixed;
 			inset: 0;
 			z-index: 47;
 			visibility: hidden;
 			pointer-events: none;
-			background-color: color-mix(in srgb, var(--tint) calc(var(--drawer) * 100%), transparent);
-			-webkit-backdrop-filter: blur(calc(var(--blur-radius) * var(--drawer)))
-				saturate(calc(1 + (var(--blur-saturate) - 1) * var(--drawer)));
-			backdrop-filter: blur(calc(var(--blur-radius) * var(--drawer)))
-				saturate(calc(1 + (var(--blur-saturate) - 1) * var(--drawer)));
+			opacity: 0;
+			background-color: var(--tint);
+			-webkit-backdrop-filter: blur(var(--blur-radius)) saturate(var(--blur-saturate));
+			backdrop-filter: blur(var(--blur-radius)) saturate(var(--blur-saturate));
 			transition:
-				--drawer var(--settle-time, 0.42s) var(--settle-curve, var(--ease-out)),
+				opacity var(--settle-time, 0.42s) var(--settle-curve, var(--ease-out)),
 				visibility 0s linear var(--settle-time, 0.42s);
 		}
 
 		.sidebar-veil.open {
-			--drawer: 1;
+			opacity: 1;
 			visibility: visible;
 			pointer-events: auto;
 			transition:
-				--drawer var(--settle-time, 0.42s) var(--settle-curve, var(--ease-out)),
+				opacity var(--settle-time, 0.42s) var(--settle-curve, var(--ease-out)),
 				visibility 0s;
 		}
 
 		.sidebar-veil[data-dragging] {
 			visibility: visible;
 			transition: none;
+		}
+
+		/* Over the part that can be seen, as the app is (.app-root): with Polybius's own keyboard up, the veil stops at
+		   its top, as the sidebar does, and never blurs it (a keyboard of the system's is out of reach anyway). */
+		:root.overlaid .sidebar-veil {
+			top: var(--app-top, 0px);
+			bottom: auto;
+			height: var(--app-height, 100%);
 		}
 
 		.main-area {
