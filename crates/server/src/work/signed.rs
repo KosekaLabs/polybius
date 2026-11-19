@@ -33,7 +33,7 @@ use polybius_protocol::{Id, User};
 
 use super::{
     Copy,
-    authorship::{Credit, Person, credit},
+    authorship::{Credit, Person, asked_by, credit, party_asking},
     copy_git,
 };
 use crate::{AppState, repos::Identity};
@@ -55,7 +55,10 @@ pub(super) struct Signer {
     agent: Signs,
     /// The agent's account.
     agent_id: Id,
-    person: Option<Signs>,
+    /// Whom the work was for, when it was for one person: for whom its commits naming no one are.
+    only: Option<User>,
+    /// The people whose names the agent's commits may carry (see `Copy::in_their_name`): those the work was for.
+    people: Vec<Id>,
     /// The parties `Author:` lines credited so far, by handle (none: no party goes by it).
     credited: Mutex<HashMap<String, Option<Credited>>>,
 }
@@ -77,12 +80,26 @@ struct Credited {
 }
 
 impl Signer {
-    /// Who signs a commit by `name` and `address` (as git gives its author), if anyone.
+    /// Who signs a commit by `name` and `address` (as git gives its author), if anyone: the agent its own.
     fn of_author(&self, name: &str, address: &str) -> Option<&Signs> {
-        if self.agent.who.is(name, address) {
-            return Some(&self.agent);
+        self.agent.who.is(name, address).then_some(&self.agent)
+    }
+
+    /// The person a commit is for, by its `Asked-by:` line (else whom the work was for, when it was for one person):
+    /// their handle, and how their commits name them. None for the agent itself or another agent, or for no one known.
+    async fn person_for(&self, state: &AppState, message: &str) -> Option<(String, Person)> {
+        let written = asked_by(message);
+        let party = if written.is_empty() {
+            self.only.clone()?
+        } else {
+            let users = crate::auth::all_users(&state.db).await.ok()?;
+            party_asking(&written, &users).ok()?.clone()
+        };
+        if party.is_agent || party.id == self.agent_id || !self.people.contains(&party.id) {
+            return None;
         }
-        self.person.as_ref().filter(|p| p.who.is(name, address))
+        let chosen = crate::signing::choices(state, &party).await;
+        Some((party.username.clone(), Person::of(&party, &state.public_origin).also(&chosen.identity)))
     }
 
     /// How a commit crediting the party `handle` is made (none: no party goes by it, and it comes in as it was).
@@ -131,10 +148,11 @@ impl Signer {
     }
 }
 
-/// Who signs the commits of work `me` (the agent) did for `asked_for`, their keys made first if they have none. None
-/// if the agent's key cannot be made (the server lacks `ssh-keygen`, say): nothing is signed then, and the commits
-/// come in as they were made, as before signing was.
-pub(super) async fn signer(state: &AppState, me: &User, asked_for: Option<&User>) -> Option<Signer> {
+/// Who signs the commits of work `me` (the agent) did (`only`: whom it was for, when it was for one person; `people`:
+/// whose names its commits may carry), the agent's key made first if it has none (each person's, as their commits
+/// come). None if the agent's key cannot be made (the server lacks `ssh-keygen`, say): nothing is signed then, and the
+/// commits come in as they were made, as before signing was.
+pub(super) async fn signer(state: &AppState, me: &User, only: Option<&User>, people: Vec<Id>) -> Option<Signer> {
     let agent = match crate::signing::ensure_key(state, me).await {
         Ok(key) => Signs { who: Person::of(me, &state.public_origin), identity: Identity::of(me, &state.public_origin), key },
         Err(problem) => {
@@ -142,31 +160,7 @@ pub(super) async fn signer(state: &AppState, me: &User, asked_for: Option<&User>
             return None;
         }
     };
-    let person = match asked_for.filter(|u| !u.is_agent && u.id != me.id) {
-        Some(user) => {
-            let choices = crate::signing::choices(state, user).await;
-            if choices.sign && choices.agents_commit {
-                match crate::signing::ensure_key(state, user).await {
-                    Ok(key) => Some(Signs {
-                        who: Person::of(user, &state.public_origin).also(&choices.identity),
-                        identity: choices.identity,
-                        key,
-                    }),
-                    Err(problem) => {
-                        tracing::error!(
-                            "@{}'s commits come in unsigned: their key could not be made ({problem})",
-                            user.username
-                        );
-                        None
-                    }
-                }
-            } else {
-                None
-            }
-        }
-        None => None,
-    };
-    Some(Signer { agent, agent_id: me.id, person, credited: Mutex::default() })
+    Some(Signer { agent, agent_id: me.id, only: only.cloned(), people, credited: Mutex::default() })
 }
 
 /// What the agent's commits became in `channel`, as remembered.
@@ -322,10 +316,19 @@ async fn again(state: &AppState, repo: &FsPath, signer: &Signer, id: &str, paren
         raw.fields.iter().filter(|(k, _)| k == "parent").map(|(_, v)| String::from_utf8_lossy(v).into_owned()).collect();
     let author = raw.field("author").unwrap_or_default();
     let (name, address, written) = person_in(&author).ok_or("a commit's author could not be read")?;
-    // Crediting a party by its `Author:` line: theirs (the guard checked it, or a head approved it). Else by its author.
-    let credited = match credit(&String::from_utf8_lossy(&raw.message)) {
+    // Crediting a party by its `Author:` line: theirs (the guard checked it, or a head approved it). Else, made by the
+    // agent (or by them) for a person, by its `Asked-by:` line or as the work was for them: theirs, as they chose for
+    // the agents' commits in their name. Else by its author.
+    let message = String::from_utf8_lossy(&raw.message);
+    let credited = match credit(&message) {
         Credit::Named(handle) => signer.credited(state, &handle).await,
-        Credit::Nobody | Credit::Unclear(_) => None,
+        Credit::Unclear(_) => None,
+        Credit::Nobody => match signer.person_for(state, &message).await {
+            Some((handle, who)) if signer.agent.who.is(name, address) || who.is(name, address) => {
+                signer.credited(state, &handle).await
+            }
+            _ => None,
+        },
     };
     let (author, signs) = match &credited {
         Some(credited) => {

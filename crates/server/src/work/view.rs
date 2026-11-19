@@ -666,6 +666,8 @@ mod tests {
             writable,
             author: None,
             asked_for: None,
+            askers: Vec::new(),
+            in_their_name: false,
             place: None,
             own: None,
         }

@@ -161,6 +161,13 @@ pub fn reaches_every_channel(user: &User) -> bool {
     access::may(&Standing::of(user), Act::ReachEveryChannel, None)
 }
 
+/// Whether `party` may change `channel`'s repository, by Polybius's own rule: a head, or a member of the channel. (An
+/// agent's work for a person checks the person; its own work, the agent.) The workspace's instructions may say more,
+/// which the agent follows itself.
+pub fn may_change_channel(party: &User, channel: &Channel) -> bool {
+    reaches_every_channel(party) || channel.members.contains(&party.id)
+}
+
 /// The people holding a power (`ADMIN`, say), in the order they joined.
 pub async fn holders(db: &Db, power: &str) -> ApiResult<Vec<User>> {
     let grants = grants(db).await?;
