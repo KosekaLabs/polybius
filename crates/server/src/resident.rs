@@ -63,6 +63,11 @@ pub struct Limits {
     pub write: Duration,
     /// How often it checks whether it should close.
     pub tick: Duration,
+    /// How long after its last request to its model a session waiting between turns on its background work (tasks,
+    /// subagents) is pinged, to keep its context warm in its model's cache (see `warm_due`).
+    pub warm_after: Duration,
+    /// How long after its last real turn it is kept warm at most: past that, its cache is let go.
+    pub warm_for: Duration,
 }
 
 /// The limits every session has (its `limit` is the admin's setting for the agent, these 3 hours until set).
@@ -75,6 +80,10 @@ pub const LIMITS: Limits = Limits {
     grace: Duration::from_secs(30),
     write: Duration::from_secs(30),
     tick: Duration::from_secs(30),
+    // (Claude Code keeps its context in its model's cache for an hour after each request: pinged five minutes before,
+    // it is read from the cache, at about a tenth of its price, rather than written into it again, at about twice.)
+    warm_after: Duration::from_secs(55 * 60),
+    warm_for: Duration::from_secs(4 * 60 * 60),
 };
 
 /// What a session's event means to us.
@@ -105,6 +114,9 @@ pub enum Happening {
     Closed { why: Option<Why> },
     /// It asks to be allowed to do something (its harness's own request): answered with `answer`.
     Ask(crate::harness::Ask),
+    /// It waits between turns on its background work, and its context is about to leave its model's cache: it is to be
+    /// pinged (`warm`), unless something else goes in first (see `warm_due`).
+    Warm,
     /// Anything else.
     Other,
 }
@@ -128,6 +140,26 @@ pub struct State {
     pub warned: bool,
     /// It was found at work at its limit (`Happening::Reached`): it has its overtime to finish.
     pub finishing: bool,
+    /// The last time it asked its model something (as far as its events say: a request measured, a turn's start or end).
+    pub requested: Instant,
+    /// The last time a turn of its own began that was not a ping to keep it warm (or it was spawned).
+    pub active: Instant,
+    /// Where a ping to keep it warm stands (see `warm`).
+    pub warm: Warm,
+}
+
+/// Where a ping to keep a session's context warm stands (see `warm`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Warm {
+    /// None is under way.
+    No,
+    /// One is due, and asked for (`Happening::Warm`).
+    Due,
+    /// One was written to it.
+    Sent,
+    /// It was taken, into a turn of its own: the turn is the ping's alone until something else goes in or it uses a
+    /// tool.
+    Taken,
 }
 
 impl State {
@@ -141,7 +173,15 @@ impl State {
             spawned: now,
             warned: false,
             finishing: false,
+            requested: now,
+            active: now,
+            warm: Warm::No,
         }
+    }
+
+    /// Whether a turn under way, or a message waiting for one, is only a ping to keep it warm (not shown as at work).
+    pub fn warming(&self) -> bool {
+        matches!(self.warm, Warm::Sent | Warm::Taken)
     }
 
     /// Whether it has nothing to do: no message waiting, no turn running, no background task.
@@ -182,6 +222,8 @@ pub enum Refused {
     NoTurn,
     /// The message could not be written to it.
     Failed(String),
+    /// A ping to keep it warm is no longer due: a turn runs or a message waits.
+    Busy,
 }
 
 impl std::fmt::Display for Refused {
@@ -191,6 +233,7 @@ impl std::fmt::Display for Refused {
             Refused::Ending => f.write_str("the session is ending"),
             Refused::NoTurn => f.write_str("no turn is under way"),
             Refused::Failed(problem) => write!(f, "the message could not be written: {problem}"),
+            Refused::Busy => f.write_str("it is busy"),
         }
     }
 }
@@ -381,6 +424,21 @@ impl Session {
         (state.idle() || over).then_some(Why::Rolled)
     }
 
+    /// Whether a ping to keep its context warm is due now (see `warm_due`): marked as asked for if so. Never while it
+    /// ends (rolling over, retiring or renewing itself) or before its session began.
+    fn warm_now(&self, now: Instant) -> bool {
+        if self.rolling.load(Ordering::SeqCst) || self.ends_when_idle() || *self.phase.borrow() != Phase::Began {
+            return false;
+        }
+        let limits = self.limits();
+        let mut state = self.state();
+        if !warm_due(&state, now, &limits) {
+            return false;
+        }
+        state.warm = Warm::Due;
+        true
+    }
+
     /// What its limit asks now, if anything: marked as done, to be said once.
     fn limit_due(&self, now: Instant) -> Option<Happening> {
         let limits = self.limits();
@@ -522,7 +580,8 @@ pub fn activity() -> Vec<(Seat, bool, Option<ToolUse>, usize)> {
         .map(|(seat, session)| {
             let state = *session.state();
             let tool = if state.running { session.tools().latest() } else { None };
-            (seat, state.running || state.pending > 0, tool, crate::subagents::at_work_in(seat))
+            // (A ping to keep it warm is not work: the agent does not show at work for it.)
+            (seat, (state.running || state.pending > 0) && !state.warming(), tool, crate::subagents::at_work_in(seat))
         })
         .collect()
 }
@@ -709,6 +768,27 @@ pub async fn slip(seat: Seat, text: &str) -> Result<(), Refused> {
     write(seat, text, true, true).await
 }
 
+/// Pings a place's session to keep its context warm in its model's cache (`text`, Polybius's own word, asking for
+/// nothing), as `Happening::Warm` asked: only if it is still due, no turn running and no message waiting (else
+/// `Refused::Busy`). Its turn does not show the agent at work.
+pub async fn warm(seat: Seat, text: &str) -> Result<(), Refused> {
+    let refused = write_as(seat, text, Kind::Warm).await;
+    if refused.is_err() {
+        cool(seat);
+    }
+    refused
+}
+
+/// A ping to keep a place's session warm, asked for (`Happening::Warm`), is not sent: it is due again at the next look.
+pub fn cool(seat: Seat) {
+    if let Some(session) = find(seat) {
+        let mut state = session.state();
+        if state.warm == Warm::Due {
+            state.warm = Warm::No;
+        }
+    }
+}
+
 /// Asks a place's session to roll over (see `rollover`): it takes no more messages, and closes once its turn ends (its
 /// background tasks have its overtime). Returns whether one was live.
 pub fn roll(seat: Seat) -> bool {
@@ -721,6 +801,31 @@ pub fn roll(seat: Seat) -> bool {
 /// Writes one message to a place's session, as its harness reads it: a message (refused near its limit, while it
 /// retires, or while it rolls over), or Polybius's own word (`ours`), only into a turn under way (`turn_only`) or not.
 async fn write(seat: Seat, text: &str, ours: bool, turn_only: bool) -> Result<(), Refused> {
+    let kind = match (ours, turn_only) {
+        (false, _) => Kind::Message,
+        (true, false) => Kind::Ours,
+        (true, true) => Kind::IntoTurn,
+    };
+    write_as(seat, text, kind).await
+}
+
+/// What is written into a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A message: refused near its limit, while it retires, or while it rolls over.
+    Message,
+    /// Polybius's own word, which goes in even then.
+    Ours,
+    /// Polybius's own word, only into a turn under way.
+    IntoTurn,
+    /// A ping to keep it warm, only while it is still due (see `warm`).
+    Warm,
+}
+
+/// Writes one message to a place's session, as its harness reads it, of its kind (see `Kind`).
+async fn write_as(seat: Seat, text: &str, kind: Kind) -> Result<(), Refused> {
+    let ours = kind != Kind::Message;
+    let turn_only = kind == Kind::IntoTurn;
     let Some(session) = find(seat) else { return Err(Refused::Gone) };
     let limits = session.limits();
     let line = session.protocol().input(text);
@@ -746,9 +851,14 @@ async fn write(seat: Seat, text: &str, ours: bool, turn_only: bool) -> Result<()
         if turn_only && !state.running {
             return Err(Refused::NoTurn);
         }
-        // (Counted before it is written, so a quick answer finds it counted.)
+        if kind == Kind::Warm && (state.running || state.pending > 0 || state.warm != Warm::Due) {
+            return Err(Refused::Busy);
+        }
+        // (Counted before it is written, so a quick answer finds it counted. Anything else that goes in makes the turn
+        // more than a ping.)
         state.pending += 1;
         state.last = now;
+        state.warm = if kind == Kind::Warm { Warm::Sent } else { Warm::No };
     }
     let written = tokio::time::timeout(limits.write, pipe.send(&line)).await;
     let problem = match written {
@@ -761,6 +871,9 @@ async fn write(seat: Seat, text: &str, ours: bool, turn_only: bool) -> Result<()
     };
     let mut state = session.state();
     state.pending = state.pending.saturating_sub(1);
+    if kind == Kind::Warm {
+        state.warm = Warm::No;
+    }
     Err(Refused::Failed(problem))
 }
 
@@ -830,20 +943,56 @@ pub fn apply(state: &mut State, happening: &Happening, now: Instant) {
         Happening::Turn => {
             state.began = true;
             state.running = true;
+            state.requested = now;
+            if !state.warming() {
+                state.active = now;
+            }
         }
-        Happening::Taken => state.pending = state.pending.saturating_sub(1),
-        Happening::Result { .. } => state.running = false,
+        Happening::Taken => {
+            state.pending = state.pending.saturating_sub(1);
+            // (The ping taken, then anything else taken with it: the turn is more than a ping.)
+            state.warm = match state.warm {
+                Warm::Sent => Warm::Taken,
+                Warm::Taken => Warm::No,
+                warm => warm,
+            };
+        }
+        Happening::Result { .. } => {
+            state.running = false;
+            state.requested = now;
+            if state.warming() {
+                state.warm = Warm::No;
+            }
+        }
         Happening::Background { running } => state.background = *running,
+        Happening::Context { .. } => state.requested = now,
         Happening::Step(_)
-        | Happening::Context { .. }
         | Happening::Window { .. }
         | Happening::Spent(_)
         | Happening::Nearing { .. }
         | Happening::Reached
         | Happening::Closed { .. }
         | Happening::Ask(_)
+        | Happening::Warm
         | Happening::Other => {}
     }
+}
+
+/// Whether a session is to be pinged now to keep its context warm in its model's cache: it waits between turns on its
+/// background work (tasks or subagents, whose end begins a turn that reads its whole context again), no message waits,
+/// its last request was `warm_after` ago, its last real turn less than `warm_for` ago, and it is not near its limit.
+/// An idle session never is (it closes, and its cache is let go).
+pub fn warm_due(state: &State, now: Instant, limits: &Limits) -> bool {
+    if !state.background || state.running || state.pending > 0 || state.warm != Warm::No || state.warned {
+        return false;
+    }
+    if let Some(limit) = limits.limit
+        && now.saturating_duration_since(state.spawned) >= limit.saturating_sub(limits.last_call)
+    {
+        return false;
+    }
+    now.saturating_duration_since(state.requested) >= limits.warm_after
+        && now.saturating_duration_since(state.active) < limits.warm_for
 }
 
 /// Whether a session should close now, and why. `working`: something of it is seen at work beside its turn's words (a
@@ -973,6 +1122,9 @@ fn look(session: &Session, seat: Seat, events: &mpsc::UnboundedSender<(Seat, Hap
         && let Some(happening) = session.limit_due(now)
     {
         let _ = events.send((seat, happening));
+    }
+    if why.is_none() && session.warm_now(now) {
+        let _ = events.send((seat, Happening::Warm));
     }
     why
 }
@@ -1125,7 +1277,7 @@ pub(crate) mod tests {
         Layout::legacy("/srv/polybius")
     }
 
-    fn state(place: Seat) -> Option<State> {
+    pub(crate) fn state(place: Seat) -> Option<State> {
         find(place).map(|session| *session.state())
     }
 
@@ -1365,7 +1517,8 @@ pub(crate) mod tests {
     /// answers, and when the task ends begins a turn by itself; "hold" leaves one running until the next message comes;
     /// "slow" takes the next message into its turn (and the held task's news, if any); "subagent" leaves a subagent at
     /// work, whose steps and commands come after the turn's end, then begins a turn by itself for its report; Polybius's
-    /// note that a restart waits is answered "Noted." (a task held runs on); "exit" ends it.
+    /// note that a restart waits is answered "Noted." (a task held runs on), and a ping to keep it warm "quiet"; "exit"
+    /// ends it.
     const FAKE_CLAUDE: &str = r#"
 held=0
 init() { echo '{"type":"system","subtype":"init","session_id":"s"}'; }
@@ -1385,6 +1538,9 @@ while IFS= read -r line; do
   case "$line" in
     *"is waiting to restart Polybius"*)
       answer 'Noted.'
+      ;;
+    *"keeps your context warm"*)
+      answer 'quiet'
       ;;
     *fill*)
       echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Working."}],"usage":{"input_tokens":3,"cache_creation_input_tokens":1000,"cache_read_input_tokens":871997}},"parent_tool_use_id":null}'
@@ -1468,12 +1624,103 @@ done
         grace: Duration::from_secs(5),
         write: Duration::from_secs(2),
         tick: Duration::from_millis(50),
+        // (Never kept warm, but in the test of it.)
+        warm_after: Duration::from_secs(3600),
+        warm_for: Duration::ZERO,
     };
 
     pub(crate) async fn next(events: &mut mpsc::UnboundedReceiver<(Seat, Happening)>) -> Happening {
         let (_, happening) =
             tokio::time::timeout(Duration::from_secs(10), events.recv()).await.expect("an event in time").expect("an event");
         happening
+    }
+
+    #[test]
+    fn only_a_session_waiting_on_its_background_work_is_kept_warm_and_for_a_while() {
+        let start = Instant::now();
+        let limits = Limits { limit: None, ..LIMITS };
+        let after = limits.warm_after;
+        let waiting = State { background: true, ..State::new(start) };
+        // Its last request too recent, then old enough.
+        assert!(!warm_due(&waiting, start + after - Duration::from_secs(1), &limits));
+        assert!(warm_due(&waiting, start + after, &limits));
+        // Idle, at work, with a message waiting, or with a ping under way already: never.
+        let at = start + after;
+        assert!(!warm_due(&State::new(start), at, &limits));
+        assert!(!warm_due(&State { running: true, ..waiting }, at, &limits));
+        assert!(!warm_due(&State { pending: 1, ..waiting }, at, &limits));
+        for warm in [Warm::Due, Warm::Sent, Warm::Taken] {
+            assert!(!warm_due(&State { warm, ..waiting }, at, &limits));
+        }
+        // Pinged an hour ago (its last request), it is again; but not past `warm_for` after its last real turn.
+        let pinged = State { requested: start + 3 * after, ..waiting };
+        assert!(warm_due(&pinged, start + 4 * after, &limits));
+        assert!(!warm_due(&pinged, start + limits.warm_for, &limits));
+        // Near its limit, it is let go.
+        let limited = Limits { limit: Some(after + limits.last_call), ..limits };
+        assert!(!warm_due(&waiting, at, &limited));
+        assert!(!warm_due(&State { warned: true, ..waiting }, at, &limits));
+    }
+
+    #[test]
+    fn a_pings_turn_is_not_work_until_something_else_goes_in() {
+        let now = Instant::now();
+        let mut state = State { background: true, pending: 1, warm: Warm::Sent, ..State::new(now) };
+        let later = now + Duration::from_secs(5);
+        apply(&mut state, &Happening::Turn, later);
+        assert!(state.warming() && state.active == now && state.requested == later, "{state:?}");
+        apply(&mut state, &Happening::Taken, later);
+        assert_eq!(state.warm, Warm::Taken);
+        apply(&mut state, &Happening::Result { text: "quiet".into(), is_error: false }, later);
+        assert_eq!(state.warm, Warm::No);
+        // A message taken into the ping's turn makes it work.
+        let mut state = State { background: true, pending: 2, warm: Warm::Sent, ..State::new(now) };
+        apply(&mut state, &Happening::Turn, later);
+        apply(&mut state, &Happening::Taken, later);
+        apply(&mut state, &Happening::Taken, later);
+        assert!(!state.warming());
+    }
+
+    #[tokio::test]
+    async fn a_session_waiting_on_its_background_task_is_kept_warm_for_a_while_unseen() {
+        let place = Seat::new((9031, None), 7);
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let limits = Limits {
+            idle: Duration::from_secs(30),
+            warm_after: Duration::from_millis(300),
+            warm_for: Duration::from_millis(2500),
+            ..QUICK
+        };
+        spawn_with(place, 7, fake_claude("warm"), data(), sender, limits).unwrap();
+        send(place, "hold").await.unwrap();
+        while next(&mut events).await != (Happening::Result { text: "Started it.".into(), is_error: false }) {}
+        // Its task runs: pinged once its last request is old enough, it answers quiet, never shown at work.
+        let mut pings = 0;
+        let quiet_since = loop {
+            let happening = tokio::time::timeout(Duration::from_secs(2), events.recv()).await;
+            let Ok(Some((_, happening))) = happening else { break Instant::now() };
+            match happening {
+                Happening::Warm => {
+                    warm(place, "This only keeps your context warm.").await.unwrap();
+                    pings += 1;
+                }
+                Happening::Turn | Happening::Taken => {
+                    let shown = activity().into_iter().find(|(seat, ..)| *seat == place).map(|(_, turn, ..)| turn);
+                    assert_eq!(shown, Some(false), "a ping's turn is not shown");
+                }
+                Happening::Result { text, .. } => assert_eq!(text, "quiet"),
+                happening => panic!("{happening:?}"),
+            }
+        };
+        // Pinged a few times, then let go once `warm_for` was over.
+        assert!((2..=8).contains(&pings), "{pings}");
+        assert!(quiet_since.duration_since(state(place).unwrap().active) >= limits.warm_for);
+        let input = std::fs::read_to_string(folder("warm").join("input.jsonl")).unwrap();
+        assert_eq!(input.matches("keeps your context warm").count(), pings);
+        // Not due, a ping is refused.
+        assert_eq!(warm(place, "keeps your context warm").await, Err(Refused::Busy));
+        close(place).await;
+        std::fs::remove_dir_all(folder("warm")).unwrap();
     }
 
     #[tokio::test]

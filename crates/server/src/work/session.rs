@@ -1067,6 +1067,10 @@ fn nearing_note(ends_at: i64) -> String {
     )
 }
 
+/// What a session waiting on its background work is told, to keep its context warm (see `Task::warm`).
+const WARM_NOTE: &str = "A note from Polybius: nothing needs you. This only keeps your context warm in your model's \
+    cache while your background work runs, so its end costs less. Answer only the word quiet, with no tool call.";
+
 /// What a session still at work at its limit is told.
 const REACHED_NOTE: &str = "Your session has reached its limit: finish now and say where you stopped.";
 
@@ -1657,6 +1661,8 @@ impl Task {
                         resident::answer(at, &asked.id, allowed).await;
                     });
                 }
+                // Waiting on its background work, its context is about to leave its model's cache: a ping keeps it.
+                Wake::Happened(Some(Happening::Warm)) => self.warm().await,
                 Wake::Happened(Some(Happening::Other)) => {}
                 // (Gone without saying it closed: its copies are kept, for the next session there to keep what they hold.)
                 Wake::Happened(None) => {
@@ -2194,6 +2200,36 @@ impl Task {
         crate::ended::post(&self.state, &self.channel, &self.me, self.at.place.1, anchor, ending).await;
     }
 
+    /// Pings the session to keep its context warm in its model's cache, while it waits between turns on its background
+    /// work (see `resident::warm_due`): a turn of its own that asks for nothing and that it answers `quiet`, posting
+    /// nothing, kept in no one's notices, and not showing the agent at work. Not while a message is being sent in (the
+    /// place is held): that turn keeps it warm instead.
+    async fn warm(&self) {
+        let lock = place_lock(self.at);
+        let Ok(_held) = lock.try_lock() else {
+            resident::cool(self.at);
+            return;
+        };
+        {
+            let mut shared = self.handle.shared();
+            shared.pending += 1;
+            shared.asks.push_back(Ask::Note);
+        }
+        match resident::warm(self.at, WARM_NOTE).await {
+            Ok(()) => tracing::info!("The agent's session in channel {} is pinged to keep its context warm", self.at.place.0),
+            Err(problem) => {
+                if problem != Refused::Busy {
+                    tracing::warn!("The agent's session in channel {} could not be kept warm: {problem}", self.at.place.0);
+                }
+                let mut shared = self.handle.shared();
+                shared.pending = shared.pending.saturating_sub(1);
+                if matches!(shared.asks.back(), Some(Ask::Note)) {
+                    shared.asks.pop_back();
+                }
+            }
+        }
+    }
+
     /// Tells the place's members whether the agent is at work there.
     fn thinking(&self, active: bool) {
         thinking(&self.state, &self.channel, &self.me, self.at, active);
@@ -2440,6 +2476,74 @@ mod tests {
         assert!(!crate::speaking::take(place));
         drop(state);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_ping_to_keep_a_session_warm_asks_for_nothing_and_says_nothing() {
+        use crate::resident::tests::{QUICK, data, fake_claude, folder, next};
+        let (state, root, users) = crate::agent_tools::tests::workspace("session-warm").await;
+        let (ada, agent) = (&users[0], &users[3]);
+        let (direct, _) = crate::chat::direct_between(&state, agent.id, ada.id).await.unwrap();
+        let place = Seat::new((direct.id, None), agent.id);
+        let limits = resident::Limits {
+            idle: Duration::from_secs(20),
+            warm_after: Duration::from_millis(200),
+            warm_for: Duration::from_secs(60),
+            ..QUICK
+        };
+        let (sender, mut events) = mpsc::unbounded_channel();
+        resident::spawn_with(place, ada.id, fake_claude("warm-task"), data(), sender, limits).unwrap();
+        resident::send(place, "hold").await.unwrap();
+        while !matches!(next(&mut events).await, Happening::Result { .. }) {}
+        let task = task_for(&state, agent, ada, &direct, place, true);
+        {
+            let mut shared = task.handle.shared();
+            (shared.running, shared.background) = (false, true);
+        }
+        let pings =
+            || std::fs::read_to_string(folder("warm-task").join("input.jsonl")).unwrap().matches("context warm").count();
+        // While a message is being sent in (the place held), none goes in: due again at the next look.
+        while next(&mut events).await != Happening::Warm {}
+        let lock = place_lock(place);
+        let held = lock.lock().await;
+        task.warm().await;
+        assert_eq!(resident::tests::state(place).unwrap().warm, resident::Warm::No);
+        drop(held);
+        // Then it goes in, kept as Polybius's own note, and its quiet answer posts nothing and leaves no note.
+        while next(&mut events).await != Happening::Warm {}
+        task.warm().await;
+        {
+            let shared = task.handle.shared();
+            assert_eq!(shared.pending, 1);
+            assert!(matches!(shared.asks.back(), Some(Ask::Note)));
+        }
+        loop {
+            match next(&mut events).await {
+                Happening::Result { text, .. } => {
+                    assert_eq!(text, "quiet");
+                    break;
+                }
+                Happening::Turn | Happening::Taken => assert!(!presence_turn(place), "not shown at work"),
+                happening => panic!("{happening:?}"),
+            }
+        }
+        assert_eq!(pings(), 1);
+        let mut task = task;
+        task.handle.shared().taken = 1;
+        task.answered(None, "quiet".into(), false, false).await;
+        assert!(crate::chat::messages_after(&state.db, direct.id, None, 0, 50).await.unwrap().is_empty());
+        assert!(!crate::speaking::take(place));
+        assert!(crate::told::logged(&state, agent.id, None, None, 50).await.is_empty(), "in no one's notices");
+        assert!(task.handle.shared().asks.is_empty());
+        resident::close(place).await;
+        let _ = std::fs::remove_dir_all(folder("warm-task"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Whether the session in `at` shows a turn under way (as `presence` reads it).
+    fn presence_turn(at: Seat) -> bool {
+        resident::activity().into_iter().any(|(seat, turn, ..)| seat == at && turn)
     }
 
     #[tokio::test]
