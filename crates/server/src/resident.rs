@@ -703,7 +703,7 @@ pub async fn spawn_kept(
 /// Takes a session its keeper holds (on `socket`), as `spawn_kept` leaves it or as a restart found it (`adopted`: its
 /// state as it was kept, `state`).
 #[allow(clippy::too_many_arguments)]
-async fn attach(
+pub(crate) async fn attach(
     seat: Seat,
     asker: Id,
     protocol: Box<dyn Protocol>,
@@ -1512,91 +1512,8 @@ pub(crate) mod tests {
         assert_eq!(due(&busy, start + limit * 10, &Limits { limit: None, ..limits }), None);
     }
 
-    /// A stand-in for Claude Code, which writes what it was seen to write: an `init` at each turn's start, its echo of
-    /// each message it takes, one `result` at each turn's end. A message saying "background" leaves a task running,
-    /// answers, and when the task ends begins a turn by itself; "hold" leaves one running until the next message comes;
-    /// "slow" takes the next message into its turn (and the held task's news, if any); "subagent" leaves a subagent at
-    /// work, whose steps and commands come after the turn's end, then begins a turn by itself for its report; Polybius's
-    /// note that a restart waits is answered "Noted." (a task held runs on), and a ping to keep it warm "quiet"; "exit"
-    /// ends it.
-    const FAKE_CLAUDE: &str = r#"
-held=0
-init() { echo '{"type":"system","subtype":"init","session_id":"s"}'; }
-echo_it() { echo '{"type":"user","message":{"role":"user","content":"a message"},"parent_tool_use_id":null,"isReplay":true}'; }
-answer() { echo "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"$1\"}"; }
-by_itself() { echo "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"$1\",\"origin\":{\"kind\":\"task-notification\"}}"; }
-step() { echo "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"$1\"}}]},\"parent_tool_use_id\":$2}"; }
-started() { echo "{\"type\":\"system\",\"subtype\":\"background_tasks_changed\",\"tasks\":[{\"task_id\":\"$1\",\"task_type\":\"$2\"}]}"; echo "{\"type\":\"system\",\"subtype\":\"task_started\",\"task_id\":\"$1\",\"is_backgrounded\":true}"; }
-ended() { echo "{\"type\":\"system\",\"subtype\":\"task_notification\",\"task_id\":\"$1\",\"status\":\"completed\"}"; echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'; }
-while IFS= read -r line; do
-  printf '%s\n' "$line" >> "${0%/*}/input.jsonl"
-  case "$line" in
-    *exit*) exit 0 ;;
-  esac
-  init
-  echo_it
-  case "$line" in
-    *"is waiting to restart Polybius"*)
-      answer 'Noted.'
-      ;;
-    *"keeps your context warm"*)
-      answer 'quiet'
-      ;;
-    *fill*)
-      echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Working."}],"usage":{"input_tokens":3,"cache_creation_input_tokens":1000,"cache_read_input_tokens":871997}},"parent_tool_use_id":null}'
-      IFS= read -r more
-      echo_it
-      echo '{"type":"result","subtype":"success","is_error":false,"result":"Saved.","modelUsage":{"claude-opus-5-5":{"inputTokens":3,"cacheReadInputTokens":871997,"cacheCreationInputTokens":1000,"contextWindow":1000000}}}'
-      ;;
-    *background*)
-      step 'sleep 1' null
-      started b1 local_bash
-      answer 'Started it.'
-      sleep 1
-      ended b1
-      init
-      by_itself 'It finished.'
-      ;;
-    *hold*)
-      step 'sleep 60' null
-      started b2 local_bash
-      answer 'Started it.'
-      held=1
-      ;;
-    *slow*)
-      step 'sleep 1' null
-      echo '{"type":"system","subtype":"task_started","task_id":"f1","is_backgrounded":false}'
-      news=$held
-      if [ "$held" = 1 ]; then ended b2; held=0; fi
-      IFS= read -r more
-      printf '%s\n' "$more" >> "${0%/*}/input.jsonl"
-      echo_it
-      echo '{"type":"system","subtype":"task_notification","task_id":"f1","status":"completed"}'
-      if [ "$news" = 1 ]; then echo '{"type":"user","message":{"role":"user","content":"<task-notification>"},"isReplay":true,"origin":{"kind":"task-notification"}}'; fi
-      answer 'Slept.'
-      ;;
-    *subagent*)
-      echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Agent","input":{"description":"List","prompt":"ls /"}}]},"parent_tool_use_id":null}'
-      started a1 local_agent
-      answer 'Started it.'
-      sleep 0.2
-      step 'ls /' '"toolu_a1"'
-      echo '{"type":"system","subtype":"task_started","task_id":"b9","owned_by_subagent":true,"is_backgrounded":false}'
-      echo '{"type":"system","subtype":"task_notification","task_id":"b9","status":"completed"}'
-      echo '{"type":"assistant","message":{"content":[{"type":"text","text":"bin etc"}]},"parent_tool_use_id":"toolu_a1"}'
-      sleep 0.5
-      ended a1
-      init
-      by_itself 'Its report.'
-      ;;
-    *)
-      echo 'a warning, not an event'
-      echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"/srv/polybius/agent/work/x/a.rs"}}]}}'
-      if [ "$held" = 1 ]; then ended b2; held=0; answer 'Done.'; init; by_itself 'It finished.'; else answer 'Done.'; fi
-      ;;
-  esac
-done
-"#;
+    /// The stand-in for Claude Code (see `selftest::STAND_IN`).
+    const FAKE_CLAUDE: &str = crate::selftest::STAND_IN;
 
     /// A folder of the test's own.
     pub(crate) fn folder(name: &str) -> std::path::PathBuf {

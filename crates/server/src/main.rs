@@ -64,6 +64,7 @@ mod resident;
 mod rollover;
 mod screentime;
 mod secrets;
+mod selftest;
 mod server_read;
 mod session_limit;
 mod signing;

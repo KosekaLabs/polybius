@@ -2037,5 +2037,6 @@
 	"That time zone is not one Polybius knows.": "Polybius ne connaît pas ce fuseau horaire.",
 	"The agents' conduct changed, approved by {name}.": "La conduite des agents a changé, approuvée par {name}.",
 	"it is longer than {max} characters": "elle dépasse {max} caractères",
-	"{agent} proposed a new conduct for the agents, but {why}, so it was not put to the admins.": "{agent} a proposé une nouvelle conduite pour les agents, mais {why}, donc elle n’a pas été soumise aux administrateurs."
+	"{agent} proposed a new conduct for the agents, but {why}, so it was not put to the admins.": "{agent} a proposé une nouvelle conduite pour les agents, mais {why}, donc elle n’a pas été soumise aux administrateurs.",
+	"Testing the agents": "Test des agents"
 }
