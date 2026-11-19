@@ -220,6 +220,8 @@ pub struct Tracker {
     offline_changes: u64,
     /// When the server started: since then, at least, those whose last page it never saw close have had none.
     started: Option<Timestamp>,
+    /// The agents set up and ready to work (see `ready_agents`): offline, they show available.
+    ready: HashSet<Id>,
 }
 
 impl Tracker {
@@ -438,6 +440,15 @@ impl Tracker {
         self.changes(now, Vec::new(), Vec::new())
     }
 
+    /// The agents set up and ready to work now (`ready`): those whose readiness changed are told.
+    pub fn ready(&mut self, ready: HashSet<Id>, now: Timestamp) -> Changes {
+        if self.ready == ready {
+            return Changes::default();
+        }
+        self.ready = ready;
+        self.changes(now, Vec::new(), Vec::new())
+    }
+
     /// What time alone changes: what was not renewed ends, and who was not active for a while is idle.
     pub fn sweep(&mut self, now: Timestamp) -> Changes {
         let lapsed: Vec<PlaceActivity> = self.doing.iter().filter(|(_, d)| d.until <= now).map(|(a, _)| *a).collect();
@@ -508,6 +519,7 @@ impl Tracker {
             tool: work.tool.filter(|_| work.thinking),
             subagents: work.tasks,
             on,
+            ready: presence == Presence::Offline && self.ready.contains(&user),
         };
         Status { shown, with }
     }
@@ -547,6 +559,7 @@ impl Tracker {
         users.extend(self.connections.values().map(|c| c.user));
         users.extend(self.doing.keys().map(|a| a.user_id));
         users.extend(self.agents.keys().copied());
+        users.extend(self.ready.iter().copied());
         let mut users: Vec<Id> = users.into_iter().collect();
         users.sort_unstable();
         let mut statuses = Vec::new();
@@ -569,6 +582,19 @@ impl Tracker {
         }
         Changes { statuses, activities, left, back: Vec::new() }
     }
+}
+
+/// The workspace's agents set up and ready to work: configured, signed in and able to run (as `work::unable` says).
+async fn ready_agents(state: &AppState) -> HashSet<Id> {
+    let mut ready = HashSet::new();
+    for agent in crate::agents::all(state).await {
+        let Some(config) = crate::agents::config_of(&state.db, &agent).await else { continue };
+        let own = crate::agents::state_for(state, agent.id).await;
+        if crate::work::unable(&own, &config).await.is_none() {
+            ready.insert(agent.id);
+        }
+    }
+    ready
 }
 
 /// What each agent at work is doing now, from the pieces of work under way and the live sessions: a turn runs where a
@@ -678,6 +704,12 @@ pub async fn start(state: &AppState) {
                 changes
             });
             tell(&state, changes).await;
+            // Which agents are set up and ready to work, at the start and every minute (an admin's sign-in, a sign-out).
+            if ticks % 60 == 1 {
+                let ready = ready_agents(&state).await;
+                let changes = state.live.track(|tracker| tracker.ready(ready, crate::db::now()));
+                tell(&state, changes).await;
+            }
             // (Stored from here alone, so what is stored is always the newest.)
             let (changed, offline) = state.live.track(|tracker| tracker.offline_to_keep());
             if changed != offline_written {
@@ -722,6 +754,27 @@ mod tests {
 
     fn members() -> Audience {
         Audience::from(Arc::from(vec![CY, ADA]))
+    }
+
+    #[test]
+    fn an_agent_ready_to_work_shows_available_while_offline() {
+        let mut tracker = Tracker::default();
+        let agent = 40;
+        assert!(!tracker.status(agent, ADA, 0).ready);
+        // Set up and ready: available, told once.
+        let changes = tracker.ready(HashSet::from([agent]), 1_000);
+        assert_eq!(changes.statuses.len(), 1);
+        assert!(changes.statuses[0].shown.ready && changes.statuses[0].shown.presence == Presence::Offline);
+        assert!(tracker.ready(HashSet::from([agent]), 2_000).statuses.is_empty());
+        // At work: online, no longer "available".
+        let work = AtWork { thinking: true, ..AtWork::default() };
+        let busy = tracker.agents(HashMap::from([(agent, work)]), 3_000);
+        assert!(busy.statuses.iter().any(|s| s.shown.presence == Presence::Online && !s.shown.ready));
+        // Signed out meanwhile, and its turn over: offline, not available.
+        tracker.ready(HashSet::new(), 4_000);
+        tracker.agents(HashMap::new(), 5_000);
+        let status = tracker.status(agent, ADA, 5_000);
+        assert!(status.presence == Presence::Offline && !status.ready);
     }
 
     #[test]
