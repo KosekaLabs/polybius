@@ -274,16 +274,18 @@
 		pointer-events: none;
 	}
 
+	/* (Each stops a pixel short of the pane's edge, the glass's lit rim there (--glass-light): blurred, and tinted, the
+	   rim went soft, and the pane's edge looked blurred. Rounded as the pane, it meets the rim along the corners too.) */
 	.pane-blur.upper {
-		top: 0;
-		height: calc(var(--bar-top, 0px) + var(--bar-ramp));
+		top: 1px;
+		height: calc(var(--bar-top, 0px) + var(--bar-ramp) - 1px);
 		border-top-left-radius: inherit;
 		border-top-right-radius: inherit;
 	}
 
 	.pane-blur.lower {
-		bottom: 0;
-		height: calc(var(--bar-bottom, 0px) + var(--bar-ramp));
+		bottom: 1px;
+		height: calc(var(--bar-bottom, 0px) + var(--bar-ramp) - 1px);
 		border-bottom-left-radius: inherit;
 		border-bottom-right-radius: inherit;
 	}
@@ -309,7 +311,7 @@
 
 	.sidebar-pane {
 		position: absolute;
-		top: calc(var(--space) + env(safe-area-inset-top, 0px));
+		top: var(--top-edge);
 		bottom: calc(var(--space) + var(--safe-bottom));
 		left: calc(var(--space) + env(safe-area-inset-left, 0px));
 		z-index: 40;
@@ -339,7 +341,7 @@
 	 * stronger while it is dragged. */
 	.sidebar-edge {
 		position: absolute;
-		top: calc(var(--space) + env(safe-area-inset-top, 0px));
+		top: var(--top-edge);
 		bottom: calc(var(--space) + var(--safe-bottom));
 		left: calc(var(--space) + env(safe-area-inset-left, 0px) + var(--sidebar-width));
 		z-index: 41;
@@ -432,7 +434,7 @@
 
 	.thread-pane {
 		position: absolute;
-		top: calc(var(--space) + env(safe-area-inset-top, 0px));
+		top: var(--top-edge);
 		right: calc(var(--space) + env(safe-area-inset-right, 0px));
 		bottom: calc(var(--space) + var(--safe-bottom));
 		z-index: 35;
@@ -1281,19 +1283,20 @@
 		padding-bottom: calc(var(--foot-axis) - var(--space) - var(--entry-height) / 2);
 	}
 
-	/* A pane's top bar (the sidebar's, the thread's): one line as tall as an entry, centred on the edge axis
-	 * (themes.css), so the workspace's picture sits in the sidebar's top corner as one's own sits in its bottom one,
-	 * and the thread's header is level with it. (The pane already stands a space below the window's top.) */
+	/* A pane's top bar (the sidebar's, the thread's): one line as tall as an entry, on the top line (themes.css), so the
+	 * workspace's picture sits in the sidebar's top corner as one's own sits in its bottom one (on a phone, concentric
+	 * with the corner, a little higher), and the thread's header is level with it. (The pane already stands at
+	 * --top-edge.) */
 	.pane-head {
 		box-sizing: content-box;
 		height: var(--entry-height);
-		padding-top: calc(var(--edge-axis) - var(--space) - var(--entry-height) / 2);
+		padding-top: var(--top-inset);
 	}
 
-	/* The header of the main area (a conversation's, the settings'): its line, as tall as an entry, centred on the
-	 * edge axis too, below a phone's notch. */
+	/* The header of the main area (a conversation's, a channel's, the settings', the Server view's): its line, as tall
+	 * as an entry, on the top line too, level with the sidebar's, below a phone's notch. */
 	.main-head {
-		padding-top: calc(var(--edge-axis) + env(safe-area-inset-top, 0px) - var(--entry-height) / 2);
+		padding-top: calc(var(--top-edge) + var(--top-inset));
 	}
 
 	.side-action {
@@ -1653,19 +1656,22 @@
 		opacity: 0.55;
 	}
 
-	/* The number and the icon on one line, as the subagents' tag has them: the icon's visible bottom on the number's
-	   baseline (an empty box's baseline is its bottom, and the drawing stops 1.25 of its 24 units above it for a phone
-	   or a monitor, 2.25 for a laptop, so it moves down by that much), its negative top margin keeping the line as tall
-	   as the role's. */
+	/* The number and the icon on one line, the icon's drawing centred on the tag's middle, as the number is: the middle
+	   of the capitals, half a cap height above the baseline. An empty box's baseline is its bottom, so the box (1em)
+	   moves down by half of what it is taller than the capitals; a phone's or a monitor's drawing is centred in its 24
+	   units, a laptop's half a unit lower, so it moves that much less. (Where the cap unit is unknown, Geist's cap
+	   height, 0.71em.) Its negative top margin keeps the line as tall as the role's. */
 	.device-tag-line > .icon {
 		width: 1em;
 		height: 1em;
 		margin-top: -1em;
-		transform: translateY(calc(100% * 1.25 / 24));
+		transform: translateY(0.145em);
+		transform: translateY(calc((1em - 1cap) / 2));
 	}
 
 	.device-tag-line > .mark-laptop {
-		transform: translateY(calc(100% * 2.25 / 24));
+		transform: translateY(calc(0.145em - 1em * 0.5 / 24));
+		transform: translateY(calc((1em - 1cap) / 2 - 1em * 0.5 / 24));
 	}
 
 	.device-tag-line > .tag-count + .icon {
@@ -4364,13 +4370,14 @@
 	 * The Server view (server.rs): a view of the main area, its header a conversation's. Under it, on a computer, the
 	 * stats (monitor.rs) and the terminals (terminal.rs), the stats as tall as --stats-height (the line between them
 	 * dragged; else a share of the view), the terminals taking the rest and always keeping some room. The stats keep
-	 * their row of key numbers in view; their cards scroll under it. Everything stands as Files' panes do: one gap from
-	 * the sidebar and from the window, close under the header, its bottom level with the sidebar's. On a phone, the stats and the terminals take turns in the whole
-	 * view (`data-part`), the hidden one laid under the other, kept as it was, so a terminal keeps its size.
+	 * their row of key numbers in view; their cards scroll under it, and on down behind the terminals' pane, which is
+	 * see-through glass over a blur gradient, as a conversation's messages pass under the message box. Everything stands
+	 * as Files' panes do: one gap from the sidebar and from the window, close under the header, its bottom level with
+	 * the sidebar's. On a phone, the stats and the terminals take turns in the whole view (`data-part`), the hidden one
+	 * laid under the other, kept as it was, so a terminal keeps its size.
 	 * ------------------------------------------------------------------------------------------------------------- */
 
 	.server-view {
-		--axis-room: 3.75rem;
 		--series-2: color-mix(in srgb, var(--accent-strong) 46%, rgb(var(--surface)));
 		position: relative;
 		height: 100%;
@@ -4469,9 +4476,9 @@
 
 	/* The cards, in their own scrolling area. It reaches up to the view's top, so the cards pass under the header and
 	   the key numbers, over their blur, as a conversation's messages do, and rest just past it; a gap past the area on
-	   its sides, so their shadows show; and down a gap past it, into the gap above the terminals, or to the window's
-	   bottom where nothing is below (on a phone, and with the stats alone), over the bottom's blur, as the settings
-	   do. A glass page (`.glass-page`): the cards scroll and redraw every two seconds, and all that lies behind them is
+	   its sides, so their shadows show; and down to the window's bottom: behind the terminals on a computer (below),
+	   or where nothing is below (on a phone, and with the stats alone), over the bottom's blur, as the settings do.
+	   A glass page (`.glass-page`): the cards scroll and redraw every two seconds, and all that lies behind them is
 	   the app's wash, so their glass has no blur of its own. */
 	.server-details {
 		position: relative;
@@ -4492,6 +4499,33 @@
 	.server-view.stats-only .server-details-scroll {
 		bottom: calc(-1 * (var(--space) + var(--safe-bottom)));
 		padding-bottom: calc(var(--space-3) + var(--safe-bottom));
+	}
+
+	/* On a computer with the terminals below the stats, the cards go on down behind the terminals' pane (the line
+	   between them, the pane and the gap under it: the pane's height kept on the view's body by blur.js,
+	   `data-size-var` in terminal.rs) and rest a bar's ramp above the pane, where the blur they pass under begins
+	   (.terminal-blur). */
+	@media (min-width: 768px) {
+		.server-view.both .server-details-scroll {
+			bottom: calc(-1 * (var(--space-2) + var(--terminal-height, 0px) + var(--safe-bottom)));
+			padding-bottom: calc(var(--space) + var(--terminal-height, 0px) + var(--safe-bottom) + var(--bar-ramp));
+			scroll-padding-bottom: calc(var(--space) + var(--terminal-height, 0px) + var(--safe-bottom) + var(--bar-ramp));
+		}
+	}
+
+	/* The blur the cards pass under behind the terminals: from a bar's ramp above the pane down to the window's bottom,
+	   growing as the message box's does, under the pane's glass. */
+	.server-view .terminal-blur {
+		bottom: 0;
+		z-index: 20;
+		display: none;
+		height: calc(var(--space) + var(--terminal-height, 0px) + var(--safe-bottom) + var(--bar-ramp));
+	}
+
+	@media (min-width: 768px) {
+		.server-view .terminal-blur {
+			display: block;
+		}
 	}
 
 	.server-grid {
@@ -4550,10 +4584,11 @@
 		text-align: center;
 	}
 
-	/* The line between the stats and the terminals: a gap tall, a little more to grab, its grip showing where it is. */
+	/* The line between the stats and the terminals: a gap tall, a little more to grab, its grip showing where it is
+	   (over the blur the cards pass under, and over the pane's edge). */
 	.server-split {
 		position: relative;
-		z-index: 1;
+		z-index: 22;
 		flex: none;
 		height: var(--space);
 		cursor: row-resize;
@@ -4602,15 +4637,22 @@
 		opacity: 1;
 	}
 
-	/* The terminals' pane: the rest of the height, always some. */
+	/* The terminals' pane: the rest of the height, always some. A layered pane (its glass a layer behind its parts), over
+	   the blurs the cards pass under, so they show through it, blurred, and its tabs pass under their own blurs. It comes
+	   in by its glass and its parts: an opacity on the pane would leave its glass blurring nothing meanwhile. */
 	.server-terminal {
 		position: relative;
+		z-index: 21;
 		display: flex;
 		flex: 1 1 0%;
 		flex-direction: column;
 		min-width: 0;
 		min-height: 10rem;
 		overflow: hidden;
+	}
+
+	.server-terminal::before,
+	.server-terminal > * {
 		animation: appear var(--spawn) var(--ease) backwards;
 	}
 
@@ -4734,23 +4776,67 @@
 		--term-gap: var(--space);
 	}
 
+	/* The tabs scroll sideways in a strip as wide as the pane, a gap in from its edges (and under the tabs, so the
+	   shadow of the one in front shows whole), the button for a new terminal after them, staying at the strip's end
+	   once they fill it. What scrolls passes under that button, see-through, and out at the pane's edges, over blur
+	   gradients (blur.js) without a tint: each there only while tabs lie beyond it, which the strip's scroll says (a
+	   scroll-driven animation; where the tabs fit, the strip has no scroll, and neither shows). */
 	.terminal-bar {
-		display: flex;
-		align-items: center;
-		gap: var(--space-1-2);
-		padding: var(--term-gap) var(--term-gap) 0;
-	}
-
-	.terminal-new {
-		width: 2.25rem;
-		height: 2.25rem;
+		position: relative;
+		margin-bottom: calc(-1 * var(--term-gap));
+		timeline-scope: --terminal-tabs;
 	}
 
 	.terminal-tabs {
 		display: flex;
-		gap: var(--space-1-3);
-		min-width: 0;
+		align-items: center;
+		gap: var(--space-1-2);
+		padding: var(--term-gap);
 		overflow-x: auto;
+		overscroll-behavior-x: contain;
+		scroll-timeline: --terminal-tabs x;
+	}
+
+	.terminal-tab-list {
+		display: flex;
+		flex: none;
+		gap: var(--space-1-3);
+	}
+
+	.terminal-new {
+		position: sticky;
+		right: var(--term-gap);
+		width: 2.25rem;
+		height: 2.25rem;
+	}
+
+	/* (A pixel short of the pane's top, its glass's lit rim: .pane-blur.) */
+	.terminal-tabs-blur {
+		position: absolute;
+		top: 1px;
+		bottom: 0;
+		width: calc(var(--term-gap) + 2.25rem + var(--bar-ramp));
+		visibility: hidden;
+		pointer-events: none;
+		/* (Any time stretches over the whole scroll; `auto` is not understood everywhere, and none would be no time.) */
+		animation-duration: 1ms;
+		animation-timing-function: linear;
+		animation-fill-mode: both;
+		animation-timeline: --terminal-tabs;
+	}
+
+	.terminal-tabs-blur.start {
+		left: 0;
+		animation-name: tabs-passed;
+	}
+
+	.terminal-tabs-blur.end {
+		right: 0;
+		animation-name: tabs-to-come;
+	}
+
+	.terminal-tabs-blur .fog-tint {
+		display: none;
 	}
 
 	.terminal-tab {
@@ -4808,7 +4894,8 @@
 		color: rgb(var(--text));
 	}
 
-	/* The terminal itself, clipped to its corners (xterm.js's screen inside it has the same surface behind it). */
+	/* The terminal itself, clipped to its corners: half see-through, over the pane's glass, so what passes behind the
+	   pane shows through it softly (xterm.js draws on nothing of its own: terminal.rs gives it a clear background). */
 	.terminal-body {
 		position: relative;
 		flex: 1 1 0%;
@@ -4816,8 +4903,13 @@
 		margin: var(--term-gap);
 		overflow: hidden;
 		border-radius: calc(var(--radius) - var(--term-gap));
-		background-color: rgb(var(--surface));
+		background-color: rgb(var(--surface) / 0.5);
 		box-shadow: inset 0 0 0 1px var(--glass-edge);
+	}
+
+	/* (xterm.js's own style sheet paints its viewport black, behind its screen.) */
+	.terminal-host .xterm .xterm-viewport {
+		background-color: transparent;
 	}
 
 	@media (max-width: 767px) {
@@ -4940,14 +5032,26 @@
 		border-bottom: 1px solid rgb(var(--border));
 	}
 
-	/* A chart of the last ten minutes: the lines drawn in a box stretched to the chart (their strokes keep their
-	 * width), hairlines at the top and the bottom with their values on the right, a crosshair where the pointer is. */
+	/* A chart of the last ten minutes, across the card's whole width: the lines drawn in a box stretched to the chart
+	 * (their strokes keep their width), hairlines at the top and the bottom, the top's value quietly in the top corner,
+	 * under the lines (the bottom is zero), a crosshair where the pointer is. */
 	.spark {
 		position: relative;
 		height: 3.5rem;
-		margin-right: var(--axis-room);
 		cursor: crosshair;
 		touch-action: pan-y;
+	}
+
+	.spark-scale {
+		position: absolute;
+		top: var(--space-1-3);
+		left: 0;
+		color: rgb(var(--faint));
+		font-size: 10px;
+		font-variant-numeric: tabular-nums;
+		line-height: 1;
+		white-space: nowrap;
+		pointer-events: none;
 	}
 
 	.spark-svg {
@@ -5006,7 +5110,6 @@
 	.spark-axis {
 		display: flex;
 		justify-content: space-between;
-		margin-right: var(--axis-room);
 		color: rgb(var(--faint));
 		font-size: 10px;
 	}
@@ -5655,7 +5758,7 @@
 	   hides meanwhile: the menu, the picture and "Notes to yourself"), over the blur the note scrolls under; then the
 	   note's title and its text, written in place, like a page. */
 	.note-head {
-		padding-top: calc(var(--edge-axis) + env(safe-area-inset-top, 0px) - var(--entry-height) / 2);
+		padding-top: calc(var(--top-edge) + var(--top-inset));
 	}
 
 	section:has(.view-layer:not(.away) > .note-open-layer) > .main-head {
@@ -5847,6 +5950,28 @@
 @keyframes blink {
 	50% {
 		opacity: 0.35;
+	}
+}
+
+/* Along a strip's scroll (the terminals' tabs): shown once it has left its start, and while it has not reached its end.
+   (Visibility shows anywhere between a hidden and a visible end.) */
+@keyframes tabs-passed {
+	from {
+		visibility: hidden;
+	}
+
+	to {
+		visibility: visible;
+	}
+}
+
+@keyframes tabs-to-come {
+	from {
+		visibility: visible;
+	}
+
+	to {
+		visibility: hidden;
 	}
 }
 

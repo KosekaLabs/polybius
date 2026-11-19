@@ -257,13 +257,15 @@ fn root_style() -> Option<web_sys::CssStyleDeclaration> {
     web_sys::window()?.get_computed_style(&root).ok().flatten()
 }
 
-/// The terminal's colours, from the theme: its surface, its text, the accent for the cursor and the selection. The
-/// other colours are xterm.js's own, made readable on the theme's background.
+/// The terminal's colours, from the theme: its text, the accent for the cursor and the selection, and a clear
+/// background, its pane's half see-through surface showing through (`.terminal-body`; the surface's colour still what
+/// the text is kept readable against; xterm.js's own style sheet paints its `xterm-viewport` black, which styles.css
+/// clears). The other colours are xterm.js's own, made readable on the theme's background.
 fn theme() -> JsValue {
     let theme = js_sys::Object::new();
     if let Some(style) = root_style() {
         for (key, name, alpha) in [
-            ("background", "--surface", None),
+            ("background", "--surface", Some(0.0)),
             ("foreground", "--text", None),
             ("cursor", "--accent", None),
             ("cursorAccent", "--surface", None),
@@ -291,6 +293,7 @@ fn options() -> JsValue {
         ("cursorBlink", true.into()),
         ("scrollback", 5000.into()),
         ("minimumContrastRatio", 4.5.into()),
+        ("allowTransparency", true.into()),
         ("theme", theme()),
     ] {
         let _ = js_sys::Reflect::set(&options, &key.into(), &value);
@@ -1132,21 +1135,29 @@ pub fn TerminalPane() -> View {
     });
     let ids = create_selector(move || terminals.tabs.with(|tabs| tabs.iter().map(|t| t.id).collect::<Vec<_>>()));
 
+    // Its glass is a layer behind its parts (`layered`), so what passes behind the pane shows through it, blurred, and
+    // the tabs pass under their own blurs; its height is kept on the view for the stats' cards, which go on down behind
+    // it (`data-size-var`).
     view! {
-        section(class="server-terminal glass pane", aria-label=tr("Terminals")) {
+        section(class="server-terminal glass pane layered", aria-label=tr("Terminals"), data-size-var="--terminal-height") {
             div(class="terminal-bar") {
-                div(class="terminal-tabs", role="tablist") {
-                    Keyed(list=ids, view=move |id| tab(terminals, id), key=|id| *id)
+                // The tabs scroll under the new terminal's button and out at the pane's edges, through these blurs.
+                div(class="terminal-tabs-blur start", data-blur="to left", aria-hidden="true")
+                div(class="terminal-tabs-blur end", data-blur="to right", aria-hidden="true")
+                div(class="terminal-tabs") {
+                    div(class="terminal-tab-list", role="tablist") {
+                        Keyed(list=ids, view=move |id| tab(terminals, id), key=|id| *id)
+                    }
+                    button(
+                        r#type="button",
+                        class="btn btn-icon terminal-new",
+                        aria-label=tr("New terminal"),
+                        title=tr("New terminal"),
+                        on:click=move |_| spawn_local(async move {
+                            terminals.open_new(true).await;
+                        }),
+                    ) { (icon("add-circle", "h-[18px] w-[18px]")) }
                 }
-                button(
-                    r#type="button",
-                    class="btn btn-icon terminal-new",
-                    aria-label=tr("New terminal"),
-                    title=tr("New terminal"),
-                    on:click=move |_| spawn_local(async move {
-                        terminals.open_new(true).await;
-                    }),
-                ) { (icon("add-circle", "h-[18px] w-[18px]")) }
             }
             div(class="terminal-body") {
                 div(r#ref=screens, class="terminal-screens")

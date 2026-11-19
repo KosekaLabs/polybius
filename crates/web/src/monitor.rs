@@ -735,9 +735,9 @@ enum Scale {
     Total(Rc<dyn Fn(&Sample) -> f64>),
 }
 
-/// A chart of the last ten minutes, newest at the right: thin lines over a faint area, hairlines at its top and
-/// bottom with their values on the right, a crosshair and a tooltip where the pointer is. Built once; it follows the
-/// history.
+/// A chart of the last ten minutes, newest at the right, across the card's whole width: thin lines over a faint area,
+/// hairlines at its top and bottom, the top's value quietly in the chart's top corner (the bottom is zero), a
+/// crosshair and a tooltip where the pointer is. Built once; it follows the history.
 fn chart(monitor: Monitor, series: Vec<Series>, scale: Scale, format: fn(f64) -> String, label: &'static str) -> View {
     let series = Rc::new(series);
     let drawn = create_memo({
@@ -864,11 +864,13 @@ fn chart(monitor: Monitor, series: Vec<Series>, scale: Scale, format: fn(f64) ->
                 on:pointerdown=on_point,
                 on:pointerleave=move |_| hover.set(None),
             ) {
+                // (The scale's top under the lines: the chart is what shows.)
+                span(class="spark-scale", aria-hidden="true") { (move || format(drawn.with(|d| d.1))) }
                 svg("class"="spark-svg", "viewBox"=format!("0 0 {BOX_WIDTH} {BOX_HEIGHT}"), "preserveAspectRatio"="none", "aria-hidden"="true") {
                     (paths)
                 }
-                div(class="chart-grid", style="top:0") { span(class="chart-tick") { (move || format(drawn.with(|d| d.1))) } }
-                div(class="chart-grid", style="top:100%") { span(class="chart-tick") { "0" } }
+                div(class="chart-grid", style="top:0")
+                div(class="chart-grid", style="top:100%")
                 (crosshair)
             }
             div(class="spark-axis", aria-hidden="true") { span { (tr("10 min ago")) } span { (tr("Now")) } }

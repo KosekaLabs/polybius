@@ -1,10 +1,11 @@
 //! The Server view: the server's resources, live, and the admin's terminals, in one view of the main area, opened from
 //! the server button of the sidebar's header as a conversation is from its entry (the tab says `Workspace · Server`).
 //! Its header is a conversation's, on the same line; under it, on a computer, the stats (`monitor.rs`: a row of key
-//! numbers always in view, the cards scrolling under it) and the terminals (`terminal.rs`) below them, taking the rest
-//! of the height, the line between the two dragged (or moved with the arrow keys) and kept on this device. On a phone the
-//! view fills the screen as a conversation does, and its two parts take turns, chosen in its header. Whoever may watch
-//! the server and has no terminals sees the stats alone; whoever has neither has no view.
+//! numbers always in view, the cards scrolling under it, and on down behind the terminals, blurred) and the terminals
+//! (`terminal.rs`) below them, taking the rest of the height, the line between the two dragged (or moved with the arrow
+//! keys) and kept on this device. On a phone the view fills the screen as a conversation does, and its two parts take
+//! turns, chosen in its header. Whoever may watch the server and has no terminals sees the stats alone; whoever has
+//! neither has no view.
 //!
 //! The view stays in the page while another shows (as the conversation stays under the settings), so the terminals go
 //! on, drawn and connected; the stats' live connection is open only while it shows.
@@ -378,9 +379,17 @@ pub fn ServerView() -> View {
             view! {}
         }
     };
+    // On a computer, the line between the stats and the terminals, and the blur the cards pass under as they go on down
+    // behind the terminals' pane (see-through glass), as a conversation's messages pass under the message box.
     let line = move || {
         if both.get() {
-            untrack(|| split(view_ref, height))
+            untrack(|| {
+                let line = split(view_ref, height);
+                view! {
+                    (line)
+                    div(class="menu-blur terminal-blur", data-blur="to bottom", aria-hidden="true")
+                }
+            })
         } else {
             view! {}
         }
