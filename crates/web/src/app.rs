@@ -348,8 +348,9 @@ pub fn tab_title(space: &str, place: Option<&str>, unread: usize) -> String {
     if unread > 0 { format!("({unread}) {base}") } else { base }
 }
 
-/// The button that brings the sidebar back, at the start of a main pane's header: always on a phone, on a computer
-/// while the sidebar is retracted. A drop on it when another conversation than the one open has something new (the one
+/// The button that brings the sidebar back, at the start of a main pane's header, on a computer while the sidebar is
+/// retracted. Never on a phone, where a swipe brings it in from every view and the header takes the whole width
+/// (`.menu-button`, styles.css). A drop on it when another conversation than the one open has something new (the one
 /// open shows no ring in the sidebar).
 pub fn menu_button(store: Store) -> View {
     let elsewhere = move || {
@@ -359,7 +360,7 @@ pub fn menu_button(store: Store) -> View {
     view! {
         button(
             r#type="button",
-            class=move || if store.sidebar_retracted.get() { "btn btn-icon btn-glass relative" } else { "btn btn-icon btn-glass relative md:hidden" },
+            class=move || if store.sidebar_retracted.get() { "menu-button btn btn-icon btn-glass relative" } else { "hidden" },
             aria-label=tr("Open the menu"),
             title=tr("Open the menu"),
             // (A press leaves the focus where it was: the message box keeps it, and Polybius's own keyboard stays,
