@@ -533,7 +533,7 @@ pub async fn latest_handoff(state: &AppState, agent: Id, asker: &User, place: Pl
         .into_iter()
         .filter(|m| m.kind == MemoryKind::Episode && m.status == MemoryStatus::Active && m.key.as_deref() == Some(&key))
         .filter(|m| crate::memory::recalls(m, &viewer))
-        .max_by_key(|m| (m.created_at, m.id))
+        .max_by_key(|m| (m.updated_at, m.id))
 }
 
 /// What a fresh session after a rollover in `place` is given first (`agent` working for `asker`): that it rolled over,
@@ -547,7 +547,7 @@ pub async fn seed(state: &AppState, agent: &User, asker: &User, place: Place) ->
     let handoff = match latest_handoff(state, agent.id, asker, place).await {
         Some(handoff) => format!(
             "Your handoff from the session before (written {} UTC):\n{}",
-            &crate::db::utc(handoff.created_at)[..16],
+            &crate::db::utc(handoff.updated_at)[..16],
             handoff.text
         ),
         None => "The session before left no handoff here: `recall` what happened here lately.".to_owned(),
@@ -602,7 +602,7 @@ pub async fn tool(state: &AppState, caller: &Caller, arguments: &Value) -> Resul
     match latest {
         Some(handoff) => {
             answer["handoff"] =
-                json!({ "id": handoff.id, "written": format!("{} UTC", &crate::db::utc(handoff.created_at)[..16]) });
+                json!({ "id": handoff.id, "written": format!("{} UTC", &crate::db::utc(handoff.updated_at)[..16]) });
         }
         None => answer["handoff"] = json!("none: the fresh session starts with only your memory"),
     }
