@@ -357,6 +357,12 @@ fn start_agent_with(state: &AppState, agent: &User, at_start: bool) {
             plans.insert((state.workspace.id, agent.id), tx);
         }
         if at_start {
+            // (Sessions its keepers still hold, which no one took back, end first: their work is carried on anew.)
+            let own = crate::agents::state_for(&state, agent.id).await;
+            let left = crate::keeper::end_left(&own.layout.request_sockets()).await;
+            if left > 0 {
+                tracing::info!("{} of {}'s sessions kept through the restart were ended", left, agent.username);
+            }
             let plan = rx.borrow().clone();
             after_restart(&state, &agent, &plan).await;
         }

@@ -39,6 +39,7 @@ mod instructions;
 mod internal_words;
 mod jobs;
 mod joined;
+mod keeper;
 mod languages;
 mod layout;
 mod live;
@@ -705,6 +706,8 @@ fn main() -> Result<()> {
         Some("mcp-workspace") => return agent_tools::relay(args.get(1), args.get(2..).unwrap_or_default()),
         // The hook Claude Code runs before each subagent, which asks the server whether it may start.
         Some("subagent-gate") => return subagents::gate(args.get(1)),
+        // What keeps a resident session apart from the server, through its restarts (see `keeper`).
+        Some("session-keeper") => return keeper::main(args.get(1)),
         _ => {}
     }
     // The program's environment file, for what the environment does not set (a command typed in a terminal).

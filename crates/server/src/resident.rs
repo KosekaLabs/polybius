@@ -199,13 +199,107 @@ enum Phase {
     Closed,
 }
 
+/// Where a session's input goes: its process's own input, or its keeper (see `keeper`).
+enum Input {
+    Pipe(ChildStdin),
+    Kept(crate::keeper::Input),
+}
+
+impl Input {
+    async fn send(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        match self {
+            Input::Pipe(pipe) => {
+                pipe.write_all(bytes).await?;
+                pipe.flush().await
+            }
+            Input::Kept(keeper) => keeper.write(bytes).await,
+        }
+    }
+
+    /// Asks the session to end: its input closes (a pipe's, as it is dropped).
+    async fn close(self) {
+        if let Input::Kept(keeper) = self {
+            let _ = keeper.close().await;
+        }
+    }
+}
+
+/// Where a session's output comes from, and how its process is ended: its own (the server's child), or through its
+/// keeper (see `keeper`).
+enum Output {
+    Pipe { child: Box<Child>, lines: Lines<BufReader<ChildStdout>> },
+    Kept { link: crate::keeper::Link, input: crate::keeper::Input, ended: bool },
+}
+
+impl Output {
+    /// Its next line, with its keeper's number for it (none from a pipe): none once it has ended. A keeper saying how
+    /// the session's process ended keeps the end of its error output for the session.
+    async fn next(&mut self, session: &Session) -> Option<(Option<u64>, String)> {
+        match self {
+            Output::Pipe { lines, .. } => lines.next_line().await.ok().flatten().map(|line| (None, line)),
+            Output::Kept { link, ended, .. } => loop {
+                if *ended {
+                    return None;
+                }
+                match link.next().await {
+                    Ok(Some(crate::keeper::From::Out(seq, line))) => return Some((Some(seq), line)),
+                    Ok(Some(crate::keeper::From::Exit(_, stderr))) => {
+                        *session.stderr.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = stderr.into_bytes();
+                        *ended = true;
+                    }
+                    Ok(None) | Err(_) => {
+                        *ended = true;
+                    }
+                }
+            },
+        }
+    }
+
+    /// The line numbered `seq` is taken (its keeper lets it go).
+    async fn took(&self, seq: Option<u64>) {
+        if let (Output::Kept { input, .. }, Some(seq)) = (self, seq) {
+            let _ = input.ack(seq).await;
+        }
+    }
+
+    /// Kills its process.
+    fn kill(&mut self) {
+        match self {
+            Output::Pipe { child, .. } => {
+                let _ = child.start_kill();
+            }
+            Output::Kept { input, .. } => {
+                let input = input.clone();
+                tokio::spawn(async move { input.kill().await });
+            }
+        }
+    }
+
+    /// Waits for its process to end, `within` at most, then kills it.
+    async fn wait(&mut self, session: &Session, within: Duration) {
+        match self {
+            Output::Pipe { child, .. } => {
+                if tokio::time::timeout(within, child.wait()).await.is_err() {
+                    let _ = child.kill().await;
+                }
+            }
+            Output::Kept { .. } => {
+                let ended = async { while self.next(session).await.is_some() {} };
+                if tokio::time::timeout(within, ended).await.is_err() {
+                    self.kill();
+                }
+            }
+        }
+    }
+}
+
 struct Session {
     place: Place,
     /// Whom it works for now: whose message it took last (see `works_for`).
     asker: std::sync::atomic::AtomicI64,
     /// Its limits (its `limit` changes with the admin's setting, see `set_limit`).
     limits: Mutex<Limits>,
-    stdin: tokio::sync::Mutex<Option<ChildStdin>>,
+    stdin: tokio::sync::Mutex<Option<Input>>,
     state: Mutex<State>,
     /// It is asked to end once idle.
     retiring: AtomicBool,
@@ -395,23 +489,7 @@ pub fn spawn(
         let _ = child.start_kill();
         return Err(std::io::Error::other("the session's input or output is missing"));
     };
-    let session = Arc::new(Session {
-        place,
-        asker: std::sync::atomic::AtomicI64::new(asker),
-        limits: Mutex::new(limits),
-        stdin: tokio::sync::Mutex::new(Some(stdin)),
-        state: Mutex::new(State::new(Instant::now())),
-        retiring: AtomicBool::new(false),
-        rolling: AtomicBool::new(false),
-        wrapped: Mutex::new(None),
-        stop: Notify::new(),
-        check: Notify::new(),
-        phase: watch::Sender::new(Phase::Starting),
-        stderr: Mutex::new(Vec::new()),
-        tools: Mutex::new(OwnTools::default()),
-        protocol: Mutex::new(protocol),
-        noted: Notify::new(),
-    });
+    let session = new_session(place, asker, limits, protocol, Input::Pipe(stdin), State::new(Instant::now()));
     // What it says on its error output is read alongside (so it never waits on a full pipe), its end kept.
     if let Some(mut stream) = child.stderr.take() {
         let session = session.clone();
@@ -431,7 +509,91 @@ pub fn spawn(
         });
     }
     live().insert(place, session.clone());
-    tokio::spawn(run(place, child, stdout, session, layout, events));
+    let output = Output::Pipe { child: Box::new(child), lines: BufReader::new(stdout).lines() };
+    tokio::spawn(run(place, output, session, layout, events, false));
+    Ok(())
+}
+
+/// A session's state and ways in, as `spawn` and `spawn_kept` make it.
+fn new_session(
+    place: Place,
+    asker: Id,
+    limits: Limits,
+    protocol: Box<dyn Protocol>,
+    input: Input,
+    state: State,
+) -> Arc<Session> {
+    Arc::new(Session {
+        place,
+        asker: std::sync::atomic::AtomicI64::new(asker),
+        limits: Mutex::new(limits),
+        stdin: tokio::sync::Mutex::new(Some(input)),
+        state: Mutex::new(state),
+        retiring: AtomicBool::new(false),
+        rolling: AtomicBool::new(false),
+        wrapped: Mutex::new(None),
+        stop: Notify::new(),
+        check: Notify::new(),
+        phase: watch::Sender::new(Phase::Starting),
+        stderr: Mutex::new(Vec::new()),
+        tools: Mutex::new(OwnTools::default()),
+        protocol: Mutex::new(protocol),
+        noted: Notify::new(),
+    })
+}
+
+/// Spawns a session as `spawn` does, but kept apart from the server by a keeper listening on `socket` (see `keeper`):
+/// it lives on through the server's restarts.
+#[allow(clippy::too_many_arguments)]
+pub async fn spawn_kept(
+    place: Place,
+    asker: Id,
+    command: &Command,
+    protocol: Box<dyn Protocol>,
+    layout: Layout,
+    events: mpsc::UnboundedSender<(Place, Happening)>,
+    limits: Limits,
+    socket: &std::path::Path,
+) -> std::io::Result<()> {
+    if is_live(place) {
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a session is already live here"));
+    }
+    crate::keeper::launch(command, socket).await.map_err(std::io::Error::other)?;
+    attach(place, asker, protocol, layout, events, limits, socket, State::new(Instant::now()), false).await
+}
+
+/// Takes a session its keeper holds (on `socket`), as `spawn_kept` leaves it or as a restart found it (`adopted`: its
+/// state as it was kept, `state`).
+#[allow(clippy::too_many_arguments)]
+async fn attach(
+    place: Place,
+    asker: Id,
+    protocol: Box<dyn Protocol>,
+    layout: Layout,
+    events: mpsc::UnboundedSender<(Place, Happening)>,
+    limits: Limits,
+    socket: &std::path::Path,
+    state: State,
+    adopted: bool,
+) -> std::io::Result<()> {
+    let (link, version) = crate::keeper::Link::connect(socket).await?;
+    if version != crate::keeper::VERSION {
+        return Err(std::io::Error::other(format!("its keeper speaks version {version} of the protocol")));
+    }
+    let input = link.input();
+    let session = new_session(place, asker, limits, protocol, Input::Kept(input.clone()), state);
+    if adopted {
+        session.phase.send_replace(Phase::Began);
+    }
+    {
+        let mut live = live();
+        if live.contains_key(&place) {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a session is already live here"));
+        }
+        live.insert(place, session.clone());
+    }
+    let output = Output::Kept { link, input, ended: false };
+    tokio::spawn(run(place, output, session, layout, events, adopted));
     Ok(())
 }
 
@@ -509,11 +671,7 @@ async fn write(place: Place, text: &str, ours: bool, turn_only: bool) -> Result<
         state.pending += 1;
         state.last = now;
     }
-    let written = tokio::time::timeout(limits.write, async {
-        pipe.write_all(&line).await?;
-        pipe.flush().await
-    })
-    .await;
+    let written = tokio::time::timeout(limits.write, pipe.send(&line)).await;
     let problem = match written {
         Ok(Ok(())) => {
             session.noted.notify_one();
@@ -536,11 +694,7 @@ async fn put(session: &Session, bytes: &[u8]) -> bool {
     let limits = session.limits();
     let Ok(mut stdin) = tokio::time::timeout(limits.write, session.stdin.lock()).await else { return false };
     let Some(pipe) = stdin.as_mut() else { return false };
-    let written = tokio::time::timeout(limits.write, async {
-        pipe.write_all(bytes).await?;
-        pipe.flush().await
-    })
-    .await;
+    let written = tokio::time::timeout(limits.write, pipe.send(bytes)).await;
     matches!(written, Ok(Ok(())))
 }
 
@@ -744,32 +898,35 @@ fn look(session: &Session, place: Place, events: &mpsc::UnboundedSender<(Place, 
     why
 }
 
-/// Reads a session's events until it exits or closes, keeps its state, and closes it when due.
+/// Reads a session's events until it exits or closes, keeps its state, and closes it when due. (`adopted`: a session
+/// its keeper held through a restart, its harness's handshake done long ago.)
 async fn run(
     place: Place,
-    mut child: Child,
-    stdout: ChildStdout,
+    mut output: Output,
     session: Arc<Session>,
     layout: Layout,
     events: mpsc::UnboundedSender<(Place, Happening)>,
+    adopted: bool,
 ) {
     let limits = session.limits();
-    let mut lines: Lines<BufReader<ChildStdout>> = BufReader::new(stdout).lines();
     let mut tick = tokio::time::interval(limits.tick);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // What its harness writes first (a handshake), before anything else. (A message given meanwhile is held by such a
     // harness until its session is ready.)
-    let opening = session.protocol().opening();
-    put(&session, &opening).await;
+    if !adopted {
+        let opening = session.protocol().opening();
+        put(&session, &opening).await;
+    }
     let (why, stdin) = loop {
         // (What it has written already is read before it looks at whether to close: a background task's end and the
         // turn it begins for it come together, and it is idle only in between.)
         let due = tokio::select! {
             biased;
             () = session.stop.notified() => Some(Why::Stopped),
-            line = lines.next_line() => {
-                let Ok(Some(line)) = line else { break (None, session.stdin.lock().await.take()) };
+            line = output.next(&session) => {
+                let Some((seq, line)) = line else { break (None, session.stdin.lock().await.take()) };
                 take(&session, place, &line, &layout, &events);
+                output.took(seq).await;
                 // (What comes of it for its input: an answer to its request, its handshake's next step, the messages it
                 // held until its turn ended.)
                 let outgoing = session.protocol().outgoing();
@@ -792,12 +949,12 @@ async fn run(
         // Stopped, it is killed now, which also ends a write under way. Otherwise its input is taken only between
         // messages: one being written is taken (it made the session busy again), and the session looked at again.
         if why == Why::Stopped {
-            let _ = child.start_kill();
+            output.kill();
             break (Some(why), session.stdin.lock().await.take());
         }
         let Ok(mut stdin) = session.stdin.try_lock() else {
             if matches!(why, Why::Limit | Why::Silent | Why::Rolled) {
-                let _ = child.start_kill();
+                output.kill();
                 break (Some(why), session.stdin.lock().await.take());
             }
             continue;
@@ -810,18 +967,19 @@ async fn run(
     };
     // Closing its input asks it to end. It has a while to answer what it was given and exit, its output still read;
     // then it is killed.
-    drop(stdin);
+    if let Some(stdin) = stdin {
+        stdin.close().await;
+    }
     let draining = async {
-        while let Ok(Some(line)) = lines.next_line().await {
+        while let Some((seq, line)) = output.next(&session).await {
             take(&session, place, &line, &layout, &events);
+            output.took(seq).await;
         }
     };
     if tokio::time::timeout(limits.grace, draining).await.is_err() {
-        let _ = child.start_kill();
+        output.kill();
     }
-    if tokio::time::timeout(limits.grace, child.wait()).await.is_err() {
-        let _ = child.kill().await;
-    }
+    output.wait(&session, limits.grace).await;
     let began = session.state().began;
     match why {
         Some(why) => tracing::info!("The agent's session in channel {} closed ({why:?})", place.0),
@@ -1223,6 +1381,41 @@ done
         let (_, happening) =
             tokio::time::timeout(Duration::from_secs(10), events.recv()).await.expect("an event in time").expect("an event");
         happening
+    }
+
+    #[tokio::test]
+    async fn a_session_kept_apart_by_its_keeper_works_as_any_other() {
+        let place = (9020, Some(1));
+        let (sender, mut events) = mpsc::unbounded_channel();
+        // Its keeper, in this process: the session's process its child, on a socket in the session's folder.
+        let sockets = folder("kept").join("sockets");
+        std::fs::create_dir_all(&sockets).unwrap();
+        let socket = sockets.join(crate::keeper::SOCKET);
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let mut command = fake_claude("kept");
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let child = command.spawn().unwrap();
+        let keeper = tokio::spawn(crate::keeper::serve(listener, child));
+        use crate::harness::Harness;
+        let protocol = crate::harness::claude_code::ClaudeCode::at(std::path::Path::new("claude")).protocol(true);
+        attach(place, 7, protocol, data(), sender, QUICK, &socket, State::new(Instant::now()), false).await.unwrap();
+        assert!(is_live(place));
+        send(place, "hello").await.unwrap();
+        assert!(began(place).await);
+        assert_eq!(next(&mut events).await, Happening::Turn);
+        assert_eq!(next(&mut events).await, Happening::Taken);
+        assert!(matches!(next(&mut events).await, Happening::Step(s) if s == "Reading x/a.rs"));
+        assert_eq!(next(&mut events).await, Happening::Result { text: "Done.".into(), is_error: false });
+        // Idle, it closes: its input closed through its keeper, which ends once it has said so.
+        loop {
+            if let Happening::Closed { why } = next(&mut events).await {
+                assert_eq!(why, Some(Why::Idle));
+                break;
+            }
+        }
+        assert!(!is_live(place));
+        tokio::time::timeout(Duration::from_secs(5), keeper).await.expect("the keeper ends").unwrap();
+        std::fs::remove_dir_all(folder("kept")).unwrap();
     }
 
     #[tokio::test]
