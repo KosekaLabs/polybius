@@ -7,6 +7,13 @@
 //!
 //! Kept in the settings table: `agent_conduct`, which text is given (`edited`, `off`; none: the default), and
 //! `agent_conduct_text`, the admins' own text (kept when they go back to the default, until they reset it).
+//!
+//! An agent never changes the conduct given by itself, whatever its permission mode: it writes the whole new version
+//! to `proposals/conduct.md` in its home (`FILE`), and when its work ends Polybius takes it and puts it to the admins
+//! on a card, as its diff against the text given now (`offer`, `approvals::propose_conduct`). Approved, it becomes the
+//! admins' own text, given from each agent's next session (sessions under way are told); if the text given changed
+//! meanwhile, the proposal is merged into it, or, if they clash, no longer applies. Denied, nothing changes. (The
+//! default shipped in Polybius's code, `conduct/default.md`, is code like any other.)
 
 use axum::{Json, extract::State};
 use polybius_protocol::words::words;
@@ -22,6 +29,9 @@ use crate::{
 /// Polybius's default conduct text.
 pub const DEFAULT: &str = include_str!("conduct/default.md");
 
+/// The file, among the agent's proposals, where it proposes a new version of the conduct.
+pub const FILE: &str = "conduct.md";
+
 /// Which text is given.
 const MODE: &str = "agent_conduct";
 /// The admins' own text.
@@ -31,7 +41,7 @@ const TEXT: &str = "agent_conduct_text";
 pub const CHANGED: &str = "The agents' conduct changed; it applies from your next session.";
 
 /// Tells each session under way that the conduct changed (see `CHANGED`), if the text given is not `before` any more.
-async fn tell_if_changed(db: &Db, before: Option<String>) {
+pub(crate) async fn tell_if_changed(db: &Db, before: Option<String>) {
     if text(db).await != before {
         let reached = crate::work::tell_every_session(CHANGED).await;
         tracing::info!("{reached} session(s) of the agents told that their conduct changed");
@@ -173,6 +183,73 @@ pub async fn command(state: &AppState, words: &[&str]) -> Result<String, String>
         }
         _ => Err("Use `polybius conduct show`, `polybius conduct reset` or `polybius conduct edit FILE`.".to_owned()),
     }
+}
+
+/// When a piece of work ends: the agent's proposal for the conduct, if it left one that differs from the text given
+/// now, goes to the admins as a card where the work was asked (`channel`, in the thread `thread_root`, by `asker`).
+pub async fn offer(
+    state: &AppState,
+    channel: &polybius_protocol::Channel,
+    thread_root: Option<polybius_protocol::Id>,
+    asker: &polybius_protocol::User,
+    agent: &polybius_protocol::User,
+) {
+    let max = MAX_CONDUCT * 4;
+    let taken = match crate::work::take_proposal_of(state, FILE, max).await {
+        Ok(Some(taken)) => taken,
+        Ok(None) => return,
+        Err(problem) => {
+            tracing::warn!("The agent's proposal for the conduct could not be taken: {problem}");
+            return;
+        }
+    };
+    let content = match String::from_utf8(taken) {
+        Ok(text) if text.chars().count() > MAX_CONDUCT => {
+            Err(words("it is longer than {max} characters").with("max", MAX_CONDUCT))
+        }
+        Ok(text) if text.trim().is_empty() => Err(words("it is empty")),
+        Ok(text) => Ok(text),
+        Err(_) => Err(words("it is not text (UTF-8)")),
+    };
+    let content = match content {
+        Ok(content) => content,
+        Err(why) => {
+            let body = words("{agent} proposed a new conduct for the agents, but {why}, so it was not put to the admins.")
+                .with("agent", &agent.display_name)
+                .with("why", why);
+            crate::ended::notice(state, channel, agent, thread_root, &body.into()).await;
+            return;
+        }
+    };
+    let base = text(&state.accounts).await;
+    if base.as_deref() == Some(content.as_str()) {
+        return;
+    }
+    let diff = crate::instructions::diff(base.as_deref().unwrap_or_default(), &content);
+    let place = crate::approvals::Place { channel: channel.clone(), thread_root, asker: asker.clone(), agent: agent.clone() };
+    match crate::approvals::propose_conduct(state, &place, &diff, base.as_deref(), &content).await {
+        Ok(id) => tracing::info!("The agent proposed a new conduct (request {id})"),
+        Err(e) => tracing::error!("The agent's proposal for the conduct could not be posted: {e}"),
+    }
+}
+
+/// What came of an approved proposal (`base`: the text given when it was proposed, `content`: the proposal): given now
+/// as it was proposed (`Some(false)`), merged with what changed since (`Some(true)`), or clashing with it (`None`:
+/// nothing changes).
+pub async fn apply(db: &Db, base: Option<&str>, content: &str) -> ApiResult<Option<bool>> {
+    let now = text(db).await;
+    let (merged, text) = if now.as_deref() == base {
+        (false, content.to_owned())
+    } else {
+        match crate::instructions::merge(base.unwrap_or_default(), now.as_deref().unwrap_or_default(), content) {
+            Some(text) => (true, text),
+            None => return Ok(None),
+        }
+    };
+    let before = now;
+    set(db, &EditConduct { mode: Some(ConductMode::Edited), text: Some(text) }).await?;
+    tell_if_changed(db, before).await;
+    Ok(Some(merged))
 }
 
 #[cfg(test)]

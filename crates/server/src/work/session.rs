@@ -2171,6 +2171,7 @@ impl Task {
     /// A new version of the workspace's instructions it proposed goes to the admin.
     async fn offer(&self) {
         crate::instructions::offer(&self.state, &self.channel, self.at.place.1, &self.handle.asker(), &self.me).await;
+        crate::conduct::offer(&self.state, &self.channel, self.at.place.1, &self.handle.asker(), &self.me).await;
     }
 
     /// Posts how a turn or the session ended in the place: the agent's answer as the agent, then Polybius's notice.

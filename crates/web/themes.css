@@ -161,7 +161,7 @@
 	--keyboard-lift: var(--own-keyboard, 0px);
 }
 
-/* On a phone the top line sits higher, closer to the screen's top (Amon, 2026-11-19: kept there). The panes at the top
+/* On a phone the top line sits higher, closer to the screen's top. The panes at the top
    stand at the safe area's edge where the system's bar lies over the app (that inset already keeps them clear of the
    bar, a notch or an island), a space from the window's top where nothing does; and the row sits in the pane's top
    corner as a picture sits in a pill, concentric with it: a 36px picture centred in it is a space from the pane's
