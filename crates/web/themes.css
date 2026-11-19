@@ -134,9 +134,11 @@
 	--focus-fade: 0.8s;
 	--theme-change: 0.8s;
 	/* Polybius's own keyboard coming up or going down, and what rises onto it or glides with it (prompt/keyboard.js,
-	   styles.css, chat.rs): one time and one curve for all. */
-	--keyboard-slide: 0.28s;
-	--keyboard-curve: cubic-bezier(0.16, 1, 0.3, 1);
+	   styles.css, chat.rs): one time and one curve for all. A sheet's curve, as a phone's own panels move: under way at
+	   once, then settling softly, in one motion (a sharper curve, most of its way in its first few frames, read as the
+	   keyboard appearing all at once). */
+	--keyboard-slide: 0.42s;
+	--keyboard-curve: cubic-bezier(0.32, 0.72, 0, 1);
 
 	/* Derived from each palette (light mode; the dark mode changes the first two below). */
 	--warm-border: color-mix(in srgb, rgb(var(--accent)) 45%, rgb(var(--border)));
