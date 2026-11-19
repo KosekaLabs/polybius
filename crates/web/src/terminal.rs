@@ -316,8 +316,13 @@ fn send_bytes(id: Id, bytes: &[u8]) {
     });
 }
 
-/// Tells the server a terminal's size.
+/// Tells the server a terminal's size, if the page is in sight: the shell takes the size of the device in use, and a
+/// page out of sight (on a phone in a pocket, reconnecting) never takes it from the one in use, whose lines the shell
+/// would then wrap at another width than the one they are drawn at.
 fn send_size(id: Id, cols: u32, rows: u32) {
+    if document().is_none_or(|d| d.hidden()) {
+        return;
+    }
     LIVE.with_borrow(|live| {
         if let Some(socket) = live.get(&id).and_then(|l| l.socket.as_ref())
             && socket.ready_state() == web_sys::WebSocket::OPEN
@@ -336,13 +341,25 @@ fn arrange(front: Option<Id>) {
     });
 }
 
-/// Fits the terminal in front to its pane.
+/// Fits the terminal in front to its pane, and tells the server its size, changed or not (another device may have
+/// changed the shell's meanwhile).
 fn fit(front: Option<Id>) {
     LIVE.with_borrow(|live| {
         if let Some(l) = front.and_then(|id| live.get(&id)) {
             let _ = l.fit.fit();
         }
     });
+    if let Some(id) = front {
+        say_size(id);
+    }
+}
+
+/// Tells the server a terminal's size as it is drawn here (see `send_size`).
+fn say_size(id: Id) {
+    let size = LIVE.with_borrow(|live| live.get(&id).map(|l| (l.terminal.cols(), l.terminal.rows())));
+    if let Some((cols, rows)) = size {
+        send_size(id, cols, rows);
+    }
 }
 
 /// Forgets a terminal drawn in the page: its connection closed, its drawing gone.
@@ -403,6 +420,10 @@ impl Terminals {
         let on_show = Closure::<dyn FnMut(JsValue)>::new(move |_| {
             if !shown.hidden() && store.terminal.get_untracked() && store.online.get_untracked() {
                 spawn_local(self.refresh());
+                // (This device is in use again: the terminal in front takes its size.)
+                if self.in_view() {
+                    fit(self.active.get_untracked());
+                }
             }
         });
         let _ = document.add_event_listener_with_callback("visibilitychange", on_show.as_ref().unchecked_ref());
@@ -678,10 +699,7 @@ impl Terminals {
                     l.ended_shown = false;
                 }
             });
-            let size = LIVE.with_borrow(|live| live.get(&id).map(|l| (l.terminal.cols(), l.terminal.rows())));
-            if let Some((cols, rows)) = size {
-                send_size(id, cols, rows);
-            }
+            say_size(id);
         });
         let received = Closure::<dyn FnMut(JsValue)>::new(move |event: JsValue| {
             let data = event.unchecked_into::<web_sys::MessageEvent>().data();
