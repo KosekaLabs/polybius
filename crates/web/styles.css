@@ -922,6 +922,20 @@
 		opacity: 0.6;
 	}
 
+	/* A number field shows its value, never the browser's spin arrows (which took a narrow field's room, hiding the
+	   value): it is typed, or stepped with Polybius's own buttons beside it. */
+	input[type="number"] {
+		appearance: textfield;
+		-moz-appearance: textfield;
+	}
+
+	input[type="number"]::-webkit-inner-spin-button,
+	input[type="number"]::-webkit-outer-spin-button {
+		-webkit-appearance: none;
+		appearance: none;
+		margin: 0;
+	}
+
 	/* A field for a handle: the @ and the name in one line of the same type, with no gap. */
 	.handle-field {
 		display: flex;
@@ -2768,6 +2782,18 @@
 	.code-action .icon {
 		width: 1rem;
 		height: 1rem;
+	}
+
+	/* On a block of one line, the buttons are the line's height, so they sit centred on it, as far from the block's
+	   top, bottom and right edges (its padding) as they are from a taller block's corner. */
+	.code-block.one-line .code-action {
+		width: calc(0.8125rem * 1.55);
+		height: calc(0.8125rem * 1.55);
+	}
+
+	.code-block.one-line .code-action .icon {
+		width: 0.75rem;
+		height: 0.75rem;
 	}
 
 	.code-run {

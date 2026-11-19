@@ -72,6 +72,8 @@ pub const PERMISSIONS: [(&str, &str); 4] = [
 
 /// The permission mode when none is chosen: anything, its container being the limit.
 pub const DEFAULT_PERMISSIONS: &str = "bypass";
+/// How hard a new agent thinks until a head chooses otherwise (when the server's configuration names no effort).
+pub const DEFAULT_EFFORT: &str = "high";
 
 /// The agent's handle in mentions when none is configured, reserved for it in any case.
 pub const USERNAME: &str = "claude";
@@ -814,8 +816,18 @@ pub(crate) async fn make(
         // (Its folder first: the agent is never seen without it, as if it were the first agent.)
         crate::db::set_setting(&state.db, &folder_key(id), Some(&folder)).await?;
         crate::accounts::mirror_parties(&state.accounts, &state.db, state.workspace.id, Some(id)).await?;
-        // Its own choices from the start, never the workspace's settings from before (those are the first agent's).
-        let choice = crate::harness::setting::Choice { harness: harness.map(|k| k.id().to_owned()), ..Default::default() };
+        // Its own choices from the start, never the workspace's settings from before (those are the first agent's), each
+        // filled in, so it can be talked to at once: through Claude, the model and effort the server's configuration
+        // names, else the first model and the default effort; the default permission mode.
+        let claude = matches!(backend, Backend::ClaudeCode { .. }) && harness.is_none_or(|k| k == Kind::ClaudeCode);
+        let (model, effort) = backend.chosen();
+        let choice = crate::harness::setting::Choice {
+            harness: harness.map(|k| k.id().to_owned()),
+            model: claude.then(|| model.unwrap_or(MODELS[0].0).to_owned()),
+            effort: claude.then(|| effort.unwrap_or(DEFAULT_EFFORT).to_owned()),
+            permissions: Some(DEFAULT_PERMISSIONS.to_owned()),
+            ..Default::default()
+        };
         crate::harness::setting::keep(&state.db, id, choice).await?;
         crate::auth::user_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?
     };
@@ -1962,9 +1974,13 @@ mod tests {
         let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
         assert_ne!(mine.copy_of(&general, "general", None), hers.copy_of(&general, "general", None));
         assert_eq!(mine.build_lock(), hers.build_lock(), "one build slot for all");
-        // Its own choices from the start, not the first agent's from before.
+        // Its own choices from the start, not the first agent's from before, each filled in so it works at once.
         crate::db::set_setting(&state.db, "agent_model", Some("claude-fable-5-2")).await.unwrap();
-        assert_eq!(crate::harness::setting::of(&state.db, Some(aria.id)).await.model, None);
+        let hers = crate::harness::setting::of(&state.db, Some(aria.id)).await;
+        assert_eq!(
+            (hers.model.as_deref(), hers.effort.as_deref(), hers.permissions.as_deref()),
+            (Some(MODELS[0].0), Some(DEFAULT_EFFORT), Some(DEFAULT_PERMISSIONS))
+        );
         assert_eq!(crate::harness::setting::of(&state.db, Some(claude.id)).await.model.as_deref(), Some("claude-fable-5-2"));
         // A direct conversation with everyone.
         for person in [ada, bo, &users[2]] {

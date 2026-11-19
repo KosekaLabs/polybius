@@ -447,9 +447,11 @@ fn code_block(info: Option<&str>, code: &str) -> String {
         actions.push_str(&code_action("run", crate::i18n::tr("Run in a terminal"), "play", " code-run"));
     }
     let data = tag.map(|t| format!(" data-lang=\"{}\"", escape(&t))).unwrap_or_default();
+    // A block of one line has its buttons the height of its line, so they sit centred on it (see `.one-line`).
+    let one_line = if code.trim_end_matches('\n').contains('\n') { "" } else { " one-line" };
     // Its spans are the highlighter's own, and every character of the code in them is escaped.
     format!(
-        "<div class=\"code-block\"{data}><pre><code{class}>{}</code></pre><div class=\"code-actions\">{actions}</div></div>\n",
+        "<div class=\"code-block{one_line}\"{data}><pre><code{class}>{}</code></pre><div class=\"code-actions\">{actions}</div></div>\n",
         highlight::to_html(code, lang)
     )
 }
@@ -712,7 +714,7 @@ mod tests {
     fn code_blocks_are_highlighted_and_escaped() {
         let html = render("```rust\nlet s = \"</code><script>alert(1)</script>\";\n```", &[], None);
         assert!(html.starts_with(
-            r#"<div class="code-block" data-lang="rust"><pre><code class="language-rust"><span class="hl-keyword">let</span>"#
+            r#"<div class="code-block one-line" data-lang="rust"><pre><code class="language-rust"><span class="hl-keyword">let</span>"#
         ));
         assert!(html.contains("&lt;/code&gt;&lt;script&gt;") && !html.contains("<script>"));
         assert!(html.ends_with(&format!("</code></pre>{COPY}</div></div>\n")));
@@ -720,14 +722,16 @@ mod tests {
         assert_eq!(
             render("```Nothing\" x\n<b>\n```", &[], None),
             format!(
-                "<div class=\"code-block\" data-lang=\"nothing&quot;\"><pre><code class=\"language-Nothing&quot;\">&lt;b&gt;\n\
+                "<div class=\"code-block one-line\" data-lang=\"nothing&quot;\"><pre><code class=\"language-Nothing&quot;\">&lt;b&gt;\n\
                  </code></pre>{COPY}</div></div>\n"
             )
         );
         assert_eq!(
             render("    let x;\n", &[], None),
-            format!("<div class=\"code-block\"><pre><code>let x;\n</code></pre>{COPY}</div></div>\n")
+            format!("<div class=\"code-block one-line\"><pre><code>let x;\n</code></pre>{COPY}</div></div>\n")
         );
+        // A block of several lines keeps its buttons in its corner.
+        assert!(render("```\nls\ncd ..\n```", &[], None).starts_with("<div class=\"code-block\"><pre>"));
     }
 
     #[test]
