@@ -10,8 +10,10 @@
 //! (`Event::TerminalsChanged`), so every device of theirs shows the same ones.
 //! At most 8 are open at once. Each keeps the last 256 KiB of what it printed, replayed to whoever opens it, then
 //! streams live to every viewer (`GET /api/terminal/sessions/{id}/ws`: binary frames carry the terminal's bytes both
-//! ways; text frames are JSON for the rest, `{"resize":{"cols":…,"rows":…}}` from a viewer, the last one winning, and
-//! `{"ended":true}` from the server). Closing one (`DELETE`) hangs up its shell, then kills it after a moment, and it
+//! ways; text frames are JSON for the rest, `{"resize":{"cols":…,"rows":…}}` from a viewer, the device in use winning: the
+//! last to say its size, and a viewer again as it types; and `{"ended":true}` from the server). Its shell's line editor
+//! does not highlight a paste (`INPUTRC`, kept beside the terminals, reads the system's settings and the user's own,
+//! then turns readline's "active region" off). Closing one (`DELETE`) hangs up its shell, then kills it after a moment, and it
 //! is gone.
 //!
 //! A shell that ends otherwise (it exits, or the server stops: a restart, an update) ends its terminal, which is kept
@@ -93,6 +95,10 @@ const MAX_TERMINALS: usize = 8;
 const MAX_ENDED: usize = 16;
 /// How often the open terminals that printed since are written to disk (so a server stopped outright loses little).
 const SAVE_EVERY: Duration = Duration::from_secs(60);
+/// A new terminal's size, until a viewer says its own.
+const COLS: u16 = 80;
+const ROWS: u16 = 24;
+
 /// How much of what a terminal printed it keeps, to replay to a viewer.
 const SCROLLBACK: usize = 256 * 1024;
 /// The longest command a Run takes.
@@ -191,8 +197,30 @@ fn account() -> Option<(String, PathBuf, PathBuf)> {
     Some((text(entry.pw_name)?, PathBuf::from(text(entry.pw_dir)?), PathBuf::from(text(entry.pw_shell).unwrap_or_default())))
 }
 
-/// A shell's environment: only what a terminal needs, never the server's own (which holds its secrets).
-fn environment(shell: &Shell) -> Vec<(OsString, OsString)> {
+/// The line editor's settings for the terminals' shells (`INPUTRC`): the system's and the user's own, then a paste not
+/// highlighted (readline shows pasted text in inverse video, its "active region", and it stays so on the screen once
+/// the command ran).
+const INPUTRC: &str = "# Polybius's terminals: the system's settings and your own, then a paste is not highlighted.
+$include /etc/inputrc
+$include ~/.inputrc
+set enable-active-region off
+";
+
+/// Writes the terminals' line editor settings (`INPUTRC`) into `folder`, if they are not there yet. Answers where.
+fn inputrc(folder: &FsPath) -> Option<PathBuf> {
+    let path = folder.join("inputrc");
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(INPUTRC) {
+        if let Err(e) = private_folder(folder).and_then(|()| write_private(&path, INPUTRC.as_bytes())) {
+            tracing::warn!("Could not write the terminals' line editor settings ({}): {e}", path.display());
+            return None;
+        }
+    }
+    Some(path)
+}
+
+/// A shell's environment: only what a terminal needs, never the server's own (which holds its secrets); its line
+/// editor's settings from `inputrc`, if given.
+fn environment(shell: &Shell, inputrc: Option<&FsPath>) -> Vec<(OsString, OsString)> {
     let mut env: Vec<(OsString, OsString)> = vec![
         ("HOME".into(), shell.home.clone().into()),
         ("USER".into(), shell.user.clone().into()),
@@ -202,6 +230,9 @@ fn environment(shell: &Shell) -> Vec<(OsString, OsString)> {
         ("TERM".into(), "xterm-256color".into()),
         ("COLORTERM".into(), "truecolor".into()),
     ];
+    if let Some(inputrc) = inputrc {
+        env.push(("INPUTRC".into(), inputrc.into()));
+    }
     // The language, and where the user's services are (`systemctl --user`).
     for (key, value) in std::env::vars_os() {
         let name = key.to_string_lossy();
@@ -219,9 +250,10 @@ fn set_size(fd: RawFd, cols: u16, rows: u16) {
     unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, std::ptr::from_ref(&size)) };
 }
 
-/// Starts `shell` in a new pseudo-terminal: its own session, the terminal its controlling one. Answers the terminal's
-/// side (non-blocking) and the shell. Both sides are closed on exec, so nothing else the server starts inherits them.
-fn spawn(shell: &Shell, cols: u16, rows: u16) -> io::Result<(OwnedFd, tokio::process::Child)> {
+/// Starts `shell` in a new pseudo-terminal (`inputrc`: its line editor's settings, see `environment`): its own session,
+/// the terminal its controlling one. Answers the terminal's side (non-blocking) and the shell. Both sides are closed on
+/// exec, so nothing else the server starts inherits them.
+fn spawn(shell: &Shell, inputrc: Option<&FsPath>, cols: u16, rows: u16) -> io::Result<(OwnedFd, tokio::process::Child)> {
     // SAFETY: open answers a new descriptor (or -1), owned from here on.
     let master = unsafe { libc::open(c"/dev/ptmx".as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
     if master < 0 {
@@ -256,7 +288,7 @@ fn spawn(shell: &Shell, cols: u16, rows: u16) -> io::Result<(OwnedFd, tokio::pro
         .args(&shell.args)
         .current_dir(&shell.home)
         .env_clear()
-        .envs(environment(shell))
+        .envs(environment(shell, inputrc))
         .stdin(Stdio::from(slave.try_clone()?))
         .stdout(Stdio::from(slave.try_clone()?))
         .stderr(Stdio::from(slave));
@@ -578,6 +610,8 @@ struct Terminal {
     closing: AtomicBool,
     /// How far it was written to disk: how many bytes it had printed, and when it was last used, then.
     saved: Mutex<Option<(u64, i64)>>,
+    /// Its size now (columns, rows), as the shell knows it: the device in use's (see `view`).
+    size: Mutex<(u16, u16)>,
 }
 
 impl Terminal {
@@ -667,8 +701,17 @@ impl Terminal {
         });
     }
 
-    fn resize(&self, cols: u16, rows: u16) {
-        set_size(self.master.as_raw_fd(), cols.clamp(2, 1000), rows.clamp(1, 1000));
+    /// Gives the terminal a size, if it is not its size already (a change tells the shell, which draws its line
+    /// anew). Answers whether it changed.
+    fn resize(&self, cols: u16, rows: u16) -> bool {
+        let size = (cols.clamp(2, 1000), rows.clamp(1, 1000));
+        let mut now = lock(&self.size);
+        if *now == size {
+            return false;
+        }
+        set_size(self.master.as_raw_fd(), size.0, size.1);
+        *now = size;
+        true
     }
 
     /// Types what a viewer typed (dropped if the terminal takes nothing in for a long while).
@@ -998,7 +1041,8 @@ impl Terminals {
             ));
         }
         let number = free_number(&open, &lock(&self.ended));
-        let (master, child) = spawn(&self.shell, 80, 24).map_err(|e| {
+        let inputrc = self.folder.get().and_then(|folder| inputrc(folder));
+        let (master, child) = spawn(&self.shell, inputrc.as_deref(), COLS, ROWS).map_err(|e| {
             tracing::error!("Could not start a terminal's shell ({}): {e}", self.shell.program.display());
             ApiError::Internal
         })?;
@@ -1022,6 +1066,7 @@ impl Terminals {
             used: AtomicI64::new(now()),
             closing: AtomicBool::new(false),
             saved: Mutex::new(None),
+            size: Mutex::new((COLS, ROWS)),
         });
         open.insert(terminal.id, Arc::clone(&terminal));
         drop(open);
@@ -1778,7 +1823,10 @@ async fn show_ended(mut socket: WebSocket, replay: Vec<u8>) {
     let _ = socket.close().await;
 }
 
-/// Shows a terminal to one viewer: what it kept, then what it prints, and takes what the viewer types.
+/// Shows a terminal to one viewer: what it kept, then what it prints, and takes what the viewer types. The terminal
+/// takes the size of the device in use: of the viewer that last said its size, and again of a viewer as it types (the
+/// same terminal open on a phone and a computer, the shell would otherwise wrap the lines typed on one at the other's
+/// width, and its line editor draw them over each other).
 async fn view(socket: WebSocket, terminal: Arc<Terminal>, state: AppState, session: String) {
     let (replay, ended, mut output) = terminal.watch();
     if ended {
@@ -1790,6 +1838,7 @@ async fn view(socket: WebSocket, terminal: Arc<Terminal>, state: AppState, sessi
     }
     let mut check = tokio::time::interval(CHECK_EVERY);
     check.tick().await; // the first tick is immediate; the session was just checked
+    let mut mine: Option<(u16, u16)> = None;
     loop {
         tokio::select! {
             _ = check.tick() => {
@@ -1811,9 +1860,15 @@ async fn view(socket: WebSocket, terminal: Arc<Terminal>, state: AppState, sessi
                 Err(broadcast::error::RecvError::Lagged(_)) => break,
             },
             message = incoming.next() => match message {
-                Some(Ok(WsMessage::Binary(bytes))) => terminal.type_in(bytes.to_vec()),
+                Some(Ok(WsMessage::Binary(bytes))) => {
+                    if let Some((cols, rows)) = mine {
+                        terminal.resize(cols, rows);
+                    }
+                    terminal.type_in(bytes.to_vec());
+                }
                 Some(Ok(WsMessage::Text(text))) => {
                     if let Ok(Control { resize: Some(size) }) = serde_json::from_str::<Control>(text.as_str()) {
+                        mine = Some((size.cols, size.rows));
                         terminal.resize(size.cols, size.rows);
                     }
                 }
@@ -1847,6 +1902,36 @@ mod tests {
 
     fn printed(terminal: &Terminal) -> String {
         String::from_utf8_lossy(&lock(&terminal.screen).scrollback.contents()).into_owned()
+    }
+
+    #[test]
+    fn the_shells_line_editor_reads_its_settings_and_highlights_no_paste() {
+        let folder = std::env::temp_dir().join(format!("polybius-inputrc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let path = inputrc(&folder).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("$include /etc/inputrc\n$include ~/.inputrc\nset enable-active-region off\n"));
+        // (Written again only if it changed.)
+        assert_eq!(inputrc(&folder), Some(path.clone()));
+        let env = environment(&sh(&folder), Some(&path));
+        assert!(env.iter().any(|(k, v)| k == "INPUTRC" && *v == *path.as_os_str()));
+        assert!(!environment(&sh(&folder), None).iter().any(|(k, _)| k == "INPUTRC"));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[tokio::test]
+    async fn a_terminal_takes_a_size_only_when_it_changes() {
+        let home = std::env::temp_dir();
+        let terminals = Arc::new(Terminals::new(true, sh(&home)));
+        let terminal = terminals.open("ada").unwrap();
+        assert_eq!(*lock(&terminal.size), (COLS, ROWS));
+        assert!(!terminal.resize(COLS, ROWS));
+        assert!(terminal.resize(120, 40));
+        assert!(!terminal.resize(120, 40));
+        // (What the kernel tells the shell.)
+        terminal.run("stty size").await.unwrap();
+        until("the size", || printed(&terminal).contains("40 120")).await;
+        terminal.hang_up();
     }
 
     #[tokio::test]
@@ -2332,7 +2417,9 @@ mod tests {
 
         terminals.close_for_tests(open).await;
         terminals.close_for_tests(gone).await;
-        assert!(std::fs::read_dir(&kept).unwrap().next().is_none(), "every file of a deleted terminal goes");
+        // (The shells' line editor settings stay, the terminals' own.)
+        let left: Vec<_> = std::fs::read_dir(&kept).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert!(left.iter().all(|name| name == "inputrc"), "every file of a deleted terminal goes: {left:?}");
         let _ = std::fs::remove_dir_all(&kept);
         let _ = std::fs::remove_dir_all(&after);
     }
