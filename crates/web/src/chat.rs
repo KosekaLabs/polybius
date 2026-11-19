@@ -965,7 +965,8 @@ fn held_scroll_top(at_end: bool, last: f64, now: f64, end: f64, before: f64, aft
 /// a list whose room changed glides to its new place with the keyboard and the message box rising onto it, rather than
 /// jumping there: its rows start where they stood (`moved`: how far the list scrolled down, the rows up) and move on the
 /// compositor alone, with the keyboard's time and curve (`--keyboard-slide`, `--keyboard-curve`), added to a glide
-/// still under way (the keyboard turned back halfway).
+/// still under way (the keyboard turned back halfway). Only the rows in sight during the glide are moved (those within
+/// the list's frame, widened by how far it moves): a long conversation's other rows cost nothing as the keyboard comes.
 fn glide(list: &web_sys::HtmlElement, moved: f64) {
     let Some(window) = web_sys::window() else { return };
     let Some(root) = window.document().and_then(|d| d.document_element()) else { return };
@@ -986,14 +987,23 @@ fn glide(list: &web_sys::HtmlElement, moved: f64) {
     else {
         return;
     };
-    let mut row = list.first_element_child();
+    // From the bottom up (where one types), the rows in sight, until one ends above the frame.
+    let frame = list.get_bounding_client_rect();
+    let margin = moved.abs() + 64.0;
+    let (top, bottom) = (frame.top() - margin, frame.bottom() + margin);
+    let mut row = list.last_element_child();
     while let Some(element) = row {
-        if let Ok(animate) = js_sys::Reflect::get(&element, &JsValue::from_str("animate"))
+        let rect = element.get_bounding_client_rect();
+        if rect.bottom() < top {
+            break;
+        }
+        if rect.top() <= bottom
+            && let Ok(animate) = js_sys::Reflect::get(&element, &JsValue::from_str("animate"))
             && let Some(animate) = animate.dyn_ref::<js_sys::Function>()
         {
             let _ = animate.call2(&element, &frames, &options);
         }
-        row = element.next_element_sibling();
+        row = element.previous_element_sibling();
     }
 }
 

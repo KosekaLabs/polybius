@@ -357,7 +357,17 @@ function home(hooks) {
 // Made ahead, as soon as this device asks for the keyboard: its stylesheet and its pane, so the first tap in the box
 // brings it up at once.
 function prepare() {
-	if (wanted()) whenStyled(() => panel || build())
+	if (!wanted()) return
+	whenStyled(() => {
+		if (!panel) build()
+		// (Its keys drawn ahead, for the layout it will most likely show: the first tap only slides it in.)
+		const layout = layoutFor(prefs().layout, window.polybiusLanguage || document.documentElement.lang)
+		if (!parts.keys.firstChild || layout !== state.layout) {
+			state.layout = layout
+			state.layer = "letters"
+			drawKeys()
+		}
+	})
 }
 
 // Draws the keys of the section shown.
@@ -1070,9 +1080,17 @@ function slideTo(up) {
 	if (up) {
 		slide.room = measure()
 		root.style.setProperty("--own-keyboard", `${slide.room}px`)
-		root.classList.add("own-keyboard", "own-keyboard-up")
-		panel.setAttribute("data-shown", "")
+		root.classList.add("own-keyboard")
 		setInset(slide.room)
+		// What changes the page's layout (the lists' room) in this frame, the slides from the next: they then start from
+		// a page already laid out, each frame moving things on the compositor alone.
+		const start = () => {
+			if (!slide.up) return
+			root.classList.add("own-keyboard-up")
+			panel.setAttribute("data-shown", "")
+		}
+		if (slideMs()) requestAnimationFrame(start)
+		else start()
 	} else {
 		root.classList.remove("own-keyboard-up")
 		panel.removeAttribute("data-shown")

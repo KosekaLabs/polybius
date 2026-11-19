@@ -62,6 +62,13 @@
 	transform: none;
 }
 
+/* Hidden, it stays laid out, out of sight below the window, its keys drawn ahead (keyboard.js `prepare`): showing it
+   asks for no layout of its own, only its slide, so it comes up smoothly from the first frame. */
+.pkb[hidden] {
+	display: block;
+	visibility: hidden;
+}
+
 .pkb[data-dragging] {
 	transition: none;
 }
