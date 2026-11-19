@@ -409,11 +409,6 @@
 		transition: none;
 	}
 
-	/* Retracted, the sidebar has no edge to drag; on a phone it is a drawer (below). */
-	.app-root.sidebar-retracted .sidebar-edge {
-		display: none;
-	}
-
 	/* The main area, between the sidebar and the thread. How far it stands from the window's edges (--reach-left and
 	   --reach-right) is kept apart, so the blurs of the views in it can reach past it to the window's edges (.menu-blur). */
 	/* The main area starts one gap from the sidebar (and from an open thread beside it), so its header, messages and
@@ -474,29 +469,19 @@
 		}
 	}
 
-	/* On a computer, the sidebar retracted: it slides away as on a phone, and the main area takes its room. */
 	@media (min-width: 768px) {
-		.sidebar-pane.retracted {
-			transform: translateX(calc(-100% - var(--space-2) - env(safe-area-inset-left, 0px)));
-			box-shadow: none;
-			pointer-events: none;
-		}
-
-		.sidebar-pane.retracted::before,
-		.sidebar-pane.retracted > * {
-			opacity: 0;
-		}
-
-		.app-root.sidebar-retracted .main-area {
-			--reach-left: 0px;
-			--edge-left: var(--space);
-		}
-
 		/* Panes side by side (Files, a note, the code): the main area already starts one gap from the sidebar, so
-		 * their row adds none on that side, and every gap between large panes is the sidebar's own from the window.
-		 * (With the sidebar retracted, the row keeps its gap from the window's edge.) */
-		.app-root:not(.sidebar-retracted) .main-area .panes-row {
+		 * their row adds none on that side, and every gap between large panes is the sidebar's own from the window. */
+		.main-area .panes-row {
 			padding-left: 0;
+		}
+
+		/* The sidebar always stays on a computer: the server's button ends its header's line, centred on the axis of
+		 * the controls below it, where the button that puts it away stands on a phone. */
+		.pane-head > .server-button,
+		.pane-head > .server-link-only {
+			margin-left: auto;
+			margin-right: calc(var(--side-axis) - 1.125rem);
 		}
 	}
 
@@ -512,11 +497,6 @@
 		}
 
 		.sidebar-edge {
-			display: none;
-		}
-
-		/* No button brings the sidebar in on a phone: a swipe does, from every view (app.rs, `menu_button`). */
-		.menu-button {
 			display: none;
 		}
 

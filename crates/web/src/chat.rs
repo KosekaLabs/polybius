@@ -289,13 +289,13 @@ pub fn Sidebar() -> View {
             // one's workspaces when there are others (see `workspaces`).
             (crate::workspaces::switcher(store))
             // The server (its view, for whoever may watch it or has terminals on it), with whether the page's connection
-            // to it is up; just before the button that puts the sidebar away.
+            // to it is up: at the end of the line on a computer, where the sidebar always stays; just before the button
+            // that puts it away on a phone.
             (crate::server::header_button(store))
-            // Puts the sidebar away, on a phone as on a computer (where it stays retracted until brought back, from the
-            // main pane's header), on the line of the controls below it.
+            // Puts the sidebar away, on a phone (a swipe brings it back), on the line of the controls below it.
             button(
                 r#type="button",
-                class="btn btn-icon side-end",
+                class="btn btn-icon side-end md:hidden",
                 aria-label=tr("Hide the menu"),
                 title=tr("Hide the menu"),
                 on:click=move |_| store.hide_sidebar(),
@@ -1172,7 +1172,6 @@ fn conversation_header(store: Store) -> View {
             // (Its picture and name stand where the messages' do, below: the same inset from the column's edge, the same
             // gap; its last button as far in from the other edge.)
             div(class="mx-auto flex h-[var(--entry-height)] w-full max-w-[60rem] items-center gap-1 px-[var(--msg-inset)]") {
-                (crate::app::menu_button(store))
                 (match shown.get_clone() {
                     Some((id, kind, title, topic, channel_icon, (has_folder, has_code), members, other, leads)) => {
                         let lead = match other {
