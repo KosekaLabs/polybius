@@ -1148,7 +1148,9 @@ fn conversation_header(store: Store) -> View {
     });
     view! {
         header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height") {
-            div(class="mx-auto flex h-[var(--entry-height)] w-full max-w-[60rem] items-center gap-1 pl-1/3") {
+            // (Its picture and name stand where the messages' do, below: the same inset from the column's edge, the same
+            // gap; its last button as far in from the other edge.)
+            div(class="mx-auto flex h-[var(--entry-height)] w-full max-w-[60rem] items-center gap-1 px-[var(--msg-inset)]") {
                 (crate::app::menu_button(store))
                 (match shown.get_clone() {
                     Some((id, kind, title, topic, channel_icon, (has_folder, has_code), members, other, leads)) => {

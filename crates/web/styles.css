@@ -526,6 +526,11 @@
 			display: none;
 		}
 
+		/* No button brings the sidebar in on a phone: a swipe does, from every view (app.rs, `menu_button`). */
+		.menu-button {
+			display: none;
+		}
+
 		/* The panes standing a space from the screen's bottom round their bottom corners with the screen's
 		   (themes.css, --radius-foot): the sidebar, the thread, Files' panes. (A terminal's, with the Server view; a
 		   dialog's, with its frame.) */
