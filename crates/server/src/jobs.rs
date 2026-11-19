@@ -170,6 +170,8 @@ pub struct Job {
     place: Place,
     /// The agent at work.
     agent: Id,
+    /// The subagents its work runs, as last kept (see `under_way`).
+    subagents: Mutex<Vec<crate::under_way::Subagent>>,
     state: AppState,
     stop: watch::Receiver<Option<String>>,
 }
@@ -202,7 +204,24 @@ impl Job {
         };
         state.live.send(Some(audience.clone()), Event::AgentJob(job.clone()));
         running().push(Running { id, job, audience, tools: OwnTools::default(), stop });
-        Self { id, place, agent, state: state.clone(), stop: stopped }
+        Self { id, place, agent, subagents: Mutex::default(), state: state.clone(), stop: stopped }
+    }
+
+    /// Keeps the subagents its work runs as they change (see `under_way`): what is cut off is said once the server is
+    /// back, whatever stopped it.
+    pub async fn note_subagents(&self) {
+        let now = crate::under_way::running_in(self.place);
+        let changed = {
+            let mut kept = self.subagents.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let changed = *kept != now;
+            if changed {
+                kept.clone_from(&now);
+            }
+            changed
+        };
+        if changed {
+            crate::under_way::subagents(&self.state.db, self.agent, self.place, &now).await;
+        }
     }
 
     /// Counts what one of its requests to the model took (see `usage`).
@@ -582,6 +601,9 @@ pub async fn follow(
         loop {
             for event in said.drain(..) {
                 crate::subagents::took(job.place(), &event);
+                if matches!(event, HarnessEvent::Subagent(_) | HarnessEvent::Tool { .. } | HarnessEvent::ToolDone { .. }) {
+                    job.note_subagents().await;
+                }
                 match event {
                     HarnessEvent::Began => began = true,
                     // Each step, its own or a subagent's; its own tool uses are kept until their results come.

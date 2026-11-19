@@ -242,40 +242,6 @@ pub fn serving(said: String) {
     STARTED.send_replace(Some(said));
 }
 
-/// The setting that keeps where a restart cut the agent's work short, as `[channel, thread or 0, asker]` triples.
-fn cut_key(agent: Id) -> String {
-    format!("agent_cut_by_restart_{agent}")
-}
-
-/// Notes that a restart cut the agent `agent`'s work in `place` short (for `asker`), for it to carry on there once the
-/// server is back (see `after_restart`).
-pub async fn cut_by_restart(state: &AppState, agent: Id, (channel, thread): crate::jobs::Place, asker: Id) {
-    let mut cut: Vec<(Id, Id, Id)> = crate::db::setting(&state.db, &cut_key(agent))
-        .await
-        .ok()
-        .flatten()
-        .and_then(|json| serde_json::from_str(&json).ok())
-        .unwrap_or_default();
-    let entry = (channel, thread.unwrap_or(0), asker);
-    if !cut.iter().any(|(c, t, _)| (*c, *t) == (entry.0, entry.1)) {
-        cut.push(entry);
-    }
-    let json = serde_json::to_string(&cut).unwrap_or_default();
-    if let Err(e) = crate::db::set_setting(&state.db, &cut_key(agent), Some(&json)).await {
-        tracing::warn!("Could not note where the restart cut the agent's work short: {e}");
-    }
-}
-
-/// Where a restart cut the agent's work short, taken (the note goes): each place, and for whom the work was.
-async fn take_cut(state: &AppState, agent: Id) -> Vec<(crate::jobs::Place, Id)> {
-    let kept = crate::db::setting(&state.db, &cut_key(agent)).await.ok().flatten();
-    if kept.is_some() {
-        let _ = crate::db::set_setting(&state.db, &cut_key(agent), None).await;
-    }
-    let cut: Vec<(Id, Id, Id)> = kept.and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
-    cut.into_iter().map(|(channel, thread, asker)| ((channel, (thread != 0).then_some(thread)), asker)).collect()
-}
-
 /// The agent's first wake-up after the server started, once it serves (`serving`), whatever its wake-ups: it carries on
 /// in each place where the restart cut its work short (unless a request kept there runs again by itself), and is woken
 /// in its wake-ups' thread when nothing of its was cut short. Answers whether it was woken there (the rhythm of its
@@ -293,19 +259,15 @@ async fn after_restart(state: &AppState, agent: &User, plan: &Plan) -> bool {
     let at = at.get(11..16).unwrap_or(&at).to_owned();
     let pending = crate::pending::all(&state.db).await;
     let mut carried = false;
-    for (place, asker) in take_cut(state, agent.id).await {
+    for cut in crate::under_way::take(&state.db, agent.id).await {
         carried = true;
         // (A request kept there runs again by itself, and carries the work on.)
-        if pending.iter().any(|p| p.place == place && (p.agent == agent.id || p.agent == 0)) {
+        if pending.iter().any(|p| p.place == cut.place && (p.agent == agent.id || p.agent == 0)) {
             continue;
         }
-        let words = format!(
-            "Polybius restarted at {at} UTC ({said}), and the restart cut your work here short: what you had \
-             committed came in, what you left uncommitted is on a branch of its own (`unmerged`). Carry on with what was \
-             under way here, where your memory and this conversation say it stood."
-        );
+        let words = carry_on_words(&at, &said, &cut);
         let (state, agent) = (state.clone(), agent.clone());
-        tokio::spawn(async move { carry_on(&state, &agent, asker, place, &words).await });
+        tokio::spawn(async move { carry_on(&state, &agent, cut.asker, cut.place, &words).await });
     }
     if carried {
         return false;
@@ -324,6 +286,31 @@ async fn after_restart(state: &AppState, agent: &User, plan: &Plan) -> bool {
         tracing::warn!("{} could not be woken after the restart: {problem}", agent.username);
     }
     true
+}
+
+/// What the agent is told where a restart cut its work short (`at`: when Polybius was back; `said`: what the restart
+/// was): what came of it, and the subagents it ran, which stopped with it.
+fn carry_on_words(at: &str, said: &str, cut: &crate::under_way::UnderWay) -> String {
+    let since = crate::db::utc(cut.since);
+    let since = since.get(11..16).unwrap_or(&since);
+    let mut words = format!(
+        "Polybius restarted at {at} UTC ({said}), and the restart cut short your work here, under way since {since} UTC: \
+         what you had committed came in, what you left uncommitted is on a branch of its own (`unmerged`)."
+    );
+    if !cut.subagents.is_empty() {
+        let listed: Vec<String> = cut
+            .subagents
+            .iter()
+            .map(|s| format!("\"{}\"{}", s.description, if s.background { " (in the background)" } else { "" }))
+            .collect();
+        words.push_str(&format!(
+            " These subagents of yours were running here and stopped with it: {}. Their transcripts are in your session; \
+             start again what is still needed.",
+            listed.join(", ")
+        ));
+    }
+    words.push_str(" Carry on with what was under way here, where your memory and this conversation say it stood.");
+    words
 }
 
 /// Carries on the agent's work in `place` (for `asker`) that a restart cut short, told `words`.
@@ -702,7 +689,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_new_agent_wakes_up_every_hour_and_where_a_restart_cut_it_short_is_kept() {
+    async fn a_new_agent_wakes_up_every_hour_and_is_told_what_a_restart_cut_short() {
         let (state, data, users) = crate::deploy::tests::people("wakeups-new").await;
         let (ada, claude) = (&users[0], &users[3]);
         // Added by a head: on from the start, every hour, with that head's rights; a plan kept already stays.
@@ -712,12 +699,16 @@ mod tests {
         store(&state, claude.id, &Plan { on: false, minutes: 90, by: None }).await.unwrap();
         on_for_new_agent(&state, claude.id, ada.id).await;
         assert_eq!(stored(&state, claude.id).await.unwrap(), Some(Plan { on: false, minutes: 90, by: None }));
-        // Where a restart cut its work short, once each, taken once.
-        cut_by_restart(&state, claude.id, (5, None), ada.id).await;
-        cut_by_restart(&state, claude.id, (6, Some(60)), users[1].id).await;
-        cut_by_restart(&state, claude.id, (5, None), ada.id).await;
-        assert_eq!(take_cut(&state, claude.id).await, [((5, None), ada.id), ((6, Some(60)), users[1].id)]);
-        assert!(take_cut(&state, claude.id).await.is_empty());
+        // What it is told where a restart cut its work short.
+        let cut = crate::under_way::UnderWay {
+            place: (5, None),
+            asker: ada.id,
+            since: 1_700_000_000_000,
+            subagents: vec![crate::under_way::Subagent { description: "Run the tests".into(), background: true }],
+        };
+        let words = carry_on_words("10:11", "updated to dev · abc1234 by Ada", &cut);
+        assert!(words.starts_with("Polybius restarted at 10:11 UTC (updated to dev · abc1234 by Ada)"), "{words}");
+        assert!(words.contains("under way since 22:13 UTC") && words.contains("\"Run the tests\" (in the background)"));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
