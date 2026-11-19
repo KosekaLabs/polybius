@@ -1219,6 +1219,8 @@
 	"Sign in to Claude": "Se connecter à Claude",
 	"Sign in to Polybius": "Se connecter à Polybius",
 	"Sign my commits": "Signer mes commits",
+	"Sign out everywhere": "Se déconnecter partout",
+	"Sign out of every device, this one too? Each will ask you to sign in again, and get no notification until it has.": "Se déconnecter de tous les appareils, celui-ci compris ? Chacun vous demandera de vous reconnecter, et ne recevra plus de notification d’ici là.",
 	"Sign out": "Se déconnecter",
 	"Signed in as {handle}": "Session ouverte en tant que {handle}",
 	"Signed in to Claude on its own.": "Connecté à Claude par ses propres moyens.",

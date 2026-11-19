@@ -1351,7 +1351,7 @@ fn address_card(store: Store) -> View {
                 // Polybius is elsewhere now: the page follows (the sign-in goes with it: cookies ignore ports).
                 Ok(address) => {
                     if let Some(window) = web_sys::window() {
-                        let _ = window.location().set_href(&address.url);
+                        let _ = window.location().replace(&address.url);
                     }
                 }
                 Err(e) => {
@@ -1408,6 +1408,30 @@ pub fn Settings() -> View {
             // A fresh page drops everything the signed-in person had loaded, the live connection included.
             if let Some(window) = web_sys::window() {
                 let _ = window.location().reload();
+            }
+        });
+    };
+    // Every device of theirs, this one too: each asks them to sign in again, and gets no notification until it has.
+    let sign_out_everywhere = move |_| {
+        let confirmed = web_sys::window()
+            .and_then(|w| {
+                w.confirm_with_message(tr(
+                    "Sign out of every device, this one too? Each will ask you to sign in again, and get no notification until it has.",
+                ))
+                .ok()
+            })
+            .unwrap_or(false);
+        if !confirmed {
+            return;
+        }
+        spawn_local(async move {
+            match api::delete::<()>("/api/sessions").await {
+                Ok(()) => {
+                    if let Some(window) = web_sys::window() {
+                        let _ = window.location().reload();
+                    }
+                }
+                Err(e) => store.fail(e),
             }
         });
     };
@@ -1469,8 +1493,9 @@ pub fn Settings() -> View {
     let handle = move || store.me.with(|m| m.as_ref().map(|u| format!("@{}", u.username)).unwrap_or_default());
     let (signed_before, signed_after) = around(tr("Signed in as {handle}"), "handle");
 
+    // (Nothing in it is selected by a long press or a drag but what is typed in its fields: `.settings-page`.)
     view! {
-        section(class="relative h-full") {
+        section(class="settings-page relative h-full") {
             div(class="menu-blur upper", data-blur="to top", aria-hidden="true")
             header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height") {
                 div(class="mx-auto flex h-[var(--entry-height)] w-full max-w-2xl items-center gap-1") {
@@ -1503,7 +1528,12 @@ pub fn Settings() -> View {
                                 (signed_before) span(class="whitespace-nowrap text-text") { (handle()) } (signed_after)
                             }
                         }
-                        button(r#type="button", class="btn btn-danger", on:click=sign_out) { (icon("logout-2", "h-[18px] w-[18px]")) (tr("Sign out")) }
+                        div(class="flex flex-wrap items-center justify-end gap-1") {
+                            button(r#type="button", class="btn btn-glass", on:click=sign_out_everywhere) {
+                                (icon("logout-3", "h-[18px] w-[18px]")) (tr("Sign out everywhere"))
+                            }
+                            button(r#type="button", class="btn btn-danger", on:click=sign_out) { (icon("logout-2", "h-[18px] w-[18px]")) (tr("Sign out")) }
+                        }
                     }
                 }
             }

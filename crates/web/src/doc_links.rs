@@ -242,7 +242,7 @@ pub fn listen(store: Store) {
 pub fn open(store: Store, link: DocLink) {
     if link.workspace.is_some() && link.workspace != crate::api::workspace() {
         if let Some(window) = web_sys::window() {
-            let _ = window.location().set_href(&address(&link));
+            let _ = window.location().replace(&address(&link));
         }
         return;
     }

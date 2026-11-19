@@ -130,7 +130,7 @@ pub fn listen_for_taps(store: Store) {
                     url.push_str(&format!("&t={thread}"));
                 }
             }
-            let _ = window.location().set_href(&url);
+            let _ = window.location().replace(&url);
             return;
         }
         if let Some(channel) = id("channel").filter(|c| store.channel(*c).is_some()) {

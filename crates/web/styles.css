@@ -5833,3 +5833,18 @@
 		transform: translate(30%, -65%) scale(1.15);
 	}
 }
+
+/* Settings: nothing is selected by a long press or a drag (titles, descriptions, every word), but what is typed in
+   its fields; nor does a long press call the phone's menu for a word. (Fields say so themselves: an iPhone would
+   otherwise not let them be typed in.) */
+.settings-page {
+	-webkit-user-select: none;
+	user-select: none;
+	-webkit-touch-callout: none;
+}
+
+.settings-page :is(input, textarea, select, [contenteditable="true"]) {
+	-webkit-user-select: text;
+	user-select: text;
+	-webkit-touch-callout: default;
+}

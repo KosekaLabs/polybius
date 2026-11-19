@@ -41,11 +41,12 @@ fn notice_view(store: Store, text: Option<String>, leaving: ReadSignal<bool>) ->
     }
 }
 
-/// On a phone, a finger swiped from left to right across a conversation (or the Server view) brings the sidebar in, and
-/// one swiped from right to left across the sidebar puts it away; the sidebar follows the finger, and once it lifts, goes
-/// the rest of the way (a third of the way, or a quick flick) or back. Not where a swipe means something else: the
-/// message box, a field, a voice message's bar, a code block or a table (which scroll sideways), a chart (whose point
-/// follows the finger), the terminal; nor in Files, nor under a thread.
+/// On a phone, a finger swiped from left to right across any view (a conversation, its thread or its Files, the Server
+/// view, Settings) brings the sidebar in, as its button does, and one swiped from right to left across the sidebar puts
+/// it away; the sidebar follows the finger, and once it lifts, goes the rest of the way (a third of the way, or a quick
+/// flick) or back. Not where a swipe means something else: the message box, a field, a voice message's bar, a code
+/// block or a table (which scroll sideways), a chart (whose point follows the finger), the terminal, a dialog (a
+/// whiteboard and a page are frames of their own, whose touches the page never sees).
 /// How the sidebar settles once a finger lets it go: in how long, and how fast it starts (the curve's first control
 /// point's height, its first being at 0.22 of the time).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -159,13 +160,8 @@ fn swipe_for_sidebar(store: Store) {
                 })
                 .is_some();
             let open = store.sidebar_open.get_untracked();
-            let in_conversation = store.dialog.with_untracked(Option::is_none)
-                && match store.screen.get_untracked() {
-                    Screen::Chat => store.pane.get_untracked() == Pane::Chat && store.thread.with_untracked(Option::is_none),
-                    Screen::Server => true,
-                    Screen::Settings => false,
-                };
-            let usable = crate::store::narrow() && !several && !elsewhere && (open || in_conversation);
+            let in_a_view = store.dialog.with_untracked(Option::is_none);
+            let usable = crate::store::narrow() && !several && !elsewhere && (open || in_a_view);
             // The way it travels: the pane's width and the gap it hides into past the window's edge. (Read only for a
             // touch that may move it: reading it lays the page out, which a key of Polybius's keyboard paid for at
             // every press.)

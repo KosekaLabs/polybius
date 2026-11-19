@@ -115,7 +115,8 @@ pub fn forget_workspace() {
     if let Some(storage) = window.local_storage().ok().flatten() {
         let _ = storage.remove_item(LAST_WORKSPACE);
     }
-    let _ = window.location().set_href("/");
+    // (In place of this page, never after it: a phone's edge swipe has no page to go back to.)
+    let _ = window.location().replace("/");
 }
 
 /// Asks the API with no workspace named (signing in: the person's own first one answers), and this device forgets
@@ -133,7 +134,8 @@ pub fn open_workspace(slug: &str) {
         let _ = storage.set_item(LAST_WORKSPACE, slug);
     }
     if let Some(window) = web_sys::window() {
-        let _ = window.location().set_href(&format!("/?w={}", crate::markdown::encode(slug)));
+        // (In place of this page, never after it: a phone's edge swipe has no page to go back to.)
+        let _ = window.location().replace(&format!("/?w={}", crate::markdown::encode(slug)));
     }
 }
 
