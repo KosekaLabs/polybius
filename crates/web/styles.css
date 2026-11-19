@@ -12,6 +12,13 @@
 @tailwind utilities;
 
 /* A key number's share (server.rs, `.summary-gauge`), registered so that its ring turns smoothly to the next sample. */
+/* How far the sidebar's veil is in, from 0 to 1 (its blur and its tint: .sidebar-veil), registered so that it glides. */
+@property --veil {
+	syntax: "<number>";
+	inherits: false;
+	initial-value: 0;
+}
+
 @property --share {
 	syntax: "<number>";
 	inherits: true;
@@ -559,27 +566,31 @@
 		   opacity moves, which the compositor draws alone: a blur whose radius changed at each frame was drawn anew
 		   each time, and the sidebar let go by a finger stalled before it moved. Unseen and untouchable at rest,
 		   closed. */
+		/* (Its blur and its tint grow together with how far in it is, `--veil` from 0 to 1, never its opacity: iOS draws
+		   no backdrop blur on an element less than opaque, and the blur came in all at once at the end, with a jolt,
+		   over a white veil that had grown without it.) */
 		.sidebar-veil {
+			--veil: 0;
 			position: fixed;
 			inset: 0;
 			z-index: 50;
 			visibility: hidden;
 			pointer-events: none;
-			opacity: 0;
-			background-color: var(--tint);
-			-webkit-backdrop-filter: blur(var(--blur-radius)) saturate(var(--blur-saturate));
-			backdrop-filter: blur(var(--blur-radius)) saturate(var(--blur-saturate));
+			background-color: color-mix(in srgb, var(--tint) calc(var(--veil) * 100%), transparent);
+			-webkit-backdrop-filter: blur(calc(var(--blur-radius) * var(--veil)))
+				saturate(calc(1 + (var(--blur-saturate) - 1) * var(--veil)));
+			backdrop-filter: blur(calc(var(--blur-radius) * var(--veil))) saturate(calc(1 + (var(--blur-saturate) - 1) * var(--veil)));
 			transition:
-				opacity var(--settle-time, 0.42s) var(--settle-curve, var(--ease-out)),
+				--veil var(--settle-time, 0.42s) var(--settle-curve, var(--ease-out)),
 				visibility 0s linear var(--settle-time, 0.42s);
 		}
 
 		.sidebar-veil.open {
-			opacity: 1;
+			--veil: 1;
 			visibility: visible;
 			pointer-events: auto;
 			transition:
-				opacity var(--settle-time, 0.42s) var(--settle-curve, var(--ease-out)),
+				--veil var(--settle-time, 0.42s) var(--settle-curve, var(--ease-out)),
 				visibility 0s;
 		}
 
