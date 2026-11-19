@@ -508,6 +508,96 @@ async fn read_in(
     Ok((prompt(&place_in_words(channel), session.is_some(), &edited, &conversation, &ask), seen, seen_at))
 }
 
+/// What a session is given of Polybius's own words (`words`: a scheduled wake-up, a message from another of its
+/// sessions), as a piece of work run once is given them (see `work`): once, where things are in its container now, then
+/// the words, then its subagents' limit. (`@` written as in a notice, which its tools take as well.)
+async fn told_input(state: &AppState, me: &User, words: &str) -> String {
+    let first = super::view::notice(state, &me.username).await.map(|notice| format!("{notice}\n\n")).unwrap_or_default();
+    format!("{first}{words}\n\n{}", crate::subagents::told(state, me.id).await).replace('@', "\u{FF20}")
+}
+
+/// The agent works on Polybius's own words (`words`, of the kind `kind` as `told` keeps them: a scheduled wake-up, a
+/// message from another of its sessions) in its resident session in `job`'s place, working for `asker`: into its live
+/// session there (into its turn under way, or beginning one if it is idle), or in a session that starts there. The
+/// session answers as each turn ends; `closes_when_quiet`: it closes once a turn that took only these words ends with
+/// nothing left running (a scheduled wake-up leaves no idle session behind, only one whose subagents still run).
+#[allow(clippy::too_many_arguments)]
+pub async fn resident_told(
+    state: &AppState,
+    agent: &Agent,
+    me: &User,
+    channel: &Channel,
+    asker: &User,
+    words: &str,
+    kind: &'static str,
+    job: Job,
+    closes_when_quiet: bool,
+) -> Result<(), String> {
+    let at = job.place();
+    loop {
+        if super::paused() {
+            job.waiting();
+            tokio::select! {
+                () = super::unpaused() => {}
+                who = job.stopped() => return Err(format!("{who} stopped it")),
+            }
+        }
+        let lock = place_lock(at);
+        let sending = lock.lock().await;
+        // Its live session there takes the words, whomever it works for (an agent's sessions are its own).
+        if handle(at).is_some_and(|h| h.agent == me.id) && resident::is_live(at) && message(at, me.id, words, kind).await {
+            if closes_when_quiet {
+                quiet_closes(at);
+            }
+            drop(sending);
+            match handle(at) {
+                Some(handle) => {
+                    let _ = handle.notes.send(Note::Job(Box::new(job)));
+                }
+                None => thinking(state, channel, me, at, false),
+            }
+            return Ok(());
+        }
+        // Another's session there ends first, once it has finished what it was doing.
+        tokio::select! {
+            () = retire(at) => {}
+            who = job.stopped() => return Err(format!("{who} stopped it")),
+        }
+        let mut slot = match take_slot(&job).await {
+            Ok(slot) => Some(slot),
+            Err(who) => return Err(format!("{who} stopped it")),
+        };
+        job.started();
+        match start_with(state, agent, me, channel, First::Told { words, kind }, asker, &job, &mut slot).await? {
+            Sent::In => {
+                if closes_when_quiet {
+                    quiet_closes(at);
+                }
+                drop(sending);
+                if let Some(handle) = handle(at) {
+                    let _ = handle.notes.send(Note::Job(Box::new(job)));
+                }
+                return Ok(());
+            }
+            Sent::Paused => {}
+            Sent::Stopped(who) => return Err(format!("{who} stopped it")),
+        }
+    }
+}
+
+/// The places whose session closes once a turn that took only Polybius's words ends with nothing left running (see
+/// `resident_told`).
+static QUIET_CLOSES: LazyLock<Mutex<std::collections::HashSet<Place>>> = LazyLock::new(Default::default);
+
+fn quiet_closes(at: Place) {
+    QUIET_CLOSES.lock().unwrap_or_else(PoisonError::into_inner).insert(at);
+}
+
+/// Whether `at`'s session closes once quiet (taken: asked once for each wake-up).
+fn take_quiet_close(at: Place) -> bool {
+    QUIET_CLOSES.lock().unwrap_or_else(PoisonError::into_inner).remove(&at)
+}
+
 /// A session's copies: its own clone of each channel `asker` may change (in `own`, made from the channel's main
 /// branch, what a session before it left there kept on a branch first), and the shared copy of every other, read only:
 /// made ready if no other work has the shared copies, as they are otherwise.
@@ -530,6 +620,14 @@ async fn session_copies(state: &AppState, me: &User, asker: &User, own: crate::j
     Ok(copies)
 }
 
+/// What a session starts with: a person's message (`again`: a restart cut its work on it short), or Polybius's own
+/// words (a scheduled wake-up, a message from another of the agent's sessions), with their kind as `told` keeps it.
+#[derive(Clone, Copy)]
+pub(super) enum First<'a> {
+    Message { message: &'a Message, again: bool },
+    Told { words: &'a str, kind: &'static str },
+}
+
 /// Starts a place's session, working for `asker`, with a slot, and sends it its first message (`again`: a restart cut
 /// its work on it short). The copies are made ready here, when a session starts, not with each message. None starts
 /// while a restart holds its safe point.
@@ -542,6 +640,21 @@ async fn start(
     message: &Message,
     asker: &User,
     again: bool,
+    job: &Job,
+    slot: &mut Option<Slot>,
+) -> Result<Sent, String> {
+    start_with(state, agent, me, channel, First::Message { message, again }, asker, job, slot).await
+}
+
+/// `start`, with what the session starts with (`first`).
+#[allow(clippy::too_many_arguments)]
+async fn start_with(
+    state: &AppState,
+    agent: &Agent,
+    me: &User,
+    channel: &Channel,
+    first: First<'_>,
+    asker: &User,
     job: &Job,
     slot: &mut Option<Slot>,
 ) -> Result<Sent, String> {
@@ -570,7 +683,17 @@ async fn start(
     // The place's session goes on if it has one. With its tools, people's messages go in as notices.
     let session = crate::jobs::session(&state.db, at, me.id).await;
     let notices = tools.is_some();
-    let (prompt, seen, seen_at) = read_in(state, me, asker, channel, message, again, at, session.as_ref(), notices).await?;
+    let (prompt, seen, seen_at) = match first {
+        First::Message { message, again } => {
+            read_in(state, me, asker, channel, message, again, at, session.as_ref(), notices).await?
+        }
+        First::Told { words, kind } => {
+            crate::told::log(state, me.id, asker.id, at, kind, words).await;
+            // (It reads nothing: what it had read, and when, stays as it was.)
+            let (seen, seen_at) = session.as_ref().map_or((0, crate::db::now()), |s| (s.seen, s.seen_at));
+            (told_input(state, me, words).await, seen, seen_at)
+        }
+    };
     let (id, resuming) = match &session {
         Some(session) => (session.id.clone(), true),
         None => (crate::jobs::new_session_id(), false),
@@ -606,7 +729,10 @@ async fn start(
     let (events, happenings) = mpsc::unbounded_channel();
     let (notes, noted) = mpsc::unbounded_channel();
     let (finished, done) = watch::channel(false);
-    let asks = VecDeque::from([Ask::Request { message: message.id, anchor: message.anchor.clone() }]);
+    let asks = VecDeque::from([match first {
+        First::Message { message, .. } => Ask::Request { message: message.id, anchor: message.anchor.clone() },
+        First::Told { .. } => Ask::Note,
+    }]);
     let shared = Shared { slot: None, pending: 1, running: false, background: false, asks, taken: 0 };
     let handle = Arc::new(Handle { agent: me.id, state: state.clone(), notes, notices, shared: Mutex::new(shared), done });
     // (Its limit is the admin's setting for the agent.)
@@ -781,6 +907,57 @@ async fn tell(at: Place, text: &str, ask: Ask) -> bool {
         crate::told::log(&handle.state, handle.agent, asker, at, kind, text).await;
     }
     say(at, text, ask, false).await
+}
+
+/// Tells the agent `agent`'s session at work in `at` something of Polybius's own for it alone (someone writing to it,
+/// coming back, downloading a file it sent), only into its turn under way: never a turn of its own, which would read its
+/// whole context again for a notice that needs none. Kept for its `notices` tool. Answers whether it went in.
+pub(super) async fn into_turn(at: Place, agent: Id, text: &str) -> bool {
+    let Some(handle) = handle(at).filter(|h| h.agent == agent) else { return false };
+    if !resident::at_work(at) {
+        return false;
+    }
+    let told = slip(at, text).await;
+    if told && let Some(asker) = resident::asker(at) {
+        crate::told::log(&handle.state, agent, asker, at, "told", text).await;
+    }
+    told
+}
+
+/// Tells the agent `agent`'s session in `at` something for it alone that it must hear (its commits held, say): into its
+/// turn under way, or else with its next input (never a turn of its own). Kept for its `notices` tool. Answers whether
+/// a session of its lives there.
+pub(super) async fn note_for(at: Place, agent: Id, text: &str) -> bool {
+    let Some(handle) = handle(at).filter(|h| h.agent == agent) else { return false };
+    if let Some(asker) = resident::asker(at) {
+        crate::told::log(&handle.state, agent, asker, at, "told", text).await;
+    }
+    if !slip(at, text).await {
+        keep_waiting(at, vec![text.to_owned()]);
+    }
+    true
+}
+
+/// The places of the agent `agent`'s live sessions.
+pub(super) fn places_of(agent: Id) -> Vec<Place> {
+    let mut places: Vec<Place> =
+        handles().iter().filter(|(at, h)| h.agent == agent && resident::is_live(**at)).map(|(at, _)| *at).collect();
+    places.sort_unstable();
+    places
+}
+
+/// Sends a message from another of the agent's sessions (`text`, in Polybius's words) into the agent `agent`'s live
+/// session in `at`: into its turn under way, or beginning one if it is idle. Kept for its `notices` tool. Answers whether
+/// it went in.
+pub(super) async fn message(at: Place, agent: Id, text: &str, kind: &str) -> bool {
+    let Some(handle) = handle(at).filter(|h| h.agent == agent) else { return false };
+    if !resident::is_live(at) {
+        return false;
+    }
+    if let Some(asker) = resident::asker(at) {
+        crate::told::log(&handle.state, agent, asker, at, kind, text).await;
+    }
+    say(at, text, Ask::Note, false).await
 }
 
 /// Tells a place's session something of Polybius's own (a notice of its context, see `rollover`) only into the turn
@@ -1190,6 +1367,14 @@ impl Task {
         // (A turn that answers no one's request, only a note of Polybius's or begun by itself, and says only quiet,
         // posts nothing.)
         let quiet = answered.requests.is_empty() && !answered.last_call && crate::agents::quiet(&answer);
+        // (A scheduled wake-up's turn that took no one's message and ended with nothing left running closes its session
+        // now, rather than leave it idle: the next wake-up goes on from it. One that left subagents or background tasks
+        // running keeps it, so they live on.)
+        let nothing_left = answered.requests.is_empty() && !is_error && pending == 0 && !background;
+        if take_quiet_close(self.at) && nothing_left {
+            tracing::info!("The agent's wake-up in channel {} ended with nothing running: its session closes", self.at.0);
+            tokio::spawn(resident::retire(self.at));
+        }
         let answer = if quiet { String::new() } else { answer };
         self.post(answered.anchor.clone(), Ending::of(answer, sent_here, notice, &changes)).await;
         // (What runs again stays kept until it is answered.)

@@ -57,7 +57,7 @@ pub(crate) mod signed;
 pub(crate) mod unmerged;
 pub(crate) mod view;
 
-pub use session::resident_work;
+pub use session::{resident_told, resident_work};
 
 /// The admin changed how long `agent`'s sessions may run: its sessions running have the new limit at once (a piece of
 /// work run once keeps the limit it started with).
@@ -70,6 +70,32 @@ pub fn limit_changed(agent: Id, limit: Option<Duration>) {
 /// posts nothing. Answers whether it was told (not when no session is at work there).
 pub async fn tell_session(at: crate::jobs::Place, text: &str) -> bool {
     session::note(at, text).await
+}
+
+/// Tells the agent `agent`'s session at work in `at` something for it alone, only into its turn under way (see
+/// `session::into_turn`). Answers whether it went in.
+pub async fn tell_turn(at: crate::jobs::Place, agent: Id, text: &str) -> bool {
+    session::into_turn(at, agent, text).await
+}
+
+/// Tells the agent `agent`'s session in `at` something it must hear, into its turn under way or with its next input
+/// (see `session::note_for`). With no session of its live there, it is only kept for its `notices` tool (what it is
+/// told as each turn begins says the same: its branches held, see `unmerged::told`).
+pub async fn note_for(state: &AppState, at: crate::jobs::Place, agent: Id, asker: Id, text: &str) {
+    if !session::note_for(at, agent, text).await {
+        crate::told::log(state, agent, asker, at, "told", text).await;
+    }
+}
+
+/// The places of the agent `agent`'s live sessions (those that stay between messages).
+pub fn live_sessions_of(agent: Id) -> Vec<crate::jobs::Place> {
+    session::places_of(agent)
+}
+
+/// Sends a message from another of the agent's sessions into its live session in `at`, waking it if idle (see
+/// `session::message`). Answers whether it went in.
+pub async fn message_session(at: crate::jobs::Place, agent: Id, text: &str) -> bool {
+    session::message(at, agent, text, "session").await
 }
 
 /// Tells every live session something of Polybius's own that concerns them all (the workspace's instructions changed,
@@ -1672,7 +1698,7 @@ async fn set_up_with(
     let backups = crate::backups::folder(state).await.ok().flatten().and_then(|b| std::fs::canonicalize(b).ok());
     let mounts: Vec<Mount> = mounts.into_iter().filter(|m| backups.as_ref().is_none_or(|b| !m.path.starts_with(b))).collect();
     let masks: Vec<PathBuf> = backups.into_iter().filter(|b| mounts.iter().any(|m| b.starts_with(&m.path))).collect();
-    let archived: Vec<(Channel, PathBuf)> = crate::archive::readable_archived(state, me.id, asker)
+    let archived: Vec<(Channel, PathBuf)> = crate::archive::readable_archived(state, me.id)
         .await
         .into_iter()
         .map(|c| {

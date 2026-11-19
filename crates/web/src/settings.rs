@@ -254,7 +254,6 @@ fn profile(store: Store) -> View {
             })
         }
         (github(store))
-        (live_drafts_switch(store))
         (language_choice(store))
     };
     card(tr("Profile"), "", content)
@@ -365,35 +364,6 @@ fn github_field(
                 (if busy.get() { tr("Linking…") } else { tr("Link") })
             }
             button(r#type="button", class="btn h-11", on:click=move |_| cancel()) { (tr("Cancel")) }
-        }
-    }
-}
-
-/// Whether the agents in a conversation read one's drafts before they are sent (other people never see them): on or
-/// off, saved at once.
-fn live_drafts_switch(store: Store) -> View {
-    let choose = move |on: bool| {
-        if store.live_drafts.get_untracked() == on {
-            return;
-        }
-        store.live_drafts.set(on);
-        let form = EditProfile { live_drafts: Some(on), ..EditProfile::default() };
-        spawn_local(async move {
-            if let Err(e) = api::patch::<User>("/api/me", &form).await {
-                store.live_drafts.set(!on);
-                store.fail(e);
-            }
-        });
-    };
-    view! {
-        div(class="space-y-1/2") {
-            div(class="flex flex-wrap items-center justify-between gap-1") {
-                span(class="label mb-0") { (tr("Let agents read my drafts")) }
-                (crate::ui::switch(move || store.live_drafts.get(), choose, tr("Let agents read my drafts")))
-            }
-            p(class="hint") {
-                (tr("The agents in a conversation can read what you write before you send it, with the files you add, to get their answer ready. Other people never see it. Off, the agents see only that you are writing."))
-            }
         }
     }
 }

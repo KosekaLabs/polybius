@@ -489,9 +489,10 @@ mod tests {
         let listed = mine(&ada_here, json!({})).await.unwrap();
         assert!(listed["requests"][0]["snapshot"].as_str().unwrap().starts_with("Kept: ask for this request alone"));
         // (The one approved while its call waited keeps its snapshot too.)
+        // (Every request is the agent's own, whoever asks now: each says for whom it was.)
         let cy_here = Caller { place: Some((3, None)), ..caller(&users, 2) };
-        let first = mine(&cy_here, json!({ "request": bos_card })).await;
-        assert!(first.unwrap_err().starts_with(&format!("You have no request {bos_card} that Cy can see")), "Bo's, not Cy's");
+        let first = mine(&cy_here, json!({ "request": bos_card })).await.unwrap();
+        assert_eq!(first["requests"][0]["for"], "Bo");
         let bos = mine(&bo_here, json!({ "request": bos_card })).await.unwrap();
         assert!(bos["requests"][0]["snapshot"].as_str().unwrap().contains("build failed: code 42"));
         assert!(matches!(decide(&state, ada, late, true).await, Err(ApiError::Conflict(_))));
@@ -567,11 +568,7 @@ mod tests {
         assert!(text.lines().any(|l| l == "GITHUB_TOKEN=ghp_[redacted]") && !text.contains("ghp_abcdefghijklmnop"), "{text}");
         assert_eq!(newest(&state).await.unwrap().0, asked, "no card was posted");
 
-        // For a member: the card flow still, unless an admin lets the agent work for anyone.
-        let refused = terminal_with(&state, &bo_here, &calls, &reason, &on, quick).await.unwrap_err();
-        assert!(refused.starts_with("Still waiting for Ada"), "{refused}");
-        let (asked, _, _, _) = newest(&state).await.unwrap();
-        set("agent_server_read_anyone", true).await;
+        // Whoever asks: what it may pass on to them is its own to check (`may`), as it is autonomous.
         assert_eq!(terminal_with(&state, &bo_here, &calls, &reason, &on, quick).await.unwrap()["without_asking"], true);
         assert_eq!(newest(&state).await.unwrap().0, asked, "no card was posted");
 
@@ -582,7 +579,6 @@ mod tests {
             seen,
             [
                 ("terminal", "read without asking", users[1].id),
-                ("terminal", "waiting", users[1].id),
                 ("terminal", "read without asking", users[0].id),
                 ("terminal", "waiting", users[0].id),
             ]

@@ -20,7 +20,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use polybius_protocol::{AgentJob, AgentWork, Channel, Event, Id, StopAgent, StoppedWork};
+use polybius_protocol::{AgentJob, AgentWork, Channel, Event, Id, StopAgent, StoppedWork, ToolUse};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     sync::{mpsc, watch},
@@ -30,7 +30,7 @@ use crate::{
     AppState,
     auth::CurrentUser,
     error::{ApiError, ApiResult},
-    harness::{HarnessEvent, Protocol, ToolKind},
+    harness::{HarnessEvent, OwnTools, Protocol, ToolKind},
     layout::Layout,
 };
 
@@ -146,13 +146,13 @@ pub fn new_session_id() -> String {
     format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
 }
 
-/// A piece of work under way, as the server keeps it: what its members see, who they are, how many of the agent's own
-/// tool uses are under way in it, and how to stop it (the name of who stopped it, once someone has).
+/// A piece of work under way, as the server keeps it: what its members see, who they are, the agent's own tool uses
+/// under way in it, and how to stop it (the name of who stopped it, once someone has).
 struct Running {
     id: u64,
     job: AgentJob,
     audience: Vec<Id>,
-    tools: usize,
+    tools: OwnTools,
     stop: watch::Sender<Option<String>>,
 }
 
@@ -199,7 +199,7 @@ impl Job {
             waiting: false,
         };
         state.live.send(Some(audience.clone()), Event::AgentJob(job.clone()));
-        running().push(Running { id, job, audience, tools: 0, stop });
+        running().push(Running { id, job, audience, tools: OwnTools::default(), stop });
         Self { id, place, state: state.clone(), stop: stopped }
     }
 
@@ -240,10 +240,10 @@ impl Job {
         self.update(|job| job.step = step);
     }
 
-    /// Some of the agent's own tool uses began, or ended (their results came back).
-    pub fn tools(&self, began: usize, ended: usize) {
+    /// What its harness said of the agent's own tool uses: one began, or ended (its result came back).
+    pub fn tools(&self, event: &HarnessEvent) {
         if let Some(entry) = running().iter_mut().find(|r| r.id == self.id) {
-            entry.tools = entry.tools.saturating_sub(ended) + began;
+            entry.tools.took(event);
         }
     }
 
@@ -298,9 +298,12 @@ pub fn snapshot() -> Vec<AgentJob> {
     running().iter().map(|r| r.job.clone()).collect()
 }
 
-/// The places where a piece of work under way, not waiting its turn, has a tool use of the agent's own under way.
-pub fn using_tools() -> Vec<Place> {
-    running().iter().filter(|r| !r.job.waiting && r.tools > 0).map(|r| (r.job.channel_id, r.job.thread_root)).collect()
+/// The places where a piece of work under way, not waiting its turn, has a tool use of the agent's own under way, each
+/// with the kind of the latest begun.
+pub fn using_tools() -> Vec<(Place, ToolUse)> {
+    let list = running();
+    let using = list.iter().filter(|r| !r.job.waiting);
+    using.filter_map(|r| Some(((r.job.channel_id, r.job.thread_root), r.tools.latest()?))).collect()
 }
 
 /// Whether a piece of work is in the workspace `state` (by its conversation's number: see `accounts::ID_SPAN`).
@@ -574,14 +577,12 @@ pub async fn follow(
                 crate::subagents::took(job.place(), &event);
                 match event {
                     HarnessEvent::Began => began = true,
-                    // Each step, its own or a subagent's; its own tool uses are counted until their results come.
-                    HarnessEvent::Tool { kind, own, .. } => {
-                        if own {
-                            job.tools(1, 0);
-                        }
-                        job.step(&step(&kind, layout));
+                    // Each step, its own or a subagent's; its own tool uses are kept until their results come.
+                    HarnessEvent::Tool { ref kind, .. } => {
+                        job.tools(&event);
+                        job.step(&step(kind, layout));
                     }
-                    HarnessEvent::ToolDone { .. } => job.tools(0, 1),
+                    HarnessEvent::ToolDone { .. } => job.tools(&event),
                     // Its context, measured (see `rollover`): a notice waits for its next input (this one has had its
                     // own); the safety net rolls it over once it ends.
                     HarnessEvent::Usage { context } => {
@@ -861,8 +862,14 @@ mod tests {
         other.id = NEXT.fetch_add(1, Ordering::Relaxed);
         other.channel_id = crate::accounts::ID_SPAN + 5;
         let other_id = other.id;
-        running().push(Running { id, job, audience: vec![asker, admin], tools: 0, stop: sender });
-        running().push(Running { id: other_id, job: other, audience: vec![asker, admin], tools: 0, stop: elsewhere });
+        running().push(Running { id, job, audience: vec![asker, admin], tools: OwnTools::default(), stop: sender });
+        running().push(Running {
+            id: other_id,
+            job: other,
+            audience: vec![asker, admin],
+            tools: OwnTools::default(),
+            stop: elsewhere,
+        });
         let (state, data, _) = crate::deploy::tests::people("jobs-stop").await;
         let form = || Json(StopAgent { channel_id, thread_root: None, id: None });
         // Not even the one who asked for it.
@@ -897,7 +904,7 @@ mod tests {
                 step: String::new(),
                 waiting,
             };
-            (Running { id: job.id, job, audience: vec![41], tools: 0, stop }, stopped)
+            (Running { id: job.id, job, audience: vec![41], tools: OwnTools::default(), stop }, stopped)
         };
         // Agent 40 at work in two places (one with a second piece waiting its turn there), agent 50 in one.
         let (a, a_stopped) = piece(40, 7, None, false);

@@ -1339,6 +1339,16 @@ pub(crate) async fn wake_up(state: &AppState, agent: &User, minutes: i64, by: Op
     let job = crate::jobs::Job::begin(state, &channel, place, agent.id, head.id);
     let thinking = |active| Event::Thinking { channel_id: place.0, thread_root: place.1, user_id: agent.id, active };
     state.live.send(crate::chat::audience(&channel), thinking(true));
+    // With resident sessions, it is one: what it starts (subagents, background tasks) lives past its turn, and the next
+    // wake-up, or any other session of the agent's, reaches it there. With nothing left running, it closes at once.
+    if crate::resident::enabled() {
+        let run = crate::work::resident_told(state, &config, &agent, &channel, &head, &standing, "wake-up", job, true).await;
+        if let Err(problem) = &run {
+            state.live.send(crate::chat::audience(&channel), thinking(false));
+            tracing::warn!("{}'s wake-up could not go into its session: {problem}", agent.username);
+        }
+        return run;
+    }
     let done =
         crate::work::work(state, &config, &agent, &channel, &message, &job, crate::work::Asked::Standing(&standing)).await;
     // (The progress line goes away even when the wake-up was quiet and nothing is posted.)

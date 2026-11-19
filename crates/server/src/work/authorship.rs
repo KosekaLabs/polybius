@@ -623,6 +623,16 @@ pub(super) async fn hold(
     if again {
         return Ok(landed);
     }
+    // The agent is told, where the work was asked (its notice, beside the card and `requests`, `unmerged`).
+    if let Some(at) = copy.place {
+        let told = format!(
+            "{} A head approves or denies them on a card (your `requests` tool shows how it stands; `unmerged` lists the \
+             branch): do not build on them meanwhile.",
+            landed.said.english()
+        );
+        let asker = copy.asked_for.as_ref().map_or(me.id, |u| u.id);
+        super::note_for(state, at, me.id, asker, &told).await;
+    }
     let summary = serde_json::to_string(&held).map_err(|e| e.to_string())?;
     let action = format!("Bring in {} attributed to {whom}", count(n));
     let place = card_place(state, copy, me).await;

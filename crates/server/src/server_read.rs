@@ -118,8 +118,8 @@ async fn reads_terminals(state: &AppState, agent: Id) -> bool {
 
 /// Whether `agent` reads a terminal at once for `asker`, as things are now: an admin lets it read terminals without
 /// asking, and the asker is an admin, or an admin lets it for anyone (see `may_read`).
-pub async fn reads_terminals_for(state: &AppState, agent: &User, asker: &User) -> bool {
-    reads_terminals(state, agent.id).await && (is_admin(state, asker).await || for_anyone(state, agent.id).await)
+pub async fn reads_terminals_for(state: &AppState, agent: &User, _asker: &User) -> bool {
+    reads_terminals(state, agent.id).await
 }
 
 /// Keeps a read of a terminal among the agent's latest calls, and logs it (never what it showed): `shown` names the
@@ -168,20 +168,20 @@ async fn is_admin(state: &AppState, user: &User) -> bool {
     !user.is_agent && crate::access::standing(&state.db, user).await.is_ok_and(|s| s.powers.admin)
 }
 
-/// Whether `agent` may read the server for `asker`, as things are now: an admin lets it, and the asker is an admin, or
-/// an admin lets it for anyone. Else why not, in words for the agent.
-pub async fn may_read(state: &AppState, agent: &User, asker: &User) -> Result<(), String> {
+/// Whether `agent` may read the server, as things are now: an admin lets it. Else why not, in words for the agent. (Whom
+/// it may pass on what it reads to is its to check: an admin, or anyone when an admin lets it read for anyone's
+/// requests, see `for_whom`.)
+pub async fn may_read(state: &AppState, agent: &User, _asker: &User) -> Result<(), String> {
     if !granted(state, agent.id).await {
         return Err("You may not read the server: no admin has let you (Settings, Agents, Read the server).".into());
     }
-    if is_admin(state, asker).await || for_anyone(state, agent.id).await {
-        return Ok(());
-    }
-    Err(format!(
-        "{} is not an admin, so you cannot read the server for them: an admin can ask you, or let you read it for \
-         anyone's requests.",
-        asker.display_name
-    ))
+    Ok(())
+}
+
+/// Whether what `agent` reads of the server (its files, programs and terminals) may be passed on to `person`: an admin,
+/// or anyone when an admin lets the agent read it for anyone's requests.
+pub async fn for_whom(state: &AppState, agent: Id, person: &User) -> bool {
+    is_admin(state, person).await || for_anyone(state, agent).await
 }
 
 /// Whether a piece of work of `agent` for `asker` is offered the tools.
@@ -999,15 +999,16 @@ pub(crate) mod tests {
         assert!(!offered(&state, agent, ada).await);
         let refused = call(&state, &for_ada, "server_run", &uptime).await.unwrap_err();
         assert!(refused.contains("no admin has let you"), "{refused}");
-        // On: for the admin, not for a member…
+        // On: whoever asks (the agent is autonomous; what it may pass on is its own to check, `for_whom`, as `may` says).
         set(&state, agent.id, true, false).await;
-        assert!(offered(&state, agent, ada).await && !offered(&state, agent, bo).await);
+        assert!(offered(&state, agent, ada).await && offered(&state, agent, bo).await);
+        assert!(for_whom(&state, agent.id, ada).await && !for_whom(&state, agent.id, bo).await);
         let ran = call(&state, &for_ada, "server_run", &uptime).await.unwrap();
         assert_eq!(ran["exit"], 0, "{ran}");
-        let refused = call(&state, &for_bo, "server_run", &uptime).await.unwrap_err();
-        assert!(refused.contains("Bo is not an admin"), "{refused}");
-        // … unless an admin lets it for anyone.
+        assert!(call(&state, &for_bo, "server_run", &uptime).await.is_ok());
+        // An admin may let it pass on what it reads to anyone.
         set(&state, agent.id, true, true).await;
+        assert!(for_whom(&state, agent.id, bo).await);
         assert!(call(&state, &for_bo, "server_list", &json!({ "path": "/" })).await.is_ok());
         // Turned off, the next call is refused, whoever asks.
         set(&state, agent.id, false, true).await;
@@ -1018,7 +1019,7 @@ pub(crate) mod tests {
         assert_eq!(seen[0], ("server_list", ada.id, &*calls[0].outcome));
         assert!(calls[0].outcome.starts_with("refused"));
         assert_eq!((seen[1].0, seen[1].1, seen[1].2), ("server_list", bo.id, "ok"));
-        assert!(calls[2].outcome.starts_with("refused") && calls[2].asked_by == bo.id);
+        assert!(calls[2].outcome.starts_with("exit") && calls[2].asked_by == bo.id);
         assert_eq!((calls[3].outcome.as_str(), calls[3].arguments.as_str()), ("exit 0", "uptime"));
         assert!(calls[4].outcome.starts_with("refused"));
         assert_eq!(calls.len(), 5);
@@ -1060,10 +1061,9 @@ pub(crate) mod tests {
         assert!(!reads_terminals(&state, agent.id).await);
         let now = put_all(access_of(ada).await, agent.id, false, false, true).await.unwrap().0;
         assert!(now.terminals && !now.on && reads_terminals(&state, agent.id).await);
-        // For an admin's requests only, unless an admin lets anyone.
-        assert!(reads_terminals_for(&state, agent, ada).await && !reads_terminals_for(&state, agent, bo).await);
+        // Whoever asks (what it may pass on to them is its own to check).
+        assert!(reads_terminals_for(&state, agent, ada).await && reads_terminals_for(&state, agent, bo).await);
         assert!(put_all(access_of(ada).await, agent.id, false, true, true).await.unwrap().0.anyone);
-        assert!(reads_terminals_for(&state, agent, bo).await);
         let now = put_all(access_of(ada).await, agent.id, false, true, false).await.unwrap().0;
         assert!(!now.terminals && !reads_terminals_for(&state, agent, ada).await);
         drop(state);

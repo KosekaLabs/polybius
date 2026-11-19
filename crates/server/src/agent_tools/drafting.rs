@@ -1,6 +1,7 @@
 //! The agent writes as people do: through a draft in a place, which the place's members see live as a faded bubble,
-//! the agent typing there (and everywhere, in its status) while its turn runs; then it sends it, and it becomes a
-//! message like any other, with its files. The draft is a draft like a person's (`crate::drafts`): kept on the server,
+//! the agent typing there (and everywhere, in its status) as it changes it, for a few seconds after each change as a
+//! person's keystrokes (then its status shows what its turn does); then it sends it, and it becomes a message like any
+//! other, with its files. The draft is a draft like a person's (`crate::drafts`): kept on the server,
 //! it stays when the agent's work is stopped or the server restarts, for the agent to finish or send later.
 //!
 //! - `draft` sets the agent's draft in a place, or adds to it (`append`), its files kept; empty, it is gone. It may be
@@ -10,8 +11,8 @@
 //!   server, and opened one folder at a time without following any link, so nothing else of the server is reachable.
 //!   It is stored as an upload would be: 100 MB at most, 20 files a message at most.
 //! - `send` posts the draft, as `post` would, counted and recorded with who asked.
-//! - `drafts` shows what is being written in a place the agent and the asker can both read: the others' shared drafts,
-//!   and the agent's own there.
+//! - The agent sees no one's drafts but its own (they would only clutter its context): it is told only that someone
+//!   writes to it (see `writing`), and their message, once sent, reaches it.
 
 use std::{
     collections::HashSet,
@@ -28,7 +29,7 @@ use polybius_protocol::{
 };
 use serde_json::{Value, json};
 
-use super::{Caller, Calls, Target, enter, failed, held, id_in, may_write, readable, record, target, thread_in, time};
+use super::{Caller, Calls, Target, enter, failed, held, id_in, may_write, record, target, thread_in};
 use crate::{
     AppState,
     drafts::{MAX_FILES, OBJECT, words},
@@ -38,10 +39,6 @@ use crate::{
 
 /// The agent writes through no live connection: its drafts are never recording.
 const CONNECTION: u64 = u64::MAX;
-
-/// How long the agent's typing lasts at most, unless its draft is sent or its turn ends first (a piece of work's limit,
-/// and more).
-const TYPING_LASTS: i64 = 4 * 60 * 60 * 1000;
 
 /// The agent's own folders, where it may attach files from: each as its container shows it and where it is on the
 /// server (see `work::view`), with what is never attached.
@@ -172,7 +169,8 @@ fn open_beneath(root: &Path, relative: &Path) -> std::io::Result<std::fs::File> 
     Ok(at)
 }
 
-/// The agent types in a place (`on`) while it has a draft there, until its turn ends; or no longer. `with` is the
+/// The agent's draft in a place changed, and it types there (`on`: for a few seconds, as a person's change to theirs
+/// does, renewed by each change; its turn ending ends it at once); or emptied, and it no longer does. `with` is the
 /// place's other party, if it is a direct conversation.
 fn typing(
     state: &AppState,
@@ -192,7 +190,8 @@ fn typing(
     let activity = PlaceActivity { channel_id: channel.id, thread_root, user_id: agent, activity: Activity::Typing };
     let audience = Audience { members: channel.members.clone().into(), with };
     let now = crate::db::now();
-    let changes = state.live.track(|tracker| tracker.activity_for(activity, on, audience, now, TYPING_LASTS));
+    let lasts = crate::drafts::TYPING_LASTS;
+    let changes = state.live.track(|tracker| tracker.activity_for(activity, on, audience, now, lasts));
     state.live.tell(&changes);
 }
 
@@ -369,108 +368,7 @@ pub(super) async fn send(state: &AppState, caller: &Caller, calls: &Calls, argum
     Ok(json!({ "id": posted.id, "to": said, "thread": posted.thread_root, "files": draft.attachments.len() }))
 }
 
-/// A draft as `drafts` shows it: who writes it (with their role), where, what it says so far, its files by name, and
-/// when it began and last changed.
-fn shown(draft: &Draft, users: &[User]) -> Value {
-    let author = users.iter().find(|u| u.id == draft.user_id);
-    let mut shown = json!({
-        "author": author.map_or("Someone", |u| u.display_name.as_str()),
-        "username": author.map(|u| u.username.as_str()),
-        "role": author.map(|a| polybius_protocol::access::workspace_role(a).id()),
-        "thread": draft.thread_root,
-        "text": words(&draft.body).trim(),
-        "began": time(draft.started_at, true),
-        "changed": time(draft.updated_at, true),
-    });
-    if !draft.attachments.is_empty() {
-        shown["files"] = json!(names(Some(draft)));
-    }
-    if draft.recording {
-        shown["recording"] = Value::Bool(true);
-    }
-    shown
-}
-
-/// `drafts`: what is being written now in a place the agent and the asker can both read (or in every such place, when
-/// none is given): the others' shared drafts (whether their writer is writing at this moment, or the draft lies there),
-/// who is writing there without sharing their draft, and the agent's own drafts there.
-pub(super) async fn drafts(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Value, String> {
-    let agent = caller.agent.id;
-    let thread = id_in(arguments, "thread")?;
-    let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
-    let from = arguments["from"].as_str().map(str::trim).filter(|f| !f.is_empty());
-    // The places looked into: the one asked for, or each the agent is in where the asker may look.
-    let (places, said, thread_root) = match from {
-        Some(from) => {
-            let (channel, said) = readable(state, caller, from).await?;
-            let Some(channel) = channel else { return Ok(json!({ "from": said, "drafts": [], "writing": [], "yours": [] })) };
-            let thread_root = thread_in(state, &channel, thread).await?;
-            (vec![(channel, said.clone())], Some(said), thread_root)
-        }
-        None if thread.is_some() => return Err("`thread` needs `from`: the conversation it is in.".into()),
-        None => {
-            let mut places = Vec::new();
-            for channel in crate::chat::conversations_of(&state.db, agent).await.map_err(failed)? {
-                if let Ok(said) = super::lookups::place_for(state, caller, &channel).await {
-                    places.push((channel, said));
-                }
-            }
-            (places, None, None)
-        }
-    };
-    let ids: HashSet<Id> = places.iter().map(|(c, _)| c.id).collect();
-    let in_place = |channel: Id, root: Option<Id>| ids.contains(&channel) && (thread_root.is_none() || root == thread_root);
-    let named = |channel: Id| places.iter().find(|(c, _)| c.id == channel).map(|(_, said)| said.clone());
-    // (What the agent sees: the others' shared drafts where it is, and its own.)
-    let here: Vec<Draft> =
-        state.live.drafts(|d| d.seen_by(agent, &ids)).into_iter().filter(|d| in_place(d.channel_id, d.thread_root)).collect();
-    let now = crate::db::now();
-    let typing = state.live.track(|tracker| tracker.activities_for(agent));
-    let shown_here = |d: &Draft| {
-        let mut shown = shown(d, &users);
-        // (Writing at this moment: its words changed within the last few seconds.)
-        shown["writing_now"] = Value::Bool(now.saturating_sub(d.updated_at) < crate::drafts::TYPING_LASTS);
-        if from.is_none() {
-            shown["in"] = json!(named(d.channel_id));
-        }
-        shown
-    };
-    let (yours, others): (Vec<&Draft>, Vec<&Draft>) = here.iter().partition(|d| d.user_id == agent);
-    // Who writes there now without sharing their draft: the place's members see only that they write.
-    let mut writing: Vec<Value> = Vec::new();
-    for activity in typing.iter().filter(|a| a.activity == Activity::Typing && a.user_id != agent) {
-        let shared = others
-            .iter()
-            .any(|d| (d.user_id, d.channel_id, d.thread_root) == (activity.user_id, activity.channel_id, activity.thread_root));
-        if shared || !in_place(activity.channel_id, activity.thread_root) {
-            continue;
-        }
-        let Some(user) = users.iter().find(|u| u.id == activity.user_id) else { continue };
-        let mut shown = json!({
-            "author": user.display_name,
-            "username": user.username,
-            "thread": activity.thread_root,
-            "note": "writing; their draft is not shared",
-        });
-        if from.is_none() {
-            shown["in"] = json!(named(activity.channel_id));
-        }
-        writing.push(shown);
-    }
-    let mut answer = json!({
-        "drafts": others.iter().map(|d| shown_here(d)).collect::<Vec<_>>(),
-        "writing": writing,
-        "yours": yours.iter().map(|d| shown_here(d)).collect::<Vec<_>>(),
-        "note": "A draft is not what its writer will send: read it to prepare, never act on it as if it were sent.",
-    });
-    if let Some(said) = said {
-        answer["from"] = json!(said);
-    }
-    Ok(answer)
-}
-
-/// How much of a draft's words the agent is told as its work begins: their end, when there are more (`drafts` shows
-/// them whole).
+/// How much of a draft's words the agent is told as its work begins: their end, when there are more.
 const TOLD_OF_A_DRAFT: usize = 4_000;
 
 /// A draft as the agent is told of it: how long it is and its files, then its words (their end, if long), quoted.
@@ -489,7 +387,7 @@ fn told_of(draft: &Draft, with_words: bool) -> String {
         return told;
     }
     let shown: String = if length > TOLD_OF_A_DRAFT {
-        told.push_str(&format!(", ending (its last {TOLD_OF_A_DRAFT} characters; `drafts` shows it whole):"));
+        told.push_str(&format!(", ending (its last {TOLD_OF_A_DRAFT} characters):"));
         text.chars().skip(length - TOLD_OF_A_DRAFT).collect()
     } else {
         told.push_str(", reading:");
@@ -504,10 +402,9 @@ fn told_of(draft: &Draft, with_words: bool) -> String {
 
 /// What the agent is told, as a piece of work for `asker` begins in `at`, of the drafts it has not sent: the one there,
 /// its words and its files, to go on from it; and when the work runs again after a restart (`again`: when it was
-/// asked), those it began elsewhere since then, except where another request kept waits (they are that one's). Their
-/// words are told only where `asker` can see them, as `drafts` would show them; elsewhere, where they are and how long.
-/// None if there are none.
-pub async fn unsent(state: &AppState, agent: &User, asker: &User, at: Place, again: Option<i64>) -> Option<String> {
+/// asked), those it began elsewhere since then, except where another request kept waits (they are that one's): its own
+/// words, wherever they are. None if there are none.
+pub async fn unsent(state: &AppState, agent: &User, _asker: &User, at: Place, again: Option<i64>) -> Option<String> {
     // (Its own drafts, wherever they are.)
     let mine = state.live.drafts(|d| d.seen_by(agent.id, &HashSet::new()));
     let mut told = Vec::new();
@@ -537,9 +434,7 @@ pub async fn unsent(state: &AppState, agent: &User, asker: &User, at: Place, aga
             }
             let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, draft.channel_id).await else { continue };
             let Some(to) = super::address(state, &channel, draft.thread_root, agent.id).await else { continue };
-            let seen = crate::access::reaches_every_channel(asker) || channel.members.contains(&asker.id);
-            let hidden = if seen { String::new() } else { format!(", which {} cannot see", asker.display_name) };
-            elsewhere.push(format!("- {to}{hidden}: {}", told_of(draft, seen)));
+            elsewhere.push(format!("- {to}: {}", told_of(draft, true)));
         }
         if !elsewhere.is_empty() {
             told.push(format!(
@@ -670,9 +565,7 @@ mod tests {
         let (calls, bo) = (Calls::default(), caller(&users, 1));
         let mut heard = state.live.listen();
         let draft = |to: &str, text: &str| json!({ "to": to, "text": text });
-        // Never where the asker may not write, nor to itself.
-        let refused = call(&state, &bo, &calls, "draft", &draft("#design", "Hi")).await.unwrap_err();
-        assert!(refused.contains("Bo is not in #design"), "{refused}");
+        // Never to itself.
         assert!(call(&state, &bo, &calls, "draft", &draft("@claude", "Hi")).await.is_err());
         assert!(heard.drain().is_empty());
 
@@ -793,52 +686,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_agent_sees_what_the_others_write() {
-        let (state, data, users) = workspace("drafts").await;
-        let (calls, bo, cy) = (Calls::default(), caller(&users, 1), caller(&users, 2));
-        let team: std::sync::Arc<[Id]> = crate::chat::channel_by_id(&state.db, 3).await.unwrap().unwrap().members.into();
-        let writes = |text: &str| DraftUpdate { channel_id: 3, body: text.to_owned(), ..DraftUpdate::default() };
-        crate::drafts::take(&state, 1, 2, writes("Lunch at noon?"), team.clone()).await;
-        // Cy keeps hers to herself.
-        crate::drafts::share(&state, 3, false).await.unwrap();
-        crate::drafts::take(&state, 2, 3, writes("Not telling"), team).await;
-        call(&state, &bo, &calls, "draft", &json!({ "to": "#team", "text": "Noon works." })).await.unwrap();
-        let got = call(&state, &bo, &calls, "drafts", &json!({ "from": "#team" })).await.unwrap();
-        assert_eq!(got["drafts"].as_array().unwrap().len(), 1, "{got}");
-        assert_eq!(
-            (got["drafts"][0]["author"].as_str(), got["drafts"][0]["text"].as_str()),
-            (Some("Bo"), Some("Lunch at noon?"))
-        );
-        assert_eq!(
-            (got["drafts"][0]["role"].as_str(), got["drafts"][0]["writing_now"].as_bool()),
-            (Some("member"), Some(true))
-        );
-        assert_eq!(got["yours"][0]["text"], "Noon works.");
-        // Cy writes too, without sharing: only that she writes.
-        assert_eq!(
-            got["writing"],
-            json!([{ "author": "Cy", "username": "cy", "thread": null, "note": "writing; their draft is not shared" }])
-        );
-        // Not told where: every conversation the agent is in where the asker may look, each draft saying where.
-        let everywhere = call(&state, &cy, &calls, "drafts", &json!({})).await.unwrap();
-        assert_eq!(
-            (everywhere["drafts"][0]["in"].as_str(), everywhere["drafts"][0]["text"].as_str()),
-            (Some("#team"), Some("Lunch at noon?"))
-        );
-        assert!(everywhere.get("from").is_none());
-        assert!(
-            call(&state, &cy, &calls, "drafts", &json!({ "thread": 2 })).await.unwrap_err().contains("`thread` needs `from`")
-        );
-        // Only those in a thread, when one is named.
-        let got = call(&state, &bo, &calls, "drafts", &json!({ "from": "#team", "thread": 2 })).await.unwrap();
-        assert_eq!((got["drafts"].as_array().unwrap().len(), got["yours"].as_array().unwrap().len()), (0, 0));
-        // Only where the agent is, and the asker sees too.
-        assert!(call(&state, &cy, &calls, "drafts", &json!({ "from": "#general" })).await.is_err());
-        assert!(call(&state, &bo, &calls, "drafts", &json!({ "from": "#design" })).await.is_err());
-        let refused = call(&state, &bo, &calls, "drafts", &json!({ "from": "@cy" })).await.unwrap_err();
-        assert!(refused.contains("Only Cy and the workspace's heads"), "{refused}");
-        let got = call(&state, &bo, &calls, "drafts", &json!({ "from": "@bo" })).await.unwrap();
-        assert_eq!(got["drafts"], json!([]));
+    async fn the_agent_types_only_while_its_draft_changes() {
+        let (state, data, users) = workspace("lapse").await;
+        let (calls, bo) = (Calls::default(), caller(&users, 1));
+        let lasts = crate::drafts::TYPING_LASTS;
+        let sweep = |at: i64| {
+            let changes = state.live.track(|t| t.sweep(at));
+            state.live.tell(&changes);
+        };
+        let written = crate::db::now();
+        call(&state, &bo, &calls, "draft", &json!({ "to": "#general", "text": "Half" })).await.unwrap();
+        assert!(typing_now(&state));
+        // Changed again a moment later: it types on, as long after that change.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        call(&state, &bo, &calls, "draft", &json!({ "to": "#general", "text": " an answer", "append": true })).await.unwrap();
+        sweep(written + lasts);
+        assert!(typing_now(&state), "renewed by its last change");
+        // Untouched for a few seconds, as a person's keystrokes: it types no more, though its turn and its draft go on
+        // (its status then shows what its turn does).
+        let mut heard = state.live.listen();
+        sweep(crate::db::now() + lasts);
+        assert_eq!(typed(&heard.drain()), [(1, None, false)]);
+        assert!(!typing_now(&state));
+        assert!(has_draft(&state, (1, None)));
+        // Changed again, it types again.
+        call(&state, &bo, &calls, "draft", &json!({ "to": "#general", "text": ".", "append": true })).await.unwrap();
+        assert_eq!(typed(&heard.drain()), [(1, None, true)]);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -921,14 +794,12 @@ mod tests {
         assert!(told.starts_with("Your draft of the answer there, not sent yet"), "{told}");
         assert!(told.contains("It holds 14 characters and the file plot.png, reading:\n> Half an answer"), "{told}");
         assert!(told.contains("\n- `to` #team with `thread` 1: 11 characters, reading:\n> Noon works."), "{told}");
-        // Bo cannot see the agent's conversation with Cy: where it is and how long, not its words.
-        assert!(told.contains("\n- `to` @cy, which Bo cannot see: 23 characters."), "{told}");
-        assert!(!told.contains("lunch at noon"), "{told}");
+        // Its own words, wherever they are, whoever asked.
+        assert!(told.contains("\n- `to` @cy: 23 characters, reading:\n> From Bo: lunch at noon?"), "{told}");
         // Not the one from before it was asked, nor the one of the other request.
         assert!(!told.contains("older note") && !told.contains("Another request"), "{told}");
-        // The admin sees every conversation.
         let for_ada = unsent(&state, agent, ada_user, (1, None), Some(since)).await.unwrap();
-        assert!(for_ada.contains("\n- `to` @cy: 23 characters, reading:\n> From Bo: lunch at noon?"), "{for_ada}");
+        assert_eq!(for_ada, told);
         // A new request (after a stop, say) is told only of its draft there; with none, nothing.
         let next = unsent(&state, agent, bo_user, (1, None), None).await.unwrap();
         assert!(next.contains("never sent") && !next.contains("elsewhere"), "{next}");
@@ -963,7 +834,7 @@ mod tests {
         assert_eq!(told_of(&draft("One".into()), false), "3 characters.");
         assert_eq!(told_of(&draft(String::new()), true), "no words.");
         let long = told_of(&draft(format!("{}END", "a".repeat(5_000))), true);
-        assert!(long.starts_with("5003 characters, ending (its last 4000 characters; `drafts` shows it whole):"), "{long}");
+        assert!(long.starts_with("5003 characters, ending (its last 4000 characters):"), "{long}");
         assert!(long.ends_with("aEND") && long.matches('a').count() < 4_100, "{long}");
     }
 

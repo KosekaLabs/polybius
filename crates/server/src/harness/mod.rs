@@ -25,6 +25,8 @@ pub mod setting;
 
 use std::{ffi::OsString, path::PathBuf};
 
+use polybius_protocol::ToolUse;
+
 /// The harnesses Polybius knows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -270,6 +272,82 @@ pub enum ToolKind {
     Other { name: String },
 }
 
+impl ToolKind {
+    /// The kind of use it is, in one word for everyone (`ToolUse`): a workspace tool by what it does (those that write
+    /// a message, the memory tools, those that look something up), any other MCP server's, or a tool unknown, working.
+    pub fn used(&self) -> ToolUse {
+        match self {
+            // (A skill is instructions it reads.)
+            ToolKind::Read { .. } | ToolKind::Skill { .. } => ToolUse::Reading,
+            ToolKind::Edit { .. } | ToolKind::Write { .. } => ToolUse::Editing,
+            ToolKind::Shell { .. } | ToolKind::Watch | ToolKind::StopCommand => ToolUse::Executing,
+            ToolKind::Search { .. } | ToolKind::Find { .. } | ToolKind::ToolSearch => ToolUse::Searching,
+            ToolKind::Fetch { .. } | ToolKind::WebSearch { .. } => ToolUse::Browsing,
+            ToolKind::Subagent { .. } => ToolUse::Delegating,
+            ToolKind::Plan { .. } => ToolUse::Planning,
+            ToolKind::Mcp { server, tool } if server == crate::agent_tools::SERVER => workspace_tool(tool),
+            ToolKind::Mcp { .. } | ToolKind::Other { .. } => ToolUse::Working,
+        }
+    }
+}
+
+/// The kind of use a workspace tool is (see `agent_tools`), by its name.
+fn workspace_tool(tool: &str) -> ToolUse {
+    match tool {
+        "draft" | "attach" | "send" | "post" | "tell" => ToolUse::Writing,
+        tool if crate::memory::tools::TOOLS.contains(&tool) => ToolUse::Remembering,
+        "update" | "server_run" => ToolUse::Executing,
+        "rollover" => ToolUse::Working,
+        // (The rest look something up: who is here, a conversation, the drafts, a party's rights, its sessions, a
+        // terminal, the server's files.)
+        _ => ToolUse::Reading,
+    }
+}
+
+/// The agent's own tool uses under way in a turn, as its harness's events tell them, in the order they began: each
+/// with its id (when the harness gives one) and the kind of use it is.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct OwnTools(Vec<(Option<String>, ToolUse)>);
+
+impl OwnTools {
+    /// Takes in what its harness said: a tool use of its own begins, or one ends (its result came back): the one of
+    /// that id, else the first begun without one; with no id, the first begun.
+    pub fn took(&mut self, event: &HarnessEvent) {
+        match event {
+            HarnessEvent::Tool { id, kind, own: true } => self.0.push((id.clone(), kind.used())),
+            HarnessEvent::ToolDone { id } => {
+                let ended = match id {
+                    Some(id) => self
+                        .0
+                        .iter()
+                        .position(|(began, _)| began.as_deref() == Some(id.as_str()))
+                        .or_else(|| self.0.iter().position(|(began, _)| began.is_none())),
+                    None => (!self.0.is_empty()).then_some(0),
+                };
+                if let Some(at) = ended {
+                    self.0.remove(at);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// None is under way any more (a turn begins or ends: whatever was missed).
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// How many are under way.
+    pub fn count(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The kind of the latest begun still under way, if any.
+    pub fn latest(&self) -> Option<ToolUse> {
+        self.0.last().map(|(_, used)| *used)
+    }
+}
+
 /// What Polybius answers a harness's own request (`HarnessEvent::Ask`) in `place`, for the agent `agent`: a subagent as
 /// the agent's limit allows (see `subagents`), anything else as the people decide in the conversation (`desk`, see
 /// `approvals`), refused when nobody can be asked (bypass, which asks about nothing but subagents).
@@ -339,5 +417,69 @@ mod tests {
         assert_eq!((Kind::ClaudeCode.name(), Kind::OpenCode.name()), ("Claude Code", "OpenCode"));
         // Both run.
         assert!(Kind::ClaudeCode.ready() && Kind::OpenCode.ready());
+    }
+
+    #[test]
+    fn each_tool_use_in_one_word() {
+        let used = |name: &str| claude_code::tool(name, &serde_json::json!({})).used();
+        assert_eq!(used("Read"), ToolUse::Reading);
+        for name in ["Edit", "MultiEdit", "Write", "NotebookEdit"] {
+            assert_eq!(used(name), ToolUse::Editing, "{name}");
+        }
+        for name in ["Bash", "BashOutput", "Monitor", "KillShell", "TaskStop"] {
+            assert_eq!(used(name), ToolUse::Executing, "{name}");
+        }
+        for name in ["Grep", "Glob", "ToolSearch"] {
+            assert_eq!(used(name), ToolUse::Searching, "{name}");
+        }
+        assert_eq!((used("WebFetch"), used("WebSearch")), (ToolUse::Browsing, ToolUse::Browsing));
+        assert_eq!((used("Task"), used("Agent")), (ToolUse::Delegating, ToolUse::Delegating));
+        assert_eq!(used("TodoWrite"), ToolUse::Planning);
+        // The workspace tools, by what they do.
+        let workspace = |tool: &str| used(&format!("mcp__{}__{tool}", crate::agent_tools::SERVER));
+        for tool in ["draft", "attach", "send", "post", "tell"] {
+            assert_eq!(workspace(tool), ToolUse::Writing, "{tool}");
+        }
+        for tool in ["remember", "recall", "forget", "memory_core"] {
+            assert_eq!(workspace(tool), ToolUse::Remembering, "{tool}");
+        }
+        for tool in ["read", "notices", "edits", "seen", "profile", "parties", "channels", "presence", "session"] {
+            assert_eq!(workspace(tool), ToolUse::Reading, "{tool}");
+        }
+        for tool in ["unmerged", "requests", "may", "sessions", "downloads", "terminal", "server_read"] {
+            assert_eq!(workspace(tool), ToolUse::Reading, "{tool}");
+        }
+        assert_eq!((workspace("update"), workspace("server_run")), (ToolUse::Executing, ToolUse::Executing));
+        // Anything else works.
+        assert_eq!(used("mcp__other__read"), ToolUse::Working);
+        assert_eq!(used("LSP"), ToolUse::Working);
+        assert_eq!(ToolKind::Other { name: String::new() }.used(), ToolUse::Working);
+    }
+
+    #[test]
+    fn the_latest_own_tool_use_under_way() {
+        let tool = |id: &str, kind: ToolKind, own| HarnessEvent::Tool { id: Some(id.into()), kind, own };
+        let done = |id: &str| HarnessEvent::ToolDone { id: Some(id.into()) };
+        let mut under_way = OwnTools::default();
+        assert_eq!(under_way.latest(), None);
+        // Two side by side: the latest shows, then the other once it ended.
+        under_way.took(&tool("t1", ToolKind::Read { path: String::new() }, true));
+        under_way.took(&tool("t2", ToolKind::Shell { command: String::new() }, true));
+        assert_eq!((under_way.count(), under_way.latest()), (2, Some(ToolUse::Executing)));
+        under_way.took(&done("t2"));
+        assert_eq!(under_way.latest(), Some(ToolUse::Reading));
+        // A subagent's tool uses are not its own; a result of a use not known ends nothing.
+        under_way.took(&tool("s1", ToolKind::Edit { path: String::new() }, false));
+        under_way.took(&done("t9"));
+        assert_eq!((under_way.count(), under_way.latest()), (1, Some(ToolUse::Reading)));
+        under_way.took(&done("t1"));
+        assert_eq!(under_way.latest(), None);
+        // Without ids, the first begun ends first.
+        under_way.took(&HarnessEvent::Tool { id: None, kind: ToolKind::Plan { doing: None }, own: true });
+        under_way.took(&HarnessEvent::Tool { id: None, kind: ToolKind::Watch, own: true });
+        under_way.took(&HarnessEvent::ToolDone { id: None });
+        assert_eq!((under_way.count(), under_way.latest()), (1, Some(ToolUse::Executing)));
+        under_way.clear();
+        assert_eq!(under_way.count(), 0);
     }
 }
