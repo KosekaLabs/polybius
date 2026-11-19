@@ -2976,6 +2976,14 @@
 		font-weight: 500;
 	}
 
+	/* A time written in UTC, shown in the reader's own time: the time as written in its tooltip. */
+	.local-time {
+		text-decoration: underline dotted;
+		text-decoration-color: rgb(var(--faint));
+		text-underline-offset: 0.2em;
+		cursor: help;
+	}
+
 	/* ---------------------------------------------------------------------------------------------------------------
 	 * Menus and notices.
 	 * ------------------------------------------------------------------------------------------------------------- */
