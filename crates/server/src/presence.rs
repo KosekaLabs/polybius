@@ -604,16 +604,29 @@ async fn ready_agents(state: &AppState) -> HashSet<Id> {
 /// first place, so it does not change from one look to the next), and its subagents at work are counted (as
 /// `subagents` counts them for its limit, in live sessions and other work alike: never background commands).
 fn agents_at_work() -> HashMap<Id, AtWork> {
+    let jobs = crate::jobs::snapshot()
+        .into_iter()
+        .map(|job| (crate::jobs::Seat::new((job.channel_id, job.thread_root), job.user_id), job.waiting));
+    at_work_among(crate::resident::activity(), jobs, crate::jobs::using_tools())
+}
+
+/// `agents_at_work`, from what each live session is doing (`resident::activity`), the pieces of work under way (each
+/// one's seat, and whether it waits its turn) and the tool uses of the work outside live sessions.
+pub(crate) fn at_work_among(
+    activity: Vec<(crate::jobs::Seat, bool, Option<ToolUse>, usize)>,
+    jobs: impl IntoIterator<Item = (crate::jobs::Seat, bool)>,
+    using_tools: Vec<(crate::jobs::Seat, ToolUse)>,
+) -> HashMap<Id, AtWork> {
     use crate::jobs::Seat;
     type Session = (bool, Option<ToolUse>, usize);
     let sessions: HashMap<Seat, Session> =
-        crate::resident::activity().into_iter().map(|(seat, turn, tool, tasks)| (seat, (turn, tool, tasks))).collect();
-    let using_tools: HashMap<Seat, ToolUse> = crate::jobs::using_tools().into_iter().collect();
+        activity.into_iter().map(|(seat, turn, tool, tasks)| (seat, (turn, tool, tasks))).collect();
+    let using_tools: HashMap<Seat, ToolUse> = using_tools.into_iter().collect();
     // Each agent's seat once, in order (an agent and a place: other agents in the same place are apart), and whether a
     // piece of work of its there is not waiting.
     let mut seats: HashMap<Seat, bool> = HashMap::new();
-    for job in crate::jobs::snapshot() {
-        *seats.entry(Seat::new((job.channel_id, job.thread_root), job.user_id)).or_default() |= !job.waiting;
+    for (seat, waiting) in jobs {
+        *seats.entry(seat).or_default() |= !waiting;
     }
     let mut seats: Vec<(Seat, bool)> = seats.into_iter().collect();
     seats.sort_unstable_by_key(|(seat, _)| (seat.place, seat.agent));

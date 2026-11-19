@@ -662,6 +662,11 @@ async fn run(
     }
     let printed = try_binary(&binary).await?;
     note(&log, &format!("The new binary answers: {printed}"));
+    // An agent's life, through the new version's own code (with a stand-in for its harness): a version that breaks
+    // the agents is never installed.
+    step(commit, words("Testing the agents"), started_at);
+    let tested = self_test(&binary).await?;
+    note(&log, &tested);
     let version = named(Some(&target.followed), commit);
     tell_agents(&format!(
         "The update to {version} finished building at {}, and the new version answers: Polybius installs it and \
@@ -835,6 +840,28 @@ async fn try_binary(binary: &Path) -> Result<String, String> {
         return Err(format!("the new binary does not work ({})", if said.is_empty() { printed } else { said }));
     }
     Ok(printed)
+}
+
+/// Runs the new binary's agents' self-test (`polybius self-test`, see `selftest`): what it said, or why it failed.
+async fn self_test(binary: &Path) -> Result<String, String> {
+    let mut command = Command::new(binary);
+    command.arg("self-test").env_clear().stdin(Stdio::null()).kill_on_drop(true);
+    if let Some(home) = home() {
+        command.env("HOME", home);
+    }
+    let output = match tokio::time::timeout(Duration::from_secs(180), command.output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(e)) => return Err(format!("the new version's agents' self-test did not run ({e})")),
+        Err(_) => return Err("the new version's agents' self-test did not end in time".into()),
+    };
+    let said = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if !output.status.success() {
+        let problem = String::from_utf8_lossy(&output.stderr);
+        let problem = problem.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("no word of why").trim();
+        let problem: String = problem.trim_start_matches("Error: ").chars().take(600).collect();
+        return Err(format!("the new version breaks the agents ({problem})"));
+    }
+    Ok(said)
 }
 
 /// Backs the workspace up before the new version migrates its database: a whole backup where backups go, if they go

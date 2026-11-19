@@ -49,8 +49,7 @@ impl ClaudeCode {
         program(bin).map(|program| ClaudeCode { program })
     }
 
-    /// Claude Code at `program`, as found (for the tests, which run none).
-    #[cfg(test)]
+    /// Claude Code at `program`, as found (for the tests and the agents' self-test, which run a stand-in for it).
     pub fn at(program: &Path) -> Self {
         ClaudeCode { program: program.to_path_buf() }
     }

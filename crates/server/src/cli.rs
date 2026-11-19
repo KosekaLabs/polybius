@@ -127,6 +127,8 @@ Commands:
   layout undo                  Puts a moved workspace back where it was, and keeps it there (the server stopped).
   layout cleanup               Removes what the old folder keeps once the workspace moved (its links, and what
                                `layout undo` needs).
+  self-test                    Runs the agents' self-test: an agent's life through the code that runs it, with a
+                               stand-in for its harness (no model). Every update runs it on the new version first.
   help                         Shows this.
 
 The workspace is DIR, else POLYBIUS_DATA, else ~/polybius once installed (./data otherwise). With the server running,
@@ -179,6 +181,13 @@ pub async fn run(args: Vec<String>) -> Result<()> {
             println!("{}", crate::deploy::version());
             Ok(())
         }
+        Some("self-test") => match crate::selftest::run(|line| println!("{line}")).await {
+            Ok(()) => {
+                println!("The agents' self-test passed.");
+                Ok(())
+            }
+            Err(problem) => bail!("The agents' self-test failed: {problem}"),
+        },
         Some("restore") => restore(&layout, &words[1..]).await,
         Some("agent") if words.get(1).is_some_and(|w| w == "sign-in") => agent_sign_in(&layout, &words[2..]).await,
         Some(_) => {
