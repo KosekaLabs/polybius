@@ -348,6 +348,11 @@ pub fn snapshot() -> Vec<AgentJob> {
     running().iter().map(|r| r.job.clone()).collect()
 }
 
+/// Whether a piece of work is under way at `seat` (waiting its turn or not).
+pub fn at_work_at(seat: Seat) -> bool {
+    running().iter().any(|r| Seat::new((r.job.channel_id, r.job.thread_root), r.job.user_id) == seat)
+}
+
 /// The seats where a piece of work under way, not waiting its turn, has a tool use of the agent's own under way, each
 /// with the kind of the latest begun.
 pub fn using_tools() -> Vec<(Seat, ToolUse)> {

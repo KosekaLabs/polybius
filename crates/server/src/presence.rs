@@ -598,7 +598,9 @@ async fn ready_agents(state: &AppState) -> HashSet<Id> {
 }
 
 /// What each agent at work is doing now, from the pieces of work under way and the live sessions: a turn runs where a
-/// piece of work is not waiting its turn (and, in a live session, a turn has begun or a message waits for one), a tool
+/// piece of work is not waiting its turn (and, in a live session, a turn has begun or a message waits for one), and
+/// one waiting its turn (for a free slot, or for the work before it in its place to end) shows at work too, never
+/// available while a message waits for it; a tool
 /// use of its own is under way in such a turn (the kind of the latest begun; at work in several places, that of the
 /// first place, so it does not change from one look to the next), and its subagents at work are counted (as
 /// `subagents` counts them for its limit, in live sessions and other work alike: never background commands).
@@ -621,12 +623,12 @@ fn agents_at_work() -> HashMap<Id, AtWork> {
         let entry = agents.entry(place.agent).or_default();
         match sessions.get(&place) {
             Some((turn, tool, tasks)) => {
-                entry.thinking |= working && *turn;
+                entry.thinking |= !working || *turn;
                 entry.tool = entry.tool.or(tool.filter(|_| working));
                 entry.tasks += u32::try_from(*tasks).unwrap_or(u32::MAX);
             }
             None => {
-                entry.thinking |= working;
+                entry.thinking = true;
                 entry.tool = entry.tool.or(using_tools.get(&place).copied().filter(|_| working));
                 entry.tasks += u32::try_from(crate::subagents::at_work_in(place)).unwrap_or(u32::MAX);
             }

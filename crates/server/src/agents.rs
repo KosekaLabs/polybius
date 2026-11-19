@@ -1237,7 +1237,10 @@ async fn carry(state: &AppState, config: &Agent, agent: &User, channel: Channel,
     } else {
         crate::pending::answered(&state.db, agent.id, &[message.id]).await;
     }
-    state.live.send(crate::chat::audience(&channel), thinking(false));
+    // (Not while another message there is at work or waits for its turn: its own still shows.)
+    if !crate::jobs::at_work_at(crate::jobs::Seat::new(place, agent.id)) {
+        state.live.send(crate::chat::audience(&channel), thinking(false));
+    }
 }
 
 /// Runs a request kept again (at start-up, or when a restart did not happen after all), in its place, by the agent it
