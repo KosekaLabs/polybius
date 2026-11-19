@@ -1638,6 +1638,8 @@
 	"{agent}'s commits were on {main} already.": "Les commits de {agent} étaient déjà sur {main}.",
 	"{agent}'s session closed.": "La session de {agent} s’est fermée.",
 	"{agent}'s session ended before it could answer.": "La session de {agent} s’est terminée avant de pouvoir répondre.",
+	"{agent}'s session ended on its own before its turn was over.": "La session de {agent} s’est arrêtée d’elle-même avant la fin de son tour.",
+	"{agent}'s session ended on its own while at work: {agent} carries on in a new session.": "La session de {agent} s’est arrêtée d’elle-même en plein travail : {agent} reprend dans une nouvelle session.",
 	"{agent}'s session reached its limit and was closed after a {overtime} grace.": "La session de {agent} a atteint sa limite et a été fermée après un délai de grâce de {overtime}.",
 	"{agent}'s session reached its {limit} limit and was closed after a {overtime} grace.": "La session de {agent} a atteint sa limite de {limit} et a été fermée après un délai de grâce de {overtime}.",
 	"{agent}'s session said nothing for {silence} with nothing of it at work, so it was taken as stuck and closed.": "La session de {agent} n’a rien dit pendant {silence} sans rien en cours, elle a donc été considérée comme bloquée et fermée.",
