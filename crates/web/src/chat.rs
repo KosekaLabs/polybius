@@ -918,6 +918,27 @@ fn scroll_to_end(node: NodeRef) {
     }
 }
 
+/// Scrolls the element to its end smoothly, once the browser has laid out what was just added: one's own message just
+/// sent glides into view right above the emptied message box, wherever the conversation stood.
+fn glide_to_end(node: NodeRef) {
+    use wasm_bindgen::JsCast;
+    let Some(element) = node.try_get().and_then(|n| n.dyn_into::<web_sys::Element>().ok()) else {
+        return;
+    };
+    let callback = wasm_bindgen::closure::Closure::once_into_js(move || {
+        let reduce = web_sys::window()
+            .and_then(|w| w.match_media("(prefers-reduced-motion: reduce)").ok().flatten())
+            .is_some_and(|m| m.matches());
+        let options = web_sys::ScrollToOptions::new();
+        options.set_top(f64::from(element.scroll_height()));
+        options.set_behavior(if reduce { web_sys::ScrollBehavior::Instant } else { web_sys::ScrollBehavior::Smooth });
+        element.scroll_to_with_scroll_to_options(&options);
+    });
+    if let Some(window) = web_sys::window() {
+        let _ = window.request_animation_frame(callback.unchecked_ref());
+    }
+}
+
 /// Keeps the others' live drafts in a place in view as they grow, unless the person scrolled up to read.
 fn follow_drafts(store: Store, channel_id: Id, thread_root: Option<Id>, list: NodeRef) {
     let size = create_selector(move || {
@@ -1260,14 +1281,20 @@ pub fn Conversation() -> View {
     });
     crate::reads::follow(store);
 
-    // Keep the newest message in view as messages arrive, unless the person scrolled up to read.
+    // Keep the newest message in view as messages arrive, unless the person scrolled up to read; one's own message
+    // just sent always glides into view, right above the emptied message box.
     let last_count = create_signal(0usize);
     create_effect(move || {
         let count = store.messages.with(Vec::len);
         let grew_at_end = count > last_count.get_untracked();
         let opened = last_count.get_untracked() == 0;
         last_count.set(count);
-        if opened || (grew_at_end && at_end(list)) {
+        let mine = store.messages.with(|m| m.last().is_some_and(|m| m.author_id == store.me_id()));
+        if opened {
+            scroll_to_end(list);
+        } else if grew_at_end && mine {
+            glide_to_end(list);
+        } else if grew_at_end && at_end(list) {
             scroll_to_end(list);
         }
     });
@@ -1458,9 +1485,14 @@ pub fn ThreadPanel() -> View {
             read_marks.set(read);
         }
     });
+    let last_replies = create_signal(0usize);
     create_effect(move || {
-        replies.track();
-        if at_end(list) {
+        let (count, mine) = replies.with(|r| (r.len(), r.last().is_some_and(|row| row.message.author_id == store.me_id())));
+        let grew = count > last_replies.get_untracked();
+        last_replies.set(count);
+        if grew && mine {
+            glide_to_end(list);
+        } else if at_end(list) {
             scroll_to_end(list);
         }
     });
