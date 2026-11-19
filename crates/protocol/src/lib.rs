@@ -524,6 +524,10 @@ pub struct PartyStatus {
     /// then name.
     #[serde(default)]
     pub on: Vec<OnDevice>,
+    /// An agent offline (no turn nor subagent of its running) that is set up and ready to work (signed in, able to
+    /// run): shown available, its own quiet mark, rather than as gone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ready: bool,
 }
 
 /// What a person is doing in a conversation (or a thread in it), as the others there see it.

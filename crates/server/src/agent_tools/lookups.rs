@@ -258,6 +258,8 @@ pub(super) async fn presence(state: &AppState, caller: &Caller, arguments: &Valu
             shown["presence"] = json!(match status.presence {
                 Presence::Online => "online",
                 Presence::Idle => "idle",
+                // (An agent set up and ready to work, none of its turns or subagents running.)
+                Presence::Offline if status.ready => "available",
                 Presence::Offline => "offline",
             });
             if let Some(at) = status.last_online.filter(|_| status.presence != Presence::Online) {

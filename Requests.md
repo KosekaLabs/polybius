@@ -14,7 +14,6 @@ Open requests for Polybius, newest batch first. From 2026-11-18 they are **Monda
 
 5. **(22:23) One look for a recording, before and after sending.** The recording as it looks in the message box once finished is the design Amon likes, but it cannot be replayed there, nor scrubbed to a point. Once sent, it looks quite different (a design he likes much less) but can be played, paused and scrubbed. Make them one: the unsent recording's look, with all of the sent one's controls (play, pause, scrub to any point), the same before and after sending, as attached pictures and files already are. Goes with the earlier request to make recordings elements of the message box.
 
-8. **(22:31, to decide with Amon) What an idle agent shows.** An agent is "offline" in the sidebar unless a turn or its subagents are running (the rule of 2026-11-15), so a new agent that is signed in and ready (Monday) reads as offline, which looks like it is broken. A proposal: show an agent that is set up and ready as available (its own quiet mark, not offline), and online while it works.
 
 ## 2026-11-18, from Amon (21:49–21:51 UTC), for phones and computers
 

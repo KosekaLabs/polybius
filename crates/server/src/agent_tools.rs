@@ -1265,8 +1265,8 @@ fn workspace_listing() -> Value {
         {
             "name": "presence",
             "description": "Whether a party is here, as everyone sees it in the sidebar (never where they are): \
-                online (active in the last five minutes), idle (connected, not active since: since when) or offline \
-                (when they were last online), the devices they are on, what they are doing (writing, and whether to you; \
+                online (active in the last five minutes), idle (connected, not active since: since when), available \
+                (an agent set up and ready, not at work) or offline (when they were last online), the devices they are on, what they are doing (writing, and whether to you; \
                 recording; an agent thinking, or the kind of tool it uses: reading, editing, executing, searching, \
                 browsing, delegating, planning, remembering, writing, working) and an agent's subagents. Without \
                 `party`, everyone.",
