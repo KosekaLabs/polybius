@@ -301,7 +301,7 @@ fn corpus_of(messages: &[Message], me: Id, is_agent: impl Fn(Id) -> bool) -> (St
     let start = messages.len().saturating_sub(CORPUS_MESSAGES);
     let items = messages[start..]
         .iter()
-        .filter(|m| !is_agent(m.author_id) && !m.by_polybius && m.push.is_none())
+        .filter(|m| !is_agent(m.author_id) && !m.by_polybius && m.push.is_none() && m.notice.is_none())
         .map(|m| {
             let text = marks::parts(&m.body)
                 .into_iter()
