@@ -726,6 +726,45 @@
 			right 0.42s var(--ease-out);
 	}
 
+	/* Something unread in another conversation, on a phone (chat.rs): a soft glow of the theme's accent from the
+	   screen's top down past the header, over the header's blur and under its row. It fades in as the first such thing
+	   comes; there from the first frame when a conversation opens with something unread elsewhere. None on a computer,
+	   where the sidebar shows it. */
+	.unread-glow {
+		position: absolute;
+		top: 0;
+		left: calc(-1 * var(--reach-left, 0px));
+		right: calc(-1 * var(--reach-right, 0px));
+		z-index: 25;
+		display: none;
+		height: calc(var(--header-height, 64px) + var(--header-ramp));
+		background-image: linear-gradient(
+			to bottom,
+			color-mix(in srgb, rgb(var(--accent)) 26%, transparent) 0%,
+			color-mix(in srgb, rgb(var(--accent)) 10%, transparent) 55%,
+			transparent 100%
+		);
+		opacity: 0;
+		pointer-events: none;
+		transition: opacity 0.9s var(--ease-out);
+	}
+
+	.unread-glow.on {
+		opacity: 1;
+	}
+
+	@media (max-width: 767px) {
+		.unread-glow {
+			display: block;
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.unread-glow {
+			transition: none;
+		}
+	}
+
 	.menu-blur.upper {
 		top: 0;
 		z-index: 20;
