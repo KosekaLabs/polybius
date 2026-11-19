@@ -452,6 +452,10 @@ fn message_view(
     // A notice of Polybius's own (about the agent, its author: its work stopped, failed or was cut short, where its
     // changes went) is shown as Polybius's, never as the agent's: Polybius's mark and name, its words quieter.
     let by_polybius = initial.by_polybius;
+    // An update's notice (or a rollback's) is Polybius's too, as distinct from what someone wrote as a push is: its
+    // words in a card of their own, whoever started it named under them.
+    let update = initial.is_update();
+    let polybius_speaks = by_polybius || update;
     let editable = mine && push.is_none() && initial.pull.is_none() && !by_polybius && initial.notice.is_none();
     // What a message says is copied as it was written (its Markdown); a card's text is not what it shows.
     let copyable = push.is_none() && initial.pull.is_none() && initial.permission.is_none();
@@ -470,7 +474,7 @@ fn message_view(
     // A pull request's card holds its discussion: it is closed, never deleted.
     let may_delete = if initial.pull.is_some() {
         false
-    } else if initial.push.is_some() || by_polybius {
+    } else if initial.push.is_some() || polybius_speaks {
         moderates
     } else {
         mine || moderates
@@ -701,6 +705,17 @@ fn message_view(
                 }
                 let body_view = if html.is_empty() {
                     view! {}
+                } else if update {
+                    let starter = trf("Started by {name}", &[("name", &name.get_clone_untracked())]);
+                    view! {
+                        div(class="push-card update-card") {
+                            div(class="flex items-start gap-1/2 text-sm text-text") {
+                                (icon("refresh-circle", "mt-1/4 h-4 w-4 flex-none opacity-70"))
+                                div(class="message-body min-w-0 break-words leading-relaxed", dangerously_set_inner_html=html, on:click=crate::notes::follow_link)
+                            }
+                            p(class="pl-5 text-xs text-faint") { (starter) }
+                        }
+                    }
                 } else {
                     let look = if by_polybius {
                         "message-body break-words text-sm leading-relaxed text-muted"
@@ -725,7 +740,7 @@ fn message_view(
             })
         },
     };
-    let lead = if with_header && by_polybius {
+    let lead = if with_header && polybius_speaks {
         view! {
             span(class="grid h-9 w-9 flex-none place-items-center rounded-full glass-chip", title="Polybius") {
                 img(src="/icons/icon.svg", alt="", class="h-4 w-4")
@@ -736,7 +751,7 @@ fn message_view(
     } else {
         view! { span(class="block w-9 pt-1/3 text-center text-[10px] tabular-nums text-faint opacity-0 transition-opacity group-hover:opacity-100") { (time::clock(at)) } }
     };
-    let header = if with_header && by_polybius {
+    let header = if with_header && polybius_speaks {
         view! {
             p(class="flex items-baseline gap-1") {
                 span(class="text-sm font-semibold text-muted") { "Polybius" }
@@ -863,13 +878,14 @@ fn rows(messages: &[Message]) -> Vec<Row> {
     for message in messages {
         let new_day = previous.is_none_or(|p| !time::same_day(p.created_at, message.created_at));
         // A commit notice heads a group of its own, apart from what its author says (it is posted as theirs), as does a
-        // notice of Polybius's own, apart from what its agent says.
+        // notice of Polybius's own, apart from what its agent says, and an update's, apart from what its starter says.
         let with_header = new_day
             || previous.is_none_or(|p| {
                 p.author_id != message.author_id
                     || message.created_at - p.created_at > GROUP_MS
                     || p.push.is_some() != message.push.is_some()
                     || p.by_polybius != message.by_polybius
+                    || p.is_update() != message.is_update()
             });
         rows.push(Row { message: message.clone(), with_header, day: new_day.then(|| time::day(message.created_at)) });
         previous = Some(message);

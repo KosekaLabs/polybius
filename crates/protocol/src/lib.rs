@@ -1295,6 +1295,13 @@ impl Message {
     pub fn is_own(&self, me: Id) -> bool {
         !self.by_polybius && self.push.as_ref().and_then(|p| p.made_by).unwrap_or(self.author_id) == me
     }
+
+    /// Whether it is the notice of an update (or a rollback) of Polybius: Polybius's words, kept as from whoever
+    /// started it (their own doing, see `is_own`), shown as Polybius's with them named as its starter, never as words
+    /// they wrote.
+    pub fn is_update(&self) -> bool {
+        self.notice.is_some() && !self.by_polybius && self.push.is_none()
+    }
 }
 
 /// What `GET /api/messages/{id}/edits` answers: a message's versions as Polybius kept them, oldest first. The first is

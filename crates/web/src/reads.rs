@@ -350,9 +350,10 @@ fn listen(store: Store) {
 
 /// Tells the server how far the person reads, as long as the conversation view lives: where the page shows the
 /// conversation's messages or a thread while it is in front of them (on a phone, not under the menu), up to the newest
-/// message there. A place whose newest message is the person's own doing (`Message::is_own`) is read already: posting
-/// it read up to it, and nothing of one's own is ever new. The agent's commits in their name are not their doing: read
-/// here, they are read.
+/// message there, whoever's it is. Even when it is the person's own doing (`Message::is_own`): what they typed marks
+/// them read up to it as it is posted, but what Polybius posts as theirs (an update's notice, a push from their own
+/// git, a merge) does not, and a message of someone else's before it would stay unread for ever, its ring coming back
+/// at every reload until someone else wrote. (Told only if the server does not know it already, see `known`.)
 pub fn follow(store: Store) {
     listen(store);
     create_effect(move || {
@@ -361,18 +362,14 @@ pub fn follow(store: Store) {
             return;
         }
         let Some(channel) = store.current.get() else { return };
-        let me = store.me_id();
-        let newest = store.messages.with(|m| m.last().filter(|m| m.channel_id == channel).map(|m| (m.id, m.is_own(me))));
-        if let Some((newest, false)) = newest {
+        let newest = store.messages.with(|m| m.last().filter(|m| m.channel_id == channel).map(|m| m.id));
+        if let Some(newest) = newest {
             want(store, (channel, None), newest);
         }
         let thread = store.thread.with(|t| {
-            t.as_ref().filter(|t| t.root.channel_id == channel).map(|t| {
-                let newest = t.replies.last().unwrap_or(&t.root);
-                (t.root.id, newest.id, newest.is_own(me))
-            })
+            t.as_ref().filter(|t| t.root.channel_id == channel).map(|t| (t.root.id, t.replies.last().unwrap_or(&t.root).id))
         });
-        if let Some((root, newest, false)) = thread {
+        if let Some((root, newest)) = thread {
             want(store, (channel, Some(root)), newest);
         }
     });
@@ -538,6 +535,19 @@ mod tests {
         standing.read_to(7, 10);
         standing.hear(ME, &posted_with(11, ME, serde_json::json!({ "by_polybius": true })));
         assert!(standing.is_unread(7));
+    }
+
+    #[test]
+    fn what_came_before_ones_own_notice_is_read_once_read_up_to_it() {
+        // Someone's message, then an update's notice in one's name (one's own doing, never new itself).
+        let mut standing = Standing::default();
+        standing.take(&[state(Some(5), None)]);
+        standing.hear(ME, &posted(6, BO, None));
+        standing.hear(ME, &posted_with(7, ME, serde_json::json!({ "notice": { "paragraphs": [] } })));
+        assert!(standing.is_unread(7));
+        // The page reads up to the newest message shown, whoever's (`follow`): both are read.
+        standing.read_to(7, 7);
+        assert!(!standing.is_unread(7));
     }
 
     fn state(read: Option<Id>, newest: Option<Id>) -> ReadState {
