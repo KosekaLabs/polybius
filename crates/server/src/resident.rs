@@ -305,8 +305,11 @@ struct Session {
     limits: Mutex<Limits>,
     stdin: tokio::sync::Mutex<Option<Input>>,
     state: Mutex<State>,
-    /// It is asked to end once idle.
+    /// It is asked to end once idle, taking no more messages meanwhile.
     retiring: AtomicBool,
+    /// It renews itself once idle (taken back from another version, see `renew_when_idle`): it closes then, as a
+    /// retiring one does, but takes messages until then.
+    renewing: AtomicBool,
     /// It is asked to roll over: to end once its turn ends, its background tasks having its overtime at most.
     rolling: AtomicBool,
     /// When it was first found rolling with no turn under way: its overtime runs from then.
@@ -353,11 +356,16 @@ impl Session {
         self.tools().count() > 0 || crate::subagents::at_work_in(self.seat) > 0
     }
 
+    /// Whether it closes once idle: it retires, or renews itself.
+    fn ends_when_idle(&self) -> bool {
+        self.retiring.load(Ordering::SeqCst) || self.renewing.load(Ordering::SeqCst)
+    }
+
     /// Whether it should close now, and why.
     fn closing(&self, state: &State, now: Instant) -> Option<Why> {
         match closing(state, now, &self.limits(), self.working()) {
             None | Some(Why::Idle) if self.rolling.load(Ordering::SeqCst) => self.rolled(state, now),
-            None if self.retiring.load(Ordering::SeqCst) && state.idle() => Some(Why::Retired),
+            None if self.ends_when_idle() && state.idle() => Some(Why::Retired),
             why => why,
         }
     }
@@ -446,10 +454,11 @@ pub fn keepers() -> std::collections::HashSet<u32> {
 }
 
 /// A place's session closes once it has nothing to do, as a retired one does, without waiting for it (one taken back
-/// after an update renews itself so: see `work::session::adopt`). Answers whether one was live there.
+/// after an update renews itself so: see `work::session::adopt`); until then it takes messages, so one whose background
+/// tasks run for hours keeps answering meanwhile. Answers whether one was live there.
 pub fn renew_when_idle(seat: Seat) -> bool {
     let Some(session) = find(seat) else { return false };
-    session.retiring.store(true, Ordering::SeqCst);
+    session.renewing.store(true, Ordering::SeqCst);
     session.check.notify_one();
     true
 }
@@ -596,6 +605,7 @@ fn new_session(seat: Seat, asker: Id, limits: Limits, protocol: Box<dyn Protocol
         stdin: tokio::sync::Mutex::new(Some(input)),
         state: Mutex::new(state),
         retiring: AtomicBool::new(false),
+        renewing: AtomicBool::new(false),
         rolling: AtomicBool::new(false),
         wrapped: Mutex::new(None),
         stop: Notify::new(),
@@ -942,7 +952,7 @@ fn take_events(
             (state.idle(), first)
         };
         // (A retiring session, or one rolling over, that has nothing left to do closes now.)
-        if idle && (session.retiring.load(Ordering::SeqCst) || session.rolling.load(Ordering::SeqCst)) {
+        if idle && (session.ends_when_idle() || session.rolling.load(Ordering::SeqCst)) {
             session.check.notify_one();
         }
         if first {
@@ -1745,6 +1755,38 @@ done
         assert!(seen.contains(&Happening::Result { text: "It finished.".into(), is_error: false }));
         tokio::time::timeout(Duration::from_secs(2), retiring).await.unwrap().unwrap();
         std::fs::remove_dir_all(folder("retire")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_renewing_session_takes_messages_until_it_is_idle() {
+        let place = Seat::new((9016, None), 7);
+        let (sender, mut events) = mpsc::unbounded_channel();
+        spawn_with(place, 7, fake_claude("renew"), data(), sender, QUICK).unwrap();
+        // Taken back from another version while its background task runs: it renews itself once idle, and meanwhile
+        // still takes messages (its background tasks may run for hours).
+        send(place, "hold it in the background").await.unwrap();
+        loop {
+            if let Happening::Result { .. } = next(&mut events).await {
+                break;
+            }
+        }
+        assert!(renew_when_idle(place));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(is_live(place));
+        assert_eq!(send(place, "hello").await, Ok(()));
+        let mut seen = Vec::new();
+        loop {
+            match next(&mut events).await {
+                Happening::Closed { why } => {
+                    assert_eq!(why, Some(Why::Retired));
+                    break;
+                }
+                happening => seen.push(happening),
+            }
+        }
+        assert!(seen.contains(&Happening::Result { text: "Done.".into(), is_error: false }), "{seen:?}");
+        assert!(!is_live(place));
+        std::fs::remove_dir_all(folder("renew")).unwrap();
     }
 
     #[tokio::test]
