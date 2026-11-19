@@ -289,9 +289,9 @@ fn split(view_ref: NodeRef, height: Signal<Option<f64>>) -> View {
     }
 }
 
-/// The view's header, a conversation's: the menu button (on a phone, or with the sidebar retracted), the server's badge,
-/// its name and what the stats say of it; on a phone with both parts, the choice between them.
-fn header(store: Store, monitor: Monitor, terminals: Terminals, both: ReadSignal<bool>, watching: ReadSignal<bool>) -> View {
+/// The view's header, a conversation's: the server's badge, its name and what the stats say of it; on a phone with both
+/// parts, the choice between them.
+fn header(monitor: Monitor, terminals: Terminals, both: ReadSignal<bool>, watching: ReadSignal<bool>) -> View {
     let subtitle = move || {
         if watching.get() {
             untrack(|| crate::monitor::header_line(monitor))
@@ -318,7 +318,6 @@ fn header(store: Store, monitor: Monitor, terminals: Terminals, both: ReadSignal
     view! {
         header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height") {
             div(class="flex h-[var(--entry-height)] w-full items-center gap-1 pl-1/3") {
-                (crate::app::menu_button(store))
                 (crate::ui::channel_badge(Some("server-minimalistic".to_owned()), "h-9 w-9 flex-none", "h-[18px] w-[18px]"))
                 div(class="min-w-0 flex-1 px-1/3") {
                     h1(class="truncate text-[15px] font-semibold leading-tight tracking-tight") { (tr("Server")) }
@@ -411,7 +410,7 @@ pub fn ServerView() -> View {
 
     view! {
         section(r#ref=view_ref, class=class, style=style, data-part=part, aria-label=tr("Server")) {
-            (header(store, monitor, terminals, both, watching))
+            (header(monitor, terminals, both, watching))
             div(class="server-body", "inert"=move || crate::ui::inert(state.get() == Link::Down)) {
                 (stats)
                 (line)

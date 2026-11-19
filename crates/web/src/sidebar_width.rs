@@ -2,8 +2,8 @@
 //! edge with the arrow keys once it has the keyboard; a double click puts back the usual width. The width is kept on
 //! this device and set on the page's root as `--sidebar-chosen` (index.html sets it before the first paint, so nothing
 //! moves as the page loads); themes.css keeps it within bounds as `--sidebar-width`, which the sidebar, its edge and the
-//! main area beside it follow. On a phone, or in a window as narrow, the sidebar is a drawer and none of this applies;
-//! retracted, the sidebar has no edge to drag, and comes back at the width chosen.
+//! main area beside it follow. On a phone, or in a window as narrow, the sidebar is a drawer and none of this applies.
+//! On a computer it always stays: it is never put away, only made wider or narrower.
 
 use std::{cell::Cell, rc::Rc};
 

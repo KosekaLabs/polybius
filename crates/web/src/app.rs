@@ -349,32 +349,6 @@ pub fn tab_title(space: &str, place: Option<&str>, unread: usize) -> String {
     if unread > 0 { format!("({unread}) {base}") } else { base }
 }
 
-/// The button that brings the sidebar back, at the start of a main pane's header, on a computer while the sidebar is
-/// retracted. Never on a phone, where a swipe brings it in from every view and the header takes the whole width
-/// (`.menu-button`, styles.css). A drop on it when another conversation than the one open has something new (the one
-/// open shows no ring in the sidebar).
-pub fn menu_button(store: Store) -> View {
-    let elsewhere = move || {
-        let open = store.current.get();
-        store.unread.with(|u| u.iter().any(|id| Some(*id) != open))
-    };
-    view! {
-        button(
-            r#type="button",
-            class=move || if store.sidebar_retracted.get() { "menu-button btn btn-icon btn-glass relative" } else { "hidden" },
-            aria-label=tr("Open the menu"),
-            title=tr("Open the menu"),
-            // (A press leaves the focus where it was: the message box keeps it, and Polybius's own keyboard stays,
-            // under the sidebar's veil, as the system's does.)
-            on:mousedown=|e: web_sys::MouseEvent| e.prevent_default(),
-            on:click=move |_| store.show_sidebar(),
-        ) {
-            (icon("hamburger-menu", "h-5 w-5"))
-            (if elsewhere() { view! { span(class="dot absolute top-1/3 right-1/3") } } else { view! {} })
-        }
-    }
-}
-
 #[component]
 pub fn App() -> View {
     appearance::follow_system();
@@ -401,7 +375,6 @@ pub fn App() -> View {
     let phase = create_selector(move || store.phase.get());
     let screen = create_selector(move || store.screen.get());
     let sidebar_open = create_selector(move || store.sidebar_open.get());
-    let retracted = create_selector(move || store.sidebar_retracted.get());
     let title = create_selector(move || {
         let space = store.space.with(|s| s.name.clone());
         let place = match store.screen.get() {
@@ -488,7 +461,7 @@ pub fn App() -> View {
             },
             Phase::SignedOut => view! { Welcome() },
             Phase::Ready => view! {
-                div(class=move || if retracted.get() { "app-root sidebar-retracted" } else { "app-root" }) {
+                div(class="app-root") {
                     // On a phone the sidebar slides in over the conversation, over a blur that follows it in and out
                     // (a finger dragging it included); from md up it stays.
                     div(
@@ -500,8 +473,7 @@ pub fn App() -> View {
                     )
                     aside(class=move || {
                         let open = if sidebar_open.get() { "" } else { " closed" };
-                        let retracted = if retracted.get() { " retracted" } else { "" };
-                        format!("sidebar-pane glass pane layered{open}{retracted}")
+                        format!("sidebar-pane glass pane layered{open}")
                     }) {
                         Sidebar()
                     }

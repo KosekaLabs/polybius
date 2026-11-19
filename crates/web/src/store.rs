@@ -24,8 +24,9 @@ const LAST_CHANNEL_KEY: &str = "polybius-channel";
 /// Where a page once kept the latest message it had seen in each conversation, when what was unread was the device's:
 /// cleared as the page loads.
 const OLD_SEEN_KEY: &str = "polybius-seen";
-/// Whether the sidebar is retracted on a computer, kept on this device.
-const RETRACTED_KEY: &str = "polybius-sidebar-retracted";
+/// Where a page once kept whether the sidebar was retracted on a computer, when it could be: cleared as the page
+/// loads (it always stays now).
+const OLD_RETRACTED_KEY: &str = "polybius-sidebar-retracted";
 
 thread_local! {
     /// How many of the admin's changes to the channels' order are on their way to the server.
@@ -309,8 +310,6 @@ pub struct Store {
     pub notice: Signal<Option<String>>,
     /// The sidebar, on a phone: shown over the conversation, or hidden.
     pub sidebar_open: Signal<bool>,
-    /// The sidebar, on a computer: retracted, or there (kept on this device).
-    pub sidebar_retracted: Signal<bool>,
     /// The conversation's messages, or its project folder.
     pub pane: Signal<Pane>,
     /// The project folder's entries.
@@ -441,9 +440,6 @@ impl Store {
             last_contact: create_signal(None),
             notice: create_signal(None),
             sidebar_open: create_signal(false),
-            sidebar_retracted: create_signal(
-                storage().and_then(|s| s.get_item(RETRACTED_KEY).ok().flatten()).is_some_and(|v| v == "1"),
-            ),
             pane: create_signal(Pane::Chat),
             tree: create_signal(Vec::new()),
             open_path: create_signal(None),
@@ -530,30 +526,9 @@ impl Store {
         channel.members.iter().copied().find(|id| *id != me)
     }
 
-    /// Puts the sidebar away: on a phone it slides off the conversation, on a computer it retracts (until brought back,
-    /// on this device).
+    /// Puts the sidebar away, on a phone (it slides off the conversation). On a computer it always stays.
     pub fn hide_sidebar(&self) {
-        if narrow() {
-            self.sidebar_open.set(false);
-        } else {
-            self.retract(true);
-        }
-    }
-
-    /// Brings the sidebar back: over the conversation on a phone, beside it on a computer.
-    pub fn show_sidebar(&self) {
-        if narrow() {
-            self.sidebar_open.set(true);
-        } else {
-            self.retract(false);
-        }
-    }
-
-    fn retract(&self, retracted: bool) {
-        self.sidebar_retracted.set(retracted);
-        if let Some(storage) = storage() {
-            let _ = if retracted { storage.set_item(RETRACTED_KEY, "1") } else { storage.remove_item(RETRACTED_KEY) };
-        }
+        self.sidebar_open.set(false);
     }
 
     /// Where the person signed in stands: their role in the workspace and their powers (tracked), if anyone is.
@@ -700,6 +675,7 @@ impl Store {
         });
         if let Some(s) = storage() {
             let _ = s.remove_item(OLD_SEEN_KEY);
+            let _ = s.remove_item(OLD_RETRACTED_KEY);
         }
         if !initial && let Some(id) = self.current.get_untracked().filter(|id| self.channel(*id).is_some()) {
             self.refresh_conversation(id);

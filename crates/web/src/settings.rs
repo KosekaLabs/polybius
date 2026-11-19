@@ -1499,7 +1499,6 @@ pub fn Settings() -> View {
             div(class="menu-blur upper", data-blur="to top", aria-hidden="true")
             header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height") {
                 div(class="mx-auto flex h-[var(--entry-height)] w-full max-w-2xl items-center gap-1") {
-                    (crate::app::menu_button(store))
                     h1(class="flex-1 pl-1/3 text-xl font-semibold tracking-tight") { (tr("Settings")) }
                     button(r#type="button", class="btn btn-glass", on:click=move |_| crate::ui::cross_fade(move || store.screen.set(crate::store::Screen::Chat))) {
                         (icon("close-circle", "h-[18px] w-[18px]")) (tr("Close"))
