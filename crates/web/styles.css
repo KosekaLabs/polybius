@@ -64,7 +64,7 @@
 	   device asks for the bar over the app in every mode (Settings, Appearance, "Top of the screen": a test of what iOS
 	   really draws there), whose clock shows as iOS draws it. */
 	@media (display-mode: standalone) {
-		:root[data-mode="light"]:not([data-status-bar="under"]) body::after {
+		:root[data-mode="light"][data-status-bar="auto"] body::after {
 			content: "";
 			position: fixed;
 			top: 0;
@@ -73,6 +73,24 @@
 			z-index: 300;
 			height: env(safe-area-inset-top, 0px);
 			background-image: linear-gradient(to bottom, rgb(0 0 0 / 0.5), rgb(0 0 0 / 0.38) 60%, rgb(0 0 0 / 0));
+			pointer-events: none;
+		}
+	}
+
+	/* Over the app on a band of its own background (Settings, Appearance, "Top of the screen": "On a band of the
+	   background"; index.html): as tall as the status bar, solid, at the screen's top, over all. A try: iOS 26 draws a
+	   blur of its own under its bar that reaches a little below it, over the page, and takes, where it can, the colour
+	   of what touches the screen's top instead. */
+	@media (display-mode: standalone) {
+		:root[data-status-bar="band"] body::before {
+			content: "";
+			position: fixed;
+			top: 0;
+			right: 0;
+			left: 0;
+			z-index: 300;
+			height: env(safe-area-inset-top, 0px);
+			background-color: rgb(var(--bg));
 			pointer-events: none;
 		}
 	}
