@@ -2,7 +2,10 @@
 //! the main branch got meanwhile, work stopped or cut short by a restart, work kept from an earlier request, commits
 //! held for their authorship (see `authorship`). Each such branch is kept in the database until its commits reach the
 //! main branch (or the branch is gone), and the agent is told of the ones it may merge as each of its turns begins, so
-//! none is forgotten; those held for their authorship it is told to leave, for a head decides them.
+//! none is forgotten; those held for their authorship it is told to leave, for a head decides them. Each branch is its
+//! agent's, by its name (`<username>/…`, see `work::branch_off`): an agent is told only of its own. When someone else's
+//! change to a channel's repository (a person's push, a pull request merged, another agent's work) takes one of them
+//! onto the main branch, or deletes it, its agent is told so where that work was asked (see `after_change`).
 
 use std::collections::{HashMap, hash_map::Entry};
 
@@ -115,9 +118,69 @@ async fn kept(state: &AppState, channel: Option<Id>) -> Vec<Unmerged> {
     found
 }
 
+/// Whether `branch` is the agent `username`'s (`<username>/…`).
+pub(crate) fn is_of(branch: &str, username: &str) -> bool {
+    branch.strip_prefix(username).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// What became of a kept branch that is no longer kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Gone {
+    /// Its commits are on its channel's main branch (named).
+    Merged(String),
+    /// The branch is gone, or its repository.
+    Deleted,
+}
+
 /// Forgets the branches (of one channel, or of all) whose commits have reached their channel's main branch, or which
 /// are gone. Answers those left, each with the name of its channel's main branch.
 pub(crate) async fn sweep(state: &AppState, channel: Option<Id>) -> Vec<(Unmerged, String)> {
+    swept(state, channel).await.0
+}
+
+/// After `by` changed the repository of the channel `channel` (a push, a pull request merged, an agent's work brought
+/// in): the agents' branches there that the change took onto the main branch, or deleted, are forgotten, and each
+/// agent whose branch it was, unless it made the change itself, is told so, where that work was asked (into its
+/// session there, its turn under way or else its next input, never a turn of its own; kept for its `notices` tool).
+pub(crate) async fn after_change(state: &AppState, channel: Id, by: &User) {
+    let gone = swept(state, Some(channel)).await.1;
+    if gone.is_empty() {
+        return;
+    }
+    let agents = crate::agents::all(state).await;
+    let name = match crate::chat::channel_by_id(&state.db, channel).await {
+        Ok(Some(channel)) => format!("#{}", channel.shown_name()),
+        _ => "its channel".to_owned(),
+    };
+    for (branch, how) in gone {
+        let Some(agent) = agents.iter().find(|a| is_of(&branch.branch, &a.username)) else { continue };
+        if agent.id == by.id {
+            continue;
+        }
+        let said = told_gone(&by.display_name, &branch.branch, &name, &how);
+        let at = branch.place.unwrap_or((channel, None));
+        // (Its work was for whom asked it there; the notice is the agent's own to act on.)
+        crate::work::note_for(state, at, agent.id, by.id, &said).await;
+        tracing::info!("{} was told that {} took its branch {} off its list", agent.username, by.username, branch.branch);
+    }
+}
+
+/// What an agent is told when `by` took its branch `branch` (in the channel `channel`) off its list (`how`).
+fn told_gone(by: &str, branch: &str, channel: &str, how: &Gone) -> String {
+    match how {
+        Gone::Merged(main) => format!(
+            "{by} brought your branch {branch} into {main} in {channel}: its commits are on {main} now, and it is no \
+             longer among your `unmerged`."
+        ),
+        Gone::Deleted => format!(
+            "{by} deleted your branch {branch} in {channel}, which held work not on its main branch: it is no longer \
+             among your `unmerged`. If that work is still wanted, ask {by} or whoever asked for it."
+        ),
+    }
+}
+
+/// `sweep`, answering also the branches it forgot, each with what became of it.
+async fn swept(state: &AppState, channel: Option<Id>) -> (Vec<(Unmerged, String)>, Vec<(Unmerged, Gone)>) {
     // Each repository's branches and main branch, read once.
     let mut repositories: HashMap<Id, Option<(crate::repos::Refs, String)>> = HashMap::new();
     let mut left = Vec::new();
@@ -136,7 +199,7 @@ pub(crate) async fn sweep(state: &AppState, channel: Option<Id>) -> Vec<(Unmerge
             if repo.is_dir() {
                 left.push((unmerged, "the main branch".to_owned()));
             } else {
-                gone.push(unmerged);
+                gone.push((unmerged, Gone::Deleted));
             }
             continue;
         };
@@ -144,19 +207,20 @@ pub(crate) async fn sweep(state: &AppState, channel: Option<Id>) -> Vec<(Unmerge
         let tip = refs.get(&format!("refs/heads/{}", unmerged.branch)).map(|(_, commit)| commit.clone());
         let on_main = refs.get(head).map(|(_, commit)| commit.clone());
         let merged = match (&tip, &on_main) {
-            (None, _) => true,
-            (Some(tip), Some(on_main)) => tip == on_main || state.git.contains(&repo, tip, on_main).await == Some(true),
-            (Some(_), None) => false,
+            (None, _) => Some(Gone::Deleted),
+            (Some(tip), Some(on_main)) if tip == on_main || state.git.contains(&repo, tip, on_main).await == Some(true) => {
+                Some(Gone::Merged(main.clone()))
+            }
+            (Some(_), _) => None,
         };
-        if merged {
-            gone.push(unmerged);
-        } else {
-            left.push((unmerged, main));
+        match merged {
+            Some(how) => gone.push((unmerged, how)),
+            None => left.push((unmerged, main)),
         }
     }
     if !gone.is_empty() {
         let conn = state.db.conn().await;
-        for unmerged in &gone {
+        for (unmerged, _) in &gone {
             let forgot = conn
                 .execute(
                     "DELETE FROM agent_branches WHERE channel_id = ?1 AND branch = ?2",
@@ -168,7 +232,7 @@ pub(crate) async fn sweep(state: &AppState, channel: Option<Id>) -> Vec<(Unmerge
             }
         }
     }
-    left
+    (left, gone)
 }
 
 /// One of the agent's branches not on its main branch yet, as it is told of it (and as its `unmerged` tool lists it).
@@ -187,16 +251,16 @@ pub(crate) struct Listed {
     pub held: bool,
 }
 
-/// The agent's branches not on their main branch yet that `asker` may have it merge (in the channels it may change for
-/// them, every channel for a head), those whose work was asked in `place` marked, oldest first.
-pub(crate) async fn listed(state: &AppState, asker: &User, place: Option<Place>) -> Vec<Listed> {
+/// The agent `me`'s branches not on their main branch yet that `asker` may have it merge (in the channels it may change
+/// for them, every channel for a head), those whose work was asked in `place` marked, oldest first.
+pub(crate) async fn listed(state: &AppState, me: &User, asker: &User, place: Option<Place>) -> Vec<Listed> {
     let left = sweep(state, None).await;
     if left.is_empty() {
         return Vec::new();
     }
     let Ok(channels) = crate::chat::all_channels(&state.db).await else { return Vec::new() };
     let mut found = Vec::new();
-    for (unmerged, main) in &left {
+    for (unmerged, main) in left.iter().filter(|(u, _)| is_of(&u.branch, &me.username)) {
         let Some(channel) = channels.iter().find(|c| c.id == unmerged.channel) else { continue };
         if !crate::access::reaches_every_channel(asker) && !channel.members.contains(&asker.id) {
             continue;
@@ -225,12 +289,12 @@ pub(crate) async fn listed(state: &AppState, asker: &User, place: Option<Place>)
     found
 }
 
-/// What the agent is told of its branches not on their main branch yet, as a turn begins in `place` for `asker`: those
-/// in the channels it may change for them (every channel, for a head), the ones from this place marked. None if
+/// What the agent `me` is told of its branches not on their main branch yet, as a turn begins in `place` for `asker`:
+/// those in the channels it may change for them (every channel, for a head), the ones from this place marked. None if
 /// there are none.
-pub(crate) async fn told(state: &AppState, asker: &User, place: Place) -> Option<String> {
+pub(crate) async fn told(state: &AppState, me: &User, asker: &User, place: Place) -> Option<String> {
     let (mut lines, mut held) = (Vec::new(), Vec::new());
-    for found in listed(state, asker, Some(place)).await {
+    for found in listed(state, me, asker, Some(place)).await {
         let here = if found.here { "; from this conversation" } else { "" };
         let line = format!("- {}: {} in {} ({}{here})", found.channel, found.branch, found.repository, found.why);
         if found.held { held.push(line) } else { lines.push(line) }

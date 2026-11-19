@@ -657,6 +657,8 @@ pub async fn merge(
         if let Ok(after) = state.git.refs(&repo).await {
             settle_after_push(&state, &me, channel.id, &repo, &before, &after).await;
         }
+        // An agent's branch this merge brought onto the main branch: its agent is told.
+        crate::work::unmerged::after_change(&state, channel.id, &me).await;
         Ok(Json(pull))
     })
     .await

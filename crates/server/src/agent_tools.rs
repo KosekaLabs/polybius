@@ -58,6 +58,7 @@ mod sessions;
 mod terminal_read;
 
 pub use drafting::{Folders, unsent};
+pub use sessions::{Told, told_back};
 pub use terminal_read::LONGEST_WAIT;
 
 /// The tools' MCP server, as Claude Code names it: its tools are `mcp__polybius-workspace__parties` and so on.
@@ -1334,7 +1335,8 @@ fn workspace_listing() -> Value {
                 thread in it): into its turn under way, or waking it if it is idle; where none lives, a session starts \
                 there for it. For your sessions to work together: to ask one to save its subagents' state before an \
                 update, to pass something on to the subagents it holds, to hand work over. It reads it as Polybius's \
-                notice, saying which session sent it, and answers with `tell` if it needs to.",
+                notice, saying which session sent it, and answers with `tell` if it needs to. You are told when the \
+                turn that takes your message ends (and whether that session is idle then), or if it closes before.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

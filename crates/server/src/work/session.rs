@@ -182,6 +182,9 @@ enum Ask {
     Request { message: Id, anchor: Option<LineAnchor> },
     /// Polybius's own note: a restart waits for the session, its limit comes, someone downloaded a file it sent.
     Note,
+    /// A message from another of the agent's sessions (`from`, see `crate::agent_tools`' `tell`), sent at `at`: that
+    /// session is told when the turn that takes it ends, or this one closes before.
+    Told { from: Seat, at: i64 },
     /// Polybius's last call before a restart.
     LastCall,
 }
@@ -195,11 +198,13 @@ struct Answered {
     requests: Vec<Id>,
     /// It took the last call before a restart: it says where the work stands, and the requests run again after it.
     last_call: bool,
+    /// The messages from the agent's other sessions it took: each sender, and when it sent it.
+    told: Vec<(Seat, i64)>,
 }
 
 impl Answered {
     fn of(asks: impl Iterator<Item = Ask>) -> Self {
-        let mut answered = Answered { anchor: None, requests: Vec::new(), last_call: false };
+        let mut answered = Answered { anchor: None, requests: Vec::new(), last_call: false, told: Vec::new() };
         for ask in asks {
             match ask {
                 Ask::Request { message, anchor } => {
@@ -209,6 +214,7 @@ impl Answered {
                     answered.requests.push(message);
                 }
                 Ask::Note => {}
+                Ask::Told { from, at } => answered.told.push((from, at)),
                 Ask::LastCall => answered.last_call = true,
             }
         }
@@ -617,6 +623,7 @@ async fn told_input(state: &AppState, me: &User, words: &str) -> String {
 /// session there (into its turn under way, or beginning one if it is idle), or in a session that starts there. The
 /// session answers as each turn ends; `closes_when_quiet`: it closes once a turn that took only these words ends with
 /// nothing left running (a scheduled wake-up leaves no idle session behind, only one whose subagents still run).
+/// `from`: the place of the agent's session that sent the words, if one did (told when the turn that takes them ends).
 #[allow(clippy::too_many_arguments)]
 pub async fn resident_told(
     state: &AppState,
@@ -626,6 +633,7 @@ pub async fn resident_told(
     asker: &User,
     words: &str,
     kind: &'static str,
+    from: Option<Place>,
     job: Job,
     closes_when_quiet: bool,
 ) -> Result<(), String> {
@@ -641,7 +649,7 @@ pub async fn resident_told(
         let lock = place_lock(at);
         let sending = lock.lock().await;
         // Its live session there takes the words, whomever it works for (an agent's sessions are its own).
-        if handle(at).is_some() && resident::is_live(at) && message(at, words, kind).await {
+        if handle(at).is_some() && resident::is_live(at) && message(at, words, kind, from).await {
             if closes_when_quiet {
                 quiet_closes(at);
             }
@@ -664,7 +672,7 @@ pub async fn resident_told(
             Err(who) => return Err(format!("{who} stopped it")),
         };
         job.started();
-        match start_with(state, agent, me, channel, First::Told { words, kind }, asker, &job, &mut slot).await? {
+        match start_with(state, agent, me, channel, First::Told { words, kind, from }, asker, &job, &mut slot).await? {
             Sent::In => {
                 if closes_when_quiet {
                     quiet_closes(at);
@@ -740,7 +748,7 @@ async fn session_copies(state: &AppState, me: &User, asker: &User, own: Place) -
 #[derive(Clone, Copy)]
 pub(super) enum First<'a> {
     Message { message: &'a Message, again: bool },
-    Told { words: &'a str, kind: &'static str },
+    Told { words: &'a str, kind: &'static str, from: Option<Place> },
 }
 
 /// Starts a place's session, working for `asker`, with a slot, and sends it its first message (`again`: a restart cut
@@ -807,7 +815,7 @@ async fn start_with(
         First::Message { message, again } => {
             read_in(state, me, asker, channel, message, again, at, session.as_ref(), notices).await?
         }
-        First::Told { words, kind } => {
+        First::Told { words, kind, .. } => {
             crate::told::log(state, me.id, asker.id, at.place, kind, words).await;
             // (It reads nothing: what it had read, and when, stays as it was.)
             let (seen, seen_at) = session.as_ref().map_or((0, crate::db::now()), |s| (s.seen, s.seen_at));
@@ -859,7 +867,8 @@ async fn start_with(
     let (finished, done) = watch::channel(false);
     let asks = VecDeque::from([match first {
         First::Message { message, .. } => Ask::Request { message: message.id, anchor: message.anchor.clone() },
-        First::Told { .. } => Ask::Note,
+        First::Told { from: Some(from), .. } => Ask::Told { from: Seat::new(from, me.id), at: crate::db::now() },
+        First::Told { from: None, .. } => Ask::Note,
     }]);
     let shared = Shared { slot: None, pending: 1, running: false, background: false, asks, taken: 0 };
     let following = tools.iter().map(crate::agent_tools::Tools::following);
@@ -1108,10 +1117,10 @@ pub(super) fn places_of(agent: Id) -> Vec<Place> {
     places
 }
 
-/// Sends a message from another of the agent's sessions (`text`, in Polybius's words) into the agent's live session in
-/// `at`: into its turn under way, or beginning one if it is idle. Kept for its `notices` tool. Answers whether it went
-/// in.
-pub(super) async fn message(at: Seat, text: &str, kind: &str) -> bool {
+/// Sends Polybius's words (`text`, of the kind `kind` as `told` keeps them: a scheduled wake-up, a message from another
+/// of the agent's sessions, in `from`) into the agent's live session in `at`: into its turn under way, or beginning one
+/// if it is idle. Kept for its `notices` tool. Answers whether it went in.
+pub(super) async fn message(at: Seat, text: &str, kind: &str, from: Option<Place>) -> bool {
     let Some(handle) = handle(at) else { return false };
     if !resident::is_live(at) {
         return false;
@@ -1119,7 +1128,11 @@ pub(super) async fn message(at: Seat, text: &str, kind: &str) -> bool {
     if let Some(asker) = resident::asker(at) {
         crate::told::log(&handle.state, at.agent, asker, at.place, kind, text).await;
     }
-    say(at, text, Ask::Note, false).await
+    let ask = match from {
+        Some(from) => Ask::Told { from: Seat::new(from, at.agent), at: crate::db::now() },
+        None => Ask::Note,
+    };
+    say(at, text, ask, false).await
 }
 
 /// Tells a place's session something of Polybius's own (a notice of its context, see `rollover`) only into the turn
@@ -1741,7 +1754,8 @@ impl Task {
                 .iter()
                 .map(|ask| match ask {
                     Ask::Request { message, anchor } => kept::KeptAsk::Request { message: *message, anchor: anchor.clone() },
-                    Ask::Note => kept::KeptAsk::Note,
+                    // (A message from another session is kept as a note: after a restart, its sender is not told.)
+                    Ask::Note | Ask::Told { .. } => kept::KeptAsk::Note,
                     Ask::LastCall => kept::KeptAsk::LastCall,
                 })
                 .collect();
@@ -1860,6 +1874,9 @@ impl Task {
             let answered = shared.answer();
             (shared.pending, shared.background, answered)
         };
+        // The sessions whose messages this turn took are told it ended.
+        let idle = pending == 0 && !background && crate::subagents::in_place(self.at).is_empty();
+        self.told_back(&answered.told, crate::agent_tools::Told::Ended { idle });
         if let Some(job) = job {
             job.step("Bringing the changes in");
         }
@@ -1950,6 +1967,11 @@ impl Task {
             (!shared.idle(), shared.answer_all())
         };
         let restarting = self.restarting && stopped.is_none();
+        // The sessions whose messages it had not answered are told it closed (not for a restart: it lives on, or carries
+        // on after it).
+        if !restarting {
+            self.told_back(&answered.told, crate::agent_tools::Told::Closed);
+        }
         // Ended on its own while at work (its harness stopped, nothing asking it to): its work is carried on in a new
         // session, as after a restart; once in a while at most, so a harness that keeps stopping is not started again
         // and again.
@@ -2012,6 +2034,15 @@ impl Task {
         if rolled == Some(crate::rollover::Rolling::Asked { go_on: true }) && stopped.is_none() && !self.restarting {
             let (state, me, asker, channel) = (self.state.clone(), self.me.clone(), self.handle.asker(), self.channel.clone());
             tokio::spawn(crate::rollover::carry_on(state, me, asker, channel, self.at.place));
+        }
+    }
+
+    /// Tells each of the agent's sessions whose message this one took (`told`: each sender, and when it sent it) what
+    /// became of it (`how`), in the background.
+    fn told_back(&self, told: &[(Seat, i64)], how: crate::agent_tools::Told) {
+        for &(from, sent) in told {
+            let (state, here, asker) = (self.state.clone(), self.at, self.handle.asker().id);
+            tokio::spawn(async move { crate::agent_tools::told_back(&state, here, from, asker, sent, how).await });
         }
     }
 
@@ -2179,19 +2210,26 @@ mod tests {
             commit: "a".repeat(40),
             excerpt: Vec::new(),
         };
-        let asks = [request(1, None), Ask::Note, request(2, Some(line.clone())), Ask::LastCall, request(3, Some(line.clone()))];
-        let mut shared = Shared { slot: None, pending: 0, running: true, background: false, asks: asks.into(), taken: 3 };
-        // A turn that took two messages (and the note that a restart waits) answers both, where the first asked.
-        assert_eq!(shared.answer(), Answered { anchor: None, requests: vec![1, 2], last_call: false });
+        let from = Seat::new((4, None), 9);
+        let told = Ask::Told { from, at: 5 };
+        let asks =
+            [request(1, None), Ask::Note, told, request(2, Some(line.clone())), Ask::LastCall, request(3, Some(line.clone()))];
+        let mut shared = Shared { slot: None, pending: 0, running: true, background: false, asks: asks.into(), taken: 4 };
+        // A turn that took two messages (and the note that a restart waits, and a message from another session, which
+        // is told it ended) answers both, where the first asked.
+        assert_eq!(shared.answer(), Answered { anchor: None, requests: vec![1, 2], last_call: false, told: vec![(from, 5)] });
         assert!(!shared.running);
         // One that took the last call before a restart says so: what it answers runs again after the restart.
         shared.taken = 5;
-        assert_eq!(shared.answer(), Answered { anchor: Some(line.clone()), requests: vec![3], last_call: true });
+        assert_eq!(
+            shared.answer(),
+            Answered { anchor: Some(line.clone()), requests: vec![3], last_call: true, told: Vec::new() }
+        );
         assert!(shared.asks.is_empty());
         // At the session's end, every message left is answered at once.
         shared.asks = [request(4, None), request(5, None)].into();
         shared.taken = 1;
-        assert_eq!(shared.answer_all(), Answered { anchor: None, requests: vec![4, 5], last_call: false });
+        assert_eq!(shared.answer_all(), Answered { anchor: None, requests: vec![4, 5], last_call: false, told: Vec::new() });
         assert_eq!(shared.taken, 0);
     }
 

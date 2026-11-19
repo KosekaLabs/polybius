@@ -14,7 +14,8 @@ use crate::{AppState, contributions::Authors, repos::Refs};
 const MAX_REFS: usize = 50;
 
 /// Says in the channel what a change to the repository moved (its refs as they were `before`), as whoever made it, points
-/// the repository's `HEAD` at a branch that exists, and marks merged the pull requests the change merged.
+/// the repository's `HEAD` at a branch that exists, marks merged the pull requests the change merged, and tells each
+/// agent whose branch the change took onto the main branch, or deleted (see `work::unmerged::after_change`).
 pub async fn said_in_channel(state: &AppState, user: &User, channel_id: Id, name: &str, path: &FsPath, before: &Refs) {
     let Ok(after) = state.git.refs(path).await else { return };
     // A channel's repository is the channel: it goes by the name people see (the one given, if it cannot be read).
@@ -66,6 +67,7 @@ pub async fn said_in_channel(state: &AppState, user: &User, channel_id: Id, name
     post(state, channel_id, user, push).await;
     state.git.settle_head(path, &after).await;
     crate::pulls::settle_after_push(state, user, channel_id, path, before, &after).await;
+    crate::work::unmerged::after_change(state, channel_id, user).await;
 }
 
 /// Says a change in its channel: each author's commits in a notice of their own, in order, as from them when they are

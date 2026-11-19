@@ -6,7 +6,8 @@
 //!
 //! The agent is autonomous: its sessions talk to each other freely, whoever each works for. A
 //! message goes in as Polybius's notice, saying which session sent it and for whom that one works; the session told
-//! keeps its own place, its own person and its own rights.
+//! keeps its own place, its own person and its own rights. The session that sent it is told when the turn that takes it
+//! ends, or when the session told closes before (`told_back`), as a notice that needs no turn of its own.
 
 use polybius_protocol::{Id, User};
 use serde_json::{Value, json};
@@ -120,6 +121,45 @@ fn words(from: &str, thread: Option<Id>, asker: &User, text: &str) -> String {
     )
 }
 
+/// What became of a message one of the agent's sessions sent another with `tell`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Told {
+    /// The turn that took it ended (`idle`: nothing of that session runs any more).
+    Ended { idle: bool },
+    /// That session closed before a turn that took it ended.
+    Closed,
+}
+
+/// What the agent's session in `from` is told when its message, sent at `sent` to its session in `here` (named as its
+/// tools name it), became `how`, at `now`.
+fn told_back_words(here: &str, sent: i64, how: Told, now: i64) -> String {
+    let (sent, now) = (time(sent, false), time(now, false));
+    match how {
+        Told::Ended { idle } => format!(
+            "Your session in {here} ended, at {now}, the turn that took the message you sent it at {sent}; {}. It \
+             answers you itself with `tell` if it has something to say: `sessions` shows how it stands.",
+            if idle { "it is idle now" } else { "it works on (another message, its subagents or background tasks)" }
+        ),
+        Told::Closed => format!(
+            "Your session in {here} closed, at {now}, before a turn of its took the message you sent it at {sent} to its \
+             end. If it still matters, `tell` it again: a session starts there for it."
+        ),
+    }
+}
+
+/// The agent's session in `here` (working for `asker`) took a message its session in `from` sent it at `sent`, and
+/// that became `how`: the sender is told, into its turn under way or else with its next input, never a turn of its own
+/// (see `work::note_for`); kept for its `notices` tool.
+pub async fn told_back(state: &AppState, here: crate::jobs::Seat, from: crate::jobs::Seat, asker: Id, sent: i64, how: Told) {
+    let Some((name, thread)) = named(state, here.agent, here.place).await else { return };
+    let here_said = match thread {
+        Some(thread) => format!("{name}, thread {thread}"),
+        None => name,
+    };
+    let said = told_back_words(&here_said, sent, how, crate::db::now());
+    crate::work::note_for(state, from.place, from.agent, asker, &said).await;
+}
+
 /// `tell`: sends a message into another session of the agent's (`to`, `thread`): into its turn under way, or waking it
 /// if it is idle; where a piece of work runs once, once it ends; where none runs, starting one there.
 pub(super) async fn tell(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Value, String> {
@@ -154,7 +194,7 @@ pub(super) async fn tell(state: &AppState, caller: &Caller, arguments: &Value) -
     };
     let said = words(&from, from_thread, &caller.asker, text);
     let shown = place_name(state, &channel, agent.id).await.unwrap_or_else(|| format!("#{}", channel.id));
-    if crate::work::message_session(place, agent.id, &said).await {
+    if crate::work::message_session(place, agent.id, &said, caller.place).await {
         tracing::info!("{} told its session in channel {} something from another", agent.username, channel.id);
         return Ok(json!({ "told": shown, "thread": thread, "how": "into that session, now (woken if it was idle)" }));
     }
@@ -162,13 +202,13 @@ pub(super) async fn tell(state: &AppState, caller: &Caller, arguments: &Value) -
     let Some((own, config)) = crate::told::as_agent(state, agent, "a message from another session").await else {
         return Err("Polybius cannot start a session of yours now (you cannot work: see `session`).".into());
     };
-    let (agent, asker, channel) = (agent.clone(), caller.asker.clone(), channel.clone());
+    let (agent, asker, channel, from) = (agent.clone(), caller.asker.clone(), channel.clone(), caller.place);
     let what = "a message from another session".to_owned();
     tokio::spawn(async move {
         // (A session that stays, when sessions do: what it starts lives past its turn.)
         if crate::resident::enabled() {
             let job = crate::jobs::Job::begin(&own, &channel, place, agent.id, asker.id);
-            let run = crate::work::resident_told(&own, &config, &agent, &channel, &asker, &said, "session", job, false);
+            let run = crate::work::resident_told(&own, &config, &agent, &channel, &asker, &said, "session", from, job, false);
             if let Err(problem) = run.await {
                 tracing::warn!("{} could not be told {what}: {problem}", agent.username);
             }
@@ -217,7 +257,38 @@ mod tests {
         );
         assert!(said.contains("\n\nSave your subagents' state: an update comes.\n\n"));
         assert!(said.ends_with("`tell` that session (`to` #team, `thread` 1); otherwise carry on."));
+
+        // The session that sent it is told when the turn that took it ends, or when the session told closes first:
+        // where none of its sessions lives now, kept for its `notices` tool.
+        let (team, direct) = (crate::jobs::Seat::new((3, Some(1)), agent.id), crate::jobs::Seat::new((3, None), agent.id));
+        told_back(&state, direct, team, bo.id, 0, Told::Ended { idle: true }).await;
+        told_back(&state, direct, team, bo.id, 0, Told::Closed).await;
+        let kept = crate::told::logged(&state, agent.id, None, None, 10).await;
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().all(|n| n.place == (3, Some(1)) && n.asker == bo.id && n.kind == "told"));
+        assert!(kept[0].words.starts_with("Your session in #team ended, at "), "{}", kept[0].words);
+        assert!(kept[1].words.starts_with("Your session in #team closed, at "), "{}", kept[1].words);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_sender_is_told_what_became_of_its_message() {
+        // 2026-11-19 14:00 and 14:20 UTC.
+        let (sent, now) = (1_795_096_800_000, 1_795_098_000_000);
+        assert_eq!(
+            told_back_words("@bo, thread 7", sent, Told::Ended { idle: true }, now),
+            "Your session in @bo, thread 7 ended, at 2026-11-19 14:20 UTC, the turn that took the message you sent it at \
+             2026-11-19 14:00 UTC; it is idle now. It answers you itself with `tell` if it has something to say: \
+             `sessions` shows how it stands."
+        );
+        assert!(
+            told_back_words("#team", sent, Told::Ended { idle: false }, now).contains("; it works on (another message, its")
+        );
+        assert_eq!(
+            told_back_words("#team", sent, Told::Closed, now),
+            "Your session in #team closed, at 2026-11-19 14:20 UTC, before a turn of its took the message you sent it at \
+             2026-11-19 14:00 UTC to its end. If it still matters, `tell` it again: a session starts there for it."
+        );
     }
 }
