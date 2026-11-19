@@ -186,6 +186,53 @@
 				if (bg && meta) meta.content = `rgb(${bg})`
 			})()
 		</script>
+		<!-- An app, not pages: nothing it does ever goes into the browser's history, so there is never a page to go back or
+		     forward to, by a swipe from the screen's edge (iOS, Android) or by the browser's arrows. Its own links (`#note:`,
+		     `#code:`, a document's address, `#` for nothing) are followed by the app itself, never by the browser, which
+		     would add an entry each time: one the app did not follow is followed here, in place (a heading's `#anchor`
+		     scrolls to it; another of the app's addresses replaces this one). No form is ever sent by the
+		     browser either (each is the app's). And should the history hold an entry of this page all the same (left by an
+		     earlier version, or by the browser), a step back or forward to it changes nothing: the address stays as it was. -->
+		<script>
+			;(() => {
+				// (Last, once the app's own handlers had the click: one it did not follow itself is followed here, in place.)
+				addEventListener("click", (event) => {
+					if (event.defaultPrevented) return
+					const link = event.target instanceof Element ? event.target.closest("a[href]") : null
+					const href = link?.getAttribute("href") || ""
+					if (link?.target === "_blank" || link?.hasAttribute("download")) return
+					if (href.startsWith("#")) {
+						event.preventDefault()
+						let id = href.slice(1)
+						try {
+							id = decodeURIComponent(id)
+						} catch {}
+						if (id && !/^(note|code|doc):/.test(id)) document.getElementById(id)?.scrollIntoView({block: "start"})
+					} else if (href.startsWith("/?") || href === "/") {
+						// (Another of the app's own addresses: opened in place of this one, never after it.)
+						event.preventDefault()
+						location.replace(href)
+					}
+				})
+				document.addEventListener("submit", (event) => event.preventDefault(), true)
+				const here = () => location.pathname + location.search
+				let kept = here()
+				addEventListener("popstate", () => {
+					// (Within this page only: the address stays the one it had, and the app never follows the step.)
+					history.replaceState(history.state, "", kept)
+				})
+				addEventListener("hashchange", () => {
+					history.replaceState(history.state, "", kept)
+				})
+				// (The app changes its address in place only: kept up to date, without the hash it never uses.)
+				const replace = history.replaceState.bind(history)
+				history.replaceState = (state, unused, url) => {
+					replace(state, unused, url)
+					kept = here()
+				}
+				history.pushState = (state, unused, url) => history.replaceState(state, unused, url)
+			})()
+		</script>
 		<link data-trunk rel="rust" data-wasm-opt="s" />
 	</head>
 	<!-- What shows while the app loads (taken away as it starts, main.rs): Polybius's mark on a disc, where the app's own

@@ -544,6 +544,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_page_never_goes_into_the_history() {
+        // Nothing pushes an entry; a link the app did not follow is followed in place; no form is sent by the browser;
+        // a step back or forward to an entry left all the same changes nothing.
+        let html = include_str!("../index.html");
+        assert!(html.contains("history.pushState = (state, unused, url) => history.replaceState(state, unused, url)"));
+        assert!(html.contains("if (event.defaultPrevented) return") && html.contains("location.replace(href)"));
+        assert!(html.contains(r#"document.addEventListener("submit", (event) => event.preventDefault(), true)"#));
+        assert!(html.contains(r#"addEventListener("popstate","#));
+    }
+
+    #[test]
     fn the_tab_reads_workspace_first() {
         assert_eq!(tab_title("Team", Some("design"), 0), "Team · design");
         assert_eq!(tab_title("Team", Some("Settings"), 2), "(2) Team · Settings");
