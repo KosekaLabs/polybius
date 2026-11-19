@@ -719,7 +719,7 @@ pub struct ContextWindow {
 }
 
 /// The context windows the settings offer, in tokens (and automatic).
-pub const CONTEXT_WINDOWS: [u64; 3] = [200_000, 500_000, 1_000_000];
+pub const CONTEXT_WINDOWS: [u64; 3] = [250_000, 500_000, 1_000_000];
 pub const MIN_CONTEXT_WINDOW: u64 = 100_000;
 pub const MAX_CONTEXT_WINDOW: u64 = 10_000_000;
 
