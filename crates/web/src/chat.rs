@@ -293,9 +293,10 @@ pub fn Sidebar() -> View {
             (crate::server::header_button(store))
             // Puts the sidebar away, on a phone as on a computer (where it stays retracted until brought back, from the
             // main pane's header), on the line of the controls below it.
+            // (On a phone, where the sidebar is naked, a swipe puts it away: no button, styles.css.)
             button(
                 r#type="button",
-                class="btn btn-icon side-end",
+                class="btn btn-icon side-end side-hide",
                 aria-label=tr("Hide the menu"),
                 title=tr("Hide the menu"),
                 on:click=move |_| store.hide_sidebar(),
