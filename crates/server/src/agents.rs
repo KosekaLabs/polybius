@@ -1293,12 +1293,6 @@ pub(crate) async fn wake_up(state: &AppState, agent: &User, minutes: i64, by: Op
     wake_up_with(state, agent, minutes, by, None).await
 }
 
-/// A wake-up of the agent `agent` in its wake-ups' thread (see `wake_up`) for something Polybius says (`words`): the
-/// server restarted, say (see `wakeups::after_restart`).
-pub(crate) async fn wake_up_saying(state: &AppState, agent: &User, by: Option<Id>, words: &str) -> Result<(), String> {
-    wake_up_with(state, agent, polybius_protocol::DEFAULT_WAKE_MINUTES, by, Some(words)).await
-}
-
 /// `wake_up`, told `told` rather than that it is its scheduled wake-up, when given.
 async fn wake_up_with(state: &AppState, agent: &User, minutes: i64, by: Option<Id>, told: Option<&str>) -> Result<(), String> {
     let config = config_of(&state.db, agent).await.ok_or("there is no agent")?;

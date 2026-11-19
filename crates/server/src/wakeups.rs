@@ -242,11 +242,11 @@ pub fn serving(said: String) {
     STARTED.send_replace(Some(said));
 }
 
-/// The agent's first wake-up after the server started, once it serves (`serving`), whatever its wake-ups: it carries on
-/// in each place where the restart cut its work short (unless a request kept there runs again by itself), and is woken
-/// in its wake-ups' thread when nothing of its was cut short. Answers whether it was woken there (the rhythm of its
-/// wake-ups goes on from then).
-async fn after_restart(state: &AppState, agent: &User, plan: &Plan) -> bool {
+/// What the agent is woken for after the server started, once it serves (`serving`): it carries on in each place where
+/// the restart cut its work short (unless a request kept there runs again by itself). When nothing of its was cut
+/// short, it is not woken at all (its wake-ups go on at their rhythm). Answers whether it was woken in its wake-ups'
+/// thread (never, now).
+async fn after_restart(state: &AppState, agent: &User) -> bool {
     let mut serving = STARTED.subscribe();
     let said = match tokio::time::timeout(SERVING_WAIT, serving.wait_for(Option::is_some)).await {
         Ok(Ok(said)) => said.clone().unwrap_or_default(),
@@ -285,28 +285,11 @@ async fn after_restart(state: &AppState, agent: &User, plan: &Plan) -> bool {
     if carried {
         return false;
     }
-    // (Its sessions taken back after the restart lived on through it; the others had ended with it.)
-    let kept =
-        crate::resident::live_seats().into_iter().filter(|s| s.agent == agent.id && crate::resident::is_kept(*s)).count();
-    let sessions = if kept > 0 {
-        "Your sessions at work lived on through it, in their keepers, and nothing of yours was cut short."
-    } else {
-        "Your sessions ended with it, and nothing of yours was cut short."
-    };
-    let words = format!(
-        "No one has written: Polybius restarted at {at} UTC ({said}), and wakes every agent after a restart. \
-         {sessions} Follow up on what is under way, by your memory and \
-         the workspace's {instructions} (`sessions` shows what runs now, `unmerged` what waits). Say something only with \
-         your workspace tools; if nothing needs a person, send nothing and answer only the word quiet.",
-        instructions = crate::work::INSTRUCTIONS
-    );
-    if let Err(problem) = crate::db::set_setting(&state.db, &last_key(agent.id), Some(&now().to_string())).await {
-        tracing::warn!("The agent could not note its wake-up: {problem}");
-    }
-    if let Err(problem) = crate::agents::wake_up_saying(state, agent, plan.by, &words).await {
-        tracing::warn!("{} could not be woken after the restart: {problem}", agent.username);
-    }
-    true
+    // Nothing of its was cut short: it is not woken for the restart alone (a turn would read its whole context again
+    // for nothing to do). Its sessions taken back were told, into their turn or with their next input, and its wake-ups
+    // go on at their rhythm.
+    tracing::info!("{} had nothing cut short by the restart: it is not woken for it", agent.username);
+    false
 }
 
 /// What the agent is told where a restart cut its work short (`at`: when Polybius was back; `said`: what the restart
@@ -410,8 +393,7 @@ fn start_agent_with(state: &AppState, agent: &User, at_start: bool) {
             plans.insert((state.workspace.id, agent.id), tx);
         }
         if at_start {
-            let plan = rx.borrow().clone();
-            after_restart(&state, &agent, &plan).await;
+            after_restart(&state, &agent).await;
         }
         loop {
             let plan = rx.borrow_and_update().clone();
