@@ -50,6 +50,7 @@ mod monitor;
 mod notices;
 mod order;
 mod parties;
+mod past_updates;
 mod pending;
 mod presence;
 mod profile;

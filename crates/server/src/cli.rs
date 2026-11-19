@@ -116,6 +116,10 @@ Commands:
                                the agent updates only for someone who may too).
   update deny USERNAME         Takes that back.
   rollback                     Puts the version before back, and restarts into it.
+  messages updates-as-agents [--dry-run]
+                               Once: the messages earlier versions posted about updates, as whoever started them:
+                               an agent's become its plain messages, in today's words; a person's are deleted.
+                               --dry-run: lists what would change.
   layout                       Says where the workspace and the program are kept, and whether they move to the new
                                folders (~/polybius for the data, ~/.polybius for the program).
   layout migrate [--dry-run]   Moves them there now: the server restarts once the agent is at a safe point, and moves
@@ -127,7 +131,8 @@ Commands:
 
 The workspace is DIR, else POLYBIUS_DATA, else ~/polybius once installed (./data otherwise). With the server running,
 the commands go through it. A server with several workspaces is told which one a workspace's command is for with
---workspace SLUG (invite, workspace, channels, channel, import, export, memory, agent); with one, it is that one.
+--workspace SLUG (invite, workspace, channels, channel, import, export, memory, agent, messages); with one, it is that
+one.
 ";
 
 /// What a command answers: whether it worked, and what to say.
@@ -448,7 +453,8 @@ async fn memory_import(state: &AppState, rest: &[&str], serving: bool) -> std::r
 
 /// The commands that act in one workspace (the others are the server's): told which with `--workspace` when the server
 /// has several.
-const IN_A_WORKSPACE: &[&str] = &["invite", "workspace", "channels", "channel", "import", "export", "memory", "agent"];
+const IN_A_WORKSPACE: &[&str] =
+    &["invite", "workspace", "channels", "channel", "import", "export", "memory", "agent", "messages"];
 
 /// The workspace a command is for, and its words without `--workspace SLUG`: the one named, else the only one (a
 /// command of the server's acts as the installation's first workspace's).
@@ -820,6 +826,8 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool) -> std::r
                 format!("{} (@{}) may no longer update Polybius.", party.display_name, party.username)
             })
         }
+        ("messages", ["updates-as-agents"]) => crate::past_updates::command(state, true).await,
+        ("messages", ["updates-as-agents", "--dry-run"]) => crate::past_updates::command(state, false).await,
         ("rollback", []) => {
             if !serving {
                 return Err("The server is not running: start it, then roll back.".into());
