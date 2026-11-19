@@ -709,6 +709,14 @@ async fn start_with(
     } else {
         prompt
     };
+    // The lanes that came back into its copies, if any (see `lanes`).
+    let prompt = match super::lanes::told(&copies) {
+        Some(lanes) => {
+            crate::told::log(state, me.id, asker.id, at, "note", &lanes).await;
+            format!("A note from Polybius: {lanes}\n\n{prompt}")
+        }
+        None => prompt,
+    };
     let folder = state.layout.session(at);
     let spec = crate::harness::SessionSpec {
         view: &view,
@@ -1238,7 +1246,13 @@ impl Task {
             desk.close();
         }
         self.empty_inbox();
-        // Its own copies go, once all they held came in (removed inside a container: a link in them is never followed).
+        // Its lanes in its own copies are kept for its next session (see `lanes`), then its own copies go, once all they
+        // held came in (removed inside a container: a link in them is never followed).
+        if !self.kept {
+            for copy in self.copies.iter().filter(|c| c.own.is_some()) {
+                super::lanes::keep(&self.state, copy).await;
+            }
+        }
         for own in self.state.layout.session_own_copies(self.at).into_iter().filter(|_| !self.kept) {
             let shown = own.to_string_lossy().into_owned();
             let program = super::system_program("find");

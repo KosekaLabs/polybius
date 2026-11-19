@@ -52,6 +52,7 @@ use crate::{
 };
 
 pub(crate) mod authorship;
+mod lanes;
 mod session;
 pub(crate) mod signed;
 pub(crate) mod unmerged;
@@ -1116,6 +1117,11 @@ async fn prepare_in(
     (copy.author, copy.asked_for) = (None, None);
     if !sound || reset(state, &copy, &repo, &copy.base).await.is_err() {
         real_folders(state.layout.root(), &work)?;
+        // Its lanes (its local branches but the main one, its worktrees' records) are kept first, if it is a copy at all,
+        // and come back into the new one (see `lanes`).
+        if std::fs::symlink_metadata(path.join(".git")).is_ok_and(|m| m.is_dir()) {
+            lanes::keep(state, &copy).await;
+        }
         // (Removed inside a container: a link in it is never followed.)
         let target = path.to_string_lossy().into_owned();
         in_folder(state, &work, None, &[&system_program("rm"), "-rf", "--", &target], &[]).await?;
@@ -1125,6 +1131,7 @@ async fn prepare_in(
         // The copy knows no remote: the agent reads the repository itself, and never pushes.
         copy_git(state, &path, None, &["remote", "remove", "origin"], &[]).await?;
         reset(state, &copy, &repo, &copy.base).await?;
+        lanes::restore(state, &copy).await;
     }
     Ok(Some(copy))
 }
@@ -2024,6 +2031,14 @@ pub async fn work(
             format!("{seed}\n\n{prompt}")
         } else {
             prompt
+        };
+        // The lanes that came back into its copies, if any (see `lanes`).
+        let prompt = match lanes::told(&copies) {
+            Some(lanes) => {
+                crate::told::log(state, me.id, asker.id, job.place(), "note", &lanes).await;
+                format!("A note from Polybius: {lanes}\n\n{prompt}")
+            }
+            None => prompt,
         };
         let (desk, tools) = (desk.as_ref(), tools.as_ref());
         let folder = state.layout.session(job.place());
@@ -3583,6 +3598,61 @@ pub(crate) mod tests {
         let refused = std::process::Command::new("git").current_dir(&copy).args(&update).output().unwrap();
         assert!(!refused.status.success());
         assert_eq!(git_in(&copy, &["rev-parse", "HEAD"]), later);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn an_agents_lanes_outlive_its_copies() {
+        let (state, data) = landing_workspace("lanes").await;
+        let (channel, _, _, _) = channel_with(&state, "lanes", &[("a.rs", "fn a() {}\n")]).await;
+        let claude = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
+        let place = (channel.id, Some(7));
+        let made = async || prepare_in(&state, &claude, channel.clone(), true, Some(place)).await.unwrap().unwrap();
+        let lanes_of = async |copy: &Copy| {
+            let listed = copy_git(&state, &copy.path, None, &["for-each-ref", "--format=%(refname:short)", "refs/heads"], &[])
+                .await
+                .unwrap();
+            listed.lines().map(str::to_owned).collect::<Vec<_>>()
+        };
+        // (Only where the chores' container runs: not inside a container that allows no user namespaces.)
+        if let Err(problem) = prepare_in(&state, &claude, channel.clone(), true, Some(place)).await {
+            assert!(problem.contains("namespace"), "{problem}");
+            eprintln!("Skipped: the chores' container cannot run here ({problem}).");
+            return;
+        }
+        // A session's own copy, with two lanes and a worktree's records (its worktree in the agent's home).
+        let first = made().await;
+        for lane in ["lane-a", "lane-b"] {
+            copy_git(&state, &first.path, None, &["branch", lane], &[]).await.unwrap();
+        }
+        let records = first.path.join(".git/worktrees/wt-a");
+        std::fs::create_dir_all(&records).unwrap();
+        std::fs::write(records.join("gitdir"), "/home/claude/tmp/wt-a/.git\n").unwrap();
+        std::fs::write(records.join("HEAD"), "ref: refs/heads/lane-a\n").unwrap();
+        std::fs::write(records.join("commondir"), "../..\n").unwrap();
+        // The session closes: they are kept, then the copy goes.
+        lanes::keep(&state, &first).await;
+        std::fs::remove_dir_all(&first.path).unwrap();
+        assert!(lanes::told(std::slice::from_ref(&first)).is_none(), "nothing came back yet");
+        // The next session's copy, made anew, gets them back, and its session is told which, once.
+        let second = made().await;
+        assert_eq!(lanes_of(&second).await, ["dev", "lane-a", "lane-b"]);
+        assert!(second.path.join(".git/worktrees/wt-a/HEAD").is_file());
+        let told = lanes::told(std::slice::from_ref(&second)).unwrap();
+        assert!(told.starts_with("Your lanes in #lanes came back from your earlier sessions: the branches lane-a, lane-b;"));
+        assert!(told.contains("the records of the worktrees /home/claude/tmp/wt-a"), "{told}");
+        assert!(lanes::told(std::slice::from_ref(&second)).is_none(), "told once");
+        // A lane deleted, the worktree gone: what is kept follows; with none left, nothing is.
+        copy_git(&state, &second.path, None, &["branch", "-D", "lane-b"], &[]).await.unwrap();
+        lanes::keep(&state, &second).await;
+        std::fs::remove_dir_all(&second.path).unwrap();
+        let third = made().await;
+        assert_eq!(lanes_of(&third).await, ["dev", "lane-a"]);
+        copy_git(&state, &third.path, None, &["branch", "-D", "lane-a"], &[]).await.unwrap();
+        std::fs::remove_dir_all(third.path.join(".git/worktrees")).unwrap();
+        lanes::keep(&state, &third).await;
+        assert!(!state.layout.agent().join("lanes").join(channel.id.to_string()).exists());
+        drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
 
