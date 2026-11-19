@@ -198,7 +198,11 @@ mod tests {
         let themes = include_str!("../themes.css");
         let styles = include_str!("../styles.css");
         assert!(ISLAND.contains(r#"root.style.setProperty("--own-keyboard""#));
-        assert!(ISLAND.contains(r#"root.classList.add("own-keyboard", "own-keyboard-up")"#));
+        // (The layout's change first, the slides from the next frame.)
+        assert!(
+            ISLAND.contains(r#"root.classList.add("own-keyboard")"#)
+                && ISLAND.contains(r#"root.classList.add("own-keyboard-up")"#)
+        );
         assert!(themes.contains(":root.own-keyboard-up {") && themes.contains("--keyboard-slide:"));
         assert!(styles.contains(":root.own-keyboard .composer-zone {"));
         // The message box asks for it, and for no keyboard of the system's while it shows.
