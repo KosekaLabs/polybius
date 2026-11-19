@@ -2768,7 +2768,18 @@ function mount(host, options) {
 			editor.classList.add("pbx-lifting")
 			liftTimer = setTimeout(() => {
 				liftTimer = 0
+				// (The box then shrinks to its one line smoothly, rather than at once: from its height with the text sent
+				// to its height empty.)
+				const before = root.offsetHeight
 				render(true, focused() ? collapsed(0) : null)
+				const after = root.offsetHeight
+				const still = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches
+				if (before > after + 1 && !still && typeof root.animate === "function") {
+					root.animate([{height: `${before}px`}, {height: `${after}px`}], {
+						duration: 240,
+						easing: "cubic-bezier(0.32, 0.72, 0, 1)",
+					})
+				}
 			}, 170)
 		} else render(true, focused() ? collapsed(0) : null)
 		updateReady()
