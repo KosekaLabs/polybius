@@ -589,7 +589,8 @@ pub async fn start(state: &AppState, who: &User, asker: Option<&User>, target: T
     crate::updates::tell_under_way(state).await;
     tell_agents(&format!(
         "{} started an update of Polybius to {version} at {}. It builds now (your `session` tool says how far it is); \
-         then Polybius restarts, once the work under way ends, and wakes every agent once it is back.",
+         then Polybius restarts, once the work under way ends. Once it is back, it carries on the work the restart cut \
+         short (finish yours before, and you are not woken for it).",
         by_whom(who, asker),
         time_now()
     ))
@@ -1020,8 +1021,8 @@ async fn restart(
     let wait = agent_wait(what);
     tell_agents(&format!(
         "{what} restarts Polybius: the restart begins at {}. It waits for the work under way to end ({} minutes at most, \
-         then {} more for what is still at work), then restarts, and wakes every agent once it is back. Finish or commit \
-         what is under way, and start nothing long.",
+         then {} more for what is still at work), then restarts. Once it is back, it carries on the work the restart cut \
+         short. Finish or commit what is under way, and start nothing long.",
         time_now(),
         AGENT_WAIT.as_secs() / 60,
         LAST_CALL.as_secs() / 60
