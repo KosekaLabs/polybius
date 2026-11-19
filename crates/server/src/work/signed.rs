@@ -2,8 +2,10 @@
 //! commits that bringing the agent's work in would add to the channel's repository are made again, each with the same
 //! tree, author, dates and message, its parents those made again before it:
 //!
-//! - authored by whom the work was for, when that person signs and lets the agents commit in their name: committed by
-//!   them (their name and address on commits), signed with their key;
+//! - for a person its `Asked-by:` line names who asked for the work (see `authorship::asked_by`), authored by the agent
+//!   or by them: authored and committed by them, by the name and address they chose for their commits, signed with
+//!   their key, when they sign and let the agents commit in their name (as the agent's otherwise; unsigned, by them,
+//!   when they do not sign), as a commit crediting them below;
 //! - authored by the agent: committed by the agent, signed with its key;
 //! - crediting a party by its `Author:` line (see `authorship::credit`), checked or approved: authored by that party,
 //!   by the name and address they chose for their commits, and committed and signed as their own commits are (by
@@ -55,8 +57,6 @@ pub(super) struct Signer {
     agent: Signs,
     /// The agent's account.
     agent_id: Id,
-    /// Whom the work was for, when it was for one person: for whom its commits naming no one are.
-    only: Option<User>,
     /// The people whose names the agent's commits may carry (see `Copy::in_their_name`): those the work was for.
     people: Vec<Id>,
     /// The parties `Author:` lines credited so far, by handle (none: no party goes by it).
@@ -85,21 +85,27 @@ impl Signer {
         self.agent.who.is(name, address).then_some(&self.agent)
     }
 
-    /// The person a commit is for, by its `Asked-by:` line (else whom the work was for, when it was for one person):
-    /// their handle, and how their commits name them. None for the agent itself or another agent, or for no one known.
-    async fn person_for(&self, state: &AppState, message: &str) -> Option<(String, Person)> {
+    /// The person a commit (by `name` and `address`, as git gives its author) is for: whom its `Asked-by:` line names,
+    /// else, naming no one, whom the work was for when it is by them (as git was set in copies of before). Their
+    /// handle, and how their commits name them. None for the agent itself or another agent, someone the work was not
+    /// for, or no one known.
+    async fn person_for(&self, state: &AppState, message: &str, name: &str, address: &str) -> Option<(String, Person)> {
+        let users = crate::auth::all_users(&state.db).await.ok()?;
         let written = asked_by(message);
-        let party = if written.is_empty() {
-            self.only.clone()?
-        } else {
-            let users = crate::auth::all_users(&state.db).await.ok()?;
-            party_asking(&written, &users).ok()?.clone()
-        };
+        if written.is_empty() {
+            for party in users.iter().filter(|u| self.people.contains(&u.id) && !u.is_agent && u.id != self.agent_id) {
+                let (handle, who) = whose(state, party).await;
+                if who.is(name, address) {
+                    return Some((handle, who));
+                }
+            }
+            return None;
+        }
+        let party = party_asking(&written, &users).ok()?;
         if party.is_agent || party.id == self.agent_id || !self.people.contains(&party.id) {
             return None;
         }
-        let chosen = crate::signing::choices(state, &party).await;
-        Some((party.username.clone(), Person::of(&party, &state.public_origin).also(&chosen.identity)))
+        Some(whose(state, party).await)
     }
 
     /// How a commit crediting the party `handle` is made (none: no party goes by it, and it comes in as it was).
@@ -148,11 +154,17 @@ impl Signer {
     }
 }
 
-/// Who signs the commits of work `me` (the agent) did (`only`: whom it was for, when it was for one person; `people`:
-/// whose names its commits may carry), the agent's key made first if it has none (each person's, as their commits
-/// come). None if the agent's key cannot be made (the server lacks `ssh-keygen`, say): nothing is signed then, and the
-/// commits come in as they were made, as before signing was.
-pub(super) async fn signer(state: &AppState, me: &User, only: Option<&User>, people: Vec<Id>) -> Option<Signer> {
+/// A person's handle, and how their commits name them (by the name and address they chose too).
+async fn whose(state: &AppState, party: &User) -> (String, Person) {
+    let chosen = crate::signing::choices(state, party).await;
+    (party.username.clone(), Person::of(party, &state.public_origin).also(&chosen.identity))
+}
+
+/// Who signs the commits of work `me` (the agent) did (`people`: whose names its commits may carry), the agent's key
+/// made first if it has none (each person's, as their commits come). None if the agent's key cannot be made (the
+/// server lacks `ssh-keygen`, say): nothing is signed then, and the commits come in as they were made, as before
+/// signing was.
+pub(super) async fn signer(state: &AppState, me: &User, people: Vec<Id>) -> Option<Signer> {
     let agent = match crate::signing::ensure_key(state, me).await {
         Ok(key) => Signs { who: Person::of(me, &state.public_origin), identity: Identity::of(me, &state.public_origin), key },
         Err(problem) => {
@@ -160,7 +172,7 @@ pub(super) async fn signer(state: &AppState, me: &User, only: Option<&User>, peo
             return None;
         }
     };
-    Some(Signer { agent, agent_id: me.id, only: only.cloned(), people, credited: Mutex::default() })
+    Some(Signer { agent, agent_id: me.id, people, credited: Mutex::default() })
 }
 
 /// What the agent's commits became in `channel`, as remembered.
@@ -317,13 +329,13 @@ async fn again(state: &AppState, repo: &FsPath, signer: &Signer, id: &str, paren
     let author = raw.field("author").unwrap_or_default();
     let (name, address, written) = person_in(&author).ok_or("a commit's author could not be read")?;
     // Crediting a party by its `Author:` line: theirs (the guard checked it, or a head approved it). Else, made by the
-    // agent (or by them) for a person, by its `Asked-by:` line or as the work was for them: theirs, as they chose for
-    // the agents' commits in their name. Else by its author.
+    // agent (or by them) for a person its `Asked-by:` line names, who asked for the work: theirs, as they chose for the
+    // agents' commits in their name. Else by its author.
     let message = String::from_utf8_lossy(&raw.message);
     let credited = match credit(&message) {
         Credit::Named(handle) => signer.credited(state, &handle).await,
         Credit::Unclear(_) => None,
-        Credit::Nobody => match signer.person_for(state, &message).await {
+        Credit::Nobody => match signer.person_for(state, &message, name, address).await {
             Some((handle, who)) if signer.agent.who.is(name, address) || who.is(name, address) => {
                 signer.credited(state, &handle).await
             }

@@ -4,11 +4,12 @@
 //! its own copy of every channel's repository (`agent/work/<repository>/` on the server, on the main branch), where it
 //! reads and changes files, runs commands, builds and tests. What it commits then comes into the channels'
 //! repositories (onto their main branch, merged if that moved meanwhile, else onto a branch of their own), told in each
-//! channel like any push, and its answer is posted where it was asked. Only commits authored by whom it worked for, or
-//! by itself, come in so; any other waits on a branch of its own for a head (see `authorship`); and a channel's
-//! history only ever grows. What was said there reaches it as a notice (who wrote, where, how many messages and when),
-//! which it reads with its workspace tools (see `notices`). Only the copies of channels the person who asked is in can
-//! be changed (an admin's request reaches every channel); the others are read only. Which it reads is the admin's
+//! channel like any push, and its answer is posted where it was asked. Only commits for someone who asked for the work
+//! and may change the channel, authored by them or by the agent, come in so; any other waits on a branch of its own
+//! for a head (see `authorship`); and a channel's history only ever grows. What was said there reaches it as a notice (who wrote, where, how many messages and when),
+//! which it reads with its workspace tools (see `notices`). Every copy it has may be changed: each commit comes in only
+//! for someone who asked for that work and may change the channel, else waits for a head (see `authorship`). Which it
+//! reads is the admin's
 //! choice (`space::agent_reads_own`): only the channels of the person asking (the admin's requests read all), whose
 //! copies and repositories alone it is given (the others' copies not shown), or every channel, whoever asks.
 //!
@@ -1257,16 +1258,6 @@ pub async fn settle_asked_for(db: &crate::db::Db) {
     }
 }
 
-/// Whom the work in a copy was for, when it was for one person (see `Copy::askers`): for whom its commits naming no one
-/// are.
-async fn only_asker(state: &AppState, copy: &Copy) -> Option<User> {
-    match copy.askers.as_slice() {
-        [one] => crate::auth::user_by_id(&state.db, *one).await.ok().flatten(),
-        [] => copy.asked_for.clone(),
-        _ => None,
-    }
-}
-
 /// Whom the agent's commits are by, for work `asker` asked (`standing`: on its own schedule, in the admin's name):
 /// whoever asked, unless no person did (a scheduled wake-up, or the agent itself).
 fn author_for<'a>(asker: &'a User, me: &User, standing: bool) -> Option<&'a User> {
@@ -2468,10 +2459,9 @@ async fn land_checked(
     // that cannot be made leaves them as they were made.
     // (Whose names they may carry: the people the work was for, when they asked for it; else, from an earlier version's
     // copy, whom it named.)
-    let only = if copy.in_their_name { only_asker(state, copy).await } else { copy.asked_for.clone() };
     let mut people = if copy.in_their_name { copy.askers.clone() } else { Vec::new() };
     people.extend(copy.asked_for.as_ref().map(|u| u.id));
-    let signer = signed::signer(state, me, only.as_ref(), people).await;
+    let signer = signed::signer(state, me, people).await;
     let signed_tip = match &signer {
         Some(signer) => signed::sign_new(state, repo, channel.id, signer, tip).await.unwrap_or_else(|problem| {
             tracing::error!("The agent's commits in channel {} come in unsigned: {problem}", channel.id);
@@ -3389,6 +3379,97 @@ pub(crate) mod tests {
         let signers = format!("gpg.ssh.allowedSignersFile={}", crate::signing::allowed_signers_file(&state.layout).display());
         let repo_text = repo.to_string_lossy();
         git_in(repo, &["--git-dir", &repo_text, "-c", &signers, "log", "-1", "--format=%an|%ae|%cn|%ce|%G?", commit])
+    }
+
+    /// The agent's copy of `channel`, from `base`, for work the people `askers` asked for in `place`.
+    fn copy_for(channel: &Channel, repo: &FsPath, base: &str, askers: Vec<Id>, place: crate::jobs::Place) -> Copy {
+        Copy {
+            channel: channel.clone(),
+            repo: repo.to_path_buf(),
+            path: repo.to_path_buf(),
+            name: view::name(channel),
+            main: "dev".into(),
+            base: base.into(),
+            writable: true,
+            author: None,
+            asked_for: None,
+            askers,
+            in_their_name: true,
+            place: Some(place),
+            own: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn each_commit_comes_in_only_for_someone_who_asked_and_may_change_the_channel() {
+        let (state, data) = landing_workspace("rights").await;
+        let (channel, repo, tree, base) = channel_with(&state, "rights", &[("a.md", "a\n")]).await;
+        let users = crate::auth::all_users(&state.db).await.unwrap();
+        let (ada, bo, claude) = (&users[0], &users[1], &users[2]);
+        let place = (channel.id, Some(77));
+        let identity = Identity::of(claude, &state.public_origin);
+        let as_agent = agent_as(&state, None).await;
+        let repo_text = repo.to_string_lossy().into_owned();
+        let rev = |what: &str| git_in(&repo, &["--git-dir", &repo_text, "rev-parse", what]);
+
+        // Bo asked, but he is not in the channel: the commit made for him waits for a head, and the agent is told
+        // which, where and for whom.
+        let tip = agent_commits(&tree, &repo, &as_agent, &base, &[(&[("b.md", "b\n")], "docs: b\n\nAsked-by: Bo")]);
+        let copy = copy_for(&channel, &repo, &base, vec![bo.id], place);
+        let done = land(&state, &repo, &copy, claude, "Bo", &identity, &base, &tip, Landing::Main).await.unwrap();
+        let said = done.said.english();
+        assert!(done.held && !done.onto_main, "{said}");
+        assert!(said.contains("is for Bo (\u{FF20}bo), who may not change that channel"), "{said}");
+        assert_eq!(rev("dev"), base);
+        let told = crate::told::logged(&state, claude.id, None, None, 5).await;
+        assert!(told.iter().any(|t| t.words.contains("who may not change that channel") && t.words.contains("docs: b")));
+        let held = unmerged::held(&state, channel.id).await;
+        assert_eq!(held.len(), 1);
+
+        // Once he is in it, the agent's commit for him comes in as his, signed with his key.
+        let joined = "INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, ?2, 0)";
+        state.db.conn().await.execute(joined, (channel.id, bo.id)).await.unwrap();
+        let channel = crate::chat::channel_by_id(&state.db, channel.id).await.unwrap().unwrap();
+        let tip = agent_commits(&tree, &repo, &as_agent, &base, &[(&[("c.md", "c\n")], "docs: c\n\nAsked-by: Bo")]);
+        let copy = copy_for(&channel, &repo, &base, vec![bo.id], place);
+        let done = land(&state, &repo, &copy, claude, "Bo", &identity, &base, &tip, Landing::Main).await.unwrap();
+        assert!(done.onto_main, "{}", done.said.english());
+        let bo_at = Identity::of(bo, &state.public_origin);
+        assert_eq!(made_by(&state, &repo, "dev"), format!("Bo|{a}|Bo|{a}|G", a = bo_at.address));
+        let now = rev("dev");
+        git_in(&tree, &["fetch", "--quiet", &repo_text, "dev"]);
+
+        // Naming someone who did not ask for this work (a head, even): held, as attributed to them.
+        let tip = agent_commits(&tree, &repo, &as_agent, &now, &[(&[("d.md", "d\n")], "docs: d\n\nAsked-by: Ada")]);
+        let copy = copy_for(&channel, &repo, &now, vec![bo.id], place);
+        let done = land(&state, &repo, &copy, claude, "Bo", &identity, &now, &tip, Landing::Main).await.unwrap();
+        assert!(done.held && done.said.english().contains("is attributed to Ada (\u{FF20}ada)"), "{}", done.said.english());
+
+        // Naming no one of the workspace: held, the line said.
+        let tip = agent_commits(&tree, &repo, &as_agent, &now, &[(&[("e.md", "e\n")], "docs: e\n\nAsked-by: Zed")]);
+        let done = land(&state, &repo, &copy, claude, "Bo", &identity, &now, &tip, Landing::Main).await.unwrap();
+        let said = done.said.english();
+        assert!(done.held && said.contains("is for no one known") && said.contains("line names Zed"), "{said}");
+        assert_eq!(rev("dev"), now);
+
+        // A session several people asked things of: each commit comes in as whose its line names; one naming no one
+        // is the agent's own.
+        let tip = agent_commits(
+            &tree,
+            &repo,
+            &as_agent,
+            &now,
+            &[(&[("f.md", "f\n")], "docs: f\n\nAsked-by: Ada"), (&[("g.md", "g\n")], "docs: g")],
+        );
+        let copy = copy_for(&channel, &repo, &now, vec![bo.id, ada.id], place);
+        let done = land(&state, &repo, &copy, claude, "Bo", &identity, &now, &tip, Landing::Main).await.unwrap();
+        assert!(done.onto_main, "{}", done.said.english());
+        let ada_at = Identity::of(ada, &state.public_origin);
+        assert_eq!(made_by(&state, &repo, "dev^"), format!("Ada|{a}|Ada|{a}|G", a = ada_at.address));
+        let claude_at = Identity::of(claude, &state.public_origin);
+        assert_eq!(made_by(&state, &repo, "dev"), format!("Claude|{a}|Claude|{a}|G", a = claude_at.address));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[tokio::test]

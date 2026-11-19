@@ -1,12 +1,13 @@
-//! The authorship guard: the agent never attributes commits to someone on its own. Polybius names, in each copy it may
-//! change, who the work there is for, as git's author of what is committed there (the agent the committer, see
-//! `sign`), but the agent could still commit as anyone (`--author`, a history rewritten in its copy). So as its work
-//! comes in, every commit that would be new to the channel's repository (on none of its branches yet, but those that
-//! hold commits for this very reason) is checked: its author must be the person who asked for that work, by either of
-//! their addresses (their username at the server's host, or GitHub's for them if they linked their account, or the one
-//! they chose for their commits, see `signing`), or the agent itself, for what it did on its own initiative; and its
-//! committer must be the agent, or that person when Polybius commits for them what it signs (see `signed`). A scheduled
-//! look, which no one asked for, may only author as the agent.
+//! The authorship guard: the agent never attributes commits to someone on its own, nor makes them for someone who may
+//! not have them. The agent commits as itself, and each commit's `Asked-by:` line names whom it is for (see
+//! `asked_by`), whose it becomes as it comes in when they asked for the work (see `signed`); but the agent could still
+//! commit as anyone (`--author`, a history rewritten in its copy), or name anyone. So as its work comes in, every
+//! commit that would be new to the channel's repository (on none of its branches yet, but those that hold commits for
+//! this very reason) is checked on its own (see `check`): whom it is for must have asked the agent for that work and
+//! may change the channel (a member of it, or a head; the agent's own work is its own); its author must be that
+//! person, by either of their addresses (their username at the server's host, or GitHub's for them if they linked
+//! their account, or the one they chose for their commits, see `signing`), or the agent itself; and its committer
+//! must be the agent, or that person when Polybius commits for them what it signs (see `signed`).
 //!
 //! Anything else does not land, wherever it was going: the commits go onto a branch of their own
 //! (`claude/authorship-…`), kept in the list of the agent's unmerged branches, said where the work was asked and in the
@@ -169,12 +170,12 @@ pub(crate) fn party_asking<'a>(written: &[String], parties: &'a [User]) -> Resul
         match party {
             Some(party) if !found.iter().any(|f| f.id == party.id) => found.push(party),
             Some(_) => {}
-            None => return Err(format!("Asked-by: {value}")),
+            None => return Err(value.clone()),
         }
     }
     match found.as_slice() {
         [one] => Ok(one),
-        _ => Err(written.iter().map(|w| format!("Asked-by: {w}")).collect::<Vec<_>>().join(", ")),
+        _ => Err(written.join(", ")),
     }
 }
 
@@ -320,9 +321,9 @@ fn add_once(list: &mut Vec<String>, who: &str) {
 
 /// Checks the commits that bringing `tip` in from `copy` would add (`me`: the agent), each on its own. For whom each
 /// is: the party its `Asked-by:` line names (see `asked_by`), else whom the work was for when it was for one person
-/// (else the agent's own). That party must have asked the agent in this work (`Copy::askers`; or be the agent itself),
-/// and may change the channel (`access::may_change_channel`; never for another agent: the agent names the person a
-/// request came from). Its author must be the agent or that party, and its committer the agent (or that party, when
+/// (else the agent's own). That party must have asked the agent in this work (`Copy::askers`; or be the agent itself,
+/// whose own work is its own decision), and may change the channel (`access::may_change_channel`; never for another
+/// agent: the agent names the person a request came from). Its author must be the agent or that party, and its committer the agent (or that party, when
 /// Polybius commits for them what it signs); a commit crediting someone else by its `Author:` line (see `credit`) must
 /// have been asked for by a head, or credit that party or the agent. What was found, if anything is held.
 pub(super) async fn check(state: &AppState, repo: &FsPath, copy: &Copy, me: &User, tip: &str) -> Result<Option<Hold>, String> {
@@ -372,9 +373,7 @@ pub(super) async fn check(state: &AppState, repo: &FsPath, copy: &Copy, me: &Use
         let asked_here = party.is_some_and(|p| {
             p.id == me.id || copy.askers.contains(&p.id) || copy.asked_for.as_ref().is_some_and(|a| a.id == p.id)
         });
-        let allowed = party.is_some_and(|p| {
-            (p.id == me.id || !p.is_agent) && crate::access::may_change_channel(p, &channel)
-        });
+        let allowed = party.is_some_and(|p| p.id == me.id || (!p.is_agent && crate::access::may_change_channel(p, &channel)));
         let asked_by_head = party.is_some_and(|p| p.id != me.id && workspace_role(p) == Role::Head);
         // Whom it credits, if anyone: the party (and how their commits name them), or what names no one, as written.
         let credited: Result<Option<(&User, Person)>, String> = match &commit.credit {
@@ -519,10 +518,10 @@ impl Held {
 
     /// Why they are held, in words: `attributed to A`, `for B, who may not change it`, both, or `for no one known`.
     fn why_in_words(&self) -> String {
-        let attributed = (!self.attributed_to.is_empty())
-            .then(|| format!("attributed to {}", names_in_words(&self.attributed_to)));
-        let not_allowed = (!self.not_allowed.is_empty())
-            .then(|| format!("for {}, who may not change it", names_in_words(&self.not_allowed)));
+        let attributed =
+            (!self.attributed_to.is_empty()).then(|| format!("attributed to {}", names_in_words(&self.attributed_to)));
+        let not_allowed =
+            (!self.not_allowed.is_empty()).then(|| format!("for {}, who may not change it", names_in_words(&self.not_allowed)));
         match (attributed, not_allowed) {
             (Some(a), Some(b)) => format!("{a}, and {b}"),
             (Some(a), None) => a,
@@ -567,7 +566,7 @@ impl Held {
         }
         if !self.unknown_asked.is_empty() {
             let named = names_in_words(&self.unknown_asked);
-            text.push_str(&format!("\n{named}: no party of the workspace goes by that, so it is for no one known."));
+            text.push_str(&format!("\nAn `Asked-by:` line names {named}: no party of the workspace goes by that."));
         }
         let wait = if n + self.others == 1 { "It waits" } else { "They wait" };
         text.push_str(&format!("\n{wait} on the branch {}.", self.branch));
@@ -701,11 +700,8 @@ pub(super) async fn hold(
     // Why, first: attributed to someone else; else made for someone who may not change the channel; else for no one
     // known (an `Asked-by:` line naming no party).
     let attributed = !held.attributed_to.is_empty();
-    let whom = if attributed || held.not_allowed.is_empty() {
-        names_said(&held.attributed_to)
-    } else {
-        names_said(&held.not_allowed)
-    };
+    let whom =
+        if attributed || held.not_allowed.is_empty() { names_said(&held.attributed_to) } else { names_said(&held.not_allowed) };
     let what = |at: Words| {
         let what = match (attributed, held.not_allowed.is_empty(), held.others) {
             (true, _, 0) => counted(
@@ -719,9 +715,7 @@ pub(super) async fn hold(
                 "{agent}'s {n} commit {at} is for {whom}, who may not change that channel",
                 "{agent}'s {n} commits {at} are for {whom}, who may not change that channel",
             ),
-            (false, false, _) => {
-                words("{agent}'s {total} {at} include {count} for {whom}, who may not change that channel")
-            }
+            (false, false, _) => words("{agent}'s {total} {at} include {count} for {whom}, who may not change that channel"),
             (false, true, 0) => {
                 counted(n, "{agent}'s {n} commit {at} is for no one known", "{agent}'s {n} commits {at} are for no one known")
             }
@@ -1010,6 +1004,32 @@ mod tests {
         assert_eq!(credit("feat: a\n\nAuthor: Bo <bo@x>"), Credit::Unclear("Author: Bo <bo@x>".into()));
         assert_eq!(credit("feat: a\n\nAuthor: @bo\nAuthor: @cy"), Credit::Unclear("@bo, @cy".into()));
         assert_eq!(credit("feat: a\n\nAuthor: @b"), Credit::Unclear("Author: @b".into()));
+    }
+
+    #[test]
+    fn asked_by_lines_name_whom_a_commit_is_for() {
+        assert_eq!(asked_by("feat: a\n\nBody.\n\nAuthor: @cy\nAsked-by: Ada\n"), ["Ada"]);
+        assert_eq!(asked_by("feat: a\n\nasked-by:  @bo \nAsked-by: @bo"), ["@bo"]);
+        // Only among the trailers, and never Polybius's word for an unknown request.
+        assert!(asked_by("Asked-by: Ada").is_empty());
+        assert!(asked_by("feat: a\n\nAsked-by: Ada\n\nCo-Authored-By: C <c@x>").is_empty());
+        assert!(asked_by(&format!("chore: left\n\nAsked-by: {SOMEONE_EARLIER}")).is_empty());
+        let mut ada = user("ada", "Ada Lovelace", None);
+        ada.id = 1;
+        let mut bo = user("bo", "Bo", None);
+        bo.id = 2;
+        let parties = [ada, bo];
+        let named = |written: &[&str]| {
+            let written: Vec<String> = written.iter().map(|w| (*w).to_owned()).collect();
+            party_asking(&written, &parties).map(|u| u.username.clone())
+        };
+        // By name or handle, in any case, with or without the @.
+        assert_eq!(named(&["ada lovelace"]), Ok("ada".to_owned()));
+        assert_eq!(named(&["@Bo"]), Ok("bo".to_owned()));
+        assert_eq!(named(&["Bo", "bo"]), Ok("bo".to_owned()));
+        // No one, or several.
+        assert_eq!(named(&["Cy"]), Err("Cy".to_owned()));
+        assert_eq!(named(&["Ada Lovelace", "Bo"]), Err("Ada Lovelace, Bo".to_owned()));
     }
 
     #[test]
