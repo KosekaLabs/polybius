@@ -1317,10 +1317,20 @@ pub fn Conversation() -> View {
         section(class="relative h-full min-w-0") {
             // Messages scroll under the header, through its blur; the folder's panes sit below it and need none.
             div(class=move || if pane.get() == Pane::Chat { "menu-blur upper" } else { "menu-blur upper invisible" }, data-blur="to top", aria-hidden="true")
+            // On a phone, where no button brings the sidebar in, a soft glow of the theme's accent at the screen's top,
+            // above the header, says something is unread in another conversation: it fades in as the first such thing
+            // comes, and is there already when one opens a conversation with something unread elsewhere (styles.css).
+            div(class=move || if unread_elsewhere(store) { "unread-glow on" } else { "unread-glow" }, aria-hidden="true")
             (conversation_header(store))
             (body())
         }
     }
+}
+
+/// Whether something is unread in another conversation than the one open (the one open shows nothing in the sidebar).
+fn unread_elsewhere(store: Store) -> bool {
+    let open = store.current.get();
+    store.unread.with(|u| u.iter().any(|id| Some(*id) != open))
 }
 
 fn conversation_body(
