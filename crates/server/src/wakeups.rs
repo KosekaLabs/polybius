@@ -285,9 +285,17 @@ async fn after_restart(state: &AppState, agent: &User, plan: &Plan) -> bool {
     if carried {
         return false;
     }
+    // (Its sessions taken back after the restart lived on through it; the others had ended with it.)
+    let kept =
+        crate::resident::live_seats().into_iter().filter(|s| s.agent == agent.id && crate::resident::is_kept(*s)).count();
+    let sessions = if kept > 0 {
+        "Your sessions at work lived on through it, in their keepers, and nothing of yours was cut short."
+    } else {
+        "Your sessions ended with it, and nothing of yours was cut short."
+    };
     let words = format!(
-        "No one has written: Polybius restarted at {at} UTC ({said}), and wakes every agent after a restart. Your \
-         sessions ended with it, and nothing of yours was cut short. Follow up on what is under way, by your memory and \
+        "No one has written: Polybius restarted at {at} UTC ({said}), and wakes every agent after a restart. \
+         {sessions} Follow up on what is under way, by your memory and \
          the workspace's {instructions} (`sessions` shows what runs now, `unmerged` what waits). Say something only with \
          your workspace tools; if nothing needs a person, send nothing and answer only the word quiet.",
         instructions = crate::work::INSTRUCTIONS
