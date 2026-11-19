@@ -6,7 +6,8 @@
 //! shows as its chip and opens in place (`doc_links`); in a repository's document,
 //! relative links open in the repository and relative images come from it. A fenced code block whose language is known
 //! is highlighted, and every code block has a Copy button (and a Run button, for the admin's terminal, when its language
-//! is a shell's: `terminal.rs` shows it and acts on both).
+//! is a shell's: `terminal.rs` shows it and acts on both). A time written in UTC shows in the reader's own time
+//! (`local_time`).
 
 use polybius_protocol::{Attachment, AttachmentKind, Id, marks};
 use pulldown_cmark::{CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd, TextMergeStream, html};
@@ -106,9 +107,7 @@ fn mentions(text: &str, usernames: &[String], out: &mut Vec<Event<'static>>) {
         let name = after[..len].trim_end_matches('.');
         if before_ok && !name.is_empty() && usernames.iter().any(|u| u.eq_ignore_ascii_case(name)) {
             plain.push_str(&rest[..at]);
-            if !plain.is_empty() {
-                out.push(Event::Text(CowStr::from(std::mem::take(&mut plain))));
-            }
+            times(&std::mem::take(&mut plain), out);
             out.push(Event::InlineHtml(CowStr::from(format!(r#"<span class="mention">@{}</span>"#, escape(name)))));
             rest = &after[name.len()..];
         } else {
@@ -117,8 +116,22 @@ fn mentions(text: &str, usernames: &[String], out: &mut Vec<Event<'static>>) {
         }
     }
     plain.push_str(rest);
-    if !plain.is_empty() {
-        out.push(Event::Text(CowStr::from(plain)));
+    times(&plain, out);
+}
+
+/// Text, each time it writes in UTC shown in the reader's own time (`local_time`), the time as written in its tooltip.
+fn times(text: &str, out: &mut Vec<Event<'static>>) {
+    for part in crate::local_time::for_reader(text) {
+        match part {
+            crate::local_time::Part::Text("") => {}
+            crate::local_time::Part::Text(text) => out.push(Event::Text(CowStr::from(text.to_owned()))),
+            crate::local_time::Part::Time { written, local, datetime } => out.push(Event::InlineHtml(CowStr::from(format!(
+                r#"<time class="local-time" datetime="{}" title="{}">{}</time>"#,
+                escape(&datetime),
+                escape(written),
+                escape(&local)
+            )))),
+        }
     }
 }
 
