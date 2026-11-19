@@ -467,6 +467,20 @@ pub fn mark_for(user: &User) -> bool {
 }
 
 /// Checks the source now (after a check under way, if any): what is followed and its commit, the newer versions, and,
+/// Tells those who may update, in every workspace, that an update or a rollback started (`Event::UpdateUnderWay`): the
+/// Updates section open in their settings follows it, whoever started it (an agent included).
+pub async fn tell_under_way(state: &AppState) {
+    for workspace in state.install.all() {
+        match crate::auth::all_users(&workspace.db).await {
+            Ok(users) => {
+                let told: Vec<Id> = users.iter().filter(|u| may_update(u)).map(|u| u.id).collect();
+                workspace.live.send(Some(told), Event::UpdateUnderWay);
+            }
+            Err(e) => tracing::warn!("Could not tell who may update that an update started: {e}"),
+        }
+    }
+}
+
 /// when there is an update, the new commits. Those who may update are told when there comes to be something for them,
 /// or no longer.
 pub async fn check(state: &AppState) {

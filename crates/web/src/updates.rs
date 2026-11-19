@@ -256,6 +256,20 @@ pub fn updates_card(store: Store) -> View {
             Err(e) => store.fail(e),
         }
     });
+    // An update started meanwhile, by anyone (an agent too): followed from now on.
+    let started = store.updates_started;
+    create_effect(on(started, move || {
+        if started.get_untracked() == 0 {
+            return;
+        }
+        spawn_local(async move {
+            if let Ok(updates) = api::get::<Updates>("/api/updates").await
+                && info.is_alive()
+            {
+                take(updates);
+            }
+        });
+    }));
     let act = move |path: &'static str| {
         spawn_local(async move {
             match api::post::<Updates>(path, &()).await {
