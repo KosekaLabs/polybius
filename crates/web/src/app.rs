@@ -135,7 +135,8 @@ fn swipe_for_sidebar(store: Store) {
     fn pane() -> Option<web_sys::HtmlElement> {
         web_sys::window()?.document()?.query_selector(".sidebar-pane").ok()??.dyn_into().ok()
     }
-    /// The veil behind the sidebar, which fades in with how far the sidebar is in (its opacity, 0 to 1: styles.css).
+    /// The veil behind the sidebar, which comes in with how far the sidebar is in (`--veil`, 0 to 1: its blur and its
+    /// tint, styles.css).
     fn veil() -> Option<web_sys::HtmlElement> {
         web_sys::window()?.document()?.query_selector(".sidebar-veil").ok()??.dyn_into().ok()
     }
@@ -146,7 +147,7 @@ fn swipe_for_sidebar(store: Store) {
             let _ = pane.remove_attribute("data-dragging");
         }
         if let Some(veil) = veil() {
-            let _ = veil.style().remove_property("opacity");
+            let _ = veil.style().remove_property("--veil");
             let _ = veil.remove_attribute("data-dragging");
         }
     }
@@ -250,7 +251,7 @@ fn swipe_for_sidebar(store: Store) {
             }
             // (How far in it is: the veil fades in with it.)
             if let Some(veil) = veil() {
-                let _ = veil.style().set_property("opacity", &format!("{:.3}", 1.0 + shift / s.travel));
+                let _ = veil.style().set_property("--veil", &format!("{:.3}", 1.0 + shift / s.travel));
             }
         })
     };
