@@ -215,10 +215,13 @@ pub async fn source(
 }
 
 async fn source_of(state: &AppState, agent: &User) -> MemorySource {
+    let polybius = super::session::polybius(state, agent.id).await;
+    let config = crate::agents::state_for(state, agent.id).await.layout.claude_config();
     MemorySource {
-        polybius: super::session::polybius(state, agent.id).await,
-        old_file: super::session::old_file(&crate::agents::state_for(state, agent.id).await.layout.claude_config()).is_some(),
+        polybius,
+        old_file: super::session::old_file(&config).is_some(),
         import: super::import::status(state, agent.id).await,
+        own_file: if polybius { None } else { super::session::own_file_size(&config) },
     }
 }
 

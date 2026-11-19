@@ -776,6 +776,7 @@
 	"Its latest reads of the server and of terminals, newest first. Secret-looking values are hidden.": "Ses dernières lectures du serveur et des terminaux, les plus récentes d’abord. Les valeurs qui semblent secrètes sont masquées.",
 	"Its leads change its name, picture, icon and topic, invite and remove people, choose its other leads and archive it. The heads may too. It keeps one lead at least.": "Ses référents modifient son nom, sa photo, son icône et son sujet, invitent et retirent des personnes, choisissent ses autres référents et l’archivent. Les responsables le peuvent aussi. Il garde au moins un référent.",
 	"Its old file was not imported yet.": "Son ancien fichier n’a pas encore été importé.",
+	"Its file is {size}, read whole into every session and each of its turns: Polybius's memory would give each session a short core instead.": "Son fichier fait {size}, lu en entier dans chaque session et à chacun de ses tours : la mémoire de Polybius donnerait plutôt à chaque session un court noyau.",
 	"Its old memory file": "Son ancien fichier de mémoire",
 	"Its own file": "Son propre fichier",
 	"Its own notes": "Ses propres notes",
