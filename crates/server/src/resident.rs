@@ -1,7 +1,8 @@
-//! Resident agent sessions: one process of the agent's harness per place (a direct conversation, a thread), kept
-//! alive between messages. Messages go in on its input, its events come out on its output, both through the harness's
-//! protocol (see `harness`), so what follows holds whatever the harness. A session works for whoever's message it took
-//! last (see `works_for`), and closes when idle, when stuck, at its limit, when retired (once idle), or when stopped.
+//! Resident agent sessions: one process of an agent's harness per seat (the agent in a place: a direct conversation, a
+//! thread; other agents keep their own there), kept alive between messages. Messages go in on its input, its events come
+//! out on its output, both through the harness's protocol (see `harness`), so what follows holds whatever the harness. A
+//! session works for whoever's message it took last (see `works_for`), and closes when idle, when stuck, at its limit,
+//! when retired (once idle), or when stopped.
 //!
 //! Its limit is the admin's setting for the agent (see `session_limit`), none at all if the admin chose so. It is never
 //! cut off abruptly: twenty minutes before its limit, a session at work is told once (`Happening::Nearing`, which the
@@ -37,7 +38,7 @@ use tokio::{
 
 use crate::{
     harness::{HarnessEvent, OwnTools, Protocol},
-    jobs::{Place, step},
+    jobs::{Seat, step},
     layout::Layout,
 };
 
@@ -297,7 +298,7 @@ impl Output {
 }
 
 struct Session {
-    place: Place,
+    seat: Seat,
     /// Whom it works for now: whose message it took last (see `works_for`).
     asker: std::sync::atomic::AtomicI64,
     /// Its limits (its `limit` changes with the admin's setting, see `set_limit`).
@@ -349,7 +350,7 @@ impl Session {
 
     /// Whether something of it is seen at work beside its turn's words: a tool use of its own under way, or a subagent.
     fn working(&self) -> bool {
-        self.tools().count() > 0 || crate::subagents::at_work_in(self.place) > 0
+        self.tools().count() > 0 || crate::subagents::at_work_in(self.seat) > 0
     }
 
     /// Whether it should close now, and why.
@@ -391,14 +392,14 @@ impl Session {
     }
 }
 
-static LIVE: LazyLock<Mutex<HashMap<Place, Arc<Session>>>> = LazyLock::new(Default::default);
+static LIVE: LazyLock<Mutex<HashMap<Seat, Arc<Session>>>> = LazyLock::new(Default::default);
 
-fn live() -> std::sync::MutexGuard<'static, HashMap<Place, Arc<Session>>> {
+fn live() -> std::sync::MutexGuard<'static, HashMap<Seat, Arc<Session>>> {
     LIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn find(place: Place) -> Option<Arc<Session>> {
-    live().get(&place).cloned()
+fn find(seat: Seat) -> Option<Arc<Session>> {
+    live().get(&seat).cloned()
 }
 
 /// Whether resident sessions are switched on (`POLYBIUS_AGENT_RESIDENT=1`); otherwise each message starts a process.
@@ -407,36 +408,36 @@ pub fn enabled() -> bool {
 }
 
 /// Whether a place has a live session.
-pub fn is_live(place: Place) -> bool {
-    live().contains_key(&place)
+pub fn is_live(seat: Seat) -> bool {
+    live().contains_key(&seat)
 }
 
-/// The places with a live session.
-pub fn live_places() -> Vec<Place> {
+/// The seats with a live session.
+pub fn live_seats() -> Vec<Seat> {
     live().keys().copied().collect()
 }
 
 /// Whether a place's live session is at work, as the last line it read says.
-pub fn at_work(place: Place) -> bool {
-    find(place).is_some_and(|session| !session.state().idle())
+pub fn at_work(seat: Seat) -> bool {
+    find(seat).is_some_and(|session| !session.state().idle())
 }
 
 /// Whether a place's live session has background tasks running (a subagent, a command), as the last line it read says.
-pub fn in_background(place: Place) -> bool {
-    find(place).is_some_and(|session| session.state().background)
+pub fn in_background(seat: Seat) -> bool {
+    find(seat).is_some_and(|session| session.state().background)
 }
 
 /// How long a place's live session has lived, its limit (none for no limit), and whether it is in its last minutes
 /// (told to round things up, or to finish).
-pub fn life(place: Place) -> Option<(Duration, Option<Duration>, bool)> {
-    let session = find(place)?;
+pub fn life(seat: Seat) -> Option<(Duration, Option<Duration>, bool)> {
+    let session = find(seat)?;
     let state = *session.state();
     Some((Instant::now().saturating_duration_since(state.spawned), session.limits().limit, state.warned))
 }
 
 /// Whether a place's live session is held by its keeper, apart from the server (see `keeper`).
-pub fn is_kept(place: Place) -> bool {
-    find(place).is_some_and(|session| session.kept)
+pub fn is_kept(seat: Seat) -> bool {
+    find(seat).is_some_and(|session| session.kept)
 }
 
 /// The processes of the keepers holding the live sessions (see `keeper::sweep`).
@@ -446,8 +447,8 @@ pub fn keepers() -> std::collections::HashSet<u32> {
 
 /// A place's session closes once it has nothing to do, as a retired one does, without waiting for it (one taken back
 /// after an update renews itself so: see `work::session::adopt`). Answers whether one was live there.
-pub fn renew_when_idle(place: Place) -> bool {
-    let Some(session) = find(place) else { return false };
+pub fn renew_when_idle(seat: Seat) -> bool {
+    let Some(session) = find(seat) else { return false };
     session.retiring.store(true, Ordering::SeqCst);
     session.check.notify_one();
     true
@@ -456,8 +457,8 @@ pub fn renew_when_idle(place: Place) -> bool {
 /// Lets a place's kept session go, for a restart: it does not close, its keeper holding it on, and its happenings end
 /// with `Happening::Closed { why: Some(Why::Released) }`. Waits until it has let it go. Answers whether one was kept
 /// there.
-pub async fn release(place: Place) -> bool {
-    let Some(session) = find(place).filter(|s| s.kept) else { return false };
+pub async fn release(seat: Seat) -> bool {
+    let Some(session) = find(seat).filter(|s| s.kept) else { return false };
     let mut phase = session.phase.subscribe();
     session.release.notify_one();
     let _ = phase.wait_for(|p| *p == Phase::Closed).await;
@@ -466,8 +467,8 @@ pub async fn release(place: Place) -> bool {
 
 /// What a session's state is, to keep for the server back from a restart (see `adopt`): its state, how long it has
 /// lived, and its limit.
-pub fn kept_state(place: Place) -> Option<(State, Duration, Option<Duration>)> {
-    let session = find(place)?;
+pub fn kept_state(seat: Seat) -> Option<(State, Duration, Option<Duration>)> {
+    let session = find(seat)?;
     let state = *session.state();
     Some((state, Instant::now().saturating_duration_since(state.spawned), session.limits().limit))
 }
@@ -476,11 +477,11 @@ pub fn kept_state(place: Place) -> Option<(State, Duration, Option<Duration>)> {
 /// long it had lived, `age`): its keeper says again what the server before had not taken.
 #[allow(clippy::too_many_arguments)]
 pub async fn adopt(
-    place: Place,
+    seat: Seat,
     asker: Id,
     protocol: Box<dyn Protocol>,
     layout: Layout,
-    events: mpsc::UnboundedSender<(Place, Happening)>,
+    events: mpsc::UnboundedSender<(Seat, Happening)>,
     limits: Limits,
     socket: &std::path::Path,
     mut state: State,
@@ -489,30 +490,30 @@ pub async fn adopt(
     let now = Instant::now();
     state.spawned = now.checked_sub(age).unwrap_or(now);
     state.last = now;
-    attach(place, asker, protocol, layout, events, limits, socket, state, true).await
+    attach(seat, asker, protocol, layout, events, limits, socket, state, true).await
 }
 
 /// Whom a place's live session works for now.
-pub fn asker(place: Place) -> Option<Id> {
-    find(place).map(|session| session.asker.load(Ordering::SeqCst))
+pub fn asker(seat: Seat) -> Option<Id> {
+    find(seat).map(|session| session.asker.load(Ordering::SeqCst))
 }
 
 /// A place's live session works for `asker` from now on (it took their message). Answers whether one is live there.
-pub fn works_for(place: Place, asker: Id) -> bool {
-    find(place).inspect(|session| session.asker.store(asker, Ordering::SeqCst)).is_some()
+pub fn works_for(seat: Seat, asker: Id) -> bool {
+    find(seat).inspect(|session| session.asker.store(asker, Ordering::SeqCst)).is_some()
 }
 
 /// What each live session is doing, read only: its place, whether a turn runs or a message waits for one, while a tool
 /// use of its own is under way in the turn the kind of the latest begun, and how many subagents run (as `subagents`
 /// counts them for its limit: never its background commands).
-pub fn activity() -> Vec<(Place, bool, Option<ToolUse>, usize)> {
-    let sessions: Vec<(Place, Arc<Session>)> = live().iter().map(|(place, s)| (*place, s.clone())).collect();
+pub fn activity() -> Vec<(Seat, bool, Option<ToolUse>, usize)> {
+    let sessions: Vec<(Seat, Arc<Session>)> = live().iter().map(|(seat, s)| (*seat, s.clone())).collect();
     sessions
         .into_iter()
-        .map(|(place, session)| {
+        .map(|(seat, session)| {
             let state = *session.state();
             let tool = if state.running { session.tools().latest() } else { None };
-            (place, state.running || state.pending > 0, tool, crate::subagents::at_work_in(place))
+            (seat, state.running || state.pending > 0, tool, crate::subagents::at_work_in(seat))
         })
         .collect()
 }
@@ -520,8 +521,8 @@ pub fn activity() -> Vec<(Place, bool, Option<ToolUse>, usize)> {
 /// Changes the limit of a place's live session (the admin changed the setting): it applies at once. One found at work
 /// near its new limit is told so as usual (again, if it was told before); one already past it has its twenty minutes
 /// to round things up from now, rather than being cut off. Returns whether a session was live there.
-pub fn set_limit(place: Place, limit: Option<Duration>) -> bool {
-    let Some(session) = find(place) else { return false };
+pub fn set_limit(seat: Seat, limit: Option<Duration>) -> bool {
+    let Some(session) = find(seat) else { return false };
     {
         let mut limits = session.limits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut state = session.state();
@@ -536,18 +537,18 @@ pub fn set_limit(place: Place, limit: Option<Duration>) -> bool {
 
 /// Spawns a session for a place, working for `asker`, from a command the caller built (sandboxed, the harness's own
 /// for a resident session, see `harness::Harness::launch`), its input and output through the harness's `protocol`,
-/// with its limits (`LIMITS`, with the agent's own `limit`). Its happenings go to `events`. A place has one session at
-/// most.
+/// with its limits (`LIMITS`, with the agent's own `limit`). Its happenings go to `events`. A seat has one session at
+/// most (each agent its own in a place).
 pub fn spawn(
-    place: Place,
+    seat: Seat,
     asker: Id,
     mut command: Command,
     protocol: Box<dyn Protocol>,
     layout: Layout,
-    events: mpsc::UnboundedSender<(Place, Happening)>,
+    events: mpsc::UnboundedSender<(Seat, Happening)>,
     limits: Limits,
 ) -> std::io::Result<()> {
-    if is_live(place) {
+    if is_live(seat) {
         return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a session is already live here"));
     }
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
@@ -556,7 +557,7 @@ pub fn spawn(
         let _ = child.start_kill();
         return Err(std::io::Error::other("the session's input or output is missing"));
     };
-    let session = new_session(place, asker, limits, protocol, Input::Pipe(stdin), State::new(Instant::now()));
+    let session = new_session(seat, asker, limits, protocol, Input::Pipe(stdin), State::new(Instant::now()));
     // What it says on its error output is read alongside (so it never waits on a full pipe), its end kept.
     if let Some(mut stream) = child.stderr.take() {
         let session = session.clone();
@@ -575,28 +576,21 @@ pub fn spawn(
             }
         });
     }
-    live().insert(place, session.clone());
+    live().insert(seat, session.clone());
     let output = Output::Pipe { child: Box::new(child), lines: BufReader::new(stdout).lines() };
-    tokio::spawn(run(place, output, session, layout, events, false));
+    tokio::spawn(run(seat, output, session, layout, events, false));
     Ok(())
 }
 
 /// A session's state and ways in, as `spawn` and `spawn_kept` make it.
-fn new_session(
-    place: Place,
-    asker: Id,
-    limits: Limits,
-    protocol: Box<dyn Protocol>,
-    input: Input,
-    state: State,
-) -> Arc<Session> {
+fn new_session(seat: Seat, asker: Id, limits: Limits, protocol: Box<dyn Protocol>, input: Input, state: State) -> Arc<Session> {
     let kept = matches!(input, Input::Kept(_));
     let keeper = match &input {
         Input::Kept(input) => input.pid(),
         Input::Pipe(_) => None,
     };
     Arc::new(Session {
-        place,
+        seat,
         asker: std::sync::atomic::AtomicI64::new(asker),
         limits: Mutex::new(limits),
         stdin: tokio::sync::Mutex::new(Some(input)),
@@ -621,31 +615,31 @@ fn new_session(
 /// it lives on through the server's restarts.
 #[allow(clippy::too_many_arguments)]
 pub async fn spawn_kept(
-    place: Place,
+    seat: Seat,
     asker: Id,
     command: &Command,
     protocol: Box<dyn Protocol>,
     layout: Layout,
-    events: mpsc::UnboundedSender<(Place, Happening)>,
+    events: mpsc::UnboundedSender<(Seat, Happening)>,
     limits: Limits,
     socket: &std::path::Path,
 ) -> std::io::Result<()> {
-    if is_live(place) {
+    if is_live(seat) {
         return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a session is already live here"));
     }
     crate::keeper::launch(command, socket).await.map_err(std::io::Error::other)?;
-    attach(place, asker, protocol, layout, events, limits, socket, State::new(Instant::now()), false).await
+    attach(seat, asker, protocol, layout, events, limits, socket, State::new(Instant::now()), false).await
 }
 
 /// Takes a session its keeper holds (on `socket`), as `spawn_kept` leaves it or as a restart found it (`adopted`: its
 /// state as it was kept, `state`).
 #[allow(clippy::too_many_arguments)]
 async fn attach(
-    place: Place,
+    seat: Seat,
     asker: Id,
     protocol: Box<dyn Protocol>,
     layout: Layout,
-    events: mpsc::UnboundedSender<(Place, Happening)>,
+    events: mpsc::UnboundedSender<(Seat, Happening)>,
     limits: Limits,
     socket: &std::path::Path,
     state: State,
@@ -656,59 +650,59 @@ async fn attach(
         return Err(std::io::Error::other(format!("its keeper speaks version {version} of the protocol")));
     }
     let input = link.input();
-    let session = new_session(place, asker, limits, protocol, Input::Kept(input.clone()), state);
+    let session = new_session(seat, asker, limits, protocol, Input::Kept(input.clone()), state);
     if adopted {
         session.phase.send_replace(Phase::Began);
     }
     {
         let mut live = live();
-        if live.contains_key(&place) {
+        if live.contains_key(&seat) {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a session is already live here"));
         }
-        live.insert(place, session.clone());
+        live.insert(seat, session.clone());
     }
     let output = Output::Kept { link, input, ended: false };
-    tokio::spawn(run(place, output, session, layout, events, adopted));
+    tokio::spawn(run(seat, output, session, layout, events, adopted));
     Ok(())
 }
 
 /// Spawns a session as `spawn` does, with Claude Code's protocol (for the tests, which run a stand-in for it).
 #[cfg(test)]
 pub fn spawn_with(
-    place: Place,
+    seat: Seat,
     asker: Id,
     command: Command,
     layout: Layout,
-    events: mpsc::UnboundedSender<(Place, Happening)>,
+    events: mpsc::UnboundedSender<(Seat, Happening)>,
     limits: Limits,
 ) -> std::io::Result<()> {
     use crate::harness::Harness;
     let protocol = crate::harness::claude_code::ClaudeCode::at(std::path::Path::new("claude")).protocol(true);
-    spawn(place, asker, command, protocol, layout, events, limits)
+    spawn(seat, asker, command, protocol, layout, events, limits)
 }
 
 /// Sends a message to a place's session, as its harness reads one. A session about to close (idle too long, stuck,
 /// retiring, rolling over, or near its limit) takes none: the message goes to a new session.
-pub async fn send(place: Place, text: &str) -> Result<(), Refused> {
-    write(place, text, false, false).await
+pub async fn send(seat: Seat, text: &str) -> Result<(), Refused> {
+    write(seat, text, false, false).await
 }
 
 /// Tells a place's session something of Polybius's own (that a restart waits, that its limit nears), as a message.
 /// Unlike a message, it goes in even near the session's limit, or while it retires: only a session closing takes none.
-pub async fn tell(place: Place, text: &str) -> Result<(), Refused> {
-    write(place, text, true, false).await
+pub async fn tell(seat: Seat, text: &str) -> Result<(), Refused> {
+    write(seat, text, true, false).await
 }
 
 /// Tells a place's session something of Polybius's own as `tell` does, but only into the turn under way: refused
 /// (`Refused::NoTurn`) if none runs, so it never begins one.
-pub async fn slip(place: Place, text: &str) -> Result<(), Refused> {
-    write(place, text, true, true).await
+pub async fn slip(seat: Seat, text: &str) -> Result<(), Refused> {
+    write(seat, text, true, true).await
 }
 
 /// Asks a place's session to roll over (see `rollover`): it takes no more messages, and closes once its turn ends (its
 /// background tasks have its overtime). Returns whether one was live.
-pub fn roll(place: Place) -> bool {
-    let Some(session) = find(place) else { return false };
+pub fn roll(seat: Seat) -> bool {
+    let Some(session) = find(seat) else { return false };
     session.rolling.store(true, Ordering::SeqCst);
     session.check.notify_one();
     true
@@ -716,8 +710,8 @@ pub fn roll(place: Place) -> bool {
 
 /// Writes one message to a place's session, as its harness reads it: a message (refused near its limit, while it
 /// retires, or while it rolls over), or Polybius's own word (`ours`), only into a turn under way (`turn_only`) or not.
-async fn write(place: Place, text: &str, ours: bool, turn_only: bool) -> Result<(), Refused> {
-    let Some(session) = find(place) else { return Err(Refused::Gone) };
+async fn write(seat: Seat, text: &str, ours: bool, turn_only: bool) -> Result<(), Refused> {
+    let Some(session) = find(seat) else { return Err(Refused::Gone) };
     let limits = session.limits();
     let line = session.protocol().input(text);
     // (A write that hangs, its session no longer reading, is cut off in time, so neither waits for long.)
@@ -775,15 +769,15 @@ async fn put(session: &Session, bytes: &[u8]) -> bool {
 
 /// Answers a request of a place's session's harness (`Happening::Ask`, by its id), as Polybius decided it. Whether the
 /// answer was written (the session may have closed meanwhile).
-pub async fn answer(place: Place, ask: &str, allowed: bool) -> bool {
-    let Some(session) = find(place) else { return false };
+pub async fn answer(seat: Seat, ask: &str, allowed: bool) -> bool {
+    let Some(session) = find(seat) else { return false };
     let bytes = session.protocol().answer(ask, allowed);
     put(&session, &bytes).await
 }
 
 /// Stops a place's session now (its process is killed). Returns whether one was live.
-pub fn stop(place: Place) -> bool {
-    match find(place) {
+pub fn stop(seat: Seat) -> bool {
+    match find(seat) {
         Some(session) => {
             // (The permit is kept if the session is not waiting right now.)
             session.stop.notify_one();
@@ -794,8 +788,8 @@ pub fn stop(place: Place) -> bool {
 }
 
 /// Stops a place's session, and waits until it has closed.
-pub async fn close(place: Place) {
-    let Some(session) = find(place) else { return };
+pub async fn close(seat: Seat) {
+    let Some(session) = find(seat) else { return };
     session.stop.notify_one();
     let mut phase = session.phase.subscribe();
     let _ = phase.wait_for(|p| *p == Phase::Closed).await;
@@ -803,8 +797,8 @@ pub async fn close(place: Place) {
 
 /// Asks a place's session to end once it is idle (its turns answered, its background tasks done), taking no more
 /// messages meanwhile, and waits until it has closed.
-pub async fn retire(place: Place) {
-    let Some(session) = find(place) else { return };
+pub async fn retire(seat: Seat) {
+    let Some(session) = find(seat) else { return };
     session.retiring.store(true, Ordering::SeqCst);
     session.check.notify_one();
     let mut phase = session.phase.subscribe();
@@ -812,8 +806,8 @@ pub async fn retire(place: Place) {
 }
 
 /// Waits until a place's session begins; false if it closed first (or there is none).
-pub async fn began(place: Place) -> bool {
-    let Some(session) = find(place) else { return false };
+pub async fn began(seat: Seat) -> bool {
+    let Some(session) = find(seat) else { return false };
     let mut phase = session.phase.subscribe();
     matches!(phase.wait_for(|p| *p != Phase::Starting).await.map(|p| *p), Ok(Phase::Began))
 }
@@ -917,23 +911,23 @@ pub fn happenings(events: Vec<HarnessEvent>, layout: &Layout) -> Vec<Happening> 
 
 /// Takes one line of a session's output: its state follows, and what it means goes to `events`. Any line it writes
 /// shows it alive.
-fn take(session: &Session, place: Place, line: &str, layout: &Layout, events: &mpsc::UnboundedSender<(Place, Happening)>) {
+fn take(session: &Session, seat: Seat, line: &str, layout: &Layout, events: &mpsc::UnboundedSender<(Seat, Happening)>) {
     session.state().last = Instant::now();
     let said = session.protocol().read(line);
-    take_events(session, place, said, layout, events);
+    take_events(session, seat, said, layout, events);
 }
 
 /// Takes what a session's harness said (read from its output, or of its protocol's own making): its state follows, and
 /// what it means goes to `events`.
 fn take_events(
     session: &Session,
-    place: Place,
+    seat: Seat,
     said: Vec<HarnessEvent>,
     layout: &Layout,
-    events: &mpsc::UnboundedSender<(Place, Happening)>,
+    events: &mpsc::UnboundedSender<(Seat, Happening)>,
 ) {
     for event in &said {
-        crate::subagents::took(place, event);
+        crate::subagents::took(seat, event);
         session.tools().took(event);
     }
     for happening in happenings(said, layout) {
@@ -955,20 +949,20 @@ fn take_events(
             session.phase.send_replace(Phase::Began);
         }
         if happening != Happening::Other {
-            let _ = events.send((place, happening));
+            let _ = events.send((seat, happening));
         }
     }
 }
 
 /// Whether a session should close now, and why; if not, what its limit asks of it goes to `events`.
-fn look(session: &Session, place: Place, events: &mpsc::UnboundedSender<(Place, Happening)>) -> Option<Why> {
+fn look(session: &Session, seat: Seat, events: &mpsc::UnboundedSender<(Seat, Happening)>) -> Option<Why> {
     let now = Instant::now();
     let state = *session.state();
     let why = session.closing(&state, now);
     if why.is_none()
         && let Some(happening) = session.limit_due(now)
     {
-        let _ = events.send((place, happening));
+        let _ = events.send((seat, happening));
     }
     why
 }
@@ -976,11 +970,11 @@ fn look(session: &Session, place: Place, events: &mpsc::UnboundedSender<(Place, 
 /// Reads a session's events until it exits or closes, keeps its state, and closes it when due. (`adopted`: a session
 /// its keeper held through a restart, its harness's handshake done long ago.)
 async fn run(
-    place: Place,
+    seat: Seat,
     mut output: Output,
     session: Arc<Session>,
     layout: Layout,
-    events: mpsc::UnboundedSender<(Place, Happening)>,
+    events: mpsc::UnboundedSender<(Seat, Happening)>,
     adopted: bool,
 ) {
     let limits = session.limits();
@@ -1001,7 +995,7 @@ async fn run(
             () = session.release.notified(), if session.kept => Some(Why::Released),
             line = output.next(&session) => {
                 let Some((seq, line)) = line else { break (None, session.stdin.lock().await.take()) };
-                take(&session, place, &line, &layout, &events);
+                take(&session, seat, &line, &layout, &events);
                 output.took(seq).await;
                 // (What comes of it for its input: an answer to its request, its handshake's next step, the messages it
                 // held until its turn ended.)
@@ -1015,24 +1009,24 @@ async fn run(
             }
             () = session.noted.notified() => {
                 let noted = session.protocol().noted();
-                take_events(&session, place, noted, &layout, &events);
+                take_events(&session, seat, noted, &layout, &events);
                 None
             }
-            () = session.check.notified() => look(&session, place, &events),
-            _ = tick.tick() => look(&session, place, &events),
+            () = session.check.notified() => look(&session, seat, &events),
+            _ = tick.tick() => look(&session, seat, &events),
         };
         let Some(why) = due else { continue };
         // Let go for a restart: its keeper holds it on, as it is (nothing closed, nothing killed).
         if why == Why::Released {
             {
                 let mut live = live();
-                if live.get(&place).is_some_and(|s| Arc::ptr_eq(s, &session)) {
-                    live.remove(&place);
+                if live.get(&seat).is_some_and(|s| Arc::ptr_eq(s, &session)) {
+                    live.remove(&seat);
                 }
             }
-            tracing::info!("The agent's session in channel {} is let go for a restart, its keeper holding it", place.0);
+            tracing::info!("The agent's session in channel {} is let go for a restart, its keeper holding it", seat.place.0);
             session.phase.send_replace(Phase::Closed);
-            let _ = events.send((place, Happening::Closed { why: Some(why) }));
+            let _ = events.send((seat, Happening::Closed { why: Some(why) }));
             return;
         }
         // Stopped, it is killed now, which also ends a write under way. Otherwise its input is taken only between
@@ -1061,7 +1055,7 @@ async fn run(
     }
     let draining = async {
         while let Some((seq, line)) = output.next(&session).await {
-            take(&session, place, &line, &layout, &events);
+            take(&session, seat, &line, &layout, &events);
             output.took(seq).await;
         }
     };
@@ -1071,7 +1065,7 @@ async fn run(
     output.wait(&session, limits.grace).await;
     let began = session.state().began;
     match why {
-        Some(why) => tracing::info!("The agent's session in channel {} closed ({why:?})", place.0),
+        Some(why) => tracing::info!("The agent's session in channel {} closed ({why:?})", seat.place.0),
         None => {
             let stderr = String::from_utf8_lossy(&session.stderr.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
                 .lines()
@@ -1079,19 +1073,19 @@ async fn run(
                 .unwrap_or("no output")
                 .to_owned();
             let when = if began { "" } else { " before its session began" };
-            tracing::warn!("The agent's session in channel {} ended on its own{when}: {stderr}", place.0);
+            tracing::warn!("The agent's session in channel {} ended on its own{when}: {stderr}", seat.place.0);
         }
     }
     {
         let mut live = live();
-        if live.get(&place).is_some_and(|s| Arc::ptr_eq(s, &session)) {
-            live.remove(&place);
+        if live.get(&seat).is_some_and(|s| Arc::ptr_eq(s, &session)) {
+            live.remove(&seat);
         }
     }
     // (Its subagents ended with it.)
-    crate::subagents::ended(place);
+    crate::subagents::ended(seat);
     session.phase.send_replace(Phase::Closed);
-    let _ = events.send((place, Happening::Closed { why }));
+    let _ = events.send((seat, Happening::Closed { why }));
 }
 
 #[cfg(test)]
@@ -1121,7 +1115,7 @@ pub(crate) mod tests {
         Layout::legacy("/srv/polybius")
     }
 
-    fn state(place: Place) -> Option<State> {
+    fn state(place: Seat) -> Option<State> {
         find(place).map(|session| *session.state())
     }
 
@@ -1466,7 +1460,7 @@ done
         tick: Duration::from_millis(50),
     };
 
-    pub(crate) async fn next(events: &mut mpsc::UnboundedReceiver<(Place, Happening)>) -> Happening {
+    pub(crate) async fn next(events: &mut mpsc::UnboundedReceiver<(Seat, Happening)>) -> Happening {
         let (_, happening) =
             tokio::time::timeout(Duration::from_secs(10), events.recv()).await.expect("an event in time").expect("an event");
         happening
@@ -1474,7 +1468,7 @@ done
 
     #[tokio::test]
     async fn a_session_kept_apart_by_its_keeper_works_as_any_other() {
-        let place = (9020, Some(1));
+        let place = Seat::new((9020, Some(1)), 7);
         let (sender, mut events) = mpsc::unbounded_channel();
         // Its keeper, in this process: the session's process its child, on a socket in the session's folder.
         let sockets = folder("kept").join("sockets");
@@ -1509,7 +1503,7 @@ done
 
     #[tokio::test]
     async fn a_kept_session_let_go_for_a_restart_is_taken_back_where_it_was() {
-        let place = (9021, None);
+        let place = Seat::new((9021, None), 7);
         let (sender, mut events) = mpsc::unbounded_channel();
         let sockets = folder("kept-restart").join("sockets");
         std::fs::create_dir_all(&sockets).unwrap();
@@ -1557,7 +1551,7 @@ done
 
     #[tokio::test]
     async fn a_session_answers_works_in_the_background_and_closes_when_idle() {
-        let place = (9001, Some(1));
+        let place = Seat::new((9001, Some(1)), 7);
         let (sender, mut events) = mpsc::unbounded_channel();
         spawn_with(place, 7, fake_claude("idle"), data(), sender, QUICK).unwrap();
         assert!(is_live(place));
@@ -1599,7 +1593,7 @@ done
 
     #[tokio::test]
     async fn a_notice_goes_only_into_a_turn_and_a_rollover_closes_once_it_ends() {
-        let place = (9013, None);
+        let place = Seat::new((9013, None), 7);
         let (sender, mut events) = mpsc::unbounded_channel();
         spawn_with(place, 7, fake_claude("roll"), data(), sender, QUICK).unwrap();
         // With no turn under way, what may only go into one is refused: it begins none.
@@ -1631,7 +1625,7 @@ done
         assert_eq!(closed, Some(Why::Rolled));
         assert!(!is_live(place));
         // One with nothing to do closes at once.
-        let idle = (9014, None);
+        let idle = Seat::new((9014, None), 7);
         let (sender, mut events) = mpsc::unbounded_channel();
         spawn_with(idle, 7, fake_claude("roll"), data(), sender, QUICK).unwrap();
         send(idle, "hello").await.unwrap();
@@ -1644,7 +1638,7 @@ done
 
     #[tokio::test]
     async fn a_session_stops_or_ends_on_its_own() {
-        let place = (9002, None);
+        let place = Seat::new((9002, None), 7);
         let (sender, mut events) = mpsc::unbounded_channel();
         spawn_with(place, 7, fake_claude("stop"), data(), sender, QUICK).unwrap();
         send(place, "go on in the background").await.unwrap();
@@ -1665,7 +1659,7 @@ done
             }
         }
 
-        let place = (9002, Some(2));
+        let place = Seat::new((9002, Some(2)), 7);
         let (sender, mut events) = mpsc::unbounded_channel();
         spawn_with(place, 7, fake_claude("exit"), data(), sender, QUICK).unwrap();
         send(place, "exit").await.unwrap();
@@ -1681,13 +1675,46 @@ done
     }
 
     #[tokio::test]
+    async fn two_agents_keep_their_own_sessions_in_one_place() {
+        // Two agents in one thread (or in their own direct conversation): each has its own session there.
+        let (one, other) = (Seat::new((9015, Some(2)), 7), Seat::new((9015, Some(2)), 8));
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let patient = Limits { idle: Duration::from_secs(30), ..QUICK };
+        spawn_with(one, 1, fake_claude("two-agents"), data(), sender.clone(), patient).unwrap();
+        spawn_with(other, 2, fake_claude("two-agents-other"), data(), sender, patient).unwrap();
+        assert!(is_live(one) && is_live(other));
+        assert_eq!((asker(one), asker(other)), (Some(1), Some(2)));
+        assert_eq!(live_seats().iter().filter(|seat| seat.place == one.place).count(), 2);
+        // A message goes into the seat it is sent to, and only its events come back.
+        send(other, "hello").await.unwrap();
+        loop {
+            let (seat, happening) =
+                tokio::time::timeout(Duration::from_secs(20), events.recv()).await.expect("in time").expect("an event");
+            assert_eq!(seat, other, "{happening:?}");
+            if matches!(happening, Happening::Result { .. }) {
+                break;
+            }
+        }
+        assert!(state(one).unwrap().idle() && !state(one).unwrap().began);
+        // Closing one leaves the other.
+        close(other).await;
+        assert!(is_live(one) && !is_live(other));
+        close(one).await;
+        assert!(!is_live(one));
+        let _ = std::fs::remove_dir_all(folder("two-agents"));
+        let _ = std::fs::remove_dir_all(folder("two-agents-other"));
+    }
+
+    #[tokio::test]
     async fn a_session_near_its_limit_takes_no_message() {
-        let place = (9003, None);
+        let place = Seat::new((9003, None), 7);
         let (sender, _events) = mpsc::unbounded_channel();
         let limits = Limits { last_call: Duration::from_secs(60), ..QUICK };
         spawn_with(place, 7, fake_claude("last-call"), data(), sender, limits).unwrap();
         assert_eq!(send(place, "hello").await, Err(Refused::Ending));
-        assert_eq!(send((9003, Some(404)), "hello").await, Err(Refused::Gone));
+        assert_eq!(send(Seat::new((9003, Some(404)), 7), "hello").await, Err(Refused::Gone));
+        // (Nor another agent's seat in the same place.)
+        assert_eq!(send(Seat::new((9003, None), 8), "hello").await, Err(Refused::Gone));
         // Polybius's own word still goes in.
         assert_eq!(tell(place, "Polybius restarts soon.").await, Ok(()));
         close(place).await;
@@ -1696,7 +1723,7 @@ done
 
     #[tokio::test]
     async fn a_retiring_session_answers_then_closes() {
-        let place = (9004, None);
+        let place = Seat::new((9004, None), 7);
         let (sender, mut events) = mpsc::unbounded_channel();
         spawn_with(place, 7, fake_claude("retire"), data(), sender, QUICK).unwrap();
         send(place, "go on in the background").await.unwrap();
@@ -1722,7 +1749,7 @@ done
 
     #[tokio::test]
     async fn a_stuck_write_never_holds_a_stop_back() {
-        let place = (9005, None);
+        let place = Seat::new((9005, None), 7);
         let (sender, mut events) = mpsc::unbounded_channel();
         // It never reads its input, so a long message fills the pipe and its write hangs.
         let mut deaf = Command::new("sleep");
@@ -1738,7 +1765,7 @@ done
 
     #[tokio::test]
     async fn a_closing_session_still_answers_what_it_was_given() {
-        let place = (9006, None);
+        let place = Seat::new((9006, None), 7);
         let (sender, mut events) = mpsc::unbounded_channel();
         // It reaches its limit while its background task runs: its input is closed, and its answer still read.
         let limits =
@@ -1759,7 +1786,7 @@ done
         std::fs::remove_dir_all(folder("limit")).unwrap();
     }
     /// Reads a session's events until its limit asks something of it (or it closes): what, and when.
-    async fn limit_news(events: &mut mpsc::UnboundedReceiver<(Place, Happening)>) -> (Happening, Instant) {
+    async fn limit_news(events: &mut mpsc::UnboundedReceiver<(Seat, Happening)>) -> (Happening, Instant) {
         loop {
             let happening = next(events).await;
             if matches!(happening, Happening::Nearing { .. } | Happening::Reached | Happening::Closed { .. }) {
@@ -1770,7 +1797,7 @@ done
 
     #[tokio::test]
     async fn a_session_at_work_is_told_before_its_limit_and_at_it_then_has_its_overtime() {
-        let place = (9010, None);
+        let place = Seat::new((9010, None), 7);
         let (sender, mut events) = mpsc::unbounded_channel();
         let limits = Limits {
             idle: Duration::from_secs(5),
@@ -1805,7 +1832,7 @@ done
 
     #[tokio::test]
     async fn a_session_told_to_finish_closes_once_it_has() {
-        let place = (9011, None);
+        let place = Seat::new((9011, None), 7);
         let (sender, mut events) = mpsc::unbounded_channel();
         let limits = Limits {
             idle: Duration::from_secs(5),
@@ -1838,7 +1865,7 @@ done
 
     #[tokio::test]
     async fn a_limit_changed_applies_to_the_session_running() {
-        let place = (9012, None);
+        let place = Seat::new((9012, None), 7);
         let (sender, mut events) = mpsc::unbounded_channel();
         let limits = Limits { idle: Duration::from_secs(5), last_call: Duration::from_millis(800), ..QUICK };
         spawn_with(place, 7, fake_claude("changed"), data(), sender, limits).unwrap();
@@ -1863,7 +1890,7 @@ done
     }
 
     /// Reads a session's events until it has answered `answers` times; the answers' texts.
-    async fn until_answered(events: &mut mpsc::UnboundedReceiver<(Place, Happening)>, answers: usize) -> Vec<String> {
+    async fn until_answered(events: &mut mpsc::UnboundedReceiver<(Seat, Happening)>, answers: usize) -> Vec<String> {
         let mut said = Vec::new();
         while said.len() < answers {
             match next(events).await {
@@ -1879,7 +1906,7 @@ done
     const WATCHFUL: Limits = Limits { idle: Duration::from_millis(600), silent: Duration::from_millis(1500), ..QUICK };
 
     /// Waits until the session closes, and says why.
-    async fn closed(events: &mut mpsc::UnboundedReceiver<(Place, Happening)>) -> Option<Why> {
+    async fn closed(events: &mut mpsc::UnboundedReceiver<(Seat, Happening)>) -> Option<Why> {
         loop {
             if let Happening::Closed { why } = next(events).await {
                 return why;
@@ -1889,7 +1916,7 @@ done
 
     #[tokio::test]
     async fn a_subagent_finishing_in_the_background_leaves_nothing_at_work() {
-        let place = (9007, None);
+        let place = Seat::new((9007, None), 7);
         let (sender, mut events) = mpsc::unbounded_channel();
         spawn_with(place, 7, fake_claude("subagent"), data(), sender, WATCHFUL).unwrap();
         send(place, "ask a subagent").await.unwrap();
@@ -1917,7 +1944,7 @@ done
 
     #[tokio::test]
     async fn a_message_sent_as_a_background_task_ends() {
-        let place = (9008, None);
+        let place = Seat::new((9008, None), 7);
         let (sender, mut events) = mpsc::unbounded_channel();
         spawn_with(place, 7, fake_claude("race"), data(), sender, WATCHFUL).unwrap();
         send(place, "hold it").await.unwrap();
@@ -1932,7 +1959,7 @@ done
 
     #[tokio::test]
     async fn a_message_and_news_during_a_turn_go_into_it() {
-        let place = (9009, None);
+        let place = Seat::new((9009, None), 7);
         let (sender, mut events) = mpsc::unbounded_channel();
         spawn_with(place, 7, fake_claude("fold"), data(), sender, WATCHFUL).unwrap();
         send(place, "hold it").await.unwrap();

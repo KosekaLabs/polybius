@@ -88,6 +88,13 @@ pub struct Caller {
     pub place: Option<Place>,
 }
 
+impl Caller {
+    /// The agent's seat in the place it works in: its own session there, apart from other agents'.
+    pub fn seat(&self) -> Option<crate::jobs::Seat> {
+        self.place.map(|place| crate::jobs::Seat::new(place, self.agent.id))
+    }
+}
+
 /// Whom a piece of work is for now, shared by what serves it (its tools, its approvals desk): a resident session's
 /// changes with each person whose message it takes (see `work::session`).
 #[derive(Clone)]
@@ -790,7 +797,7 @@ async fn update(state: &AppState, caller: &Caller) -> Result<Value, String> {
     if !crate::updates::may_update(&agent) {
         return Err("You may not update Polybius: no admin has let you (Settings, Updates).".into());
     }
-    if caller.place.is_some_and(crate::resident::in_background) {
+    if caller.seat().is_some_and(crate::resident::in_background) {
         return Err(format!(
             "Not now: your subagents or background commands are still running here, and the restart would wait for them. \
              Wait until they finish, or say so to {}.",
@@ -1683,12 +1690,12 @@ pub(crate) mod tests {
         let may: Vec<bool> = got["parties"].as_array().unwrap().iter().map(|p| p["may_update"].as_bool().unwrap()).collect();
         assert_eq!(may, [true, false, false, true]);
         // Not while its own background tasks run (the restart would wait for them): it is told to wait, or to say so.
-        let place = (9301, None);
+        let place = crate::jobs::Seat::new((9301, None), ada.agent.id);
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
         crate::resident::spawn_with(place, users[0].id, fake_claude("update"), data_root(), sender, QUICK).unwrap();
         crate::resident::send(place, "hold it").await.unwrap();
         while !matches!(next(&mut events).await, Happening::Background { running: true }) {}
-        let busy = Caller { place: Some(place), ..ada.clone() };
+        let busy = Caller { place: Some(place.place), ..ada.clone() };
         let refused = update(&busy).await;
         assert!(refused.starts_with("Not now: your subagents") && refused.ends_with("say so to Ada."), "{refused}");
         // Elsewhere, or once they are done, it goes on as before.

@@ -21,6 +21,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
@@ -39,7 +40,7 @@ use crate::{
     AppState,
     agents::Agent,
     ended::Ending,
-    jobs::{Job, Place},
+    jobs::{Job, Place, Seat},
     resident::{self, Happening, Refused, Why},
 };
 
@@ -102,7 +103,7 @@ impl Handle {
 
     /// It works for `asker` from now on (it takes their message): its tools and desk follow. Answers whom it worked for
     /// until now, if that was someone else.
-    fn works_for(&self, at: Place, asker: &User) -> Option<User> {
+    fn works_for(&self, at: Seat, asker: &User) -> Option<User> {
         let before = {
             let mut people = self.people();
             if !people.all.iter().any(|u| u.id == asker.id) {
@@ -226,30 +227,30 @@ enum Note {
     Restart,
 }
 
-static HANDLES: LazyLock<Mutex<HashMap<Place, Arc<Handle>>>> = LazyLock::new(Default::default);
-/// One message at a time goes into a place's session, so what it has read is kept in order; and no session starts in
-/// a place while other work is under way there.
-static PLACES: LazyLock<Mutex<HashMap<Place, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
+static HANDLES: LazyLock<Mutex<HashMap<Seat, Arc<Handle>>>> = LazyLock::new(Default::default);
+/// One message at a time goes into an agent's session in a place, so what it has read is kept in order; and no session
+/// of its starts there while other work of its is under way there (other agents' work there is their own).
+static PLACES: LazyLock<Mutex<HashMap<Seat, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
 
-/// What Polybius told every session that its idle ones hear with their next input (see `tell_all`), by place.
-static WAITING: LazyLock<Mutex<HashMap<Place, Vec<String>>>> = LazyLock::new(Default::default);
+/// What Polybius told every session that its idle ones hear with their next input (see `tell_all`), by seat.
+static WAITING: LazyLock<Mutex<HashMap<Seat, Vec<String>>>> = LazyLock::new(Default::default);
 
-fn handles() -> MutexGuard<'static, HashMap<Place, Arc<Handle>>> {
+fn handles() -> MutexGuard<'static, HashMap<Seat, Arc<Handle>>> {
     HANDLES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn waiting() -> MutexGuard<'static, HashMap<Place, Vec<String>>> {
+fn waiting() -> MutexGuard<'static, HashMap<Seat, Vec<String>>> {
     WAITING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// What waits for the next input of the session in `at` (see `tell_all`), taken (see `keep_waiting` if that input
 /// could not be sent).
-fn take_waiting(at: Place) -> Vec<String> {
+fn take_waiting(at: Seat) -> Vec<String> {
     waiting().remove(&at).unwrap_or_default()
 }
 
 /// The input that was to carry `words` to the session in `at` could not be sent: the next one carries them, first.
-fn keep_waiting(at: Place, mut words: Vec<String>) {
+fn keep_waiting(at: Seat, mut words: Vec<String>) {
     if words.is_empty() {
         return;
     }
@@ -282,7 +283,7 @@ pub(super) async fn tell_all(text: &str) -> usize {
 /// `tell_all`, among the places `among` takes.
 async fn tell_among(among: impl Fn(Place) -> bool, text: &str) -> usize {
     let mut reached = 0;
-    for at in resident::live_places().into_iter().filter(|at| among(*at)) {
+    for at in resident::live_seats().into_iter().filter(|at| among(at.place)) {
         if tell(at, text, Ask::Note).await {
             reached += 1;
             continue;
@@ -292,7 +293,7 @@ async fn tell_among(among: impl Fn(Place) -> bool, text: &str) -> usize {
         }
         // (Kept now, for its `notices` tool, as `tell` keeps what it sends.)
         if let (Some(handle), Some(asker)) = (handle(at), resident::asker(at)) {
-            crate::told::log(&handle.state, handle.agent, asker, at, "note", text).await;
+            crate::told::log(&handle.state, handle.agent, asker, at.place, "note", text).await;
         }
         waiting().entry(at).or_default().push(text.to_owned());
         reached += 1;
@@ -300,22 +301,21 @@ async fn tell_among(among: impl Fn(Place) -> bool, text: &str) -> usize {
     reached
 }
 
-fn handle(at: Place) -> Option<Arc<Handle>> {
+fn handle(at: Seat) -> Option<Arc<Handle>> {
     handles().get(&at).cloned()
 }
 
-/// A place's lock, for sending in or working there (only places with something under way are kept).
-pub(super) fn place_lock(at: Place) -> Arc<tokio::sync::Mutex<()>> {
+/// An agent's lock in a place (its seat), for sending in or working there (only those with something under way are kept).
+pub(super) fn place_lock(at: Seat) -> Arc<tokio::sync::Mutex<()>> {
     let mut all = PLACES.lock().unwrap_or_else(PoisonError::into_inner);
     all.retain(|_, lock| Arc::strong_count(lock) > 1);
     all.entry(at).or_default().clone()
 }
 
-/// A place's live session, if it is the agent `agent`'s, whoever it works for. (A place has one live session at most:
-/// another agent asked there ends it first, see `send_once`; each agent's own session there is kept apart, to go on
-/// later.)
-fn ours(at: Place, agent: Id) -> Option<Arc<Handle>> {
-    handle(at).filter(|h| h.agent == agent && resident::is_live(at))
+/// The agent's live session in a place (its seat), whoever it works for. (Each agent has its own there, beside other
+/// agents': two agents asked in one thread, or talking in their own direct conversation, never end each other's.)
+fn ours(at: Seat) -> Option<Arc<Handle>> {
+    handle(at).filter(|_| resident::is_live(at))
 }
 
 /// What a session that worked for `before` is told as it takes a message of `now`'s: whose it is, and that each keeps
@@ -330,8 +330,8 @@ fn new_asker_note(before: &User, now: &User) -> String {
 }
 
 /// Tells a place's members whether the agent is at work there.
-fn thinking(state: &AppState, channel: &Channel, agent: &User, at: Place, active: bool) {
-    let event = Event::Thinking { channel_id: at.0, thread_root: at.1, user_id: agent.id, active };
+fn thinking(state: &AppState, channel: &Channel, agent: &User, at: Seat, active: bool) {
+    let event = Event::Thinking { channel_id: at.place.0, thread_root: at.place.1, user_id: agent.id, active };
     state.live.send(crate::chat::audience(channel), event);
 }
 
@@ -350,12 +350,12 @@ pub async fn resident_work(
     match send_in(state, agent, me, channel, message, &job, again).await {
         Ok(None) => {
             // Its job goes to the session's task, which carries it until the session is idle.
-            match handle(job.place()) {
+            match handle(job.seat()) {
                 Some(handle) => {
                     let _ = handle.notes.send(Note::Job(Box::new(job)));
                 }
                 // (The session is gone already, its answer posted.)
-                None => thinking(state, channel, me, job.place(), false),
+                None => thinking(state, channel, me, job.seat(), false),
             }
             Ok(None)
         }
@@ -436,11 +436,11 @@ async fn send_once(
     again: bool,
     job: &Job,
 ) -> Result<Sent, String> {
-    let at = job.place();
+    let at = job.seat();
     let lock = place_lock(at);
     let _sending = lock.lock().await;
     let mut slot = None;
-    let live = ours(at, me.id);
+    let live = ours(at);
     let takes = match &live {
         Some(handle) => handle.takes(state, me, asker).await,
         None => false,
@@ -459,13 +459,13 @@ async fn send_once(
             Ok(()) => return Ok(Sent::In),
             Err(Undelivered::Paused) => return Ok(Sent::Paused),
             Err(Undelivered::Refused(problem)) => {
-                tracing::info!("The agent's session in channel {} took no message ({problem}): a new one starts", at.0);
+                tracing::info!("The agent's session in channel {} took no message ({problem}): a new one starts", at.place.0);
             }
             Err(Undelivered::Idle) => {}
         }
     }
-    // The place's session, if any, ends first, once it has finished what it was doing: another agent's, one whose
-    // container is not for this person, one near its limit, or one that failed.
+    // The agent's session there, if any, ends first, once it has finished what it was doing: one whose container is not
+    // for this person, one near its limit, or one that failed.
     tokio::select! {
         () = retire(at) => {}
         who = job.stopped() => return Ok(Sent::Stopped(who)),
@@ -504,7 +504,7 @@ async fn deliver(
     channel: &Channel,
     message: &Message,
     again: bool,
-    at: Place,
+    at: Seat,
     handle: &Handle,
     slot: &mut Option<Slot>,
 ) -> Result<(), Undelivered> {
@@ -523,7 +523,7 @@ async fn deliver(
         gave
     };
     let sent = async {
-        let session = crate::jobs::session(&state.db, at, me.id).await.ok_or("the place's session is not kept")?;
+        let session = crate::jobs::session(&state.db, at.place, me.id).await.ok_or("the place's session is not kept")?;
         // (Its tools follow them before it reads their message: what it does then is for them.)
         let before = handle.works_for(at, asker);
         let (prompt, seen, seen_at) =
@@ -531,7 +531,7 @@ async fn deliver(
         let prompt = match before {
             Some(before) => {
                 let note = new_asker_note(&before, asker);
-                crate::told::log(state, me.id, asker.id, at, "note", &note).await;
+                crate::told::log(state, me.id, asker.id, at.place, "note", &note).await;
                 format!("{prompt}\n\n{note}")
             }
             None => prompt,
@@ -540,7 +540,7 @@ async fn deliver(
             Refused::Ending => "it is ending".to_owned(),
             refused => refused.to_string(),
         })?;
-        crate::jobs::keep(&state.db, at, me.id, &session.id, seen, seen_at).await;
+        crate::jobs::keep(&state.db, at.place, me.id, &session.id, seen, seen_at).await;
         Ok::<(), String>(())
     }
     .await;
@@ -573,27 +573,27 @@ async fn read_in(
     channel: &Channel,
     message: &Message,
     again: bool,
-    at: Place,
+    at: Seat,
     session: Option<&crate::jobs::Session>,
     notices: bool,
 ) -> Result<(String, Id, i64), String> {
     // The time it is told or given what was said: given it, a message edited after it read it is read again next time.
     let seen_at = crate::db::now();
     let notice = match notices {
-        true => crate::notices::notice(state, me, channel, at, asker, message, session.is_some()).await,
+        true => crate::notices::notice(state, me, channel, at.place, asker, message, session.is_some()).await,
         false => None,
     };
-    let ask = ask_for(state, asker, me, at, message, again, notice.is_some()).await;
+    let ask = ask_for(state, asker, me, at.place, message, again, notice.is_some()).await;
     // (What Polybius tells it is kept, for its `notices` tool: the notice and what to do, not the conversation.)
     let told = notice.as_ref().map_or_else(|| ask.clone(), |notice| format!("{notice}\n\n{ask}"));
-    crate::told::log(state, me.id, asker.id, at, "message", &told).await;
+    crate::told::log(state, me.id, asker.id, at.place, "message", &told).await;
     if let Some(notice) = notice {
         return Ok((notified(&notice, &ask), message.id, seen_at));
     }
     // (The message asked about is always read, even if a request before it read it already.)
     let since = session.map(|s| s.seen.min(message.id - 1));
     let shown = super::view::home(&state.layout, &me.username).join("inbox");
-    let mut inbox = crate::inbox::Inbox::of_place(&state.layout, at, &shown);
+    let mut inbox = crate::inbox::Inbox::of_place(&state.layout, at.place, &shown);
     let (conversation, seen) = crate::agents::transcript_since(state, me.id, channel, message, since, Some(&mut inbox)).await?;
     // What it read before and was edited since comes first.
     let edited = match (session, since) {
@@ -629,7 +629,7 @@ pub async fn resident_told(
     job: Job,
     closes_when_quiet: bool,
 ) -> Result<(), String> {
-    let at = job.place();
+    let at = job.seat();
     loop {
         if super::paused() {
             job.waiting();
@@ -641,7 +641,7 @@ pub async fn resident_told(
         let lock = place_lock(at);
         let sending = lock.lock().await;
         // Its live session there takes the words, whomever it works for (an agent's sessions are its own).
-        if handle(at).is_some_and(|h| h.agent == me.id) && resident::is_live(at) && message(at, me.id, words, kind).await {
+        if handle(at).is_some() && resident::is_live(at) && message(at, words, kind).await {
             if closes_when_quiet {
                 quiet_closes(at);
             }
@@ -682,14 +682,14 @@ pub async fn resident_told(
 }
 
 /// When a session that ended on its own while at work was last carried on in each place (see `Task::closed`).
-static CARRIED_ON: LazyLock<Mutex<HashMap<Place, std::time::Instant>>> = LazyLock::new(Default::default);
+static CARRIED_ON: LazyLock<Mutex<HashMap<Seat, std::time::Instant>>> = LazyLock::new(Default::default);
 
 /// How long after a session ended on its own and was carried on in a place another that ends so is not.
 const CARRY_ON_AGAIN: Duration = Duration::from_secs(30 * 60);
 
 /// Whether the work of a session that ended on its own in `at` is carried on: not if one there was carried on so in the
 /// last half hour (its harness keeps stopping: a person is told, and decides).
-fn carry_on_once(at: Place) -> bool {
+fn carry_on_once(at: Seat) -> bool {
     let now = std::time::Instant::now();
     let mut carried = CARRIED_ON.lock().unwrap_or_else(PoisonError::into_inner);
     carried.retain(|_, when| now.duration_since(*when) < CARRY_ON_AGAIN);
@@ -702,21 +702,21 @@ fn carry_on_once(at: Place) -> bool {
 
 /// The places whose session closes once a turn that took only Polybius's words ends with nothing left running (see
 /// `resident_told`).
-static QUIET_CLOSES: LazyLock<Mutex<std::collections::HashSet<Place>>> = LazyLock::new(Default::default);
+static QUIET_CLOSES: LazyLock<Mutex<std::collections::HashSet<Seat>>> = LazyLock::new(Default::default);
 
-fn quiet_closes(at: Place) {
+fn quiet_closes(at: Seat) {
     QUIET_CLOSES.lock().unwrap_or_else(PoisonError::into_inner).insert(at);
 }
 
 /// Whether `at`'s session closes once quiet (taken: asked once for each wake-up).
-fn take_quiet_close(at: Place) -> bool {
+fn take_quiet_close(at: Seat) -> bool {
     QUIET_CLOSES.lock().unwrap_or_else(PoisonError::into_inner).remove(&at)
 }
 
 /// A session's copies: its own clone of each channel `asker` may change (in `own`, made from the channel's main
 /// branch, what a session before it left there kept on a branch first), and the shared copy of every other, read only:
 /// made ready if no other work has the shared copies, as they are otherwise.
-async fn session_copies(state: &AppState, me: &User, asker: &User, own: crate::jobs::Place) -> Result<Vec<Copy>, String> {
+async fn session_copies(state: &AppState, me: &User, asker: &User, own: Place) -> Result<Vec<Copy>, String> {
     let shared = TURN.try_lock().ok();
     let mut copies = Vec::new();
     for (other, writable) in super::copied_channels(state, asker).await? {
@@ -779,10 +779,10 @@ async fn start_with(
     let harness = crate::harness::driver(state, me.id, agent).await?;
     let (model, effort) = agent.backend.chosen();
     let bwrap = bubblewrap().ok_or("no bubblewrap")?;
-    let at = job.place();
+    let at = job.seat();
     job.step("Getting the repositories ready");
     ready_folders(&state.layout)?;
-    let copies = session_copies(state, me, asker, at).await?;
+    let copies = session_copies(state, me, asker, at.place).await?;
     // Each copy's build cache.
     for copy in copies.iter().filter(|c| c.writable) {
         real_folders(state.layout.root(), &state.layout.cache_of(&copy.channel, &copy.name))?;
@@ -797,18 +797,18 @@ async fn start_with(
     let Setup { copies, identity, permissions, desk, tools, system, view, gpu, speaks, .. } =
         set_up_with(state, agent, me, channel, asker, author, job, copies, true).await?;
     // Its inbox is its own, outside the agent's folder, and given to it read only.
-    crate::inbox::empty_place(&state.layout, at)?;
-    let inbox = state.layout.session_inbox(at);
+    crate::inbox::empty_place(&state.layout, at.place)?;
+    let inbox = state.layout.session_inbox(at.place);
     real_folders(state.layout.root(), &inbox)?;
     // The place's session goes on if it has one. With its tools, people's messages go in as notices.
-    let session = crate::jobs::session(&state.db, at, me.id).await;
+    let session = crate::jobs::session(&state.db, at.place, me.id).await;
     let notices = tools.is_some();
     let (prompt, seen, seen_at) = match first {
         First::Message { message, again } => {
             read_in(state, me, asker, channel, message, again, at, session.as_ref(), notices).await?
         }
         First::Told { words, kind } => {
-            crate::told::log(state, me.id, asker.id, at, kind, words).await;
+            crate::told::log(state, me.id, asker.id, at.place, kind, words).await;
             // (It reads nothing: what it had read, and when, stays as it was.)
             let (seen, seen_at) = session.as_ref().map_or((0, crate::db::now()), |s| (s.seen, s.seen_at));
             (told_input(state, me, words).await, seen, seen_at)
@@ -820,11 +820,11 @@ async fn start_with(
     };
     // Its context is measured from its first request (see `rollover`); a fresh session after a rollover is given the
     // handoff first.
-    crate::rollover::begin(state, at, &id, me.id, model).await;
+    crate::rollover::begin(state, at, &id, model).await;
     let seeded = !resuming && crate::rollover::take_seed(at);
     let prompt = if seeded {
-        let seed = crate::rollover::seed(state, me, asker, at).await;
-        crate::told::log(state, me.id, asker.id, at, "note", &seed).await;
+        let seed = crate::rollover::seed(state, me, asker, at.place).await;
+        crate::told::log(state, me.id, asker.id, at.place, "note", &seed).await;
         format!("{seed}\n\n{prompt}")
     } else {
         prompt
@@ -832,12 +832,12 @@ async fn start_with(
     // The lanes that came back into its copies, if any (see `lanes`).
     let prompt = match super::lanes::told(&copies) {
         Some(lanes) => {
-            crate::told::log(state, me.id, asker.id, at, "note", &lanes).await;
+            crate::told::log(state, me.id, asker.id, at.place, "note", &lanes).await;
             format!("A note from Polybius: {lanes}\n\n{prompt}")
         }
         None => prompt,
     };
-    let folder = state.layout.session(at);
+    let folder = state.layout.session(at.place);
     let spec = crate::harness::SessionSpec {
         view: &view,
         folder: &folder,
@@ -852,7 +852,7 @@ async fn start_with(
         tools: tools.as_ref(),
     };
     let launch = harness.launch(&spec)?;
-    let command = contained(&bwrap, &launch, &view, &identity, &gpu, desk.as_ref(), tools.as_ref(), at, true);
+    let command = contained(&bwrap, &launch, &view, &identity, &gpu, desk.as_ref(), tools.as_ref(), at.place, true);
     job.step("Starting");
     let (events, happenings) = mpsc::unbounded_channel();
     let (notes, noted) = mpsc::unbounded_channel();
@@ -883,12 +883,14 @@ async fn start_with(
     take_waiting(at);
     // Kept apart from the server by a keeper, it lives on through the server's restarts (see `keeper`).
     // (Should its keeper not start, it runs as the server's own child, as before keepers: it ends with the server.)
+    let sockets = state.layout.session_sockets(at);
     let kept = if crate::keeper::enabled() {
-        let socket = state.layout.session_sockets(at).join(crate::keeper::SOCKET);
+        let socket = sockets.join(crate::keeper::SOCKET);
         let (layout, sender) = (state.layout.clone(), events.clone());
         let kept = resident::spawn_kept(at, asker.id, &command, harness.protocol(true), layout, sender, limits, &socket).await;
         crate::keeper::note(kept.as_ref().err().map(ToString::to_string).as_deref());
-        kept.inspect_err(|problem| tracing::warn!("The agent's session in channel {} has no keeper: {problem}", at.0)).ok()
+        kept.inspect_err(|problem| tracing::warn!("The agent's session in channel {} has no keeper: {problem}", at.place.0))
+            .ok()
     } else {
         None
     };
@@ -914,6 +916,7 @@ async fn start_with(
         handle: handle.clone(),
         subagents: None,
         adopted: false,
+        sockets,
     };
     tokio::spawn(task.follow(happenings, noted, finished));
     // Its first message (written in time, or not at all); then it begins, or cannot (a session that cannot be
@@ -931,7 +934,7 @@ async fn start_with(
         close(at).await;
         return Err("its session did not begin".into());
     }
-    crate::jobs::keep(&state.db, at, me.id, &id, seen, seen_at).await;
+    crate::jobs::keep(&state.db, at.place, me.id, &id, seen, seen_at).await;
     super::view::noticed(state).await;
     Ok(Sent::In)
 }
@@ -939,7 +942,7 @@ async fn start_with(
 /// Sends an input into the place's session, after Polybius's note if its last turn ended with text outside a tool call
 /// (see `speaking`): only into a session that goes on (`goes_on`; a new one has no such turn behind it, and the note is
 /// dropped). If it cannot be sent, the note waits for the next input.
-async fn send_noted(at: Place, input: &str, goes_on: bool) -> Result<(), Refused> {
+async fn send_noted(at: Seat, input: &str, goes_on: bool) -> Result<(), Refused> {
     let noted = crate::speaking::take(at) && goes_on;
     let words = take_waiting(at);
     let sent = resident::send(at, &with_waiting(&words, &crate::speaking::with_note(noted, input))).await;
@@ -961,7 +964,7 @@ async fn finished(handle: Option<Arc<Handle>>) {
 }
 
 /// Closes a place's session now, if one is live, and waits until its task has finished.
-pub(super) async fn close(at: Place) {
+pub(super) async fn close(at: Seat) {
     let handle = handle(at);
     resident::close(at).await;
     finished(handle).await;
@@ -970,8 +973,8 @@ pub(super) async fn close(at: Place) {
 /// Closes every session in a channel's places now (the channel is being archived or deleted), each bringing in what
 /// it can, and waits until their tasks have finished.
 pub(super) async fn close_in(channel_id: Id) {
-    let mut places: Vec<Place> = resident::live_places().into_iter().filter(|at| at.0 == channel_id).collect();
-    let tasks: Vec<Place> = handles().keys().copied().filter(|at| at.0 == channel_id).collect();
+    let mut places: Vec<Seat> = resident::live_seats().into_iter().filter(|at| at.place.0 == channel_id).collect();
+    let tasks: Vec<Seat> = handles().keys().copied().filter(|at| at.place.0 == channel_id).collect();
     for at in tasks {
         if !places.contains(&at) {
             places.push(at);
@@ -983,13 +986,13 @@ pub(super) async fn close_in(channel_id: Id) {
 /// Closes every live session of the agent `agent` now (it is being removed), each bringing in what it can, and waits
 /// until their tasks have finished.
 pub(super) async fn close_of(agent: Id) {
-    let places: Vec<Place> = handles().iter().filter(|(_, h)| h.agent == agent).map(|(at, _)| *at).collect();
+    let places: Vec<Seat> = handles().iter().filter(|(_, h)| h.agent == agent).map(|(at, _)| *at).collect();
     futures_util::future::join_all(places.iter().map(|at| close(*at))).await;
 }
 
 /// Ends a place's session once it is idle (it finishes its turns and background tasks first), and waits until its
 /// task has finished.
-pub(super) async fn retire(at: Place) {
+pub(super) async fn retire(at: Seat) {
     let handle = handle(at);
     resident::retire(at).await;
     finished(handle).await;
@@ -997,14 +1000,14 @@ pub(super) async fn retire(at: Place) {
 
 /// The places, among those `among` takes, whose session is at work: a message waiting, a turn, a background task, or
 /// its changes coming in (it holds its slot until they are in).
-pub(super) fn busy(among: fn(Place) -> bool) -> Vec<Place> {
+pub(super) fn busy(among: fn(Place) -> bool) -> Vec<Seat> {
     // (A session its keeper holds lives on through a restart: a restart lets it go rather than waits for it.)
-    let mut places: Vec<Place> = resident::live_places()
+    let mut places: Vec<Seat> = resident::live_seats()
         .into_iter()
-        .filter(|at| among(*at) && resident::at_work(*at) && !resident::is_kept(*at))
+        .filter(|at| among(at.place) && resident::at_work(*at) && !resident::is_kept(*at))
         .collect();
     for (at, handle) in handles().iter() {
-        if among(*at) && !places.contains(at) && !resident::is_kept(*at) {
+        if among(at.place) && !places.contains(at) && !resident::is_kept(*at) {
             let shared = handle.shared();
             if !shared.idle() || shared.slot.is_some() {
                 places.push(*at);
@@ -1016,18 +1019,18 @@ pub(super) fn busy(among: fn(Place) -> bool) -> Vec<Place> {
 
 /// Tells a place's session that a restart waits for it (`note`): to finish or commit what is under way, and start
 /// nothing long. See `tell`.
-pub(super) async fn note(at: Place, text: &str) -> bool {
+pub(super) async fn note(at: Seat, text: &str) -> bool {
     tell(at, text, Ask::Note).await
 }
 
 /// Tells a place's session that the server restarts soon (`notice`). See `tell`.
-pub(super) async fn last_call(at: Place, notice: &str) -> bool {
+pub(super) async fn last_call(at: Seat, notice: &str) -> bool {
     tell(at, notice, Ask::LastCall).await
 }
 
 /// The admin changed how long `agent`'s sessions may run: each of its live sessions has the new limit at once.
 pub(super) fn limit_changed(agent: Id, limit: Option<Duration>) {
-    let places: Vec<Place> = handles().iter().filter(|(_, h)| h.agent == agent).map(|(at, _)| *at).collect();
+    let places: Vec<Seat> = handles().iter().filter(|(_, h)| h.agent == agent).map(|(at, _)| *at).collect();
     for at in places {
         resident::set_limit(at, limit);
     }
@@ -1035,7 +1038,7 @@ pub(super) fn limit_changed(agent: Id, limit: Option<Duration>) {
 
 /// Asks a place's session to roll over (see `rollover`): it takes no more messages, and closes once its turn ends; the
 /// next input there starts a fresh one. Answers whether one was live.
-pub(super) fn roll(at: Place) -> bool {
+pub(super) fn roll(at: Seat) -> bool {
     resident::roll(at)
 }
 
@@ -1056,40 +1059,40 @@ const REACHED_NOTE: &str = "Your session has reached its limit: finish now and s
 /// Tells a place's session something of Polybius's own (`ask`, saying `text`): its turn under way takes the message,
 /// or it begins one for it, even near its limit. Only a session running something is told (one only bringing its
 /// changes in would begin a turn for nothing). Answers whether it was sent.
-async fn tell(at: Place, text: &str, ask: Ask) -> bool {
+async fn tell(at: Seat, text: &str, ask: Ask) -> bool {
     if !resident::at_work(at) {
         return false;
     }
     // (Kept, for its `notices` tool.)
     if let (Some(handle), Some(asker)) = (handle(at), resident::asker(at)) {
         let kind = if matches!(ask, Ask::LastCall) { "restart" } else { "note" };
-        crate::told::log(&handle.state, handle.agent, asker, at, kind, text).await;
+        crate::told::log(&handle.state, handle.agent, asker, at.place, kind, text).await;
     }
     say(at, text, ask, false).await
 }
 
-/// Tells the agent `agent`'s session at work in `at` something of Polybius's own for it alone (someone writing to it,
-/// coming back, downloading a file it sent), only into its turn under way: never a turn of its own, which would read its
-/// whole context again for a notice that needs none. Kept for its `notices` tool. Answers whether it went in.
-pub(super) async fn into_turn(at: Place, agent: Id, text: &str) -> bool {
-    let Some(handle) = handle(at).filter(|h| h.agent == agent) else { return false };
+/// Tells the agent's session at work in `at` something of Polybius's own for it alone (someone writing to it, coming
+/// back, downloading a file it sent), only into its turn under way: never a turn of its own, which would read its whole
+/// context again for a notice that needs none. Kept for its `notices` tool. Answers whether it went in.
+pub(super) async fn into_turn(at: Seat, text: &str) -> bool {
+    let Some(handle) = handle(at) else { return false };
     if !resident::at_work(at) {
         return false;
     }
     let told = slip(at, text).await;
     if told && let Some(asker) = resident::asker(at) {
-        crate::told::log(&handle.state, agent, asker, at, "told", text).await;
+        crate::told::log(&handle.state, at.agent, asker, at.place, "told", text).await;
     }
     told
 }
 
-/// Tells the agent `agent`'s session in `at` something for it alone that it must hear (its commits held, say): into its
-/// turn under way, or else with its next input (never a turn of its own). Kept for its `notices` tool. Answers whether
-/// a session of its lives there.
-pub(super) async fn note_for(at: Place, agent: Id, text: &str) -> bool {
-    let Some(handle) = handle(at).filter(|h| h.agent == agent) else { return false };
+/// Tells the agent's session in `at` something for it alone that it must hear (its commits held, say): into its turn
+/// under way, or else with its next input (never a turn of its own). Kept for its `notices` tool. Answers whether a
+/// session of its lives there.
+pub(super) async fn note_for(at: Seat, text: &str) -> bool {
+    let Some(handle) = handle(at) else { return false };
     if let Some(asker) = resident::asker(at) {
-        crate::told::log(&handle.state, agent, asker, at, "told", text).await;
+        crate::told::log(&handle.state, at.agent, asker, at.place, "told", text).await;
     }
     if !slip(at, text).await {
         keep_waiting(at, vec![text.to_owned()]);
@@ -1100,34 +1103,34 @@ pub(super) async fn note_for(at: Place, agent: Id, text: &str) -> bool {
 /// The places of the agent `agent`'s live sessions.
 pub(super) fn places_of(agent: Id) -> Vec<Place> {
     let mut places: Vec<Place> =
-        handles().iter().filter(|(at, h)| h.agent == agent && resident::is_live(**at)).map(|(at, _)| *at).collect();
+        handles().keys().filter(|at| at.agent == agent && resident::is_live(**at)).map(|at| at.place).collect();
     places.sort_unstable();
     places
 }
 
-/// Sends a message from another of the agent's sessions (`text`, in Polybius's words) into the agent `agent`'s live
-/// session in `at`: into its turn under way, or beginning one if it is idle. Kept for its `notices` tool. Answers whether
-/// it went in.
-pub(super) async fn message(at: Place, agent: Id, text: &str, kind: &str) -> bool {
-    let Some(handle) = handle(at).filter(|h| h.agent == agent) else { return false };
+/// Sends a message from another of the agent's sessions (`text`, in Polybius's words) into the agent's live session in
+/// `at`: into its turn under way, or beginning one if it is idle. Kept for its `notices` tool. Answers whether it went
+/// in.
+pub(super) async fn message(at: Seat, text: &str, kind: &str) -> bool {
+    let Some(handle) = handle(at) else { return false };
     if !resident::is_live(at) {
         return false;
     }
     if let Some(asker) = resident::asker(at) {
-        crate::told::log(&handle.state, agent, asker, at, kind, text).await;
+        crate::told::log(&handle.state, at.agent, asker, at.place, kind, text).await;
     }
     say(at, text, Ask::Note, false).await
 }
 
 /// Tells a place's session something of Polybius's own (a notice of its context, see `rollover`) only into the turn
 /// under way: never a turn of its own. Answers whether it went in (if not, the caller keeps it for the next input).
-async fn slip(at: Place, text: &str) -> bool {
+async fn slip(at: Seat, text: &str) -> bool {
     say(at, text, Ask::Note, true).await
 }
 
 /// Writes Polybius's own word (`ask`, saying `text`) into a place's session, as `tell` and `slip` do (`turn_only`: only
 /// into the turn under way). Answers whether it was sent.
-async fn say(at: Place, text: &str, ask: Ask, turn_only: bool) -> bool {
+async fn say(at: Seat, text: &str, ask: Ask, turn_only: bool) -> bool {
     let handle = handle(at);
     if let Some(handle) = &handle {
         let mut shared = handle.shared();
@@ -1147,7 +1150,10 @@ async fn say(at: Place, text: &str, ask: Ask, turn_only: bool) -> bool {
     }
     if let (Err(problem), Some(handle)) = (&sent, &handle) {
         if *problem != Refused::NoTurn {
-            tracing::warn!("The agent's session in channel {} could not be told something of Polybius's: {problem}", at.0);
+            tracing::warn!(
+                "The agent's session in channel {} could not be told something of Polybius's: {problem}",
+                at.place.0
+            );
         }
         let mut shared = handle.shared();
         shared.pending = shared.pending.saturating_sub(1);
@@ -1162,10 +1168,10 @@ async fn say(at: Place, text: &str, ask: Ask, turn_only: bool) -> bool {
 }
 
 /// The places, among those `among` takes, with a live session or its task still finishing.
-fn every(among: fn(Place) -> bool) -> Vec<Place> {
-    let mut places: Vec<Place> = resident::live_places().into_iter().filter(|at| among(*at)).collect();
+fn every(among: fn(Place) -> bool) -> Vec<Seat> {
+    let mut places: Vec<Seat> = resident::live_seats().into_iter().filter(|at| among(at.place)).collect();
     for at in handles().keys() {
-        if among(*at) && !places.contains(at) {
+        if among(at.place) && !places.contains(at) {
             places.push(*at);
         }
     }
@@ -1214,7 +1220,7 @@ pub(super) async fn cut_all(among: fn(Place) -> bool, within: Duration) {
 /// back from it takes it again with (see `kept`, `adopt`), and its keeper holds it on as it is, at work or not. Those at
 /// work are told first, into their turn. Waits until all are let go, `within` at most. Answers how many were.
 pub(super) async fn release_all(among: fn(Place) -> bool, within: Duration, told: &str) -> usize {
-    let places: Vec<Place> = every(among).into_iter().filter(|at| resident::is_kept(*at)).collect();
+    let places: Vec<Seat> = every(among).into_iter().filter(|at| resident::is_kept(*at)).collect();
     for at in &places {
         let _ = resident::slip(*at, told).await;
     }
@@ -1242,18 +1248,19 @@ pub(crate) fn taken_back(message: Id) -> bool {
 /// runs again: each goes on as it was, at work or not, with its subagents and background tasks, told that Polybius is
 /// back (`said`: what the restart was). One whose keeper is gone (the server's machine restarted, say) is not: its work
 /// is carried on anew (see `under_way`). Answers the places taken back, by agent.
-pub(crate) async fn adopt_all(state: &AppState, said: &str) -> Vec<(Id, Place)> {
+pub(crate) async fn adopt_all(state: &AppState, said: &str) -> Vec<(Id, Seat)> {
     let mut adopted = Vec::new();
     for agent in crate::agents::all(state).await {
         let own = crate::agents::state_for(state, agent.id).await;
-        for (at, record) in kept::take(&own.db, agent.id).await {
+        for (place, record) in kept::take(&own.db, agent.id).await {
+            let at = Seat::new(place, agent.id);
             match adopt(&own, &agent, at, record, said).await {
                 Ok(()) => {
-                    tracing::info!("{}'s session in channel {} is taken back after the restart", agent.username, at.0);
+                    tracing::info!("{}'s session in channel {} is taken back after the restart", agent.username, at.place.0);
                     adopted.push((agent.id, at));
                 }
                 Err(problem) => {
-                    tracing::warn!("{}'s session in channel {} could not be taken back: {problem}", agent.username, at.0);
+                    tracing::warn!("{}'s session in channel {} could not be taken back: {problem}", agent.username, at.place.0);
                 }
             }
         }
@@ -1277,10 +1284,11 @@ pub(crate) async fn sweep_keepers(state: &AppState) -> usize {
 }
 
 /// Takes back the agent `me`'s session in `at` that its keeper held through a restart, as `record` kept it.
-async fn adopt(state: &AppState, me: &User, at: Place, record: kept::Record, said: &str) -> Result<(), String> {
+async fn adopt(state: &AppState, me: &User, at: Seat, record: kept::Record, said: &str) -> Result<(), String> {
     let said_err = |e: crate::error::ApiError| e.to_string();
     let agent = crate::agents::config_of(&state.db, me).await.ok_or("the agent cannot work here any more")?;
-    let channel = crate::chat::channel_by_id(&state.db, at.0).await.map_err(said_err)?.ok_or("its conversation is gone")?;
+    let channel =
+        crate::chat::channel_by_id(&state.db, at.place.0).await.map_err(said_err)?.ok_or("its conversation is gone")?;
     let harness = crate::harness::driver(state, me.id, &agent).await?;
     let user = |id: Id| async move { crate::auth::user_by_id(&state.db, id).await.ok().flatten() };
     let mut all = Vec::new();
@@ -1313,19 +1321,20 @@ async fn adopt(state: &AppState, me: &User, at: Place, record: kept::Record, sai
             asked_for,
             askers: kept.askers.clone(),
             in_their_name: kept.in_their_name,
-            place: Some(at),
-            own: kept.own.then_some(at),
+            place: Some(at.place),
+            own: kept.own.then_some(at.place),
         });
     }
-    // Its tools and its approvals, opened again where its container reaches them.
-    let sockets = state.layout.session_sockets(at);
+    // Its tools and its approvals, opened again where its container reaches them: beside its keeper's socket (a session
+    // kept by a version before seats had its folder named after its place alone).
+    let sockets = record.socket.parent().map_or_else(|| state.layout.session_sockets(at), Path::to_path_buf);
     let tools = match &record.tools {
         Some(kept) => {
             let caller = crate::agent_tools::Caller {
                 asker: now.clone(),
                 agent: me.clone(),
                 folders: kept.folders.clone(),
-                place: Some(at),
+                place: Some(at.place),
             };
             let tools = crate::agent_tools::Tools::open_in(state, caller, Some(&sockets))?;
             Some(tools.reading_server(kept.reads_server).remembering(kept.memory))
@@ -1333,8 +1342,12 @@ async fn adopt(state: &AppState, me: &User, at: Place, record: kept::Record, sai
         None => None,
     };
     let desk = if record.desk {
-        let place =
-            crate::approvals::Place { channel: channel.clone(), thread_root: at.1, asker: now.clone(), agent: me.clone() };
+        let place = crate::approvals::Place {
+            channel: channel.clone(),
+            thread_root: at.place.1,
+            asker: now.clone(),
+            agent: me.clone(),
+        };
         Some(crate::approvals::Desk::open_in(state, place, Some(&sockets))?)
     } else {
         None
@@ -1396,8 +1409,8 @@ async fn adopt(state: &AppState, me: &User, at: Place, record: kept::Record, sai
         .map_err(|e| format!("its keeper could not be reached: {e}"))?;
     crate::subagents::restore(at, &record.subagents);
     // Its context is measured anew from its next request (see `rollover`).
-    if let Some(session) = crate::jobs::session(&state.db, at, me.id).await {
-        crate::rollover::begin(state, at, &session.id, me.id, agent.backend.chosen().0).await;
+    if let Some(session) = crate::jobs::session(&state.db, at.place, me.id).await {
+        crate::rollover::begin(state, at, &session.id, agent.backend.chosen().0).await;
     }
     handles().insert(at, handle.clone());
     let task = Task {
@@ -1415,6 +1428,7 @@ async fn adopt(state: &AppState, me: &User, at: Place, record: kept::Record, sai
         handle,
         subagents: record.under_way.then(|| crate::under_way::running_in(at)),
         adopted: true,
+        sockets,
     };
     tokio::spawn(task.follow(happenings, noted, finished));
     // A session another version kept renews itself once it has nothing to do: what it reaches of the update (its
@@ -1427,7 +1441,7 @@ async fn adopt(state: &AppState, me: &User, at: Place, record: kept::Record, sai
         "A note from Polybius: Polybius restarted ({said}), and your session lived on through it: your subagents and \
          background tasks still run. A tool call you made during the restart failed: make it again if it still matters."
     );
-    note_for(at, me.id, &told).await;
+    note_for(at, &told).await;
     Ok(())
 }
 
@@ -1437,7 +1451,7 @@ struct Task {
     state: AppState,
     me: User,
     channel: Channel,
-    at: Place,
+    at: Seat,
     copies: Vec<Copy>,
     /// Something could not come in: its copies are kept, for the next session there to keep it on a branch.
     kept: bool,
@@ -1456,6 +1470,8 @@ struct Task {
     subagents: Option<Vec<crate::under_way::Subagent>>,
     /// It was taken back after a restart (see `adopt`): its session began long before.
     adopted: bool,
+    /// Its folder of sockets (see `Layout::session_sockets`): where its keeper listens, if one holds it.
+    sockets: PathBuf,
 }
 
 /// What wakes a session's task.
@@ -1469,7 +1485,7 @@ enum Wake {
 /// If a session's task ends without finishing (it panicked), its slot goes back, its session is stopped, and its
 /// handle goes.
 struct Cleanup {
-    at: Place,
+    at: Seat,
     handle: Arc<Handle>,
 }
 
@@ -1495,7 +1511,7 @@ impl Task {
     /// brought in, and a slot is held while it works.
     async fn follow(
         mut self,
-        mut happenings: mpsc::UnboundedReceiver<(Place, Happening)>,
+        mut happenings: mpsc::UnboundedReceiver<(Seat, Happening)>,
         mut notes: mpsc::UnboundedReceiver<Note>,
         finished: watch::Sender<bool>,
     ) {
@@ -1591,7 +1607,7 @@ impl Task {
                     if began {
                         self.closed(why, stopped.take()).await;
                     }
-                    kept::forget(&self.state.db, self.me.id, self.at).await;
+                    kept::forget(&self.state.db, self.me.id, self.at.place).await;
                     break;
                 }
                 // Near its limit, or at it, a session at work is told so (Polybius's own word, as a restart's).
@@ -1605,7 +1621,7 @@ impl Task {
                 Wake::Happened(Some(Happening::Context { tokens })) => self.measured(tokens).await,
                 Wake::Happened(Some(Happening::Window { tokens })) => crate::rollover::reported(self.at, tokens),
                 Wake::Happened(Some(Happening::Spent(spent))) => {
-                    crate::usage::spent(&self.state.db, self.me.id, self.at, &spent).await;
+                    crate::usage::spent(&self.state.db, self.me.id, self.at.place, &spent).await;
                 }
                 // Its harness asks to be allowed something, over its own protocol: decided as the relay's requests are
                 // (or by the subagents' limit), then answered, the session going on meanwhile.
@@ -1613,7 +1629,7 @@ impl Task {
                     let (state, agent, at) = (self.state.clone(), self.me.id, self.at);
                     let desk = self.desk.as_ref().map(crate::approvals::Desk::asking);
                     tokio::spawn(async move {
-                        let allowed = crate::harness::decide(&state, agent, at, desk.as_ref(), &asked).await;
+                        let allowed = crate::harness::decide(&state, agent, at.place, desk.as_ref(), &asked).await;
                         resident::answer(at, &asked.id, allowed).await;
                     });
                 }
@@ -1670,7 +1686,7 @@ impl Task {
                 super::lanes::keep(&self.state, copy).await;
             }
         }
-        for own in self.state.layout.session_own_copies(self.at).into_iter().filter(|_| !self.kept) {
+        for own in self.state.layout.session_own_copies(self.at.place).into_iter().filter(|_| !self.kept) {
             let shown = own.to_string_lossy().into_owned();
             let program = super::system_program("find");
             let find = [program.as_str(), &shown, "-mindepth", "1", "-delete"];
@@ -1679,7 +1695,7 @@ impl Task {
                 Err(problem) => Err(problem),
             };
             if let Err(problem) = removed {
-                tracing::warn!("The agent's own copies in channel {} could not be removed: {problem}", self.at.0);
+                tracing::warn!("The agent's own copies in channel {} could not be removed: {problem}", self.at.place.0);
             }
         }
         {
@@ -1703,7 +1719,7 @@ impl Task {
         };
         let job = job.get_or_insert_with(|| {
             self.thinking(true);
-            Job::begin(&self.state, &self.channel, self.at, self.me.id, self.handle.asker().id)
+            Job::begin(&self.state, &self.channel, self.at.place, self.me.id, self.handle.asker().id)
         });
         if waiting {
             job.waiting();
@@ -1753,7 +1769,7 @@ impl Task {
             .collect();
         Some(kept::Record {
             version: crate::deploy::COMMIT.map(str::to_owned),
-            socket: self.state.layout.session_sockets(self.at).join(crate::keeper::SOCKET),
+            socket: self.sockets.join(crate::keeper::SOCKET),
             people,
             now,
             asks,
@@ -1785,7 +1801,7 @@ impl Task {
     /// Keeps what a server back from a restart needs to take it again, if its keeper holds it (see `kept`).
     async fn keep_record(&self) {
         if let Some(record) = self.record() {
-            kept::keep(&self.state.db, self.me.id, self.at, &record).await;
+            kept::keep(&self.state.db, self.me.id, self.at.place, &record).await;
         }
     }
 
@@ -1796,12 +1812,12 @@ impl Task {
             return;
         }
         if self.subagents.is_none() {
-            crate::under_way::begin(&self.state.db, self.me.id, self.at, self.handle.asker().id).await;
+            crate::under_way::begin(&self.state.db, self.me.id, self.at.place, self.handle.asker().id).await;
             self.subagents = Some(Vec::new());
         }
         let now = crate::under_way::running_in(self.at);
         if self.subagents.as_ref() != Some(&now) {
-            crate::under_way::subagents(&self.state.db, self.me.id, self.at, &now).await;
+            crate::under_way::subagents(&self.state.db, self.me.id, self.at.place, &now).await;
             self.subagents = Some(now);
         }
     }
@@ -1820,12 +1836,15 @@ impl Task {
             crate::rollover::Due::Notice(words) => (words, false),
             crate::rollover::Due::Urgent(words) => (words, true),
         };
-        crate::told::log(&self.state, self.me.id, self.handle.asker().id, self.at, "note", &words).await;
+        crate::told::log(&self.state, self.me.id, self.handle.asker().id, self.at.place, "note", &words).await;
         if !slip(self.at, &words).await {
             keep_waiting(self.at, vec![words]);
         }
         if urgent {
-            tracing::info!("The agent's session in channel {} reached its context's safety net: it rolls over", self.at.0);
+            tracing::info!(
+                "The agent's session in channel {} reached its context's safety net: it rolls over",
+                self.at.place.0
+            );
             roll(self.at);
         }
     }
@@ -1862,12 +1881,12 @@ impl Task {
         let overflowed = is_error && !stopped && crate::rollover::overflowed(&text);
         let full = overflowed || (is_error && !stopped && crate::rollover::near_full(self.at));
         let again = overflowed && !self.restarting && crate::rollover::retry(&answered.requests);
-        crate::jobs::ended(&self.state.db, self.at, self.me.id, is_error && !stopped && !again).await;
+        crate::jobs::ended(&self.state.db, self.at.place, self.me.id, is_error && !stopped && !again).await;
         if full {
-            tracing::warn!("The agent's session in channel {} failed for want of room: it rolls over", self.at.0);
+            tracing::warn!("The agent's session in channel {} failed for want of room: it rolls over", self.at.place.0);
             if !crate::rollover::force(self.at) {
                 // (Not measured: what is kept of it goes here, so the next input starts a fresh one all the same.)
-                crate::jobs::forget(&self.state.db, self.at, self.me.id).await;
+                crate::jobs::forget(&self.state.db, self.at.place, self.me.id).await;
             }
             roll(self.at);
         }
@@ -1898,7 +1917,7 @@ impl Task {
         // running keeps it, so they live on.)
         let nothing_left = answered.requests.is_empty() && !is_error && pending == 0 && !background;
         if take_quiet_close(self.at) && nothing_left {
-            tracing::info!("The agent's wake-up in channel {} ended with nothing running: its session closes", self.at.0);
+            tracing::info!("The agent's wake-up in channel {} ended with nothing running: its session closes", self.at.place.0);
             tokio::spawn(resident::retire(self.at));
         }
         let answer = if quiet { String::new() } else { answer };
@@ -1923,7 +1942,7 @@ impl Task {
         let subagents = crate::under_way::running_in(self.at);
         // Rolled over (or asked to, whatever closed it): the next input here starts a fresh session, with the handoff.
         let rolled = match (crate::rollover::rolling(self.at), why) {
-            (Some(_), _) | (None, Some(Why::Rolled)) => crate::rollover::rolled(&self.state, self.at, self.me.id).await,
+            (Some(_), _) | (None, Some(Why::Rolled)) => crate::rollover::rolled(&self.state, self.at).await,
             (None, _) => None,
         };
         let (working, answered) = {
@@ -1955,7 +1974,7 @@ impl Task {
         };
         // Cut short by a restart, it stays under way, and is carried on once the server is back; else its work ended.
         if !(restarting && working) {
-            crate::under_way::end(&self.state.db, self.me.id, self.at).await;
+            crate::under_way::end(&self.state.db, self.me.id, self.at.place).await;
         }
         let changes = if (restarting || carries_on) && answer.is_some() {
             // What it committed in time comes onto the main branch (its work goes on).
@@ -1969,7 +1988,7 @@ impl Task {
         };
         self.offer().await;
         if answer.is_some() && stopped.is_none() && !restarting && !carries_on {
-            crate::jobs::ended(&self.state.db, self.at, self.me.id, true).await;
+            crate::jobs::ended(&self.state.db, self.at.place, self.me.id, true).await;
         }
         match answer {
             Some(answer) => self.post(answered.anchor.clone(), Ending::notice(answer, &changes)).await,
@@ -1984,15 +2003,15 @@ impl Task {
             tracing::warn!(
                 "{}'s session in channel {} ended on its own while at work: it carries on",
                 self.me.username,
-                self.at.0
+                self.at.place.0
             );
             let asker = self.handle.asker().id;
-            crate::wakeups::carry_on_ended(&self.state, &self.me, asker, self.at, sent_here, &subagents);
+            crate::wakeups::carry_on_ended(&self.state, &self.me, asker, self.at.place, sent_here, &subagents);
         }
         // Work in progress, as the agent said: a fresh session carries it on at once (not after a stop, nor a restart).
         if rolled == Some(crate::rollover::Rolling::Asked { go_on: true }) && stopped.is_none() && !self.restarting {
             let (state, me, asker, channel) = (self.state.clone(), self.me.clone(), self.handle.asker(), self.channel.clone());
-            tokio::spawn(crate::rollover::carry_on(state, me, asker, channel, self.at));
+            tokio::spawn(crate::rollover::carry_on(state, me, asker, channel, self.at.place));
         }
     }
 
@@ -2003,13 +2022,13 @@ impl Task {
             .iter()
             .map(|&message| crate::pending::Pending {
                 message,
-                place: self.at,
+                place: self.at.place,
                 asker: self.handle.asker().id,
                 agent: self.me.id,
                 at: crate::db::now(),
             })
             .collect();
-        tracing::info!("{} request(s) to the agent in channel {} run again in a fresh session", pending.len(), self.at.0);
+        tracing::info!("{} request(s) to the agent in channel {} run again in a fresh session", pending.len(), self.at.place.0);
         let state = self.state.clone();
         tokio::spawn(async move {
             for pending in pending {
@@ -2051,7 +2070,7 @@ impl Task {
             self.thinking(false);
         }
         if self.subagents.take().is_some() {
-            crate::under_way::end(&self.state.db, self.me.id, self.at).await;
+            crate::under_way::end(&self.state.db, self.me.id, self.at.place).await;
         }
         self.empty_inbox();
     }
@@ -2060,7 +2079,7 @@ impl Task {
     fn empty_inbox(&self) {
         let lock = place_lock(self.at);
         if let Ok(_sending) = lock.try_lock()
-            && let Err(problem) = crate::inbox::empty_place(&self.state.layout, self.at)
+            && let Err(problem) = crate::inbox::empty_place(&self.state.layout, self.at.place)
         {
             tracing::warn!("{problem}");
         }
@@ -2120,12 +2139,12 @@ impl Task {
 
     /// A new version of the workspace's instructions it proposed goes to the admin.
     async fn offer(&self) {
-        crate::instructions::offer(&self.state, &self.channel, self.at.1, &self.handle.asker(), &self.me).await;
+        crate::instructions::offer(&self.state, &self.channel, self.at.place.1, &self.handle.asker(), &self.me).await;
     }
 
     /// Posts how a turn or the session ended in the place: the agent's answer as the agent, then Polybius's notice.
     async fn post(&self, anchor: Option<LineAnchor>, ending: Ending) {
-        crate::ended::post(&self.state, &self.channel, &self.me, self.at.1, anchor, ending).await;
+        crate::ended::post(&self.state, &self.channel, &self.me, self.at.place.1, anchor, ending).await;
     }
 
     /// Tells the place's members whether the agent is at work there.
@@ -2138,7 +2157,7 @@ impl Task {
     fn rested(&self) -> bool {
         let Some(tools) = &self.tools else { return false };
         tools.rested();
-        tools.wrote_in(self.at)
+        tools.wrote_in(self.at.place)
     }
 }
 
@@ -2190,7 +2209,7 @@ mod tests {
 
     #[test]
     fn what_waits_comes_before_the_next_input_in_order() {
-        let at = (93_201, None);
+        let at = Seat::new((93_201, None), 7);
         assert_eq!(with_waiting(&[], "Ada wrote to you."), "Ada wrote to you.");
         waiting().entry(at).or_default().push("Two.".into());
         // An input that could not carry what it took leaves it for the next one, before what came since.
@@ -2207,8 +2226,8 @@ mod tests {
     #[tokio::test]
     async fn every_session_is_told_at_once_when_at_work_and_else_with_its_next_input() {
         use crate::resident::tests::{QUICK, data, fake_claude, folder, next};
-        let place = (93_202, Some(4));
-        let ours = move |at: Place| at == place;
+        let place = Seat::new((93_202, Some(4)), 7);
+        let ours = move |at: Place| at == place.place;
         let input = folder("tell-all").join("input.jsonl");
         let said = || -> Vec<String> {
             let lines = std::fs::read_to_string(&input).unwrap_or_default();
@@ -2278,7 +2297,7 @@ mod tests {
     }
 
     /// The task of a session of `agent` for `asker` in `at`, with no copies, as `start` makes it.
-    fn task_for(state: &AppState, agent: &User, asker: &User, channel: &Channel, at: Place, speaks: bool) -> Task {
+    fn task_for(state: &AppState, agent: &User, asker: &User, channel: &Channel, at: Seat, speaks: bool) -> Task {
         let handle = handle_for(state, agent, asker, None, Vec::new());
         Task {
             state: state.clone(),
@@ -2295,6 +2314,7 @@ mod tests {
             handle,
             subagents: None,
             adopted: false,
+            sockets: PathBuf::new(),
         }
     }
 
@@ -2304,7 +2324,7 @@ mod tests {
         let (state, root, users) = crate::agent_tools::tests::workspace("session-free-text").await;
         let (ada, agent) = (&users[0], &users[3]);
         let (direct, _) = crate::chat::direct_between(&state, agent.id, ada.id).await.unwrap();
-        let place = (direct.id, None);
+        let place = Seat::new((direct.id, None), agent.id);
         let posted = async || crate::chat::messages_after(&state.db, direct.id, None, 0, 50).await.unwrap();
         // A live session there, its turn just ended with words written outside a tool call.
         let (sender, mut events) = mpsc::unbounded_channel();
@@ -2358,7 +2378,7 @@ mod tests {
         let (state, root, users) = crate::agent_tools::tests::workspace("session-ended").await;
         let (ada, agent) = (&users[0], &users[3]);
         let (direct, _) = crate::chat::direct_between(&state, agent.id, ada.id).await.unwrap();
-        let place = (direct.id, None);
+        let place = Seat::new((direct.id, None), agent.id);
         let last = async || crate::chat::messages_after(&state.db, direct.id, None, 0, 50).await.unwrap().pop().unwrap();
         // At work, it ends on its own (nothing asked it to stop): Polybius says so, and that it carries on in a new
         // session (started from the agent's own work, which needs it able to work: not here).
@@ -2389,11 +2409,11 @@ mod tests {
         let (ada, agent) = (&users[0], &users[3]);
         let (direct, _) = crate::chat::direct_between(&state, agent.id, ada.id).await.unwrap();
         // (A place of its own: the sessions of the tests running beside it are in the same process.)
-        let place = (9420, None);
+        let place = Seat::new((9420, None), agent.id);
         let (sender, mut events) = mpsc::unbounded_channel();
         let patient = resident::Limits { idle: Duration::from_secs(20), ..QUICK };
         resident::spawn_with(place, ada.id, fake_claude("context"), data(), sender, patient).unwrap();
-        crate::rollover::begin(&state, place, "s1", agent.id, Some("claude-opus-5-5")).await;
+        crate::rollover::begin(&state, place, "s1", Some("claude-opus-5-5")).await;
         let task = task_for(&state, agent, ada, &direct, place, true);
         // Its notice, measured while no turn runs: nothing goes in, no turn begins; the next input carries it.
         task.measured(880_000).await;
@@ -2438,10 +2458,10 @@ mod tests {
         let (direct, _) = crate::chat::direct_between(&state, agent.id, ada.id).await.unwrap();
         let posted = async || crate::chat::messages_after(&state.db, direct.id, None, 0, 50).await.unwrap();
         // (A place of its own: the sessions of the tests running beside it are in the same process.)
-        let place = (9431, None);
+        let place = Seat::new((9431, None), agent.id);
         // A session resumed after a restart: kept, but not measured yet (none of its requests has succeeded).
-        crate::jobs::keep(&state.db, place, agent.id, "s1", 0, 0).await;
-        crate::rollover::begin(&state, place, "s1", agent.id, Some("claude-opus-5-5")).await;
+        crate::jobs::keep(&state.db, place.place, agent.id, "s1", 0, 0).await;
+        crate::rollover::begin(&state, place, "s1", Some("claude-opus-5-5")).await;
         let (sender, mut events) = mpsc::unbounded_channel();
         resident::spawn_with(place, ada.id, fake_claude("overflow"), data(), sender, QUICK).unwrap();
         resident::send(place, "hello").await.unwrap();
@@ -2452,7 +2472,7 @@ mod tests {
             shared.asks.push_back(Ask::Request { message, anchor: None });
             shared.taken = 1;
         };
-        crate::pending::accept(&state.db, 4001, place, ada.id, agent.id).await;
+        crate::pending::accept(&state.db, 4001, place.place, ada.id, agent.id).await;
         asked(&task, 4001);
         // Its first turn finds no room: no failure is said, the request stays kept (it runs again in a fresh
         // session), and the session rolls over.
@@ -2470,22 +2490,22 @@ mod tests {
         // Once closed, what was kept of it goes: the next input there starts a fresh session.
         task.handle.shared().running = false;
         task.closed(closed, None).await;
-        assert!(crate::jobs::session(&state.db, place, agent.id).await.is_none());
+        assert!(crate::jobs::session(&state.db, place.place, agent.id).await.is_none());
         assert!(crate::rollover::take_seed(place));
         // The same request finding no room again, in the fresh session, is said: it does not run again and again.
-        crate::rollover::begin(&state, place, "s2", agent.id, Some("claude-opus-5-5")).await;
+        crate::rollover::begin(&state, place, "s2", Some("claude-opus-5-5")).await;
         asked(&task, 4001);
         task.answered(None, "Prompt is too long".into(), true, false).await;
         let said = posted().await;
         assert!(said.len() == 1 && said[0].by_polybius && said[0].body.contains("could not do it just now"), "{said:?}");
         assert_eq!(crate::rollover::rolling(place), Some(crate::rollover::Rolling::Forced), "it rolls over all the same");
         // A turn that failed otherwise with its context near full rolls over too (and is said, as any failure).
-        crate::rollover::begin(&state, place, "s3", agent.id, Some("claude-opus-5-5")).await;
+        crate::rollover::begin(&state, place, "s3", Some("claude-opus-5-5")).await;
         let _ = crate::rollover::measured(place, 900_000);
         task.answered(None, "it broke".into(), true, false).await;
         assert_eq!(crate::rollover::rolling(place), Some(crate::rollover::Rolling::Forced));
         // One that failed otherwise, with room left, does not.
-        crate::rollover::begin(&state, place, "s4", agent.id, Some("claude-opus-5-5")).await;
+        crate::rollover::begin(&state, place, "s4", Some("claude-opus-5-5")).await;
         let _ = crate::rollover::measured(place, 100_000);
         task.answered(None, "it broke".into(), true, false).await;
         assert_eq!(crate::rollover::rolling(place), None);
@@ -2500,11 +2520,11 @@ mod tests {
         let (state, root, users) = crate::agent_tools::tests::workspace("session-rollover").await;
         let (ada, agent) = (&users[0], &users[3]);
         let (direct, _) = crate::chat::direct_between(&state, agent.id, ada.id).await.unwrap();
-        let place = (direct.id, Some(9461));
-        crate::jobs::keep(&state.db, place, agent.id, "s1", 0, 0).await;
-        crate::rollover::begin(&state, place, "s1", agent.id, None).await;
+        let place = Seat::new((direct.id, Some(9461)), agent.id);
+        crate::jobs::keep(&state.db, place.place, agent.id, "s1", 0, 0).await;
+        crate::rollover::begin(&state, place, "s1", None).await;
         // The agent calls `rollover` with its handoff (no session stays here: it rolls over once its work ends).
-        let caller = crate::agent_tools::Caller { place: Some(place), ..crate::agent_tools::tests::caller(&users, 0) };
+        let caller = crate::agent_tools::Caller { place: Some(place.place), ..crate::agent_tools::tests::caller(&users, 0) };
         let earlier = crate::memory::tools::call(
             &state,
             &caller,
@@ -2534,15 +2554,15 @@ mod tests {
         let mut task = task_for(&state, agent, ada, &direct, place, true);
         task.handle.shared().running = false;
         task.closed(Some(Why::Rolled), None).await;
-        assert!(crate::jobs::session(&state.db, place, agent.id).await.is_none());
+        assert!(crate::jobs::session(&state.db, place.place, agent.id).await.is_none());
         assert_eq!(crate::rollover::rolling(place), None);
         // The fresh session gets the core (written for it, with the handoff among what happened lately) and, first,
         // the handoff whole.
         assert!(crate::rollover::take_seed(place));
-        let seed = crate::rollover::seed(&state, agent, ada, place).await;
+        let seed = crate::rollover::seed(&state, agent, ada, place.place).await;
         assert!(seed.starts_with("A note from Polybius: your session here rolled over"), "{seed}");
         assert!(seed.contains("Your memory's core is in your instructions") && seed.ends_with(handoff), "{seed}");
-        let memory = crate::memory::session::for_session(&state, agent, ada, &direct, place).await.unwrap();
+        let memory = crate::memory::session::for_session(&state, agent, ada, &direct, place.place).await.unwrap();
         let core = std::fs::read_to_string(&memory.core).unwrap();
         assert!(core.starts_with("# Your memory") && core.contains("The logo is half done"), "{core}");
         // No handoff kept for another place: the seed says so.
@@ -2569,7 +2589,8 @@ mod tests {
         let at = (direct.id, None);
         let session = crate::jobs::Session { id: "s".into(), seen: 0, seen_at: 0 };
         // What goes in: a notice of both messages, not what they say, and what to do; the agent has read nothing yet.
-        let (sent, seen, _) = read_in(&state, agent, ada, &direct, &second, false, at, Some(&session), true).await.unwrap();
+        let (sent, seen, _) =
+            read_in(&state, agent, ada, &direct, &second, false, Seat::new(at, agent.id), Some(&session), true).await.unwrap();
         assert!(sent.starts_with("Ada wrote to you in your direct conversation (2 new messages, the last at "), "{sent}");
         assert!(sent.contains("{\"from\": \"\u{FF20}ada\", \"new\": true}"), "{sent}");
         assert!(sent.contains(&format!("Do what Ada asks in message {}, then answer it.", second.id)), "{sent}");
@@ -2577,7 +2598,7 @@ mod tests {
         assert_eq!(seen, second.id);
         assert!(crate::reads::last_read(&state.db, agent.id, direct.id, None).await.unwrap().is_none());
         // Sent while a turn runs, it is taken into that turn, which answers once for all.
-        let place = (9441, None);
+        let place = Seat::new((9441, None), agent.id);
         let (sender, mut events) = mpsc::unbounded_channel();
         resident::spawn_with(place, ada.id, fake_claude("notice"), data(), sender, QUICK).unwrap();
         resident::send(place, "slow down").await.unwrap();
@@ -2595,7 +2616,8 @@ mod tests {
         resident::close(place).await;
         let _ = std::fs::remove_dir_all(folder("notice"));
         // Without its tools, it is given what was said instead, and has read it then.
-        let (given, ..) = read_in(&state, agent, ada, &direct, &second, false, at, None, false).await.unwrap();
+        let (given, ..) =
+            read_in(&state, agent, ada, &direct, &second, false, Seat::new(at, agent.id), None, false).await.unwrap();
         assert!(given.contains("First, the logo.") && given.contains("Then the font."), "{given}");
         assert!(given.contains("Do what the last message, Ada's, asks"), "{given}");
         assert_eq!(
@@ -2651,11 +2673,11 @@ mod tests {
         assert!(!handle.takes(&state, &agent, &ada).await);
         assert!(!handle.takes(&state, &agent, &cy).await);
         // Taking Dee's message, it works for Dee: its tools follow, and it is told so, once.
-        assert_eq!(handle.works_for(at, &dee).map(|u| u.id), Some(bo.id));
+        assert_eq!(handle.works_for(Seat::new(at, agent.id), &dee).map(|u| u.id), Some(bo.id));
         assert_eq!(handle.asker().id, dee.id);
         assert_eq!(handle.askers(), [bo.id, dee.id]);
         assert_eq!(tools.following().now().id, dee.id);
-        assert!(handle.works_for(at, &dee).is_none());
+        assert!(handle.works_for(Seat::new(at, agent.id), &dee).is_none());
         let note = new_asker_note(&bo, &dee);
         assert!(note.contains("this message is Dee's, and this session worked for Bo until now"), "{note}");
         assert!(note.contains("`Asked-by: Dee`") && note.contains("keep from Dee what is Bo's alone"), "{note}");
@@ -2676,7 +2698,7 @@ mod tests {
         let message = posted_message(&state, posted["id"].as_i64().unwrap()).await;
         assert_eq!(crate::agents::asker_of(&state, &message).await.unwrap().id, dee.id);
         // Back to Bo: whom it works for changes again, and everyone who asked stays.
-        assert_eq!(handle.works_for(at, &bo).map(|u| u.id), Some(dee.id));
+        assert_eq!(handle.works_for(Seat::new(at, agent.id), &bo).map(|u| u.id), Some(dee.id));
         assert_eq!(handle.askers(), [bo.id, dee.id]);
         assert_eq!(tools.following().now().id, bo.id);
         // A session whose container could not be told takes only the messages of those who asked in it.

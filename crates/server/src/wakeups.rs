@@ -267,7 +267,10 @@ async fn after_restart(state: &AppState, agent: &User, plan: &Plan) -> bool {
     let pending = crate::pending::all(&state.db).await;
     let mut carried = false;
     // (Where a session of its was taken back after the restart, its work goes on.)
-    let kept_on = |place| crate::resident::is_live(place) && crate::resident::is_kept(place);
+    let kept_on = |place| {
+        let seat = crate::jobs::Seat::new(place, agent.id);
+        crate::resident::is_live(seat) && crate::resident::is_kept(seat)
+    };
     for cut in crate::under_way::take(&state.db, agent.id, kept_on).await {
         carried = true;
         // (A request kept there runs again by itself, and carries the work on.)

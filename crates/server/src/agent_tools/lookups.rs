@@ -500,10 +500,11 @@ fn span(ms: i64) -> String {
 pub(super) async fn session(state: &AppState, caller: &Caller) -> Result<Value, String> {
     let agent = caller.agent.id;
     let place = caller.place;
+    let seat = caller.seat();
     let now = now();
     let setting = crate::session_limit::limit(state, agent).await;
     let as_ms = |d: std::time::Duration| i64::try_from(d.as_millis()).unwrap_or(i64::MAX);
-    let (kind, started, limit, rounding_up) = match place.and_then(crate::resident::life) {
+    let (kind, started, limit, rounding_up) = match seat.and_then(crate::resident::life) {
         Some((age, limit, warned)) => ("a session that stays between messages", Some(now - as_ms(age)), limit, warned),
         None => {
             let job = place.and_then(|p| {
@@ -528,13 +529,13 @@ pub(super) async fn session(state: &AppState, caller: &Caller) -> Result<Value, 
         span(as_ms(crate::resident::LIMITS.overtime))
     ));
     answer["subagents"] = json!({
-        "here": place.map_or(0, crate::subagents::at_work_in),
+        "here": seat.map_or(0, crate::subagents::at_work_in),
         "in_all": crate::subagents::at_work_of(agent),
         "at_most": crate::subagents::limit(state, agent).await,
     });
-    answer["background_tasks"] = json!(place.is_some_and(crate::resident::in_background));
+    answer["background_tasks"] = json!(seat.is_some_and(crate::resident::in_background));
     // How full its context is, against which window, and where it is noticed and rolled over (see `rollover`).
-    if let Some(context) = place.and_then(crate::rollover::status) {
+    if let Some(context) = seat.and_then(crate::rollover::status) {
         answer["context"] = context;
     }
     // When it next wakes up on its own (see `wakeups`), if its wake-ups are on.

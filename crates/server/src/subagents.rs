@@ -26,7 +26,7 @@ use crate::{
     auth::CurrentUser,
     error::ApiResult,
     harness::{HarnessEvent, SubagentEvent, ToolKind},
-    jobs::Place,
+    jobs::{Place, Seat},
 };
 
 fn key(agent: Id) -> String {
@@ -50,8 +50,8 @@ enum Stage {
 
 #[derive(Default)]
 struct Ledger {
-    /// Each subagent, by the id of the tool use that started it: its place and its stage.
-    uses: HashMap<String, (Place, Stage)>,
+    /// Each subagent, by the id of the tool use that started it: its seat (its agent and place) and its stage.
+    uses: HashMap<String, (Seat, Stage)>,
     /// The background tasks of subagents, by task id, with their tool use's id (their ends may name only the task).
     tasks: HashMap<String, String>,
     /// What each was started for, as its tool use said (shown by the agent's `sessions` tool).
@@ -65,13 +65,13 @@ fn ledger() -> std::sync::MutexGuard<'static, Ledger> {
 }
 
 impl Ledger {
-    /// How many subagents count against the limit (those let in or in the background), but `except`; only those in the
-    /// places of `places`, if given (an agent's: each agent's limit is for its own subagents).
-    fn at_work(&self, except: Option<&str>, places: Option<&[Place]>) -> usize {
+    /// How many subagents count against the limit (those let in or in the background), but `except`; only the agent
+    /// `of`'s, if given (each agent's limit is for its own subagents).
+    fn at_work(&self, except: Option<&str>, of: Option<Id>) -> usize {
         self.uses
             .iter()
             .filter(|(id, (_, stage))| *stage != Stage::Asked && Some(id.as_str()) != except)
-            .filter(|(_, (place, _))| places.is_none_or(|places| places.contains(place)))
+            .filter(|(_, (seat, _))| of.is_none_or(|agent| seat.agent == agent))
             .count()
     }
 
@@ -81,12 +81,12 @@ impl Ledger {
         self.descriptions.remove(id);
     }
 
-    /// What one event of the harness's (in `place`) says of its subagents.
-    fn took(&mut self, place: Place, event: &HarnessEvent) {
+    /// What one event of the harness's (in `seat`) says of its subagents.
+    fn took(&mut self, seat: Seat, event: &HarnessEvent) {
         match event {
             // (A subagent's own tool uses start nothing: subagents have none.)
             HarnessEvent::Tool { id: Some(id), kind: ToolKind::Subagent { description }, own: true } => {
-                self.uses.entry(id.clone()).or_insert((place, Stage::Asked));
+                self.uses.entry(id.clone()).or_insert((seat, Stage::Asked));
                 if !description.is_empty() {
                     self.descriptions.insert(id.clone(), description.clone());
                 }
@@ -99,7 +99,7 @@ impl Ledger {
             }
             HarnessEvent::Subagent(SubagentEvent::Started { id, task, background }) => {
                 let stage = if *background { Stage::Background } else { Stage::Running };
-                let entry = self.uses.entry(id.clone()).or_insert((place, stage));
+                let entry = self.uses.entry(id.clone()).or_insert((seat, stage));
                 if stage == Stage::Background || entry.1 == Stage::Asked {
                     entry.1 = stage;
                 }
@@ -118,19 +118,19 @@ impl Ledger {
     }
 }
 
-/// Takes one event of what the harness says as it works in `place`.
-pub fn took(place: Place, event: &HarnessEvent) {
-    ledger().took(place, event);
+/// Takes one event of what the harness says as it works in `seat`.
+pub fn took(seat: Seat, event: &HarnessEvent) {
+    ledger().took(seat, event);
 }
 
-/// The subagents at work in `place`, as the ledger has them, for a session its keeper holds through a restart (see
+/// The subagents at work in `seat`, as the ledger has them, for a session its keeper holds through a restart (see
 /// `restore`).
-pub fn snapshot(place: Place) -> Value {
+pub fn snapshot(seat: Seat) -> Value {
     let ledger = ledger();
     let uses: Vec<Value> = ledger
         .uses
         .iter()
-        .filter(|(_, (at, _))| *at == place)
+        .filter(|(_, (at, _))| *at == seat)
         .map(|(id, (_, stage))| {
             let stage = match stage {
                 Stage::Asked => "asked",
@@ -144,9 +144,9 @@ pub fn snapshot(place: Place) -> Value {
     Value::Array(uses)
 }
 
-/// Puts back the subagents at work in `place` as `snapshot` kept them: the server back from a restart counts them, and
+/// Puts back the subagents at work in `seat` as `snapshot` kept them: the server back from a restart counts them, and
 /// knows when they end.
-pub fn restore(place: Place, kept: &Value) {
+pub fn restore(seat: Seat, kept: &Value) {
     let mut ledger = ledger();
     for kept in kept.as_array().into_iter().flatten() {
         let Some(id) = kept["id"].as_str() else { continue };
@@ -155,7 +155,7 @@ pub fn restore(place: Place, kept: &Value) {
             Some("running") => Stage::Running,
             _ => Stage::Asked,
         };
-        ledger.uses.insert(id.to_owned(), (place, stage));
+        ledger.uses.insert(id.to_owned(), (seat, stage));
         for task in kept["tasks"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             ledger.tasks.insert(task.to_owned(), id.to_owned());
         }
@@ -165,25 +165,26 @@ pub fn restore(place: Place, kept: &Value) {
     }
 }
 
-/// The harness stopped in `place`: its subagents went with it.
-pub fn ended(place: Place) {
+/// The harness stopped in `seat`: its subagents went with it.
+pub fn ended(seat: Seat) {
     let mut ledger = ledger();
-    let gone: Vec<String> = ledger.uses.iter().filter(|(_, (at, _))| *at == place).map(|(id, _)| id.clone()).collect();
+    let gone: Vec<String> = ledger.uses.iter().filter(|(_, (at, _))| *at == seat).map(|(id, _)| id.clone()).collect();
     for id in gone {
         ledger.end(&id);
     }
 }
 
-/// Lets the subagent of the tool use `id` (in `place`) start if fewer than `limit` are at work, counting it from then
-/// on; else says how many are. Without an id, it is let in only if there is room, and not counted until it is seen.
-fn admit(place: Place, id: Option<&str>, limit: u32, places: Option<&[Place]>) -> Result<(), usize> {
+/// Lets the subagent of the tool use `id` (in `seat`) start if fewer than `limit` of its agent's are at work, counting
+/// it from then on; else says how many are. Without an id, it is let in only if there is room, and not counted until it
+/// is seen.
+fn admit(seat: Seat, id: Option<&str>, limit: u32) -> Result<(), usize> {
     let mut ledger = ledger();
-    let at_work = ledger.at_work(id, places);
+    let at_work = ledger.at_work(id, Some(seat.agent));
     if at_work >= usize::try_from(limit).unwrap_or(usize::MAX) {
         return Err(at_work);
     }
     if let Some(id) = id {
-        ledger.uses.entry(id.to_owned()).or_insert((place, Stage::Running)).1 = Stage::Running;
+        ledger.uses.entry(id.to_owned()).or_insert((seat, Stage::Running)).1 = Stage::Running;
     }
     Ok(())
 }
@@ -193,26 +194,24 @@ pub fn at_work() -> usize {
     ledger().at_work(None, None)
 }
 
-/// How many of the agent `agent`'s subagents are at work now (those in the places where it works: a place has one
-/// agent at work at a time).
+/// How many of the agent `agent`'s subagents are at work now, wherever it works.
 pub fn at_work_of(agent: Id) -> usize {
-    let places = crate::jobs::places_of(agent);
-    ledger().at_work(None, Some(&places))
+    ledger().at_work(None, Some(agent))
 }
 
-/// How many subagents are at work in `place`: what the sidebar and presence count, as the gate does.
-pub fn at_work_in(place: Place) -> usize {
-    ledger().uses.values().filter(|(at, stage)| *at == place && *stage != Stage::Asked).count()
+/// How many subagents are at work in `seat`: what the sidebar and presence count, as the gate does.
+pub fn at_work_in(seat: Seat) -> usize {
+    ledger().uses.values().filter(|(at, stage)| *at == seat && *stage != Stage::Asked).count()
 }
 
-/// The subagents at work in `place` (let in, or in the background), each with what it was started for and whether it
+/// The subagents at work in `seat` (let in, or in the background), each with what it was started for and whether it
 /// runs in the background: for the agent's `sessions` tool.
-pub fn in_place(place: Place) -> Vec<(String, bool)> {
+pub fn in_place(seat: Seat) -> Vec<(String, bool)> {
     let ledger = ledger();
     let mut found: Vec<(String, bool)> = ledger
         .uses
         .iter()
-        .filter(|(_, (at, stage))| *at == place && *stage != Stage::Asked)
+        .filter(|(_, (at, stage))| *at == seat && *stage != Stage::Asked)
         .map(|(id, (_, stage))| {
             let description = ledger.descriptions.get(id).cloned().unwrap_or_else(|| "a subagent".to_owned());
             (description, *stage == Stage::Background)
@@ -242,12 +241,8 @@ pub async fn told(state: &AppState, agent: Id) -> String {
 pub async fn decide(state: &AppState, agent: Id, place: Option<Place>, request: &Value) -> Value {
     let Some(place) = place else { return json!({ "ok": true }) };
     let limit = limit(state, agent).await;
-    // (Only its own count: each agent's limit is for its subagents. The place asking is its, whatever else is there.)
-    let mut places = crate::jobs::places_of(agent);
-    if !places.contains(&place) {
-        places.push(place);
-    }
-    match admit(place, request["tool_use_id"].as_str(), limit, Some(&places)) {
+    // (Only its own count: each agent's limit is for its subagents, whatever other agents run in the same place.)
+    match admit(Seat::new(place, agent), request["tool_use_id"].as_str(), limit) {
         Ok(()) => json!({ "ok": true }),
         Err(_) if limit == 0 => json!({
             "ok": false,
@@ -332,7 +327,7 @@ mod tests {
 
     impl Ledger {
         /// What one event of Claude Code's says of its subagents (read through its driver, see `harness::claude_code`).
-        fn saw(&mut self, place: Place, event: &Value) {
+        fn saw(&mut self, place: Seat, event: &Value) {
             for event in crate::harness::claude_code::events(event) {
                 self.took(place, &event);
             }
@@ -340,7 +335,7 @@ mod tests {
     }
 
     /// Takes one event of what Claude Code says as it works in `place`.
-    fn saw(place: Place, event: &Value) {
+    fn saw(place: Seat, event: &Value) {
         ledger().saw(place, event);
     }
 
@@ -368,7 +363,7 @@ mod tests {
     #[test]
     fn subagents_are_let_in_up_to_the_limit_and_counted_until_they_end() {
         let mut ledger = Ledger::default();
-        let here: Place = (1, None);
+        let here = Seat::new((1, None), 7);
         // Three asked for at once, with a limit of two: the first two are let in, the third refused.
         ledger.saw(here, &uses(&["a", "b", "c"]));
         assert_eq!(ledger.at_work(None, None), 0);
@@ -422,17 +417,17 @@ mod tests {
             &line(r#"{"type":"system","subtype":"task_notification","task_id":"t3","tool_use_id":"f","status":"completed"}"#),
         );
         assert_eq!(ledger.at_work(None, None), 1);
-        // Each agent's limit counts its own: those in its places only.
-        let there: Place = (2, None);
+        // Each agent's limit counts its own, another agent's in the same place apart.
+        let there = Seat::new((1, None), 8);
         ledger.uses.insert("g".into(), (there, Stage::Running));
-        assert_eq!((ledger.at_work(None, Some(&[here])), ledger.at_work(None, Some(&[there]))), (1, 1));
+        assert_eq!((ledger.at_work(None, Some(7)), ledger.at_work(None, Some(8))), (1, 1));
         assert_eq!(ledger.at_work(None, None), 2);
     }
 
     #[test]
     fn the_sidebar_counts_subagents_only() {
-        let place: Place = (9_903, None);
-        let other: Place = (9_903, Some(1));
+        let place = Seat::new((9_903, None), 7);
+        let other = Seat::new((9_903, Some(1)), 7);
         let started = |task: &str, id: &str, kind: &str| {
             json!({ "type": "system", "subtype": "task_started", "task_id": task, "tool_use_id": id, "task_type": kind,
                     "is_backgrounded": true })
@@ -446,7 +441,7 @@ mod tests {
         // A subagent asked for but not let in yet does not count; one let in elsewhere counts there.
         saw(other, &uses(&["p3"]));
         assert_eq!((at_work_in(place), at_work_in(other)), (1, 0));
-        assert_eq!(admit(other, Some("p3"), 10, None), Ok(()));
+        assert_eq!(admit(other, Some("p3"), 10), Ok(()));
         assert_eq!(at_work_in(other), 1);
         saw(
             place,
@@ -488,13 +483,14 @@ mod tests {
         assert!(told(&state, claude.id).await.starts_with("You may run at most 1 subagent at once"));
         // The gate, in a place of this test's own: one in, the next refused, in again once the first ends.
         let place: Place = (9_901, None);
+        let seat = Seat::new(place, claude.id);
         assert_eq!(decide(&state, claude.id, Some(place), &json!({ "tool_use_id": "g1" })).await["ok"], true);
         let no = decide(&state, claude.id, Some(place), &json!({ "tool_use_id": "g2" })).await;
         assert_eq!(no["ok"], false);
         assert!(no["text"].as_str().unwrap().starts_with("Not started: you may run at most 1 subagent at once"));
-        saw(place, &result("g1"));
+        saw(seat, &result("g1"));
         assert_eq!(decide(&state, claude.id, Some(place), &json!({ "tool_use_id": "g2" })).await["ok"], true);
-        ended(place);
+        ended(seat);
         // None at all.
         let Json(none) = edit(State(state.clone()), me(ada), Path(claude.id), Json(SubagentLimit { max: 0 })).await.unwrap();
         assert_eq!(none.max, 0);
@@ -523,7 +519,7 @@ mod tests {
         };
         assert_eq!(ask("s1").await["ok"], true);
         assert_eq!(ask("s2").await["ok"], false);
-        ended((9_902, None));
+        ended(Seat::new((9_902, None), claude.id));
         drop(tools);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);

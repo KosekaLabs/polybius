@@ -641,7 +641,7 @@ mod tests {
         command
     }
 
-    async fn next(events: &mut tokio::sync::mpsc::UnboundedReceiver<(crate::jobs::Place, Happening)>) -> Happening {
+    async fn next(events: &mut tokio::sync::mpsc::UnboundedReceiver<(crate::jobs::Seat, Happening)>) -> Happening {
         tokio::time::timeout(Duration::from_secs(20), events.recv()).await.expect("in time").expect("an event").1
     }
 
@@ -723,10 +723,11 @@ mod tests {
         assert_eq!(std::fs::read_to_string(own.join("config/AGENTS.md")).unwrap(), "Polybius's instructions.\n");
 
         // The full driver, in a resident session: the handshake, a new session in OpenCode's plan mode, a turn.
+        let seat = crate::jobs::Seat::new(place, users[3].id);
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
         let command = fake(&launch, tools.socket());
-        resident::spawn(place, users[0].id, command, code.protocol(true), layout.clone(), sender, resident::LIMITS).unwrap();
-        resident::send(place, "Clean the build").await.unwrap();
+        resident::spawn(seat, users[0].id, command, code.protocol(true), layout.clone(), sender, resident::LIMITS).unwrap();
+        resident::send(seat, "Clean the build").await.unwrap();
         assert_eq!(next(&mut events).await, Happening::Turn);
         assert_eq!(next(&mut events).await, Happening::Taken);
         assert_eq!(next(&mut events).await, Happening::Step("Running cargo test".into()));
@@ -734,7 +735,7 @@ mod tests {
         assert_eq!((asked.tool.as_str(), &asked.input), ("Bash", &json!({ "command": "rm -rf build" })));
         // Nobody can be asked here (no desk): refused; but allowed, it goes on.
         assert!(!crate::harness::decide(&state, users[3].id, place, None, &asked).await);
-        assert!(resident::answer(place, &asked.id, true).await);
+        assert!(resident::answer(seat, &asked.id, true).await);
         assert_eq!(next(&mut events).await, Happening::Step("Running rm -rf build".into()));
         let Happening::Step(step) = next(&mut events).await else { panic!("no step") };
         assert!(step.contains("parties"), "{step}");
@@ -744,7 +745,7 @@ mod tests {
         assert_eq!(text, r#"Asked "Clean the build"; removed: true; parties: true; token: true"#);
         // OpenCode's id for the session is kept beside Polybius's.
         assert_eq!(known(&own.join("sessions.json"), "polybius-session-1").as_deref(), Some("ses_fake1"));
-        resident::close(place).await;
+        resident::close(seat).await;
         while !matches!(next(&mut events).await, Happening::Closed { .. }) {}
 
         // Carried on: loaded by OpenCode's id, its history not taken for new work.
@@ -752,7 +753,7 @@ mod tests {
         let launch = code.launch(&spec(true, "polybius-session-1")).unwrap();
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
         resident::spawn(
-            place,
+            seat,
             users[0].id,
             fake(&launch, tools.socket()),
             code.protocol(true),
@@ -761,13 +762,13 @@ mod tests {
             resident::LIMITS,
         )
         .unwrap();
-        resident::send(place, "Again").await.unwrap();
+        resident::send(seat, "Again").await.unwrap();
         assert_eq!(next(&mut events).await, Happening::Turn);
         assert_eq!(next(&mut events).await, Happening::Taken);
         assert_eq!(next(&mut events).await, Happening::Step("Running cargo test".into()));
         let Happening::Ask(asked) = next(&mut events).await else { panic!("no ask") };
         // Refused this time: it does not run it.
-        assert!(resident::answer(place, &asked.id, false).await);
+        assert!(resident::answer(seat, &asked.id, false).await);
         let Happening::Step(step) = next(&mut events).await else { panic!("no step") };
         assert!(step.contains("parties"), "{step}");
         loop {
@@ -776,7 +777,7 @@ mod tests {
                 break;
             }
         }
-        resident::close(place).await;
+        resident::close(seat).await;
         drop(tools);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);

@@ -48,7 +48,7 @@ use crate::{
     agent_tools::Caller,
     auth::CurrentUser,
     error::{ApiError, ApiResult},
-    jobs::Place,
+    jobs::{Place, Seat},
 };
 
 /// A context window of a million tokens, as the current Claude models have.
@@ -285,35 +285,36 @@ impl Tracker {
     }
 }
 
-static TRACKERS: LazyLock<Mutex<HashMap<Place, Tracker>>> = LazyLock::new(Default::default);
-/// The places whose session rolled over: the next fresh session there gets the handoff.
-static SEEDS: LazyLock<Mutex<HashSet<Place>>> = LazyLock::new(Default::default);
+static TRACKERS: LazyLock<Mutex<HashMap<Seat, Tracker>>> = LazyLock::new(Default::default);
+/// The seats whose session rolled over: the next fresh session there gets the handoff.
+static SEEDS: LazyLock<Mutex<HashSet<Seat>>> = LazyLock::new(Default::default);
 /// The requests run again in a fresh session after their turn failed for want of room (see `retry`).
 static RETRIED: LazyLock<Mutex<HashSet<Id>>> = LazyLock::new(Default::default);
-/// What a place's piece of work run once is to be told before its next input (a notice that came during its run; a
+/// What a seat's piece of work run once is to be told before its next input (a notice that came during its run; a
 /// resident session keeps its own with its other waiting notes).
-static NOTES: LazyLock<Mutex<HashMap<Place, String>>> = LazyLock::new(Default::default);
+static NOTES: LazyLock<Mutex<HashMap<Seat, String>>> = LazyLock::new(Default::default);
 
-fn trackers() -> MutexGuard<'static, HashMap<Place, Tracker>> {
+fn trackers() -> MutexGuard<'static, HashMap<Seat, Tracker>> {
     TRACKERS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn seeds() -> MutexGuard<'static, HashSet<Place>> {
+fn seeds() -> MutexGuard<'static, HashSet<Seat>> {
     SEEDS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn notes() -> MutexGuard<'static, HashMap<Place, String>> {
+fn notes() -> MutexGuard<'static, HashMap<Seat, String>> {
     NOTES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// What a session starting or resuming in `place` is measured against: the session `session` of `agent`, with its
+/// What a session starting or resuming in `seat` is measured against: the session `session` of its agent, with its
 /// heads' setting, its model, and whether its memory is Polybius's. The same session resumed goes on with what was
 /// measured and told; another starts anew.
-pub async fn begin(state: &AppState, place: Place, session: &str, agent: Id, model: Option<&str>) {
+pub async fn begin(state: &AppState, seat: Seat, session: &str, model: Option<&str>) {
+    let agent = seat.agent;
     let setting = setting(state, agent).await;
     let polybius_memory = crate::memory::session::polybius(state, agent).await;
     let mut all = trackers();
-    match all.get_mut(&place) {
+    match all.get_mut(&seat) {
         Some(kept) if kept.session == session => {
             kept.agent = agent;
             kept.setting = setting;
@@ -322,7 +323,7 @@ pub async fn begin(state: &AppState, place: Place, session: &str, agent: Id, mod
         }
         _ => {
             all.insert(
-                place,
+                seat,
                 Tracker {
                     session: session.to_owned(),
                     agent,
@@ -338,7 +339,7 @@ pub async fn begin(state: &AppState, place: Place, session: &str, agent: Id, mod
                     rolling: None,
                 },
             );
-            notes().remove(&place);
+            notes().remove(&seat);
         }
     }
 }
@@ -353,10 +354,10 @@ pub enum Due {
     Urgent(String),
 }
 
-/// The context of `place`'s session was measured at `tokens`: what it asks, each once.
-pub fn measured(place: Place, tokens: u64) -> Due {
+/// The context of `seat`'s session was measured at `tokens`: what it asks, each once.
+pub fn measured(seat: Seat, tokens: u64) -> Due {
     let mut all = trackers();
-    let Some(tracker) = all.get_mut(&place) else { return Due::Nothing };
+    let Some(tracker) = all.get_mut(&seat) else { return Due::Nothing };
     tracker.tokens = Some(tokens);
     tracker.measured_at = Some(crate::db::now());
     let (window, _) = tracker.window();
@@ -373,11 +374,11 @@ pub fn measured(place: Place, tokens: u64) -> Due {
     Due::Nothing
 }
 
-/// Whether `place`'s session was last measured at its notice or past it (its context near full). Claude Code's own
+/// Whether `seat`'s session was last measured at its notice or past it (its context near full). Claude Code's own
 /// compaction is off, so a turn that then fails may have failed for want of room, and would fail again in it: the
 /// session rolls over (see `work::session`).
-pub fn near_full(place: Place) -> bool {
-    trackers().get(&place).is_some_and(|tracker| tracker.tokens.is_some_and(|tokens| tokens >= notice_at(tracker.window().0)))
+pub fn near_full(seat: Seat) -> bool {
+    trackers().get(&seat).is_some_and(|tracker| tracker.tokens.is_some_and(|tokens| tokens >= notice_at(tracker.window().0)))
 }
 
 /// Whether a failed turn's words (`said`) say its prompt did not fit the model's window: Claude Code's "Prompt is too
@@ -395,10 +396,10 @@ pub fn overflowed(said: &str) -> bool {
     FULL.iter().any(|full| said.contains(full))
 }
 
-/// A turn of `place`'s session failed for want of room: the session rolls over once its turn ends, as by the safety net
+/// A turn of `seat`'s session failed for want of room: the session rolls over once its turn ends, as by the safety net
 /// (see `rolled`). False if no session is measured there.
-pub fn force(place: Place) -> bool {
-    match trackers().get_mut(&place) {
+pub fn force(seat: Seat) -> bool {
+    match trackers().get_mut(&seat) {
         Some(tracker) => {
             tracker.rolling.get_or_insert(Rolling::Forced);
             true
@@ -418,17 +419,17 @@ pub fn retry(messages: &[Id]) -> bool {
     true
 }
 
-/// The harness said `place`'s session works in a window of `window` tokens.
-pub fn reported(place: Place, window: u64) {
-    if let Some(tracker) = trackers().get_mut(&place) {
+/// The harness said `seat`'s session works in a window of `window` tokens.
+pub fn reported(seat: Seat, window: u64) {
+    if let Some(tracker) = trackers().get_mut(&seat) {
         tracker.reported = Some(window);
     }
 }
 
-/// The agent asked `place`'s session to roll over (`go_on`: work is in progress, to carry on at once). False if no
+/// The agent asked `seat`'s session to roll over (`go_on`: work is in progress, to carry on at once). False if no
 /// session of its is measured there.
-pub fn ask(place: Place, go_on: bool) -> bool {
-    match trackers().get_mut(&place) {
+pub fn ask(seat: Seat, go_on: bool) -> bool {
+    match trackers().get_mut(&seat) {
         Some(tracker) => {
             tracker.rolling = Some(Rolling::Asked { go_on });
             true
@@ -437,42 +438,42 @@ pub fn ask(place: Place, go_on: bool) -> bool {
     }
 }
 
-/// Whether `place`'s session is to roll over, and why.
-pub fn rolling(place: Place) -> Option<Rolling> {
-    trackers().get(&place).and_then(|t| t.rolling)
+/// Whether `seat`'s session is to roll over, and why.
+pub fn rolling(seat: Seat) -> Option<Rolling> {
+    trackers().get(&seat).and_then(|t| t.rolling)
 }
 
-/// `place`'s session, the agent `agent`'s, rolled over (it closed, or its piece of work ended): what was kept of it goes,
-/// its kept session is forgotten (the next one there starts fresh), and the next fresh session there gets the handoff. Answers why it
-/// rolled over.
-pub async fn rolled(state: &AppState, place: Place, agent: Id) -> Option<Rolling> {
-    let rolling = trackers().remove(&place).and_then(|t| t.rolling);
-    notes().remove(&place);
-    crate::jobs::forget(&state.db, place, agent).await;
-    seeds().insert(place);
-    tracing::info!("The agent's session in channel {} rolled over ({rolling:?})", place.0);
+/// `seat`'s session rolled over (it closed, or its piece of work ended): what was kept of it goes, its kept session is
+/// forgotten (the next one there starts fresh), and the next fresh session there gets the handoff. Answers why it rolled
+/// over.
+pub async fn rolled(state: &AppState, seat: Seat) -> Option<Rolling> {
+    let rolling = trackers().remove(&seat).and_then(|t| t.rolling);
+    notes().remove(&seat);
+    crate::jobs::forget(&state.db, seat.place, seat.agent).await;
+    seeds().insert(seat);
+    tracing::info!("The agent's session in channel {} rolled over ({rolling:?})", seat.place.0);
     rolling
 }
 
-/// Whether the next fresh session in `place` gets the handoff; it is taken then (see `put_seed` if it could not be
+/// Whether the next fresh session in `seat` gets the handoff; it is taken then (see `put_seed` if it could not be
 /// given).
-pub fn take_seed(place: Place) -> bool {
-    seeds().remove(&place)
+pub fn take_seed(seat: Seat) -> bool {
+    seeds().remove(&seat)
 }
 
 /// The handoff could not be given: the next fresh session gets it.
-pub fn put_seed(place: Place) {
-    seeds().insert(place);
+pub fn put_seed(seat: Seat) {
+    seeds().insert(seat);
 }
 
-/// Keeps a notice for the next input to `place`'s piece of work run once (one that came during its run).
-pub fn queue_note(place: Place, words: &str) {
-    notes().insert(place, words.to_owned());
+/// Keeps a notice for the next input to `seat`'s piece of work run once (one that came during its run).
+pub fn queue_note(seat: Seat, words: &str) {
+    notes().insert(seat, words.to_owned());
 }
 
-/// The notice the next input to `place`'s piece of work run once carries, if any; taken then.
-pub fn take_note(place: Place) -> Option<String> {
-    notes().remove(&place)
+/// The notice the next input to `seat`'s piece of work run once carries, if any; taken then.
+pub fn take_note(seat: Seat) -> Option<String> {
+    notes().remove(&seat)
 }
 
 /// `input`, after the notice, when one is due.
@@ -483,10 +484,10 @@ pub fn with_note(note: Option<&str>, input: &str) -> String {
     }
 }
 
-/// Where `place`'s session stands, as the `session` tool says it.
-pub fn status(place: Place) -> Option<Value> {
+/// Where `seat`'s session stands, as the `session` tool says it.
+pub fn status(seat: Seat) -> Option<Value> {
     let all = trackers();
-    let tracker = all.get(&place)?;
+    let tracker = all.get(&seat)?;
     let (window, source) = tracker.window();
     let mut shown = json!({
         "window": window,
@@ -575,18 +576,19 @@ pub async fn tool(state: &AppState, caller: &Caller, arguments: &Value) -> Resul
         Value::String(text) => Some(text.trim().to_owned()),
         _ => return Err("`handoff` is a text.".into()),
     };
-    if crate::resident::is_live(place) && crate::resident::asker(place) != Some(caller.asker.id) {
+    let seat = Seat::new(place, caller.agent.id);
+    if crate::resident::is_live(seat) && crate::resident::asker(seat) != Some(caller.asker.id) {
         return Err("The session here works for someone else: it is not yours to roll over.".into());
     }
     if let Some(text) = &handoff {
         crate::memory::tools::keep_handoff(state, caller, text).await?;
     }
-    let live = crate::resident::is_live(place);
-    if !ask(place, go_on) {
+    let live = crate::resident::is_live(seat);
+    if !ask(seat, go_on) {
         return Err("No session of yours is measured here yet: nothing to roll over.".into());
     }
     if live {
-        crate::work::roll_session(place);
+        crate::work::roll_session(seat);
     }
     let latest = latest_handoff(state, caller.agent.id, &caller.asker, place).await;
     let mut answer = json!({
@@ -625,9 +627,10 @@ pub fn carry_on(
         let what = "to carry on after its rollover";
         let Some((state, config)) = crate::told::as_agent(&state, &agent, what).await else { return };
         let seeded = seed(&state, &agent, &asker, place).await;
+        let agent_id = agent.id;
         let carry = "Carry on with the work in progress your handoff names, here.";
         let words = move |_: bool| {
-            if take_seed(place) { format!("{seeded}\n\n{carry}") } else { carry.to_owned() }
+            if take_seed(Seat::new(place, agent_id)) { format!("{seeded}\n\n{carry}") } else { carry.to_owned() }
         };
         let at = crate::db::now();
         crate::told::deliver_as_work(&state, &config, &agent, &asker, &channel, place.1, at, &words, WAIT_AT_MOST, what).await;
@@ -671,10 +674,10 @@ mod tests {
     #[tokio::test]
     async fn the_notice_comes_once_then_the_safety_net() {
         let (state, data, _users) = crate::agent_tools::tests::workspace("rollover-notice").await;
-        let place = (77_001, None);
         // (An agent of its own: the trackers are the process's, and another test reads what its agent's sessions report.)
         let agent = 77_004;
-        begin(&state, place, "s1", agent, Some("claude-opus-5-5")).await;
+        let place = Seat::new((77_001, None), agent);
+        begin(&state, place, "s1", Some("claude-opus-5-5")).await;
         assert_eq!(measured(place, 100_000), Due::Nothing);
         assert!(!near_full(place), "a turn failing now is no matter of room");
         let Due::Notice(words) = measured(place, 873_400) else { panic!("the notice") };
@@ -692,16 +695,21 @@ mod tests {
         assert!(ask(place, true));
         assert_eq!(rolling(place), Some(Rolling::Asked { go_on: true }));
         // The same session resumed keeps what it was told; another starts anew, measured against its own window.
-        begin(&state, place, "s1", agent, Some("claude-opus-5-5")).await;
+        begin(&state, place, "s1", Some("claude-opus-5-5")).await;
         assert_eq!(measured(place, 996_000), Due::Nothing);
-        begin(&state, place, "s2", agent, Some("claude-haiku-4-5")).await;
+        // Another agent's session in the same place is measured apart.
+        let other = Seat::new(place.place, agent + 1);
+        begin(&state, other, "o1", Some("claude-opus-5-5")).await;
+        assert_eq!((rolling(other), status(other).unwrap()["notice"].clone()), (None, json!("not yet")));
+        assert_eq!(rolling(place), Some(Rolling::Asked { go_on: true }));
+        begin(&state, place, "s2", Some("claude-haiku-4-5")).await;
         assert_eq!(rolling(place), None);
         assert!(matches!(measured(place, 170_000), Due::Notice(words) if words.contains("of 200,000 tokens")));
         // What the harness says beats the name; the heads' setting beats both.
         reported(place, 400_000);
         assert_eq!(status(place).unwrap()["rolls_over_at"], 384_000);
         crate::db::set_setting(&state.db, &key(agent), Some("300000")).await.unwrap();
-        begin(&state, place, "s2", agent, None).await;
+        begin(&state, place, "s2", None).await;
         assert_eq!(status(place).unwrap()["window"], 300_000);
         assert_eq!(status(place).unwrap()["notice"], "given");
         drop(state);
@@ -723,7 +731,7 @@ mod tests {
             assert!(!overflowed(other), "{other}");
         }
         // Forced only where a session is measured.
-        let place = (77_003, None);
+        let place = Seat::new((77_003, None), 77_004);
         assert!(!force(place));
         assert_eq!(rolling(place), None);
         // Each request runs again once; one among them run again already makes the whole turn's a failure.
@@ -736,7 +744,7 @@ mod tests {
 
     #[test]
     fn a_notice_waits_for_the_next_input() {
-        let place = (77_002, Some(3));
+        let place = Seat::new((77_002, Some(3)), 77_004);
         assert_eq!(take_note(place), None);
         queue_note(place, "Your context holds about 873,000 of 1,000,000 tokens.");
         let note = take_note(place);
