@@ -93,6 +93,8 @@ pub enum Happening {
     Context { tokens: u64 },
     /// A turn's end said the window its model works in, in tokens (see `rollover`).
     Window { tokens: u64 },
+    /// A request to the model, its own or a subagent's, and what it took (see `usage`).
+    Spent(crate::harness::Spent),
     /// Its limit is near and it is at work: it is to be told to round things up, its limit coming at `ends_at` (a time,
     /// in milliseconds). Once at most.
     Nearing { ends_at: i64 },
@@ -602,6 +604,7 @@ pub fn apply(state: &mut State, happening: &Happening, now: Instant) {
         Happening::Step(_)
         | Happening::Context { .. }
         | Happening::Window { .. }
+        | Happening::Spent(_)
         | Happening::Nearing { .. }
         | Happening::Reached
         | Happening::Closed { .. }
@@ -673,6 +676,7 @@ pub fn happenings(events: Vec<HarnessEvent>, layout: &Layout) -> Vec<Happening> 
             HarnessEvent::Background { running } => Happening::Background { running },
             HarnessEvent::Usage { context } => Happening::Context { tokens: context },
             HarnessEvent::Window { tokens } => Happening::Window { tokens },
+            HarnessEvent::Spent(spent) => Happening::Spent(spent),
             HarnessEvent::Result { text, is_error } => Happening::Result { text: text.trim().to_owned(), is_error },
             HarnessEvent::Ask(ask) => Happening::Ask(ask),
             HarnessEvent::ToolDone { .. } | HarnessEvent::Subagent(_) | HarnessEvent::Thinking | HarnessEvent::Other => {
@@ -1275,6 +1279,8 @@ done
         assert_eq!(next(&mut events).await, Happening::Taken);
         // Its own request's context: input, cache creation and cache read.
         assert_eq!(next(&mut events).await, Happening::Context { tokens: 873_000 });
+        // And what it took, counted (see `usage`).
+        assert!(matches!(next(&mut events).await, Happening::Spent(spent) if spent.cache_read == 871_997));
         slip(place, "Your context holds about 873,000 of 1,000,000 tokens.").await.unwrap();
         assert_eq!(next(&mut events).await, Happening::Taken, "taken into the turn under way");
         assert_eq!(next(&mut events).await, Happening::Window { tokens: 1_000_000 });

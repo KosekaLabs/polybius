@@ -193,12 +193,28 @@ pub enum HarnessEvent {
     Background { running: bool },
     /// A request of its own (never a subagent's) reported the context it held, in tokens (see `rollover`).
     Usage { context: u64 },
+    /// A request to the model, its own or a subagent's, and the tokens it took (see `usage`).
+    Spent(Spent),
     /// A turn's end said the window its model works in, in tokens (see `rollover`).
     Window { tokens: u64 },
     /// A turn's end: its answer (as the harness gave it), and whether it failed.
     Result { text: String, is_error: bool },
     /// Anything else it said: it shows it alive, and means nothing more.
     Other,
+}
+
+/// What one request to the model took, as the harness reports it (see `usage`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Spent {
+    /// The model's message, when the harness names it: one message the harness tells in several events counts once.
+    pub message: Option<String>,
+    /// The tokens it read anew, read from the cache, and wrote to the cache; and those it wrote out.
+    pub input: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub output: u64,
+    /// A subagent's request.
+    pub subagent: bool,
 }
 
 /// A harness's request to be allowed to do something, as Polybius decides it (a subagent by the agent's limit, see

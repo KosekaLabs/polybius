@@ -168,6 +168,8 @@ fn running() -> std::sync::MutexGuard<'static, Vec<Running>> {
 pub struct Job {
     id: u64,
     place: Place,
+    /// The agent at work.
+    agent: Id,
     state: AppState,
     stop: watch::Receiver<Option<String>>,
 }
@@ -200,7 +202,12 @@ impl Job {
         };
         state.live.send(Some(audience.clone()), Event::AgentJob(job.clone()));
         running().push(Running { id, job, audience, tools: OwnTools::default(), stop });
-        Self { id, place, state: state.clone(), stop: stopped }
+        Self { id, place, agent, state: state.clone(), stop: stopped }
+    }
+
+    /// Counts what one of its requests to the model took (see `usage`).
+    pub async fn spent(&self, spent: &crate::harness::Spent) {
+        crate::usage::spent(&self.state.db, self.agent, self.place, spent).await;
     }
 
     /// Where the work is.
@@ -591,6 +598,7 @@ pub async fn follow(
                         }
                     }
                     HarnessEvent::Window { tokens } => crate::rollover::reported(job.place(), tokens),
+                    HarnessEvent::Spent(spent) => job.spent(&spent).await,
                     // Its own request: decided meanwhile (refused when nobody decides), and answered.
                     HarnessEvent::Ask(ask) => {
                         let (answers, decided) = (answers.clone(), decided.clone());

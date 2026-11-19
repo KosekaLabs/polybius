@@ -72,6 +72,7 @@ mod suggest;
 mod terminal;
 mod told;
 mod updates;
+mod usage;
 mod voice;
 mod wake;
 mod wakeups;
@@ -363,6 +364,7 @@ fn api() -> Router<AppState> {
         .route("/agents/{id}/sign-out", post(agents::sign_out_agent))
         .route("/agents/{id}/stop", post(jobs::stop_agent))
         .route("/agents/{id}/wake-ups", get(wakeups::view).put(wakeups::edit))
+        .route("/agents/{id}/usage", get(usage::view))
         .route("/agents/{id}/subagents", get(subagents::view).put(subagents::edit))
         .route("/agents/{id}/session-limit", get(session_limit::view).put(session_limit::edit))
         .route("/agents/{id}/context-window", get(rollover::view).put(rollover::edit))

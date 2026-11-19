@@ -2643,6 +2643,41 @@ pub struct Provider {
     pub used_by: Vec<String>,
 }
 
+/// What an agent's requests to its models took in the last days (`GET /api/agents/{id}/usage`, a head; and its own,
+/// in its `session` tool): each day's, and the places that took the most.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentUsage {
+    pub days: Vec<UsageDay>,
+    pub places: Vec<UsagePlace>,
+}
+
+/// One day of an agent's requests (`2026-11-19`, UTC): how many, the tokens they read (anew, from the cache, into it),
+/// of which from the cache, the tokens they wrote out, and how many were its subagents', with their tokens.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageDay {
+    pub day: String,
+    pub requests: u64,
+    pub read: u64,
+    pub cache_read: u64,
+    pub written: u64,
+    pub subagent_requests: u64,
+    pub subagent_tokens: u64,
+}
+
+/// One place's share of an agent's requests: the place as the agent names it (`@ada`, `#design`), its conversation and
+/// thread, and what its requests took.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsagePlace {
+    pub place: String,
+    pub channel_id: Id,
+    #[serde(default)]
+    pub thread_root: Option<Id>,
+    pub requests: u64,
+    pub read: u64,
+    pub written: u64,
+    pub subagent_tokens: u64,
+}
+
 /// What one agent asked of one provider through the gateway in the last 30 days.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderUsage {
