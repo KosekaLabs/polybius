@@ -1085,10 +1085,26 @@ fn listing(reads_server: bool, offered: Offered) -> Value {
         }
         if offered == Offered::WithMemory {
             tools.extend(crate::memory::tools::listing());
+        } else if let Some(rollover) = tools.iter_mut().find(|t| t["name"] == "rollover") {
+            // Its memory is its own file: no memory tools to save with, and its handoff goes in `rollover` itself.
+            rollover["description"] = json!(ROLLOVER_OWN_FILE);
+            rollover["inputSchema"]["properties"]["handoff"]["description"] = json!(HANDOFF_OWN_FILE);
         }
     }
     listed
 }
+
+/// `rollover`, for an agent whose memory is its own file.
+const ROLLOVER_OWN_FILE: &str = "Ends this session once your turn ends, and starts a fresh one here: on the next \
+    input, or at once when work is in progress (`go_on`). The fresh session reads your memory file, gets the handoff \
+    you give here, and reads the last messages if it needs them. Polybius manages your context, not Claude Code (its \
+    compaction is off): it tells you when your context nears full, and rolls over by itself just before. Save what \
+    matters in your memory file first, and give your handoff here. Subagents of this session still running have ten \
+    minutes after the turn ends to finish, then stop.";
+
+/// `rollover`'s handoff, for an agent whose memory is its own file.
+const HANDOFF_OWN_FILE: &str = "Your handoff for the fresh session, plainly: where the work stands, what is next, \
+    what to read first (Polybius keeps it for this place). Not given: the latest one given here before, if any.";
 
 /// The workspace tools, as the MCP server lists them.
 fn workspace_listing() -> Value {
@@ -1658,6 +1674,15 @@ pub(crate) mod tests {
             listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
         };
         assert_eq!(named(listing(true, Offered::WithMemory))[28..], ["remember", "recall", "forget", "memory_core"]);
+        // `rollover` speaks of the memory tools only to an agent that has them.
+        let rollover = |listed: Value| -> String {
+            let tools = listed["tools"].as_array().unwrap().clone();
+            let found = tools.into_iter().find(|t| t["name"] == "rollover").unwrap();
+            format!("{} {}", found["description"], found["inputSchema"]["properties"]["handoff"]["description"])
+        };
+        let (theirs, own) = (rollover(listing(false, Offered::WithMemory)), rollover(listing(false, Offered::Workspace)));
+        assert!(theirs.contains("memory tools") && theirs.contains("`remember`"), "{theirs}");
+        assert!(!own.contains("memory tools") && !own.contains("`remember`") && own.contains("memory file"), "{own}");
         assert_eq!(named(listing(false, Offered::MemoryOnly)), ["remember", "recall", "forget", "memory_core"]);
         assert_eq!(
             server_with(false, Offered::WithMemory).1["args"],
