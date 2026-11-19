@@ -370,6 +370,25 @@ async fn remember(state: &AppState, caller: &Caller, importing: bool, arguments:
     let mut status =
         if importing || (reaches_everyone && !viewer.head) { MemoryStatus::Proposed } else { MemoryStatus::Active };
     let memories = super::of_agent(&state.db, agent.id).await.map_err(failed)?;
+    // A place's handoff (the only episode with a key) replaces the one kept before it for the same audience: only the
+    // latest is given to a fresh session, and the text before stays in its history.
+    if kind == MemoryKind::Episode
+        && status == MemoryStatus::Active
+        && let Some(key) = &key
+        && let Some(old) = super::same_key(&memories, agent.id, kind, audience, key)
+    {
+        let now = super::rewrite(&state.db, old, &text, None, Some(agent.id), None).await.map_err(failed)?;
+        retouch(state, now.id, pin, due, subject).await?;
+        tracing::info!("The agent replaced its handoff {} ({key}), for {}", now.id, asker.username);
+        return Ok(json!({
+            "id": now.id,
+            "kind": kind.id(),
+            "key": key,
+            "replaced": true,
+            "revision": now.revision,
+            "audience": audience_words(&now, &users, &channels),
+        }));
+    }
     let mut replaces = None;
     if let Some(key) = key.as_ref().filter(|_| kind != MemoryKind::Episode) {
         // Under a key already kept: replaced now, or once a proposal is accepted.

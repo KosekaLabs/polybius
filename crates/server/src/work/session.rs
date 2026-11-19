@@ -1911,10 +1911,20 @@ mod tests {
         crate::rollover::begin(&state, place, "s1", agent.id, None).await;
         // The agent calls `rollover` with its handoff (no session stays here: it rolls over once its work ends).
         let caller = crate::agent_tools::Caller { place: Some(place), ..crate::agent_tools::tests::caller(&users, 0) };
+        let earlier = crate::memory::tools::call(
+            &state,
+            &caller,
+            false,
+            "remember",
+            &serde_json::json!({ "kind": "episode", "key": "handoff", "text": "The logo is started." }),
+        )
+        .await
+        .unwrap();
         let handoff = "The logo is half done: the SVG is in hq/brand, the PNG export is next.";
         let answer = crate::rollover::tool(&state, &caller, &serde_json::json!({ "handoff": handoff })).await.unwrap();
         assert_eq!(answer["then"], "a fresh session starts with the next input here");
-        assert!(answer["handoff"]["id"].is_i64(), "{answer}");
+        // A second handoff in the same place replaces the first (the one kept per place and audience).
+        assert_eq!(answer["handoff"]["id"], earlier["id"], "{answer}");
         assert_eq!(crate::rollover::rolling(place), Some(crate::rollover::Rolling::Asked { go_on: false }));
         // An episode may carry only the handoff key, kept as this place's.
         let other = crate::memory::tools::call(
