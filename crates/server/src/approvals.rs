@@ -66,6 +66,7 @@ use tokio::{
 
 use crate::{
     AppState,
+    agent_tools::Following,
     auth::CurrentUser,
     db::{Db, now},
     error::{ApiError, ApiResult, to_completion},
@@ -219,13 +220,16 @@ pub struct Asking {
     state: AppState,
     place: Place,
     asked: Arc<Mutex<Vec<Id>>>,
+    /// Whom the work is for now (the place's `asker` as it is at each request).
+    asker: Following,
 }
 
 impl Asking {
     /// Asks the conversation about one action (`tool` and its `input`, in Claude Code's terms, see `describe`) and waits
     /// for the answer: allowed, or why not.
     pub async fn ask(&self, tool: &str, input: &Value) -> Result<(), String> {
-        match ask(&self.state, &self.place, &self.asked, tool, input).await {
+        let place = Place { asker: self.asker.now(), ..self.place.clone() };
+        match ask(&self.state, &place, &self.asked, tool, input).await {
             Decision::Allow => Ok(()),
             Decision::Deny(why) => Err(why),
         }
@@ -276,9 +280,10 @@ impl Desk {
         let program = own_program()?;
         let (listener, socket) = listen(state, "work")?;
         let asked = Arc::new(Mutex::new(Vec::new()));
-        let asking = Asking { state: state.clone(), place: place.clone(), asked: asked.clone() };
+        let asker = Following::new(&place.asker);
+        let asking = Asking { state: state.clone(), place: place.clone(), asked: asked.clone(), asker: asker.clone() };
         let listening = tokio::spawn({
-            let (state, asked) = (state.clone(), asked.clone());
+            let (state, asked, asker) = (state.clone(), asked.clone(), asker.clone());
             async move {
                 loop {
                     let Ok((stream, _)) = listener.accept().await else {
@@ -288,7 +293,9 @@ impl Desk {
                     if !ours(&stream) {
                         continue;
                     }
-                    let (state, place, asked) = (state.clone(), place.clone(), asked.clone());
+                    // (Each request is for whom the work is for at that moment.)
+                    let place = Place { asker: asker.now(), ..place.clone() };
+                    let (state, asked) = (state.clone(), asked.clone());
                     tokio::spawn(async move { serve(&state, &place, &asked, stream).await });
                 }
             }
@@ -299,6 +306,11 @@ impl Desk {
     /// How the piece of work asks directly, beside the socket (see `Asking`).
     pub fn asking(&self) -> Asking {
         self.asking.clone()
+    }
+
+    /// Whom its requests are for, to change it (see `Following`).
+    pub fn following(&self) -> Following {
+        self.asking.asker.clone()
     }
 
     /// This program, which the container runs as the relay.

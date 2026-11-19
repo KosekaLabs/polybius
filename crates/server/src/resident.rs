@@ -1,7 +1,7 @@
 //! Resident agent sessions: one process of the agent's harness per place (a direct conversation, a thread), kept
 //! alive between messages. Messages go in on its input, its events come out on its output, both through the harness's
-//! protocol (see `harness`), so what follows holds whatever the harness. A session works for one person (with their
-//! rights), and closes when idle, when stuck, at its limit, when retired (once idle), or when stopped.
+//! protocol (see `harness`), so what follows holds whatever the harness. A session works for whoever's message it took
+//! last (see `works_for`), and closes when idle, when stuck, at its limit, when retired (once idle), or when stopped.
 //!
 //! Its limit is the admin's setting for the agent (see `session_limit`), none at all if the admin chose so. It is never
 //! cut off abruptly: twenty minutes before its limit, a session at work is told once (`Happening::Nearing`, which the
@@ -199,7 +199,8 @@ enum Phase {
 
 struct Session {
     place: Place,
-    asker: Id,
+    /// Whom it works for now: whose message it took last (see `works_for`).
+    asker: std::sync::atomic::AtomicI64,
     /// Its limits (its `limit` changes with the admin's setting, see `set_limit`).
     limits: Mutex<Limits>,
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
@@ -328,9 +329,14 @@ pub fn life(place: Place) -> Option<(Duration, Option<Duration>, bool)> {
     Some((Instant::now().saturating_duration_since(state.spawned), session.limits().limit, state.warned))
 }
 
-/// Whom a place's live session works for.
+/// Whom a place's live session works for now.
 pub fn asker(place: Place) -> Option<Id> {
-    find(place).map(|session| session.asker)
+    find(place).map(|session| session.asker.load(Ordering::SeqCst))
+}
+
+/// A place's live session works for `asker` from now on (it took their message). Answers whether one is live there.
+pub fn works_for(place: Place, asker: Id) -> bool {
+    find(place).inspect(|session| session.asker.store(asker, Ordering::SeqCst)).is_some()
 }
 
 /// What each live session is doing, read only: its place, whether a turn runs or a message waits for one, while a tool
@@ -389,7 +395,7 @@ pub fn spawn(
     };
     let session = Arc::new(Session {
         place,
-        asker,
+        asker: std::sync::atomic::AtomicI64::new(asker),
         limits: Mutex::new(limits),
         stdin: tokio::sync::Mutex::new(Some(stdin)),
         state: Mutex::new(State::new(Instant::now())),

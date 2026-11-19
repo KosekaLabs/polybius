@@ -87,6 +87,27 @@ pub struct Caller {
     pub place: Option<Place>,
 }
 
+/// Whom a piece of work is for now, shared by what serves it (its tools, its approvals desk): a resident session's
+/// changes with each person whose message it takes (see `work::session`).
+#[derive(Clone)]
+pub struct Following(Arc<Mutex<User>>);
+
+impl Following {
+    pub fn new(asker: &User) -> Self {
+        Following(Arc::new(Mutex::new(asker.clone())))
+    }
+
+    /// Whom it is for now.
+    pub fn now(&self) -> User {
+        held(&self.0).clone()
+    }
+
+    /// It is for `asker` from now on.
+    pub fn set(&self, asker: &User) {
+        *held(&self.0) = asker.clone();
+    }
+}
+
 /// The tools of one piece of work: the socket the container calls through (the server's own, in a private folder
 /// outside the agent's), and what its calls share.
 pub struct Tools {
@@ -96,6 +117,8 @@ pub struct Tools {
     state: AppState,
     agent: Id,
     calls: Arc<Calls>,
+    /// Whom its calls are for: the caller's asker, as it is now.
+    asker: Following,
     /// Whether its tools to read the server are offered (see `server_read`).
     reads_server: bool,
     /// Which tools are offered besides those to read the server: the workspace's, with the memory tools or not, or the
@@ -212,8 +235,9 @@ impl Tools {
         let (listener, socket) = crate::approvals::listen(state, "tools")?;
         let calls = Arc::new(Calls::default());
         let agent = caller.agent.id;
+        let asker = Following::new(&caller.asker);
         let listening = tokio::spawn({
-            let (state, calls) = (state.clone(), calls.clone());
+            let (state, calls, asker) = (state.clone(), calls.clone(), asker.clone());
             async move {
                 loop {
                     let Ok((stream, _)) = listener.accept().await else {
@@ -223,7 +247,9 @@ impl Tools {
                     if !crate::approvals::ours(&stream) {
                         continue;
                     }
-                    let (state, caller, calls) = (state.clone(), caller.clone(), calls.clone());
+                    // (Each call is for whom the work is for at that moment.)
+                    let (state, calls) = (state.clone(), calls.clone());
+                    let caller = Caller { asker: asker.now(), ..caller.clone() };
                     tokio::spawn(async move { serve(&state, &caller, &calls, stream).await });
                 }
             }
@@ -235,9 +261,15 @@ impl Tools {
             state: state.clone(),
             agent,
             calls,
+            asker,
             reads_server: false,
             offered: Offered::Workspace,
         })
+    }
+
+    /// Whom its calls are for, to change it (see `Following`).
+    pub fn following(&self) -> Following {
+        self.asker.clone()
     }
 
     /// The same tools, with the memory tools offered or not (the agent's memory is Polybius's).
