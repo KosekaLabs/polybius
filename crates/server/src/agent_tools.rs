@@ -5,7 +5,8 @@
 //! (`sessions`, `tell`), updates Polybius (`update`), and
 //! asks to read one of the server's terminals (`terminal`). It looks up for itself whatever Polybius tells it on its
 //! own (see `lookups`): who read a message (`seen`), who downloaded a file it sent (`downloads`), who is here
-//! (`presence`), where its session stands (`session`), its branches not merged yet (`unmerged`), what Polybius told
+//! (`presence`), where its session stands (`session`), its branches not merged yet (`unmerged`), what its commits
+//! became in a channel (`commits`), what Polybius told
 //! it lately (`notices`), what changed in an edited message (`edits`, see `history`), and its requests and what became
 //! of them (`requests`: its cards never expire, see `approvals`). Everyone in the workspace, person or agent, is a
 //! party, and each has a role: a head, a member or an agent (and in a channel, a lead). When its memory is Polybius's,
@@ -517,6 +518,7 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "session" => lookups::session(state, caller).await,
         "rollover" => crate::rollover::tool(state, caller, arguments).await,
         "unmerged" => lookups::unmerged(state, caller).await,
+        "commits" => lookups::commits(state, arguments).await,
         "notices" => lookups::notices(state, caller, arguments).await,
         "requests" => lookups::requests(state, caller, arguments).await,
         "edits" => history::edits(state, caller, arguments).await,
@@ -1364,6 +1366,22 @@ fn workspace_listing() -> Value {
             "inputSchema": { "type": "object", "properties": {} },
         },
         {
+            "name": "commits",
+            "description": "What commits of your copy of a channel are in its repository: Polybius makes your commits \
+                again as they come in (signed, for whom they are), which changes their ids, so cite the channel's. For \
+                each id: the channel's, whether it was made again and whether it is on the main branch; or that it is \
+                not there yet (a turn's commits come in once it ends).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "channel": { "type": "string", "description": "The channel, as `#name`." },
+                    "ids": { "type": "array", "items": { "type": "string" }, "description": "Commit ids as your copy has \
+                        them (7 characters at least), 50 at most." },
+                },
+                "required": ["channel", "ids"],
+            },
+        },
+        {
             "name": "notices",
             "description": "What Polybius told you on its own lately, oldest first: the notices of people's messages, \
                 your scheduled wake-ups, what it told you for you alone (someone back online, a download), the notes of a \
@@ -1590,23 +1608,24 @@ pub(crate) mod tests {
                 "tell",
                 "rollover",
                 "unmerged",
+                "commits",
                 "notices",
                 "edits",
                 "requests"
             ]
         );
-        assert_eq!(listed["tools"][20]["inputSchema"]["required"], json!(["message"]));
+        assert_eq!(listed["tools"][21]["inputSchema"]["required"], json!(["message"]));
         assert_eq!(listed["tools"][12]["inputSchema"]["required"], json!(["party"]));
         assert_eq!(listed["tools"][13]["inputSchema"]["required"], json!(["party"]));
         // The tools that read the server, only when offered.
         let with = listing(true, Offered::Workspace);
         let names: Vec<&str> = with["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names[22..], ["server_list", "server_read", "server_run"]);
+        assert_eq!(names[23..], ["server_list", "server_read", "server_run"]);
         // The memory tools, when its memory is Polybius's; alone, in an import.
         let named = |listed: Value| -> Vec<String> {
             listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
         };
-        assert_eq!(named(listing(true, Offered::WithMemory))[25..], ["remember", "recall", "forget", "memory_core"]);
+        assert_eq!(named(listing(true, Offered::WithMemory))[26..], ["remember", "recall", "forget", "memory_core"]);
         assert_eq!(named(listing(false, Offered::MemoryOnly)), ["remember", "recall", "forget", "memory_core"]);
         assert_eq!(
             server_with(false, Offered::WithMemory).1["args"],
@@ -1616,7 +1635,7 @@ pub(crate) mod tests {
             server_with(true, Offered::MemoryOnly).1["args"],
             json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server", "--memory-only"])
         );
-        assert_eq!(with["tools"][24]["inputSchema"]["required"], json!(["command"]));
+        assert_eq!(with["tools"][25]["inputSchema"]["required"], json!(["command"]));
         assert_eq!(server_with(true, Offered::Workspace).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server"]));
         assert_eq!(server_with(false, Offered::Workspace).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER]));
         assert_eq!(listed["tools"][5]["inputSchema"]["required"], json!(["to", "path"]));

@@ -663,6 +663,63 @@ pub(super) async fn unmerged(state: &AppState, caller: &Caller) -> Result<Value,
     Ok(json!({ "branches": listed, "note": note }))
 }
 
+/// The most commits `commits` looks up at once.
+const MOST_COMMITS: usize = 50;
+
+/// `commits`: what commits of the agent's copy of a channel are in the channel's repository: each as the channel has
+/// it (Polybius makes the agent's commits again as they come in, signed, so their ids change), and whether it is on
+/// the main branch; or that it is not there (not come in yet: the commits of a turn come in once it ends).
+pub(super) async fn commits(state: &AppState, arguments: &Value) -> Result<Value, String> {
+    let name = arguments["channel"].as_str().unwrap_or_default().trim();
+    let name = name.strip_prefix('#').or_else(|| name.strip_prefix('\u{FF03}')).unwrap_or(name);
+    let channels = crate::chat::all_channels(&state.db).await.map_err(super::failed)?;
+    let channel = super::find_channel(channels, name)?;
+    let repo = state.git.path_of(channel.id);
+    if !repo.is_dir() {
+        return Err(format!("#{} has no repository.", channel.name));
+    }
+    let ids: Vec<&str> = match &arguments["ids"] {
+        Value::Array(ids) => ids.iter().filter_map(Value::as_str).collect(),
+        Value::String(id) => vec![id.as_str()],
+        _ => Vec::new(),
+    };
+    if ids.is_empty() || ids.len() > MOST_COMMITS {
+        return Err(format!("Give `ids`: the commit ids to look up, as your copy has them, {MOST_COMMITS} at most."));
+    }
+    let mut found = Vec::new();
+    for id in ids {
+        let id = id.trim();
+        if !(7..=64).contains(&id.len()) || !id.chars().all(|c| c.is_ascii_hexdigit()) {
+            found.push(json!({ "id": id, "in_channel": null, "note": "Not a commit id (7 to 64 hexadecimal characters)." }));
+            continue;
+        }
+        // What it became, made again; else itself, if the channel has it as it was.
+        let made_again = crate::work::signed::became(state, channel.id, id).await;
+        let looked = made_again.clone().unwrap_or_else(|| id.to_owned());
+        let spec = format!("{looked}^{{commit}}");
+        let resolved = state.git.run(&repo, &["rev-parse", "--verify", "--quiet", &spec], None, 1024).await;
+        let whole = resolved.ok().filter(|ran| ran.ok).map(|ran| ran.text().trim().to_owned());
+        let Some(whole) = whole.filter(|w| w.len() >= 40) else {
+            found.push(json!({
+                "id": id,
+                "in_channel": null,
+                "note": "Not in the channel: not come in yet (your commits come in once your turn ends), or not a commit \
+                         of this channel.",
+            }));
+            continue;
+        };
+        let on_main =
+            state.git.run(&repo, &["merge-base", "--is-ancestor", &whole, "HEAD"], None, 64).await.is_ok_and(|ran| ran.ok);
+        found.push(json!({
+            "id": id,
+            "in_channel": whole.chars().take(id.len().max(7)).collect::<String>(),
+            "made_again": made_again.is_some(),
+            "on_main_branch": on_main,
+        }));
+    }
+    Ok(json!({ "channel": format!("#{}", channel.name), "commits": found }))
+}
+
 /// A time a tool is given, in UTC, as the tools show them (`2026-11-16 22:51`, seconds optional): in milliseconds.
 fn parse_time(given: &str) -> Option<i64> {
     let given = given.trim().trim_end_matches("UTC").trim();

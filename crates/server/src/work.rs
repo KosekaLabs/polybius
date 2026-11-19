@@ -836,7 +836,8 @@ fn instructions(
          by a head it comes in at once, else it waits for a head's card. It only ever adds to a channel's history, never \
          rewrites it. As your commits come \
          in, Polybius signs them (committed by whom they are for), which gives each a new id with the same files, author \
-         and message: the ids in the channel are those, so cite the channel's, and your copy follows them. "
+         and message: the ids in the channel are those, so cite the channel's (`commits` gives what one became, once \
+         it came in), and your copy follows them. "
     );
     let commit = format!(
         "When you change something, commit it in its copy, on its main branch, with a clear message that follows the \
@@ -4195,6 +4196,58 @@ pub(crate) mod tests {
         for asker in [&member, &admin] {
             assert_eq!(given(data_channels(&state, &agent, asker).await.unwrap()), [(ours.id, false), (theirs.id, true)]);
         }
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn the_agent_finds_what_its_commits_became() {
+        let (state, data) = landing_workspace("commits").await;
+        let (channel, repo, tree, base) = channel_with(&state, "engine", &[("a.md", "a\n")]).await;
+        let pushed = |branch: &str| git_in(&tree, &["push", "--quiet", &repo.to_string_lossy(), branch]);
+        // A commit of the agent's made again as it came in (its copy's id, then the channel's), and one on a branch.
+        let signed = commit(&tree, &[("b.md", "b\n")], "docs: b");
+        pushed("dev");
+        let made = "1234567890abcdef1234567890abcdef12345678".to_owned();
+        signed::remember(&state, channel.id, &[(made, signed.clone())]).await;
+        git_in(&tree, &["checkout", "--quiet", "-b", "side"]);
+        let aside = commit(&tree, &[("c.md", "c\n")], "docs: c");
+        pushed("side");
+        let users = crate::auth::all_users(&state.db).await.unwrap();
+        let me = users.iter().find(|u| u.is_agent).unwrap().clone();
+        let caller = crate::agent_tools::Caller {
+            asker: users[0].clone(),
+            agent: me,
+            folders: crate::agent_tools::Folders::default(),
+            place: None,
+        };
+        let calls = crate::agent_tools::Calls::default();
+        let ask = |arguments: Value| {
+            let (state, caller, calls) = (&state, &caller, &calls);
+            async move { crate::agent_tools::call(state, caller, calls, "commits", &arguments).await }
+        };
+        let ids = ["1234567", &signed[..10], &aside[..7], &base[..7], "deadbeef00", "--all"];
+        let found = ask(serde_json::json!({ "channel": "#engine", "ids": ids })).await.unwrap();
+        let commits = found["commits"].as_array().unwrap();
+        // Made again: the channel's id, as long as the one given.
+        assert_eq!(commits[0]["in_channel"], signed[..7]);
+        assert_eq!((commits[0]["made_again"].as_bool(), commits[0]["on_main_branch"].as_bool()), (Some(true), Some(true)));
+        // Come in as it was: itself.
+        assert_eq!(commits[1]["in_channel"], signed[..10]);
+        assert_eq!(commits[1]["made_again"], false);
+        // On a branch of its own, not on the main one.
+        assert_eq!(
+            (commits[2]["in_channel"].as_str(), commits[2]["on_main_branch"].as_bool()),
+            (Some(&aside[..7]), Some(false))
+        );
+        assert_eq!(commits[3]["on_main_branch"], true);
+        // Not there (yet).
+        assert!(commits[4]["in_channel"].is_null() && commits[4]["note"].as_str().unwrap().contains("not come in yet"));
+        // Not an id: never handed to git.
+        assert!(commits[5]["note"].as_str().unwrap().starts_with("Not a commit id"));
+        // Asked wrong: said why.
+        assert!(ask(serde_json::json!({ "channel": "#engine", "ids": [] })).await.unwrap_err().contains("Give `ids`"));
+        assert!(ask(serde_json::json!({ "channel": "#nowhere", "ids": ["1234567"] })).await.is_err());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
