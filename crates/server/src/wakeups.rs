@@ -276,7 +276,8 @@ async fn after_restart(state: &AppState, agent: &User, plan: &Plan) -> bool {
         }
         let words = carry_on_words(&at, &said, &cut);
         let (state, agent) = (state.clone(), agent.clone());
-        tokio::spawn(async move { carry_on(&state, &agent, cut.asker, cut.place, &words).await });
+        let what = "to carry on after the restart";
+        tokio::spawn(async move { carry_on(&state, &agent, cut.asker, cut.place, &words, what).await });
     }
     if carried {
         return false;
@@ -306,25 +307,57 @@ fn carry_on_words(at: &str, said: &str, cut: &crate::under_way::UnderWay) -> Str
         "Polybius restarted at {at} UTC ({said}), and the restart cut short your work here, under way since {since} UTC: \
          what you had committed came in, what you left uncommitted is on a branch of its own (`unmerged`)."
     );
-    if !cut.subagents.is_empty() {
-        let listed: Vec<String> = cut
-            .subagents
-            .iter()
-            .map(|s| format!("\"{}\"{}", s.description, if s.background { " (in the background)" } else { "" }))
-            .collect();
-        words.push_str(&format!(
-            " These subagents of yours were running here and stopped with it: {}. Their transcripts are in your session; \
-             start again what is still needed.",
-            listed.join(", ")
-        ));
-    }
+    words.push_str(&stopped_subagents(&cut.subagents));
     words.push_str(" Carry on with what was under way here, where your memory and this conversation say it stood.");
     words
 }
 
-/// Carries on the agent's work in `place` (for `asker`) that a restart cut short, told `words`.
-async fn carry_on(state: &AppState, agent: &User, asker: Id, place: crate::jobs::Place, words: &str) {
-    let what = "to carry on after the restart";
+/// Carries on, in a new session, the agent's work in `place` for `asker` that its session there ended on its own (its
+/// harness stopped while it was at work, nothing asking it to): told when, whether it had sent a message there in its
+/// last turn (`answered`: it may be done), what came of what it did, and the subagents that stopped with it.
+pub(crate) fn carry_on_ended(
+    state: &AppState,
+    agent: &User,
+    asker: Id,
+    place: crate::jobs::Place,
+    answered: bool,
+    subagents: &[crate::under_way::Subagent],
+) {
+    let at = crate::db::utc(now());
+    let at = at.get(11..16).unwrap_or(&at);
+    let mut words = format!(
+        "Your session here ended on its own at {at} UTC while you were at work{}: nothing asked it to stop. What you had \
+         committed came in, and what you left uncommitted is on a branch of its own (`unmerged`).",
+        if answered { ", after you had sent a message here" } else { "" }
+    );
+    words.push_str(&stopped_subagents(subagents));
+    words.push_str(
+        " If your work here was done, answer only the word quiet; else carry on with it, where your memory and this \
+         conversation say it stood.",
+    );
+    let (state, agent) = (state.clone(), agent.clone());
+    tokio::spawn(async move { carry_on(&state, &agent, asker, place, &words, "to carry on after its session ended").await });
+}
+
+/// What the agent is told of its subagents that stopped with its session (nothing if none).
+fn stopped_subagents(subagents: &[crate::under_way::Subagent]) -> String {
+    if subagents.is_empty() {
+        return String::new();
+    }
+    let listed: Vec<String> = subagents
+        .iter()
+        .map(|s| format!("\"{}\"{}", s.description, if s.background { " (in the background)" } else { "" }))
+        .collect();
+    format!(
+        " These subagents of yours were running here and stopped with it: {}. Their transcripts are in your session; \
+         start again what is still needed.",
+        listed.join(", ")
+    )
+}
+
+/// Carries on the agent's work in `place` (for `asker`) that something cut short, told `words` (`what`: what it is
+/// told, for the log).
+async fn carry_on(state: &AppState, agent: &User, asker: Id, place: crate::jobs::Place, words: &str, what: &str) {
     let Some((own, config)) = crate::told::as_agent(state, agent, what).await else { return };
     let Ok(Some(asker)) = crate::auth::user_by_id(&own.db, asker).await else { return };
     let Ok(Some(channel)) = crate::chat::channel_by_id(&own.db, place.0).await else { return };

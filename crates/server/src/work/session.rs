@@ -681,6 +681,25 @@ pub async fn resident_told(
     }
 }
 
+/// When a session that ended on its own while at work was last carried on in each place (see `Task::closed`).
+static CARRIED_ON: LazyLock<Mutex<HashMap<Place, std::time::Instant>>> = LazyLock::new(Default::default);
+
+/// How long after a session ended on its own and was carried on in a place another that ends so is not.
+const CARRY_ON_AGAIN: Duration = Duration::from_secs(30 * 60);
+
+/// Whether the work of a session that ended on its own in `at` is carried on: not if one there was carried on so in the
+/// last half hour (its harness keeps stopping: a person is told, and decides).
+fn carry_on_once(at: Place) -> bool {
+    let now = std::time::Instant::now();
+    let mut carried = CARRIED_ON.lock().unwrap_or_else(PoisonError::into_inner);
+    carried.retain(|_, when| now.duration_since(*when) < CARRY_ON_AGAIN);
+    if carried.contains_key(&at) {
+        return false;
+    }
+    carried.insert(at, now);
+    true
+}
+
 /// The places whose session closes once a turn that took only Polybius's words ends with nothing left running (see
 /// `resident_told`).
 static QUIET_CLOSES: LazyLock<Mutex<std::collections::HashSet<Place>>> = LazyLock::new(Default::default);
@@ -1883,7 +1902,9 @@ impl Task {
     /// `ended`). Stopped for a restart, its commits come onto the main branch and what it left uncommitted onto a branch
     /// of its own, and what it was asked runs again after the restart.
     async fn closed(&mut self, why: Option<Why>, stopped: Option<(String, String)>) {
-        self.rested();
+        // (Whether it sent a message here in its last turn, and the subagents it ran, as it ended.)
+        let sent_here = self.rested();
+        let subagents = crate::under_way::running_in(self.at);
         // Rolled over (or asked to, whatever closed it): the next input here starts a fresh session, with the handoff.
         let rolled = match (crate::rollover::rolling(self.at), why) {
             (Some(_), _) | (None, Some(Why::Rolled)) => crate::rollover::rolled(&self.state, self.at, self.me.id).await,
@@ -1894,10 +1915,17 @@ impl Task {
             (!shared.idle(), shared.answer_all())
         };
         let restarting = self.restarting && stopped.is_none();
+        // Ended on its own while at work (its harness stopped, nothing asking it to): its work is carried on in a new
+        // session, as after a restart; once in a while at most, so a harness that keeps stopping is not started again
+        // and again.
+        let ended = working && stopped.is_none() && !restarting && why.is_none() && rolled.is_none();
+        let carries_on = ended && carry_on_once(self.at);
         let name = self.me.display_name.as_str();
         let answer = match (&stopped, working) {
             (Some((who, step)), _) => Some(crate::ended::stopped(who, name, step)),
             (None, true) if restarting => Some(crate::ended::cut_short(name)),
+            (None, true) if carries_on => Some(crate::ended::session_ended_carries_on(name)),
+            (None, true) if ended && sent_here => Some(crate::ended::session_ended_after_answering(name)),
             (None, true) => Some(match why {
                 Some(Why::Limit) => {
                     let limit = crate::session_limit::limit(&self.state, self.me.id).await;
@@ -1913,8 +1941,8 @@ impl Task {
         if !(restarting && working) {
             crate::under_way::end(&self.state.db, self.me.id, self.at).await;
         }
-        let changes = if restarting && answer.is_some() {
-            // What it committed in time comes onto the main branch.
+        let changes = if (restarting || carries_on) && answer.is_some() {
+            // What it committed in time comes onto the main branch (its work goes on).
             let mut changes = self.bring_in(Landing::Main, false).await;
             changes.extend(self.bring_in(Landing::Branch("stopped"), true).await);
             changes
@@ -1924,7 +1952,7 @@ impl Task {
             self.bring_in(landing, true).await
         };
         self.offer().await;
-        if answer.is_some() && stopped.is_none() && !restarting {
+        if answer.is_some() && stopped.is_none() && !restarting && !carries_on {
             crate::jobs::ended(&self.state.db, self.at, self.me.id, true).await;
         }
         match answer {
@@ -1936,6 +1964,15 @@ impl Task {
             None => {}
         }
         self.forget(&answered, restarting).await;
+        if carries_on {
+            tracing::warn!(
+                "{}'s session in channel {} ended on its own while at work: it carries on",
+                self.me.username,
+                self.at.0
+            );
+            let asker = self.handle.asker().id;
+            crate::wakeups::carry_on_ended(&self.state, &self.me, asker, self.at, sent_here, &subagents);
+        }
         // Work in progress, as the agent said: a fresh session carries it on at once (not after a stop, nor a restart).
         if rolled == Some(crate::rollover::Rolling::Asked { go_on: true }) && stopped.is_none() && !self.restarting {
             let (state, me, asker, channel) = (self.state.clone(), self.me.clone(), self.handle.asker(), self.channel.clone());
@@ -2296,6 +2333,35 @@ mod tests {
         let last = posted().await.pop().unwrap();
         assert_eq!((last.author_id, last.by_polybius, last.body.as_str()), (agent.id, false, "Here it is."));
         assert!(!crate::speaking::take(place));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_session_that_ends_on_its_own_at_work_is_carried_on_once_in_a_while() {
+        let (state, root, users) = crate::agent_tools::tests::workspace("session-ended").await;
+        let (ada, agent) = (&users[0], &users[3]);
+        let (direct, _) = crate::chat::direct_between(&state, agent.id, ada.id).await.unwrap();
+        let place = (direct.id, None);
+        let last = async || crate::chat::messages_after(&state.db, direct.id, None, 0, 50).await.unwrap().pop().unwrap();
+        // At work, it ends on its own (nothing asked it to stop): Polybius says so, and that it carries on in a new
+        // session (started from the agent's own work, which needs it able to work: not here).
+        task_for(&state, agent, ada, &direct, place, true).closed(None, None).await;
+        let said = last().await;
+        assert!(said.by_polybius, "{said:?}");
+        assert!(
+            said.body.contains("Claude's session ended on its own while at work: Claude carries on in a new session"),
+            "{said:?}"
+        );
+        // Again within the half hour: its harness keeps stopping, so it is not carried on again, only said.
+        task_for(&state, agent, ada, &direct, place, true).closed(None, None).await;
+        assert!(last().await.body.contains("Claude's session ended before it could answer"));
+        // Closed for a reason of Polybius's (stuck, here): never carried on.
+        CARRIED_ON.lock().unwrap().clear();
+        task_for(&state, agent, ada, &direct, place, true).closed(Some(Why::Silent), None).await;
+        assert!(last().await.body.contains("taken as stuck"));
+        assert!(carry_on_once(place), "nothing was carried on there meanwhile");
+        CARRIED_ON.lock().unwrap().clear();
         drop(state);
         let _ = std::fs::remove_dir_all(&root);
     }

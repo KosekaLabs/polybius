@@ -160,6 +160,16 @@ pub fn session_ended(agent: &str) -> Words {
     words("{agent}'s session ended before it could answer.").with("agent", agent)
 }
 
+/// `agent`'s session ended on its own while it was at work, after it had answered in the place.
+pub fn session_ended_after_answering(agent: &str) -> Words {
+    words("{agent}'s session ended on its own before its turn was over.").with("agent", agent)
+}
+
+/// `agent`'s session ended on its own while it was at work, and `agent` carries on in a new one.
+pub fn session_ended_carries_on(agent: &str) -> Words {
+    words("{agent}'s session ended on its own while at work: {agent} carries on in a new session.").with("agent", agent)
+}
+
 /// `agent`'s session closed, with nothing under way.
 pub fn session_closed(agent: &str) -> Words {
     words("{agent}'s session closed.").with("agent", agent)
