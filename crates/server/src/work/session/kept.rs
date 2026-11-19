@@ -77,6 +77,10 @@ pub(in crate::work) struct Record {
     pub under_way: bool,
     /// Its subagents, as the ledger had them (see `subagents::snapshot`).
     pub subagents: Value,
+    /// It was to roll over (see `rollover`), and whether a fresh session then carries the work on at once: the server
+    /// back from the restart rolls it over all the same. (None for a record kept before.)
+    #[serde(default)]
+    pub rolling: Option<bool>,
 }
 
 /// What a session's workspace tools were made with.
@@ -185,6 +189,7 @@ mod tests {
             desk: false,
             under_way: true,
             subagents: Value::Array(Vec::new()),
+            rolling: None,
         };
         keep(&state.db, agent, (5, Some(6)), &record).await;
         keep(&state.db, agent, (7, None), &record).await;

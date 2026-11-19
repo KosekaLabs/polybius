@@ -290,7 +290,12 @@ pub(super) async fn tell_all(text: &str) -> usize {
 async fn tell_among(among: impl Fn(Place) -> bool, text: &str) -> usize {
     let mut reached = 0;
     for at in resident::live_seats().into_iter().filter(|at| among(at.place)) {
-        if tell(at, text, Ask::Note).await {
+        // (Only into a turn under way: a session waiting only on its background tasks begins none for it, which would
+        // read its whole context again for a note that needs no answer.)
+        if resident::at_work(at) && slip(at, text).await {
+            if let (Some(handle), Some(asker)) = (handle(at), resident::asker(at)) {
+                crate::told::log(&handle.state, handle.agent, asker, at.place, "note", text).await;
+            }
             reached += 1;
             continue;
         }
@@ -1425,6 +1430,12 @@ async fn adopt(state: &AppState, me: &User, at: Seat, record: kept::Record, said
     if let Some(session) = crate::jobs::session(&state.db, at.place, me.id).await {
         crate::rollover::begin(state, at, &session.id, agent.backend.chosen().0).await;
     }
+    // It was to roll over: it still does, once its turn ends (what the agent asked of `rollover` survives the restart).
+    if let Some(go_on) = record.rolling {
+        crate::rollover::ask(at, go_on);
+        resident::roll(at);
+        tracing::info!("{}'s session in channel {} still rolls over after the restart", me.username, at.place.0);
+    }
     handles().insert(at, handle.clone());
     let task = Task {
         state: state.clone(),
@@ -1809,6 +1820,10 @@ impl Task {
             desk: self.desk.is_some(),
             under_way: self.subagents.is_some(),
             subagents: crate::subagents::snapshot(self.at),
+            rolling: crate::rollover::rolling(self.at).map(|rolling| match rolling {
+                crate::rollover::Rolling::Asked { go_on } => go_on,
+                crate::rollover::Rolling::Forced => false,
+            }),
         })
     }
 
@@ -2293,14 +2308,29 @@ mod tests {
         send_noted(place, "Bo wrote to you.", true).await.unwrap();
         while !matches!(next(&mut events).await, Happening::Result { .. }) {}
         assert_eq!(said()[2], "Bo wrote to you.");
-        // A session at work takes it into its turn under way, at once.
-        send_noted(place, "slow", true).await.unwrap();
-        while !resident::at_work(place) {
+        // Only its background task running, no turn: no turn begins for it either, and its next input carries it.
+        send_noted(place, "hold", true).await.unwrap();
+        while !matches!(next(&mut events).await, Happening::Result { .. }) {}
+        while !resident::in_background(place) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        assert_eq!(tell_among(ours, &changed).await, 1);
+        let quiet_for = tokio::time::Instant::now() + Duration::from_millis(300);
+        while let Ok(Some((_, happening))) = tokio::time::timeout_at(quiet_for, events.recv()).await {
+            assert!(!matches!(happening, Happening::Turn | Happening::Taken), "{happening:?}");
+        }
+        assert_eq!(said().len(), 4);
+        send_noted(place, "Cy wrote to you.", true).await.unwrap();
+        while !matches!(next(&mut events).await, Happening::Result { .. }) {}
+        assert_eq!(said()[4], format!("A note from Polybius: {changed}\n\nCy wrote to you."));
+        // (That message ended the held task, whose news begins a turn by itself.)
+        while !matches!(next(&mut events).await, Happening::Result { text, .. } if text == "It finished.") {}
+        // A session at work takes it into its turn under way, at once.
+        send_noted(place, "slow", true).await.unwrap();
+        while !matches!(next(&mut events).await, Happening::Turn) {}
         assert_eq!(tell_among(ours, crate::conduct::CHANGED).await, 1);
         while !matches!(next(&mut events).await, Happening::Result { .. }) {}
-        assert_eq!(said()[3..], ["slow".to_owned(), crate::conduct::CHANGED.to_owned()]);
+        assert_eq!(said()[5..], ["slow".to_owned(), crate::conduct::CHANGED.to_owned()]);
         assert!(take_waiting(place).is_empty());
         // A session that closed hears nothing, and a new one begins with nothing waiting.
         resident::close(place).await;
