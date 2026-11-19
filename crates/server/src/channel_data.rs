@@ -4,9 +4,9 @@
 //! binaries, logs, datasets), never committed.
 //!
 //! It is made when first used. The agent's container has it beside the channel's copy, as `/workspace/<copy>.data` (see
-//! `work::view`), written to when the person asking may change the channel (they are in it, or the admin), read only
-//! when they are in it all the same, and not at all for anyone else (see `access`); the server's own programs read and
-//! write it where it is. The channel's people see
+//! `work::view`), written to when the agent may change the channel (it is in it), read only otherwise (see `mounts`):
+//! its session is everyone's who writes to it, so the agent writes there only for someone who may change the channel,
+//! as it is told; the server's own programs read and write it where it is. The channel's people see
 //! it in its Files, read only (its folders and files, with their sizes and dates, a file downloaded), and its size in
 //! its settings, where the admin also sees where it is. It is in Polybius's backups. Archiving the channel keeps it;
 //! deleting the channel removes it.
@@ -86,26 +86,13 @@ fn there(folder: &FsPath) -> bool {
     std::fs::symlink_metadata(folder).is_ok_and(|m| m.is_dir())
 }
 
-/// How the agent's container has a channel's data folder for a request by `asker`: written to (`Some(true)`) when they
-/// may change the channel (`may_change`: they are in it, or the admin), read only when they are in it all the same,
-/// and not at all when they are not in it.
-pub fn access(channel: &Channel, asker: &User, may_change: bool) -> Option<bool> {
-    if may_change {
-        Some(true)
-    } else if channel.members.contains(&asker.id) {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-/// The data folders bound into the agent's container for a request by `asker`, among the channels it is given
-/// (`given`, each with whether it may change it), each with its channel (see `access`): made first when written to,
-/// and left out when read only and not there yet, or when it cannot be made.
-pub fn mounts(layout: &Layout, asker: &User, given: &[(Channel, bool)]) -> Vec<(Channel, Mount)> {
+/// The data folders bound into the agent's container, among the channels it is given (`given`, each with whether it is
+/// written to: see `work::data_channels`), each with its channel: made first when written to, and left out when read
+/// only and not there yet, or when it cannot be made.
+pub fn mounts(layout: &Layout, given: &[(Channel, bool)]) -> Vec<(Channel, Mount)> {
     let mut found = Vec::new();
-    for (channel, may_change) in given {
-        let Some(writable) = access(channel, asker, *may_change) else { continue };
+    for (channel, writable) in given {
+        let writable = *writable;
         let path = match writable {
             true => match ready(layout, channel) {
                 Ok(path) => path,
@@ -119,7 +106,7 @@ pub fn mounts(layout: &Layout, asker: &User, given: &[(Channel, bool)]) -> Vec<(
                 None => continue,
             },
         };
-        found.push((channel.clone(), Mount { path, writable }));
+        found.push((channel.clone(), Mount { path, writable, only_for: None }));
     }
     found
 }
@@ -141,7 +128,8 @@ pub fn told(mounts: &[(Channel, Mount)], shown: impl Fn(&Channel) -> PathBuf) ->
         "\n\nEach channel's data folder is the place for its large, changing files that do not belong in git (training \
          runs, model binaries, logs, datasets): outside its repository, never committed, kept in Polybius's backups, and \
          shown to the channel's people, read only, in its Files. What you change there is not undone, and other programs \
-         on the server may read it. Yours for this request:\n{}",
+         on the server may read it, so write in one only for someone who may change its channel (check with `may`). \
+         Yours (written to for the channels you are in, read only for the others):\n{}",
         listed.join("\n")
     )
 }
@@ -447,7 +435,7 @@ mod tests {
 
     #[tokio::test]
     async fn each_channel_has_its_own_folder_and_its_data_in_it() {
-        let (state, data, users) = crate::agent_tools::tests::workspace("channel-data").await;
+        let (state, data, _) = crate::agent_tools::tests::workspace("channel-data").await;
         let channels = crate::chat::all_channels(&state.db).await.unwrap();
         let general = channels.iter().find(|c| c.name == "general").unwrap().clone();
         assert_eq!(channel_folder(&data, &general), Some(data.join("channels/general")));
@@ -461,46 +449,41 @@ mod tests {
         std::os::unix::fs::symlink(std::env::temp_dir(), data.join("channels/general")).unwrap();
         assert_eq!(ready(&state.layout, &general), Ok(data.join("channels/general/data")));
         assert!(std::fs::symlink_metadata(data.join("channels/general")).unwrap().is_dir());
-        // Who gets it: written to for those who may change it, read only for its other people, nothing for the rest.
-        let (ada, bo, cy) = (&users[0], &users[1], &users[2]);
-        assert_eq!(access(&general, ada, true), Some(true));
-        assert_eq!(access(&general, bo, true), Some(true));
-        assert_eq!(access(&general, bo, false), Some(false));
-        assert_eq!(access(&general, cy, false), None);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
 
     #[tokio::test]
-    async fn the_container_gets_the_data_of_the_askers_channels() {
+    async fn the_container_gets_the_data_of_the_agents_channels() {
         let (state, data, users) = crate::agent_tools::tests::workspace("data-mounts").await;
-        let (ada, bo, cy) = (&users[0], &users[1], &users[2]);
+        let (ada, bo, agent) = (&users[0], &users[1], &users[3]);
         let given = |asker: &User| {
-            let (state, asker) = (state.clone(), asker.clone());
-            async move { crate::work::data_channels(&state, &asker).await.unwrap() }
+            let (state, agent, asker) = (state.clone(), agent.clone(), asker.clone());
+            async move { crate::work::data_channels(&state, &agent, &asker).await.unwrap() }
         };
         let shown = |mounts: Vec<(Channel, Mount)>| -> Vec<(String, bool)> {
             let mut shown: Vec<(String, bool)> = mounts.into_iter().map(|(c, m)| (c.name, m.writable)).collect();
             shown.sort();
             shown
         };
-        // The admin's request: every channel's, written to, made as needed.
-        let all = mounts(&state.layout, ada, &given(ada).await);
-        for (channel, mount) in &all {
+        // With every channel open to the agent, whoever asks (a head, a member), the same: written to for the channels
+        // the agent is in (#general, #team), made as needed; read only for the others (#design), once made.
+        crate::db::set_setting(&state.db, crate::space::AGENT_READS_OWN, Some("0")).await.unwrap();
+        assert_eq!(given(ada).await, given(bo).await);
+        let mounted = mounts(&state.layout, &given(ada).await);
+        for (channel, mount) in &mounted {
             assert_eq!(mount.path, data.join("channels").join(&channel.name).join("data"));
             assert!(mount.path.is_dir());
         }
-        assert_eq!(shown(all), [("design".into(), true), ("general".into(), true), ("team".into(), true)]);
-        // A member's: only the channels they are in (the agent may read the others, never their data).
-        crate::db::set_setting(&state.db, crate::space::AGENT_READS_OWN, Some("0")).await.unwrap();
-        assert_eq!(given(bo).await.len(), 3, "it reads every channel");
-        assert_eq!(shown(mounts(&state.layout, bo, &given(bo).await)), [("general".into(), true), ("team".into(), true)]);
-        assert_eq!(shown(mounts(&state.layout, cy, &given(cy).await)), [("design".into(), true), ("team".into(), true)]);
-        // In a channel without the right to change it (not a rule Polybius has yet), read only, and only once made.
-        let team: Vec<(Channel, bool)> = given(cy).await.into_iter().map(|(c, _)| (c, false)).collect();
-        assert_eq!(shown(mounts(&state.layout, cy, &team)), [("design".into(), false), ("team".into(), false)]);
-        let told = told(&mounts(&state.layout, bo, &given(bo).await), |c| PathBuf::from(format!("/workspace/{}.data", c.name)));
-        assert!(told.contains("#general: /workspace/general.data (read and write)") && !told.contains("#design"), "{told}");
+        assert_eq!(shown(mounted), [("general".into(), true), ("team".into(), true)]);
+        std::fs::create_dir_all(data.join("channels/design/data")).unwrap();
+        let mounted = mounts(&state.layout, &given(bo).await);
+        assert_eq!(shown(mounted), [("design".into(), false), ("general".into(), true), ("team".into(), true)]);
+        // It is told which it writes to, and for whom.
+        let told = told(&mounts(&state.layout, &given(bo).await), |c| PathBuf::from(format!("/workspace/{}.data", c.name)));
+        assert!(told.contains("#general: /workspace/general.data (read and write)"), "{told}");
+        assert!(told.contains("#design: /workspace/design.data (read only)"), "{told}");
+        assert!(told.contains("only for someone who may change its channel (check with `may`)"), "{told}");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
