@@ -19,6 +19,11 @@
 //!   progress (`go_on`), as a piece of work of its own that carries it on.
 //! - **The safety net.** At `safety_at` (the window less 16,000 tokens) Polybius rolls the session over by itself, once
 //!   the turn ends, with whatever handoff there is: the turn under way is told so at once.
+//! - **A turn that failed for want of room** (its harness said the prompt is too long, `overflowed`; or it failed with
+//!   its context measured near full) would fail again in that session, every time: the session rolls over (`force`).
+//!   One whose harness said so is run again at once in the fresh session, given the handoff (`retry`: once for each
+//!   request), so whoever asked sees an answer rather than an error. This holds without a measure too: a session
+//!   resumed after a restart of Polybius is measured only from its first request that succeeds.
 //!
 //! What a session was told, and its state, are kept in memory: after a restart of Polybius, a session resumed past its
 //! notice is told again once.
@@ -283,6 +288,8 @@ impl Tracker {
 static TRACKERS: LazyLock<Mutex<HashMap<Place, Tracker>>> = LazyLock::new(Default::default);
 /// The places whose session rolled over: the next fresh session there gets the handoff.
 static SEEDS: LazyLock<Mutex<HashSet<Place>>> = LazyLock::new(Default::default);
+/// The requests run again in a fresh session after their turn failed for want of room (see `retry`).
+static RETRIED: LazyLock<Mutex<HashSet<Id>>> = LazyLock::new(Default::default);
 /// What a place's piece of work run once is to be told before its next input (a notice that came during its run; a
 /// resident session keeps its own with its other waiting notes).
 static NOTES: LazyLock<Mutex<HashMap<Place, String>>> = LazyLock::new(Default::default);
@@ -371,6 +378,44 @@ pub fn measured(place: Place, tokens: u64) -> Due {
 /// session rolls over (see `work::session`).
 pub fn near_full(place: Place) -> bool {
     trackers().get(&place).is_some_and(|tracker| tracker.tokens.is_some_and(|tokens| tokens >= notice_at(tracker.window().0)))
+}
+
+/// Whether a failed turn's words (`said`) say its prompt did not fit the model's window: Claude Code's "Prompt is too
+/// long", or the models' own words for it. Claude Code's compaction is off, so every next turn of that session would
+/// fail the same way.
+pub fn overflowed(said: &str) -> bool {
+    const FULL: [&str; 5] = [
+        "prompt is too long",
+        "exceed context limit",
+        "exceeds the context window",
+        "maximum context length",
+        "context_length_exceeded",
+    ];
+    let said = said.to_lowercase();
+    FULL.iter().any(|full| said.contains(full))
+}
+
+/// A turn of `place`'s session failed for want of room: the session rolls over once its turn ends, as by the safety net
+/// (see `rolled`). False if no session is measured there.
+pub fn force(place: Place) -> bool {
+    match trackers().get_mut(&place) {
+        Some(tracker) => {
+            tracker.rolling.get_or_insert(Rolling::Forced);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Whether the requests `messages`, whose turn failed for want of room, run again in a fresh session: once each (one
+/// that fails so again there is said, as any failure, rather than run again and again). Marks them, if so.
+pub fn retry(messages: &[Id]) -> bool {
+    let mut retried = RETRIED.lock().unwrap_or_else(PoisonError::into_inner);
+    if messages.is_empty() || messages.iter().any(|m| retried.contains(m)) {
+        return false;
+    }
+    retried.extend(messages.iter().copied());
+    true
 }
 
 /// The harness said `place`'s session works in a window of `window` tokens.
@@ -641,6 +686,7 @@ mod tests {
         let Due::Urgent(words) = measured(place, 990_000) else { panic!("the safety net") };
         assert!(words.contains("rolls this session over as soon as this turn ends"), "{words}");
         assert_eq!(rolling(place), Some(Rolling::Forced));
+        assert!(force(place), "a turn failing for want of room forces it too");
         assert_eq!(measured(place, 995_000), Due::Nothing, "told once too");
         // The agent may still say there is work to carry on.
         assert!(ask(place, true));
@@ -660,6 +706,32 @@ mod tests {
         assert_eq!(status(place).unwrap()["notice"], "given");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_turn_that_found_no_room_is_told_from_others_and_runs_again_once() {
+        for full in [
+            "Prompt is too long",
+            "prompt is too long: 1012345 tokens > 1000000 maximum",
+            "API Error: input length and `max_tokens` exceed context limit: 990000 + 32000 > 1000000",
+            "This model's maximum context length is 128000 tokens.",
+            "context_length_exceeded",
+        ] {
+            assert!(overflowed(full), "{full}");
+        }
+        for other in ["it broke", "API Error: 529 Overloaded", "Claude Code took too long", ""] {
+            assert!(!overflowed(other), "{other}");
+        }
+        // Forced only where a session is measured.
+        let place = (77_003, None);
+        assert!(!force(place));
+        assert_eq!(rolling(place), None);
+        // Each request runs again once; one among them run again already makes the whole turn's a failure.
+        assert!(retry(&[77_101, 77_102]));
+        assert!(!retry(&[77_102]));
+        assert!(!retry(&[77_103, 77_101]));
+        assert!(retry(&[77_103]));
+        assert!(!retry(&[]), "nothing to run again");
     }
 
     #[test]

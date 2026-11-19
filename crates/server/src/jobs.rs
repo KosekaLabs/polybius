@@ -493,6 +493,11 @@ impl Run {
         }
     }
 
+    /// Whether it failed for want of room, as its harness said (see `rollover::overflowed`).
+    pub fn overflowed(&self) -> bool {
+        matches!((&self.ended, &self.result), (Ended::Exited, Some((said, true))) if crate::rollover::overflowed(said))
+    }
+
     /// Who stopped it, if someone did.
     pub fn stopped_by(&self) -> Option<&str> {
         match &self.ended {

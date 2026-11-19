@@ -324,8 +324,7 @@ async fn send_in(
     job: &Job,
     again: bool,
 ) -> Result<Option<Done>, String> {
-    let asker =
-        crate::agents::asker_of(state, message).await?;
+    let asker = crate::agents::asker_of(state, message).await?;
     let stopped =
         |who: String| Ok(Some(Done::ended(crate::ended::stopped_before_it_began(&who, &me.display_name), Vec::new())));
     loop {
@@ -1153,16 +1152,30 @@ impl Task {
         let changes = self.bring_in(landing, leftovers).await;
         drop(held);
         self.offer().await;
-        crate::jobs::ended(&self.state.db, self.at, self.me.id, is_error && !stopped).await;
-        // (A turn that failed with its context near full may have failed for want of room, Claude Code's compaction
-        // being off: every next one would too, in this session. It rolls over: the next input starts a fresh one.)
-        if is_error && !stopped && crate::rollover::near_full(self.at) {
-            tracing::warn!("The agent's session in channel {} failed with its context near full: it rolls over", self.at.0);
+        // A turn that failed for want of room (its harness said so, or it failed with its context near full) would fail
+        // again in this session, Claude Code's compaction being off: it rolls over, and the next input starts a fresh
+        // one. When its harness said so, what the turn was asked runs again there at once, given the handoff (once for
+        // each request; not when a restart comes, after which it runs again anyway): no failure is said for it.
+        let overflowed = is_error && !stopped && crate::rollover::overflowed(&text);
+        let full = overflowed || (is_error && !stopped && crate::rollover::near_full(self.at));
+        let again = overflowed && !self.restarting && crate::rollover::retry(&answered.requests);
+        crate::jobs::ended(&self.state.db, self.at, self.me.id, is_error && !stopped && !again).await;
+        if full {
+            tracing::warn!("The agent's session in channel {} failed for want of room: it rolls over", self.at.0);
+            if !crate::rollover::force(self.at) {
+                // (Not measured: what is kept of it goes here, so the next input starts a fresh one all the same.)
+                crate::jobs::forget(&self.state.db, self.at, self.me.id).await;
+            }
             roll(self.at);
+        }
+        if again {
+            self.run_again(&answered.requests);
         }
         // (Its own answer, sent through its draft, is not posted again; a failure is said, by Polybius.)
         let sent_here = self.rested() && !is_error;
-        let (answer, notice) = if is_error {
+        let (answer, notice) = if again {
+            (String::new(), None)
+        } else if is_error {
             let said = if text.is_empty() { "unknown".to_owned() } else { text };
             let problem = words("Claude Code answered with an error: {said}").with("said", said);
             (String::new(), Some(crate::ended::failed_for(&self.me.display_name, problem, !changes.is_empty())))
@@ -1179,7 +1192,10 @@ impl Task {
         let quiet = answered.requests.is_empty() && !answered.last_call && crate::agents::quiet(&answer);
         let answer = if quiet { String::new() } else { answer };
         self.post(answered.anchor.clone(), Ending::of(answer, sent_here, notice, &changes)).await;
-        self.forget(&answered, answered.last_call).await;
+        // (What runs again stays kept until it is answered.)
+        if !again {
+            self.forget(&answered, answered.last_call).await;
+        }
         if (pending > 0 || background)
             && let Some(job) = job
         {
@@ -1193,9 +1209,9 @@ impl Task {
     async fn closed(&mut self, why: Option<Why>, stopped: Option<(String, String)>) {
         self.rested();
         // Rolled over (or asked to, whatever closed it): the next input here starts a fresh session, with the handoff.
-        let rolled = match crate::rollover::rolling(self.at) {
-            Some(_) => crate::rollover::rolled(&self.state, self.at, self.me.id).await,
-            None => None,
+        let rolled = match (crate::rollover::rolling(self.at), why) {
+            (Some(_), _) | (None, Some(Why::Rolled)) => crate::rollover::rolled(&self.state, self.at, self.me.id).await,
+            (None, _) => None,
         };
         let (working, answered) = {
             let mut shared = self.handle.shared();
@@ -1245,6 +1261,28 @@ impl Task {
             let (state, me, asker, channel) = (self.state.clone(), self.me.clone(), self.asker.clone(), self.channel.clone());
             tokio::spawn(crate::rollover::carry_on(state, me, asker, channel, self.at));
         }
+    }
+
+    /// Runs again the requests `messages` (kept still), in order, once the session has rolled over: each goes into the
+    /// place's next session, a fresh one, as a person's message does (see `crate::agents::carry_anew`).
+    fn run_again(&self, messages: &[Id]) {
+        let pending: Vec<crate::pending::Pending> = messages
+            .iter()
+            .map(|&message| crate::pending::Pending {
+                message,
+                place: self.at,
+                asker: self.asker.id,
+                agent: self.me.id,
+                at: crate::db::now(),
+            })
+            .collect();
+        tracing::info!("{} request(s) to the agent in channel {} run again in a fresh session", pending.len(), self.at.0);
+        let state = self.state.clone();
+        tokio::spawn(async move {
+            for pending in pending {
+                crate::agents::carry_anew(state.clone(), pending).await;
+            }
+        });
     }
 
     /// Forgets the requests an answer posted answers; or, when the server restarts (`again`), keeps them to run again
@@ -1595,6 +1633,71 @@ mod tests {
         };
         assert_eq!(closed, Some(Why::Rolled));
         let _ = std::fs::remove_dir_all(folder("context"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_found_no_room_rolls_over_and_its_request_runs_again_once() {
+        use crate::resident::tests::{QUICK, data, fake_claude, folder, next};
+        let (state, root, users) = crate::agent_tools::tests::workspace("session-overflow").await;
+        let (ada, agent) = (&users[0], &users[3]);
+        let (direct, _) = crate::chat::direct_between(&state, agent.id, ada.id).await.unwrap();
+        let posted = async || crate::chat::messages_after(&state.db, direct.id, None, 0, 50).await.unwrap();
+        // (A place of its own: the sessions of the tests running beside it are in the same process.)
+        let place = (9431, None);
+        // A session resumed after a restart: kept, but not measured yet (none of its requests has succeeded).
+        crate::jobs::keep(&state.db, place, agent.id, "s1", 0, 0).await;
+        crate::rollover::begin(&state, place, "s1", agent.id, Some("claude-opus-5-5")).await;
+        let (sender, mut events) = mpsc::unbounded_channel();
+        resident::spawn_with(place, ada.id, fake_claude("overflow"), data(), sender, QUICK).unwrap();
+        resident::send(place, "hello").await.unwrap();
+        while !matches!(next(&mut events).await, Happening::Result { .. }) {}
+        let task = task_for(&state, agent, ada, &direct, place, true);
+        let asked = |task: &Task, message: Id| {
+            let mut shared = task.handle.shared();
+            shared.asks.push_back(Ask::Request { message, anchor: None });
+            shared.taken = 1;
+        };
+        crate::pending::accept(&state.db, 4001, place, ada.id, agent.id).await;
+        asked(&task, 4001);
+        // Its first turn finds no room: no failure is said, the request stays kept (it runs again in a fresh
+        // session), and the session rolls over.
+        let mut task = task;
+        task.answered(None, "Prompt is too long".into(), true, false).await;
+        assert!(posted().await.is_empty(), "{:?}", posted().await);
+        assert!(crate::pending::all(&state.db).await.iter().any(|p| p.message == 4001));
+        assert_eq!(crate::rollover::rolling(place), Some(crate::rollover::Rolling::Forced));
+        let closed = loop {
+            if let Happening::Closed { why } = next(&mut events).await {
+                break why;
+            }
+        };
+        assert_eq!(closed, Some(Why::Rolled));
+        // Once closed, what was kept of it goes: the next input there starts a fresh session.
+        task.handle.shared().running = false;
+        task.closed(closed, None).await;
+        assert!(crate::jobs::session(&state.db, place, agent.id).await.is_none());
+        assert!(crate::rollover::take_seed(place));
+        // The same request finding no room again, in the fresh session, is said: it does not run again and again.
+        crate::rollover::begin(&state, place, "s2", agent.id, Some("claude-opus-5-5")).await;
+        asked(&task, 4001);
+        task.answered(None, "Prompt is too long".into(), true, false).await;
+        let said = posted().await;
+        assert!(said.len() == 1 && said[0].by_polybius && said[0].body.contains("could not do it just now"), "{said:?}");
+        assert_eq!(crate::rollover::rolling(place), Some(crate::rollover::Rolling::Forced), "it rolls over all the same");
+        // A turn that failed otherwise with its context near full rolls over too (and is said, as any failure).
+        crate::rollover::begin(&state, place, "s3", agent.id, Some("claude-opus-5-5")).await;
+        let _ = crate::rollover::measured(place, 900_000);
+        task.answered(None, "it broke".into(), true, false).await;
+        assert_eq!(crate::rollover::rolling(place), Some(crate::rollover::Rolling::Forced));
+        // One that failed otherwise, with room left, does not.
+        crate::rollover::begin(&state, place, "s4", agent.id, Some("claude-opus-5-5")).await;
+        let _ = crate::rollover::measured(place, 100_000);
+        task.answered(None, "it broke".into(), true, false).await;
+        assert_eq!(crate::rollover::rolling(place), None);
+        resident::close(place).await;
+        let _ = std::fs::remove_dir_all(folder("overflow"));
         drop(state);
         let _ = std::fs::remove_dir_all(&root);
     }
