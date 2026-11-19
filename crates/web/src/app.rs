@@ -135,7 +135,7 @@ fn swipe_for_sidebar(store: Store) {
     fn pane() -> Option<web_sys::HtmlElement> {
         web_sys::window()?.document()?.query_selector(".sidebar-pane").ok()??.dyn_into().ok()
     }
-    /// The veil behind the sidebar, whose blur and tint follow how far it is in (`--drawer`, 0 to 1: styles.css).
+    /// The veil behind the sidebar, which fades in with how far the sidebar is in (its opacity, 0 to 1: styles.css).
     fn veil() -> Option<web_sys::HtmlElement> {
         web_sys::window()?.document()?.query_selector(".sidebar-veil").ok()??.dyn_into().ok()
     }
@@ -146,22 +146,26 @@ fn swipe_for_sidebar(store: Store) {
             let _ = pane.remove_attribute("data-dragging");
         }
         if let Some(veil) = veil() {
-            let _ = veil.style().remove_property("--drawer");
+            let _ = veil.style().remove_property("opacity");
             let _ = veil.remove_attribute("data-dragging");
         }
     }
-    /// How the sidebar and its veil settle once the finger lifts (`--settle-time`, `--settle-curve` on the root, read
-    /// by both transitions), then forgets it, so a tap on the menu button glides as usual.
+    /// How the sidebar and its veil settle once the finger lifts (`--settle-time`, `--settle-curve` on each of them,
+    /// read by their transitions), then forgets it, so a tap on the menu button glides as usual. (On them alone: set
+    /// on the page's root, they made the whole page style itself anew as the finger lifted, and the sidebar stalled.)
     fn settle_with(motion: Settle) {
-        let Some(root) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.document_element()) else { return };
-        let Ok(root) = root.dyn_into::<web_sys::HtmlElement>() else { return };
-        let style = root.style();
-        let _ = style.set_property("--settle-time", &format!("{:.0}ms", motion.ms));
-        let _ = style.set_property("--settle-curve", &format!("cubic-bezier(0.22, {:.3}, 0.36, 1)", motion.lift));
+        let (time, curve) = (format!("{:.0}ms", motion.ms), format!("cubic-bezier(0.22, {:.3}, 0.36, 1)", motion.lift));
+        let both: Vec<web_sys::HtmlElement> = [pane(), veil()].into_iter().flatten().collect();
+        for element in &both {
+            let _ = element.style().set_property("--settle-time", &time);
+            let _ = element.style().set_property("--settle-curve", &curve);
+        }
         let ms = motion.ms.ceil() as u32 + 50;
         gloo_timers::callback::Timeout::new(ms, move || {
-            let _ = root.style().remove_property("--settle-time");
-            let _ = root.style().remove_property("--settle-curve");
+            for element in &both {
+                let _ = element.style().remove_property("--settle-time");
+                let _ = element.style().remove_property("--settle-curve");
+            }
         })
         .forget();
     }
@@ -244,9 +248,9 @@ fn swipe_for_sidebar(store: Store) {
             if let Some(pane) = pane() {
                 let _ = pane.style().set_property("transform", &format!("translateX({shift:.1}px)"));
             }
-            // (How far in it is: the veil's blur and tint follow its edge.)
+            // (How far in it is: the veil fades in with it.)
             if let Some(veil) = veil() {
-                let _ = veil.style().set_property("--drawer", &format!("{:.3}", 1.0 + shift / s.travel));
+                let _ = veil.style().set_property("opacity", &format!("{:.3}", 1.0 + shift / s.travel));
             }
         })
     };
