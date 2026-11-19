@@ -496,26 +496,11 @@ pub fn App() -> View {
                         on:mousedown=|e: web_sys::MouseEvent| e.prevent_default(),
                         on:click=move |_| store.sidebar_open.set(false),
                     )
-                    aside(
-                        class=move || {
-                            let open = if sidebar_open.get() { "" } else { " closed" };
-                            let retracted = if retracted.get() { " retracted" } else { "" };
-                            format!("sidebar-pane glass pane layered{open}{retracted}")
-                        },
-                        // On a phone the sidebar is naked, across the whole screen (styles.css): a tap on its empty
-                        // space, between its entries, puts it away, as a tap on its veil did.
-                        on:click=move |e: web_sys::MouseEvent| {
-                            let empty = e.target().and_then(|t| wasm_bindgen::JsCast::dyn_into::<web_sys::Element>(t).ok()).is_some_and(|el| {
-                                el.closest("a, button, input, select, textarea, [role], [contenteditable], .side-row, .side-entry, .side-heading, .pane-bar")
-                                    .ok()
-                                    .flatten()
-                                    .is_none()
-                            });
-                            if empty && crate::store::narrow() && store.sidebar_open.get_untracked() {
-                                store.sidebar_open.set(false);
-                            }
-                        },
-                    ) {
+                    aside(class=move || {
+                        let open = if sidebar_open.get() { "" } else { " closed" };
+                        let retracted = if retracted.get() { " retracted" } else { "" };
+                        format!("sidebar-pane glass pane layered{open}{retracted}")
+                    }) {
                         Sidebar()
                     }
                     // On a computer, the gap beside the sidebar: dragged, it widens or narrows it.
