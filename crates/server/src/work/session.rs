@@ -43,6 +43,8 @@ use crate::{
     resident::{self, Happening, Refused, Why},
 };
 
+mod kept;
+
 /// How long a new session may take to begin.
 const BEGINNING: Duration = Duration::from_secs(120);
 
@@ -891,6 +893,7 @@ async fn start_with(
         speaks,
         handle: handle.clone(),
         subagents: None,
+        adopted: false,
     };
     tokio::spawn(task.follow(happenings, noted, finished));
     // Its first message (written in time, or not at all); then it begins, or cannot (a session that cannot be
@@ -975,10 +978,13 @@ pub(super) async fn retire(at: Place) {
 /// The places, among those `among` takes, whose session is at work: a message waiting, a turn, a background task, or
 /// its changes coming in (it holds its slot until they are in).
 pub(super) fn busy(among: fn(Place) -> bool) -> Vec<Place> {
-    let mut places: Vec<Place> =
-        resident::live_places().into_iter().filter(|at| among(*at) && resident::at_work(*at)).collect();
+    // (A session its keeper holds lives on through a restart: a restart lets it go rather than waits for it.)
+    let mut places: Vec<Place> = resident::live_places()
+        .into_iter()
+        .filter(|at| among(*at) && resident::at_work(*at) && !resident::is_kept(*at))
+        .collect();
     for (at, handle) in handles().iter() {
-        if among(*at) && !places.contains(at) {
+        if among(*at) && !places.contains(at) && !resident::is_kept(*at) {
             let shared = handle.shared();
             if !shared.idle() || shared.slot.is_some() {
                 places.push(*at);
@@ -1184,6 +1190,212 @@ pub(super) async fn cut_all(among: fn(Place) -> bool, within: Duration) {
     }
 }
 
+/// Lets every session its keeper holds go, for a restart (among the places `among` takes): each keeps what the server
+/// back from it takes it again with (see `kept`, `adopt`), and its keeper holds it on as it is, at work or not. Those at
+/// work are told first, into their turn. Waits until all are let go, `within` at most. Answers how many were.
+pub(super) async fn release_all(among: fn(Place) -> bool, within: Duration, told: &str) -> usize {
+    let places: Vec<Place> = every(among).into_iter().filter(|at| resident::is_kept(*at)).collect();
+    for at in &places {
+        let _ = resident::slip(*at, told).await;
+    }
+    let tasks: Vec<Arc<Handle>> = places.iter().filter_map(|at| handle(*at)).collect();
+    let releasing = async {
+        futures_util::future::join_all(places.iter().map(|at| resident::release(*at))).await;
+        futures_util::future::join_all(tasks.into_iter().map(|h| finished(Some(h)))).await;
+    };
+    if tokio::time::timeout(within, releasing).await.is_err() {
+        tracing::warn!("Some of the agent's kept sessions were not let go in time before the restart");
+    }
+    places.len()
+}
+
+/// The messages sessions taken back after a restart were given and had not answered yet: they answer them, so they do
+/// not run again (see `pending`).
+static TAKEN_BACK: LazyLock<Mutex<std::collections::HashSet<Id>>> = LazyLock::new(Default::default);
+
+/// Whether the message `message` is one a session taken back after a restart answers (see `adopt_all`).
+pub(crate) fn taken_back(message: Id) -> bool {
+    TAKEN_BACK.lock().unwrap_or_else(PoisonError::into_inner).contains(&message)
+}
+
+/// Takes back every session the workspace's agents' keepers held through a restart (see `kept`), before anything else
+/// runs again: each goes on as it was, at work or not, with its subagents and background tasks, told that Polybius is
+/// back (`said`: what the restart was). One whose keeper is gone (the server's machine restarted, say) is not: its work
+/// is carried on anew (see `under_way`). Answers the places taken back, by agent.
+pub(crate) async fn adopt_all(state: &AppState, said: &str) -> Vec<(Id, Place)> {
+    let mut adopted = Vec::new();
+    for agent in crate::agents::all(state).await {
+        let own = crate::agents::state_for(state, agent.id).await;
+        for (at, record) in kept::take(&own.db, agent.id).await {
+            match adopt(&own, &agent, at, record, said).await {
+                Ok(()) => {
+                    tracing::info!("{}'s session in channel {} is taken back after the restart", agent.username, at.0);
+                    adopted.push((agent.id, at));
+                }
+                Err(problem) => {
+                    tracing::warn!("{}'s session in channel {} could not be taken back: {problem}", agent.username, at.0);
+                }
+            }
+        }
+    }
+    adopted
+}
+
+/// Takes back the agent `me`'s session in `at` that its keeper held through a restart, as `record` kept it.
+async fn adopt(state: &AppState, me: &User, at: Place, record: kept::Record, said: &str) -> Result<(), String> {
+    let said_err = |e: crate::error::ApiError| e.to_string();
+    let agent = crate::agents::config_of(&state.db, me).await.ok_or("the agent cannot work here any more")?;
+    let channel = crate::chat::channel_by_id(&state.db, at.0).await.map_err(said_err)?.ok_or("its conversation is gone")?;
+    let harness = crate::harness::driver(state, me.id, &agent).await?;
+    let user = |id: Id| async move { crate::auth::user_by_id(&state.db, id).await.ok().flatten() };
+    let mut all = Vec::new();
+    for id in &record.people {
+        if let Some(person) = user(*id).await {
+            all.push(person);
+        }
+    }
+    let now = match user(record.now).await {
+        Some(now) => now,
+        None => all.first().cloned().ok_or("no one it worked for is here any more")?,
+    };
+    // Its copies, as they were (each where it started, for its commits to come in).
+    let mut copies = Vec::new();
+    for kept in &record.copies {
+        let Ok(Some(copy_channel)) = crate::chat::channel_by_id(&state.db, kept.channel).await else { continue };
+        let asked_for = match kept.asked_for {
+            Some(id) => user(id).await,
+            None => None,
+        };
+        copies.push(Copy {
+            repo: state.git.path_of(copy_channel.id),
+            channel: copy_channel,
+            path: kept.path.clone(),
+            name: kept.name.clone(),
+            main: kept.main.clone(),
+            base: kept.base.clone(),
+            writable: kept.writable,
+            author: None,
+            asked_for,
+            askers: kept.askers.clone(),
+            in_their_name: kept.in_their_name,
+            place: Some(at),
+            own: kept.own.then_some(at),
+        });
+    }
+    // Its tools and its approvals, opened again where its container reaches them.
+    let sockets = state.layout.session_sockets(at);
+    let tools = match &record.tools {
+        Some(kept) => {
+            let caller = crate::agent_tools::Caller {
+                asker: now.clone(),
+                agent: me.clone(),
+                folders: kept.folders.clone(),
+                place: Some(at),
+            };
+            let tools = crate::agent_tools::Tools::open_in(state, caller, Some(&sockets))?;
+            Some(tools.reading_server(kept.reads_server).remembering(kept.memory))
+        }
+        None => None,
+    };
+    let desk = if record.desk {
+        let place =
+            crate::approvals::Place { channel: channel.clone(), thread_root: at.1, asker: now.clone(), agent: me.clone() };
+        Some(crate::approvals::Desk::open_in(state, place, Some(&sockets))?)
+    } else {
+        None
+    };
+    let first = all.first().cloned().unwrap_or_else(|| now.clone());
+    let fit = super::fit(state, me, &first).await.ok();
+    let (events, happenings) = mpsc::unbounded_channel();
+    let (notes, noted) = mpsc::unbounded_channel();
+    let (finished, done) = watch::channel(false);
+    let asks: VecDeque<Ask> = record
+        .asks
+        .iter()
+        .map(|ask| match ask {
+            kept::KeptAsk::Request { message, anchor } => Ask::Request { message: *message, anchor: anchor.clone() },
+            kept::KeptAsk::Note => Ask::Note,
+            kept::KeptAsk::LastCall => Ask::LastCall,
+        })
+        .collect();
+    {
+        let mut taken_back = TAKEN_BACK.lock().unwrap_or_else(PoisonError::into_inner);
+        for ask in &asks {
+            if let Ask::Request { message, .. } = ask {
+                taken_back.insert(*message);
+            }
+        }
+    }
+    let shared = Shared {
+        slot: None,
+        pending: record.task_pending,
+        running: record.task_running,
+        background: record.task_background,
+        asks,
+        taken: record.taken,
+    };
+    let following = tools.iter().map(crate::agent_tools::Tools::following);
+    let following = following.chain(desk.iter().map(crate::approvals::Desk::following)).collect();
+    let handle = Arc::new(Handle {
+        agent: me.id,
+        state: state.clone(),
+        notes,
+        notices: record.notices,
+        shared: Mutex::new(shared),
+        done,
+        fit,
+        people: Mutex::new(People { all, now: now.clone() }),
+        following,
+    });
+    let limits = resident::Limits { limit: crate::session_limit::limit(state, me.id).await, ..resident::LIMITS };
+    let mut kept_state = resident::State::new(std::time::Instant::now());
+    kept_state.pending = record.pending;
+    kept_state.running = record.running;
+    kept_state.background = record.background;
+    kept_state.began = record.began;
+    kept_state.warned = record.warned;
+    kept_state.finishing = record.finishing;
+    let age = Duration::from_millis(record.age_ms);
+    resident::adopt(at, now.id, harness.protocol(true), state.layout.clone(), events, limits, &record.socket, kept_state, age)
+        .await
+        .map_err(|e| format!("its keeper could not be reached: {e}"))?;
+    crate::subagents::restore(at, &record.subagents);
+    // Its context is measured anew from its next request (see `rollover`).
+    if let Some(session) = crate::jobs::session(&state.db, at, me.id).await {
+        crate::rollover::begin(state, at, &session.id, me.id, agent.backend.chosen().0).await;
+    }
+    handles().insert(at, handle.clone());
+    let task = Task {
+        state: state.clone(),
+        me: me.clone(),
+        channel,
+        at,
+        copies,
+        kept: false,
+        restarting: false,
+        marked: Default::default(),
+        desk,
+        tools,
+        speaks: record.speaks,
+        handle,
+        subagents: record.under_way.then(|| crate::under_way::running_in(at)),
+        adopted: true,
+    };
+    tokio::spawn(task.follow(happenings, noted, finished));
+    // A session another version kept renews itself once it has nothing to do: what it reaches of the update (its
+    // container, its instructions) comes in then, its conversation going on.
+    if record.version.as_deref() != crate::deploy::COMMIT {
+        resident::renew_when_idle(at);
+    }
+    // It is told, into its turn under way, or with its next input.
+    let told = format!(
+        "A note from Polybius: Polybius restarted ({said}), and your session lived on through it: your subagents and \
+         background tasks still run. A tool call you made during the restart failed: make it again if it still matters."
+    );
+    note_for(at, me.id, &told).await;
+    Ok(())
+}
+
 /// A session's own task, and what it keeps to answer and bring the changes in. (Whom it works for is its handle's, see
 /// `Handle::asker`.)
 struct Task {
@@ -1207,6 +1419,8 @@ struct Task {
     handle: Arc<Handle>,
     /// The subagents its work runs, as last kept (see `under_way`), while it is kept under way.
     subagents: Option<Vec<crate::under_way::Subagent>>,
+    /// It was taken back after a restart (see `adopt`): its session began long before.
+    adopted: bool,
 }
 
 /// What wakes a session's task.
@@ -1252,7 +1466,11 @@ impl Task {
     ) {
         let _cleanup = Cleanup { at: self.at, handle: self.handle.clone() };
         let mut job: Option<Job> = None;
-        let mut began = false;
+        let mut began = self.adopted;
+        // Let go for a restart (see `release_all`).
+        let mut released = false;
+        // (Kept from its start, for a server back from a crash to take it again.)
+        self.keep_record().await;
         // Who stopped it, and its last step then.
         let mut stopped: Option<(String, String)> = None;
         loop {
@@ -1269,6 +1487,14 @@ impl Task {
                 who = stopping => Wake::Stopped(who),
                 happening = happenings.recv() => Wake::Happened(happening.map(|(_, h)| h)),
             };
+            // (What is kept for a restart changes with its turns, the messages taken and its background tasks.)
+            let keeps = matches!(
+                wake,
+                Wake::Noted(Note::Job(_))
+                    | Wake::Happened(Some(
+                        Happening::Turn | Happening::Taken | Happening::Result { .. } | Happening::Background { .. }
+                    ))
+            );
             match wake {
                 Wake::Noted(Note::Job(new)) => {
                     // A job shows the session at work already, or its turn is over: the new one ends here.
@@ -1320,10 +1546,17 @@ impl Task {
                 Wake::Happened(Some(Happening::Result { text, is_error })) => {
                     self.answered(job.as_ref(), text, is_error, stopped.is_some()).await;
                 }
+                // Let go for a restart, its keeper holding it on: kept for the server back from it (see `adopt`).
+                Wake::Happened(Some(Happening::Closed { why: Some(Why::Released) })) => {
+                    self.keep_record().await;
+                    released = true;
+                    break;
+                }
                 Wake::Happened(Some(Happening::Closed { why })) => {
                     if began {
                         self.closed(why, stopped.take()).await;
                     }
+                    kept::forget(&self.state.db, self.me.id, self.at).await;
                     break;
                 }
                 // Near its limit, or at it, a session at work is told so (Polybius's own word, as a restart's).
@@ -1358,6 +1591,24 @@ impl Task {
             }
             self.keep_under_way(job.is_some()).await;
             self.settle(&mut job).await;
+            if keeps {
+                self.keep_record().await;
+            }
+        }
+        // Let go for a restart: nothing of it ends (its keeper holds it on, its copies and work stay as they are).
+        if released {
+            self.handle.shared().slot = None;
+            if job.take().is_some() {
+                self.thinking(false);
+            }
+            {
+                let mut handles = handles();
+                if handles.get(&self.at).is_some_and(|h| Arc::ptr_eq(h, &self.handle)) {
+                    handles.remove(&self.at);
+                }
+            }
+            finished.send_replace(true);
+            return;
         }
         // The session is gone: its slot goes back, its job ends, its desk closes and its inbox is emptied. (What it
         // was asked and did not answer stays kept: a session that never began leaves it to the work done instead.)
@@ -1423,6 +1674,84 @@ impl Task {
             job.waiting();
         }
         job
+    }
+
+    /// What is kept of it for a server back from a restart to take it again (see `kept`): none unless its keeper holds
+    /// it.
+    fn record(&self) -> Option<kept::Record> {
+        if !resident::is_kept(self.at) {
+            return None;
+        }
+        let (state, age, _) = resident::kept_state(self.at)?;
+        let (asks, taken, task) = {
+            let shared = self.handle.shared();
+            let asks = shared
+                .asks
+                .iter()
+                .map(|ask| match ask {
+                    Ask::Request { message, anchor } => kept::KeptAsk::Request { message: *message, anchor: anchor.clone() },
+                    Ask::Note => kept::KeptAsk::Note,
+                    Ask::LastCall => kept::KeptAsk::LastCall,
+                })
+                .collect();
+            (asks, shared.taken, (shared.pending, shared.running, shared.background))
+        };
+        let (people, now) = {
+            let people = self.handle.people();
+            (people.all.iter().map(|u| u.id).collect(), people.now.id)
+        };
+        let copies = self
+            .copies
+            .iter()
+            .map(|c| kept::KeptCopy {
+                channel: c.channel.id,
+                path: c.path.clone(),
+                name: c.name.clone(),
+                main: c.main.clone(),
+                base: c.base.clone(),
+                writable: c.writable,
+                asked_for: c.asked_for.as_ref().map(|u| u.id),
+                askers: c.askers.clone(),
+                in_their_name: c.in_their_name,
+                own: c.own.is_some(),
+            })
+            .collect();
+        Some(kept::Record {
+            version: crate::deploy::COMMIT.map(str::to_owned),
+            socket: self.state.layout.session_sockets(self.at).join(crate::keeper::SOCKET),
+            people,
+            now,
+            asks,
+            taken,
+            task_pending: task.0,
+            task_running: task.1,
+            task_background: task.2,
+            pending: state.pending,
+            running: state.running,
+            background: state.background,
+            began: state.began,
+            warned: state.warned,
+            finishing: state.finishing,
+            age_ms: u64::try_from(age.as_millis()).unwrap_or(u64::MAX),
+            copies,
+            speaks: self.speaks,
+            notices: self.handle.notices,
+            tools: self.tools.as_ref().map(|tools| kept::KeptTools {
+                folders: tools.folders().clone(),
+                reads_server: tools.reads_server(),
+                memory: tools.remembers(),
+            }),
+            desk: self.desk.is_some(),
+            under_way: self.subagents.is_some(),
+            subagents: crate::subagents::snapshot(self.at),
+        })
+    }
+
+    /// Keeps what a server back from a restart needs to take it again, if its keeper holds it (see `kept`).
+    async fn keep_record(&self) {
+        if let Some(record) = self.record() {
+            kept::keep(&self.state.db, self.me.id, self.at, &record).await;
+        }
     }
 
     /// Keeps its work under way while it is at work (`at_work`), with the subagents it runs as they change (see
@@ -1912,6 +2241,7 @@ mod tests {
             speaks,
             handle,
             subagents: None,
+            adopted: false,
         }
     }
 

@@ -42,7 +42,7 @@ const CONNECTION: u64 = u64::MAX;
 
 /// The agent's own folders, where it may attach files from: each as its container shows it and where it is on the
 /// server (see `work::view`), with what is never attached.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Folders {
     /// The agent's working folder in its container, for a relative path.
     cwd: PathBuf,

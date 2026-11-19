@@ -252,6 +252,13 @@ async fn after_restart(state: &AppState, agent: &User, plan: &Plan) -> bool {
         Ok(Ok(said)) => said.clone().unwrap_or_default(),
         _ => return false,
     };
+    // (Sessions its keepers still hold, which the server did not take back, end first: their work is carried on anew.
+    // Those taken back were before the server served.)
+    let own = crate::agents::state_for(state, agent.id).await;
+    let left = crate::keeper::end_left(&own.layout.request_sockets()).await;
+    if left > 0 {
+        tracing::info!("{left} of {}'s sessions its keepers held were not taken back, and ended", agent.username);
+    }
     if !works(state, agent.id).await {
         return false;
     }
@@ -259,7 +266,9 @@ async fn after_restart(state: &AppState, agent: &User, plan: &Plan) -> bool {
     let at = at.get(11..16).unwrap_or(&at).to_owned();
     let pending = crate::pending::all(&state.db).await;
     let mut carried = false;
-    for cut in crate::under_way::take(&state.db, agent.id).await {
+    // (Where a session of its was taken back after the restart, its work goes on.)
+    let kept_on = |place| crate::resident::is_live(place) && crate::resident::is_kept(place);
+    for cut in crate::under_way::take(&state.db, agent.id, kept_on).await {
         carried = true;
         // (A request kept there runs again by itself, and carries the work on.)
         if pending.iter().any(|p| p.place == cut.place && (p.agent == agent.id || p.agent == 0)) {
@@ -357,12 +366,6 @@ fn start_agent_with(state: &AppState, agent: &User, at_start: bool) {
             plans.insert((state.workspace.id, agent.id), tx);
         }
         if at_start {
-            // (Sessions its keepers still hold, which no one took back, end first: their work is carried on anew.)
-            let own = crate::agents::state_for(&state, agent.id).await;
-            let left = crate::keeper::end_left(&own.layout.request_sockets()).await;
-            if left > 0 {
-                tracing::info!("{} of {}'s sessions kept through the restart were ended", left, agent.username);
-            }
             let plan = rx.borrow().clone();
             after_restart(&state, &agent, &plan).await;
         }

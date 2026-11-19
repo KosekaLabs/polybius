@@ -121,6 +121,8 @@ pub struct Tools {
     calls: Arc<Calls>,
     /// Whom its calls are for: the caller's asker, as it is now.
     asker: Following,
+    /// The agent's folders, as its container shows them (see `Caller`).
+    folders: drafting::Folders,
     /// Whether its tools to read the server are offered (see `server_read`).
     reads_server: bool,
     /// Which tools are offered besides those to read the server: the workspace's, with the memory tools or not, or the
@@ -247,6 +249,7 @@ impl Tools {
         let calls = Arc::new(Calls::default());
         let agent = caller.agent.id;
         let asker = Following::new(&caller.asker);
+        let folders = caller.folders.clone();
         let listening = tokio::spawn({
             let (state, calls, asker) = (state.clone(), calls.clone(), asker.clone());
             async move {
@@ -274,6 +277,7 @@ impl Tools {
             agent,
             calls,
             asker,
+            folders,
             reads_server: false,
             offered: Offered::Workspace,
         })
@@ -311,6 +315,16 @@ impl Tools {
     /// Whether the tools that read the server are offered.
     pub fn reads_server(&self) -> bool {
         self.reads_server
+    }
+
+    /// Whether the memory tools are offered beside the workspace's.
+    pub fn remembers(&self) -> bool {
+        self.offered == Offered::WithMemory
+    }
+
+    /// The agent's folders, as its container shows them.
+    pub fn folders(&self) -> &drafting::Folders {
+        &self.folders
     }
 
     /// The socket, as the server has it (for tests that call through it).
