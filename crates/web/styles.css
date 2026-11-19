@@ -525,6 +525,45 @@
 			bottom: calc(var(--space) + var(--safe-bottom));
 		}
 
+		/* Naked (Amon, 2026-11-19): no pane, no glass, no shadow, no blurs of its own and no button to put it away. Its
+		   entries lie straight on the veil, a gradient of tint over a blur of everything behind, across the whole screen,
+		   aligned as in a pane, a little nearer the screen's left edge; the server's button at the top line's right end.
+		   A swipe from right to left anywhere, or a tap on its empty space, puts it away. Moving only its entries (no
+		   backdrop filter in it), it follows a finger smoothly. */
+		.sidebar-pane {
+			left: env(safe-area-inset-left, 0px);
+			right: env(safe-area-inset-right, 0px);
+			width: auto;
+			padding-left: var(--space-1-2);
+			border-radius: 0;
+			background: none;
+			box-shadow: none;
+		}
+
+		.sidebar-pane::before,
+		.sidebar-pane > .pane-blur,
+		.sidebar-pane .side-hide {
+			display: none;
+		}
+
+		/* (The entries fade under the top line and the bottom one rather than pass under blurs.) */
+		.sidebar-pane > .under-bars {
+			-webkit-mask-image: linear-gradient(
+				to bottom,
+				transparent var(--bar-top, 0px),
+				#000 calc(var(--bar-top, 0px) + var(--bar-ramp)),
+				#000 calc(100% - var(--bar-bottom, 0px) - var(--bar-ramp)),
+				transparent calc(100% - var(--bar-bottom, 0px))
+			);
+			mask-image: linear-gradient(
+				to bottom,
+				transparent var(--bar-top, 0px),
+				#000 calc(var(--bar-top, 0px) + var(--bar-ramp)),
+				#000 calc(100% - var(--bar-bottom, 0px) - var(--bar-ramp)),
+				transparent calc(100% - var(--bar-bottom, 0px))
+			);
+		}
+
 		.sidebar-pane.closed {
 			transform: translateX(calc(-100% - var(--space-2)));
 			box-shadow: none;
@@ -561,7 +600,14 @@
 			visibility: hidden;
 			pointer-events: none;
 			opacity: 0;
-			background-color: var(--tint);
+			/* (Stronger on the left, where the naked sidebar's entries lie on it, lighter towards the right.) */
+			background-color: transparent;
+			background-image: linear-gradient(
+				to right,
+				var(--tint) 0%,
+				var(--tint) 45%,
+				color-mix(in srgb, var(--tint) 55%, transparent) 100%
+			);
 			-webkit-backdrop-filter: blur(var(--blur-radius)) saturate(var(--blur-saturate));
 			backdrop-filter: blur(var(--blur-radius)) saturate(var(--blur-saturate));
 			transition:
