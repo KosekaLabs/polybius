@@ -1966,37 +1966,121 @@
 	}
 
 	/* A recording paused, in the message box as a chip above its words, on the column of the + (the "Writing…" line's):
-	   the recording (a tap carries on recording, into the same audio) and its ×. One per message. */
+	   its face (below), as it will look once sent, with its × to throw it away. One per message. */
 	.rec-chip {
+		display: flex;
+		margin: var(--space-1-3) 0 0 var(--space);
+		animation: rec-open var(--spawn) var(--ease-out) backwards;
+		transform-origin: left center;
+	}
+
+	/* A voice message's face, the same before it is sent (paused in the message box) and after (in its message,
+	   attachments.rs): a pill holding play and pause, its bars (pressed and dragged, they scrub; what has played shows
+	   full, the rest faint), its time, and the speed once sent (its × before). */
+	.voice-face {
 		display: inline-flex;
 		align-items: center;
-		margin: var(--space-1-3) 0 0 var(--space);
+		gap: var(--space-1-2);
+		max-width: 100%;
+		height: 2.25rem;
+		padding: 0 var(--space-1-3) 0 4px;
 		border-radius: 9999px;
 		background-color: var(--hover);
 		color: rgb(var(--text));
 		font-size: 0.8125rem;
-		animation: rec-open var(--spawn) var(--ease-out) backwards;
 	}
 
-	.rec-chip-main {
-		display: inline-flex;
-		align-items: center;
-		gap: var(--space-1-2);
-		height: 1.875rem;
-		padding: 0 var(--space-1-3) 0 var(--space);
-		border-radius: 9999px;
-	}
-
-	.rec-chip-main .rec-bars {
-		height: 14px;
-	}
-
-	.rec-chip-remove {
+	.voice-play {
 		display: grid;
+		flex: none;
+		place-items: center;
+		width: 1.75rem;
+		height: 1.75rem;
+		border-radius: 9999px;
+		background-color: rgb(var(--text));
+		color: rgb(var(--bg));
+		transition: transform var(--fast) var(--ease);
+	}
+
+	.voice-play:active {
+		transform: scale(0.92);
+	}
+
+	.voice-play:focus-visible,
+	.voice-bars:focus-visible {
+		outline: none;
+		box-shadow: 0 0 0 1.5px rgb(var(--accent) / 0.55);
+	}
+
+	/* The bars: two lines of the same bars, the full one over the faint one, cut where it has played (clip-path, set
+	   as it plays). The whole height is the bars' to press. */
+	.voice-bars {
+		position: relative;
+		flex: 0 1 auto;
+		min-width: 4rem;
+		height: 100%;
+		border-radius: 6px;
+		cursor: pointer;
+		touch-action: none;
+		user-select: none;
+		-webkit-user-select: none;
+	}
+
+	.voice-bars-line {
+		display: flex;
+		align-items: center;
+		gap: 2px;
+		height: 100%;
+		pointer-events: none;
+	}
+
+	.voice-bars-line.full {
+		position: absolute;
+		inset: 0;
+	}
+
+	.voice-bars-line > span {
+		flex: none;
+		width: 2px;
+		max-height: 16px;
+		border-radius: 9999px;
+		background-color: currentColor;
+		transition: transform var(--fast) var(--ease);
+	}
+
+	.voice-bars-line.faint > span {
+		opacity: 0.35;
+	}
+
+	.voice-bars.dragging .voice-bars-line > span {
+		transform: scaleY(1.15);
+	}
+
+	.voice-time {
+		min-width: 2.25rem;
+		color: rgb(var(--muted));
+		font-variant-numeric: tabular-nums;
+	}
+
+	.voice-speed {
+		min-width: 2.5rem;
+		height: 1.75rem;
+		padding: 0 var(--space-1-3);
+		border-radius: 9999px;
+		color: rgb(var(--muted));
+		font-variant-numeric: tabular-nums;
+		transition:
+			background-color var(--fast) var(--ease),
+			color var(--fast) var(--ease);
+	}
+
+	.voice-remove {
+		display: grid;
+		flex: none;
 		place-items: center;
 		width: 1.5rem;
 		height: 1.5rem;
-		margin-right: 3px;
+		margin-left: calc(-1 * var(--space-1-3));
 		border-radius: 9999px;
 		color: rgb(var(--muted));
 		transition:
@@ -2004,10 +2088,18 @@
 			color var(--fast) var(--ease);
 	}
 
-	.rec-chip-remove:hover,
-	.rec-chip-remove:focus-visible {
+	.voice-speed:hover,
+	.voice-speed:focus-visible,
+	.voice-remove:hover,
+	.voice-remove:focus-visible {
+		outline: none;
 		background-color: var(--hover);
 		color: rgb(var(--text));
+	}
+
+	/* A voice message in its message: the face, then its transcript's buttons under it. */
+	.voice-message {
+		max-width: 28rem;
 	}
 
 	.rec-pill.paused .rec-time {

@@ -22,9 +22,7 @@ use std::{
 };
 
 use gloo_timers::future::TimeoutFuture;
-use polybius_protocol::{
-    Attachment, AttachmentKind, ChannelKind, Id, Message, NewMessage, User, marks,
-};
+use polybius_protocol::{Attachment, AttachmentKind, ChannelKind, Id, Message, NewMessage, User, marks};
 use serde::{Deserialize, Serialize};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
@@ -32,7 +30,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     api,
-    attachments::Recorder,
+    attachments::{Hearing, Recorder, voice_face},
     i18n::{tr, trf},
     store::{Draft, DraftFile, DraftKey, Store, Upload},
     ui::icon,
@@ -658,6 +656,13 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
     let picker = create_node_ref();
     let handle = create_signal(None::<JsValue>);
     let recorder = Recorder::new();
+    // A recording paused, heard back before it is sent; let go once recording carries on, or it ends.
+    let hearing = Hearing::new();
+    create_effect(move || {
+        if recorder.id().is_none() || !recorder.paused.get() {
+            hearing.reset();
+        }
+    });
 
     // Keeps the draft as the prompt changes (the server hears of it, and reads typing from it).
     let keep = move |content: &Content| keep_content(store, key, content);
@@ -956,38 +961,30 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                                 }
                             }
                         } else if recorder.busy() {
-                            // Paused: the recording, in the box as a chip (one per message): a tap carries on recording
-                            // into the same audio, its × throws it away.
+                            // Paused: the recording, in the box as a chip (one per message), as it will look once sent:
+                            // play it back, scrub along its bars, its length, and its × to throw it away. The record
+                            // button beside the box carries on recording, into the same audio.
+                            let remove = view! {
+                                button(
+                                    r#type="button",
+                                    class="voice-remove",
+                                    aria-label=tr("Throw the recording away"),
+                                    title=tr("Throw the recording away"),
+                                    on:click=move |_| recorder.stop(true),
+                                ) { (icon("close-circle", "h-4 w-4")) }
+                            };
+                            let length = create_selector(move || recorder.elapsed.get());
+                            let face = voice_face(
+                                *hearing.playing,
+                                *hearing.position,
+                                length,
+                                move || hearing.toggle(recorder, length.get_untracked()),
+                                move |seconds| hearing.seek(recorder, seconds),
+                                remove,
+                            );
                             view! {
                                 div(class="rec-chip", role="group", aria-label=move || trf("Voice message, {time}", &[("time", &recorder.elapsed_text())])) {
-                                    button(
-                                        r#type="button",
-                                        class="rec-chip-main",
-                                        aria-label=tr("Carry on recording"),
-                                        title=tr("Carry on recording"),
-                                        // (On the press, as a recording starts; a key still clicks it: no pointer.)
-                                        on:pointerdown=move |e: web_sys::PointerEvent| {
-                                            if e.button() == 0 {
-                                                recorder.toggle_pause();
-                                            }
-                                        },
-                                        on:click=move |e: web_sys::MouseEvent| {
-                                            if e.detail() == 0 {
-                                                recorder.toggle_pause();
-                                            }
-                                        },
-                                    ) {
-                                        (icon("microphone", "h-4 w-4"))
-                                        span(class="rec-bars still", aria-hidden="true") { span {} span {} span {} span {} span {} }
-                                        span(class="rec-time") { (recorder.elapsed_text()) }
-                                    }
-                                    button(
-                                        r#type="button",
-                                        class="rec-chip-remove",
-                                        aria-label=tr("Throw the recording away"),
-                                        title=tr("Throw the recording away"),
-                                        on:click=move |_| recorder.stop(true),
-                                    ) { (icon("close-circle", "h-4 w-4")) }
+                                    (face)
                                 }
                             }
                         } else {

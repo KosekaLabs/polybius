@@ -420,5 +420,26 @@ await test("Polybius's own keyboard types in place: the same text node, the care
 	}
 })
 
+await test("in a conversation, a recording paused keeps the record button, which carries it on", async () => {
+	const host = new FakeElement("div")
+	const box = linux.window.polybiusPrompt.mount(host, {look: "bubble", labels: {record: "Record", resume: "Resume"}})
+	const record = host.querySelector(".pbx-record")
+	box.setRecording({state: "recording", label: "0:03"})
+	assert.equal(record.hidden, true, "hidden while it records: its controls take the box's place")
+	box.setRecording({state: "paused", label: "0:04"})
+	assert.equal(record.hidden, false)
+	assert.equal(record.getAttribute("aria-label"), "Resume")
+	box.setRecording({state: "idle", label: ""})
+	assert.equal(record.hidden, false)
+	assert.equal(record.getAttribute("aria-label"), "Record")
+	box.destroy()
+	// Elsewhere (no bubble), the recording's own pill resumes it.
+	const other = new FakeElement("div")
+	const plain = linux.window.polybiusPrompt.mount(other, {labels: {record: "Record", resume: "Resume"}})
+	plain.setRecording({state: "paused", label: "0:04"})
+	assert.equal(other.querySelector(".pbx-record").hidden, true)
+	plain.destroy()
+})
+
 console.log(`${checks} passed, ${failures} failed`)
 process.exit(failures ? 1 : 0)

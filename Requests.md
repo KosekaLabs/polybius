@@ -10,11 +10,6 @@ Open requests for Polybius, newest batch first. From 2026-11-18 they are **Monda
 3. **Usage (Amon, 01:00): his Ultra plan drains fast** with three agents at most (Opus 5.5, extra high effort). Done: the notices that need no turn no longer start one. Left to look at: how large sessions grow before they roll over (each turn reads the whole context: a lower window, a heads' setting per agent, would cut each turn's cost), scheduled wake-ups' frequency and size, idle subagents.
 4. **A browser for agents (Amon's idea, 01:00).** A harness of Polybius's own: a page given to the agent as the text people see on it, each element with an id; functions to click an element, type into a field, scroll, take a screenshot, and look at one image (images listed by id, loaded only when asked, so the context stays light). And a browser view in Polybius where people watch what the agent does there (the page, where it clicks, what it types). Needs a browser engine on the server.
 
-## 2026-11-18, from Amon (22:21 UTC), on a computer
-
-5. **(22:23) One look for a recording, before and after sending.** The recording as it looks in the message box once finished is the design Amon likes, but it cannot be replayed there, nor scrubbed to a point. Once sent, it looks quite different (a design he likes much less) but can be played, paused and scrubbed. Make them one: the unsent recording's look, with all of the sent one's controls (play, pause, scrub to any point), the same before and after sending, as attached pictures and files already are. Goes with the earlier request to make recordings elements of the message box.
-
-
 ## 2026-11-18, from Amon (21:49–21:51 UTC), for phones and computers
 
 15. **(Amon's 18) The microphone on an iPhone:** it said "The microphone is not available…" after a flash (it works on a computer). Since 2026-11-19 the notice says the browser's actual cause and sits above the message box (`Log.md`, 15:05): left, to find the cause once Amon tries again and reads it.

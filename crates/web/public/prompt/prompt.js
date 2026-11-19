@@ -2801,7 +2801,9 @@ function mount(host, options) {
 			} else {
 				root.setAttribute("data-rec", state)
 				recording.hidden = false
-				recordButton.hidden = true
+				// (In a conversation, a recording paused shows as a chip that plays it back: the record button beside
+				// the box stays, and carries on recording.)
+				recordButton.hidden = !(bubble && state === "paused")
 				// The glyph changes with the state only, so the dot's pulse never starts over on a tick.
 				recordingGlyph.replaceChildren(state === "recording" ? element("span", "pbx-rec-dot") : icon("pause"))
 			}
@@ -2809,6 +2811,9 @@ function mount(host, options) {
 			layout()
 		}
 		const action = state === "recording" ? labels.pause : labels.resume
+		const recordLabel = state === "paused" ? labels.resume : labels.record
+		recordButton.title = recordLabel
+		recordButton.setAttribute("aria-label", recordLabel)
 		recording.title = action
 		recording.setAttribute("aria-label", label ? `${action} (${String(labels.recording).replace("{time}", label)})` : action)
 	}

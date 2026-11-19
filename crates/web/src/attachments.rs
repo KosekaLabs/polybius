@@ -446,7 +446,137 @@ pub fn attachments_view(
     }
 }
 
-/// A voice message: play and pause, a bar whose knob one drags to seek, the speed (1× to 3×), and the transcript. It
+/// How many bars a voice message's face shows: its scrubbing line.
+const VOICE_BARS: usize = 28;
+
+/// The heights of a voice message's bars (a fraction of the line's height), a fixed rhythm drawn from `seed` (its
+/// length in whole seconds, known alike before and after it is sent) so a recording keeps its own once sent: not its
+/// sound, which nothing here measures, but a waveform's look.
+fn bar_heights(seed: u64) -> Vec<f64> {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..VOICE_BARS)
+        .map(|i| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            #[allow(clippy::cast_precision_loss)]
+            let noise = (state % 1000) as f64 / 1000.0;
+            #[allow(clippy::cast_precision_loss)]
+            let swell = (i as f64 / VOICE_BARS as f64 * std::f64::consts::PI).sin();
+            (0.3 + 0.35 * swell + 0.35 * noise).clamp(0.25, 1.0)
+        })
+        .collect()
+}
+
+/// A voice message's face, one look before it is sent (paused in the message box, `composer.rs`) and after (in its
+/// message, `voice_player`): a pill with play and pause, its bars (pressed anywhere and dragged, or moved with the
+/// arrow keys, they scrub to that point; what has played shows full, the rest faint), its time, and `trailing` (the
+/// speed once sent; its × in the box). `seek` takes seconds.
+pub(crate) fn voice_face(
+    playing: ReadSignal<bool>,
+    position: ReadSignal<f64>,
+    duration: ReadSignal<f64>,
+    toggle: impl Fn() + Copy + 'static,
+    seek: impl Fn(f64) + Copy + 'static,
+    trailing: View,
+) -> View {
+    let dragging = create_signal(false);
+    let seek_to = move |seconds: f64| {
+        let total = duration.get_untracked();
+        if total > 0.0 {
+            seek(seconds.clamp(0.0, total));
+        }
+    };
+    let seek_at = move |e: &web_sys::PointerEvent| {
+        let Some(bar) = e.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) else { return };
+        let rect = bar.get_bounding_client_rect();
+        let fraction = ((f64::from(e.client_x()) - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+        seek_to(fraction * duration.get_untracked());
+    };
+    let grab = move |e: web_sys::PointerEvent| {
+        if e.button() != 0 {
+            return;
+        }
+        if let Some(bar) = e.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) {
+            let _ = bar.set_pointer_capture(e.pointer_id());
+        }
+        dragging.set(true);
+        seek_at(&e);
+    };
+    let drag = move |e: web_sys::PointerEvent| {
+        if dragging.get_untracked() {
+            seek_at(&e);
+        }
+    };
+    let release = move |_: web_sys::PointerEvent| dragging.set(false);
+    let step = move |e: web_sys::KeyboardEvent| {
+        let now = position.get_untracked();
+        let to = match e.key().as_str() {
+            "ArrowLeft" | "ArrowDown" => now - 5.0,
+            "ArrowRight" | "ArrowUp" => now + 5.0,
+            "Home" => 0.0,
+            "End" => duration.get_untracked(),
+            _ => return,
+        };
+        e.prevent_default();
+        seek_to(to);
+    };
+    let fraction = move || {
+        let total = duration.get();
+        if total > 0.0 { (position.get() / total).clamp(0.0, 1.0) } else { 0.0 }
+    };
+    let played = move || format!("clip-path: inset(0 {:.2}% 0 0)", (1.0 - fraction()) * 100.0);
+    let bars = |heights: &[f64]| {
+        heights
+            .iter()
+            .map(|h| {
+                let style = format!("height: {:.0}%", h * 100.0);
+                view! { span(style=style) }
+            })
+            .collect::<Vec<_>>()
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let heights = bar_heights(duration.get_untracked().max(0.0).round() as u64);
+    let (faint, full) = (bars(&heights), bars(&heights));
+    // While it plays, or once moved, how far it is; else its length.
+    let time = move || {
+        if playing.get() || position.get() > 0.0 { clock_text(position.get()) } else { clock_text(duration.get()) }
+    };
+    view! {
+        div(class="voice-face") {
+            button(
+                r#type="button",
+                class="voice-play",
+                aria-label=move || if playing.get() { tr("Pause") } else { tr("Play") },
+                title=move || if playing.get() { tr("Pause") } else { tr("Play") },
+                on:click=move |_| toggle(),
+            ) { (if playing.get() { crate::ui::icon("bold/pause", "h-3 w-3") } else { crate::ui::icon("bold/play", "h-3 w-3") }) }
+            div(
+                class=move || if dragging.get() { "voice-bars dragging" } else { "voice-bars" },
+                role="slider",
+                tabindex="0",
+                aria-label=tr("Position in the voice message"),
+                aria-valuemin="0",
+                aria-valuemax=move || format!("{:.0}", duration.get()),
+                aria-valuenow=move || format!("{:.0}", position.get()),
+                aria-valuetext=move || clock_text(position.get()),
+                on:pointerdown=grab,
+                on:pointermove=drag,
+                on:pointerup=release,
+                on:pointercancel=release,
+                on:keydown=step,
+            ) {
+                span(class="voice-bars-line faint", aria-hidden="true") { (faint) }
+                span(class="voice-bars-line full", aria-hidden="true", style=played) { (full) }
+            }
+            span(class="voice-time") { (time()) }
+            (trailing)
+        }
+    }
+}
+
+/// A voice message: its face (`voice_face`: play and pause, its bars to scrub, its time), the speed (1× to 3×), and
+/// the transcript. It
 /// plays in the app's one player (`player.rs`), so it goes on while the person looks elsewhere, and it starts where they
 /// last stopped (`channel` and `author` are its message's).
 pub(crate) fn voice_player(
@@ -486,61 +616,25 @@ pub(crate) fn voice_player(
     });
     let draft = create_signal(String::new());
 
-    let toggle = move |_| {
+    let toggle = move |(): ()| {
         if playing.get_untracked() {
             player.pause();
         } else {
             player.play(Loaded { attachment: id, channel, author }, duration.get_untracked(), speed.get_untracked());
         }
     };
-    let next_speed = move |_| {
+    let next_speed = move |_: web_sys::MouseEvent| {
         let next = (speed.get_untracked() + 1) % VOICE_SPEEDS.len();
         chosen_speed.set(next);
         if held.get_untracked() {
             player.set_speed(next);
         }
     };
-    // Seeking: the bar's knob follows a finger or the mouse, pressed anywhere on the bar and dragged, and the arrow keys.
-    let dragging = create_signal(false);
-    let seek_to = move |seconds: f64| {
-        let total = duration.get_untracked();
-        if total > 0.0 {
-            player.seek(id, seconds.clamp(0.0, total));
+    let seek = move |seconds: f64| player.seek(id, seconds);
+    let speed_button = view! {
+        button(r#type="button", class="voice-speed", title=tr("Playback speed"), on:click=next_speed) {
+            (speed_text(VOICE_SPEEDS[speed.get()]))
         }
-    };
-    let seek_at = move |e: &web_sys::PointerEvent| {
-        let Some(bar) = e.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) else { return };
-        let rect = bar.get_bounding_client_rect();
-        let fraction = ((f64::from(e.client_x()) - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
-        seek_to(fraction * duration.get_untracked());
-    };
-    let grab = move |e: web_sys::PointerEvent| {
-        if e.button() != 0 {
-            return;
-        }
-        if let Some(bar) = e.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) {
-            let _ = bar.set_pointer_capture(e.pointer_id());
-        }
-        dragging.set(true);
-        seek_at(&e);
-    };
-    let drag = move |e: web_sys::PointerEvent| {
-        if dragging.get_untracked() {
-            seek_at(&e);
-        }
-    };
-    let release = move |_: web_sys::PointerEvent| dragging.set(false);
-    let step = move |e: web_sys::KeyboardEvent| {
-        let now = position.get_untracked();
-        let to = match e.key().as_str() {
-            "ArrowLeft" | "ArrowDown" => now - 5.0,
-            "ArrowRight" | "ArrowUp" => now + 5.0,
-            "Home" => 0.0,
-            "End" => duration.get_untracked(),
-            _ => return,
-        };
-        e.prevent_default();
-        seek_to(to);
     };
     let save = move |_| {
         let form = EditTranscript { transcript: draft.get_clone() };
@@ -551,56 +645,12 @@ pub(crate) fn voice_player(
             }
         });
     };
-    let fraction = move || {
-        let total = duration.get();
-        if total > 0.0 { (position.get() / total).clamp(0.0, 1.0) } else { 0.0 }
-    };
-    let progress = move || format!("width: {:.1}%", fraction() * 100.0);
-    let knob_at = move || format!("left: {:.1}%", fraction() * 100.0);
+    let face = voice_face(playing, position, duration, move || toggle(()), seek, speed_button);
     let small = "btn btn-small";
 
     view! {
-        div(class="w-full max-w-md") {
-            div(class="glass-chip flex items-center gap-1 rounded-full py-1/2 pr-1/2 pl-1/2") {
-                button(
-                    r#type="button",
-                    class="btn btn-primary btn-icon",
-                    aria-label=move || if playing.get() { tr("Pause") } else { tr("Play") },
-                    on:click=toggle,
-                ) { (if playing.get() { crate::ui::icon("bold/pause", "h-4 w-4") } else { crate::ui::icon("bold/play", "h-4 w-4") }) }
-                div(
-                    class="flex h-8 min-w-0 flex-1 cursor-pointer touch-none select-none items-center",
-                    role="slider",
-                    tabindex="0",
-                    aria-label=tr("Position in the voice message"),
-                    aria-valuemin="0",
-                    aria-valuemax=move || format!("{:.0}", duration.get()),
-                    aria-valuenow=move || format!("{:.0}", position.get()),
-                    aria-valuetext=move || clock_text(position.get()),
-                    on:pointerdown=grab,
-                    on:pointermove=drag,
-                    on:pointerup=release,
-                    on:pointercancel=release,
-                    on:keydown=step,
-                ) {
-                    div(class="pointer-events-none relative h-1.5 w-full rounded-full bg-[var(--hover)]") {
-                        div(class="absolute inset-y-0 left-0 rounded-full bg-gradient-to-r from-[var(--pulse-a)] to-[var(--pulse-b)]", style=progress)
-                        div(
-                            class=move || format!(
-                                "absolute top-[50%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-text shadow transition-[width,height] duration-150 {}",
-                                if dragging.get() { "h-4 w-4" } else { "h-3 w-3" },
-                            ),
-                            style=knob_at,
-                        )
-                    }
-                }
-                span(class="shrink-0 text-xs tabular-nums text-muted") {
-                    (format!("{} / {}", clock_text(position.get()), clock_text(duration.get())))
-                }
-                button(r#type="button", class="btn btn-small min-w-[3rem] tabular-nums", title=tr("Playback speed"), on:click=next_speed) {
-                    (speed_text(VOICE_SPEEDS[speed.get()]))
-                }
-            }
+        div(class="voice-message") {
+            (face)
             div(class="mt-1/3 flex gap-1/3 pl-1/3") {
                 button(r#type="button", class=small, on:click=move |_| show_text.set(!show_text.get())) {
                     (if show_text.get() { tr("Hide transcript") } else { tr("Transcript") })
@@ -703,6 +753,8 @@ struct Recording {
     stream: web_sys::MediaStream,
     end: Rc<Cell<End>>,
     clock: Rc<RefCell<Clock>>,
+    /// Its pieces so far, in order (to hear it back while paused).
+    chunks: Rc<RefCell<Vec<web_sys::Blob>>>,
     _ticker: Interval,
     _closures: RecorderCallbacks,
 }
@@ -715,6 +767,8 @@ impl Recording {
         }
         clock.banked = clock.total_ms();
         clock.since = None;
+        // (What was recorded since the last piece comes as a piece now, so it can be heard back at once.)
+        let _ = self.recorder.request_data();
         true
     }
 
@@ -906,7 +960,7 @@ impl Recorder {
                 elapsed.set(ticking.borrow().total_ms() / 1000.0);
             }
         });
-        Ok(Recording { id, recorder, stream, end, clock, _ticker: ticker, _closures: (on_data, on_stop) })
+        Ok(Recording { id, recorder, stream, end, clock, chunks, _ticker: ticker, _closures: (on_data, on_stop) })
     }
 
     /// Pauses the recording (the microphone stays open), or resumes it.
@@ -917,8 +971,28 @@ impl Recorder {
                 self.paused.set(false);
             }
         } else if recording.pause() {
+            // (Its length to the moment: the ticker may be a moment behind.)
+            self.elapsed.set(recording.clock.borrow().total_ms() / 1000.0);
             self.paused.set(true);
         }
+    }
+
+    /// What has been recorded so far, as one file, to hear back while paused (none before it started).
+    pub fn so_far(&self) -> Option<web_sys::Blob> {
+        let recording = self.session.get_clone_untracked()?;
+        let chunks = recording.chunks.borrow();
+        let parts = js_sys::Array::new();
+        for chunk in chunks.iter() {
+            parts.push(chunk);
+        }
+        let options = web_sys::BlobPropertyBag::new();
+        options.set_type(&recorded_type(&recording.recorder, chunks.first()));
+        web_sys::Blob::new_with_blob_sequence_and_options(&parts, &options).ok()
+    }
+
+    /// Which recording is under way (none before it started): tracked, so what heard it back starts over with another.
+    pub fn id(&self) -> Option<u64> {
+        self.session.with(|s| s.as_ref().map(|r| r.id))
     }
 
     /// Whether a recording is under way (paused or not), past the microphone's asking. Not tracked.
@@ -954,6 +1028,118 @@ impl Recorder {
     }
 }
 
+/// A recording paused in the message box, heard back before it is sent (`composer.rs`): what has been recorded so far
+/// (`Recorder::so_far`), in an audio element of its own, apart from the app's player (paused as this one plays). It
+/// plays, pauses and scrubs as a voice message sent does; once recording carries on, or the recording ends, what was
+/// heard is let go (`reset`), and the next play hears it all again.
+#[derive(Clone, Copy)]
+pub struct Hearing {
+    pub playing: Signal<bool>,
+    /// Where it is, in seconds.
+    pub position: Signal<f64>,
+    heard: Signal<Option<Rc<Heard>>>,
+    /// The app's player, paused as this one plays.
+    player: Option<Player>,
+}
+
+/// The audio element hearing a recording back, and the address of its file on this page.
+struct Heard {
+    audio: web_sys::HtmlAudioElement,
+    url: String,
+    ticker: RefCell<Option<Interval>>,
+    _ended: Closure<dyn FnMut()>,
+}
+
+impl Drop for Heard {
+    fn drop(&mut self) {
+        let _ = self.audio.pause();
+        self.audio.set_src("");
+        let _ = web_sys::Url::revoke_object_url(&self.url);
+    }
+}
+
+impl Hearing {
+    pub fn new() -> Self {
+        let hearing = Self {
+            playing: create_signal(false),
+            position: create_signal(0.0),
+            heard: create_signal(None),
+            player: try_use_context::<Player>(),
+        };
+        let heard = hearing.heard;
+        on_cleanup(move || {
+            if heard.is_alive() {
+                heard.set(None);
+            }
+        });
+        hearing
+    }
+
+    /// What `recorder` has recorded, ready to play (made once, until `reset`).
+    fn heard(self, recorder: Recorder) -> Option<Rc<Heard>> {
+        if let Some(heard) = self.heard.get_clone_untracked() {
+            return Some(heard);
+        }
+        let blob = recorder.so_far()?;
+        let url = web_sys::Url::create_object_url_with_blob(&blob).ok()?;
+        let audio = web_sys::HtmlAudioElement::new_with_src(&url).ok()?;
+        audio.set_preload("auto");
+        let (playing, position) = (self.playing, self.position);
+        let ended = Closure::<dyn FnMut()>::new(move || {
+            if playing.is_alive() {
+                playing.set(false);
+                position.set(0.0);
+            }
+        });
+        let _ = audio.add_event_listener_with_callback("ended", ended.as_ref().unchecked_ref());
+        let heard = Rc::new(Heard { audio, url, ticker: RefCell::new(None), _ended: ended });
+        self.heard.set(Some(Rc::clone(&heard)));
+        Some(heard)
+    }
+
+    /// Plays from where it is (from the start, once at the end), or pauses.
+    pub fn toggle(self, recorder: Recorder, length: f64) {
+        let Some(heard) = self.heard(recorder) else { return };
+        if self.playing.get_untracked() {
+            let _ = heard.audio.pause();
+            heard.ticker.borrow_mut().take();
+            self.playing.set(false);
+            return;
+        }
+        if let Some(player) = self.player {
+            player.pause();
+        }
+        if self.position.get_untracked() >= length - 0.05 {
+            heard.audio.set_current_time(0.0);
+            self.position.set(0.0);
+        }
+        let _ = heard.audio.play();
+        self.playing.set(true);
+        let (audio, position) = (heard.audio.clone(), self.position);
+        *heard.ticker.borrow_mut() = Some(Interval::new(50, move || {
+            if position.is_alive() {
+                position.set(audio.current_time().min(length));
+            }
+        }));
+    }
+
+    /// Moves to `seconds` in it.
+    pub fn seek(self, recorder: Recorder, seconds: f64) {
+        let Some(heard) = self.heard(recorder) else { return };
+        heard.audio.set_current_time(seconds);
+        self.position.set(seconds);
+    }
+
+    /// Lets go of what was heard: it stops, back at the start.
+    pub fn reset(self) {
+        if self.heard.with_untracked(Option::is_some) {
+            self.heard.set(None);
+        }
+        self.playing.set(false);
+        self.position.set(0.0);
+    }
+}
+
 /// What the person is told when recording cannot start, by what the browser said (`problem`, a `DOMException` or
 /// another error): each cause its own sentence, so a phone that refuses says why. Logged whole for the console.
 fn microphone_problem(problem: &JsValue) -> String {
@@ -971,4 +1157,21 @@ fn microphone_problem(problem: &JsValue) -> String {
         _ => "The microphone could not start. Try again.",
     };
     tr(said).to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_voice_message_keeps_its_bars_once_sent() {
+        // Drawn from its length in whole seconds: the same before and after it is sent.
+        assert_eq!(bar_heights(12), bar_heights(12));
+        assert_ne!(bar_heights(12), bar_heights(13));
+        for seed in [0, 1, 7, 600] {
+            let bars = bar_heights(seed);
+            assert_eq!(bars.len(), VOICE_BARS);
+            assert!(bars.iter().all(|h| (0.25..=1.0).contains(h)), "{bars:?}");
+        }
+    }
 }
