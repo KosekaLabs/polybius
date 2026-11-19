@@ -1320,6 +1320,9 @@ impl Task {
                 // Its context, measured: the notice, or the safety net, once each (see `rollover`).
                 Wake::Happened(Some(Happening::Context { tokens })) => self.measured(tokens).await,
                 Wake::Happened(Some(Happening::Window { tokens })) => crate::rollover::reported(self.at, tokens),
+                Wake::Happened(Some(Happening::Spent(spent))) => {
+                    crate::usage::spent(&self.state.db, self.me.id, self.at, &spent).await;
+                }
                 // Its harness asks to be allowed something, over its own protocol: decided as the relay's requests are
                 // (or by the subagents' limit), then answered, the session going on meanwhile.
                 Wake::Happened(Some(Happening::Ask(asked))) => {
@@ -1957,6 +1960,7 @@ mod tests {
         assert_eq!(next(&mut events).await, Happening::Turn);
         assert_eq!(next(&mut events).await, Happening::Taken);
         assert!(matches!(next(&mut events).await, Happening::Context { .. }));
+        assert!(matches!(next(&mut events).await, Happening::Spent(_)));
         // Kept for its `notices` tool.
         let told = crate::told::logged(&state, agent.id, None, None, 10).await;
         assert!(told.iter().any(|t| t.kind == "note" && t.words.starts_with("Your context holds")), "{told:?}");

@@ -542,6 +542,38 @@ pub(super) async fn session(state: &AppState, caller: &Caller) -> Result<Value, 
         Some((at, minutes)) => json!(format!("{}, {}", time(at, false), crate::wakeups::every(minutes))),
         None => json!("None: your scheduled wake-ups are off."),
     };
+    // What its requests to its models took, today and over the last days (see `usage`).
+    if let Ok(used) = crate::usage::of_agent(state, agent).await
+        && !used.days.is_empty()
+    {
+        let days: Vec<Value> = used
+            .days
+            .iter()
+            .map(|d| {
+                json!({ "day": d.day, "requests": d.requests, "tokens_read": d.read, "of_which_from_cache": d.cache_read,
+                    "tokens_written": d.written, "subagents_tokens": d.subagent_tokens })
+            })
+            .collect();
+        let places: Vec<Value> = used
+            .places
+            .iter()
+            .map(|p| {
+                let mut place =
+                    json!({ "place": p.place, "requests": p.requests, "tokens_read": p.read, "tokens_written": p.written });
+                if let Some(thread) = p.thread_root {
+                    place["thread"] = json!(thread);
+                }
+                place
+            })
+            .collect();
+        answer["usage"] = json!({
+            "days": days,
+            "places": places,
+            "note": "What your requests to your models took, yours and your subagents', by day (UTC) and where. Each \
+                     turn reads your whole context again (mostly from the cache): a long session costs more on every \
+                     turn, so roll over when a handoff would do, and keep wake-ups short.",
+        });
+    }
     if let polybius_protocol::UpdateState::Running { step, .. } = crate::deploy::phase() {
         answer["update"] = json!(format!("Under way: {step}. Polybius restarts once your work ends."));
     } else if crate::work::paused() {

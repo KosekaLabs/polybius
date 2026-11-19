@@ -640,6 +640,25 @@ Expired: nobody answered in time.'
     );
     CREATE INDEX agent_grants_by_use ON agent_grants(agent_id, channel_id, tool, input_hash);
     ",
+    // 37: what the agents' requests to their models take (see `usage`): per agent, day (since 1970, UTC) and place
+    // (a conversation, and the thread in it or 0), the requests and their tokens (read anew, read from the cache,
+    // written to it, written out), and how many of them, and their tokens, were subagents'.
+    "
+    CREATE TABLE agent_usage (
+        agent_id INTEGER NOT NULL,
+        day INTEGER NOT NULL,
+        channel_id INTEGER NOT NULL,
+        thread_root INTEGER NOT NULL,
+        requests INTEGER NOT NULL DEFAULT 0,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        subagent_requests INTEGER NOT NULL DEFAULT 0,
+        subagent_tokens INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (agent_id, day, channel_id, thread_root)
+    );
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:

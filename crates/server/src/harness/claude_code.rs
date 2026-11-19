@@ -244,7 +244,8 @@ pub fn events(event: &Value) -> Vec<HarnessEvent> {
                 own,
             });
             let usage = context_of(event).map(|context| HarnessEvent::Usage { context });
-            tools.chain(usage).collect()
+            let spent = spent_of(event).map(HarnessEvent::Spent);
+            tools.chain(usage).chain(spent).collect()
         }
         Some("result") => {
             let is_error = event["is_error"].as_bool().unwrap_or(false);
@@ -343,6 +344,25 @@ fn context_of(event: &Value) -> Option<u64> {
     Some(count("input_tokens") + count("cache_creation_input_tokens") + count("cache_read_input_tokens"))
 }
 
+/// What one of its requests took, its own or a subagent's: the usage its assistant message reports (each content
+/// block of one message comes as an event of its own, with the message's id and usage: see `usage`).
+fn spent_of(event: &Value) -> Option<crate::harness::Spent> {
+    let message = &event["message"];
+    let usage = &message["usage"];
+    if !usage.is_object() {
+        return None;
+    }
+    let count = |key: &str| usage[key].as_u64().unwrap_or(0);
+    Some(crate::harness::Spent {
+        message: message["id"].as_str().map(str::to_owned),
+        input: count("input_tokens"),
+        cache_read: count("cache_read_input_tokens"),
+        cache_write: count("cache_creation_input_tokens"),
+        output: count("output_tokens"),
+        subagent: !event["parent_tool_use_id"].is_null(),
+    })
+}
+
 /// The window the harness says, at a turn's end: that of the model it used most (its subagents may use another).
 fn window_of(event: &Value) -> Option<u64> {
     if event["type"] != "result" {
@@ -438,6 +458,14 @@ pub(crate) mod tests {
                     own: true
                 },
                 HarnessEvent::Usage { context: 13_000 },
+                HarnessEvent::Spent(crate::harness::Spent {
+                    message: Some("m1".into()),
+                    input: 4,
+                    cache_read: 12_900,
+                    cache_write: 96,
+                    output: 80,
+                    subagent: false,
+                }),
             ]
         );
         let results = r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_1","type":"tool_result","content":"[package]"},{"tool_use_id":"toolu_2","type":"tool_result","content":"ok"}]},"parent_tool_use_id":null,"session_id":"s"}"#;
@@ -445,11 +473,19 @@ pub(crate) mod tests {
             read(results),
             [HarnessEvent::ToolDone { id: Some("toolu_1".into()) }, HarnessEvent::ToolDone { id: Some("toolu_2".into()) }]
         );
-        // A subagent's tool uses are steps, not the session's own; its results and its usage are not counted.
+        // A subagent's tool uses are steps, not the session's own; its results are not counted, nor is its context the
+        // session's, but what its requests take is spent all the same.
         let theirs = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_9","name":"Grep","input":{"pattern":"TURN"}}],"usage":{"input_tokens":5}},"parent_tool_use_id":"toolu_a1"}"#;
         assert_eq!(
             read(theirs),
-            [HarnessEvent::Tool { id: Some("toolu_9".into()), kind: ToolKind::Search { pattern: "TURN".into() }, own: false }]
+            [
+                HarnessEvent::Tool {
+                    id: Some("toolu_9".into()),
+                    kind: ToolKind::Search { pattern: "TURN".into() },
+                    own: false
+                },
+                HarnessEvent::Spent(crate::harness::Spent { input: 5, subagent: true, ..Default::default() }),
+            ]
         );
         let their_result = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_9"}]},"parent_tool_use_id":"toolu_a1"}"#;
         assert_eq!(read(their_result), [HarnessEvent::Other]);
