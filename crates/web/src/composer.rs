@@ -1059,7 +1059,17 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                                         class="rec-chip-main",
                                         aria-label=tr("Carry on recording"),
                                         title=tr("Carry on recording"),
-                                        on:click=move |_| recorder.toggle_pause(),
+                                        // (On the press, as a recording starts; a key still clicks it: no pointer.)
+                                        on:pointerdown=move |e: web_sys::PointerEvent| {
+                                            if e.button() == 0 {
+                                                recorder.toggle_pause();
+                                            }
+                                        },
+                                        on:click=move |e: web_sys::MouseEvent| {
+                                            if e.detail() == 0 {
+                                                recorder.toggle_pause();
+                                            }
+                                        },
                                     ) {
                                         (icon("microphone", "h-4 w-4"))
                                         span(class="rec-bars still", aria-hidden="true") { span {} span {} span {} span {} span {} }

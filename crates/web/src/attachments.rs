@@ -803,9 +803,7 @@ impl Recorder {
                     self.paused.set(false);
                     self.session.set(Some(recording));
                 }
-                Err(_) => store.notice.set(Some(
-                    tr("The microphone is not available. Allow it for this site (it needs HTTPS) and try again.").into(),
-                )),
+                Err(problem) => store.notice.set(Some(microphone_problem(&problem))),
             }
         });
     }
@@ -954,4 +952,23 @@ impl Recorder {
     pub fn elapsed_text(&self) -> String {
         clock_text(self.elapsed.get())
     }
+}
+
+/// What the person is told when recording cannot start, by what the browser said (`problem`, a `DOMException` or
+/// another error): each cause its own sentence, so a phone that refuses says why. Logged whole for the console.
+fn microphone_problem(problem: &JsValue) -> String {
+    let name = js_sys::Reflect::get(problem, &JsValue::from_str("name")).ok().and_then(|n| n.as_string()).unwrap_or_default();
+    web_sys::console::warn_2(&JsValue::from_str("The microphone could not start:"), problem);
+    let secure = web_sys::window().is_some_and(|w| w.is_secure_context());
+    let said = match name.as_str() {
+        _ if !secure => "The microphone needs Polybius opened over HTTPS.",
+        "NotAllowedError" | "SecurityError" => {
+            "The microphone is not allowed here. Allow it for this site in the browser's or the phone's settings, and try again."
+        }
+        "NotFoundError" | "OverconstrainedError" => "No microphone was found on this device.",
+        "NotReadableError" | "AbortError" => "The microphone is busy elsewhere (a call, another app): free it and try again.",
+        "NotSupportedError" | "InvalidStateError" | "TypeError" => "This browser cannot record sound here.",
+        _ => "The microphone could not start. Try again.",
+    };
+    tr(said).to_owned()
 }

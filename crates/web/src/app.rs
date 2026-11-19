@@ -27,16 +27,49 @@ fn notice(store: Store) -> View {
     view! { (move || notice_view(store, text.get_clone(), leaving)) }
 }
 
+/// Where the message box in sight begins, from the window's top, if one is in sight.
+fn composer_top() -> Option<f64> {
+    use wasm_bindgen::JsCast;
+    let window = web_sys::window()?;
+    let height = window.inner_height().ok()?.as_f64()?;
+    let zones = window.document()?.query_selector_all(".composer-zone").ok()?;
+    (0..zones.length())
+        .filter_map(|i| zones.item(i)?.dyn_into::<web_sys::Element>().ok())
+        .map(|zone| zone.get_bounding_client_rect())
+        .filter(|rect| rect.height() > 0.0 && rect.width() > 0.0 && rect.top() > 0.0 && rect.top() < height)
+        .map(|rect| rect.top())
+        .reduce(f64::max)
+}
+
+/// A notice goes away by itself: a ring around its close button empties clockwise from 12 o'clock over 5 seconds
+/// (`.toast-countdown`, styles.css), paused while a pointer rests on the notice or a finger holds it, and the notice
+/// goes when it is empty. The button still closes it at once. A new notice starts its own ring.
 fn notice_view(store: Store, text: Option<String>, leaving: ReadSignal<bool>) -> View {
     match text {
-        Some(text) => view! {
-            div(class=move || if leaving.get() { "toast glass leaving" } else { "toast glass" }, role="status") {
-                span(class="text-text") { (text) }
-                button(r#type="button", class="btn btn-icon btn-small", aria-label=tr("Dismiss"), on:click=move |_| store.notice.set(None)) {
-                    (icon("close-circle", "h-[18px] w-[18px]"))
+        Some(text) => {
+            // (Only this notice's own ring: another may have taken its place meanwhile.)
+            let shown = text.clone();
+            let ended = move |_| {
+                if store.notice.with_untracked(|now| now.as_deref() == Some(shown.as_str())) {
+                    store.notice.set(None);
+                }
+            };
+            // Above the message box, where one shows, so what is typed there stays in sight.
+            let place = composer_top().map_or_else(String::new, |top| {
+                format!("top: {top:.0}px; bottom: auto; translate: 0 calc(-100% - var(--space-1-2));")
+            });
+            view! {
+                div(class=move || if leaving.get() { "toast glass leaving" } else { "toast glass" }, style=place, role="status") {
+                    span(class="text-text") { (text) }
+                    button(r#type="button", class="toast-close btn btn-icon btn-small", aria-label=tr("Dismiss"), on:click=move |_| store.notice.set(None)) {
+                        svg("class"="toast-countdown", "viewBox"="0 0 36 36", "aria-hidden"="true") {
+                            circle("cx"="18", "cy"="18", "r"="16.5", "pathLength"="100", on:animationend=ended)
+                        }
+                        (icon("close-circle", "h-[18px] w-[18px]"))
+                    }
                 }
             }
-        },
+        }
         None => view! {},
     }
 }
