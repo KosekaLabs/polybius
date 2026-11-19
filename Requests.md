@@ -17,17 +17,6 @@ Open requests for Polybius, newest batch first. From 2026-11-18 they are **Monda
 
 ## 2026-11-18, from Amon (21:49–21:51 UTC), for phones and computers
 
-8. **(Amon's 7 and 17) Polybius's keyboard:**
-   - the row of digits always shown above the letters, so digits need no switching;
-   - slightly see-through, blurring what passes behind it; content must flow behind it with no hard cut at its upper edge;
-   - the margin between the keys and the keyboard's left, right and bottom edges the same everywhere;
-   - no send key in the keyboard: under the message box, a quiet send control (two chevrons pointing up, or something as smooth; no outline, no button background), the same whether the message holds text, a recording or files;
-   - no chevron to close it in its top-right corner: a downward swipe on the keyboard closes it, smoothly;
-   - opening it (a tap in the message box) is laggy and shows a stray mark like a scroll bar at the middle of the screen's right edge: make it smooth and clean;
-   - **no suggestions at all**, anywhere (not in the keyboard, not in the message box);
-   - every letter and digit key the same size; shift and delete the same size; the space bar exactly centred (it is shifted left now) and narrower, so the keys around it are easy to hit;
-   - the bottom row: shift in the bottom-left corner, tab, the space bar, a new-line key, delete in the bottom-right corner. These five never move or disappear, whatever section is shown; tab and new line the same size;
-   - right above shift, the key to the symbols; right above delete, the key to the emojis (tap again to come back; from the emojis, the symbols key still works); both the same size.
 15. **(Amon's 18) The microphone on an iPhone:** it said "The microphone is not available…" after a flash (it works on a computer). Since 2026-11-19 the notice says the browser's actual cause and sits above the message box (`Log.md`, 15:05): left, to find the cause once Amon tries again and reads it.
 17. **(Amon's 18) Voice in the message box, like files (Amon's direction, details to work out):** each recording becomes an element inside the text, where it was made, as files are: several recordings in one message, mixed freely with text and files; delete removes it as it removes characters; a tap shows its transcript. Then **transcription on the server:** a small speech-to-text model kept in memory and run on the server's processor as soon as a recording is made (a handful of seconds), the audio still playable, the transcript editable. Propose how playing, pausing and editing work; Amon corrects what needs it.
 
