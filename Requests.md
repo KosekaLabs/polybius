@@ -17,10 +17,6 @@ Open requests for Polybius, newest batch first. From 2026-11-18 they are **Monda
 
 ## 2026-11-18, from Amon (21:49–21:51 UTC), for phones and computers
 
-3. **(Amon's 3) The Server view's terminal on a computer.** The area around the terminal is a block of the background's colour over the statistics, with a hard line when the page scrolls. Make it follow the rule: content flows behind and blurs. The terminal itself may be partly see-through, with the content flowing behind it.
-4. **(Amon's 4) The terminal's tabs:** when tabs scroll sideways, they pass under the + at the right end behind a hard band of the background's colour: same rule, a blur gradient instead.
-5. **(Amon's 4, continued) The Server view's live graphs** (network sent/received, GPU and the others) stop short of the card's right edge, because the values ("100 KB/s", "now", "0") take a column of their own. Show the values another way so every graph spans the card's whole width: the graph is the visual element, make the most of it.
-6. **(Amon's 5) The phone mark beside a role tag** (head, member…) sits a little too high in the tag; the computer mark is centred well. Centre the phone mark the same way.
 8. **(Amon's 7 and 17) Polybius's keyboard:**
    - the row of digits always shown above the letters, so digits need no switching;
    - slightly see-through, blurring what passes behind it; content must flow behind it with no hard cut at its upper edge;
@@ -32,7 +28,6 @@ Open requests for Polybius, newest batch first. From 2026-11-18 they are **Monda
    - every letter and digit key the same size; shift and delete the same size; the space bar exactly centred (it is shifted left now) and narrower, so the keys around it are easy to hit;
    - the bottom row: shift in the bottom-left corner, tab, the space bar, a new-line key, delete in the bottom-right corner. These five never move or disappear, whatever section is shown; tab and new line the same size;
    - right above shift, the key to the symbols; right above delete, the key to the emojis (tap again to come back; from the emojis, the symbols key still works); both the same size.
-10. **(Amon's 9) The tops of the phone's screens can sit higher:** a conversation's header (name, picture, profile button), a channel's (name, picture, members, Chat/Files), the Server view's (its title and Statistics/Terminal) can move up, closer to the screen's top, still aligned with the sidebar (which may move up too). And the blur gradient at the top seems to touch the sidebar's upper edge, which looks a little blurred: it must not.
 15. **(Amon's 18) The microphone on an iPhone:** it said "The microphone is not available…" after a flash (it works on a computer). Since 2026-11-19 the notice says the browser's actual cause and sits above the message box (`Log.md`, 15:05): left, to find the cause once Amon tries again and reads it.
 17. **(Amon's 18) Voice in the message box, like files (Amon's direction, details to work out):** each recording becomes an element inside the text, where it was made, as files are: several recordings in one message, mixed freely with text and files; delete removes it as it removes characters; a tap shows its transcript. Then **transcription on the server:** a small speech-to-text model kept in memory and run on the server's processor as soon as a recording is made (a handful of seconds), the audio still playable, the transcript editable. Propose how playing, pausing and editing work; Amon corrects what needs it.
 
