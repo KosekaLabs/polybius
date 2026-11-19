@@ -37,6 +37,30 @@ pub fn own_file(config: &Path) -> PathBuf {
     config.join(FILE)
 }
 
+/// How large the agent's own memory file is, in bytes, if it has one.
+pub fn own_file_size(config: &Path) -> Option<u64> {
+    std::fs::metadata(own_file(config)).ok().filter(std::fs::Metadata::is_file).map(|m| m.len())
+}
+
+/// What an agent whose memory is its own file is told of it (`shown`: its folder, as its container shows it; `size`:
+/// how large the file is): that it reads it at each start, and, once it is large, that it costs every turn.
+pub fn own_file_told(shown: &Path, size: Option<u64>) -> String {
+    let mut told = format!(
+        "Your memory, the same in every conversation, is {}/{FILE}, read at each start: add to it, briefly, what you \
+         should remember (decisions, how the team works, where each project stands).",
+        shown.display()
+    );
+    if let Some(size) = size.filter(|s| *s >= polybius_protocol::memory::LARGE_MEMORY_FILE) {
+        told.push_str(&format!(
+            " It is {} KB now, and read whole into every session and each of its turns: keep in it only what every \
+             session needs, move the rest into files of your home that you read when you need them, and tell a head that \
+             Polybius's memory (Settings, Agents, Memory) would give each session a short core instead.",
+            size.div_ceil(1024)
+        ));
+    }
+    told
+}
+
 /// The agent's own files set aside, oldest first (`CLAUDE.md.before-memory`, then each named with its time).
 pub fn set_aside_files(config: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(config) else { return Vec::new() };
@@ -181,6 +205,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn an_agent_is_told_when_its_own_file_grows_large() {
+        let config = folder("own-size");
+        let shown = Path::new("/home/agent/.claude");
+        // No file, or a small one: where it is, and how to keep it.
+        assert_eq!(own_file_size(&config), None);
+        std::fs::write(own_file(&config), "Short notes.").unwrap();
+        assert_eq!(own_file_size(&config), Some(12));
+        let told = own_file_told(shown, own_file_size(&config));
+        assert!(told.starts_with("Your memory, the same in every conversation, is /home/agent/.claude/CLAUDE.md"), "{told}");
+        assert!(!told.contains("KB"), "{told}");
+        // Large: how large, what it costs, and what to do.
+        let large = polybius_protocol::memory::LARGE_MEMORY_FILE + 100;
+        std::fs::write(own_file(&config), "x".repeat(usize::try_from(large).unwrap())).unwrap();
+        let told = own_file_told(shown, own_file_size(&config));
+        assert!(told.contains("It is 33 KB now, and read whole into every session and each of its turns"), "{told}");
+        assert!(told.contains("Polybius's memory (Settings, Agents, Memory)"), "{told}");
+        let _ = std::fs::remove_dir_all(&config);
     }
 
     #[test]

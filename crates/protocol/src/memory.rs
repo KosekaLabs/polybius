@@ -253,7 +253,14 @@ pub struct MemorySource {
     /// The latest import of that file, if any (ignored when sent).
     #[serde(default)]
     pub import: Option<MemoryImport>,
+    /// How large its own memory file is, in bytes, while its memory is that file (ignored when sent).
+    #[serde(default)]
+    pub own_file: Option<u64>,
 }
+
+/// From how large an agent's own memory file, read whole into every session and each of its turns, it is said to be
+/// large (to the agent, and to the heads): 32 KB, some 8,000 tokens.
+pub const LARGE_MEMORY_FILE: u64 = 32 * 1024;
 
 /// An import of an agent's old memory file: one job of the agent itself, the file read only, sorting it into
 /// proposals.

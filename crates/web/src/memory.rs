@@ -514,6 +514,20 @@ pub fn agent_section(store: Store, agent: Id) -> View {
                 }
                 (choice)
             }
+            (move || {
+                let size = source.with(|s| s.as_ref().filter(|s| !s.polybius).and_then(|s| s.own_file));
+                match size.filter(|s| *s >= polybius_protocol::memory::LARGE_MEMORY_FILE) {
+                    Some(size) => view! {
+                        p(class="text-xs text-muted") {
+                            (trf(
+                                "Its file is {size}, read whole into every session and each of its turns: Polybius's memory would give each session a short core instead.",
+                                &[("size", &crate::attachments::size_text(i64::try_from(size).unwrap_or(i64::MAX)))],
+                            ))
+                        }
+                    },
+                    None => view! {},
+                }
+            })
             (import_row)
             (if open.get() {
                 untrack(|| browse(store, agent))

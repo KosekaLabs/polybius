@@ -904,13 +904,7 @@ fn instructions(
     };
     let tools = tools.map(|told| format!("{told}\n\n")).unwrap_or_default();
     // Its memory: Polybius's (its core, and its memory tools), or its own file, which it writes itself.
-    let memory = memory.unwrap_or_else(|| {
-        format!(
-            "Your memory, the same in every conversation, is {}/CLAUDE.md, read at each start: add to it, briefly, what \
-             you should remember (decisions, how the team works, where each project stands).",
-            view.config().display()
-        )
-    });
+    let memory = memory.unwrap_or_else(|| crate::memory::session::own_file_told(view.config(), None));
     // (The workspace by its name, when it has one: a server may have several.)
     let workspace =
         if workspace.is_empty() { "this team's workspace".to_owned() } else { format!("the workspace {workspace}") };
@@ -1829,15 +1823,22 @@ async fn set_up_with(
     let heads = heads(state).await;
     let workspace = crate::space::space(&state.db).await.map(|space| space.name).unwrap_or_default();
     // (Its memory tools come with its workspace tools: without them, it has only its core.)
-    let remembered = memory.as_ref().map(|_| {
-        let core = view.config().join(crate::memory::session::FILE);
-        let told = crate::memory::tools::told(&core.display().to_string());
-        if tools.is_some() {
-            told
-        } else {
-            format!("Your memory is kept by Polybius: its core for this session is {}, read only.", core.display())
+    let remembered = match &memory {
+        Some(_) => {
+            let core = view.config().join(crate::memory::session::FILE);
+            let told = crate::memory::tools::told(&core.display().to_string());
+            Some(if tools.is_some() {
+                told
+            } else {
+                format!("Your memory is kept by Polybius: its core for this session is {}, read only.", core.display())
+            })
         }
-    });
+        // (Its own file, and how large it is.)
+        None => {
+            let size = crate::memory::session::own_file_size(&state.layout.claude_config());
+            Some(crate::memory::session::own_file_told(view.config(), size))
+        }
+    };
     let mut system = instructions(
         agent,
         &workspace,
