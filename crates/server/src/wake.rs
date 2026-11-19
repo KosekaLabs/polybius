@@ -30,9 +30,11 @@ pub const AWAY: i64 = WAKE_AWAY_MINUTES * 60 * 1000;
 const WAIT_AT_MOST: Duration = Duration::from_secs(10 * 60);
 
 /// What the agent's instructions say of it.
-pub const TOLD: &str = "\n\nWhen someone comes back online after a while away, Polybius tells you so in your direct \
-     conversation with them, for you alone (they see nothing of it): do then what you meant to do for them, if anything; \
-     otherwise answer only the word quiet, and nothing is posted.";
+pub const TOLD: &str = "\n\nWhen someone comes back online after a while away, Polybius tells you so, for you alone \
+     (they see nothing of it): into a turn of yours under way in your direct conversation with them; or, when you keep \
+     something due for them (a fact `about` them with a `due` time, see `remember`: that is how you ask to be told), in \
+     a turn of its own there. Do then what you meant to do for them, if anything; otherwise answer only the word quiet, \
+     and nothing is posted.";
 
 /// The setting that keeps since when each person with no page open has had none.
 const OFFLINE: &str = "people_offline_since";
@@ -114,8 +116,29 @@ async fn tell_agent(state: &AppState, back: Back) {
     }
 }
 
-/// Tells one agent (`state`: the workspace as it works in it) that `person` came back as `back`.
+/// Whether `agent` keeps something due for `person`: a fact about them (`about`) with a time it comes due, active.
+/// Only then is it told in a turn of its own that they came back: a turn reads its whole context again, which a
+/// notice with nothing to do for them does not deserve.
+async fn something_due(state: &AppState, agent: &User, person: &User) -> bool {
+    let Ok(memories) = crate::memory::of_agent(&state.db, agent.id).await else { return false };
+    memories.iter().any(|m| {
+        m.status == polybius_protocol::memory::MemoryStatus::Active && m.subject_id == Some(person.id) && m.due_at.is_some()
+    })
+}
+
+/// Tells one agent (`state`: the workspace as it works in it) that `person` came back as `back`: into its turn under
+/// way in their direct conversation; else, only when it keeps something due for them, in a turn of its own.
 async fn tell_one(state: &AppState, config: &crate::agents::Agent, agent: &User, person: &User, back: Back, what: &str) {
+    if let Ok(Some(direct)) = crate::chat::direct_of(&state.db, agent.id, person.id).await
+        && crate::work::tell_turn((direct.id, None), agent.id, &words(person, &back, true)).await
+    {
+        tracing::info!("{} is told in its turn {what}", agent.username);
+        return;
+    }
+    if !something_due(state, agent, person).await {
+        tracing::info!("{} is not told {what}: it keeps nothing due for them, and no turn of its runs there", agent.username);
+        return;
+    }
     let run = async |c: &Channel, m: &Message, job: &Job, w: &str| {
         crate::work::work(state, config, agent, c, m, job, crate::work::Asked::Told(w)).await
     };
@@ -254,11 +277,8 @@ mod tests {
             Ok(Done::new("quiet".into(), vec!["Claude's changes came into #design.".into()]))
         };
         tell(&state, agent, bo, &away, Duration::ZERO, changed).await.unwrap();
-        let got = posted().await;
-        assert_eq!(
-            got.iter().map(|m| (m.by_polybius, m.body.as_str())).collect::<Vec<_>>(),
-            [(true, "Claude's changes came into #design.")]
-        );
+        // (Where changes went is said in the channel they land in, never in a direct conversation.)
+        assert!(posted().await.is_empty());
         // An answer for Bo is posted, as the agent's.
         let answer = async |_: &Channel, _: &Message, _: &Job, _: &str| {
             Ok(Done::new("Welcome back. Ada asks: lunch?".into(), Vec::new()))
@@ -284,7 +304,7 @@ mod tests {
         // A failure says nothing there either.
         let failed = async |_: &Channel, _: &Message, _: &Job, _: &str| Err("no bubblewrap".to_owned());
         assert!(tell(&state, agent, bo, &away, Duration::ZERO, failed).await.is_err());
-        assert_eq!(posted().await.len(), 2);
+        assert_eq!(posted().await.len(), 1);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

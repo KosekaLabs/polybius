@@ -299,12 +299,9 @@ pub async fn agent_access(db: &Db, agent: Id) -> ArchivedAccess {
     }
 }
 
-/// The archived channels the agent `agent` reads when `asker` asks it something: those the admin lets it read, for
-/// the admin's requests, or for anyone's when the agent reads every channel, whoever asks.
-pub async fn readable_archived(state: &AppState, agent: Id, asker: &User) -> Vec<Channel> {
-    if !crate::access::reaches_every_channel(asker) && crate::space::agent_reads_own(&state.db).await {
-        return Vec::new();
-    }
+/// The archived channels the agent `agent` reads: those the admin lets it read. (Whether it may pass on what they hold
+/// to whoever asks is its to check.)
+pub async fn readable_archived(state: &AppState, agent: Id) -> Vec<Channel> {
     let access = agent_access(&state.db, agent).await;
     if access.reads == ArchivedReading::None {
         return Vec::new();
@@ -801,9 +798,9 @@ mod tests {
         let open = make_channel(&state, ada, "General", "", None, vec![bo.id]).await.unwrap();
         archive(&state, ada, design.id).await.unwrap();
         archive(&state, ada, engine.id).await.unwrap();
-        let read = |asker: &User| {
-            let (state, asker) = (state.clone(), asker.clone());
-            async move { readable_archived(&state, claude.id, &asker).await.iter().map(|c| c.id).collect::<Vec<_>>() }
+        let read = |_asker: &User| {
+            let state = state.clone();
+            async move { readable_archived(&state, claude.id).await.iter().map(|c| c.id).collect::<Vec<_>>() }
         };
         let set = |me: &User, reads, channels: Vec<Id>| {
             let (state, me) = (state.clone(), me.clone());
@@ -820,13 +817,10 @@ mod tests {
         assert!(set(ada, ArchivedReading::Only, vec![open.id]).await.is_err());
         let saved = set(ada, ArchivedReading::Only, vec![design.id, design.id]).await.unwrap();
         assert_eq!(saved, ArchivedAccess { reads: ArchivedReading::Only, channels: vec![design.id] });
-        // With the agent kept to the asker's channels (a new workspace's rule), only the admin's requests get them.
+        // The agent reads them, whoever asks (it checks what it may pass on to them).
         assert_eq!(read(ada).await, [design.id]);
-        assert!(read(bo).await.is_empty());
+        assert_eq!(read(bo).await, [design.id]);
         assert_eq!(set(ada, ArchivedReading::All, Vec::new()).await.unwrap().reads, ArchivedReading::All);
-        assert_eq!(read(ada).await, [design.id, engine.id]);
-        // Open reading: every request does.
-        crate::db::set_setting(&state.db, crate::space::AGENT_READS_OWN, Some("0")).await.unwrap();
         assert_eq!(read(bo).await, [design.id, engine.id]);
         // A channel brought back is no longer one of them; one deleted is forgotten in the lists.
         assert_eq!(set(ada, ArchivedReading::Only, vec![design.id, engine.id]).await.unwrap().channels.len(), 2);

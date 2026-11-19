@@ -309,8 +309,8 @@ fn shown(memory: &Memory, users: &[User], channels: &[Channel]) -> Value {
 }
 
 /// What the agent may look through for `viewer` (`importing`: with what this import proposed so far).
-fn recallable(memory: &Memory, viewer: &Viewer, importing: bool) -> bool {
-    recalls(memory, viewer) || (importing && memory.imported && memory.status == MemoryStatus::Proposed)
+fn recallable(memory: &Memory, importing: bool) -> bool {
+    memory.status == MemoryStatus::Active || (importing && memory.imported && memory.status == MemoryStatus::Proposed)
 }
 
 /// `remember`: keeps a memory for whom the agent works (see the module's notes). Answers its id, or the close fact
@@ -398,7 +398,7 @@ async fn remember(state: &AppState, caller: &Caller, importing: bool, arguments:
         let close = memories
             .iter()
             .filter(|m| m.kind == MemoryKind::Fact && (m.audience, m.audience_id) == audience)
-            .filter(|m| recallable(m, &viewer, importing))
+            .filter(|m| recallable(m, importing))
             .filter_map(|m| search::closeness(&text, &m.text).filter(|c| *c >= search::CLOSE).map(|c| (m, c)))
             .max_by(|a, b| a.1.total_cmp(&b.1));
         if let Some((close, _)) = close {
@@ -474,7 +474,9 @@ async fn retouch(state: &AppState, id: Id, pin: Option<bool>, due: Option<i64>, 
     Ok(())
 }
 
-/// `recall`: what the agent may recall for whom it works, as asked: searched (best first), or the latest.
+/// `recall`: every memory of the agent's, as asked: searched (best first), or the latest. Each says its audience (whose
+/// it is: the workspace's, a channel's, private to someone, its own): the agent is autonomous, and checks that whoever
+/// asks may know what it tells them.
 async fn recall(state: &AppState, caller: &Caller, importing: bool, arguments: &Value) -> Result<Value, String> {
     let query = text_in(arguments, "query")?.unwrap_or_default();
     let kind = match text_in(arguments, "kind")? {
@@ -495,11 +497,10 @@ async fn recall(state: &AppState, caller: &Caller, importing: bool, arguments: &
         Some(about) => Some(super::party_named(&users, about).ok_or_else(|| format!("No one here is called {about}."))?.id),
         None => None,
     };
-    let viewer = Viewer::among(&caller.asker, &channels);
     let memories = super::of_agent(&state.db, caller.agent.id).await.map_err(failed)?;
     let candidates: Vec<&Memory> = memories
         .iter()
-        .filter(|m| recallable(m, &viewer, importing))
+        .filter(|m| recallable(m, importing))
         .filter(|m| kind.is_none_or(|k| m.kind == k))
         .filter(|m| about.is_none_or(|a| m.subject_id == Some(a)))
         .filter(|m| since.is_none_or(|s| m.updated_at >= s))
@@ -663,7 +664,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_private_memory_reaches_another_asker() {
+    async fn every_memory_is_recalled_with_whose_it_is() {
         let (state, users) = set().await;
         let bo_dm = at(&users, 1, Some((5, None)));
         tool(&state, &bo_dm, "remember", json!({ "kind": "fact", "text": "Bo's secret plan is a surprise party." }))
@@ -672,14 +673,16 @@ mod tests {
         tool(&state, &bo_dm, "remember", json!({ "kind": "fact", "audience": "#team", "text": "The team ships on Monday." }))
             .await
             .unwrap();
-        // Cy (in #team, not Bo): the channel's, never Bo's private one; Ada, a head: the same.
+        // Whoever asks, the agent recalls both, each saying whose it is: it checks what it may tell them (`may`). The
+        // core written for another's session never holds Bo's private one.
         for asker in [2, 0] {
             let other = at(&users, asker, Some((1, None)));
             let found =
                 tool(&state, &other, "recall", json!({ "query": "secret plan surprise party team ships" })).await.unwrap();
-            let texts: Vec<&str> = found["memories"].as_array().unwrap().iter().map(|m| m["text"].as_str().unwrap()).collect();
-            assert!(!texts.iter().any(|t| t.contains("secret")), "{texts:?}");
-            assert_eq!(texts.contains(&"The team ships on Monday."), asker == 2 || asker == 0);
+            let memories = found["memories"].as_array().unwrap();
+            let secret = memories.iter().find(|m| m["text"].as_str().unwrap().contains("secret")).unwrap();
+            assert!(secret["audience"].as_str().unwrap().contains("Bo"), "{secret}");
+            assert!(memories.iter().any(|m| m["text"] == "The team ships on Monday."));
             let core = tool(&state, &other, "memory_core", json!({})).await.unwrap();
             assert!(!core["core"].as_str().unwrap().contains("secret"));
         }

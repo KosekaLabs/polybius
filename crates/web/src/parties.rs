@@ -7,9 +7,10 @@
 //! an agent while subagents of its run, a tag of their number and a robot. Everyone's presence follows one rule, people
 //! and agents alike (the server's, `presence.rs`): a green dot on the picture while they are online, a grey one while
 //! they are idle, none while they are offline. Under the name, only what they are doing wherever it happens (never
-//! where): writing, recording or attaching a file, an agent thinking or using tools; else `Online`, `Idle for 12 min`
-//! or `Last online 3 h ago`. Of someone writing, the server says only to whom, as one may know it:
-//! to oneself ("Writing…"), to an agent ("Grinding…"), or anything else ("Chatting…"). Each entry opens its party's
+//! where): writing, recording or attaching a file, an agent thinking or, while a tool use of its own is under way, its
+//! kind in a word (`Reading…`, `Executing…`); else `Online`, `Idle for 12 min` or `Last online 3 h ago`. Of someone
+//! writing, the server says only to whom, as one may know it: to oneself ("Writing…"), to an agent ("Grinding…"), or
+//! anything else ("Chatting…"). Each entry opens its party's
 //! profile (`profile.rs`) from a button shown on hover at its end, or from a long press on a touch screen. (A head stops
 //! an agent's work in the settings, Agents: `manage.rs`.) In a conversation, what people do there shows above
 //! one's editable bubble, unless their live draft shows it; an agent's work never does. A direct conversation's header
@@ -17,7 +18,7 @@
 
 use gloo_timers::callback::Interval;
 use polybius_protocol::{
-    Activity, Channel, ChannelKind, Device, Event, Id, NewDirect, OnDevice, PartyStatus, Presence, Role, WritingTo,
+    Activity, Channel, ChannelKind, Device, Event, Id, NewDirect, OnDevice, PartyStatus, Presence, Role, ToolUse, WritingTo,
 };
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -168,17 +169,32 @@ fn doing(activity: Activity) -> &'static str {
     }
 }
 
-/// What an agent is doing, in a word or two, as it goes on (`Thinking…`): using tools while a tool use of its own is
-/// under way, else thinking while a turn of its runs. None while it rests, or while only its subagents work (their
-/// count shows apart).
+/// The kind of tool use an agent has under way, in a word (`Reading…`).
+fn tool_words(tool: ToolUse) -> &'static str {
+    match tool {
+        ToolUse::Reading => tr("Reading…"),
+        ToolUse::Editing => tr("Editing…"),
+        ToolUse::Executing => tr("Executing…"),
+        ToolUse::Searching => tr("Searching…"),
+        ToolUse::Browsing => tr("Browsing…"),
+        ToolUse::Delegating => tr("Delegating…"),
+        ToolUse::Planning => tr("Planning…"),
+        ToolUse::Remembering => tr("Remembering…"),
+        ToolUse::Writing => tr("Writing…"),
+        ToolUse::Working => tr("Working…"),
+    }
+}
+
+/// What an agent is doing, in a word, as it goes on (`Thinking…`): while a tool use of its own is under way, its kind
+/// (`Reading…`, `Executing…`; an older server says only that one is: working), else thinking while a turn of its
+/// runs. None while it rests, or while only its subagents work (their count shows apart).
 pub fn agent_state(status: Option<&PartyStatus>) -> Option<&'static str> {
     let status = status?;
-    if status.tools {
-        Some(tr("Using tools…"))
-    } else if status.thinking {
-        Some(tr("Thinking…"))
-    } else {
-        None
+    match status.tool {
+        Some(tool) => Some(tool_words(tool)),
+        None if status.tools => Some(tr("Working…")),
+        None if status.thinking => Some(tr("Thinking…")),
+        None => None,
     }
 }
 
@@ -821,8 +837,8 @@ mod tests {
         assert_eq!(line(&recording), "Recording…");
         let thinking = PartyStatus { presence: Presence::Online, thinking: true, ..PartyStatus::default() };
         assert_eq!(line(&thinking), "Thinking…");
-        let tools = PartyStatus { tools: true, ..thinking.clone() };
-        assert_eq!(line(&tools), "Using tools…");
+        let tools = PartyStatus { tools: true, tool: Some(ToolUse::Executing), ..thinking.clone() };
+        assert_eq!(line(&tools), "Executing…");
         for status in [writes(Some(WritingTo::You)), recording, thinking, tools] {
             assert_eq!(line(&status), line_under_name(Some(&status), now, 0));
             assert_eq!(doing_words(Some(&status)).as_deref(), Some(line(&status).as_str()));
@@ -882,8 +898,31 @@ mod tests {
     fn an_agent_thinks_or_uses_tools() {
         let thinking = PartyStatus { thinking: true, ..PartyStatus::default() };
         assert_eq!(agent_state(Some(&thinking)), Some("Thinking…"));
+        // A tool use of its own under way: its kind, in a word.
+        let using = |tool| PartyStatus { thinking: true, tools: true, tool: Some(tool), ..PartyStatus::default() };
+        let words = [
+            (ToolUse::Reading, "Reading…"),
+            (ToolUse::Editing, "Editing…"),
+            (ToolUse::Executing, "Executing…"),
+            (ToolUse::Searching, "Searching…"),
+            (ToolUse::Browsing, "Browsing…"),
+            (ToolUse::Delegating, "Delegating…"),
+            (ToolUse::Planning, "Planning…"),
+            (ToolUse::Remembering, "Remembering…"),
+            (ToolUse::Writing, "Writing…"),
+            (ToolUse::Working, "Working…"),
+        ];
+        for (tool, said) in words {
+            assert_eq!(agent_state(Some(&using(tool))), Some(said));
+            assert_eq!(doing_words(Some(&using(tool))).as_deref(), Some(said));
+        }
+        // An older server says only that one is under way: working.
         let tools = PartyStatus { thinking: true, tools: true, ..PartyStatus::default() };
-        assert_eq!(agent_state(Some(&tools)), Some("Using tools…"));
+        assert_eq!(agent_state(Some(&tools)), Some("Working…"));
+        // Its draft changing comes first, said by to whom it writes.
+        let drafting =
+            PartyStatus { activity: Some(Activity::Typing), writing_to: Some(WritingTo::Others), ..using(ToolUse::Reading) };
+        assert_eq!(doing_words(Some(&drafting)).as_deref(), Some("Chatting…"));
         // Its subagents alone at work leave it at rest: their count shows apart.
         let tasks = PartyStatus { subagents: 2, ..PartyStatus::default() };
         assert_eq!(agent_state(Some(&tasks)), None);

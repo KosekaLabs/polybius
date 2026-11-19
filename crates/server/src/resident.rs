@@ -23,12 +23,12 @@ use std::{
     process::Stdio,
     sync::{
         Arc, LazyLock, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
 
-use polybius_protocol::Id;
+use polybius_protocol::{Id, ToolUse};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines},
     process::{Child, ChildStdin, ChildStdout, Command},
@@ -36,7 +36,7 @@ use tokio::{
 };
 
 use crate::{
-    harness::{HarnessEvent, Protocol},
+    harness::{HarnessEvent, OwnTools, Protocol},
     jobs::{Place, step},
     layout::Layout,
 };
@@ -216,8 +216,8 @@ struct Session {
     phase: watch::Sender<Phase>,
     /// The end of what it wrote on its error output.
     stderr: Mutex<Vec<u8>>,
-    /// How many of its own tool uses are under way in the turn that runs (read only by `activity`).
-    tools: AtomicUsize,
+    /// Its own tool uses under way in the turn that runs.
+    tools: Mutex<OwnTools>,
     /// Its harness's protocol: what goes in on its input, what its output means.
     protocol: Mutex<Box<dyn Protocol>>,
     /// Its protocol has events of its own making (a turn begun as a message was written, see `Protocol::noted`).
@@ -237,9 +237,13 @@ impl Session {
         *self.limits.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn tools(&self) -> std::sync::MutexGuard<'_, OwnTools> {
+        self.tools.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Whether something of it is seen at work beside its turn's words: a tool use of its own under way, or a subagent.
     fn working(&self) -> bool {
-        self.tools.load(Ordering::SeqCst) > 0 || crate::subagents::at_work_in(self.place) > 0
+        self.tools().count() > 0 || crate::subagents::at_work_in(self.place) > 0
     }
 
     /// Whether it should close now, and why.
@@ -329,17 +333,17 @@ pub fn asker(place: Place) -> Option<Id> {
     find(place).map(|session| session.asker)
 }
 
-/// What each live session is doing, read only: its place, whether a turn runs or a message waits for one, whether a
-/// tool use of its own is under way in the turn, and how many subagents run (as `subagents` counts them for its limit:
-/// never its background commands).
-pub fn activity() -> Vec<(Place, bool, bool, usize)> {
+/// What each live session is doing, read only: its place, whether a turn runs or a message waits for one, while a tool
+/// use of its own is under way in the turn the kind of the latest begun, and how many subagents run (as `subagents`
+/// counts them for its limit: never its background commands).
+pub fn activity() -> Vec<(Place, bool, Option<ToolUse>, usize)> {
     let sessions: Vec<(Place, Arc<Session>)> = live().iter().map(|(place, s)| (*place, s.clone())).collect();
     sessions
         .into_iter()
         .map(|(place, session)| {
             let state = *session.state();
-            let tools = state.running && session.tools.load(Ordering::SeqCst) > 0;
-            (place, state.running || state.pending > 0, tools, crate::subagents::at_work_in(place))
+            let tool = if state.running { session.tools().latest() } else { None };
+            (place, state.running || state.pending > 0, tool, crate::subagents::at_work_in(place))
         })
         .collect()
 }
@@ -396,7 +400,7 @@ pub fn spawn(
         check: Notify::new(),
         phase: watch::Sender::new(Phase::Starting),
         stderr: Mutex::new(Vec::new()),
-        tools: AtomicUsize::new(0),
+        tools: Mutex::new(OwnTools::default()),
         protocol: Mutex::new(protocol),
         noted: Notify::new(),
     });
@@ -672,15 +676,6 @@ pub fn happenings(events: Vec<HarnessEvent>, layout: &Layout) -> Vec<Happening> 
         .collect()
 }
 
-/// How many of its own tool uses a session's events begin and end.
-fn own_tools(events: &[HarnessEvent]) -> (usize, usize) {
-    events.iter().fold((0, 0), |(began, ended), event| match event {
-        HarnessEvent::Tool { own: true, .. } => (began + 1, ended),
-        HarnessEvent::ToolDone { .. } => (began, ended + 1),
-        _ => (began, ended),
-    })
-}
-
 /// Takes one line of a session's output: its state follows, and what it means goes to `events`. Any line it writes
 /// shows it alive.
 fn take(session: &Session, place: Place, line: &str, layout: &Layout, events: &mpsc::UnboundedSender<(Place, Happening)>) {
@@ -700,15 +695,12 @@ fn take_events(
 ) {
     for event in &said {
         crate::subagents::took(place, event);
-    }
-    let (began, ended) = own_tools(&said);
-    if began + ended > 0 {
-        let _ = session.tools.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| Some(n.saturating_sub(ended) + began));
+        session.tools().took(event);
     }
     for happening in happenings(said, layout) {
         // (A turn starts and ends with none of its tool uses under way, whatever was missed.)
         if matches!(happening, Happening::Turn | Happening::Result { .. }) {
-            session.tools.store(0, Ordering::SeqCst);
+            session.tools().clear();
         }
         let (idle, first) = {
             let mut state = session.state();
@@ -857,7 +849,8 @@ pub(crate) mod tests {
 
     /// How many of its own tool uses a line of Claude Code's begins and ends (none for a line that holds neither).
     fn tool_calls(line: &str) -> Option<(usize, usize)> {
-        Some(own_tools(&crate::harness::claude_code::tests::read(line))).filter(|(began, ended)| began + ended > 0)
+        let events = crate::harness::claude_code::tests::read(line);
+        Some(crate::harness::claude_code::tests::own_tools(&events)).filter(|(began, ended)| began + ended > 0)
     }
 
     /// A user message, as the line Claude Code reads on its input (without the line's end).

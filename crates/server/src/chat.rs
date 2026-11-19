@@ -163,11 +163,6 @@ pub async fn all_channels(db: &Db) -> ApiResult<Vec<Channel>> {
     channels_where(db, "c.kind = 'channel' AND c.archived_at IS NULL", ()).await
 }
 
-/// Every conversation `user` is in (channels and direct conversations; an archived channel aside).
-pub async fn conversations_of(db: &Db, user: Id) -> ApiResult<Vec<Channel>> {
-    channels_where(db, "c.id IN (SELECT channel_id FROM members WHERE user_id = ?1) AND c.archived_at IS NULL", [user]).await
-}
-
 /// The channels the admin archived, by name.
 pub async fn archived_channels(db: &Db) -> ApiResult<Vec<Channel>> {
     channels_where(db, "c.kind = 'channel' AND c.archived_at IS NOT NULL", ()).await

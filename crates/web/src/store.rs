@@ -376,8 +376,6 @@ pub struct Store {
     pub activities: Signal<Vec<PlaceActivity>>,
     /// The drafts the others share live in the conversations the person is in.
     pub shared_drafts: Signal<Vec<SharedDraft>>,
-    /// Whether the person's own drafts show live to the others.
-    pub live_drafts: Signal<bool>,
     /// The commit the server was built from, as it last said (`version.rs` compares it with the client's).
     pub server_version: Signal<Option<String>>,
     /// Whether an update of Polybius, or a newer version of it, is out (told only to those who may update): a quiet
@@ -474,7 +472,6 @@ impl Store {
             statuses: create_signal(HashMap::new()),
             activities: create_signal(Vec::new()),
             shared_drafts: create_signal(Vec::new()),
-            live_drafts: create_signal(true),
             server_version: create_signal(None),
             update_available: create_signal(false),
             held: create_signal(None),
@@ -691,7 +688,6 @@ impl Store {
         self.activities.set(workspace.activities);
         let (mine, others): (Vec<SharedDraft>, Vec<SharedDraft>) = workspace.drafts.into_iter().partition(|d| d.user_id == me);
         self.shared_drafts.set(others);
-        self.live_drafts.set(workspace.live_drafts);
         crate::drafts::adopt(*self, mine);
         let joined: HashSet<Id> = self.channels.with_untracked(|cs| cs.iter().map(|c| c.id).collect());
         self.standing.update(|s| {

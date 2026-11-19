@@ -54,6 +54,8 @@ struct Ledger {
     uses: HashMap<String, (Place, Stage)>,
     /// The background tasks of subagents, by task id, with their tool use's id (their ends may name only the task).
     tasks: HashMap<String, String>,
+    /// What each was started for, as its tool use said (shown by the agent's `sessions` tool).
+    descriptions: HashMap<String, String>,
 }
 
 static LEDGER: LazyLock<Mutex<Ledger>> = LazyLock::new(Mutex::default);
@@ -76,14 +78,18 @@ impl Ledger {
     fn end(&mut self, id: &str) {
         self.uses.remove(id);
         self.tasks.retain(|_, use_id| use_id != id);
+        self.descriptions.remove(id);
     }
 
     /// What one event of the harness's (in `place`) says of its subagents.
     fn took(&mut self, place: Place, event: &HarnessEvent) {
         match event {
             // (A subagent's own tool uses start nothing: subagents have none.)
-            HarnessEvent::Tool { id: Some(id), kind: ToolKind::Subagent { .. }, own: true } => {
+            HarnessEvent::Tool { id: Some(id), kind: ToolKind::Subagent { description }, own: true } => {
                 self.uses.entry(id.clone()).or_insert((place, Stage::Asked));
+                if !description.is_empty() {
+                    self.descriptions.insert(id.clone(), description.clone());
+                }
             }
             // Its tool answered: a subagent in the foreground ended (or was refused); one in the background goes on.
             HarnessEvent::ToolDone { id: Some(id) } => {
@@ -155,6 +161,23 @@ pub fn at_work_of(agent: Id) -> usize {
 /// How many subagents are at work in `place`: what the sidebar and presence count, as the gate does.
 pub fn at_work_in(place: Place) -> usize {
     ledger().uses.values().filter(|(at, stage)| *at == place && *stage != Stage::Asked).count()
+}
+
+/// The subagents at work in `place` (let in, or in the background), each with what it was started for and whether it
+/// runs in the background: for the agent's `sessions` tool.
+pub fn in_place(place: Place) -> Vec<(String, bool)> {
+    let ledger = ledger();
+    let mut found: Vec<(String, bool)> = ledger
+        .uses
+        .iter()
+        .filter(|(_, (at, stage))| *at == place && *stage != Stage::Asked)
+        .map(|(id, (_, stage))| {
+            let description = ledger.descriptions.get(id).cloned().unwrap_or_else(|| "a subagent".to_owned());
+            (description, *stage == Stage::Background)
+        })
+        .collect();
+    found.sort();
+    found
 }
 
 /// What the agent is told of its limit as a turn begins.

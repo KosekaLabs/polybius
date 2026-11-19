@@ -24,13 +24,11 @@ use crate::{
 
 /// A fetch counts again only this long after the person's last one of that file and kind (a minute).
 const AGAIN_AFTER: i64 = 60 * 1000;
-/// How long telling the agent waits for other work in the place to end (ten minutes).
-const WAIT_AT_MOST: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// What the agent's instructions say of it.
-pub const TOLD: &str = "\n\nWhen someone downloads a file you sent, Polybius tells you so once (where you sent it, for you \
-     alone: no one sees it): act on it only if it matters (they now have what you meant them to get); otherwise answer \
-     only the word quiet, and nothing is posted.";
+pub const TOLD: &str = "\n\nWhen someone downloads a file you sent while a turn of yours runs where you sent it, \
+     Polybius tells you so once, for you alone (no one sees it): act on it only if it matters (they now have what you \
+     meant them to get). Your `downloads` tool looks it up whenever you need it.";
 
 /// How a person fetched a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,7 +214,7 @@ fn words(person: &User, file: &str, message: Id, here: bool, from: &str, at: i64
 /// as `told::deliver` does, waiting ten minutes at most for other work there.
 async fn tell(state: &AppState, agent: &User, person: &User, file: &Attachment, message: &Message, at: i64) {
     let what = format!("that {} downloaded file {}", person.username, file.id);
-    let Some((own, config)) = crate::told::as_agent(state, agent, &what).await else { return };
+    let Some((own, _)) = crate::told::as_agent(state, agent, &what).await else { return };
     let state = &own;
     let Ok(Some(sent_in)) = crate::chat::channel_by_id(&state.db, message.channel_id).await else { return };
     let from = crate::agent_tools::place_name(state, &sent_in, agent.id).await.unwrap_or_else(|| "a conversation".into());
@@ -228,8 +226,13 @@ async fn tell(state: &AppState, agent: &User, person: &User, file: &Attachment, 
         }
     };
     let here = channel.id == sent_in.id;
-    let say = |joined| words(person, &file.name, message.id, here, &from, at, joined);
-    crate::told::deliver_as_work(state, &config, agent, person, &channel, thread, at, &say, WAIT_AT_MOST, &what).await;
+    // (Only into a turn of its under way there: a turn of its own would read its whole context again for a notice it can
+    // look up itself, with `downloads`, whenever it matters.)
+    if crate::work::tell_turn((channel.id, thread), agent.id, &words(person, &file.name, message.id, here, &from, at, true))
+        .await
+    {
+        tracing::info!("{} is told in its turn {what}", agent.username);
+    }
 }
 
 #[cfg(test)]

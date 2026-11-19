@@ -133,6 +133,11 @@ impl Drafts {
         self.agents.insert(agent);
     }
 
+    /// The words of the draft `key`, if there is one.
+    pub fn body(&self, key: Key) -> Option<String> {
+        self.kept.get(&key).map(|kept| kept.body.clone())
+    }
+
     /// Who sees a draft of `writer`'s among `others`, the place's other members: all of them for an agent's draft, only
     /// the agents for a person's.
     fn seers(&self, writer: Id, others: &[Id]) -> Arc<[Id]> {
@@ -392,11 +397,22 @@ pub async fn take(state: &AppState, connection: u64, me: Id, update: DraftUpdate
         _ => crate::files::unsent_of(&state.db, me, &wanted).await.unwrap_or_default(),
     };
     let now = crate::db::now();
+    let before = state.live.drafts(|d| d.body(key)).unwrap_or_default();
+    let after = update.body.clone();
     let outcome = state.live.drafts(|d| d.update(me, connection, update, attachments, &audience.members, now));
     tell(state, outcome.told);
-    // (An agent in the place may be told someone started writing there, see `writing`.)
+    // (An agent is told that someone writes to it: in their direct conversation, or a channel's draft that comes to
+    // mention it, see `writing`.)
     if outcome.began {
         crate::writing::began(state, me, key.1, key.2);
+    }
+    if after != before && after.contains('@') && !state.live.drafts(|d| d.is_agent(me)) {
+        let agents: Vec<(Id, String)> = crate::agents::all(state).await.into_iter().map(|a| (a.id, a.username)).collect();
+        let mentioned = crate::writing::newly_mentioned(&agents, &before, &after);
+        let in_channel = matches!(crate::chat::channel_by_id(&state.db, key.1).await, Ok(Some(c)) if c.kind == polybius_protocol::ChannelKind::Channel);
+        if in_channel {
+            crate::writing::mentioned(state, me, key.1, key.2, mentioned);
+        }
     }
     if let Some(on) = outcome.typing {
         typing(state, me, key.1, key.2, on, audience).await;
@@ -968,6 +984,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_persons_typing_lapses_though_the_draft_stays() {
+        let (state, data) = workspace("lapse").await;
+        let general = members_of(&state, 1).await;
+        let typing = || state.live.track(|t| t.status(1, 2, crate::db::now()).activity) == Some(Activity::Typing);
+        let draft = |body: &str| DraftUpdate { channel_id: 1, body: body.into(), ..DraftUpdate::default() };
+        take(&state, 1, 1, draft("Almost done"), general.clone()).await;
+        assert!(typing());
+        // A few seconds after her last change she no longer writes, though her draft is still there.
+        state.live.track(|t| t.sweep(crate::db::now() + TYPING_LASTS));
+        assert!(!typing());
+        assert_eq!(state.live.drafts(|d| d.seen_by(1, &HashSet::new())).len(), 1);
+        // The same draft told again (her page connecting again) is no change: no writing.
+        take(&state, 2, 1, draft("Almost done"), general.clone()).await;
+        assert!(!typing());
+        // A change is.
+        take(&state, 2, 1, draft("Almost done."), general).await;
+        assert!(typing());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
     async fn a_persons_draft_never_reaches_another_person() {
         let (state, data) = workspace("people").await;
         let users = crate::auth::all_users(&state.db).await.unwrap();
@@ -989,7 +1027,7 @@ mod tests {
         let axum::Json(shown) =
             crate::chat::workspace(axum::extract::State(state.clone()), crate::auth::CurrentUser(bo.clone())).await.unwrap();
         assert!(shown.drafts.is_empty(), "{:?}", shown.drafts);
-        // The agent reads it, with its tool.
+        // Nor does the agent read it: it has no tool for others' drafts (it is told only that someone writes to it).
         let caller = crate::agent_tools::Caller {
             asker: users[0].clone(),
             agent: agent.clone(),
@@ -997,10 +1035,9 @@ mod tests {
             place: None,
         };
         let calls = crate::agent_tools::Calls::default();
-        let read = crate::agent_tools::call(&state, &caller, &calls, "drafts", &serde_json::json!({ "from": "#general" }))
-            .await
-            .unwrap();
-        assert!(read.to_string().contains(secret), "{read}");
+        let asked = serde_json::json!({ "from": "#general" });
+        let read = crate::agent_tools::call(&state, &caller, &calls, "drafts", &asked).await;
+        assert!(read.unwrap_err().contains("no tool called drafts"));
         // An agent's draft reaches the people there: live, and in their workspace.
         let answer = "Here is the plan";
         let general = members_of(&state, 1).await;

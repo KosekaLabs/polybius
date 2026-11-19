@@ -447,10 +447,51 @@ pub enum WritingTo {
     You,
 }
 
+/// The kind of tool use of its own an agent has under way, in one word beside its name (`Reading…`), whatever harness
+/// it works through: reading (a file, or a workspace tool that looks something up), editing a file, executing a command,
+/// searching (files, or its tools), browsing the web, delegating to a subagent, planning, remembering (its memory
+/// tools), writing a message (its tools that write one), or anything else, working. A kind an older client does not
+/// know reads as working.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolUse {
+    Reading,
+    Editing,
+    Executing,
+    Searching,
+    Browsing,
+    Delegating,
+    Planning,
+    Remembering,
+    Writing,
+    #[default]
+    #[serde(other)]
+    Working,
+}
+
+impl ToolUse {
+    /// The kind in a word, as the protocol says it (`reading`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ToolUse::Reading => "reading",
+            ToolUse::Editing => "editing",
+            ToolUse::Executing => "executing",
+            ToolUse::Searching => "searching",
+            ToolUse::Browsing => "browsing",
+            ToolUse::Delegating => "delegating",
+            ToolUse::Planning => "planning",
+            ToolUse::Remembering => "remembering",
+            ToolUse::Writing => "writing",
+            ToolUse::Working => "working",
+        }
+    }
+}
+
 /// A party as everyone sees them, wherever they are: whether they are here (and when they were last online, since when
 /// they are idle, and on which devices), what they are doing now (never where), and for an agent, whether a turn
-/// of its runs, whether a tool use of its own is under way in it, and how many of its subagents run. The server tells
-/// each one looking to whom the party writes, in its own terms (`writing_to`), and nothing more of where.
+/// of its runs, whether a tool use of its own is under way in it (and of which kind), and how many of its subagents
+/// run. The server tells each one looking to whom the party writes, in its own terms (`writing_to`), and nothing more
+/// of where.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartyStatus {
     pub user_id: Id,
@@ -470,8 +511,12 @@ pub struct PartyStatus {
     pub writing_to: Option<WritingTo>,
     #[serde(default)]
     pub thinking: bool,
+    /// Whether a tool use of its own is under way in its turn (kept for older clients: `tool` says which kind).
     #[serde(default)]
     pub tools: bool,
+    /// While a tool use of its own is under way in its turn, the kind of the latest begun (none from an older server).
+    #[serde(default)]
+    pub tool: Option<ToolUse>,
     #[serde(default)]
     pub subagents: u32,
     /// The devices a person is on (none for an agent, nor while offline): while they are online, those used in the

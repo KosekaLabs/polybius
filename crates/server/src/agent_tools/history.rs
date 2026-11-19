@@ -90,7 +90,7 @@ mod tests {
     use crate::{agent_tools::tests::caller, auth::CurrentUser};
 
     #[tokio::test]
-    async fn edits_show_what_changed_and_when_to_whoever_may_see_it() {
+    async fn edits_show_what_changed_and_when() {
         let (state, data, users) = crate::agent_tools::tests::workspace("edits-tool").await;
         let bo = &users[1];
         let say =
@@ -117,11 +117,11 @@ mod tests {
         // Its text now, when asked.
         let with_text = ask(1, json!({ "message": posted.id, "text": true })).await.unwrap();
         assert_eq!(with_text["text"], "Can you fix the build on dev?");
-        // Only for whom may see it: Ada (a head) may; #general's message is not Cy's to look into.
+        // Wherever the agent is, whoever asks (it checks what it may tell them).
         assert!(ask(0, json!({ "message": posted.id })).await.is_ok());
         let say = NewMessage { body: "In #general.".into(), thread_root: None, attachments: Vec::new(), anchor: None };
         let (general, _) = crate::chat::post_anchored(&state, 1, bo, say, None).await.unwrap();
-        assert!(ask(2, json!({ "message": general.id })).await.unwrap_err().contains("is not in #general"));
+        assert!(ask(2, json!({ "message": general.id })).await.is_ok());
         // Bo and Cy's own conversation is never the agent's.
         assert!(ask(1, json!({ "message": 3 })).await.unwrap_err().contains("not yours"));
         assert!(ask(1, json!({})).await.unwrap_err().contains("Give the message's id"));
