@@ -22,9 +22,9 @@
 	--pkb-key-other: color-mix(in srgb, rgb(var(--border)) 86%, transparent);
 	--pkb-key-shade: 0 1px 0 rgb(0 0 0 / 0.16);
 
-	/* In the app's own layer (keyboard.js puts it in `.app-root`): over the conversation, a thread (45 on a phone), the
-	   sidebar's veil (47) and the sidebar (48), which stops above it (styles.css); under the dialogs (70) and, outside
-	   the app, the menus, notices and previews, which all lie over the app. */
+	/* In the app's own layer (keyboard.js puts it in `.app-root`): over the conversation and a thread (45 on a phone);
+	   under the sidebar's veil (50) and the sidebar (51), which come in over it at their whole height (styles.css),
+	   the dialogs (70) and, outside the app, the menus, notices and previews, which all lie over the app. */
 	position: fixed;
 	z-index: 49;
 	left: calc(var(--space, 10px) + env(safe-area-inset-left, 0px));

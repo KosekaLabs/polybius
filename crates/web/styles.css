@@ -518,11 +518,11 @@
 			border-bottom-left-radius: var(--radius-foot);
 		}
 
-		/* (Over a thread, which covers the conversation on a phone. With Polybius's own keyboard up, it stops above it, as
-		   the message box does: the keyboard stands over the sidebar and its veil, keyboard.css.) */
+		/* (Over a thread, which covers the conversation on a phone, and over Polybius's own keyboard (49, keyboard.css),
+		   with its veil: the sidebar keeps its whole height whatever the keyboard does, and comes in over it.) */
 		.sidebar-pane {
-			z-index: 48;
-			bottom: calc(var(--space) + var(--safe-bottom) + var(--keyboard-lift, 0px));
+			z-index: 51;
+			bottom: calc(var(--space) + var(--safe-bottom));
 		}
 
 		.sidebar-pane.closed {
@@ -557,7 +557,7 @@
 		.sidebar-veil {
 			position: fixed;
 			inset: 0;
-			z-index: 47;
+			z-index: 50;
 			visibility: hidden;
 			pointer-events: none;
 			opacity: 0;
