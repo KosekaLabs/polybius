@@ -860,8 +860,21 @@ async fn start_with(
     // (A new session begins with the workspace's instructions and the conduct as they are: what waited to tell the one
     // before of their change is said to no one.)
     take_waiting(at);
-    resident::spawn(at, asker.id, command, harness.protocol(true), state.layout.clone(), events, limits)
-        .map_err(|e| format!("{} could not be started: {e}", harness.kind().name()))?;
+    // Kept apart from the server by a keeper, it lives on through the server's restarts (see `keeper`).
+    // (Should its keeper not start, it runs as the server's own child, as before keepers: it ends with the server.)
+    let kept = if crate::keeper::enabled() {
+        let socket = state.layout.session_sockets(at).join(crate::keeper::SOCKET);
+        let (layout, sender) = (state.layout.clone(), events.clone());
+        let kept = resident::spawn_kept(at, asker.id, &command, harness.protocol(true), layout, sender, limits, &socket).await;
+        kept.inspect_err(|problem| tracing::warn!("The agent's session in channel {} has no keeper: {problem}", at.0)).ok()
+    } else {
+        None
+    };
+    let spawned = match kept {
+        Some(()) => Ok(()),
+        None => resident::spawn(at, asker.id, command, harness.protocol(true), state.layout.clone(), events, limits),
+    };
+    spawned.map_err(|e| format!("{} could not be started: {e}", harness.kind().name()))?;
     handle.shared().slot = slot.take();
     handles().insert(at, handle.clone());
     let task = Task {

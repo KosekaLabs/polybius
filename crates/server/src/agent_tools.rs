@@ -112,6 +112,8 @@ impl Following {
 /// outside the agent's), and what its calls share.
 pub struct Tools {
     socket: PathBuf,
+    /// Its socket is in a resident session's own folder of sockets (see `approvals::listen_in`).
+    in_folder: bool,
     program: PathBuf,
     listening: tokio::task::JoinHandle<()>,
     state: AppState,
@@ -231,8 +233,17 @@ impl Calls {
 impl Tools {
     /// Opens the socket for a piece of work for `caller`.
     pub fn open(state: &AppState, caller: Caller) -> Result<Tools, String> {
+        Self::open_in(state, caller, None)
+    }
+
+    /// Opens the socket for a piece of work for `caller`, in a resident session's own folder of sockets if given (see
+    /// `approvals::listen_in`).
+    pub fn open_in(state: &AppState, caller: Caller, folder: Option<&Path>) -> Result<Tools, String> {
         let program = crate::approvals::own_program()?;
-        let (listener, socket) = crate::approvals::listen(state, "tools")?;
+        let (listener, socket) = match folder {
+            Some(folder) => crate::approvals::listen_in(folder, "workspace.sock")?,
+            None => crate::approvals::listen(state, "tools")?,
+        };
         let calls = Arc::new(Calls::default());
         let agent = caller.agent.id;
         let asker = Following::new(&caller.asker);
@@ -256,6 +267,7 @@ impl Tools {
         });
         Ok(Tools {
             socket,
+            in_folder: folder.is_some(),
             program,
             listening,
             state: state.clone(),
@@ -315,7 +327,7 @@ impl Tools {
     /// Adds the socket to the container's command (besides this program, bound read only at
     /// `approvals::RELAY_IN_CONTAINER`). Comes before the program in bubblewrap's arguments.
     pub fn bind(&self, command: &mut tokio::process::Command) {
-        command.arg("--bind").arg(self.socket.as_os_str()).arg(SOCKET_IN_CONTAINER);
+        crate::approvals::bind_socket(command, &self.socket, self.in_folder, SOCKET_IN_CONTAINER);
     }
 
     /// A turn ended in `at`: whether the agent posted or sent a message there during it (see `Calls::wrote_in`).

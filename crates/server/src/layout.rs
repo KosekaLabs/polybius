@@ -1032,6 +1032,12 @@ impl Layout {
         }
     }
 
+    /// A resident session's own folder of sockets, in `request_sockets`: its workspace tools', its approvals' and its
+    /// keeper's, at fixed names, so the server back from a restart opens them again where the session reaches them.
+    pub fn session_sockets(&self, place: Place) -> PathBuf {
+        self.request_sockets().join(format!("session-{}", place_name(place)))
+    }
+
     /// The server's private folder of the sockets each piece of work asks it through (approvals, workspace tools).
     pub fn request_sockets(&self) -> PathBuf {
         match self {

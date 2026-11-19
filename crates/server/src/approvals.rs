@@ -206,6 +206,8 @@ pub struct Place {
 /// outside the agent's), and the requests made through it.
 pub struct Desk {
     socket: PathBuf,
+    /// Its socket is in a resident session's own folder of sockets (see `listen_in`).
+    in_folder: bool,
     program: PathBuf,
     listening: tokio::task::JoinHandle<()>,
     asked: Arc<Mutex<Vec<Id>>>,
@@ -267,6 +269,44 @@ pub fn listen(state: &AppState, kind: &str) -> Result<(tokio::net::UnixListener,
     Ok((listener, socket))
 }
 
+/// Opens the socket `name` in a resident session's own folder of sockets (`folder`, see `Layout::session_sockets`),
+/// made anew if one was left there: the session's container sees the folder itself, so a socket opened again there (by
+/// the server back from a restart) is the one it reaches.
+pub fn listen_in(folder: &std::path::Path, name: &str) -> Result<(tokio::net::UnixListener, PathBuf), String> {
+    use std::os::unix::fs::PermissionsExt;
+    if !std::fs::symlink_metadata(folder).is_ok_and(|m| m.is_dir()) {
+        let _ = std::fs::remove_file(folder);
+        std::fs::create_dir_all(folder).map_err(|e| format!("could not make {}: {e}", folder.display()))?;
+    }
+    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("could not make {} private: {e}", folder.display()))?;
+    let socket = folder.join(name);
+    let _ = std::fs::remove_file(&socket);
+    let listener = tokio::net::UnixListener::bind(&socket).map_err(|e| format!("could not open {}: {e}", socket.display()))?;
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("could not make {} private: {e}", socket.display()))?;
+    Ok((listener, socket))
+}
+
+/// Where a resident session's own folder of sockets shows in its container.
+pub const SOCKETS_IN_CONTAINER: &str = "/run/polybius/sockets";
+
+/// Adds a socket to the container's command, at `in_container`: the socket itself, or, in a resident session's own
+/// folder of sockets, the folder (at `SOCKETS_IN_CONTAINER`) and a link to the socket in it, so the socket opened again
+/// there after a restart is the one the container reaches.
+pub fn bind_socket(command: &mut tokio::process::Command, socket: &std::path::Path, in_folder: bool, in_container: &str) {
+    match socket.parent().zip(socket.file_name()).filter(|_| in_folder) {
+        Some((folder, name)) => {
+            command.arg("--bind").arg(folder.as_os_str()).arg(SOCKETS_IN_CONTAINER);
+            let target = std::path::Path::new("sockets").join(name);
+            command.arg("--symlink").arg(target.as_os_str()).arg(in_container);
+        }
+        None => {
+            command.arg("--bind").arg(socket.as_os_str()).arg(in_container);
+        }
+    }
+}
+
 /// Whether a connection comes from the server's own user (the container runs as it).
 pub fn ours(stream: &tokio::net::UnixStream) -> bool {
     // SAFETY: geteuid has no preconditions and cannot fail.
@@ -275,10 +315,14 @@ pub fn ours(stream: &tokio::net::UnixStream) -> bool {
 }
 
 impl Desk {
-    /// Opens the socket for a piece of work in `place`.
-    pub fn open(state: &AppState, place: Place) -> Result<Desk, String> {
+    /// Opens the socket for a piece of work in `place`, in a resident session's own folder of sockets if given (see
+    /// `listen_in`).
+    pub fn open_in(state: &AppState, place: Place, folder: Option<&std::path::Path>) -> Result<Desk, String> {
         let program = own_program()?;
-        let (listener, socket) = listen(state, "work")?;
+        let (listener, socket) = match folder {
+            Some(folder) => listen_in(folder, "approve.sock")?,
+            None => listen(state, "work")?,
+        };
         let asked = Arc::new(Mutex::new(Vec::new()));
         let asker = Following::new(&place.asker);
         let asking = Asking { state: state.clone(), place: place.clone(), asked: asked.clone(), asker: asker.clone() };
@@ -300,7 +344,7 @@ impl Desk {
                 }
             }
         });
-        Ok(Desk { socket, program, listening, asked, asking })
+        Ok(Desk { socket, in_folder: folder.is_some(), program, listening, asked, asking })
     }
 
     /// How the piece of work asks directly, beside the socket (see `Asking`).
@@ -322,7 +366,7 @@ impl Desk {
     /// `RELAY_IN_CONTAINER`): the socket, the way out. (How long the harness lets a call of its wait is the driver's:
     /// `longest_wait`.) Comes before the program in bubblewrap's arguments.
     pub fn bind(&self, command: &mut tokio::process::Command) {
-        command.arg("--bind").arg(self.socket.as_os_str()).arg(SOCKET_IN_CONTAINER);
+        bind_socket(command, &self.socket, self.in_folder, SOCKET_IN_CONTAINER);
     }
 
     /// Closes the socket when the work ends: the calls still waiting are answered that their requests stay open, and
