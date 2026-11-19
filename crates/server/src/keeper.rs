@@ -122,12 +122,7 @@ pub fn main(spec: Option<&String>) -> mabe::Result<()> {
     let text = std::fs::read_to_string(path)?;
     let _ = std::fs::remove_file(path);
     let spec: Spec = serde_json::from_str(&text)?;
-    let mut fds = [0i32; 2];
-    // SAFETY: `fds` holds two descriptors for `pipe` to fill.
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        mabe::bail!("The keeper could not open a pipe: {}", std::io::Error::last_os_error());
-    }
-    let (read_end, write_end) = (fds[0], fds[1]);
+    let (read_end, write_end) = ready_pipe()?;
     // (Before any thread: the second process runs on, its own session's leader, apart from whoever started the
     // first.)
     // SAFETY: no thread runs yet in this process; the child goes on with its own runtime.
@@ -161,6 +156,18 @@ pub fn main(spec: Option<&String>) -> mabe::Result<()> {
             }
         }
     }
+}
+
+/// The pipe the keeper says it is ready on (its read end, its write end), both closed on exec: the session the keeper
+/// starts must not hold the write end, or the first process, which reads until it closes, would wait as long as the
+/// session lives (and the server give up on the keeper, leaving it behind).
+fn ready_pipe() -> mabe::Result<(i32, i32)> {
+    let mut fds = [0i32; 2];
+    // SAFETY: `fds` holds two descriptors for `pipe2` to fill.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        mabe::bail!("The keeper could not open a pipe: {}", std::io::Error::last_os_error());
+    }
+    Ok((fds[0], fds[1]))
 }
 
 /// The keeper's standard input and outputs go nowhere: it belongs to no terminal and no one reads them.
@@ -417,12 +424,21 @@ pub struct Link {
 
 /// The way to a keeper, shared: what goes to the session's input, and the server's word on what it took.
 #[derive(Clone)]
-pub struct Input(Arc<tokio::sync::Mutex<OwnedWriteHalf>>);
+pub struct Input {
+    writer: Arc<tokio::sync::Mutex<OwnedWriteHalf>>,
+    /// The keeper's process, as its socket says.
+    pid: Option<u32>,
+}
 
 impl Input {
     async fn say(&self, said: &Value) -> std::io::Result<()> {
-        let mut writer = self.0.lock().await;
+        let mut writer = self.writer.lock().await;
         send(&mut writer, said).await
+    }
+
+    /// The keeper's process (none if its socket did not say).
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
     }
 
     /// Writes `bytes` to the session's input.
@@ -451,6 +467,7 @@ impl Link {
     /// protocol it speaks (the caller takes only `VERSION`).
     pub async fn connect(socket: &Path) -> std::io::Result<(Link, u64)> {
         let stream = UnixStream::connect(socket).await?;
+        let pid = stream.peer_cred().ok().and_then(|cred| cred.pid()).and_then(|pid| u32::try_from(pid).ok());
         let (reader, writer) = stream.into_split();
         let mut lines = BufReader::new(reader).lines();
         let hello = tokio::time::timeout(READY_WITHIN, lines.next_line())
@@ -459,7 +476,7 @@ impl Link {
             .ok_or_else(|| std::io::Error::other("the keeper closed at once"))?;
         let hello: Value = serde_json::from_str(&hello).map_err(std::io::Error::other)?;
         let version = hello["hello"]["version"].as_u64().ok_or_else(|| std::io::Error::other("the keeper said no hello"))?;
-        let input = Input(Arc::new(tokio::sync::Mutex::new(writer)));
+        let input = Input { writer: Arc::new(tokio::sync::Mutex::new(writer)), pid };
         Ok((Link { lines, input }, version))
     }
 
@@ -518,18 +535,56 @@ pub async fn launch(command: &tokio::process::Command, socket: &Path) -> Result<
     };
     started.arg("session-keeper").arg(&spec_path);
     started.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-    let output = tokio::time::timeout(READY_WITHIN, started.output())
-        .await
-        .map_err(|_| "the keeper did not say it was ready in time".to_owned())?
-        .map_err(|e| format!("the keeper could not start: {e}"))?;
+    let output = tokio::time::timeout(READY_WITHIN, started.output()).await;
     let _ = std::fs::remove_file(&spec_path);
-    let said = String::from_utf8_lossy(&output.stdout);
-    if output.status.success() && said.trim().starts_with("ready ") {
-        Ok(())
-    } else {
-        let problem = String::from_utf8_lossy(&output.stderr);
-        Err(format!("the keeper did not start: {}", problem.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("no word")))
-    }
+    let problem = match output {
+        Err(_) => "the keeper did not say it was ready in time".to_owned(),
+        Ok(Err(e)) => format!("the keeper could not start: {e}"),
+        Ok(Ok(output)) => {
+            let said = String::from_utf8_lossy(&output.stdout);
+            if output.status.success() && said.trim().starts_with("ready ") {
+                return Ok(());
+            }
+            let problem = String::from_utf8_lossy(&output.stderr);
+            format!("the keeper did not start: {}", problem.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("no word"))
+        }
+    };
+    // (A keeper that started all the same, and the session it holds, are not left behind: the server runs the
+    // session itself instead.)
+    end_at(socket).await;
+    Err(problem)
+}
+
+/// Ends the keeper listening on `socket`, if one does, and the session it holds. Answers whether one did.
+async fn end_at(socket: &Path) -> bool {
+    let Ok(Ok((mut link, _))) = tokio::time::timeout(Duration::from_secs(5), Link::connect(socket)).await else {
+        return false;
+    };
+    let _ = link.input().kill().await;
+    // (Its session's end heard, the keeper ends too, rather than wait for a server to tell it to.)
+    let draining = async {
+        while let Ok(Some(said)) = link.next().await {
+            if let From::Out(seq, _) = said {
+                let _ = link.input().ack(seq).await;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(10), draining).await;
+    true
+}
+
+/// Why the last keeper the server started did not hold its session (none since this server started, or the last one
+/// did): said with the sessions that run as the server's own child instead (see `sessions`).
+static LAST_PROBLEM: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Notes how the last keeper went: `None` when it holds its session, else why not.
+pub fn note(problem: Option<&str>) {
+    *LAST_PROBLEM.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = problem.map(str::to_owned);
+}
+
+/// Why the last keeper started did not hold its session, if it did not.
+pub fn last_problem() -> Option<String> {
+    LAST_PROBLEM.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
 }
 
 /// Whether resident sessions are kept apart from the server (on unless `POLYBIUS_SESSION_KEEPERS` is `0`).
@@ -550,25 +605,47 @@ pub async fn end_left(sockets: &Path) -> usize {
         if !socket.exists() || crate::resident::is_live(place) {
             continue;
         }
-        match Link::connect(&socket).await {
-            Ok((mut link, _)) => {
-                let _ = link.input().kill().await;
-                let draining = async {
-                    while let Ok(Some(said)) = link.next().await {
-                        if let From::Out(seq, _) = said {
-                            let _ = link.input().ack(seq).await;
-                        }
-                    }
-                };
-                let _ = tokio::time::timeout(Duration::from_secs(10), draining).await;
-                ended += 1;
-            }
-            Err(_) => {
-                let _ = std::fs::remove_file(&socket);
-            }
+        if end_at(&socket).await {
+            ended += 1;
+        } else {
+            let _ = std::fs::remove_file(&socket);
         }
     }
     ended
+}
+
+/// Ends the keepers of this server's sessions (those started for a socket in `sockets`, an agent's folder of sockets)
+/// that hold none of its live sessions (`keep`: the processes of the keepers that do, see `resident::keepers`): one a
+/// server gave up on while it started, whose socket a later keeper of the same place took, is reached by no one else.
+/// Run once the sessions kept through a restart are taken back, before any other starts. Answers how many it ended.
+pub fn sweep(sockets: &Path, keep: &std::collections::HashSet<u32>) -> usize {
+    let Ok(entries) = std::fs::read_dir("/proc") else { return 0 };
+    let own = std::process::id();
+    let mut ended = 0;
+    for entry in entries.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+        if pid == own || keep.contains(&pid) {
+            continue;
+        }
+        let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else { continue };
+        if !keeps_for(&cmdline, sockets) {
+            continue;
+        }
+        let Ok(target) = i32::try_from(pid) else { continue };
+        // SAFETY: kill has no memory preconditions; the process is one of this server's keepers (its session ends with
+        // it, its container dying with its parent).
+        if unsafe { libc::kill(target, libc::SIGTERM) } == 0 {
+            ended += 1;
+        }
+    }
+    ended
+}
+
+/// Whether a process's command line (`cmdline`, as `/proc` gives it) is a keeper's for a socket in `sockets`.
+fn keeps_for(cmdline: &[u8], sockets: &Path) -> bool {
+    let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
+    args.windows(2)
+        .any(|pair| pair[0] == b"session-keeper" && Path::new(std::ffi::OsStr::from_bytes(pair[1])).starts_with(sockets))
 }
 
 /// The place a session's folder is named after (`<channel>-<thread or 0>`, see `layout::place_name`).
@@ -618,6 +695,8 @@ mod tests {
         let socket = kept(&folder, "echo \"$GREETING\"; while read -r line; do echo \"got $line\"; done; echo bye >&2; exit 3");
         let (mut link, version) = Link::connect(&socket).await.unwrap();
         assert_eq!(version, VERSION);
+        // (Its keeper is this process here: the socket says so.)
+        assert_eq!(link.input().pid(), Some(std::process::id()));
         assert_eq!(link.next().await.unwrap(), Some(From::Out(1, "hello".into())));
         link.input().write(b"one\n").await.unwrap();
         assert_eq!(link.next().await.unwrap(), Some(From::Out(2, "got one".into())));
@@ -648,6 +727,63 @@ mod tests {
         link.input().kill().await.unwrap();
         let ended = tokio::time::timeout(Duration::from_secs(5), link.next()).await.unwrap().unwrap();
         assert!(matches!(ended, Some(From::Exit(None, _))), "{ended:?}");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn the_session_does_not_hold_the_pipe_its_keeper_says_ready_on() {
+        let (read_end, write_end) = ready_pipe().unwrap();
+        for fd in [read_end, write_end] {
+            // SAFETY: both descriptors are open, `ready_pipe`'s own.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0, "{fd} would be inherited");
+            // SAFETY: as above, closed once.
+            unsafe { libc::close(fd) };
+        }
+    }
+
+    #[test]
+    fn the_keepers_that_hold_no_live_session_are_ended_and_no_other() {
+        let folder = std::env::temp_dir().join(format!("polybius-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let (sockets, elsewhere) = (folder.join("agent"), folder.join("other"));
+        // Processes that look like keepers: of this folder (one held, one not), and of another.
+        let keeper = |sockets: &Path| {
+            let spec = sockets.join("session-1-0").join("keeper.json");
+            std::process::Command::new("sh")
+                .args(["-c", "while :; do sleep 1; done", "session-keeper"])
+                .arg(&spec)
+                .spawn()
+                .unwrap()
+        };
+        let (mut left, mut held, mut other) = (keeper(&sockets), keeper(&sockets), keeper(&elsewhere));
+        // (Once their command lines show.)
+        let shown = |child: &std::process::Child| {
+            std::fs::read(format!("/proc/{}/cmdline", child.id())).is_ok_and(|c| keeps_for(&c, &folder))
+        };
+        let since = std::time::Instant::now();
+        while !(shown(&left) && shown(&held) && shown(&other)) && since.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let keep = std::collections::HashSet::from([held.id()]);
+        assert_eq!(sweep(&sockets, &keep), 1);
+        let since = std::time::Instant::now();
+        let ended = loop {
+            if let Some(status) = left.try_wait().unwrap() {
+                break Some(status);
+            }
+            if since.elapsed() > Duration::from_secs(5) {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(ended.is_some_and(|status| !status.success()), "the keeper no server holds still runs");
+        assert!(held.try_wait().unwrap().is_none() && other.try_wait().unwrap().is_none());
+        for mut child in [held, other] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(!keeps_for(b"polybius\0serve\0", &sockets));
         let _ = std::fs::remove_dir_all(&folder);
     }
 }

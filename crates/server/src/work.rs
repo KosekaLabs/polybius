@@ -60,7 +60,7 @@ pub(crate) mod unmerged;
 pub(crate) mod view;
 
 pub use session::{resident_told, resident_work};
-pub(crate) use session::{adopt_all, taken_back};
+pub(crate) use session::{adopt_all, sweep_keepers, taken_back};
 
 /// The admin changed how long `agent`'s sessions may run: its sessions running have the new limit at once (a piece of
 /// work run once keeps the limit it started with).
