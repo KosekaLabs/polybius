@@ -71,6 +71,7 @@ mod subagents;
 mod suggest;
 mod terminal;
 mod told;
+mod under_way;
 mod updates;
 mod usage;
 mod voice;

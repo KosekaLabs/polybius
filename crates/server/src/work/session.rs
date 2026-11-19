@@ -877,6 +877,7 @@ async fn start_with(
         tools,
         speaks,
         handle: handle.clone(),
+        subagents: None,
     };
     tokio::spawn(task.follow(happenings, noted, finished));
     // Its first message (written in time, or not at all); then it begins, or cannot (a session that cannot be
@@ -1191,6 +1192,8 @@ struct Task {
     /// It speaks only through its tools: its final text is never posted (see `speaking`).
     speaks: bool,
     handle: Arc<Handle>,
+    /// The subagents its work runs, as last kept (see `under_way`), while it is kept under way.
+    subagents: Option<Vec<crate::under_way::Subagent>>,
 }
 
 /// What wakes a session's task.
@@ -1340,6 +1343,7 @@ impl Task {
                     break;
                 }
             }
+            self.keep_under_way(job.is_some()).await;
             self.settle(&mut job).await;
         }
         // The session is gone: its slot goes back, its job ends, its desk closes and its inbox is emptied. (What it
@@ -1406,6 +1410,23 @@ impl Task {
             job.waiting();
         }
         job
+    }
+
+    /// Keeps its work under way while it is at work (`at_work`), with the subagents it runs as they change (see
+    /// `under_way`): whatever stops the server, it is carried on, told what was cut off. (It ends in `settle`.)
+    async fn keep_under_way(&mut self, at_work: bool) {
+        if !at_work {
+            return;
+        }
+        if self.subagents.is_none() {
+            crate::under_way::begin(&self.state.db, self.me.id, self.at, self.handle.asker().id).await;
+            self.subagents = Some(Vec::new());
+        }
+        let now = crate::under_way::running_in(self.at);
+        if self.subagents.as_ref() != Some(&now) {
+            crate::under_way::subagents(&self.state.db, self.me.id, self.at, &now).await;
+            self.subagents = Some(now);
+        }
     }
 
     /// Whether the session is at work without a slot, and waits for one.
@@ -1546,9 +1567,9 @@ impl Task {
             }),
             (None, false) => None,
         };
-        if restarting && working {
-            // It carries on here once the server is back (see `wakeups`).
-            crate::wakeups::cut_by_restart(&self.state, self.me.id, self.at, self.handle.asker().id).await;
+        // Cut short by a restart, it stays under way, and is carried on once the server is back; else its work ended.
+        if !(restarting && working) {
+            crate::under_way::end(&self.state.db, self.me.id, self.at).await;
         }
         let changes = if restarting && answer.is_some() {
             // What it committed in time comes onto the main branch.
@@ -1618,7 +1639,7 @@ impl Task {
     /// Once the session is idle (no message waiting, no turn, no background task), its slot goes back to other work,
     /// its job ends, and its inbox is emptied. Not while the lines it wrote since, read already, say it is at work: a
     /// background task's end comes just before the turn it begins for it, and that turn comes here next.
-    async fn settle(&self, job: &mut Option<Job>) {
+    async fn settle(&mut self, job: &mut Option<Job>) {
         let at_work = resident::at_work(self.at);
         let left = {
             let mut shared = self.handle.shared();
@@ -1633,6 +1654,9 @@ impl Task {
         self.forget(&left, false).await;
         if job.take().is_some() {
             self.thinking(false);
+        }
+        if self.subagents.take().is_some() {
+            crate::under_way::end(&self.state.db, self.me.id, self.at).await;
         }
         self.empty_inbox();
     }
@@ -1874,6 +1898,7 @@ mod tests {
             tools: None,
             speaks,
             handle,
+            subagents: None,
         }
     }
 

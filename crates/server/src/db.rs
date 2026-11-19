@@ -659,6 +659,19 @@ Expired: nobody answered in time.'
         PRIMARY KEY (agent_id, day, channel_id, thread_root)
     );
     ",
+    // 38: the agents' work under way (see `under_way`), per agent and place (a conversation, and the thread in it or
+    // 0): for whom, since when, and the subagents it runs (JSON), so whatever stops the server, the work picks up.
+    "
+    CREATE TABLE agent_under_way (
+        agent_id INTEGER NOT NULL,
+        channel_id INTEGER NOT NULL,
+        thread_root INTEGER NOT NULL,
+        asker_id INTEGER NOT NULL,
+        since INTEGER NOT NULL,
+        subagents TEXT NOT NULL DEFAULT '[]',
+        PRIMARY KEY (agent_id, channel_id, thread_root)
+    );
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:

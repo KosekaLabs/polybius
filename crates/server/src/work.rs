@@ -2005,6 +2005,8 @@ pub async fn work(
         }
     };
     job.started();
+    // Kept under way until it ends, so whatever stops the server, it is carried on (see `under_way`).
+    let under_way = crate::under_way::Guard::begin(&state.db, me.id, job.place(), asker.id).await;
     let author = author_for(&asker, me, matches!(asked, Asked::Standing(_) | Asked::Told(_)));
     let Setup { copies, identity, place, permissions, desk, tools, system, view, gpu, speaks } =
         set_up(state, agent, me, channel, &asker, author, job).await?;
@@ -2189,7 +2191,11 @@ pub async fn work(
             tokio::spawn(crate::rollover::carry_on(state, me, asker, channel, job.place()));
         }
     }
-    let Some(run) = run else { return Ok(cut(state, &copies, me, &asker, channel, job).await) };
+    let Some(run) = run else {
+        // (Cut short by a restart: it stays under way, and is carried on once the server is back.)
+        under_way.keep();
+        return Ok(cut(state, &copies, me, &asker, channel, job).await);
+    };
     let answer = run.answer(&limit_words);
     let stopped = run.stopped_by().map(|who| (who.to_owned(), job.last_step()));
     let answer = to_post(speaks, job.place(), answer);
@@ -2216,6 +2222,7 @@ pub async fn work(
     }
     // A new version of the workspace's instructions it proposed goes to the admin.
     crate::instructions::offer(state, channel, job.place().1, &asker, me).await;
+    under_way.done().await;
     match answer {
         Ok(answer) if !answer.is_empty() => Ok(Done { sent_here, ..Done::new(answer, changes) }),
         Ok(_) => Ok(Done { sent_here, ..Done::new(String::new(), changes) }),
@@ -2230,9 +2237,8 @@ pub async fn work(
 /// What a piece of work on the shared copies leaves when a restart cuts it short: its commits come onto the main
 /// branch, what it left uncommitted onto a branch of its own, and it runs again once the server is back.
 async fn cut(state: &AppState, copies: &[Copy], me: &User, asker: &User, channel: &Channel, job: &crate::jobs::Job) -> Done {
-    // (A moment for its container to be gone.) It carries on here once the server is back (see `wakeups`).
+    // (A moment for its container to be gone.) It carries on here once the server is back (see `under_way`).
     tokio::time::sleep(Duration::from_secs(1)).await;
-    crate::wakeups::cut_by_restart(state, me.id, job.place(), asker.id).await;
     job.step("Bringing the changes in");
     let mut changes = Vec::new();
     for copy in copies.iter().filter(|c| c.writable) {
