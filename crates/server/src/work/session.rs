@@ -887,6 +887,7 @@ async fn start_with(
         let socket = state.layout.session_sockets(at).join(crate::keeper::SOCKET);
         let (layout, sender) = (state.layout.clone(), events.clone());
         let kept = resident::spawn_kept(at, asker.id, &command, harness.protocol(true), layout, sender, limits, &socket).await;
+        crate::keeper::note(kept.as_ref().err().map(ToString::to_string).as_deref());
         kept.inspect_err(|problem| tracing::warn!("The agent's session in channel {} has no keeper: {problem}", at.0)).ok()
     } else {
         None
@@ -1258,6 +1259,21 @@ pub(crate) async fn adopt_all(state: &AppState, said: &str) -> Vec<(Id, Place)> 
         }
     }
     adopted
+}
+
+/// Ends the keepers of the workspace's agents' sessions that hold no live session (see `keeper::sweep`): once every
+/// workspace took its sessions back after a restart (their folders of sockets may be shared), before any other starts.
+/// Answers how many it ended.
+pub(crate) async fn sweep_keepers(state: &AppState) -> usize {
+    let keep = resident::keepers();
+    let mut folders = Vec::new();
+    for agent in crate::agents::all(state).await {
+        let sockets = crate::agents::state_for(state, agent.id).await.layout.request_sockets();
+        if !folders.contains(&sockets) {
+            folders.push(sockets);
+        }
+    }
+    folders.iter().map(|sockets| crate::keeper::sweep(sockets, &keep)).sum()
 }
 
 /// Takes back the agent `me`'s session in `at` that its keeper held through a restart, as `record` kept it.

@@ -65,8 +65,14 @@ pub(super) async fn sessions(state: &AppState, caller: &Caller) -> Result<Value,
             shown["this_one"] = json!(true);
         }
         // (Held by its keeper, it lives on through Polybius's restarts, its subagents and background tasks too.)
+        // (One its keeper did not take runs as the server's child, and ends with it: why, as the last keeper said.)
         if crate::resident::is_kept(place) {
             shown["lives_through_restarts"] = json!(true);
+        } else if live && crate::keeper::enabled() {
+            shown["lives_through_restarts"] = json!(false);
+            if let Some(problem) = crate::keeper::last_problem() {
+                shown["no_keeper"] = json!(problem);
+            }
         }
         let asker = crate::resident::asker(place).or(job.map(|j| j.asker_id));
         if let Some(asker) = asker.and_then(username) {

@@ -315,6 +315,8 @@ struct Session {
     release: Notify,
     /// Its keeper holds it, apart from the server (see `keeper`).
     kept: bool,
+    /// Its keeper's process, when its socket said.
+    keeper: Option<u32>,
     /// Its reader looks again at whether it should close.
     check: Notify,
     phase: watch::Sender<Phase>,
@@ -435,6 +437,11 @@ pub fn life(place: Place) -> Option<(Duration, Option<Duration>, bool)> {
 /// Whether a place's live session is held by its keeper, apart from the server (see `keeper`).
 pub fn is_kept(place: Place) -> bool {
     find(place).is_some_and(|session| session.kept)
+}
+
+/// The processes of the keepers holding the live sessions (see `keeper::sweep`).
+pub fn keepers() -> std::collections::HashSet<u32> {
+    live().values().filter_map(|session| session.keeper).collect()
 }
 
 /// A place's session closes once it has nothing to do, as a retired one does, without waiting for it (one taken back
@@ -584,6 +591,10 @@ fn new_session(
     state: State,
 ) -> Arc<Session> {
     let kept = matches!(input, Input::Kept(_));
+    let keeper = match &input {
+        Input::Kept(input) => input.pid(),
+        Input::Pipe(_) => None,
+    };
     Arc::new(Session {
         place,
         asker: std::sync::atomic::AtomicI64::new(asker),
@@ -596,6 +607,7 @@ fn new_session(
         stop: Notify::new(),
         release: Notify::new(),
         kept,
+        keeper,
         check: Notify::new(),
         phase: watch::Sender::new(Phase::Starting),
         stderr: Mutex::new(Vec::new()),

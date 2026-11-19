@@ -618,6 +618,13 @@ pub async fn serve(layout: Layout) -> Result<()> {
             tracing::info!("{} of the agents' sessions were taken back after the restart", adopted.len());
         }
     }
+    // (The keepers holding none of the sessions taken back end, with what they hold: no one would ever reach them.)
+    for workspace in install.all() {
+        let ended = work::sweep_keepers(&workspace).await;
+        if ended > 0 {
+            tracing::info!("{ended} keepers that held none of the server's sessions were ended");
+        }
+    }
     deploy::started(&state);
     // A workspace in the legacy layout moves to the new one once this version has served a while (see `migrate`).
     layout::migrate::schedule(&state);
