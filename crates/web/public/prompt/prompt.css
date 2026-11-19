@@ -958,10 +958,67 @@
 	display: none;
 }
 
-/* Polybius's own keyboard types here (keyboard.js): its send key sends (or saves), so the box has no send button, only
-   its + at the start and its record button at the end (a message edited: neither). */
-.pbx[data-own-keyboard] .pbx-send {
+/* Polybius's own keyboard types here (keyboard.js): a box with its tools has no send button at its end, only its + at
+   the start and its record button at the end; while the keyboard is up, it sends with a quiet control under it,
+   between it and the keyboard (below). A message edited, without tools, keeps its own button, which saves. */
+.pbx[data-own-keyboard]:not([data-tools="none"]) .pbx-send {
 	display: none;
+}
+
+/* The send under the box while Polybius's own keyboard is up: in the gap between the box's line and the keyboard (the
+   page's foot axis below the line's centre, --foot-axis, less half the line), centred, two chevrons pointing up in the
+   muted colour, without outline or background, the same whatever the message holds (words, a recording, files). It
+   shows while there is something to send, and fades away while there is nothing. */
+.pbx-send-under {
+	position: absolute;
+	z-index: 4;
+	top: 100%;
+	left: 50%;
+	display: grid;
+	place-items: center;
+	width: 72px;
+	height: max(20px, calc(var(--foot-axis, 44px) - var(--pbx-line) / 2));
+	margin: 0 0 0 -36px;
+	padding: 0;
+	border: 0;
+	background: none;
+	color: var(--pbx-muted);
+	cursor: pointer;
+	visibility: hidden;
+	opacity: 0;
+	pointer-events: none;
+	transition:
+		opacity 0.22s var(--pbx-ease),
+		visibility 0s linear 0.22s,
+		color 0.22s var(--pbx-ease),
+		transform 0.22s var(--pbx-ease);
+}
+
+.pbx-send-under .pbx-icon {
+	width: 20px;
+	height: 20px;
+}
+
+.pbx[data-own-keyboard][data-focus][data-ready]:not([data-disabled]) .pbx-send-under {
+	visibility: visible;
+	opacity: 1;
+	pointer-events: auto;
+	transition:
+		opacity 0.22s var(--pbx-ease),
+		visibility 0s,
+		color 0.22s var(--pbx-ease),
+		transform 0.22s var(--pbx-ease);
+}
+
+/* Pressed, it lifts a little, in the text's colour, as what it sends is about to. */
+.pbx .pbx-send-under:active {
+	color: var(--pbx-text);
+	transform: translateY(-2px);
+}
+
+.pbx .pbx-send-under:focus-visible {
+	outline: none;
+	color: var(--pbx-text);
 }
 
 /* (In a conversation, a voice message under way has its own centred controls above the box: no pill here.) */
