@@ -56,6 +56,9 @@ extern "C" {
     fn write_bytes(this: &Terminal, data: &js_sys::Uint8Array) -> Result<(), JsValue>;
     #[wasm_bindgen(method, catch, js_name = write)]
     fn write_text(this: &Terminal, data: &str) -> Result<(), JsValue>;
+    /// Writes `data`, then calls `done` once it is drawn.
+    #[wasm_bindgen(method, catch, js_name = write)]
+    fn write_bytes_then(this: &Terminal, data: &js_sys::Uint8Array, done: &JsValue) -> Result<(), JsValue>;
     #[wasm_bindgen(method, catch)]
     fn reset(this: &Terminal) -> Result<(), JsValue>;
     #[wasm_bindgen(method, catch)]
@@ -157,6 +160,11 @@ struct Live {
     connection: u32,
     /// Whether it says it ended, under what it showed (once a connection replayed that).
     ended_shown: bool,
+    /// The connection's replay is being drawn (its first frame): the terminal takes the sizes it was printed at, which
+    /// the server is not told; then it fits itself to its pane, and says its size.
+    replaying: bool,
+    /// The connection's first frame, its replay, has not come yet.
+    awaiting_replay: bool,
     /// What xterm.js and the socket call, kept alive as long as they are (never read).
     #[allow(dead_code)]
     listeners: Vec<Closure<dyn FnMut(JsValue)>>,
@@ -295,9 +303,18 @@ fn options() -> JsValue {
         ("minimumContrastRatio", 4.5.into()),
         ("allowTransparency", true.into()),
         ("theme", theme()),
+        // (A replay asks it to take the sizes the terminal had as it printed: see `Live::replaying`.)
+        ("windowOptions", window_options()),
     ] {
         let _ = js_sys::Reflect::set(&options, &key.into(), &value);
     }
+    options.into()
+}
+
+/// What a program may ask of the terminal's window: only to take a size in characters (a replay's requests).
+fn window_options() -> JsValue {
+    let options = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&options, &"setWinSizeChars".into(), &true.into());
     options.into()
 }
 
@@ -347,12 +364,13 @@ fn arrange(front: Option<Id>) {
 /// Fits the terminal in front to its pane, and tells the server its size, changed or not (another device may have
 /// changed the shell's meanwhile).
 fn fit(front: Option<Id>) {
-    LIVE.with_borrow(|live| {
-        if let Some(l) = front.and_then(|id| live.get(&id)) {
-            let _ = l.fit.fit();
-        }
+    // (Not while its replay is drawn at the sizes it was printed at: it fits itself once it is, see `replayed`.)
+    let fitted = LIVE.with_borrow(|live| {
+        let l = front.and_then(|id| live.get(&id)).filter(|l| !l.replaying)?;
+        let _ = l.fit.fit();
+        Some(())
     });
-    if let Some(id) = front {
+    if let (Some(id), Some(())) = (front, fitted) {
         say_size(id);
     }
 }
@@ -653,6 +671,10 @@ impl Terminals {
             send_bytes(id, &bytes);
         });
         let resized = Closure::<dyn FnMut(JsValue)>::new(move |size: JsValue| {
+            // (A replay's sizes are the terminal's past ones, not this device's.)
+            if LIVE.with_borrow(|live| live.get(&id).is_none_or(|l| l.replaying)) {
+                return;
+            }
             let read = |key: &str| js_sys::Reflect::get(&size, &key.into()).ok().and_then(|v| v.as_f64()).unwrap_or(0.0);
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             send_size(id, read("cols") as u32, read("rows") as u32);
@@ -670,6 +692,8 @@ impl Terminals {
                     socket: None,
                     connection: 0,
                     ended_shown: false,
+                    replaying: false,
+                    awaiting_replay: false,
                     listeners: vec![typed, binary, resized],
                     socket_listeners: Vec::new(),
                 },
@@ -700,16 +724,24 @@ impl Terminals {
                 if let Some(l) = live.get_mut(&id) {
                     let _ = l.terminal.reset();
                     l.ended_shown = false;
+                    l.replaying = true;
+                    l.awaiting_replay = true;
                 }
             });
-            say_size(id);
         });
         let received = Closure::<dyn FnMut(JsValue)>::new(move |event: JsValue| {
             let data = event.unchecked_into::<web_sys::MessageEvent>().data();
             if let Some(buffer) = data.dyn_ref::<js_sys::ArrayBuffer>() {
                 let bytes = js_sys::Uint8Array::new(buffer);
-                LIVE.with_borrow(|live| {
-                    if let Some(l) = live.get(&id) {
+                LIVE.with_borrow_mut(|live| {
+                    let Some(l) = live.get_mut(&id) else { return };
+                    // (What comes while it is drawn was laid out at the size the replay ends at, which it still has.)
+                    if std::mem::take(&mut l.awaiting_replay) {
+                        // Drawn at the sizes it was printed at, then fitted to the pane (its lines reflowed), and its
+                        // size said.
+                        let done = Closure::once_into_js(move || replayed(id));
+                        let _ = l.terminal.write_bytes_then(&bytes, &done);
+                    } else {
                         let _ = l.terminal.write_bytes(&bytes);
                     }
                 });
@@ -893,13 +925,28 @@ fn elsewhere_words(busy: &str, new: &str) -> String {
     trf("{busy} had something typed or running, so it ran in a new one, {new}.", &[("busy", &busy), ("new", &new)])
 }
 
+/// A terminal's replay is drawn: it fits itself to its pane and says its size to the server, if it shows (else once it
+/// does, see `fit`).
+fn replayed(id: Id) {
+    let shows = LIVE.with_borrow_mut(|live| {
+        let l = live.get_mut(&id)?;
+        l.replaying = false;
+        Some(l.host.style().get_property_value("display").is_ok_and(|d| d != "none"))
+    });
+    // (One out of sight says nothing: the one in sight is the device's.)
+    if shows == Some(true) {
+        fit(Some(id));
+    }
+}
+
 /// Says in a terminal drawn here that it ended, under what it showed, once.
 fn write_ended(id: Id) {
     LIVE.with_borrow_mut(|live| {
         if let Some(l) = live.get_mut(&id).filter(|l| !l.ended_shown) {
             l.ended_shown = true;
             let ended = tr("This terminal has ended.");
-            let _ = l.terminal.write_text(&format!("\r\n\x1b[2m{ended}\x1b[22m\r\n"));
+            // (On a line of its own, nothing under it.)
+            let _ = l.terminal.write_text(&format!("\r\n\x1b[J\x1b[2m{ended}\x1b[22m\r\n"));
         }
     });
 }
