@@ -244,6 +244,7 @@ async fn opened(socket: &WebSocket) -> bool {
 
 pub fn connect(store: Store) {
     report_visibility();
+    crate::whereabouts::watch();
     report_use();
     crate::drafts::watch_leaving();
     // A new sign-in starts a new connection; the previous one (if its loop still runs) stops at its next event.

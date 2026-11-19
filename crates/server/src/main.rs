@@ -77,6 +77,7 @@ mod usage;
 mod voice;
 mod wake;
 mod wakeups;
+mod whereabouts;
 mod work;
 mod workspaces;
 mod writing;
@@ -268,6 +269,7 @@ fn api() -> Router<AppState> {
         .route("/me/commits", get(signing::get).patch(signing::edit))
         .route("/me/commits/key", post(signing::rotate))
         .route("/me/devices/{id}", patch(devices::edit).delete(devices::forget))
+        .route("/me/whereabouts", put(whereabouts::tell))
         .route("/me/devices/{id}/merge", post(devices::merge))
         .route("/me/devices/{id}/split", post(devices::split))
         .route(

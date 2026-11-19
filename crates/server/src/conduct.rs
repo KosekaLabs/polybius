@@ -187,6 +187,7 @@ mod tests {
         assert!(DEFAULT.contains("**Never write regular chat messages.**"));
         assert!(DEFAULT.contains("`draft`, `send`") && DEFAULT.contains("(`post`)"));
         assert!(DEFAULT.contains("**Answer at once.**"));
+        assert!(DEFAULT.contains("**Times in the reader's own time.**") && DEFAULT.contains("`time` tool"));
         assert!(!DEFAULT.contains("never a swarm"));
         // No team's or company's own names: none of the repository's internal words (see `internal_words`), and in any
         // copy, no address or link.

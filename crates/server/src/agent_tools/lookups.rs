@@ -375,9 +375,28 @@ pub(super) async fn profile(state: &AppState, arguments: &Value) -> Result<Value
     if !user.is_agent {
         let devices = crate::devices::of_party(state, user.id).await.map_err(failed)?;
         shown["devices"] = json!(devices.iter().map(device_shown).collect::<Vec<_>>());
+        shown["time"] = crate::whereabouts::time_of(state, user.id, now).await;
     }
     shown["commits"] = commits_shown(state, &user, &theirs, now).await;
     shown["time_connected"] = time_shown(state, &user, now).await?;
+    Ok(shown)
+}
+
+/// `time`: what time it is now for a person (without `party`, the one the agent works for), in their time zone.
+pub(super) async fn time_now(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Value, String> {
+    let user = match arguments["party"].as_str().map(str::trim).filter(|p| !p.is_empty()) {
+        Some(party) => match target(state, party).await? {
+            Target::Party(user) if !user.is_agent => user,
+            Target::Party(_) => return Err("An agent has no time zone of its own: give a person.".into()),
+            Target::Channel(_) => return Err("Give a person, as @username.".into()),
+        },
+        None => caller.asker.clone(),
+    };
+    let mut shown = named(&user);
+    if let (Value::Object(shown), Value::Object(time)) = (&mut shown, crate::whereabouts::time_of(state, user.id, now()).await)
+    {
+        shown.extend(time);
+    }
     Ok(shown)
 }
 
