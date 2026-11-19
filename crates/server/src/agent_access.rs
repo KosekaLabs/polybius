@@ -4,7 +4,10 @@
 //!
 //! **Server folders.** Each is bound into the agent's container at its own path (its real one, links resolved): read
 //! only, or written to, for the admin's requests (and the scheduled wake-ups, which work for the admin), or for those of
-//! anyone who may change a channel the admin names (read only for the others). Nested folders are bound parents first,
+//! anyone who may change a channel the admin names. A session is the agent's, whoever writes to it (see
+//! `work::session`), so its container cannot tell one request from another: a folder written to is bound so, and the
+//! agent is told whose requests it is written for, and writes there only for them (its own rights, as everywhere: see
+//! `work`). Nested folders are bound parents first,
 //! so a read-only folder may sit inside one written to; Polybius's backups folder shows empty inside them. Never the
 //! root, the server's home or a folder holding it, a hidden folder of the home (keys, settings), the workspace's own
 //! folder or anything in it or holding it, nor where the agent's container has something of its own (`/workspace`, its
@@ -30,10 +33,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use polybius_protocol::{
-    AgentFolder, AgentFolders, AgentGpu, Channel, ChannelKind, Id, MAX_AGENT_FOLDERS, User,
-    access::{self, Act, Standing},
-};
+use polybius_protocol::{AgentFolder, AgentFolders, AgentGpu, Channel, ChannelKind, Id, MAX_AGENT_FOLDERS, User, access::Act};
 
 use crate::{
     AppState,
@@ -53,6 +53,8 @@ const FOLDERS_FROM_ENV: &str = "agent_folders_from_env";
 pub struct Mount {
     pub path: PathBuf,
     pub writable: bool,
+    /// For whose requests it is written to, in words for the agent ("an admin's requests"), when it is.
+    pub only_for: Option<String>,
 }
 
 /// The server's home, with its links resolved, if it has one.
@@ -229,12 +231,12 @@ pub async fn folders(state: &AppState, agent: Id) -> Vec<AgentFolder> {
     })
 }
 
-/// The server folders bound into the agent's container for a request by `asker`, from those the admins let it reach
-/// (`folders`), parents first: each with its links resolved, written to when it is written to for the admins and the
-/// asker is an admin, or for a channel of `channels` the asker may change (they are in it, or a head); read only
-/// otherwise. Those that may not be given to an agent (any more) are left out, with a warning. `layout` says where the
-/// workspace's own folders are; `agent` is the agent's username.
-pub fn mounts(layout: &Layout, agent: &str, asker: &Standing, channels: &[Channel], folders: &[AgentFolder]) -> Vec<Mount> {
+/// The server folders bound into the agent's container, from those the admins let it reach (`folders`), parents first:
+/// each with its links resolved, written to when the admins let it write there, for their own requests or for those of
+/// the people of a channel of `channels` (read only once that channel is gone), and saying for whose. Those that may
+/// not be given to an agent (any more) are left out, with a warning. `layout` says where the workspace's own folders
+/// are; `agent` is the agent's username.
+pub fn mounts(layout: &Layout, agent: &str, channels: &[Channel], folders: &[AgentFolder]) -> Vec<Mount> {
     let layout = layout.resolved().unwrap_or_else(|_| layout.clone());
     let home = server_home();
     let reserved = crate::work::view::reserved(&layout, agent);
@@ -247,15 +249,16 @@ pub fn mounts(layout: &Layout, agent: &str, asker: &Standing, channels: &[Channe
                 continue;
             }
         };
-        let every = access::may(asker, Act::ReachEveryChannel, None);
-        let may = match folder.channel {
-            Some(id) => channels
+        let only_for = match (folder.writable, folder.channel) {
+            (false, _) => None,
+            (true, None) => Some("an admin's requests".to_owned()),
+            (true, Some(id)) => channels
                 .iter()
-                .any(|c| c.id == id && c.kind == ChannelKind::Channel && (every || c.members.contains(&asker.id))),
-            None => asker.powers.admin,
+                .find(|c| c.id == id && c.kind == ChannelKind::Channel)
+                .map(|c| format!("the requests of someone who may change #{}", c.name)),
         };
         if !found.iter().any(|m| m.path == path) {
-            found.push(Mount { path, writable: folder.writable && may });
+            found.push(Mount { path, writable: only_for.is_some(), only_for });
         }
     }
     found.sort_by_key(|m| m.path.components().count());
@@ -545,7 +548,7 @@ mod tests {
     #[tokio::test]
     async fn the_admin_lists_the_folders_and_each_request_gets_its_rights() {
         let (state, data, users) = crate::agent_tools::tests::workspace("folders").await;
-        let (admin, bo, cy, agent) = (&users[0], &users[1], &users[2], &users[3]);
+        let (admin, bo, agent) = (&users[0], &users[1], &users[3]);
         let root = server("rights");
         let home = root.join("home");
         let channels = crate::chat::all_channels(&state.db).await.unwrap();
@@ -576,14 +579,13 @@ mod tests {
         assert!(cleaned(gone, &[], &channels, &state.layout, Some(&home), &[]).is_err());
         let many = vec![folder(&root.join("srv/runs"), false, None); MAX_AGENT_FOLDERS + 1];
         assert!(cleaned(many, &[], &channels, &state.layout, Some(&home), &[]).is_err());
-        // Each request: the admin writes where the admin may; Bo, in #general, writes in its folder; Cy writes nowhere.
-        // Parents first, whatever the order they were listed in.
-        let rights = |asker: &User| -> Vec<(PathBuf, bool)> {
-            let standing =
-                Standing::new(asker, polybius_protocol::Powers { admin: asker.id == admin.id, ..Default::default() });
-            mounts(&state.layout, &agent.username, &standing, &channels, &kept)
+        // What the container gets, whoever asks (its session is everyone's): written to where the admin lets it, each
+        // saying for whose requests (the admins', #general's people's), read only elsewhere. Parents first, whatever
+        // the order they were listed in.
+        let rights = || -> Vec<(PathBuf, bool, Option<String>)> {
+            mounts(&state.layout, &agent.username, &channels, &kept)
                 .into_iter()
-                .map(|m| (m.path, m.writable))
+                .map(|m| (m.path, m.writable, m.only_for))
                 .collect()
         };
         let (runs, models, tools, projects) =
@@ -591,17 +593,17 @@ mod tests {
         let (deep, flat) = (models.components().count(), runs.components().count());
         assert!(deep > flat);
         assert_eq!(
-            rights(admin),
-            [(runs.clone(), true), (tools.clone(), true), (projects.clone(), false), (models.clone(), false)]
+            rights(),
+            [
+                (runs.clone(), true, Some("the requests of someone who may change #general".to_owned())),
+                (tools.clone(), true, Some("an admin's requests".to_owned())),
+                (projects.clone(), false, None),
+                (models.clone(), false, None)
+            ]
         );
-        assert_eq!(
-            rights(bo),
-            [(runs.clone(), true), (tools.clone(), false), (projects.clone(), false), (models.clone(), false)]
-        );
-        assert_eq!(rights(cy), [(runs.clone(), false), (tools, false), (projects, false), (models, false)]);
         // A folder that can no longer be given is left out at its use.
         std::fs::remove_dir_all(root.join("srv/runs")).unwrap();
-        assert_eq!(rights(admin).len(), 2);
+        assert_eq!(rights().len(), 2);
         // Through the settings: the admin only.
         let get = |who: &User| view_folders(State(state.clone()), CurrentUser(who.clone()), Path(agent.id));
         let set = |who: &User, folders: Vec<AgentFolder>| {

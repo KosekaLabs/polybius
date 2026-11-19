@@ -2543,8 +2543,9 @@ mod tests {
         let users = crate::auth::all_users(&state.db).await.unwrap();
         let by = |name: &str| users.iter().find(|u| u.username == name).unwrap().clone();
         let (ada, bo, cy, dee, agent) = (by("ada"), by("bo"), by("cy"), by("dee"), by("claude"));
-        // What their containers are made of: Bo's and Dee's alike, Ada's (every data folder hers to change) and Cy's
-        // (other channels) not.
+        // What their containers are made of, the heads keeping the agent to the channels of the person asking (as a
+        // new workspace does): Bo's and Dee's alike, Ada's (every channel) and Cy's (other channels) not.
+        assert!(crate::space::agent_reads_own(&state.db).await);
         let fit = |who: User| {
             let (state, agent) = (state.clone(), agent.clone());
             async move { super::super::fit(&state, &agent, &who).await.unwrap() }
@@ -2600,6 +2601,13 @@ mod tests {
         let unknown = handle_for(&state, &agent, &bo, None, Vec::new());
         assert!(unknown.takes(&state, &agent, &bo).await);
         assert!(!unknown.takes(&state, &agent, &dee).await);
+        // With every channel open to the agent, its container is the same whoever asks (the rest follows its own
+        // rights): everyone's message goes into the session.
+        crate::db::set_setting(&state.db, crate::space::AGENT_READS_OWN, Some("0")).await.unwrap();
+        for who in [&ada, &cy] {
+            assert_eq!(fit(who.clone()).await, fit(bo.clone()).await);
+            assert!(handle_for(&state, &agent, &bo, Some(fit(bo.clone()).await), Vec::new()).takes(&state, &agent, who).await);
+        }
         drop(tools);
         drop(state);
         let _ = std::fs::remove_dir_all(&root);

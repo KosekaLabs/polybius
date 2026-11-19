@@ -687,8 +687,8 @@ mod tests {
             copy_of(design, layout.copy("design"), layout.repository(8, "design"), false),
         ];
         let archived = [(channel(9, "old"), layout.repository(9, "old"))];
-        let data_folders = [(engine, Mount { path: data.join("channels/engine/data"), writable: true })];
-        let mounts = [Mount { path: "/srv/runs".into(), writable: true }];
+        let data_folders = [(engine, Mount { path: data.join("channels/engine/data"), writable: true, only_for: None })];
+        let mounts = [Mount { path: "/srv/runs".into(), writable: true, only_for: None }];
         let masks = [PathBuf::from("/srv/runs/backups")];
         let sessions = layout.session(place);
         let given = Given {

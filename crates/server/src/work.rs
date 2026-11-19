@@ -38,7 +38,7 @@ use std::{
 };
 
 use polybius_protocol::{
-    Channel, ChannelKind, Id, Message, User, access,
+    Channel, ChannelKind, Id, Message, User,
     words::{Value as Said, Words, counted, words},
 };
 use serde_json::Value;
@@ -1585,50 +1585,35 @@ pub(crate) async fn copied_channels(state: &AppState, asker: &User) -> Result<Ve
         .collect())
 }
 
-/// The channels whose data folders the agent's container may have for `asker`, each with whether `asker` may change
-/// it (see `channel_data::access`): what is written there is never checked as commits are, so it follows the asker's
-/// own rights.
-pub(crate) async fn data_channels(state: &AppState, asker: &User) -> Result<Vec<(Channel, bool)>, String> {
+/// The channels whose data folders the agent `me`'s container has, among those it has a copy of for `asker` (see
+/// `copied_channels`), each with whether it is written to: for the channels the agent is in (its own rights), read only
+/// for the others. What is written there is never checked as commits are: the agent writes there only for someone who
+/// may change the channel, as it is told (see `channel_data::told`).
+pub(crate) async fn data_channels(state: &AppState, me: &User, asker: &User) -> Result<Vec<(Channel, bool)>, String> {
     let channels = copied_channels(state, asker).await?;
     Ok(channels
         .into_iter()
         .map(|(channel, _)| {
-            let may = crate::access::may_change_channel(asker, &channel);
-            (channel, may)
+            let writes = crate::access::may_change_channel(me, &channel);
+            (channel, writes)
         })
         .collect())
 }
 
-/// What a session's container and tools are made of for `asker` (see `set_up_with`), as far as their rights decide it:
-/// the channels it has a copy of (and may change), the data folders it is given (and may write in), the server folders
-/// it is given (and may write in), and whether it reads the server. A container is made once, as its session starts:
-/// a resident session takes another person's message only when what they would be given is the same (see
-/// `session`), and otherwise ends for a new one.
+/// What of a session's container depends on the person it starts for (see `set_up_with`): the channels it has a copy
+/// of, every one unless the heads keep the agent to the channels of the person asking (see `copied_channels`). The rest
+/// follows the agent's own rights (its data folders, its server folders, reading the server). A container is made once,
+/// as its session starts: a resident session takes another person's message only when they would be given the same
+/// (see `session`), and otherwise ends for a new one.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Fit {
-    copies: Vec<(Id, bool)>,
-    data: Vec<(Id, bool)>,
-    server: Vec<(PathBuf, bool)>,
-    reads_server: bool,
+    copies: Vec<Id>,
 }
 
-/// What the agent `me`'s container and tools are made of for `asker` (see `Fit`).
-pub(crate) async fn fit(state: &AppState, me: &User, asker: &User) -> Result<Fit, String> {
-    let given = data_channels(state, asker).await?;
-    let copies = given.iter().map(|(channel, _)| (channel.id, true)).collect();
-    let data = given
-        .iter()
-        .filter_map(|(channel, may)| crate::channel_data::access(channel, asker, *may).map(|writes| (channel.id, writes)))
-        .collect();
-    let channels = crate::chat::all_channels(&state.db).await.map_err(|e| e.to_string())?;
-    let folders = crate::agent_access::folders(state, me.id).await;
-    let standing = crate::access::standing(&state.db, asker).await.unwrap_or_else(|_| access::Standing::of(asker));
-    let server = crate::agent_access::mounts(&state.layout, &me.username, &standing, &channels, &folders)
-        .into_iter()
-        .map(|mount| (mount.path, mount.writable))
-        .collect();
-    let reads_server = crate::server_read::offered(state, me, asker).await;
-    Ok(Fit { copies, data, server, reads_server })
+/// What of the agent's container depends on `asker` (see `Fit`).
+pub(crate) async fn fit(state: &AppState, _me: &User, asker: &User) -> Result<Fit, String> {
+    let copies = copied_channels(state, asker).await?.into_iter().map(|(channel, _)| channel.id).collect();
+    Ok(Fit { copies })
 }
 
 /// Stops the agent's work in a channel being archived or deleted, politely, as `who`: what was asked there and not
@@ -1775,8 +1760,7 @@ async fn set_up_with(
     // own sessions, no other place's (a conversation never reads another's).
     let channels = crate::chat::all_channels(&state.db).await.unwrap_or_default();
     let folders = crate::agent_access::folders(state, me.id).await;
-    let standing = crate::access::standing(&state.db, asker).await.unwrap_or_else(|_| access::Standing::of(asker));
-    let mounts = crate::agent_access::mounts(&state.layout, &me.username, &standing, &channels, &folders);
+    let mounts = crate::agent_access::mounts(&state.layout, &me.username, &channels, &folders);
     let backups = crate::backups::folder(state).await.ok().flatten().and_then(|b| std::fs::canonicalize(b).ok());
     let mounts: Vec<Mount> = mounts.into_iter().filter(|m| backups.as_ref().is_none_or(|b| !m.path.starts_with(b))).collect();
     let masks: Vec<PathBuf> = backups.into_iter().filter(|b| mounts.iter().any(|m| b.starts_with(&m.path))).collect();
@@ -1789,8 +1773,8 @@ async fn set_up_with(
         })
         .filter(|(_, repo)| repo.is_dir())
         .collect();
-    let given = data_channels(state, asker).await.unwrap_or_default();
-    let data_folders = crate::channel_data::mounts(&state.layout, asker, &given);
+    let given = data_channels(state, me, asker).await.unwrap_or_default();
+    let data_folders = crate::channel_data::mounts(&state.layout, &given);
     let sessions = place_sessions(&state.layout, job.place())?;
     let view = view::View::of(
         &view::Given {
@@ -1896,12 +1880,16 @@ async fn set_up_with(
     if !mounts.is_empty() {
         let listed: Vec<String> = mounts
             .iter()
-            .map(|m| format!("- {} ({})", m.path.display(), if m.writable { "read and write" } else { "read only" }))
+            .map(|m| match &m.only_for {
+                Some(whose) if m.writable => format!("- {} (read and write, only for {whose})", m.path.display()),
+                _ => format!("- {} (read only)", m.path.display()),
+            })
             .collect();
         system.push_str(&format!(
             "\n\nThe team's live files on the server are mounted for you, outside any repository: what you change there \
              is not a commit and is not undone, and others' programs read it, so change only what the workspace's \
-             {INSTRUCTIONS} lets you.\n{}",
+             {INSTRUCTIONS} lets you, and in a folder written to, only for those its admin lets you write there for \
+             (check with `may` who is asking).\n{}",
             listed.join("\n")
         ));
     }
@@ -4021,8 +4009,8 @@ pub(crate) mod tests {
         let runs = data.join("channels/engine/data");
         let notes = data.join("channels/design/data");
         let folders = [
-            (channel(7, "engine"), Mount { path: runs.clone(), writable: true }),
-            (channel(8, "design"), Mount { path: notes.clone(), writable: false }),
+            (channel(7, "engine"), Mount { path: runs.clone(), writable: true, only_for: None }),
+            (channel(8, "design"), Mount { path: notes.clone(), writable: false, only_for: None }),
         ];
         let shown = plain_view(layout, &[], &folders, false);
         let with = args(&contained(bwrap, claude, &shown, &identity, &[], None, None, (1, None), true));
@@ -4193,10 +4181,20 @@ pub(crate) mod tests {
             assert_eq!(shown.shown(&hidden), None, "{}", hidden.display());
         }
         // Open reading: every channel, each copy changed (each commit checked for whom it is), nothing hidden; the data
-        // folders written to only where the asker may change the channel.
+        // folders written to only for the channels the agent is in, whoever asks (read only for the others).
         crate::db::set_setting(&state.db, crate::space::AGENT_READS_OWN, Some("0")).await.unwrap();
         assert_eq!(given(copied_channels(&state, &member).await.unwrap()), [(ours.id, true), (theirs.id, true)]);
-        assert_eq!(given(data_channels(&state, &member).await.unwrap()), [(ours.id, true), (theirs.id, false)]);
+        let agent = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
+        state
+            .db
+            .conn()
+            .await
+            .execute("INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, 3, 0)", [theirs.id])
+            .await
+            .unwrap();
+        for asker in [&member, &admin] {
+            assert_eq!(given(data_channels(&state, &agent, asker).await.unwrap()), [(ours.id, false), (theirs.id, true)]);
+        }
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
