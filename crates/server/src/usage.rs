@@ -41,7 +41,7 @@ type Seen = HashMap<(Id, Place), VecDeque<String>>;
 static SEEN: LazyLock<Mutex<Seen>> = LazyLock::new(Default::default);
 
 /// Whether the message `message` of the agent `agent` in `place` is counted already (and remembers it if not).
-fn counted(agent: Id, place: Place, message: &str) -> bool {
+fn seen_already(agent: Id, place: Place, message: &str) -> bool {
     let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
     let latest = seen.entry((agent, place)).or_default();
     if latest.iter().any(|m| m == message) {
@@ -62,7 +62,7 @@ fn day_of(at: i64) -> i64 {
 /// Counts one request of the agent `agent` in `place` (see the module's notes).
 pub async fn spent(db: &Db, agent: Id, place: Place, spent: &Spent) {
     if let Some(message) = &spent.message
-        && counted(agent, place, message)
+        && seen_already(agent, place, message)
     {
         return;
     }

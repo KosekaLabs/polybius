@@ -501,7 +501,7 @@ fn remove_agent(store: Store, id: Id) -> View {
 }
 
 /// One agent: its picture (added, changed or removed), its name, its bio, its username (read only), its work under way
-/// with its Stop, and its rights.
+/// with its Stop, what its requests took lately, and its rights.
 fn agent_row(store: Store, id: Id, work: Work) -> View {
     let name = create_signal(
         store.users.with_untracked(|all| all.iter().find(|u| u.id == id).map(|u| u.display_name.clone()).unwrap_or_default()),
@@ -668,6 +668,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
         None => view! {},
     };
     let wake_ups = crate::wakeups::section(store, id);
+    let usage = crate::usage::section(store, id);
     let archived = crate::archived_reading::section(store, id);
     let memory = crate::memory::agent_section(store, id);
     let folders = if may_give_server {
@@ -734,6 +735,10 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
             div {
                 span(class="label mb-0") { (tr("Work")) }
                 (work_row(store, id, work))
+            }
+            div {
+                span(class="label") { (tr("Usage")) }
+                (usage)
             }
             div {
                 span(class="label mb-0") { (tr("Rights")) }
