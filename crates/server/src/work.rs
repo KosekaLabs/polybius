@@ -1870,8 +1870,7 @@ pub async fn work(
     let harness = crate::harness::driver(state, me.id, agent).await?;
     let (model, effort) = agent.backend.chosen();
     let bwrap = bubblewrap().ok_or("no bubblewrap")?;
-    let asker =
-        crate::agents::asker_of(state, message).await?;
+    let asker = crate::agents::asker_of(state, message).await?;
     let stopped = |who: String| Ok(Done::ended(crate::ended::stopped_before_it_began(&who, &me.display_name), Vec::new()));
     // The place is this work's alone meanwhile (no resident session starts there), and a resident session of this
     // place ends first, once it has finished what it was doing: both would carry on the place's Claude Code session.
@@ -1929,6 +1928,8 @@ pub async fn work(
     // Its last turn there ended with text outside a tool call: what it is given now says so first, if the session goes on
     // (a new one has no such turn behind it).
     let noted = crate::speaking::take(job.place());
+    // Whether it runs again in a fresh session already, its run having failed for want of room.
+    let mut anew = false;
     let run = loop {
         let (id, resuming) = match &session {
             Some(session) => (session.id.clone(), true),
@@ -2053,11 +2054,27 @@ pub async fn work(
             crate::jobs::keep(&state.db, job.place(), me.id, &id, seen, seen_at).await;
             view::noticed(state).await;
         }
+        // Failed for want of room, as its harness said: every next run of this session would too (Claude Code's
+        // compaction is off). It rolls over, and runs again at once in a fresh one, given the handoff (once).
+        if run.began && run.overflowed() && !anew {
+            tracing::warn!("The agent's session {id} in channel {} is full: it rolls over, and runs again", channel.id);
+            crate::rollover::force(job.place());
+            crate::rollover::rolled(state, job.place(), me.id).await;
+            anew = true;
+            session = None;
+            continue;
+        }
         break Some(run);
     };
     // What still waits for an answer then is told it stays open: its card waits on (see `approvals`).
     if let Some(desk) = desk {
         desk.close();
+    }
+    // Failed for want of room (its harness said so, or it failed with its context near full): it rolls over too.
+    let failed = |run: &crate::jobs::Run| run.stopped_by().is_none() && run.answer(&limit_words).is_err();
+    if run.as_ref().is_some_and(|run| run.began && failed(run) && (run.overflowed() || crate::rollover::near_full(job.place())))
+    {
+        crate::rollover::force(job.place());
     }
     // Its context nearly full (it asked, or the safety net): the next piece of work here starts a fresh session, or one
     // carries the work on at once (see `rollover`).

@@ -1229,6 +1229,17 @@ async fn carry(state: &AppState, config: &Agent, agent: &User, channel: Channel,
 /// Runs a request kept again (at start-up, or when a restart did not happen after all), in its place, by the agent it
 /// asked. One whose message, conversation or agent is gone, or whose channel was archived, is dropped.
 pub(crate) async fn carry_again(state: AppState, pending: crate::pending::Pending) {
+    carry_kept(state, pending, true).await;
+}
+
+/// Runs a request kept again in its place's next session, a fresh one, as it was asked: its turn failed for want of
+/// room, and the session rolled over (see `rollover`), so it begins anew rather than goes on.
+pub(crate) async fn carry_anew(state: AppState, pending: crate::pending::Pending) {
+    carry_kept(state, pending, false).await;
+}
+
+/// `carry_again` (`again`: a restart cut its work short) or `carry_anew`.
+async fn carry_kept(state: AppState, pending: crate::pending::Pending, again: bool) {
     if configured().is_none() {
         tracing::warn!("No agent to run again the request of message {}: it stays kept", pending.message);
         return;
@@ -1254,7 +1265,7 @@ pub(crate) async fn carry_again(state: AppState, pending: crate::pending::Pendin
         return;
     };
     tracing::info!("{} runs again the request of message {} in channel {}", agent.username, message.id, channel.id);
-    carry(&state, &config, &agent, channel, message, true).await;
+    carry(&state, &config, &agent, channel, message, again).await;
 }
 
 /// One scheduled wake-up (see `wakeups`): the agent `agent` starts on its own, tied to no channel, with the rights of the head
