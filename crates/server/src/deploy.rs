@@ -613,6 +613,7 @@ pub async fn start(state: &AppState, who: &User, asker: Option<&User>, target: T
     tracing::info!("{} updates Polybius to {version}, from {}", who.username, ready.target.source);
     let doing = asked_by(words("Updating to {version}").with("version", &version), asker);
     let notice = announce(state, who.id, words("{doing}…").with("doing", doing.clone())).await;
+    crate::updates::tell_under_way(state).await;
     tell_agents(&format!(
         "{} started an update of Polybius to {version} at {}. It builds now (your `session` tool says how far it is); \
          then Polybius restarts, once the work under way ends, and wakes every agent once it is back.",
@@ -1181,6 +1182,7 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>
         None => words("Rolling back to the version before"),
     };
     let notice = announce(state, who.id, words("{doing}…").with("doing", doing.clone())).await;
+    crate::updates::tell_under_way(state).await;
     tracing::info!("{} rolls back to {}", who.username, back.as_deref().unwrap_or("the version before"));
     let started_at = now();
     let rolling = words("Rolling back");

@@ -381,6 +381,9 @@ pub struct Store {
     /// Whether an update of Polybius, or a newer version of it, is out (told only to those who may update): a quiet
     /// mark on the settings' gear.
     pub update_available: Signal<bool>,
+    /// How many updates or rollbacks started since the page opened (`Event::UpdateUnderWay`): the Updates section
+    /// follows the one under way.
+    pub updates_started: Signal<u32>,
     /// The message whose actions a long press shows on a touch screen (one at a time): its id, and whether it is the
     /// one in the thread pane (a thread's first message is in the conversation too).
     pub held: Signal<Option<(Id, bool)>>,
@@ -474,6 +477,7 @@ impl Store {
             shared_drafts: create_signal(Vec::new()),
             server_version: create_signal(None),
             update_available: create_signal(false),
+            updates_started: create_signal(0),
             held: create_signal(None),
             reads: create_signal(Vec::new()),
             in_front: create_signal(false),
@@ -1081,6 +1085,7 @@ impl Store {
             Event::ArchivedChanged => self.archived_version.update(|v| *v += 1),
             Event::TerminalsChanged => self.terminals_version.update(|v| *v = v.wrapping_add(1)),
             Event::UpdateAvailable { available } => self.update_available.set(available),
+            Event::UpdateUnderWay => self.updates_started.set(self.updates_started.get_untracked().wrapping_add(1)),
             Event::MonitorHolders(holders) => {
                 self.monitors.set(holders.iter().map(|h| h.user_id).collect());
                 self.monitor_grants.set(holders);

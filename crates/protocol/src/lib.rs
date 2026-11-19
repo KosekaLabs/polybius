@@ -1713,6 +1713,9 @@ pub enum Event {
     UpdateAvailable {
         available: bool,
     },
+    /// An update or a rollback of Polybius started, whoever started it (sent to those who may update, in every
+    /// workspace): the settings' Updates section follows it from then on.
+    UpdateUnderWay,
     /// The channels' order changed, or a channel joined it (sent to each person with their own channels in it).
     ChannelOrder(ChannelOrder),
     /// Someone was let watch the server's resources, or no longer: the grants now (the admins always may).
