@@ -3279,6 +3279,44 @@
 		translate: 0 -100%;
 	}
 
+	/* A notice goes away by itself (app.rs): a ring around its close button empties clockwise from 12 o'clock over 5
+	   seconds, and the notice goes once it is empty. A pointer resting on the notice, or a finger on it, holds it. */
+	.toast-close {
+		position: relative;
+	}
+
+	.toast-countdown {
+		position: absolute;
+		inset: 0;
+		width: 100%;
+		height: 100%;
+		rotate: -90deg;
+		overflow: visible;
+		pointer-events: none;
+	}
+
+	.toast-countdown circle {
+		fill: none;
+		stroke: currentColor;
+		stroke-width: 1.75;
+		stroke-linecap: round;
+		stroke-dasharray: 100 100;
+		stroke-dashoffset: 0;
+		opacity: 0.5;
+		animation: toast-countdown 5s linear forwards;
+	}
+
+	.toast:is(:hover, :active, :focus-within) .toast-countdown circle,
+	.toast.leaving .toast-countdown circle {
+		animation-play-state: paused;
+	}
+
+	@keyframes toast-countdown {
+		to {
+			stroke-dashoffset: -100;
+		}
+	}
+
 	/* What a bug that stops the app shows (crash.rs): over everything, at the top, the one thing that still takes a
 	   click (Reload). */
 	.crash {
