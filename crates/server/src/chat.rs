@@ -1060,9 +1060,10 @@ pub async fn insert_record(db: &Db, channel_id: Id, author_id: Id, body: &str, p
     Ok(conn.last_insert_rowid())
 }
 
-/// Writes a notice in a conversation as `author_id` (how an update goes, as whoever updated), not yet told to anyone
-/// (`announce` tells it): a record among the messages, as a push is, its words kept for each reader's language and its
-/// English as its body.
+/// Writes a notice in a conversation as `author_id`, as earlier versions wrote how an update went (as whoever updated),
+/// not yet told to anyone: a record among the messages, as a push is, its words kept for each reader's language and its
+/// English as its body. Nothing writes one any more but the tests (an earlier version's notice, changed in place).
+#[cfg(test)]
 pub async fn insert_notice(db: &Db, channel_id: Id, author_id: Id, notice: &Notice) -> ApiResult<Id> {
     let body: String = notice.english().chars().take(MAX_BODY).collect();
     let record = notice_record(false, notice);

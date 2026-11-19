@@ -2577,7 +2577,7 @@ pub struct UpdateNotice {
 /// commit of what it follows when the last check found it, whether that is an update, the new commits (newest first,
 /// the first few) and how many there are in all, the newer versions out (newer version branches when it follows one,
 /// newer tags when it follows a tag), what can be followed, the last check (when, whether one runs now, why it
-/// failed), where an update stands, the last notice, the channel updates are announced in, why updates are managed
+/// failed), where an update stands, the last notice, why updates are managed
 /// outside Polybius here (a package manager), the commit a rollback would put back and whether there is one, and why
 /// an update cannot start, if it cannot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2607,8 +2607,6 @@ pub struct Updates {
     pub check_problem: Option<String>,
     pub state: UpdateState,
     pub notice: Option<UpdateNotice>,
-    pub announce: Option<Id>,
-    pub announce_name: Option<String>,
     pub managed: Option<String>,
     pub previous: Option<String>,
     pub can_roll_back: bool,
@@ -2621,24 +2619,14 @@ pub struct UpdateGrant {
     pub may_update: bool,
 }
 
-/// Where updates are announced: in a channel, or nowhere.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Announce {
-    Nowhere,
-    In(Id),
-}
-
 /// What `PUT /api/updates` takes, each only if given: the source (the admins only; empty: the default), what is followed
-/// (empty: the default), and where updates are announced.
+/// (empty: the default). (Updates are announced in no conversation: an earlier version's choice of one is ignored.)
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EditUpdates {
     #[serde(default)]
     pub source: Option<String>,
     #[serde(default)]
     pub follows: Option<String>,
-    #[serde(default)]
-    pub announce: Option<Announce>,
 }
 
 /// One of a setting's choices: what is stored, and what people read.

@@ -11,9 +11,8 @@
 //! version branch than the one followed ("Polybius v2 is out", never moved to by itself: a new version may need care),
 //! or newer tags than the one followed. Those who may update see a quiet mark while there is something.
 //!
-//! An update is the machinery of `deploy`, fed with the source and the commit followed; one notice says how it goes,
-//! changed in place, in the channel chosen ("Announce updates in", nowhere unless chosen) and always in the Updates
-//! section. When Polybius cannot replace its own files (installed by a package manager: its binary's folder is not its
+//! An update is the machinery of `deploy`, fed with the source and the commit followed; what it says of how it goes
+//! shows in the Updates section, never in a conversation (no message speaks for whoever started it). When Polybius cannot replace its own files (installed by a package manager: its binary's folder is not its
 //! user's to change), or `POLYBIUS_UPDATES=notify` says so, it only says that an update is out, and how to get it.
 //!
 //! Who updates: the admins, and the parties an admin lets (`may_update`, members or agents); the agent only for someone
@@ -21,8 +20,7 @@
 //!
 //! A workspace that deployed itself from one of its channels before (as Polybius once did) goes on as it did: at the
 //! first start without a source, that channel's repository (`deploy_channel`, else the channel named polybius, once it
-//! was deployed from) becomes the source, its branch (`deploy_branch`, else `dev`) what is followed, and updates are
-//! announced in it.
+//! was deployed from) becomes the source, and its branch (`deploy_branch`, else `dev`) what is followed.
 
 use polybius_protocol::words::words;
 use std::{
@@ -40,8 +38,8 @@ use axum::{
     extract::{Path as UrlPath, State},
 };
 use polybius_protocol::{
-    Announce, Channel, ChannelKind, EditUpdates, Event, Id, Powers, RunningVersion, UpdateCommit, UpdateGrant, UpdateState,
-    Updates, User,
+    Channel, ChannelKind, EditUpdates, Event, Id, Powers, RunningVersion, UpdateCommit, UpdateGrant, UpdateState, Updates,
+    User,
     access::{self, Act, Standing},
 };
 use tokio::process::Command;
@@ -73,10 +71,9 @@ const FETCH_TIME: Duration = Duration::from_secs(10 * 60);
 const LISTED: usize = 30;
 const TAGS_OFFERED: usize = 30;
 
-/// The settings: the source, what is followed there, and the channel updates are announced in.
+/// The settings: the source, and what is followed there.
 const SOURCE: &str = "update_source";
 const FOLLOWS: &str = "update_follows";
-const ANNOUNCE: &str = "update_announce";
 
 /// What is followed in the source.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -324,7 +321,7 @@ async fn deployed_from(state: &AppState) -> ApiResult<Option<Channel>> {
 }
 
 /// Sets the source the first time, kept from then on: the repository of the channel this workspace deployed itself from
-/// before (with what it deployed from it followed, and updates announced in it), else `POLYBIUS_UPDATE_SOURCE`, else
+/// before (with what it deployed from it followed), else `POLYBIUS_UPDATE_SOURCE`, else
 /// the project's own repository.
 pub async fn establish(state: &AppState) -> ApiResult<()> {
     if setting(&state.accounts, SOURCE).await?.is_some_and(|s| !s.is_empty()) {
@@ -338,7 +335,6 @@ pub async fn establish(state: &AppState) -> ApiResult<()> {
             let follow = branch.unwrap_or_else(|| Follow::Branch("dev".into()));
             set_setting(&state.accounts, SOURCE, Some(&repo.to_string_lossy())).await?;
             set_setting(&state.accounts, FOLLOWS, Some(&follow.name())).await?;
-            set_setting(&state.accounts, ANNOUNCE, Some(&channel.id.to_string())).await?;
             set_setting(&state.accounts, "deploy_channel", None).await?;
             set_setting(&state.accounts, "deploy_branch", None).await?;
             tracing::info!(
@@ -360,14 +356,6 @@ pub async fn establish(state: &AppState) -> ApiResult<()> {
         None => DEFAULT_SOURCE.to_owned(),
     };
     set_setting(&state.accounts, SOURCE, Some(&first)).await
-}
-
-/// The channel updates are announced in, if one is chosen and it is still there (not archived), in whichever workspace
-/// it is (`AppState::in_workspace_of`).
-pub async fn announce_channel(state: &AppState) -> Option<Channel> {
-    let id = setting(&state.accounts, ANNOUNCE).await.ok()??.parse::<Id>().ok()?;
-    let channel = crate::chat::channel_by_id(&state.in_workspace_of(id).db, id).await.ok()??;
-    (channel.kind == ChannelKind::Channel && channel.archived_at.is_none()).then_some(channel)
 }
 
 /// Whether Polybius can replace its own files with `access`: it is the server's user's to change.
@@ -694,7 +682,6 @@ pub async fn overview(state: &AppState) -> ApiResult<Updates> {
     let source = source(state).await?;
     let follow = follows(state).await?;
     let checked = last_of(&source, &follow);
-    let announce = announce_channel(state).await;
     let managed = managed(&state.layout);
     let can_roll_back = managed.is_none() && deploy::can_roll_back(&state.layout);
     let checked_ref = checked.as_ref();
@@ -718,8 +705,6 @@ pub async fn overview(state: &AppState) -> ApiResult<Updates> {
         check_problem: checked_ref.and_then(|c| c.problem.clone()),
         state: deploy::phase(),
         notice: deploy::last_notice(&state.layout),
-        announce: announce.as_ref().map(|c| c.id),
-        announce_name: announce.as_ref().map(|c| c.shown_name().to_owned()),
         previous: if can_roll_back { deploy::previous(&state.layout) } else { None },
         can_roll_back,
         problem: if managed.is_some() { None } else { deploy::cannot_start(state).await },
@@ -729,7 +714,7 @@ pub async fn overview(state: &AppState) -> ApiResult<Updates> {
 }
 
 /// Changes, each if given: the source (empty: the project's own; `who`, if given, must be an admin), what is followed
-/// (empty: the default), and where updates are announced (a channel `who`, if given, is in, or any for a head).
+/// (empty: the default).
 pub async fn choose(state: &AppState, who: Option<&User>, form: &EditUpdates) -> ApiResult<()> {
     if let Some(source) = &form.source {
         if let Some(who) = who {
@@ -756,21 +741,6 @@ pub async fn choose(state: &AppState, who: Option<&User>, form: &EditUpdates) ->
                 )
             })?;
             set_setting(&state.accounts, FOLLOWS, Some(&follow.name())).await?;
-        }
-    }
-    match form.announce {
-        None => {}
-        Some(Announce::Nowhere) => set_setting(&state.accounts, ANNOUNCE, None).await?,
-        Some(Announce::In(id)) => {
-            let channel = crate::chat::channel_by_id(&state.db, id).await?.filter(|c| {
-                c.kind == ChannelKind::Channel
-                    && c.archived_at.is_none()
-                    && who.is_none_or(|w| crate::access::reaches_every_channel(w) || c.members.contains(&w.id))
-            });
-            if channel.is_none() {
-                return Err(ApiError::NotFound("There is no such channel.".into()));
-            }
-            set_setting(&state.accounts, ANNOUNCE, Some(&id.to_string())).await?;
         }
     }
     Ok(())
@@ -893,10 +863,6 @@ pub async fn described(state: &AppState) -> ApiResult<String> {
             None => "`polybius rollback` puts the version before back.".to_owned(),
         });
     }
-    lines.push(match &u.announce_name {
-        Some(name) => format!("Updates are announced in {name}."),
-        None => "Updates are announced nowhere (`polybius update announce CHANNEL` chooses where).".to_owned(),
-    });
     let users = crate::auth::all_users(&state.db).await?;
     let admins: Vec<Id> = crate::access::admins(&state.db).await?.iter().map(|a| a.id).collect();
     let granted: Vec<String> =
@@ -962,8 +928,8 @@ pub async fn view(State(state): State<AppState>, CurrentUser(me): CurrentUser) -
     Ok(Json(overview(&state).await?))
 }
 
-/// `PUT /api/updates`: changes the source (the admin), what is followed, or where updates are announced (those who may
-/// update); the source is checked again.
+/// `PUT /api/updates`: changes the source (the admin), or what is followed (those who may update); the source is
+/// checked again.
 pub async fn edit(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -1100,7 +1066,7 @@ mod tests {
     }
 
     async fn set(state: &AppState, source: Option<&str>, follows: Option<&str>) {
-        let form = EditUpdates { source: source.map(str::to_owned), follows: follows.map(str::to_owned), announce: None };
+        let form = EditUpdates { source: source.map(str::to_owned), follows: follows.map(str::to_owned) };
         choose(state, None, &form).await.unwrap();
     }
 
@@ -1230,7 +1196,7 @@ mod tests {
     #[tokio::test]
     async fn a_workspace_that_deployed_from_a_channel_follows_it() {
         // Deployed from the channel named polybius before (its log says so): it follows that channel's repository, on
-        // dev, and announces there.
+        // dev.
         let (state, data, users) = people("updates-earlier").await;
         let polybius = crate::chat::make_channel(&state, &users[0], "polybius", "", None, Vec::new()).await.unwrap();
         std::fs::create_dir_all(state.git.path_of(polybius.id)).unwrap();
@@ -1239,7 +1205,6 @@ mod tests {
         let repo = std::path::absolute(state.git.path_of(polybius.id)).unwrap();
         assert_eq!(source(&state).await.unwrap(), repo.to_string_lossy());
         assert_eq!(follows(&state).await.unwrap(), Follow::Branch("dev".into()));
-        assert_eq!(announce_channel(&state).await.map(|c| c.id), Some(polybius.id));
         // Kept from then on.
         set_setting(&state.accounts, "deploy_channel", Some("99")).await.unwrap();
         establish(&state).await.unwrap();
@@ -1259,13 +1224,11 @@ mod tests {
         assert_eq!(setting(&state.accounts, "deploy_channel").await.unwrap(), None);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
-        // Never deployed (a channel named polybius is just a channel): the project's own repository, v1, announced
-        // nowhere.
+        // Never deployed (a channel named polybius is just a channel): the project's own repository, v1.
         let (state, data, users) = people("updates-new").await;
         crate::chat::make_channel(&state, &users[0], "polybius", "", None, Vec::new()).await.unwrap();
         assert_eq!(source(&state).await.unwrap(), DEFAULT_SOURCE);
         assert_eq!(follows(&state).await.unwrap(), Follow::Version(1));
-        assert!(announce_channel(&state).await.is_none());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -1337,13 +1300,6 @@ mod tests {
         assert_eq!(edit_as(ada, moved).await.unwrap().0.source, elsewhere);
         let wrong = EditUpdates { source: Some("ext::sh".into()), ..EditUpdates::default() };
         assert!(matches!(edit_as(ada, wrong).await, Err(ApiError::BadRequest(_))));
-        // Updates are announced in a channel the one choosing is in (the admin: any), or nowhere.
-        let news = crate::chat::make_channel(&state, ada, "news", "", None, Vec::new()).await.unwrap();
-        let announce = |to| EditUpdates { announce: Some(to), ..EditUpdates::default() };
-        assert!(matches!(edit_as(bo, announce(Announce::In(news.id))).await, Err(ApiError::NotFound(_))));
-        let Json(chosen) = edit_as(ada, announce(Announce::In(news.id))).await.unwrap();
-        assert_eq!((chosen.announce, chosen.announce_name.as_deref()), (Some(news.id), Some("news")));
-        assert_eq!(edit_as(bo, announce(Announce::Nowhere)).await.unwrap().0.announce, None);
         // Cy (not let): nothing.
         assert!(forbidden(&view(State(state.clone()), as_now(&state, cy).await).await));
         assert!(forbidden(&check_now(State(state.clone()), as_now(&state, cy).await).await));

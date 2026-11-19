@@ -1,14 +1,12 @@
 //! The Updates section of the settings (the admins, and those an admin lets update): the version running, whether an
 //! update is out (its new commits) or a newer version, the last check and a check now, an update (followed step by
 //! step, through the server's restart) and a rollback, the last notice; then where updates come from (the source, the
-//! admins' to change), what is followed there (a version branch, `dev` or a tag), where updates are announced, and for
+//! admins' to change), what is followed there (a version branch, `dev` or a tag), and for
 //! the admins, who else may update. When Polybius cannot replace its own files (a package manager installed it), it
 //! only says an update is out, and how to get it.
 
 use gloo_timers::future::TimeoutFuture;
-use polybius_protocol::{
-    Announce, ChannelKind, EditUpdates, Id, UpdateCommit, UpdateGrant, UpdateState, Updates, User, access::Act,
-};
+use polybius_protocol::{EditUpdates, Id, UpdateCommit, UpdateGrant, UpdateState, Updates, User, access::Act};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -576,45 +574,6 @@ pub fn updates_card(store: Store) -> View {
             }
         }
     };
-    // Where updates are announced: a channel (one of the person's), or nowhere.
-    let announced = create_selector(move || info.with(|i| i.as_ref().map(|i| (i.announce, i.announce_name.clone()))));
-    // (Rebuilt only when the channels' names change, not with every change to a channel, which would close the menu.)
-    let channels = create_selector(move || {
-        store.channels.with(|cs| {
-            cs.iter()
-                .filter(|c| c.kind == ChannelKind::Channel)
-                .map(|c| (c.id, c.shown_name().to_owned()))
-                .collect::<Vec<(Id, String)>>()
-        })
-    });
-    let announce = move || {
-        let Some((current, current_name)) = announced.get_clone() else { return view! {} };
-        let mut list = channels.get_clone();
-        if let (Some(id), Some(name)) = (current, current_name)
-            && !list.iter().any(|(other, _)| *other == id)
-        {
-            list.push((id, name));
-        }
-        let mut choices = vec![Choice::new(None, tr("Nowhere"))];
-        choices.extend(list.into_iter().map(|(id, name)| Choice::new(Some(id), name).with_icon("hashtag")));
-        let look = Look { name: tr("Where updates are announced"), icon: Some("bell"), placeholder: tr("Nowhere"), class: "" };
-        let picked = menu(
-            choices,
-            move || Some(current),
-            move |to: Option<Id>| {
-                let to = to.map_or(Announce::Nowhere, Announce::In);
-                choose(EditUpdates { announce: Some(to), ..EditUpdates::default() });
-            },
-            look,
-        );
-        view! {
-            div {
-                span(class="label") { (tr("Announce updates in")) }
-                (picked)
-                p(class="hint") { (tr("One message there says how each update goes, changed as it goes. It always shows here too.")) }
-            }
-        }
-    };
     let grants = if may_grant {
         updaters(store)
     } else {
@@ -632,7 +591,6 @@ pub fn updates_card(store: Store) -> View {
         div(class="space-y-1 border-t border-border pt-2") {
             (source)
             (follows)
-            (announce)
         }
         (grants)
     };

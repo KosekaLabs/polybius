@@ -7,9 +7,10 @@
 //! place of the running ones by renames, together, each keeping the one before as `.old`, and the server restarts into
 //! the new binary: the same process (to systemd, or to the terminal that started it) runs the new program, with the
 //! same arguments and environment. So the web client served is always the running server's: a page asks for a reload
-//! only when one brings a new client. One notice says how it goes, changed in place where updates are announced (if
-//! anywhere) and kept for the Updates section: "Updating to v1 · abc1234…", then "Updated to v1 · abc1234" from the
-//! new server once it serves (or why the update failed). A rollback puts the `.old` ones back and restarts the same
+//! only when one brings a new client. What it says of how it goes is kept for the Updates section: "Updating to v1 ·
+//! abc1234…", then "Updated to v1 · abc1234" from the new server once it serves (or why the update failed). Nothing is
+//! posted in a conversation: no message speaks for whoever started it, a person or an agent (an agent that updates says
+//! so itself, as itself). A notice an earlier version posted is still changed in place. A rollback puts the `.old` ones back and restarts the same
 //! way; and a binary just installed that cannot start is rolled back by itself when it is started again (systemd does
 //! so).
 //!
@@ -512,31 +513,17 @@ pub(crate) async fn cannot_start(state: &AppState) -> Option<String> {
     }
 }
 
-/// An update's (or a rollback's) notice: the message, in the channel where updates are announced.
+/// An update's (or a rollback's) notice an earlier version posted in a conversation, changed in place as it goes on.
 #[derive(Clone, Copy)]
 struct Notice {
     message: Id,
 }
 
-/// Posts the notice of an update or a rollback, as `by`, where updates are announced (if anywhere), and keeps it for
-/// the Updates section. A record among the messages, as a push is: neither the agent nor notifications answer it.
-async fn announce(state: &AppState, by: Id, said: Words) -> Option<Notice> {
-    remember(&state.layout, &said);
-    let channel = crate::updates::announce_channel(state).await?;
-    // (In the channel's own workspace.)
-    let state = &state.in_workspace_of(channel.id);
-    match crate::chat::insert_notice(&state.db, channel.id, by, &said.into()).await {
-        Ok(id) => {
-            if let Err(e) = crate::chat::announce(state, &channel, id).await {
-                tracing::warn!("Could not tell #{} about the update: {e}", channel.name);
-            }
-            Some(Notice { message: id })
-        }
-        Err(e) => {
-            tracing::warn!("Could not say in #{} how the update goes: {e}", channel.name);
-            None
-        }
-    }
+/// Keeps what an update or a rollback says of how it goes for the Updates section. Nothing is posted in a
+/// conversation (there is no notice to change: `None`).
+fn announce(state: &AppState, said: &Words) -> Option<Notice> {
+    remember(&state.layout, said);
+    None
 }
 
 /// Changes the notice of an update or a rollback in place (if one was posted), and keeps what it says for the Updates
@@ -552,20 +539,6 @@ async fn tell(state: &AppState, notice: Option<Notice>, said: Words) {
             }
         }
         Err(e) => tracing::warn!("Could not change the update's notice: {e}"),
-    }
-}
-
-/// Says something in a conversation as `by`, among its messages: how an update an earlier version started went.
-async fn say(state: &AppState, channel: Id, by: Id, said: Words) {
-    let state = &state.in_workspace_of(channel);
-    let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, channel).await else { return };
-    match crate::chat::insert_notice(&state.db, channel.id, by, &said.into()).await {
-        Ok(id) => {
-            if let Err(e) = crate::chat::announce(state, &channel, id).await {
-                tracing::warn!("Could not tell #{} about the update: {e}", channel.name);
-            }
-        }
-        Err(e) => tracing::warn!("Could not say in #{} how the update went: {e}", channel.name),
     }
 }
 
@@ -612,7 +585,7 @@ pub async fn start(state: &AppState, who: &User, asker: Option<&User>, target: T
     step(&commit, words("Getting the source"), started_at);
     tracing::info!("{} updates Polybius to {version}, from {}", who.username, ready.target.source);
     let doing = asked_by(words("Updating to {version}").with("version", &version), asker);
-    let notice = announce(state, who.id, words("{doing}…").with("doing", doing.clone())).await;
+    let notice = announce(state, &words("{doing}…").with("doing", doing.clone()));
     crate::updates::tell_under_way(state).await;
     tell_agents(&format!(
         "{} started an update of Polybius to {version} at {}. It builds now (your `session` tool says how far it is); \
@@ -1112,7 +1085,7 @@ fn replace_process(layout: &Layout) -> std::io::Error {
 pub(crate) async fn restart_to_move(state: &AppState, by: Id, due: impl FnOnce() -> Result<(), String>) -> String {
     let Ok(running) = RUNNING.clone().try_lock_owned() else { return "an update is under way".into() };
     let doing = words("Moving Polybius's folders to their new places");
-    let notice = announce(state, by, words("{doing}…").with("doing", doing.clone())).await;
+    let notice = announce(state, &words("{doing}…").with("doing", doing.clone()));
     let moving = words("Moving the folders");
     set_phase(UpdateState::Running {
         commit: COMMIT.map(str::to_owned),
@@ -1181,7 +1154,7 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<Option<String>
         Some(commit) => words("Rolling back to {commit}").with("commit", short(commit)),
         None => words("Rolling back to the version before"),
     };
-    let notice = announce(state, who.id, words("{doing}…").with("doing", doing.clone())).await;
+    let notice = announce(state, &words("{doing}…").with("doing", doing.clone()));
     crate::updates::tell_under_way(state).await;
     tracing::info!("{} rolls back to {}", who.username, back.as_deref().unwrap_or("the version before"));
     let started_at = now();
@@ -1393,11 +1366,8 @@ pub fn started(state: &AppState) {
         let body = asked_by(body, asker.as_ref());
         match (restart.notice, restart.channel) {
             (Some(message), _) => tell(&state, Some(Notice { message }), body).await,
-            (None, Some(channel)) => {
-                remember(&state.layout, &body);
-                say(&state, channel, restart.by, body).await;
-            }
-            (None, None) => remember(&state.layout, &body),
+            // (An update an earlier version started in a channel without a notice to change: nothing is posted.)
+            (None, _) => remember(&state.layout, &body),
         }
     });
 }
@@ -1659,7 +1629,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn one_notice_says_how_an_update_goes_changed_in_place() {
+    async fn nothing_is_posted_and_an_earlier_notice_is_changed_in_place() {
         use crate::work::Waiting;
         let (state, data, users) = people("notice").await;
         let ada = users[0].id;
@@ -1692,18 +1662,17 @@ pub(crate) mod tests {
                 assert_eq!(said().await, wanted);
             }
         };
-        // Announced nowhere (the default): nothing is posted, but the Updates section knows.
-        assert!(
-            announce(&state, ada, words("{doing}…").with("doing", words("Rolling back to the version before"))).await.is_none()
-        );
+        // Nothing is ever posted, the old setting of a channel to announce in or not: the Updates section knows.
+        crate::db::set_setting(&state.accounts, "update_announce", Some(&channel.to_string())).await.unwrap();
+        assert!(announce(&state, &words("{doing}…").with("doing", words("Rolling back to the version before"))).is_none());
         assert_eq!(last_notice(&state.layout).unwrap().text, "Rolling back to the version before…");
         assert!(said().await.is_empty());
-        // Announced in #news: one notice, which says once that the update waits for the agent.
-        crate::db::set_setting(&state.accounts, "update_announce", Some(&channel.to_string())).await.unwrap();
+        // A notice an earlier version posted is changed in place, once, as the restart waits for the agent.
         let id = "0123456789abcdef0123456789abcdef01234567";
         let doing = words("Updating to {version}").with("version", "v1 · 0123456");
-        let notice = announce(&state, ada, words("{doing}…").with("doing", doing.clone())).await;
-        assert!(notice.is_some());
+        let posted =
+            crate::chat::insert_notice(&state.db, channel, ada, &words("Updating to v1 · 0123456…").into()).await.unwrap();
+        let notice = Some(Notice { message: posted });
         until(vec!["Updating to v1 · 0123456…"]).await;
         let mut told = watcher(&state, notice, doing);
         for stage in [Waiting::Working(2), Waiting::Working(1), Waiting::Working(3), Waiting::LastCall(1), Waiting::Closing] {
@@ -1730,7 +1699,7 @@ pub(crate) mod tests {
         until(vec!["Updated to v1 · 0123456"]).await;
         assert_eq!(last_notice(&state.layout).unwrap().text, "Updated to v1 · 0123456");
         assert!(read_record(&state.layout).restart.is_none());
-        // An update an earlier version started told its channel, without a notice to change: a message of its own.
+        // An update an earlier version started in a channel without a notice to change: nothing is posted any more.
         let earlier = format!(
             r#"{{"previous": null, "restart": {{"why": "deploy", "commit": "{id}", "channel": {channel}, "by": {ada}, "starts": 0}}}}"#
         );
@@ -1738,7 +1707,14 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(state.layout.update_record());
         assert!(read_record(&state.layout).restart.is_some_and(|r| r.why == Why::Update && r.channel == Some(channel)));
         started(&state);
-        until(vec!["Updated to v1 · 0123456", "Updated to 0123456"]).await;
+        for _ in 0..100 {
+            if last_notice(&state.layout).is_some_and(|n| n.text == "Updated to 0123456") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(last_notice(&state.layout).unwrap().text, "Updated to 0123456");
+        assert_eq!(said().await, vec!["Updated to v1 · 0123456"]);
         assert!(!state.layout.earlier_update_record().exists());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);

@@ -112,7 +112,6 @@ Commands:
   update source URL|default    Sets the git source Polybius updates from: an address (https, ssh) or a folder on
                                the server (default: the project's own repository).
   update follow NAME|default   Sets what is followed there: a version branch (v1), dev, or a tag (v1-alameda.0).
-  update announce CHANNEL|none Sets the channel updates are announced in (by name or number), or none.
   update allow USERNAME        Lets a member, or an agent, update Polybius and roll it back (an admin always may;
                                the agent updates only for someone who may too).
   update deny USERNAME         Takes that back.
@@ -807,19 +806,6 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool) -> std::r
             let follows = crate::updates::follows(state).await.map_err(said)?.name();
             Ok(format!("Polybius follows {follows}{}.", if name.is_empty() { ", the default" } else { "" }))
         }
-        ("update", ["announce", channel]) => {
-            let announce = if channel.eq_ignore_ascii_case("none") {
-                polybius_protocol::Announce::Nowhere
-            } else {
-                polybius_protocol::Announce::In(channel_for(state, None, channel.trim_start_matches('#')).await?.0)
-            };
-            let form = polybius_protocol::EditUpdates { announce: Some(announce), ..Default::default() };
-            crate::updates::choose(state, None, &form).await.map_err(said)?;
-            Ok(match crate::updates::announce_channel(state).await {
-                Some(channel) => format!("Updates are announced in {}.", channel.shown_name()),
-                None => "Updates are announced nowhere.".into(),
-            })
-        }
         ("update", [verb @ ("allow" | "deny"), username]) => {
             let name = username.trim_start_matches('@').to_lowercase();
             let (party, _) = crate::auth::user_where(&state.db, "username = ?1", name.as_str())
@@ -1198,7 +1184,7 @@ mod tests {
         let status = run(&["update"]).await.unwrap();
         assert!(status.contains("The admins update, and so may @bo, @claude."), "{status}");
         assert!(status.contains("The check failed: The source could not be reached:"), "{status}");
-        assert!(status.contains("Updates are announced nowhere"), "{status}");
+        assert!(!status.contains("announced"), "{status}");
         assert_eq!(run(&["update", "deny", "bo"]).await.unwrap(), "Bo (@bo) may no longer update Polybius.");
         assert!(!crate::auth::user_by_id(&state.db, users[1].id).await.unwrap().unwrap().may_update);
         assert_eq!(run(&["update", "allow", "ada"]).await.unwrap_err(), "An admin always may update.");
@@ -1207,11 +1193,8 @@ mod tests {
         // Installing and rolling back go through the server.
         assert!(run(&["update", "apply"]).await.unwrap_err().starts_with("The server is not running"));
         assert!(run(&["rollback"]).await.unwrap_err().starts_with("The server is not running"));
-        // Where updates are announced.
-        let (id, _) = channel_for(&state, Some(&users[0]), "news").await.unwrap();
-        assert_eq!(run(&["update", "announce", "#news"]).await.unwrap(), "Updates are announced in news.");
-        assert_eq!(crate::updates::announce_channel(&state).await.map(|c| c.id), Some(id));
-        assert_eq!(run(&["update", "announce", "none"]).await.unwrap(), "Updates are announced nowhere.");
+        // Updates are announced in no conversation: there is no such command any more.
+        assert!(run(&["update", "announce", "#news"]).await.is_err());
         // `deploy`, its name before, still works for a while, and says what it is now.
         assert_eq!(
             run(&["deploy", "allow", "bo"]).await.unwrap(),
