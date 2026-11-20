@@ -89,6 +89,9 @@ pub(in crate::work) struct KeptTools {
     pub folders: crate::agent_tools::Folders,
     pub reads_server: bool,
     pub memory: bool,
+    /// What runs its jobs (see `agent_jobs`; none for a session kept before jobs).
+    #[serde(default)]
+    pub jail: Option<crate::agent_jobs::Jail>,
 }
 
 /// Keeps (or keeps anew) the record of the agent `agent`'s session in `place`.

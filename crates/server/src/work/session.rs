@@ -866,6 +866,9 @@ async fn start_with(
     };
     let launch = harness.launch(&spec)?;
     let command = contained(&bwrap, &launch, &view, &identity, &gpu, desk.as_ref(), tools.as_ref(), at.place, true);
+    if let Some(tools) = &tools {
+        tools.set_jail(super::job_jail(&bwrap, &view, &identity, &gpu, at.place));
+    }
     job.step("Starting");
     let (events, happenings) = mpsc::unbounded_channel();
     let (notes, noted) = mpsc::unbounded_channel();
@@ -1361,6 +1364,7 @@ async fn adopt(state: &AppState, me: &User, at: Seat, record: kept::Record, said
                 place: Some(at.place),
             };
             let tools = crate::agent_tools::Tools::open_in(state, caller, Some(&sockets))?;
+            tools.set_jail(kept.jail.clone());
             Some(tools.reading_server(kept.reads_server).remembering(kept.memory))
         }
         None => None,
@@ -1824,6 +1828,7 @@ impl Task {
                 folders: tools.folders().clone(),
                 reads_server: tools.reads_server(),
                 memory: tools.remembers(),
+                jail: tools.jail(),
             }),
             desk: self.desk.is_some(),
             under_way: self.subagents.is_some(),

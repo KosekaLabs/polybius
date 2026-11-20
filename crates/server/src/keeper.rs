@@ -555,6 +555,16 @@ pub async fn launch(command: &tokio::process::Command, socket: &Path) -> Result<
     Err(problem)
 }
 
+/// A keeper for `command` in this process, on `socket` (for tests, whose program is not Polybius's).
+#[cfg(test)]
+pub fn keep_here(command: &tokio::process::Command, socket: &Path) -> Result<(), String> {
+    let _ = std::fs::remove_file(socket);
+    let listener = bind(socket).map_err(|e| e.to_string())?;
+    let child = Spec::of(command, socket).command().spawn().map_err(|e| e.to_string())?;
+    tokio::spawn(serve(listener, child));
+    Ok(())
+}
+
 /// Ends the keeper listening on `socket`, if one does, and the session it holds. Answers whether one did.
 async fn end_at(socket: &Path) -> bool {
     let Ok(Ok((mut link, _))) = tokio::time::timeout(Duration::from_secs(5), Link::connect(socket)).await else {

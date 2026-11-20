@@ -1065,6 +1065,15 @@ impl Layout {
         }
     }
 
+    /// The server's private folder of the sockets of the keepers that hold the agents' jobs (see `agent_jobs`): apart
+    /// from the sessions' (`request_sockets`), whose keepers a start sweeps.
+    pub fn job_sockets(&self) -> PathBuf {
+        match self {
+            Self::Legacy { data, .. } => data.join(".agent-jobs"),
+            Self::V2 { home, .. } => home.join("run").join("jobs"),
+        }
+    }
+
     // The program.
 
     /// The server's binary, as it was started (once an update renames it, the system names it by its new name, so it
