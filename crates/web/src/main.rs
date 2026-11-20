@@ -63,6 +63,7 @@ mod transition;
 mod ui;
 mod updates;
 mod usage;
+mod transcription;
 mod version;
 mod wakeups;
 mod welcome;

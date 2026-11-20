@@ -723,6 +723,63 @@ pub const MIN_CONTEXT_WINDOW: u64 = 100_000;
 pub const MAX_CONTEXT_WINDOW: u64 = 1_000_000;
 pub const CONTEXT_WINDOW_STEP: u64 = 50_000;
 
+/// The speech-to-text model that transcribes voice messages on the server (Whisper, its multilingual sizes), or none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpeechModel {
+    Off,
+    Tiny,
+    #[default]
+    Base,
+    Small,
+}
+
+impl SpeechModel {
+    pub const ALL: [SpeechModel; 4] = [SpeechModel::Off, SpeechModel::Tiny, SpeechModel::Base, SpeechModel::Small];
+
+    /// Its name, as kept and as its files are named (`base`).
+    pub fn name(self) -> &'static str {
+        match self {
+            SpeechModel::Off => "off",
+            SpeechModel::Tiny => "tiny",
+            SpeechModel::Base => "base",
+            SpeechModel::Small => "small",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.name() == name.trim())
+    }
+
+    /// About how large its files are, in bytes (to say before it is downloaded).
+    pub fn size(self) -> u64 {
+        match self {
+            SpeechModel::Off => 0,
+            SpeechModel::Tiny => 151_000_000,
+            SpeechModel::Base => 290_000_000,
+            SpeechModel::Small => 967_000_000,
+        }
+    }
+}
+
+/// How voice messages are transcribed (`GET` and `PUT /api/transcription`, the admins): the model chosen (only `model`
+/// is taken), those on the server's disk, the one in memory, a download under way (bytes so far, of how many), the last
+/// problem, and whether a command of the server's (`POLYBIUS_TRANSCRIBE`) transcribes instead.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Transcription {
+    pub model: SpeechModel,
+    #[serde(default)]
+    pub downloaded: Vec<SpeechModel>,
+    #[serde(default)]
+    pub loaded: Option<SpeechModel>,
+    #[serde(default)]
+    pub downloading: Option<(SpeechModel, u64, u64)>,
+    #[serde(default)]
+    pub problem: Option<String>,
+    #[serde(default)]
+    pub command: bool,
+}
+
 /// Where a person is, for their time (`PUT /api/me/whereabouts`): the time zone their device is set to (its IANA
 /// name, `Europe/Brussels`), and where it is if they let the app know (latitude and longitude in degrees, how sure in
 /// metres; kept rounded to about a kilometre). `no_location`: the app may not know it (the location kept is forgotten).
