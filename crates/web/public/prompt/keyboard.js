@@ -733,7 +733,7 @@ let lastPressed = null
 
 function onKeyClick(event) {
 	// (The bar, activated by a screen reader, with no finger on it: it sends. A finger's tap on it never does, only its
-	// swipe up: Amon, 2026-11-20.)
+	// swipe up.)
 	if (event.target.closest?.(".pkb-grip")) {
 		const fingered = Date.now() - Math.max(gripLifted, gripTouched) < 1000
 		if (!grip && !drag && !presses.size && !fingered && shown?.ready?.()) shown.send()
