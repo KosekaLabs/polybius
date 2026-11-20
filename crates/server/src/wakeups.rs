@@ -242,11 +242,12 @@ pub fn serving(said: String) {
     STARTED.send_replace(Some(said));
 }
 
-/// What the agent is woken for after the server started, once it serves (`serving`): it carries on in each place where
-/// the restart cut its work short (unless a request kept there runs again by itself). When nothing of its was cut
-/// short, it is not woken at all (its wake-ups go on at their rhythm). Answers whether it was woken in its wake-ups'
-/// thread (never, now).
-async fn after_restart(state: &AppState, agent: &User) -> bool {
+/// The agent's first wake-up after the server started, once it serves (`serving`), whatever its wake-ups: it carries on
+/// in each place where the restart cut its work short (unless a request kept there runs again by itself), and is woken
+/// in its wake-ups' thread when nothing of its was cut short, in a fresh session there (from its memory and that
+/// thread's handoff, so it costs little): an agent that ended its turn to let an update restart Polybius, as `update`
+/// asks, carries its work on. Answers whether it was woken there (the rhythm of its wake-ups goes on from then).
+async fn after_restart(state: &AppState, agent: &User, plan: &Plan) -> bool {
     let mut serving = STARTED.subscribe();
     let said = match tokio::time::timeout(SERVING_WAIT, serving.wait_for(Option::is_some)).await {
         Ok(Ok(said)) => said.clone().unwrap_or_default(),
@@ -285,11 +286,27 @@ async fn after_restart(state: &AppState, agent: &User) -> bool {
     if carried {
         return false;
     }
-    // Nothing of its was cut short: it is not woken for the restart alone (a turn would read its whole context again
-    // for nothing to do). Its sessions taken back were told, into their turn or with their next input, and its wake-ups
-    // go on at their rhythm.
-    tracing::info!("{} had nothing cut short by the restart: it is not woken for it", agent.username);
-    false
+    let words = restart_words(&at, &said);
+    if let Err(problem) = crate::db::set_setting(&state.db, &last_key(agent.id), Some(&now().to_string())).await {
+        tracing::warn!("The agent could not note its wake-up: {problem}");
+    }
+    if let Err(problem) = crate::agents::wake_up_saying(state, agent, plan.by, &words).await {
+        tracing::warn!("{} could not be woken after the restart: {problem}", agent.username);
+    }
+    true
+}
+
+/// What an agent is told as it is woken in its wake-ups' thread after a restart that cut nothing of its short (`at`:
+/// when Polybius was back; `said`: what the restart was).
+fn restart_words(at: &str, said: &str) -> String {
+    format!(
+        "No one has written: Polybius restarted at {at} UTC ({said}), and wakes every agent after a restart. Nothing of \
+         yours was cut short. Carry on with what is under way, by your memory and the workspace's {instructions} \
+         (`sessions` shows what runs now, `unmerged` what waits): if you started this update, see that it is live, say \
+         so to whoever should know, and go on with your work. Say something only with your workspace tools; if \
+         nothing needs anyone, send nothing and answer only the word quiet.",
+        instructions = crate::work::INSTRUCTIONS
+    )
 }
 
 /// What the agent is told where a restart cut its work short (`at`: when Polybius was back; `said`: what the restart
@@ -393,7 +410,8 @@ fn start_agent_with(state: &AppState, agent: &User, at_start: bool) {
             plans.insert((state.workspace.id, agent.id), tx);
         }
         if at_start {
-            after_restart(&state, &agent).await;
+            let plan = rx.borrow().clone();
+            after_restart(&state, &agent, &plan).await;
         }
         loop {
             let plan = rx.borrow_and_update().clone();
@@ -744,6 +762,10 @@ mod tests {
         let words = carry_on_words("10:11", "updated to dev · abc1234 by Ada", &cut);
         assert!(words.starts_with("Polybius restarted at 10:11 UTC (updated to dev · abc1234 by Ada)"), "{words}");
         assert!(words.contains("under way since 22:13 UTC") && words.contains("\"Run the tests\" (in the background)"));
+        // With nothing cut short, it is woken all the same, to carry on (the one who updated, to see it live).
+        let words = restart_words("10:11", "updated to dev · abc1234 by Ada");
+        assert!(words.starts_with("No one has written: Polybius restarted at 10:11 UTC (updated to dev · abc1234 by Ada)"));
+        assert!(words.contains("wakes every agent") && words.contains("if you started this update, see that it is live"));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

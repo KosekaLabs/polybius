@@ -1293,6 +1293,12 @@ pub(crate) async fn wake_up(state: &AppState, agent: &User, minutes: i64, by: Op
     wake_up_with(state, agent, minutes, by, None).await
 }
 
+/// A wake-up of the agent `agent` in its wake-ups' thread (see `wake_up`) for something Polybius says (`words`): the
+/// server restarted, say (see `wakeups::after_restart`).
+pub(crate) async fn wake_up_saying(state: &AppState, agent: &User, by: Option<Id>, words: &str) -> Result<(), String> {
+    wake_up_with(state, agent, polybius_protocol::DEFAULT_WAKE_MINUTES, by, Some(words)).await
+}
+
 /// `wake_up`, told `told` rather than that it is its scheduled wake-up, when given.
 async fn wake_up_with(state: &AppState, agent: &User, minutes: i64, by: Option<Id>, told: Option<&str>) -> Result<(), String> {
     let config = config_of(&state.db, agent).await.ok_or("there is no agent")?;
@@ -1337,18 +1343,25 @@ async fn wake_up_with(state: &AppState, agent: &User, minutes: i64, by: Option<I
     let mut message = thread.last().cloned().ok_or("the thread is empty")?;
     message.author_id = head.id;
     let place = (channel.id, Some(root));
-    // Each scheduled wake-up is a short session of its own, from the memory and the thread's handoff, rather than one that
-    // grows from wake-up to wake-up and is read again whole each time (one waiting on its background tasks goes on).
-    if told.is_none() {
-        crate::rollover::fresh(state, crate::jobs::Seat::new(place, agent.id)).await;
-    }
     let handoff = if crate::memory::session::polybius(state, agent.id).await {
         "`remember` kind `episode`, key `handoff`"
     } else {
         "your memory file, and `rollover`'s `handoff` if you call it"
     };
+    // Each wake-up (scheduled, or after a restart) is a short session of its own, from the memory and the thread's
+    // handoff, rather than one that grows from wake-up to wake-up and is read again whole each time (one waiting on its
+    // background tasks goes on).
+    crate::rollover::fresh(state, crate::jobs::Seat::new(place, agent.id)).await;
+    let fresh = if crate::jobs::session(&state.db, place, agent.id).await.is_none() {
+        format!(
+            " Each wake-up starts a fresh session here, from your memory and this thread's handoff: if what you did or \
+             found matters to the next one, keep that handoff current ({handoff}) before you end."
+        )
+    } else {
+        String::new()
+    };
     let standing = match told {
-        Some(told) => format!("{told} (With the rights of {head}, a head of the workspace.)", head = head.display_name),
+        Some(told) => format!("{told} (With the rights of {head}, a head of the workspace.){fresh}", head = head.display_name),
         None => format!(
             "No one has written: this is your scheduled wake-up, {every}, set up by {head}, a head of the workspace, with \
              their rights. It is tied to no channel. Do what is due by your memory and the workspace's {instructions}: \
@@ -1357,15 +1370,6 @@ async fn wake_up_with(state: &AppState, agent: &User, minutes: i64, by: Option<I
              needs a person, send nothing and answer only the word quiet.{fresh}",
             head = head.display_name,
             instructions = crate::work::INSTRUCTIONS,
-            // (Unless it goes into a session waiting on its background tasks.)
-            fresh = if crate::jobs::session(&state.db, place, agent.id).await.is_none() {
-                format!(
-                    " Each wake-up starts a fresh session here, from your memory and this thread's handoff: if what \
-                     you did or found matters to the next one, keep that handoff current ({handoff}) before you end."
-                )
-            } else {
-                String::new()
-            }
         ),
     };
     let job = crate::jobs::Job::begin(state, &channel, place, agent.id, head.id);
