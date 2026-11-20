@@ -175,8 +175,8 @@ pub fn chip_html(attachment: &Attachment) -> String {
 
 /// A voice message's element, the same wherever it shows (alone in its message, placed in its text where it was
 /// recorded, in notes to self; the message box draws its own alike): a pill with play (pause while it plays) holding
-/// what is left to hear (its length before it plays; as wide as its length needs, `--length-chars`, so it never
-/// changes size), its bars (pressed and dragged, they go to that point; what has played shows full, the rest faint,
+/// what is left to hear (its length before it plays; its figures all as wide, and a voice message never past 9:59,
+/// so it never changes size), its bars (pressed and dragged, they go to that point; what has played shows full, the rest faint,
 /// `--played` from 0 to 1), its speed (as wide for every speed), and its transcript's button, which opens the
 /// transcript in a menu (`listen_for_chips`), to read: it is corrected only before it is sent, in the message box.
 /// It plays in the app's one player (`player::listen_for_voice_chips`), which keeps it showing as it goes; `from`:
@@ -206,7 +206,7 @@ pub fn voice_chip_html(attachment: &Attachment, from: Option<(Id, Id)>) -> Strin
     let said = escape(tr("Transcript"));
     format!(
         concat!(
-            r#"<span class="voice-chip" role="group" data-voice="{id}" data-ms="{ms}"{from}{transcript}{playing} data-length="{time}" aria-label="{label}" style="--played:{played:.3};--length-chars:{chars}">"#,
+            r#"<span class="voice-chip" role="group" data-voice="{id}" data-ms="{ms}"{from}{transcript}{playing} data-length="{time}" aria-label="{label}" style="--played:{played:.3}">"#,
             r#"<button type="button" class="voice-chip-play" data-part="play" aria-label="{play}" title="{play}"><span class="voice-chip-time" data-part="left" aria-hidden="true">{left}</span></button>"#,
             r#"<span class="voice-chip-bars" data-part="bars" role="slider" tabindex="0" aria-label="{position}" aria-valuemin="0" aria-valuemax="{max:.0}" aria-valuenow="{at:.0}" aria-valuetext="{at_text}">"#,
             r#"<span class="voice-chip-line faint" aria-hidden="true">{bars}</span><span class="voice-chip-line full" aria-hidden="true">{bars}</span></span>"#,
@@ -218,7 +218,6 @@ pub fn voice_chip_html(attachment: &Attachment, from: Option<(Id, Id)>) -> Strin
         ms = attachment.duration_ms.unwrap_or(0),
         from = from,
         transcript = transcript,
-        chars = time.chars().count(),
         time = time,
         label = label,
         played = played,
@@ -766,9 +765,14 @@ struct Clock {
     since: Option<f64>,
 }
 
+/// The longest a voice message may be: 9:59, so its time always shows as one minute digit and two of seconds, and
+/// its play button keeps one width. The recording ends by itself there, kept in its place's draft.
+pub(crate) const MAX_VOICE_MS: f64 = 599_000.0;
+
 impl Clock {
+    /// Never past `MAX_VOICE_MS`: the moment the recorder takes to stop is not counted.
     fn total_ms(&self) -> f64 {
-        self.banked + self.since.map_or(0.0, |since| js_sys::Date::now() - since)
+        (self.banked + self.since.map_or(0.0, |since| js_sys::Date::now() - since)).min(MAX_VOICE_MS)
     }
 }
 
@@ -808,6 +812,12 @@ impl Recording {
 
     fn stop(self: &Rc<Self>, end: End) {
         self.end.set(end);
+        // (Its length is what was recorded until now: the recorder's own stopping takes a moment more.)
+        {
+            let mut clock = self.clock.borrow_mut();
+            clock.banked = clock.total_ms();
+            clock.since = None;
+        }
         ENDING.with(|ending| ending.borrow_mut().push(Rc::clone(self)));
         let _ = self.recorder.stop();
         for track in self.stream.get_tracks().iter() {
@@ -848,6 +858,19 @@ impl Recorder {
             abandoned: create_signal(false),
         };
         let session = recorder.session;
+        // At 9:59 the recording ends by itself, kept where it was recorded (the ticker runs every 250 ms: it stops
+        // within the last quarter second before the limit).
+        let elapsed = recorder.elapsed;
+        create_effect(move || {
+            if elapsed.get() * 1000.0 < MAX_VOICE_MS - 250.0 {
+                return;
+            }
+            // (Only once, while it runs: stopped, its clock stands still.)
+            let running = session.with_untracked(|s| s.as_ref().is_some_and(|r| r.clock.borrow().since.is_some()));
+            if running {
+                recorder.keep();
+            }
+        });
         on_cleanup(move || {
             if session.is_alive()
                 && let Some(recording) = session.get_clone_untracked()
@@ -1139,7 +1162,7 @@ mod tests {
             "{html}"
         );
         // Every part, in order: play, holding what is left (its length, before it plays), the bars, the speed, the
-        // transcript's button. Play is as wide as its length needs, for good: the time left never grows past it.
+        // transcript's button.
         let parts: Vec<&str> = html
             .match_indices("data-part=\"")
             .map(|(i, _)| &html[i + 11..])
@@ -1147,7 +1170,6 @@ mod tests {
             .collect();
         assert_eq!(parts, ["play", "left", "bars", "speed", "text"]);
         assert!(html.contains(r#"data-part="left" aria-hidden="true">1:16</span></button>"#), "{html}");
-        assert!(html.contains("--length-chars:4"), "{html}");
         assert!(html.contains(">1×</button>"), "{html}");
         assert!(html.contains(r#"<button type="button" class="voice-chip-play" data-part="play" aria-label="Play" title="Play"><span"#), "{html}");
         assert!(html.contains(r#"aria-haspopup="dialog""#));

@@ -495,11 +495,9 @@ await test("a voice message in the box is the element its message shows: play wi
 	assert.ok(chip.classList.contains("pbx-voice"))
 	assert.equal(chip.getAttribute("data-voice") ?? chip.dataset.voice, "5")
 	assert.deepEqual(b.parts(chip), ["play", "left", "bars", "speed", "text"])
-	// (No total beside it: what is left, its length before it plays, says how long it is, in play, which is as wide as
-	// its length needs for good.)
+	// (No total beside it: what is left, its length before it plays, says how long it is, in play.)
 	assert.equal(b.part(chip, "left").textContent, "1:16")
 	assert.ok(b.part(chip, "play").contains(b.part(chip, "left")))
-	assert.equal(chip.style.getPropertyValue("--length-chars"), "4")
 	assert.equal(b.part(chip, "length"), null)
 	assert.equal(b.part(chip, "speed").textContent, "1×")
 	// Its bars: all 28 of them, as its message draws them, in two lines (faint, and full as it plays).
@@ -615,6 +613,11 @@ await test("a recording shows in the text where the caret was, the box staying t
 	assert.ok(chip, "its chip is in the text")
 	// Its time and throw it away: no stop of its own, the record button stops it.
 	assert.deepEqual(b.parts(chip), ["time", "discard"])
+	// Its time on its left, in a pill where play will be once it is a voice message, before its bars.
+	const clock = chip.firstElementChild.firstElementChild
+	assert.ok(clock.classList.contains("pbx-rec-clock"))
+	assert.ok(clock.contains(b.part(chip, "time")))
+	assert.ok(clock.compareDocumentPosition(chip.querySelector(".pbx-rec-bars")) & 4, "the bars after it")
 	assert.equal(b.host.querySelector(".pbx-rec").hidden, true, "no pill of its own among the buttons")
 	assert.ok(b.host.querySelector(".pbx").hasAttribute("data-ready"), "something to send")
 	// What is written is unchanged; where it records is said.
