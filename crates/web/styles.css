@@ -1589,6 +1589,40 @@
 		z-index: 1;
 	}
 
+	/* A thread with replies new to the person (chat.rs): its count bolder, with a dot of the accent after it, as the
+	   ring says it of a conversation. */
+	.thread-count {
+		transition: font-weight var(--mid) var(--ease);
+	}
+
+	.thread-count.new {
+		font-weight: 600;
+	}
+
+	.thread-new {
+		height: 7px;
+		flex: none;
+		border-radius: 9999px;
+		background-color: rgb(var(--accent));
+		opacity: 0;
+		transform: scale(0.4);
+		/* (Hidden, it takes no room, nor the button's gap before it.) */
+		width: 0;
+		margin-left: calc(var(--space) * -1);
+		transition:
+			opacity var(--mid) var(--ease),
+			transform var(--mid) var(--ease),
+			width var(--mid) var(--ease),
+			margin var(--mid) var(--ease);
+	}
+
+	.thread-count.new .thread-new {
+		width: 7px;
+		margin-left: 0;
+		opacity: 1;
+		transform: none;
+	}
+
 	/* A voice message playing from a conversation: its entry's picture dims under a stop square in the accent, fading
 	 * in and out (the veil, inside the picture's frame, under a person's presence dot), and a press on the picture stops
 	 * it without opening the conversation (a button over the picture, apart from the entry's row, before it). */

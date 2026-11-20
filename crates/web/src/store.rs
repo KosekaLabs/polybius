@@ -769,8 +769,11 @@ impl Store {
                 && self.current.get_untracked() == Some(id)
             {
                 let me = self.me_id();
-                if let Some(mine) = marks.iter().find(|m| m.user_id == me && m.thread_root.is_none()) {
-                    self.standing.update(|s| s.read_to(id, mine.message_id));
+                for mine in marks.iter().filter(|m| m.user_id == me) {
+                    self.standing.update(|s| match mine.thread_root {
+                        None => s.read_to(id, mine.message_id),
+                        Some(root) => s.read_thread_to(id, root, mine.message_id),
+                    });
                 }
                 self.reads.update(|known| {
                     for mark in marks {
@@ -912,8 +915,14 @@ impl Store {
         // What is unread for the person: someone else's message, the person's own mark (from this device or another).
         if crate::reads::Standing::moved_by(&event) {
             let me = self.me_id();
+            let handle = self.me.with_untracked(|me| me.as_ref().map(|u| u.username.clone()).unwrap_or_default());
+            let channel = match &event {
+                Event::MessagePosted { message, .. } => Some(message.channel_id),
+                _ => None,
+            };
+            let direct = channel.and_then(|id| self.channel(id)).is_some_and(|c| c.kind == ChannelKind::Direct);
             let mut ask_again = false;
-            self.standing.update(|s| ask_again = s.hear(me, &event));
+            self.standing.update(|s| ask_again = s.hear(me, &handle, direct, &event));
             if ask_again {
                 crate::reads::ask_standing(*self);
             }

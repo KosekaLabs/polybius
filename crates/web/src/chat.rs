@@ -437,6 +437,8 @@ fn message_view(
     let edited_tip =
         create_selector(move || current.with(|m| m.as_ref().map(crate::message_history::edited_tip).unwrap_or_default()));
     let replies = create_selector(move || current.with(|m| m.as_ref().map_or(0, |m| m.reply_count)));
+    // Whether its thread is one of the person's with replies new to them (`reads::Standing`): a dot on its count.
+    let new_replies = create_selector(move || !in_thread && store.standing.with(|s| s.is_thread_unread(channel_id, id)));
     // Who is writing in its thread (an agent answering it, mostly): the thread shows under it at once, with what is
     // being written, before its first reply as after.
     let thread_writers = create_selector(move || {
@@ -807,11 +809,16 @@ fn message_view(
                         view! {
                             button(
                                 r#type="button",
-                                class="btn btn-small -ml-1 self-start text-[var(--accent-strong)]",
+                                class=move || if new_replies.get() {
+                                    "btn btn-small thread-count new -ml-1 self-start text-[var(--accent-strong)]"
+                                } else {
+                                    "btn btn-small thread-count -ml-1 self-start text-[var(--accent-strong)]"
+                                },
                                 on:click=move |_| store.open_thread(id),
                             ) {
                                 (icon("chat-round-line", "h-4 w-4"))
                                 (plural(count, "{n} reply", "{n} replies"))
+                                span(class="thread-new", aria-hidden="true")
                             }
                         }
                     } else {
