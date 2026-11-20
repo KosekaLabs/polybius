@@ -140,7 +140,7 @@ fn session_cookie(token: String, secure: bool) -> Cookie<'static> {
 }
 
 /// Opens a session for `user_id` (in the installation's accounts) and returns the cookie that carries it.
-async fn open_session(accounts: &Db, user_id: Id, secure: bool) -> ApiResult<Cookie<'static>> {
+pub(crate) async fn open_session(accounts: &Db, user_id: Id, secure: bool) -> ApiResult<Cookie<'static>> {
     let token = new_token()?;
     let created = now();
     accounts
@@ -302,9 +302,10 @@ pub async fn sign_up(
 ) -> ApiResult<(CookieJar, Json<User>)> {
     to_completion(async move {
         let username = clean_username(&form.username)?;
-        if !(10..=MAX_PASSWORD).contains(&form.password.chars().count()) {
-            return Err(ApiError::BadRequest("A password is 10 to 1,000 characters.".into()));
-        }
+        // An account is made with its passkey (Polybius has no passwords for new accounts).
+        let Some(answer) = form.passkey.take() else {
+            return Err(ApiError::BadRequest("An account is made with a passkey.".into()));
+        };
         // A cheap check before the slow hashing (it is checked again, under the lock, before the account is created).
         let Some(workspace) = crate::accounts::open_invite(&state.accounts, &token_hash(form.invite.trim())).await? else {
             return Err(ApiError::Forbidden("This invite is not valid: it was used, or it expired.".into()));
@@ -322,9 +323,10 @@ pub async fn sign_up(
             }
             name => name.to_owned(),
         };
-        let password_hash = hash_password(std::mem::take(&mut form.password)).await?;
+        let (handle, made) = crate::passkeys::sign_up_passkey(&username, &answer)?;
         let invite_hash = token_hash(form.invite.trim());
-        let user = create_account(&state, &username, &display_name, &password_hash, &invite_hash).await?;
+        let passkey = Some((handle.as_str(), &made, answer.name.as_str()));
+        let user = create_account(&state, &username, &display_name, passkey, &invite_hash).await?;
         // What it chose besides: its language, and how its commits are made (its signing key made if it signs).
         if !language.is_empty() {
             crate::db::set_setting(&state.accounts, &crate::profile::language_key(user.id), Some(&language)).await?;
@@ -349,7 +351,7 @@ async fn create_account(
     state: &AppState,
     username: &str,
     display_name: &str,
-    password_hash: &str,
+    passkey: Option<(&str, &crate::passkeys::Made, &str)>,
     invite_hash: &str,
 ) -> ApiResult<User> {
     let created = now();
@@ -387,9 +389,11 @@ async fn create_account(
         conn.execute("BEGIN", ()).await?;
         let created_user = async {
             let role = if first_here { Role::Head } else { Role::Member };
-            let id =
-                crate::accounts::add_person(&conn, username, display_name, password_hash, workspace, role, created).await?;
+            let id = crate::accounts::add_person(&conn, username, display_name, "", workspace, role, created).await?;
             conn.execute("UPDATE invites SET used_by = ?1 WHERE token_hash = ?2", (id, invite_hash)).await?;
+            if let Some((handle, made, name)) = passkey {
+                crate::passkeys::keep_sign_up(&conn, id, handle, made, name).await?;
+            }
             if first {
                 conn.execute(
                     "INSERT INTO grants (user_id, power, granted_by, granted_at) VALUES (?1, 'admin', NULL, ?2)",
@@ -399,7 +403,7 @@ async fn create_account(
                 // The first person exists: the invites the server printed at its starts are spent.
                 conn.execute("DELETE FROM invites WHERE created_by IS NULL AND used_by IS NULL", ()).await?;
             }
-            Ok::<_, turso::Error>(id)
+            Ok::<_, ApiError>(id)
         }
         .await;
         match created_user {
@@ -409,7 +413,7 @@ async fn create_account(
             }
             Err(e) => {
                 let _ = conn.execute("ROLLBACK", ()).await;
-                return Err(e.into());
+                return Err(e);
             }
         }
     };
@@ -506,13 +510,13 @@ mod tests {
         let db = state.db.clone();
         // The first account is the admin's, with no channel made for it; the other invite the server printed is spent.
         let printed = [create_invite(&state, None).await.unwrap(), create_invite(&state, None).await.unwrap()];
-        let ada = create_account(&state, "ada", "Ada", "!", &token_hash(&printed[0].token)).await.unwrap();
+        let ada = create_account(&state, "ada", "Ada", None, &token_hash(&printed[0].token)).await.unwrap();
         assert!(ada.role == Role::Head && ada.may_update);
         assert!(crate::access::powers(&db, &ada).await.unwrap().admin);
         assert_eq!(user_by_id(&db, ada.id).await.unwrap().as_ref(), Some(&ada));
         assert_eq!(count(&db, "SELECT COUNT(*) FROM channels").await, 0);
         assert_eq!(count(&db, "SELECT COUNT(*) FROM members").await, 0);
-        let spent = create_account(&state, "bob", "Bob", "!", &token_hash(&printed[1].token)).await;
+        let spent = create_account(&state, "bob", "Bob", None, &token_hash(&printed[1].token)).await;
         assert!(matches!(spent, Err(ApiError::Forbidden(_))));
 
         // The admin makes a channel: someone invited then joins it only once the admin adds them.
@@ -526,17 +530,17 @@ mod tests {
             .await
             .unwrap();
         let invite = create_invite(&state, Some(ada.id)).await.unwrap();
-        let bo = create_account(&state, "bo", "Bo", "!", &token_hash(&invite.token)).await.unwrap();
+        let bo = create_account(&state, "bo", "Bo", None, &token_hash(&invite.token)).await.unwrap();
         assert!(bo.role == Role::Member && !bo.may_update);
         assert!(!crate::access::powers(&db, &bo).await.unwrap().admin);
         assert_eq!(user_by_id(&db, bo.id).await.unwrap().as_ref(), Some(&bo));
         assert_eq!(count(&db, &format!("SELECT COUNT(*) FROM members WHERE user_id = {}", bo.id)).await, 0);
         assert_eq!(count(&db, "SELECT COUNT(*) FROM members").await, 1);
         // An invite makes one account, and a username is one person's.
-        let again = create_account(&state, "cy", "Cy", "!", &token_hash(&invite.token)).await;
+        let again = create_account(&state, "cy", "Cy", None, &token_hash(&invite.token)).await;
         assert!(matches!(again, Err(ApiError::Forbidden(_))));
         let other = create_invite(&state, Some(ada.id)).await.unwrap();
-        let taken = create_account(&state, "bo", "Bo", "!", &token_hash(&other.token)).await;
+        let taken = create_account(&state, "bo", "Bo", None, &token_hash(&other.token)).await;
         assert!(matches!(taken, Err(ApiError::Conflict(_))));
         // The accounts are the installation's: each in it, with their role in the workspace; the invites spent there.
         let in_it = crate::accounts::memberships(&state.accounts, bo.id).await.unwrap();
@@ -554,9 +558,9 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let state = crate::open_workspace(crate::layout::Layout::legacy(&folder)).await.unwrap();
         let first = create_invite(&state, None).await.unwrap();
-        let ada = create_account(&state, "ada", "Ada", "!", &token_hash(&first.token)).await.unwrap();
+        let ada = create_account(&state, "ada", "Ada", None, &token_hash(&first.token)).await.unwrap();
         let other = create_invite(&state, Some(ada.id)).await.unwrap();
-        let bo = create_account(&state, "bo", "Bo", "!", &token_hash(&other.token)).await.unwrap();
+        let bo = create_account(&state, "bo", "Bo", None, &token_hash(&other.token)).await.unwrap();
         // Ada on two devices (one with notifications), Bo on one.
         let (phone, computer, bos) = (
             open_session(&state.accounts, ada.id, false).await.unwrap(),
@@ -593,11 +597,15 @@ mod tests {
         let state = crate::open_workspace(crate::layout::Layout::legacy(&data)).await.unwrap();
         let invite = create_invite(&state, None).await.unwrap();
         // A client from before these were asked: the defaults (signed, the agents committing in one's name).
-        let older: SignUp = serde_json::from_value(serde_json::json!({
-            "invite": invite.token, "username": "ada", "display_name": "Ada", "password": "a long password",
+        let mut older: SignUp = serde_json::from_value(serde_json::json!({
+            "invite": invite.token, "username": "ada", "display_name": "Ada", "password": "",
         }))
         .unwrap();
         assert!(older.sign_commits && older.agents_commit && older.commit_name.is_empty() && older.language.is_empty());
+        // (No account without its passkey.)
+        let without = sign_up(State(state.clone()), CookieJar::new(), Json(older.clone())).await;
+        assert!(matches!(without, Err(ApiError::BadRequest(_))));
+        crate::passkeys::device::passkey_for(&state, &mut older, &crate::passkeys::device::Device::new(1)).await;
         let (_, Json(ada)) = sign_up(State(state.clone()), CookieJar::new(), Json(older)).await.unwrap();
         let settings = crate::signing::get(State(state.clone()), CurrentUser(ada.clone())).await.unwrap().0;
         let derived = crate::repos::Identity::of(&ada, &state.public_origin);
@@ -607,17 +615,19 @@ mod tests {
 
         // One who chose: their name and address on commits, unsigned, the agents in their own names, in French.
         let invite = create_invite(&state, Some(ada.id)).await.unwrap();
-        let form = SignUp {
+        let mut form = SignUp {
             invite: invite.token,
             username: "bo".into(),
             display_name: "Bo".into(),
-            password: "another long password".into(),
+            password: String::new(),
             commit_name: "Bo B.".into(),
             commit_email: "bo@example.com".into(),
             sign_commits: false,
             agents_commit: false,
             language: "fr".into(),
+            passkey: None,
         };
+        crate::passkeys::device::passkey_for(&state, &mut form, &crate::passkeys::device::Device::new(2)).await;
         let (_, Json(bo)) = sign_up(State(state.clone()), CookieJar::new(), Json(form)).await.unwrap();
         let settings = crate::signing::get(State(state.clone()), CurrentUser(bo.clone())).await.unwrap().0;
         assert_eq!((settings.name.as_str(), settings.email.as_str()), ("Bo B.", "bo@example.com"));
@@ -637,10 +647,13 @@ mod tests {
         assert_eq!(rotated.retired_keys.len(), 1);
         let invite = create_invite(&state, Some(ada.id)).await.unwrap();
         let refused: SignUp = serde_json::from_value(serde_json::json!({
-            "invite": invite.token, "username": "cy", "display_name": "Cy", "password": "a third long password",
+            "invite": invite.token, "username": "cy", "display_name": "Cy", "password": "",
             "commit_email": "not an address",
         }))
         .unwrap();
+        // (Refused before its passkey is even asked for.)
+        let asked = crate::passkeys::sign_up_start(State(state.clone()), axum::http::HeaderMap::new(), Json(refused.clone())).await;
+        assert!(matches!(asked, Err(ApiError::BadRequest(_))));
         assert!(matches!(sign_up(State(state.clone()), CookieJar::new(), Json(refused)).await, Err(ApiError::BadRequest(_))));
         assert!(user_where(&state.db, "username = ?1", "cy").await.unwrap().is_none());
         drop(state);

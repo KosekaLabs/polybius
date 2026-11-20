@@ -206,6 +206,32 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
     ",
         phone_twins_made_one!()
     ),
+    // 4: the passkeys people sign in with (`passkeys`): each one's id (base64url), whose it is, the handle its device
+    // knows the account by, its public key (its COSE key, base64url) and algorithm, its counter, the name it is shown
+    // by, when it was made and last used; and the recovery links heads make for someone who lost theirs (a token's hash,
+    // for whom, by whom, when made, until when, when used).
+    "
+    CREATE TABLE passkeys (
+        id TEXT PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        user_handle TEXT NOT NULL,
+        public_key TEXT NOT NULL,
+        alg INTEGER NOT NULL,
+        sign_count INTEGER NOT NULL DEFAULT 0,
+        name TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        last_used_at INTEGER
+    );
+    CREATE INDEX passkeys_by_user ON passkeys(user_id);
+    CREATE TABLE recoveries (
+        token_hash TEXT PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        created_by INTEGER,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        used_at INTEGER
+    );
+    ",
 ];
 
 /// The installation's settings, as a workspace's database kept them before (copied at the adoption): its port, its

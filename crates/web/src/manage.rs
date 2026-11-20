@@ -959,6 +959,47 @@ fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, 
             }
         }
     };
+    // A recovery link, for someone who lost every passkey: shown here, to copy and send them.
+    let recovery = create_signal(None::<String>);
+    let make_recovery = move |_| {
+        let person = who.with_untracked(|(name, _)| name.clone());
+        let question = trf(
+            "Make a recovery link for {person}? It lets whoever opens it make a new passkey for their account, once, within a day, and signs out their other devices. Send it only to them.",
+            &[("person", &person)],
+        );
+        if !web_sys::window().and_then(|w| w.confirm_with_message(&question).ok()).unwrap_or(false) {
+            return;
+        }
+        spawn_local(async move {
+            match api::post::<polybius_protocol::Recovery>(&format!("/api/users/{id}/recovery"), &()).await {
+                Ok(made) if recovery.is_alive() => {
+                    let origin = web_sys::window().and_then(|w| w.location().origin().ok()).unwrap_or_default();
+                    recovery.set(Some(format!("{origin}/?recover={}", made.token)));
+                }
+                Ok(_) => {}
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    let recovery_part = move || match recovery.get_clone() {
+        Some(link) => {
+            let copied = link.clone();
+            view! {
+                div(class="space-y-1/2") {
+                    div(class="flex items-center gap-1") {
+                        input(class="field min-w-0 flex-1 text-sm", readonly=true, value=link)
+                        button(
+                            r#type="button",
+                            class="btn btn-glass h-11 shrink-0",
+                            on:click=move |_| crate::code::copy(store, copied.clone(), tr("The recovery link is copied.")),
+                        ) { (icon("copy", "h-[18px] w-[18px]")) (tr("Copy")) }
+                    }
+                    p(class="hint mt-0") { (tr("It works once, for a day. Send it to them only, through a way you trust.")) }
+                }
+            }
+        }
+        None => view! {},
+    };
     let updates = if may_grant_update {
         right(tr("May update"), tr("Updates and rolls back Polybius."), update_switch(store, id))
     } else {
@@ -985,7 +1026,11 @@ fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, 
                     span(class="block truncate text-xs text-faint") { (who.with(|(_, handle)| handle.clone())) }
                 }
                 (head_button)
+                button(r#type="button", class="btn btn-small btn-glass shrink-0", title=tr("A link to make a new passkey, for someone who lost theirs"), on:click=make_recovery) {
+                    (tr("Recovery link"))
+                }
             }
+            (recovery_part)
             div {
                 span(class="label") { (count) }
                 (chips)
@@ -995,10 +1040,20 @@ fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, 
     }
 }
 
-/// Makes someone an admin, or no longer, with the password of the one deciding typed again (the admins).
-fn set_admin(store: Store, id: Id, admin: bool, password: String, done: impl Fn() + 'static) {
+/// Makes someone an admin, or no longer, the one deciding confirming it is them with one of their passkeys (the
+/// admins).
+fn set_admin(store: Store, id: Id, admin: bool, done: impl Fn() + 'static) {
     spawn_local(async move {
-        match api::put::<Vec<Id>>(&format!("/api/admins/{id}"), &AdminGrant { admin, password }).await {
+        let confirmed = match crate::passkeys::confirm().await {
+            Ok(answer) => answer,
+            Err(e) => {
+                store.fail(e);
+                done();
+                return;
+            }
+        };
+        let grant = AdminGrant { admin, password: String::new(), passkey: Some(confirmed) };
+        match api::put::<Vec<Id>>(&format!("/api/admins/{id}"), &grant).await {
             Ok(ids) => {
                 store.admins.set(ids);
                 done();
@@ -1009,7 +1064,7 @@ fn set_admin(store: Store, id: Id, admin: bool, password: String, done: impl Fn(
 }
 
 /// Who is an admin (the admins only): access to the server itself, no role and no badge. Each admin, and Make an admin
-/// for the people who are not; a change asks the password of the one making it, and the other admins are told. The
+/// for the people who are not; a change asks the one making it for their passkey, and the other admins are told. The
 /// server's command line does the same.
 pub fn admins_card(store: Store) -> View {
     let me = store.me_id();
@@ -1018,17 +1073,17 @@ pub fn admins_card(store: Store) -> View {
         let admins = store.admins.get_clone();
         store.users.with(|all| all.iter().filter(|u| !u.is_agent && !admins.contains(&u.id)).map(|u| u.id).collect::<Vec<_>>())
     });
-    // The change waiting for the password: whom, and whether they become an admin.
+    // The change waiting for the passkey: whom, and whether they become an admin.
     let asking = create_signal(None::<(Id, bool)>);
-    let password = create_signal(String::new());
+    let busy = create_signal(false);
     let confirm = move |e: web_sys::SubmitEvent| {
         e.prevent_default();
         let Some((id, admin)) = asking.get_untracked() else { return };
-        let typed = password.get_clone_untracked();
-        set_admin(store, id, admin, typed, move || {
+        busy.set(true);
+        set_admin(store, id, admin, move || {
             if asking.is_alive() {
                 asking.set(None);
-                password.set(String::new());
+                busy.set(false);
             }
         });
     };
@@ -1046,7 +1101,6 @@ pub fn admins_card(store: Store) -> View {
             let title = label.clone();
             view! {
                 button(r#type="button", class="btn btn-small btn-glass shrink-0", title=title, aria-label=label, on:click=move |_| {
-                    password.set(String::new());
                     asking.set(Some((id, !admin)));
                 }) { (word) }
             }
@@ -1097,13 +1151,11 @@ pub fn admins_card(store: Store) -> View {
             Some(question) => view! {
                 form(class="space-y-1 rounded bg-[var(--hover)] p-1", on:submit=confirm) {
                     p(class="text-sm") { (question) " " (tr("The other admins are told.")) }
-                    label(class="block") {
-                        span(class="label") { (tr("Type your password to confirm")) }
-                        input(class="field", r#type="password", autocomplete="current-password", bind:value=password)
-                    }
                     div(class="flex justify-end gap-1") {
                         button(r#type="button", class="btn", on:click=move |_| asking.set(None)) { (tr("Cancel")) }
-                        button(r#type="submit", class="btn btn-primary", disabled=move || password.with(String::is_empty)) { (tr("Confirm")) }
+                        button(r#type="submit", class="btn btn-primary", disabled=move || busy.get()) {
+                            (crate::ui::icon("key", "h-[18px] w-[18px]")) (tr("Confirm with my passkey"))
+                        }
                     }
                 }
             },

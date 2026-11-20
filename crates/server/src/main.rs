@@ -54,6 +54,7 @@ mod order;
 mod parties;
 mod pending;
 mod presence;
+mod passkeys;
 mod profile;
 mod profiles;
 mod providers;
@@ -266,6 +267,18 @@ fn api() -> Router<AppState> {
         .route("/session", get(auth::me).post(auth::sign_in).delete(auth::sign_out))
         .route("/sessions", delete(auth::sign_out_everywhere))
         .route("/users", post(auth::sign_up))
+        .route("/users/{id}/recovery", post(passkeys::make_recovery))
+        .route("/passkeys/sign-in/start", post(passkeys::sign_in_start))
+        .route("/passkeys/sign-in/finish", post(passkeys::sign_in_finish))
+        .route("/passkeys/sign-up/start", post(passkeys::sign_up_start))
+        .route("/passkeys/recover/start", post(passkeys::recover_start))
+        .route("/passkeys/recover/finish", post(passkeys::recover_finish))
+        .route("/passkeys/recover/{token}", get(passkeys::recovery_info))
+        .route("/me/passkeys", get(passkeys::list))
+        .route("/me/passkeys/start", post(passkeys::add_start))
+        .route("/me/passkeys/finish", post(passkeys::add_finish))
+        .route("/me/passkeys/confirm", post(passkeys::confirm_start))
+        .route("/me/passkeys/{id}", delete(passkeys::remove))
         .route("/users/{id}/avatar", get(profile::avatar))
         .route("/me", patch(profile::edit))
         .route("/me/password", post(profile::change_password))

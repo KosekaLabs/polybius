@@ -346,12 +346,18 @@ pub async fn edit_admin(
 ) -> ApiResult<Json<Vec<Id>>> {
     access.require(Act::GrantAdmin)?;
     to_completion(async move {
-        if form.password.chars().count() > crate::auth::MAX_PASSWORD {
-            return Err(ApiError::Forbidden("That password is wrong.".into()));
-        }
-        let hash = crate::accounts::password_hash(&state.accounts, access.me.id).await?;
-        if !crate::auth::verify_password(form.password, hash).await {
-            return Err(ApiError::Forbidden("That password is wrong.".into()));
+        if let Some(answer) = &form.passkey {
+            if !crate::passkeys::confirmed(&state, access.me.id, answer).await? {
+                return Err(ApiError::Forbidden("This passkey was not accepted. Try again.".into()));
+            }
+        } else {
+            if form.password.chars().count() > crate::auth::MAX_PASSWORD {
+                return Err(ApiError::Forbidden("That password is wrong.".into()));
+            }
+            let hash = crate::accounts::password_hash(&state.accounts, access.me.id).await?;
+            if !crate::auth::verify_password(form.password, hash).await {
+                return Err(ApiError::Forbidden("That password is wrong.".into()));
+            }
         }
         let user = user_by_id(&state.db, user_id)
             .await?
@@ -742,7 +748,7 @@ pub(crate) mod tests {
             let (state, password) = (state.clone(), password.to_owned());
             async move {
                 let access = as_access(&state, &by).await;
-                let form = Json(AdminGrant { admin: true, password });
+                let form = Json(AdminGrant { admin: true, password, passkey: None });
                 edit_admin(State(state.clone()), access, Path(id), form).await.map(|j| j.0)
             }
         };
