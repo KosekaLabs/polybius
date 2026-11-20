@@ -461,6 +461,60 @@ test("the bar above the keys: swiped up far enough it sends, not far enough or w
 	assert.equal(state.text, "")
 })
 
+// A finger down on the page, as the browser sends it: pointer, mouse and touch, each asking whether it was refused.
+function fingerDown(target, x, y) {
+	return ["pointerdown", "mousedown", "touchstart"].map((type) => {
+		const at = type === "touchstart" ? {touches: [{clientX: x, clientY: y}]} : {clientX: x, clientY: y}
+		return fakeDocument.dispatch(type, {target, cancelable: true, ...at}).defaultPrevented
+	})
+}
+
+test("a finger beside or under the keyboard is refused, but what lies over the keyboard always takes its taps", () => {
+	// The keyboard at the screen's bottom (800 tall), 10 pixels from its edges; the sidebar's foot, with the settings'
+	// button, comes in over it on a phone.
+	panel.getBoundingClientRect = () => ({left: 10, top: 480, right: 380, bottom: 790, width: 370, height: 310})
+	const conversation = new FakeElement("div")
+	const sidebar = new FakeElement("aside")
+	const settings = new FakeElement("button")
+	sidebar.append(settings)
+	fakeDocument.body.append(conversation, sidebar)
+	const blurred = []
+	hooks.blur = () => blurred.push(true)
+	const key = keyOf("New line")
+	try {
+		// Nothing over the keyboard: beside it and under it, the finger missed a key, and nothing happens.
+		fakeDocument.elementFromPoint = () => key
+		assert.deepEqual(fingerDown(conversation, 4, 600), [true, true, true], "beside")
+		assert.deepEqual(fingerDown(conversation, 200, 796), [true, true, true], "under")
+		// Above its top, the page is the page's.
+		assert.deepEqual(fingerDown(conversation, 200, 470), [false, false, false], "above")
+		// The sidebar over the keyboard: its settings' button takes the tap wherever it lies, on the band or the keys.
+		fakeDocument.elementFromPoint = () => settings
+		for (const [x, y] of [[40, 760], [4, 600], [200, 796], [200, 500]]) {
+			assert.deepEqual(fingerDown(settings, x, y), [false, false, false], `the settings at ${x},${y}`)
+			fakeDocument.dispatch("pointerdown", {target: settings, clientX: x, clientY: y})
+			fakeDocument.dispatch("pointerup", {target: settings, clientX: x, clientY: y})
+		}
+		assert.equal(blurred.length, 0, "a button tapped is the button's: the keyboard is not put away for it")
+		// A dialog or a menu over the keyboard: the same.
+		const dialog = new FakeElement("div")
+		fakeDocument.body.append(dialog)
+		fakeDocument.elementFromPoint = () => dialog
+		assert.deepEqual(fingerDown(dialog, 200, 700), [false, false, false], "a dialog")
+		// While the keyboard is dragged down, or slides away, the same holds; and once it is gone, nothing is refused.
+		fakeDocument.elementFromPoint = () => settings
+		const bar = panel.childNodes.find((node) => node.className === "pkb-grip")
+		panel.dispatch("pointerdown", {target: bar, pointerId: 90, clientX: 100, clientY: 500})
+		panel.dispatch("pointermove", {target: panel, pointerId: 90, clientX: 100, clientY: 540})
+		assert.deepEqual(fingerDown(settings, 40, 760), [false, false, false], "while dragged")
+		panel.dispatch("pointerup", {target: panel, pointerId: 90, clientX: 100, clientY: 540})
+		flush()
+	} finally {
+		fakeDocument.elementFromPoint = () => null
+		hooks.blur = () => {}
+	}
+})
+
 test("it goes when the box loses the focus, and gives the app its room back", () => {
 	fakeDocument.activeElement = null
 	keyboard.hide(hooks)
@@ -468,6 +522,8 @@ test("it goes when the box loses the focus, and gives the app its room back", ()
 	for (const timer of timers.splice(0)) timer()
 	assert.equal(page.polybiusOwnKeyboard, 0)
 	assert.equal(panel.hidden, true)
+	// Gone, it refuses nothing, wherever the finger comes down.
+	assert.deepEqual(fingerDown(new FakeElement("button"), 40, 760), [false, false, false])
 	// (Turned off, it is not wanted any more.)
 })
 
