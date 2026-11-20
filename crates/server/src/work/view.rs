@@ -323,8 +323,12 @@ impl View {
         self.home.join("proposals").join(super::INSTRUCTIONS)
     }
 
+    /// What is hidden in the server folders bound: an empty folder in its place.
+    pub fn masks(&self) -> &[PathBuf] {
+        &self.masks
+    }
+
     /// What is bound, in order.
-    #[cfg(test)]
     pub fn binds(&self) -> &[Bind] {
         &self.binds
     }

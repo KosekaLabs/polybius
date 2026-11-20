@@ -1,0 +1,1154 @@
+//! What goes on for an agent between its turns, and tells it when something happens, so it never has to poll: its jobs
+//! and its watches.
+//!
+//! - A job (`job`) is a long command the agent starts from a session: it runs in the same container as that session's
+//!   work (its view, its rights, the graphics cards if it has them; see `work::job_jail`), at the lowest priority, held by a
+//!   keeper of its own apart from the server (see `keeper`), so it lives on when the session ends, rolls over or is cut,
+//!   and through the server's restarts. Its output goes to a log in the agent's own files (`~/tmp/jobs/<id>.log`). When
+//!   it ends, the session in the place it was started from is told (its exit code and the log's last lines), woken if
+//!   it is idle, or started there if none lives there. It runs 24 hours at most unless the agent says otherwise (7 days
+//!   at most), and the agent stops it (`jobs`), or the admin does, with all of the agent's work.
+//! - A watch (`watch`) waits for a path its container shows to appear, change, disappear or contain a text; when it
+//!   does, the session in the place it was set from is told, as for a job. It is looked at every few seconds by the
+//!   server (the path as the server has it, never through a link out of the folder bound), fires once, and ends unfired
+//!   after its time (24 hours unless the agent says otherwise), told quietly.
+//!
+//! Both are kept in the workspace's database (`agent_jobs`, migration 42), so the server back from a restart takes them
+//! again: a job's keeper says how it ended if it did meanwhile.
+
+use std::{
+    collections::HashMap,
+    io::{Read, Seek, SeekFrom},
+    path::{Component, Path, PathBuf},
+    sync::{LazyLock, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+
+use polybius_protocol::Id;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{AppState, agent_tools::Caller, jobs::Place};
+
+/// The script a job's container runs: in its folder (`$1`), its output to its log (`$2`), its command (`$3`) through
+/// bash if there is one, at the lowest priority.
+const SCRIPT: &str = "cd -- \"$1\" || exit 126\nexec >>\"$2\" 2>&1 </dev/null\nif command -v bash >/dev/null 2>&1; then exec nice -n 19 bash -c \"$3\"; fi\nexec nice -n 19 sh -c \"$3\"\n";
+/// The jobs' program's arguments (`sh` runs them), before the folder, the log and the command.
+pub const SCRIPT_ARGS: [&str; 3] = ["-c", SCRIPT, "polybius-job"];
+
+/// How long a job runs, or a watch waits, unless the agent says: 24 hours; and 7 days at most.
+const HOURS_DEFAULT: f64 = 24.0;
+const HOURS_MAX: f64 = 7.0 * 24.0;
+/// How many jobs an agent runs at once, and how many watches it sets, at most.
+const JOBS_AT_MOST: usize = 8;
+const WATCHES_AT_MOST: usize = 32;
+/// How often the watches are looked at.
+const POLL: Duration = Duration::from_secs(5);
+/// How much of a job's log its end tells: its last lines, and characters, at most.
+const LOG_LINES: usize = 20;
+const LOG_CHARS: usize = 3000;
+/// How much of a file's end a watch for a text reads.
+const CONTAINS_TAIL: u64 = 1 << 20;
+/// How long ended jobs and watches are still listed.
+const LISTED_FOR: i64 = 24 * 3600 * 1000;
+/// The longest command and text kept.
+const COMMAND_AT_MOST: usize = 8000;
+const TEXT_AT_MOST: usize = 500;
+
+/// What runs the agent's jobs from a piece of work, and what its container shows (see `work::job_jail`): kept with its
+/// session's tools, through restarts too.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Jail {
+    program: String,
+    args: Vec<String>,
+    /// Each folder or file bound: where the container shows it, and where it is on the server.
+    binds: Vec<(PathBuf, PathBuf)>,
+    /// What is hidden in the server folders bound.
+    masks: Vec<PathBuf>,
+    /// The agent's home there.
+    home: PathBuf,
+    /// What is never watched there: Claude Code's own folder.
+    hidden: Vec<PathBuf>,
+}
+
+impl Jail {
+    /// What `command` runs (the container's, running the jobs' script), as `view` shows the agent's folders. None if any
+    /// of it is not text.
+    pub fn of(command: &tokio::process::Command, view: &crate::work::view::View) -> Option<Jail> {
+        let std = command.as_std();
+        let program = std.get_program().to_str()?.to_owned();
+        let args = std.get_args().map(|a| a.to_str().map(str::to_owned)).collect::<Option<Vec<_>>>()?;
+        Some(Jail {
+            program,
+            args,
+            binds: view.binds().iter().map(|b| (b.container.clone(), b.host.clone())).collect(),
+            masks: view.masks().to_vec(),
+            home: view.home().to_owned(),
+            hidden: vec![view.config().to_owned()],
+        })
+    }
+
+    /// A path the agent names, as its container shows it: absolute, from its working folder, or from `~`; no `..`.
+    fn shown(&self, given: &str) -> Result<PathBuf, String> {
+        let given = given.trim();
+        if given.is_empty() {
+            return Err("Name a path.".into());
+        }
+        let full = match given.strip_prefix("~/") {
+            _ if given == "~" => self.home.clone(),
+            Some(rest) => self.home.join(rest),
+            None => Path::new(crate::work::view::WORKSPACE).join(given),
+        };
+        let mut path = PathBuf::new();
+        for part in full.components() {
+            match part {
+                Component::RootDir | Component::Normal(_) => path.push(part),
+                Component::CurDir => {}
+                Component::ParentDir | Component::Prefix(_) => return Err("Name the path without `..`.".into()),
+            }
+        }
+        Ok(path)
+    }
+
+    /// Where a path its container shows is on the server, with the folder (or file) bound it lies in there: none outside
+    /// what it shows, in what is hidden, or in Claude Code's own folder.
+    fn host_of(&self, shown: &Path) -> Option<(PathBuf, PathBuf)> {
+        if self.masks.iter().chain(&self.hidden).any(|hidden| shown.starts_with(hidden)) {
+            return None;
+        }
+        let (container, host) =
+            self.binds.iter().filter(|(c, _)| shown.starts_with(c)).max_by_key(|(c, _)| c.components().count())?;
+        let rest = shown.strip_prefix(container).ok()?;
+        let path = if rest.as_os_str().is_empty() { host.clone() } else { host.join(rest) };
+        Some((path, host.clone()))
+    }
+
+    /// The command that runs `command` in the container, in `folder`, its output to `log` (both as it shows them).
+    fn command(&self, folder: &Path, log: &Path, command: &str) -> tokio::process::Command {
+        let mut run = tokio::process::Command::new(&self.program);
+        run.args(&self.args).arg(folder).arg(log).arg(command);
+        run
+    }
+}
+
+/// What a watch waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Until {
+    Appears,
+    Changes,
+    Disappears,
+    Contains,
+}
+
+impl Until {
+    fn named(name: &str) -> Option<Until> {
+        Some(match name {
+            "appears" => Until::Appears,
+            "changes" => Until::Changes,
+            "disappears" => Until::Disappears,
+            "contains" => Until::Contains,
+            _ => return None,
+        })
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Until::Appears => "appears",
+            Until::Changes => "changes",
+            Until::Disappears => "disappears",
+            Until::Contains => "contains",
+        }
+    }
+}
+
+/// A path's state as a watch compares it: whether it is a folder, its length and when it was last changed (a folder's
+/// changes when what it holds does).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Stamp {
+    dir: bool,
+    len: u64,
+    secs: i64,
+    nanos: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct JobSpec {
+    command: String,
+    /// What it is for, in the agent's words.
+    purpose: String,
+    /// Its folder and its log, as the container shows them, and the log on the server.
+    folder: PathBuf,
+    log: PathBuf,
+    log_host: PathBuf,
+    /// The folder bound the log lies in, on the server.
+    log_root: PathBuf,
+    /// Its keeper's socket.
+    socket: PathBuf,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct WatchSpec {
+    /// The path as the container shows it, on the server, and the folder (or file) bound it lies in there.
+    path: PathBuf,
+    host: PathBuf,
+    root: PathBuf,
+    until: Until,
+    text: Option<String>,
+    /// What it is for, in the agent's words, given back when it fires.
+    note: Option<String>,
+    /// Its state when the watch was set (none: not there).
+    baseline: Option<Stamp>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Spec {
+    Job(JobSpec),
+    Watch(WatchSpec),
+}
+
+impl Spec {
+    fn kind(&self) -> &'static str {
+        match self {
+            Spec::Job(_) => "job",
+            Spec::Watch(_) => "watch",
+        }
+    }
+
+    fn read(kind: &str, json: &str) -> Option<Spec> {
+        match kind {
+            "job" => serde_json::from_str(json).ok().map(Spec::Job),
+            "watch" => serde_json::from_str(json).ok().map(Spec::Watch),
+            _ => None,
+        }
+    }
+}
+
+/// A job or a watch, as kept.
+#[derive(Clone, Debug)]
+struct Standing {
+    id: i64,
+    agent: Id,
+    place: Place,
+    asker: Id,
+    spec: Spec,
+    started_at: i64,
+    ends_at: i64,
+    ended_at: Option<i64>,
+    outcome: Option<String>,
+}
+
+/// A job or a watch going on in this server, by its agent and its id.
+struct Live {
+    state: AppState,
+    standing: Standing,
+    /// A job's way to its keeper.
+    input: Option<crate::keeper::Input>,
+    /// Why a job is being stopped (it is said when it ends), and whether the agent is to be woken for it.
+    stopping: Option<(String, bool)>,
+    /// A watch's path as last looked at (for a text: the file read then).
+    seen: Option<Option<Stamp>>,
+}
+
+static LIVE: LazyLock<Mutex<HashMap<(Id, i64), Live>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn live() -> MutexGuard<'static, HashMap<(Id, i64), Live>> {
+    LIVE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+// Kept in the database.
+
+async fn insert(state: &AppState, agent: Id, place: Place, asker: Id, spec: &Spec, ends_at: i64) -> Result<i64, String> {
+    let json = serde_json::to_string(spec).map_err(|e| e.to_string())?;
+    let conn = state.db.conn().await;
+    conn.execute(
+        "INSERT INTO agent_jobs (agent_id, channel_id, thread_root, asker_id, kind, spec, started_at, ends_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        (agent, place.0, place.1.unwrap_or(0), asker, spec.kind(), json.as_str(), crate::db::now(), ends_at),
+    )
+    .await
+    .map_err(|e| format!("Polybius could not keep it ({e})."))?;
+    Ok(conn.last_insert_rowid())
+}
+
+async fn rewrite(state: &AppState, id: i64, spec: &Spec) {
+    let Ok(json) = serde_json::to_string(spec) else { return };
+    let conn = state.db.conn().await;
+    if let Err(e) = conn.execute("UPDATE agent_jobs SET spec = ?1 WHERE id = ?2", (json.as_str(), id)).await {
+        tracing::warn!("Could not keep job {id}: {e}");
+    }
+}
+
+async fn end_row(state: &AppState, id: i64, outcome: &str) {
+    let conn = state.db.conn().await;
+    let ended =
+        conn.execute("UPDATE agent_jobs SET ended_at = ?1, outcome = ?2 WHERE id = ?3", (crate::db::now(), outcome, id)).await;
+    if let Err(e) = ended {
+        tracing::warn!("Could not mark job {id} ended: {e}");
+    }
+}
+
+/// The rows `filter` (a condition, its parameter the agent's id, or none) gives.
+async fn rows(state: &AppState, filter: &str, agent: Option<Id>) -> Vec<Standing> {
+    let conn = state.db.conn().await;
+    let sql = format!(
+        "SELECT id, agent_id, channel_id, thread_root, asker_id, kind, spec, started_at, ends_at, ended_at, outcome
+         FROM agent_jobs WHERE {filter} ORDER BY id"
+    );
+    let read = async {
+        let mut found = Vec::new();
+        let mut rows = match agent {
+            Some(agent) => conn.query(&sql, [agent]).await?,
+            None => conn.query(&sql, ()).await?,
+        };
+        while let Some(row) = rows.next().await? {
+            let kind: String = row.get(5)?;
+            let spec: String = row.get(6)?;
+            let Some(spec) = Spec::read(&kind, &spec) else { continue };
+            let thread: Id = row.get(3)?;
+            found.push(Standing {
+                id: row.get(0)?,
+                agent: row.get(1)?,
+                place: (row.get(2)?, (thread != 0).then_some(thread)),
+                asker: row.get(4)?,
+                spec,
+                started_at: row.get(7)?,
+                ends_at: row.get(8)?,
+                ended_at: row.get(9)?,
+                outcome: row.get(10)?,
+            });
+        }
+        Ok::<_, turso::Error>(found)
+    };
+    read.await.unwrap_or_else(|e| {
+        tracing::warn!("The agents' jobs could not be read: {e}");
+        Vec::new()
+    })
+}
+
+// Paths, as the server reads them.
+
+/// Whether `host` lies in `root` (a folder bound into the container) on the disk: the deepest folder of it that is
+/// there, links followed, is in `root`'s real place. (So a link the agent made never leads a watch, or a log read, out
+/// of what its container shows.)
+fn within(host: &Path, root: &Path) -> bool {
+    let Ok(root) = std::fs::canonicalize(root) else { return false };
+    if host == root {
+        return true;
+    }
+    let mut at = host.parent();
+    while let Some(folder) = at {
+        if let Ok(real) = std::fs::canonicalize(folder) {
+            return real.starts_with(&root);
+        }
+        at = folder.parent();
+    }
+    false
+}
+
+/// A path's state, never through a link at its end; none when it is not there (or lies out of `root`).
+fn stamp(host: &Path, root: &Path) -> Option<Stamp> {
+    if !within(host, root) {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(host).ok()?;
+    use std::os::unix::fs::MetadataExt;
+    Some(Stamp {
+        dir: meta.is_dir(),
+        len: meta.len(),
+        secs: meta.mtime(),
+        nanos: u32::try_from(meta.mtime_nsec()).unwrap_or(0),
+    })
+}
+
+/// The end of a file (`at_most` bytes), never through a link, nor from anything but a file; none if it cannot be read.
+fn tail(host: &Path, root: &Path, at_most: u64) -> Option<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if !within(host, root) {
+        return None;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(host)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let from = meta.len().saturating_sub(at_most);
+    file.seek(SeekFrom::Start(from)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(at_most).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// A log's last lines, as a job's end tells them.
+fn last_lines(text: &str) -> String {
+    let lines: Vec<&str> = text.trim_end().lines().collect();
+    let kept = lines[lines.len().saturating_sub(LOG_LINES)..].join("\n");
+    let count = kept.chars().count();
+    if count > LOG_CHARS { kept.chars().skip(count - LOG_CHARS).collect() } else { kept }
+}
+
+/// A length of time, as the agent is told (`1 h 12 min`, `40 s`).
+fn lasted(ms: i64) -> String {
+    let secs = ms.max(0) / 1000;
+    match secs {
+        s if s < 60 => format!("{s} s"),
+        s if s < 3600 => format!("{} min", s / 60),
+        s if s < 86_400 => format!("{} h {} min", s / 3600, s % 3600 / 60),
+        s => format!("{} d {} h", s / 86_400, s % 86_400 / 3600),
+    }
+}
+
+/// How many hours the agent asked for (`hours`), within the limits.
+fn hours_in(arguments: &Value) -> Result<f64, String> {
+    match arguments.get("hours").filter(|h| !h.is_null()) {
+        None => Ok(HOURS_DEFAULT),
+        Some(hours) => match hours.as_f64() {
+            Some(h) if h > 0.0 && h <= HOURS_MAX => Ok(h),
+            _ => Err(format!("`hours` is a number of hours, more than 0 and {HOURS_MAX} at most.")),
+        },
+    }
+}
+
+fn hours_ms(hours: f64) -> i64 {
+    // (Within the limits: 7 days at most.)
+    #[allow(clippy::cast_possible_truncation)]
+    let ms = (hours * 3_600_000.0) as i64;
+    ms
+}
+
+fn jail_of(calls: &crate::agent_tools::Calls) -> Result<std::sync::Arc<Jail>, String> {
+    calls.jail().ok_or_else(|| "Jobs and watches need a session working in its container: this one has none.".into())
+}
+
+fn running_of(agent: Id, kind: &str) -> usize {
+    live().values().filter(|l| l.standing.agent == agent && l.standing.spec.kind() == kind).count()
+}
+
+// The tools.
+
+/// `job`: starts a command in the agent's container, held apart from its session (see the module's notes).
+pub(crate) async fn job(
+    state: &AppState,
+    caller: &Caller,
+    calls: &crate::agent_tools::Calls,
+    arguments: &Value,
+) -> Result<Value, String> {
+    let jail = jail_of(calls)?;
+    let place = caller.place.ok_or("A job reports to the place it is started from: this work has none.")?;
+    let command = arguments["command"].as_str().unwrap_or_default().trim();
+    if command.is_empty() {
+        return Err("Say what to run in `command`.".into());
+    }
+    if command.len() > COMMAND_AT_MOST {
+        return Err(format!("A command holds {COMMAND_AT_MOST} bytes at most: put a long one in a script."));
+    }
+    let purpose: String = arguments["for"].as_str().unwrap_or_default().trim().chars().take(TEXT_AT_MOST).collect();
+    if purpose.is_empty() {
+        return Err("Say in `for` what the job is for, in a few words.".into());
+    }
+    let hours = hours_in(arguments)?;
+    let folder = match arguments["folder"].as_str().filter(|f| !f.trim().is_empty()) {
+        None => PathBuf::from(crate::work::view::WORKSPACE),
+        Some(given) => {
+            let shown = jail.shown(given)?;
+            let real = jail.host_of(&shown).filter(|(host, root)| within(host, root) && host.is_dir());
+            if real.is_none() && shown != Path::new(crate::work::view::WORKSPACE) {
+                return Err(format!("{given} is not a folder your container shows."));
+            }
+            shown
+        }
+    };
+    if running_of(caller.agent.id, "job") >= JOBS_AT_MOST {
+        return Err(format!("{JOBS_AT_MOST} jobs of yours run already: wait for one to end, or stop one (`jobs`)."));
+    }
+    let ends_at = crate::db::now() + hours_ms(hours);
+    let mut spec = JobSpec {
+        command: command.to_owned(),
+        purpose,
+        folder,
+        log: PathBuf::new(),
+        log_host: PathBuf::new(),
+        log_root: PathBuf::new(),
+        socket: PathBuf::new(),
+    };
+    let id = insert(state, caller.agent.id, place, caller.asker.id, &Spec::Job(spec.clone()), ends_at).await?;
+    let started = start_job(state, &jail, caller.agent.id, id, &mut spec).await;
+    rewrite(state, id, &Spec::Job(spec.clone())).await;
+    if let Err(problem) = started {
+        end_row(state, id, &format!("could not start: {problem}")).await;
+        return Err(format!("The job could not start: {problem}."));
+    }
+    let standing = Standing {
+        id,
+        agent: caller.agent.id,
+        place,
+        asker: caller.asker.id,
+        spec: Spec::Job(spec.clone()),
+        started_at: crate::db::now(),
+        ends_at,
+        ended_at: None,
+        outcome: None,
+    };
+    follow_job(state, standing).await;
+    tracing::info!("{} started job {id} in channel {}", caller.agent.username, place.0);
+    Ok(json!({
+        "job": id,
+        "log": spec.log,
+        "stops_at": crate::agent_tools::time(ends_at, false),
+        "note": "It runs apart from this session, and lives on if the session ends. When it ends, Polybius tells the \
+            session here (its exit code and its log's last lines), waking it, or starting one. `jobs` lists your jobs, \
+            and stops one.",
+    }))
+}
+
+/// Starts job `id`'s keeper, its log's folder made: `spec` gets its log and socket.
+async fn start_job(state: &AppState, jail: &Jail, agent: Id, id: i64, spec: &mut JobSpec) -> Result<(), String> {
+    let log = jail.home.join("tmp").join("jobs").join(format!("{id}.log"));
+    let (log_host, log_root) = jail.host_of(&log).ok_or("your files are not in your container")?;
+    let logs = log_host.parent().ok_or("no folder for its log")?;
+    if !within(logs, &log_root) {
+        return Err("~/tmp/jobs leads out of your files".into());
+    }
+    std::fs::create_dir_all(logs).map_err(|e| format!("its log's folder could not be made ({e})"))?;
+    spec.log = log.clone();
+    spec.log_host = log_host;
+    spec.log_root = log_root;
+    let folder = state.layout.job_sockets().join(format!("job-{agent}-{id}"));
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(&folder).map_err(|e| format!("its socket's folder could not be made ({e})"))?;
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("its socket's folder could not be made private ({e})"))?;
+    }
+    spec.socket = folder.join(crate::keeper::SOCKET);
+    let command = jail.command(&spec.folder, &log, &spec.command);
+    // (A test's program is not Polybius's: its keeper runs in the test.)
+    #[cfg(test)]
+    return crate::keeper::keep_here(&command, &spec.socket);
+    #[cfg(not(test))]
+    crate::keeper::launch(&command, &spec.socket).await
+}
+
+/// Follows a job's keeper from now on, until the job ends (its keeper reached, else the job is told as lost).
+async fn follow_job(state: &AppState, standing: Standing) {
+    let Spec::Job(spec) = &standing.spec else { return };
+    let key = (standing.agent, standing.id);
+    let link = tokio::time::timeout(Duration::from_secs(10), crate::keeper::Link::connect(&spec.socket)).await;
+    let mut link = match link {
+        Ok(Ok((link, _))) => link,
+        _ => {
+            live().insert(key, Live { state: state.clone(), standing, input: None, stopping: None, seen: None });
+            finish(key, Ending::Lost).await;
+            return;
+        }
+    };
+    let input = link.input();
+    let ends_at = standing.ends_at;
+    live().insert(key, Live { state: state.clone(), standing, input: Some(input.clone()), stopping: None, seen: None });
+    tokio::spawn(async move {
+        let wait = u64::try_from(ends_at - crate::db::now()).unwrap_or(0);
+        let deadline = tokio::time::sleep(Duration::from_millis(wait));
+        tokio::pin!(deadline);
+        let mut timed_out = false;
+        loop {
+            tokio::select! {
+                said = link.next() => match said {
+                    Ok(Some(crate::keeper::From::Out(seq, _))) => {
+                        let _ = input.ack(seq).await;
+                    }
+                    Ok(Some(crate::keeper::From::Exit(code, stderr))) => {
+                        finish(key, Ending::Exit(code, stderr)).await;
+                        return;
+                    }
+                    _ => {
+                        finish(key, Ending::Lost).await;
+                        return;
+                    }
+                },
+                () = &mut deadline, if !timed_out => {
+                    timed_out = true;
+                    if let Some(live) = live().get_mut(&key) {
+                        live.stopping.get_or_insert(("it reached its time limit".into(), true));
+                    }
+                    let _ = input.kill().await;
+                }
+            }
+        }
+    });
+}
+
+/// How a job ended.
+enum Ending {
+    /// Its process ended: its code (none: killed by a signal), and what its container said on its error output.
+    Exit(Option<i32>, String),
+    /// Its keeper is gone, saying nothing.
+    Lost,
+}
+
+/// Job `key` ended: it is marked so, and its session told.
+async fn finish(key: (Id, i64), ending: Ending) {
+    let Some(live) = live().remove(&key) else { return };
+    let Live { state, standing, stopping, .. } = live;
+    let Spec::Job(spec) = &standing.spec else { return };
+    let now = crate::db::now();
+    let how = match (&ending, &stopping) {
+        (_, Some((why, _))) => format!("was stopped: {why}"),
+        (Ending::Exit(Some(code), _), None) => format!("ended with exit code {code}"),
+        (Ending::Exit(None, _), None) => "was killed by a signal".to_owned(),
+        (Ending::Lost, None) => {
+            "ended while Polybius could not follow it (its keeper is gone): its exit code is unknown".to_owned()
+        }
+    };
+    end_row(&state, standing.id, &how).await;
+    if let Some(folder) = spec.socket.parent() {
+        let _ = std::fs::remove_dir_all(folder);
+    }
+    let mut text = format!(
+        "A note from Polybius: your job {} ({}) {how}, at {}, after {}.",
+        standing.id,
+        spec.purpose,
+        crate::agent_tools::time(now, false),
+        lasted(now - standing.started_at)
+    );
+    if let Ending::Exit(_, said) = &ending
+        && !said.trim().is_empty()
+    {
+        text.push_str(&format!(" Its container said:\n```\n{}\n```", last_lines(said)));
+    }
+    match tail(&spec.log_host, &spec.log_root, 64 * 1024) {
+        Some(log) if !log.trim().is_empty() => {
+            text.push_str(&format!("\nIts log, {}, ends with:\n```\n{}\n```", spec.log.display(), last_lines(&log)));
+        }
+        _ => text.push_str(&format!("\nIts log, {}, is empty.", spec.log.display())),
+    }
+    let wake = stopping.is_none_or(|(_, wake)| wake);
+    tracing::info!("Agent {}'s job {} {how}", standing.agent, standing.id);
+    tell(&state, &standing, text, "job", wake).await;
+}
+
+/// Tells the agent's session where a job or watch was set (`standing`) something of it: waking it (or starting one
+/// there) if `wake`, else into its turn under way or with its next input.
+async fn tell(state: &AppState, standing: &Standing, text: String, kind: &'static str, wake: bool) {
+    let user = async |id: Id| crate::auth::user_by_id(&state.db, id).await.ok().flatten();
+    let (Some(agent), Some(asker)) = (user(standing.agent).await, user(standing.asker).await) else { return };
+    let channel = crate::chat::channel_by_id(&state.db, standing.place.0).await.ok().flatten();
+    if wake && let Some(channel) = channel {
+        let told = crate::agent_tools::wake(state, &agent, &asker, &channel, standing.place.1, text.clone(), kind, None);
+        match told.await {
+            Ok(_) => return,
+            Err(problem) => tracing::info!("{} could not be woken for its {kind}: {problem}", agent.username),
+        }
+    }
+    crate::work::note_for(state, standing.place, agent.id, asker.id, &text).await;
+}
+
+/// `watch`: waits for a path the container shows to appear, change, disappear or contain a text (see the module's
+/// notes).
+pub(crate) async fn watch(
+    state: &AppState,
+    caller: &Caller,
+    calls: &crate::agent_tools::Calls,
+    arguments: &Value,
+) -> Result<Value, String> {
+    let jail = jail_of(calls)?;
+    let place = caller.place.ok_or("A watch reports to the place it is set from: this work has none.")?;
+    let given = arguments["path"].as_str().unwrap_or_default();
+    let path = jail.shown(given)?;
+    let (host, root) = jail.host_of(&path).ok_or_else(|| format!("{given} is not something your container shows."))?;
+    let text = arguments["text"].as_str().filter(|t| !t.is_empty()).map(|t| t.chars().take(TEXT_AT_MOST).collect::<String>());
+    let baseline = stamp(&host, &root);
+    let until = match arguments["until"].as_str().filter(|u| !u.is_empty()) {
+        Some(name) => Until::named(name).ok_or("`until` is `appears`, `changes`, `disappears` or `contains`.")?,
+        None if text.is_some() => Until::Contains,
+        None if baseline.is_some() => Until::Changes,
+        None => Until::Appears,
+    };
+    if until == Until::Contains && text.is_none() {
+        return Err("Say in `text` what it is to contain.".into());
+    }
+    let note: Option<String> =
+        arguments["note"].as_str().map(str::trim).filter(|n| !n.is_empty()).map(|n| n.chars().take(TEXT_AT_MOST).collect());
+    let hours = hours_in(arguments)?;
+    let spec = WatchSpec { path: path.clone(), host, root, until, text, note, baseline };
+    // (What already holds is said at once: nothing to wait for.)
+    if until != Until::Changes
+        && let Some(happened) = fired(&spec, None)
+    {
+        return Ok(json!({ "already": format!("{} {happened}", path.display()), "watching": false }));
+    }
+    if running_of(caller.agent.id, "watch") >= WATCHES_AT_MOST {
+        return Err(format!("You have {WATCHES_AT_MOST} watches already: stop one (`watches`)."));
+    }
+    let ends_at = crate::db::now() + hours_ms(hours);
+    let spec = Spec::Watch(spec);
+    let id = insert(state, caller.agent.id, place, caller.asker.id, &spec, ends_at).await?;
+    let standing = Standing {
+        id,
+        agent: caller.agent.id,
+        place,
+        asker: caller.asker.id,
+        spec,
+        started_at: crate::db::now(),
+        ends_at,
+        ended_at: None,
+        outcome: None,
+    };
+    live().insert((caller.agent.id, id), Live { state: state.clone(), standing, input: None, stopping: None, seen: None });
+    poll_watches();
+    Ok(json!({
+        "watch": id,
+        "path": path,
+        "until": until.name(),
+        "ends_at": crate::agent_tools::time(ends_at, false),
+        "note": "Polybius looks every few seconds, and tells the session here once it happens (waking it, or starting \
+            one); it fires once. `watches` lists your watches, and stops one.",
+    }))
+}
+
+/// What happened to a watch's path, if what it waits for did (`seen`: the path as last looked at, for a text, so a
+/// file not changed since is not read again): its words.
+fn fired(spec: &WatchSpec, seen: Option<Option<Stamp>>) -> Option<String> {
+    let now = stamp(&spec.host, &spec.root);
+    match spec.until {
+        Until::Appears => now.is_some().then(|| "appeared".to_owned()),
+        Until::Disappears => now.is_none().then(|| "is gone".to_owned()),
+        Until::Changes => match (spec.baseline, now) {
+            (None, Some(_)) => Some("appeared".to_owned()),
+            (Some(_), None) => Some("is gone".to_owned()),
+            (Some(before), Some(now)) if before != now => Some("changed".to_owned()),
+            _ => None,
+        },
+        Until::Contains => {
+            let text = spec.text.as_deref()?;
+            if now.is_none() || seen == Some(now) {
+                return None;
+            }
+            let tail = tail(&spec.host, &spec.root, CONTAINS_TAIL)?;
+            tail.contains(text).then(|| format!("contains “{text}”"))
+        }
+    }
+}
+
+/// The watches' loop, started once: every few seconds, each watch is looked at, fires, or ends at its time.
+fn poll_watches() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        tokio::spawn(async {
+            loop {
+                tokio::time::sleep(POLL).await;
+                look_at_watches().await;
+            }
+        });
+    });
+}
+
+/// A watch as the loop looks at it: its key, its spec, its path as last looked at, and when it ends.
+type Looked = ((Id, i64), WatchSpec, Option<Option<Stamp>>, i64);
+
+async fn look_at_watches() {
+    let watches: Vec<Looked> = live()
+        .iter()
+        .filter_map(|(key, l)| match &l.standing.spec {
+            Spec::Watch(spec) => Some((*key, spec.clone(), l.seen, l.standing.ends_at)),
+            Spec::Job(_) => None,
+        })
+        .collect();
+    let now = crate::db::now();
+    for (key, spec, seen, ends_at) in watches {
+        let happened = tokio::task::spawn_blocking({
+            let spec = spec.clone();
+            move || (fired(&spec, seen), stamp(&spec.host, &spec.root))
+        })
+        .await;
+        let Ok((happened, stamp_now)) = happened else { continue };
+        if let Some(happened) = happened {
+            let Some(Live { state, standing, .. }) = live().remove(&key) else { continue };
+            end_row(&state, standing.id, &format!("fired: {happened}")).await;
+            let mut text = format!(
+                "A note from Polybius: your watch {} fired at {}: {} {happened}.",
+                standing.id,
+                crate::agent_tools::time(now, false),
+                spec.path.display()
+            );
+            if let Some(note) = &spec.note {
+                text.push_str(&format!(" Your note: {note}"));
+            }
+            tell(&state, &standing, text, "watch", true).await;
+        } else if now >= ends_at {
+            let Some(Live { state, standing, .. }) = live().remove(&key) else { continue };
+            end_row(&state, standing.id, "ended at its time, unfired").await;
+            let text = format!(
+                "A note from Polybius: your watch {} on {} ({}) ended at its time, after {}, without firing.",
+                standing.id,
+                spec.path.display(),
+                spec.until.name(),
+                lasted(now - standing.started_at)
+            );
+            tell(&state, &standing, text, "watch", false).await;
+        } else if let Some(live) = live().get_mut(&key) {
+            live.seen = Some(stamp_now);
+        }
+    }
+}
+
+/// `jobs`: the agent's jobs, running and those ended in the last day; or stops one (`stop`).
+pub(crate) async fn jobs(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Value, String> {
+    let agent = caller.agent.id;
+    if let Some(id) = arguments.get("stop").filter(|s| !s.is_null()) {
+        let id = id.as_i64().ok_or("`stop` is a job's number.")?;
+        let input = {
+            let mut live = live();
+            let job = live.get_mut(&(agent, id)).filter(|l| matches!(l.standing.spec, Spec::Job(_)));
+            let job = job.ok_or_else(|| format!("No job {id} of yours runs."))?;
+            job.stopping.get_or_insert(("you stopped it".into(), false));
+            job.input.clone()
+        };
+        if let Some(input) = input {
+            let _ = input.kill().await;
+        }
+        return Ok(json!({ "stopping": id, "note": "It is being stopped: its end is told here quietly, with its log." }));
+    }
+    let since = crate::db::now() - LISTED_FOR;
+    let listed: Vec<Value> = rows(state, "agent_id = ?1 AND kind = 'job'", Some(agent))
+        .await
+        .into_iter()
+        .filter(|s| s.ended_at.is_none_or(|at| at >= since))
+        .filter_map(|s| {
+            let Spec::Job(spec) = &s.spec else { return None };
+            let mut shown = json!({
+                "job": s.id,
+                "for": spec.purpose,
+                "command": spec.command.chars().take(300).collect::<String>(),
+                "folder": spec.folder,
+                "log": spec.log,
+                "started": crate::agent_tools::time(s.started_at, false),
+            });
+            match s.ended_at {
+                None => {
+                    shown["state"] = json!("running");
+                    shown["stops_at"] = json!(crate::agent_tools::time(s.ends_at, false));
+                }
+                Some(at) => {
+                    shown["state"] = json!(s.outcome.clone().unwrap_or_else(|| "ended".into()));
+                    shown["ended"] = json!(crate::agent_tools::time(at, false));
+                }
+            }
+            Some(shown)
+        })
+        .collect();
+    Ok(json!({ "jobs": listed }))
+}
+
+/// `watches`: the agent's watches, waiting and those ended in the last day; or stops one (`stop`).
+pub(crate) async fn watches(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Value, String> {
+    let agent = caller.agent.id;
+    if let Some(id) = arguments.get("stop").filter(|s| !s.is_null()) {
+        let id = id.as_i64().ok_or("`stop` is a watch's number.")?;
+        let removed = {
+            let mut live = live();
+            match live.get(&(agent, id)) {
+                Some(l) if matches!(l.standing.spec, Spec::Watch(_)) => live.remove(&(agent, id)),
+                _ => None,
+            }
+        };
+        let Some(removed) = removed else { return Err(format!("No watch {id} of yours waits.")) };
+        end_row(&removed.state, id, "stopped by you").await;
+        return Ok(json!({ "stopped": id }));
+    }
+    let since = crate::db::now() - LISTED_FOR;
+    let listed: Vec<Value> = rows(state, "agent_id = ?1 AND kind = 'watch'", Some(agent))
+        .await
+        .into_iter()
+        .filter(|s| s.ended_at.is_none_or(|at| at >= since))
+        .filter_map(|s| {
+            let Spec::Watch(spec) = &s.spec else { return None };
+            let mut shown = json!({
+                "watch": s.id,
+                "path": spec.path,
+                "until": spec.until.name(),
+                "set": crate::agent_tools::time(s.started_at, false),
+            });
+            if let Some(text) = &spec.text {
+                shown["text"] = json!(text);
+            }
+            if let Some(note) = &spec.note {
+                shown["note"] = json!(note);
+            }
+            match s.ended_at {
+                None => {
+                    shown["state"] = json!("waiting");
+                    shown["ends_at"] = json!(crate::agent_tools::time(s.ends_at, false));
+                }
+                Some(at) => {
+                    shown["state"] = json!(s.outcome.clone().unwrap_or_else(|| "ended".into()));
+                    shown["ended"] = json!(crate::agent_tools::time(at, false));
+                }
+            }
+            Some(shown)
+        })
+        .collect();
+    Ok(json!({ "watches": listed }))
+}
+
+/// Stops all of `agent`'s jobs, and ends its watches, as `who` (a head stopped all its work, or it is being removed).
+/// Answers how many there were.
+pub fn stop_all(agent: Id, who: &str) -> usize {
+    let mut stopped = 0;
+    let mut ended = Vec::new();
+    {
+        let mut live = live();
+        let keys: Vec<(Id, i64)> = live.keys().filter(|(a, _)| *a == agent).copied().collect();
+        for key in keys {
+            let Some(l) = live.get_mut(&key) else { continue };
+            match &l.standing.spec {
+                Spec::Job(_) => {
+                    l.stopping = Some((format!("{who} stopped all your work"), false));
+                    if let Some(input) = l.input.clone() {
+                        tokio::spawn(async move {
+                            let _ = input.kill().await;
+                        });
+                    }
+                }
+                Spec::Watch(_) => {
+                    if let Some(l) = live.remove(&key) {
+                        ended.push(l);
+                    }
+                }
+            }
+            stopped += 1;
+        }
+    }
+    let who = who.to_owned();
+    tokio::spawn(async move {
+        for l in ended {
+            end_row(&l.state, l.standing.id, &format!("ended: {who} stopped all your work")).await;
+        }
+    });
+    stopped
+}
+
+/// Takes the workspace's jobs and watches going on again as the server starts: each job's keeper reached (it says how
+/// the job ended if it did meanwhile; a job whose keeper is gone is told as lost), each watch looked at again.
+pub fn start(state: &AppState) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        let open = rows(&state, "ended_at IS NULL", None).await;
+        let mut watching = false;
+        for standing in open {
+            match &standing.spec {
+                Spec::Job(_) => follow_job(&state, standing).await,
+                Spec::Watch(_) => {
+                    let key = (standing.agent, standing.id);
+                    live().insert(key, Live { state: state.clone(), standing, input: None, stopping: None, seen: None });
+                    watching = true;
+                }
+            }
+        }
+        if watching {
+            poll_watches();
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn jail(root: &Path) -> Jail {
+        Jail {
+            program: "nice".into(),
+            args: Vec::new(),
+            binds: vec![
+                (PathBuf::from("/workspace/garden.data"), root.join("data")),
+                (PathBuf::from("/home/ada"), root.join("home")),
+                (PathBuf::from("/home/ada/tmp"), root.join("tmp")),
+            ],
+            masks: vec![PathBuf::from("/workspace/garden.data/secret")],
+            home: PathBuf::from("/home/ada"),
+            hidden: vec![PathBuf::from("/home/ada/.claude")],
+        }
+    }
+
+    #[test]
+    fn a_path_named_is_found_where_the_server_has_it() {
+        let jail = jail(Path::new("/srv"));
+        assert_eq!(jail.shown("~/tmp/x").unwrap(), PathBuf::from("/home/ada/tmp/x"));
+        assert_eq!(jail.shown("garden.data/a").unwrap(), PathBuf::from("/workspace/garden.data/a"));
+        assert!(jail.shown("/home/ada/../bo").is_err());
+        let (host, root) = jail.host_of(Path::new("/home/ada/tmp/jobs/3.log")).unwrap();
+        assert_eq!((host, root), (PathBuf::from("/srv/tmp/jobs/3.log"), PathBuf::from("/srv/tmp")));
+        assert_eq!(jail.host_of(Path::new("/home/ada")).unwrap().0, PathBuf::from("/srv/home"));
+        // Nothing hidden, nothing outside.
+        assert!(jail.host_of(Path::new("/home/ada/.claude/settings.json")).is_none());
+        assert!(jail.host_of(Path::new("/workspace/garden.data/secret/key")).is_none());
+        assert!(jail.host_of(Path::new("/etc/passwd")).is_none());
+    }
+
+    #[test]
+    fn a_watch_fires_when_what_it_waits_for_happens() {
+        let root = std::env::temp_dir().join(format!("polybius-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("out.json");
+        let spec = |until, text: Option<&str>| WatchSpec {
+            path: PathBuf::from("/x/out.json"),
+            host: file.clone(),
+            root: root.clone(),
+            until,
+            text: text.map(str::to_owned),
+            note: None,
+            baseline: stamp(&file, &root),
+        };
+        let appears = spec(Until::Appears, None);
+        let gone = spec(Until::Disappears, None);
+        assert_eq!(fired(&appears, None), None);
+        assert_eq!(fired(&gone, None).as_deref(), Some("is gone"));
+        std::fs::write(&file, "step 1\n").unwrap();
+        assert_eq!(fired(&appears, None).as_deref(), Some("appeared"));
+        let changes = spec(Until::Changes, None);
+        let done = spec(Until::Contains, Some("DONE"));
+        assert_eq!(fired(&changes, None), None);
+        assert_eq!(fired(&done, None), None);
+        std::fs::write(&file, "step 1\nstep 2\nDONE\n").unwrap();
+        assert_eq!(fired(&changes, None).as_deref(), Some("changed"));
+        assert_eq!(fired(&done, None).as_deref(), Some("contains “DONE”"));
+        // (A file not changed since it was last read is not read again.)
+        assert_eq!(fired(&done, Some(stamp(&file, &root))), None);
+        // Never through a link out of the folder bound.
+        let outside = std::env::temp_dir().join(format!("polybius-watch-out-{}", std::process::id()));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("f"), "DONE").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        assert_eq!(stamp(&root.join("link/f"), &root), None);
+        assert_eq!(tail(&root.join("link/f"), &root, 100), None);
+        std::os::unix::fs::symlink(outside.join("f"), root.join("f.log")).unwrap();
+        assert_eq!(tail(&root.join("f.log"), &root, 100), None);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// A jail with no container: its paths are the server's own, under `root`, and it runs the script with `sh`.
+    fn bare(root: &Path) -> Jail {
+        Jail {
+            program: "/bin/sh".into(),
+            args: SCRIPT_ARGS.iter().map(|a| (*a).to_owned()).collect(),
+            binds: vec![(root.to_owned(), root.to_owned())],
+            masks: Vec::new(),
+            home: root.join("home"),
+            hidden: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_job_runs_apart_and_its_end_is_kept_and_told() {
+        use crate::agent_tools::{
+            Calls, call,
+            tests::{caller, workspace},
+        };
+        let (state, data, users) = workspace("agent-jobs").await;
+        let here = Caller { place: Some((1, None)), ..caller(&users, 0) };
+        let calls = Calls::default();
+        let run = async |calls: &Calls, tool: &str, arguments: Value| call(&state, &here, calls, tool, &arguments).await;
+        // No container, no jobs.
+        let none = run(&calls, "job", json!({ "command": "true", "for": "x" })).await.unwrap_err();
+        assert!(none.contains("need a session working in its container"), "{none}");
+        let root = data.join("jail");
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        calls.set_jail(Some(bare(&root)));
+        assert!(run(&calls, "job", json!({ "command": "true" })).await.unwrap_err().contains("`for`"));
+        assert!(run(&calls, "job", json!({ "command": "true", "for": "x", "folder": "/etc" })).await.is_err());
+        let started = run(&calls, "job", json!({ "command": "pwd; echo done; exit 4", "for": "a test", "folder": root })).await;
+        let started = started.unwrap();
+        let id = started["job"].as_i64().unwrap();
+        assert_eq!(started["log"], json!(root.join(format!("home/tmp/jobs/{id}.log"))));
+        let ended = async |id: i64| {
+            for _ in 0..100 {
+                let listed = run(&calls, "jobs", json!({})).await.unwrap();
+                let job = listed["jobs"].as_array().unwrap().iter().find(|j| j["job"] == id).cloned().unwrap();
+                if job["state"] != "running" {
+                    return job;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("job {id} did not end");
+        };
+        let job = ended(id).await;
+        assert_eq!(job["state"], "ended with exit code 4", "{job}");
+        let log = std::fs::read_to_string(root.join(format!("home/tmp/jobs/{id}.log"))).unwrap();
+        assert_eq!(log, format!("{}\ndone\n", root.display()));
+        // One stopped: it says so; and its keeper's folder is gone.
+        let long = run(&calls, "job", json!({ "command": "sleep 600", "for": "a long one" })).await;
+        let long = long.unwrap()["job"].as_i64().unwrap();
+        assert!(run(&calls, "jobs", json!({ "stop": 999 })).await.is_err());
+        run(&calls, "jobs", json!({ "stop": long })).await.unwrap();
+        assert_eq!(ended(long).await["state"], "was stopped: you stopped it");
+        assert!(!state.layout.job_sockets().join(format!("job-{}-{long}", users[3].id)).exists());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_watch_is_set_listed_and_stopped() {
+        use crate::agent_tools::{
+            Calls, call,
+            tests::{caller, workspace},
+        };
+        let (state, data, users) = workspace("agent-watches").await;
+        let here = Caller { place: Some((1, None)), ..caller(&users, 0) };
+        let calls = Calls::default();
+        let root = data.join("jail");
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        calls.set_jail(Some(bare(&root)));
+        let run = async |tool: &str, arguments: Value| call(&state, &here, &calls, tool, &arguments).await;
+        let out = root.join("out.json");
+        assert!(run("watch", json!({ "path": "/etc/passwd" })).await.unwrap_err().contains("not something your container"));
+        assert!(run("watch", json!({ "path": out, "until": "contains" })).await.unwrap_err().contains("`text`"));
+        // What already holds is said at once.
+        let gone = run("watch", json!({ "path": out, "until": "disappears" })).await.unwrap();
+        assert_eq!(gone["watching"], false, "{gone}");
+        let set = run("watch", json!({ "path": out, "note": "the runner's answer" })).await.unwrap();
+        assert_eq!(set["until"], "appears", "{set}");
+        let id = set["watch"].as_i64().unwrap();
+        let listed = run("watches", json!({})).await.unwrap();
+        let watch = &listed["watches"][0];
+        assert_eq!((watch["watch"].as_i64(), watch["state"].as_str()), (Some(id), Some("waiting")), "{listed}");
+        assert_eq!(watch["note"], "the runner's answer");
+        run("watches", json!({ "stop": id })).await.unwrap();
+        assert!(run("watches", json!({ "stop": id })).await.is_err());
+        assert_eq!(run("watches", json!({})).await.unwrap()["watches"][0]["state"], "stopped by you");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_log_ends_with_its_last_lines() {
+        let log: String = (1..=50).map(|n| format!("line {n}\n")).collect();
+        let last = last_lines(&log);
+        assert!(last.starts_with("line 31\n") && last.ends_with("line 50"), "{last}");
+        assert_eq!(lasted(40_000), "40 s");
+        assert_eq!(lasted(4_320_000), "1 h 12 min");
+        assert_eq!(lasted(90_000_000), "1 d 1 h");
+    }
+
+    #[test]
+    fn the_script_runs_a_command_in_its_folder_into_its_log() {
+        let root = std::env::temp_dir().join(format!("polybius-job-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let log = root.join("1.log");
+        let status = std::process::Command::new("/bin/sh")
+            .args(SCRIPT_ARGS)
+            .arg(&root)
+            .arg(&log)
+            .arg("pwd; echo oops >&2; exit 3")
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(3));
+        let written = std::fs::read_to_string(&log).unwrap();
+        assert!(written.contains(root.to_str().unwrap()) && written.contains("oops"), "{written}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

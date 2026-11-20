@@ -259,6 +259,7 @@ pub async fn start(state: &AppState) {
     let worked = crate::work::view::settle(&state.layout);
     crate::work::view::settle_notice(&state.db, worked).await;
     crate::wakeups::start(state);
+    crate::agent_jobs::start(state);
     crate::presence::start(state).await;
     crate::screentime::start(state).await;
     crate::drafts::start(state).await;

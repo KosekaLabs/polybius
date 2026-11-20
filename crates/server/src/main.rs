@@ -6,6 +6,7 @@ mod access;
 mod accounts;
 mod address;
 mod agent_access;
+mod agent_jobs;
 mod agent_tools;
 mod agents;
 mod announce;

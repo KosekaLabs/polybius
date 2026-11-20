@@ -95,10 +95,18 @@ pub fn live_sessions_of(agent: Id) -> Vec<crate::jobs::Place> {
     session::places_of(agent)
 }
 
-/// Sends a message from another of the agent's sessions (in `from`, told when the turn that takes it ends) into its
-/// live session in `at`, waking it if idle (see `session::message`). Answers whether it went in.
-pub async fn message_session(at: crate::jobs::Place, agent: Id, text: &str, from: Option<crate::jobs::Place>) -> bool {
-    session::message(crate::jobs::Seat::new(at, agent), text, "session", from).await
+/// Sends a message from another of the agent's sessions (in `from`, told when the turn that takes it ends), or Polybius's
+/// own word (none), into its live session in `at`, waking it if idle (see `session::message`), logged as `kind`
+/// (`session` for another session's message, `job` or `watch` for the agent's jobs and watches, see `agent_jobs`).
+/// Answers whether it went in.
+pub async fn message_session_as(
+    at: crate::jobs::Place,
+    agent: Id,
+    text: &str,
+    kind: &str,
+    from: Option<crate::jobs::Place>,
+) -> bool {
+    session::message(crate::jobs::Seat::new(at, agent), text, kind, from).await
 }
 
 /// Tells every live session something of Polybius's own that concerns them all (the workspace's instructions changed,
@@ -1424,6 +1432,26 @@ fn contained(
     command
 }
 
+/// What runs the agent's jobs from a piece of work (see `agent_jobs`): the same container as its own (`contained`),
+/// without its harness or its tools' sockets, running the jobs' script instead.
+pub(crate) fn job_jail(
+    bwrap: &FsPath,
+    view: &view::View,
+    identity: &Identity,
+    gpu: &[std::ffi::OsString],
+    place: crate::jobs::Place,
+) -> Option<crate::agent_jobs::Jail> {
+    let launch = crate::harness::Launch {
+        binds: Vec::new(),
+        mounts: Vec::new(),
+        env: Vec::new(),
+        program: PathBuf::from("/bin/sh"),
+        args: crate::agent_jobs::SCRIPT_ARGS.iter().map(|a| (*a).to_owned()).collect(),
+    };
+    let command = contained(bwrap, &launch, view, identity, gpu, None, None, place, false);
+    crate::agent_jobs::Jail::of(&command, view)
+}
+
 /// A place's own sessions folder, outside the agent's (`Layout::session`), with Claude Code's session folders made real
 /// in it: bound over the shared ones in the container, so a piece of work sees, and can change, only its own
 /// conversation's sessions.
@@ -2154,6 +2182,9 @@ pub async fn work(
         };
         let launch = harness.launch(&spec)?;
         let mut command = contained(&bwrap, &launch, &view, &identity, &gpu, desk, tools, job.place(), false);
+        if let Some(tools) = tools {
+            tools.set_jail(job_jail(&bwrap, &view, &identity, &gpu, job.place()));
+        }
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         job.step("Starting");
         let name = harness.kind().name();

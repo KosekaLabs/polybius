@@ -219,21 +219,43 @@ pub(super) async fn tell(state: &AppState, caller: &Caller, arguments: &Value) -
         };
         return Ok(json!({ "told": shown, "thread": thread, "how": how }));
     }
-    if crate::work::message_session(place, agent.id, &said, caller.place).await {
-        tracing::info!("{} told its session in channel {} something from another", agent.username, channel.id);
-        return Ok(json!({ "told": shown, "thread": thread, "how": "into that session, now (woken if it was idle)" }));
+    let how = wake(state, agent, &caller.asker, &channel, thread, said, "session", caller.place).await?;
+    Ok(json!({ "told": shown, "thread": thread, "how": how }))
+}
+
+/// Tells the agent's session in a place (`channel`, `thread`) something (`said`, logged as `kind`), from another of its
+/// sessions (`from`) or from Polybius (none): into its turn under way, or waking it if it is idle; where a piece of work
+/// runs once, once it ends; where none runs, starting one there, for `asker`. Answers how it went, as the agent is told.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn wake(
+    state: &AppState,
+    agent: &User,
+    asker: &User,
+    channel: &polybius_protocol::Channel,
+    thread: Option<Id>,
+    said: String,
+    kind: &'static str,
+    from: Option<Place>,
+) -> Result<&'static str, String> {
+    let place = (channel.id, thread);
+    if crate::work::message_session_as(place, agent.id, &said, kind, from).await {
+        tracing::info!("{}'s session in channel {} was told {kind}", agent.username, channel.id);
+        return Ok("into that session, now (woken if it was idle)");
     }
     // No session lives there: one starts there for it (once other work there ends, ten minutes at most).
-    let Some((own, config)) = crate::told::as_agent(state, agent, "a message from another session").await else {
+    let what = match kind {
+        "session" => "a message from another session",
+        _ => "a note from Polybius",
+    };
+    let Some((own, config)) = crate::told::as_agent(state, agent, what).await else {
         return Err("Polybius cannot start a session of yours now (you cannot work: see `session`).".into());
     };
-    let (agent, asker, channel, from) = (agent.clone(), caller.asker.clone(), channel.clone(), caller.place);
-    let what = "a message from another session".to_owned();
+    let (agent, asker, channel) = (agent.clone(), asker.clone(), channel.clone());
     tokio::spawn(async move {
         // (A session that stays, when sessions do: what it starts lives past its turn.)
         if crate::resident::enabled() {
             let job = crate::jobs::Job::begin(&own, &channel, place, agent.id, asker.id);
-            let run = crate::work::resident_told(&own, &config, &agent, &channel, &asker, &said, "session", from, job, false);
+            let run = crate::work::resident_told(&own, &config, &agent, &channel, &asker, &said, kind, from, job, false);
             if let Err(problem) = run.await {
                 tracing::warn!("{} could not be told {what}: {problem}", agent.username);
             }
@@ -241,14 +263,13 @@ pub(super) async fn tell(state: &AppState, caller: &Caller, arguments: &Value) -
         }
         let say = move |_: bool| said.clone();
         let at = crate::db::now();
-        crate::told::deliver_as_work(&own, &config, &agent, &asker, &channel, thread, at, &say, WAIT_AT_MOST, &what).await;
+        crate::told::deliver_as_work(&own, &config, &agent, &asker, &channel, thread, at, &say, WAIT_AT_MOST, what).await;
     });
-    let how = if crate::jobs::snapshot().iter().any(|j| (j.channel_id, j.thread_root) == place) {
+    Ok(if crate::jobs::snapshot().iter().any(|j| (j.channel_id, j.thread_root) == place) {
         "once the work under way there ends (ten minutes at most), in a session that starts there for it"
     } else {
         "in a session that starts there for it, now"
-    };
-    Ok(json!({ "told": shown, "thread": thread, "how": how }))
+    })
 }
 
 #[cfg(test)]

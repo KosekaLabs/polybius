@@ -2,7 +2,8 @@
 //! conversations (`read`), and writing in them as people do, through a draft its members see live (`draft`, `attach`,
 //! `send`, see `drafting`), or at once (`post`), to answer, to pass a message on ("tell Sam I liked the demo") or to
 //! tell someone what needs them. It also checks what a party may see and change (`may`), reaches its other sessions
-//! (`sessions`, `tell`), updates Polybius (`update`), and
+//! (`sessions`, `tell`), runs long commands apart from its session and waits for paths to change without polling
+//! (`job`, `jobs`, `watch`, `watches`, see `agent_jobs`), updates Polybius (`update`), and
 //! asks to read one of the server's terminals (`terminal`), and browses the web in tabs of its own (`browser_open` and
 //! the rest, see `browsing`). It looks up for itself whatever Polybius tells it on its
 //! own (see `lookups`): who read a message (`seen`), who downloaded a file it sent (`downloads`), who is here
@@ -63,6 +64,7 @@ mod terminal_read;
 #[cfg(test)]
 pub use browsing::TOOLS as BROWSER_TOOLS;
 pub use drafting::{Folders, unsent};
+pub(crate) use sessions::wake;
 pub use sessions::{Told, told_back};
 pub use terminal_read::LONGEST_WAIT;
 
@@ -173,6 +175,9 @@ pub struct Calls {
     /// Whether it is an import of the agent's old memory file: only the memory tools answer, and all it remembers is
     /// proposed.
     importing: std::sync::atomic::AtomicBool,
+    /// What runs its jobs, and what its container shows its watches (see `agent_jobs`): none until its container is
+    /// made, or if it has none.
+    jail: Mutex<Option<Arc<crate::agent_jobs::Jail>>>,
     /// Whether the piece of work ended, and the way a request still waiting is told.
     over: std::sync::atomic::AtomicBool,
     ended: tokio::sync::Notify,
@@ -183,6 +188,16 @@ fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Calls {
+    /// What runs its jobs (see `agent_jobs`), once its container is made.
+    pub fn jail(&self) -> Option<Arc<crate::agent_jobs::Jail>> {
+        held(&self.jail).clone()
+    }
+
+    /// What runs its jobs from now on.
+    pub fn set_jail(&self, jail: Option<crate::agent_jobs::Jail>) {
+        *held(&self.jail) = jail.map(Arc::new);
+    }
+
     /// Whether it is an import of the agent's old memory file.
     fn importing(&self) -> bool {
         self.importing.load(std::sync::atomic::Ordering::SeqCst)
@@ -295,6 +310,16 @@ impl Tools {
             reads_server: false,
             offered: Offered::Workspace,
         })
+    }
+
+    /// What runs its jobs from now on (see `work::job_jail`): its container is made.
+    pub fn set_jail(&self, jail: Option<crate::agent_jobs::Jail>) {
+        self.calls.set_jail(jail);
+    }
+
+    /// What runs its jobs, as set (to keep it through a restart).
+    pub fn jail(&self) -> Option<crate::agent_jobs::Jail> {
+        self.calls.jail().map(|jail| (*jail).clone())
     }
 
     /// Whom its calls are for, to change it (see `Following`).
@@ -537,6 +562,10 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "time" => lookups::time_now(state, caller, arguments).await,
         "location" => Ok(crate::whereabouts::place_of(state, caller.asker.id).await),
         "edits" => history::edits(state, caller, arguments).await,
+        "job" => crate::agent_jobs::job(state, caller, calls, arguments).await,
+        "jobs" => crate::agent_jobs::jobs(state, caller, arguments).await,
+        "watch" => crate::agent_jobs::watch(state, caller, calls, arguments).await,
+        "watches" => crate::agent_jobs::watches(state, caller, arguments).await,
         tool if browsing::TOOLS.contains(&tool) => browsing::call(state, caller, tool, arguments).await,
         "terminal" => terminal_read::terminal(state, caller, calls, arguments, &crate::terminal::shared()).await,
         tool if crate::server_read::TOOLS.contains(&tool) => crate::server_read::call(state, caller, tool, arguments).await,
@@ -1530,6 +1559,71 @@ fn workspace_listing() -> Value {
                 when it was said. Only theirs: never anyone else's, and never pass it on unless they ask.",
             "inputSchema": { "type": "object", "properties": {} },
         },
+        {
+            "name": "job",
+            "description": "Starts a long command as a job: it runs in your container as this session does (the same \
+                folders and rights), at the lowest priority, apart from this session, so it lives on when the session \
+                ends, rolls over or is cut, and through Polybius's restarts. Its output goes to a log in your files \
+                (`~/tmp/jobs/<number>.log`). When it ends, Polybius tells the session here its exit code and the log's \
+                last lines, waking it if idle, or starting one here: no need to poll it or keep a background command \
+                alive. It runs 24 hours at most unless you say (`hours`, 7 days at most). Use it for what outlasts a \
+                turn (a training chain, a long build or test run); follow the project's rules for the graphics card.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "The command, run by bash." },
+                    "for": { "type": "string", "description": "What it is for, in a few words: said back when it \
+                        ends, and in `jobs`." },
+                    "folder": { "type": "string", "description": "The folder it runs in, as your container shows \
+                        it: /workspace if not given." },
+                    "hours": { "type": "number", "description": "How long it may run before it is stopped: 24 if not \
+                        given, at most 168." },
+                },
+                "required": ["command", "for"],
+            },
+        },
+        {
+            "name": "jobs",
+            "description": "Your jobs: those running (with when each stops at the latest) and those ended in the last \
+                day (how each ended), each with its command, folder and log; or stops one (`stop`), its end then told \
+                here quietly.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "stop": { "type": "integer", "description": "A job's number, to stop it." } },
+            },
+        },
+        {
+            "name": "watch",
+            "description": "Waits for a path your container shows (a file or a folder: in your copies, the data \
+                folders, your home) to appear, change, disappear, or contain a text, and tells the session here once \
+                it does, waking it if idle or starting one: instead of polling it with a background command. Polybius \
+                looks every few seconds; a watch fires once, and ends unfired after 24 hours unless you say (`hours`, \
+                7 days at most), told quietly. What already holds is said at once, and nothing is set.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "The path, as your container shows it (absolute, from \
+                        /workspace, or from `~`)." },
+                    "until": { "type": "string", "enum": ["appears", "changes", "disappears", "contains"],
+                        "description": "What to wait for: `contains` if `text` is given, else `changes` if the path is \
+                        there now, else `appears`. A folder changes when what it holds does." },
+                    "text": { "type": "string", "description": "For `contains`: the text the file is to hold (its last \
+                        megabyte is read)." },
+                    "note": { "type": "string", "description": "What it is for, said back when it fires." },
+                    "hours": { "type": "number", "description": "How long it waits: 24 if not given, at most 168." },
+                },
+                "required": ["path"],
+            },
+        },
+        {
+            "name": "watches",
+            "description": "Your watches: those waiting (with when each ends) and those ended in the last day (how); \
+                or stops one (`stop`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "stop": { "type": "integer", "description": "A watch's number, to stop it." } },
+            },
+        },
     ] })
 }
 
@@ -1742,6 +1836,10 @@ pub(crate) mod tests {
                 "requests",
                 "time",
                 "location",
+                "job",
+                "jobs",
+                "watch",
+                "watches",
                 "browser_tabs",
                 "browser_open",
                 "browser_read",
@@ -1763,12 +1861,12 @@ pub(crate) mod tests {
         // The tools that read the server, only when offered.
         let with = listing(true, Offered::Workspace);
         let names: Vec<&str> = with["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names[38..], ["server_list", "server_read", "server_run"]);
+        assert_eq!(names[42..], ["server_list", "server_read", "server_run"]);
         // The memory tools, when its memory is Polybius's; alone, in an import.
         let named = |listed: Value| -> Vec<String> {
             listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
         };
-        assert_eq!(named(listing(true, Offered::WithMemory))[41..], ["remember", "recall", "forget", "memory_core"]);
+        assert_eq!(named(listing(true, Offered::WithMemory))[45..], ["remember", "recall", "forget", "memory_core"]);
         // `rollover` speaks of the memory tools only to an agent that has them.
         let rollover = |listed: Value| -> String {
             let tools = listed["tools"].as_array().unwrap().clone();
@@ -1787,7 +1885,9 @@ pub(crate) mod tests {
             server_with(true, Offered::MemoryOnly).1["args"],
             json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server", "--memory-only"])
         );
-        assert_eq!(with["tools"][40]["inputSchema"]["required"], json!(["command"]));
+        assert_eq!(with["tools"][44]["inputSchema"]["required"], json!(["command"]));
+        assert_eq!(listed["tools"][25]["inputSchema"]["required"], json!(["command", "for"]));
+        assert_eq!(listed["tools"][27]["inputSchema"]["required"], json!(["path"]));
         assert_eq!(server_with(true, Offered::Workspace).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server"]));
         assert_eq!(server_with(false, Offered::Workspace).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER]));
         assert_eq!(listed["tools"][5]["inputSchema"]["required"], json!(["to", "path"]));

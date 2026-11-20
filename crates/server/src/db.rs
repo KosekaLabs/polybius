@@ -693,6 +693,25 @@ Expired: nobody answered in time.'
     "
     ALTER TABLE messages ADD COLUMN sent_from TEXT;
     ",
+    // 42: the agents' jobs and watches (see `agent_jobs`): per agent, the place it reports to (a conversation, and the
+    // thread in it or 0), whom it was set for, what it is (`job` or `watch`, and its spec, JSON), when it began and is to
+    // end at the latest, and when and how it ended.
+    "
+    CREATE TABLE agent_jobs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        agent_id INTEGER NOT NULL,
+        channel_id INTEGER NOT NULL,
+        thread_root INTEGER NOT NULL,
+        asker_id INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        spec TEXT NOT NULL,
+        started_at INTEGER NOT NULL,
+        ends_at INTEGER NOT NULL,
+        ended_at INTEGER,
+        outcome TEXT
+    );
+    CREATE INDEX agent_jobs_by_agent ON agent_jobs(agent_id, ended_at);
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:

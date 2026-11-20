@@ -462,6 +462,7 @@ pub async fn stop_agent(
         .filter(|u| u.is_agent)
         .ok_or_else(|| ApiError::NotFound("There is no such agent.".into()))?;
     let places = stop_agent_work(&running(), agent.id, &me.display_name);
+    crate::agent_jobs::stop_all(agent.id, &me.display_name);
     tracing::info!("{} stopped the work of {} in {places} places", me.username, agent.username);
     Ok(Json(StoppedWork { places }))
 }
@@ -469,6 +470,7 @@ pub async fn stop_agent(
 /// Stops all of `agent`'s work under way, in every place, as `who` (it is being removed). Answers in how many places it
 /// stopped something.
 pub fn stop_all_of(agent: Id, who: &str) -> u32 {
+    crate::agent_jobs::stop_all(agent, who);
     stop_agent_work(&running(), agent, who)
 }
 
