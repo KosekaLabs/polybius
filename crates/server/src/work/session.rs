@@ -1828,7 +1828,7 @@ impl Task {
             subagents: crate::subagents::snapshot(self.at),
             rolling: crate::rollover::rolling(self.at).map(|rolling| match rolling {
                 crate::rollover::Rolling::Asked { go_on } => go_on,
-                crate::rollover::Rolling::Forced => false,
+                crate::rollover::Rolling::Forced | crate::rollover::Rolling::Idle => false,
             }),
         })
     }
@@ -1930,6 +1930,12 @@ impl Task {
         }
         if again {
             self.run_again(&answered.requests);
+        }
+        // Its context past `rollover::idle_at`, a turn that leaves nothing running ends the session: the next message
+        // here starts a fresh one, from the memory and the handoff (each turn of a long one reads it all again).
+        if idle && !is_error && !stopped && !full && crate::rollover::idle(self.at) {
+            tracing::info!("The agent's session in channel {} is idle past its context's mark: it rolls over", self.at.place.0);
+            roll(self.at);
         }
         // (Its own answer, sent through its draft, is not posted again; a failure is said, by Polybius.)
         let sent_here = self.rested() && !is_error;
@@ -2684,6 +2690,30 @@ mod tests {
         assert_eq!(crate::rollover::rolling(place), None);
         resident::close(place).await;
         let _ = std::fs::remove_dir_all(folder("overflow"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_session_past_its_mark_rolls_over_once_a_turn_leaves_nothing_running() {
+        let (state, root, users) = crate::agent_tools::tests::workspace("session-idle-roll").await;
+        let (ada, agent) = (&users[0], &users[3]);
+        let (direct, _) = crate::chat::direct_between(&state, agent.id, ada.id).await.unwrap();
+        let place = Seat::new((direct.id, Some(9471)), agent.id);
+        crate::rollover::begin(&state, place, "s1", None).await;
+        assert!(matches!(crate::rollover::measured(place, 250_000), crate::rollover::Due::Notice(_)));
+        let mut task = task_for(&state, agent, ada, &direct, place, true);
+        // A turn that leaves a background task running: it goes on as it is.
+        {
+            let mut shared = task.handle.shared();
+            (shared.running, shared.background) = (false, true);
+        }
+        task.answered(None, "quiet".into(), false, false).await;
+        assert_eq!(crate::rollover::rolling(place), None);
+        // Then one that leaves nothing running: it rolls over.
+        task.handle.shared().background = false;
+        task.answered(None, "quiet".into(), false, false).await;
+        assert_eq!(crate::rollover::rolling(place), Some(crate::rollover::Rolling::Idle));
         drop(state);
         let _ = std::fs::remove_dir_all(&root);
     }

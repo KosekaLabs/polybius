@@ -1336,6 +1336,17 @@ async fn wake_up_with(state: &AppState, agent: &User, minutes: i64, by: Option<I
     let thread = crate::chat::thread_messages(&state.db, root).await.map_err(said)?;
     let mut message = thread.last().cloned().ok_or("the thread is empty")?;
     message.author_id = head.id;
+    let place = (channel.id, Some(root));
+    // Each scheduled wake-up is a short session of its own, from the memory and the thread's handoff, rather than one that
+    // grows from wake-up to wake-up and is read again whole each time (one waiting on its background tasks goes on).
+    if told.is_none() {
+        crate::rollover::fresh(state, crate::jobs::Seat::new(place, agent.id)).await;
+    }
+    let handoff = if crate::memory::session::polybius(state, agent.id).await {
+        "`remember` kind `episode`, key `handoff`"
+    } else {
+        "your memory file, and `rollover`'s `handoff` if you call it"
+    };
     let standing = match told {
         Some(told) => format!("{told} (With the rights of {head}, a head of the workspace.)", head = head.display_name),
         None => format!(
@@ -1343,12 +1354,20 @@ async fn wake_up_with(state: &AppState, agent: &User, minutes: i64, by: Option<I
              their rights. It is tied to no channel. Do what is due by your memory and the workspace's {instructions}: \
              follow what is under way and act on what needs it. Say something only with your workspace tools (send \
              here, or post where it belongs, to whoever should know); nothing you write otherwise is posted. If nothing \
-             needs a person, send nothing and answer only the word quiet.",
+             needs a person, send nothing and answer only the word quiet.{fresh}",
             head = head.display_name,
-            instructions = crate::work::INSTRUCTIONS
+            instructions = crate::work::INSTRUCTIONS,
+            // (Unless it goes into a session waiting on its background tasks.)
+            fresh = if crate::jobs::session(&state.db, place, agent.id).await.is_none() {
+                format!(
+                    " Each wake-up starts a fresh session here, from your memory and this thread's handoff: if what \
+                     you did or found matters to the next one, keep that handoff current ({handoff}) before you end."
+                )
+            } else {
+                String::new()
+            }
         ),
     };
-    let place = (channel.id, Some(root));
     let job = crate::jobs::Job::begin(state, &channel, place, agent.id, head.id);
     let thinking = |active| Event::Thinking { channel_id: place.0, thread_root: place.1, user_id: agent.id, active };
     state.live.send(crate::chat::audience(&channel), thinking(true));

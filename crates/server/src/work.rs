@@ -2196,8 +2196,12 @@ pub async fn work(
     {
         crate::rollover::force(job.seat());
     }
-    // Its context nearly full (it asked, or the safety net): the next piece of work here starts a fresh session, or one
-    // carries the work on at once (see `rollover`).
+    // Its context past `rollover::idle_at`, a piece of work that ended well leaves nothing running: it rolls over too.
+    if run.as_ref().is_some_and(|run| run.began && !failed(run)) {
+        crate::rollover::idle(job.seat());
+    }
+    // Its context nearly full (it asked, or the safety net), or idle past its mark: the next piece of work here starts a
+    // fresh session, or one carries the work on at once (see `rollover`).
     if run.as_ref().is_some_and(|run| run.began) && crate::rollover::rolling(job.seat()).is_some() {
         let rolled = crate::rollover::rolled(state, job.seat()).await;
         if rolled == Some(crate::rollover::Rolling::Asked { go_on: true })

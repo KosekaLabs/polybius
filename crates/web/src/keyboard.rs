@@ -1,5 +1,5 @@
-//! Polybius's own keyboard for the message box on a phone (`public/prompt/keyboard.js`): the only one there (Amon,
-//! 2026-11-20: the system's is never asked for in it), its layout (the interface's language's, or one chosen) and its
+//! Polybius's own keyboard for the message box on a phone (`public/prompt/keyboard.js`): the only one there (the
+//! system's is never asked for in it), its layout (the interface's language's, or one chosen) and its
 //! haptics as this device asks. It suggests nothing. Kept in the browser's storage under one item that the island reads as
 //! it shows; a change here is told to it at once (an event). Login and password fields keep the system's: only the
 //! message box asks for this one. Its keys are buttons named for screen readers.
