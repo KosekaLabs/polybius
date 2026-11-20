@@ -43,6 +43,14 @@
 		overscroll-behavior: contain;
 	}
 
+	/* What only clips (overflow hidden) is a scroll container too, which a finger never scrolls; but Chromium (Chrome,
+	   Brave, Android's browsers) holds the gesture at it all the same when it is marked `contain`, so a swipe that
+	   starts on it scrolled nothing (a note's card, in its grid). Those let the gesture pass to what scrolls around
+	   them. */
+	body :where(.overflow-hidden, .truncate, .note-card, .note-card *) {
+		overscroll-behavior: auto;
+	}
+
 	/* The page never zooms (index.html): a double tap or a pinch only scrolls, whatever is under the finger (an element
 	   handling its touches itself, `touch-action: none`, still gets them). */
 	html {
@@ -5997,21 +6005,21 @@
 		-webkit-mask-image: linear-gradient(
 			to bottom,
 			#000 0%,
-			#000 30%,
-			rgb(0 0 0 / 0.88) 44%,
-			rgb(0 0 0 / 0.66) 58%,
-			rgb(0 0 0 / 0.4) 72%,
-			rgb(0 0 0 / 0.16) 86%,
+			#000 52%,
+			rgb(0 0 0 / 0.88) 62%,
+			rgb(0 0 0 / 0.66) 71%,
+			rgb(0 0 0 / 0.4) 80%,
+			rgb(0 0 0 / 0.16) 90%,
 			transparent 100%
 		);
 		mask-image: linear-gradient(
 			to bottom,
 			#000 0%,
-			#000 30%,
-			rgb(0 0 0 / 0.88) 44%,
-			rgb(0 0 0 / 0.66) 58%,
-			rgb(0 0 0 / 0.4) 72%,
-			rgb(0 0 0 / 0.16) 86%,
+			#000 52%,
+			rgb(0 0 0 / 0.88) 62%,
+			rgb(0 0 0 / 0.66) 71%,
+			rgb(0 0 0 / 0.4) 80%,
+			rgb(0 0 0 / 0.16) 90%,
 			transparent 100%
 		);
 	}
@@ -6040,7 +6048,7 @@
 	   what overflows), so that no edge of a blur shows either. Where a backdrop cannot be blurred, the fading alone. */
 	.note-fog {
 		position: absolute;
-		inset: 20% -1.125rem -0.75rem;
+		inset: 48% -1.125rem -0.75rem;
 		pointer-events: none;
 	}
 
