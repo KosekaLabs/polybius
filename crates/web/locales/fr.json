@@ -196,7 +196,6 @@
 	"How people mention it, as @handle. Its folders, memory and rights stay as they are.": "Le nom par lequel on le mentionne, en @identifiant. Ses dossiers, sa mémoire et ses droits restent tels quels.",
 	"How people mention it, as @handle: lowercase letters, digits, dots, hyphens and underscores. It gets its own folders, memory, sessions and rights; sign it in to its own Claude account in its setup once it is made.": "Le nom par lequel on le mentionne, en @identifiant : lettres minuscules, chiffres, points, tirets et tirets bas. Il a ses propres dossiers, sa mémoire, ses sessions et ses droits ; connectez-le à son propre compte Claude dans sa configuration une fois créé.",
 	"In its address: 2 to 32 lowercase letters, digits and hyphens. It never changes.": "Dans son adresse : 2 à 32 lettres minuscules, chiffres et tirets. Il ne change jamais.",
-	"In the message box, on a phone, in place of the system's keyboard: the same on every phone, in the theme. Sign-in and password fields keep the system's. With VoiceOver or TalkBack, keep it off: they work with the system's keyboard.": "Dans la zone de message, sur un téléphone, à la place du clavier du système : le même sur tous les téléphones, aux couleurs du thème. Les champs de connexion et de mot de passe gardent celui du système. Avec VoiceOver ou TalkBack, laissez-le désactivé : ils fonctionnent avec le clavier du système.",
 	"Installation": "Installation",
 	"Installing": "Installation",
 	"invite people": "inviter des personnes",
@@ -277,7 +276,6 @@
 	"Off until an admin turns it on.": "Désactivée tant qu’un administrateur ne l’active pas.",
 	"Off: nothing leaves the server until an admin turns it on.": "Désactivée : rien ne quitte le serveur tant qu’un administrateur ne l’active pas.",
 	"ok": "ok",
-	"On this device.": "Sur cet appareil.",
 	"On: each change to a branch it publishes goes out by itself, once a scan finds nothing that must not go out.": "Activée : chaque changement d’une branche publiée part de lui-même, une fois qu’une analyse n’a rien trouvé qui ne doive pas sortir.",
 	"One a line, by name or pattern: dev and the version branches by default. No other branch goes out, and no tag.": "Une par ligne, par nom ou par motif : dev et les branches de version par défaut. Aucune autre branche ne sort, ni aucun tag.",
 	"One a line: a pattern, then github (GitHub's address for the person, if they linked their account), github:username (that person's) or an address.": "Une par ligne : un motif, puis github (l’adresse GitHub de la personne, si elle a lié son compte), github:nom (celle de la personne qui a ce nom d’utilisateur) ou une adresse.",
@@ -319,7 +317,6 @@
 	"Plan": "Plan",
 	"Polybius cannot listen on port {port}: {e}.": "Polybius ne peut pas écouter sur le port {port} : {e}.",
 	"Polybius did not publish {channel}'s code: {problem}": "Polybius n’a pas publié le code de {channel} : {problem}",
-	"Polybius keyboard (phones)": "Clavier Polybius (téléphones)",
 	"Polybius runs {version} already: there is nothing to update.": "Polybius est déjà en {version} : il n’y a rien à mettre à jour.",
 	"Port {port} is Polybius's own: choose another.": "Le port {port} est celui de Polybius : choisissez-en un autre.",
 	"Provider": "Fournisseur",
@@ -2036,5 +2033,6 @@
 	"The agents' conduct changed, approved by {name}.": "La conduite des agents a changé, approuvée par {name}.",
 	"it is longer than {max} characters": "elle dépasse {max} caractères",
 	"{agent} proposed a new conduct for the agents, but {why}, so it was not put to the admins.": "{agent} a proposé une nouvelle conduite pour les agents, mais {why}, donc elle n’a pas été soumise aux administrateurs.",
-	"Testing the agents": "Test des agents"
+	"Testing the agents": "Test des agents",
+	"Polybius's keyboard, in the message box on a phone. On this device.": "Le clavier de Polybius, dans la zone de message sur un téléphone. Sur cet appareil."
 }

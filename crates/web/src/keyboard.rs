@@ -1,11 +1,8 @@
-//! Polybius's own keyboard for the message box on a phone (`public/prompt/keyboard.js`), as this device asks for it:
-//! on or off (off until chosen: the system's keyboard stays the default), its layout (the interface's language's, or one
-//! chosen) and its haptics. It suggests nothing. Kept in the browser's storage under one item that the island reads as
-//! it shows; a change here is told to it at once (an event), so the message boxes open ask for one keyboard or the
-//! other again. Login and password fields always keep the system's: only the message box asks for this one.
-//!
-//! No page can tell whether a screen reader runs, so nothing turns it off by itself: the setting says that VoiceOver
-//! and TalkBack work with the system's keyboard, and the keyboard's keys are buttons named for screen readers.
+//! Polybius's own keyboard for the message box on a phone (`public/prompt/keyboard.js`): the only one there (Amon,
+//! 2026-11-20: the system's is never asked for in it), its layout (the interface's language's, or one chosen) and its
+//! haptics as this device asks. It suggests nothing. Kept in the browser's storage under one item that the island reads as
+//! it shows; a change here is told to it at once (an event). Login and password fields keep the system's: only the
+//! message box asks for this one. Its keys are buttons named for screen readers.
 
 use serde_json::{Value, json};
 use sycamore::prelude::*;
@@ -42,14 +39,13 @@ impl Layout {
 /// What this device asks of the keyboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Prefs {
-    pub on: bool,
     pub layout: Layout,
     pub haptics: bool,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { on: false, layout: Layout::default(), haptics: true }
+        Self { layout: Layout::default(), haptics: true }
     }
 }
 
@@ -58,9 +54,6 @@ impl Prefs {
     fn parse(text: Option<&str>) -> Self {
         let mut prefs = Self::default();
         let Some(Value::Object(given)) = text.and_then(|t| serde_json::from_str::<Value>(t).ok()) else { return prefs };
-        if let Some(on) = given.get("on").and_then(Value::as_bool) {
-            prefs.on = on;
-        }
         if let Some(id) = given.get("layout").and_then(Value::as_str) {
             prefs.layout = Layout::ALL.into_iter().find(|l| l.id() == id).unwrap_or_default();
         }
@@ -72,7 +65,6 @@ impl Prefs {
 
     fn kept(self) -> String {
         json!({
-            "on": self.on,
             "layout": self.layout.id(),
             "haptics": self.haptics,
         })
@@ -108,7 +100,6 @@ pub fn keyboard_card() -> View {
         chosen.set(next);
         keep(next);
     };
-    let set_on = move |on: bool| change(&|p| p.on = on);
     let set_layout = move |layout: Layout| change(&|p| p.layout = layout);
     let set_haptics = move |haptics: bool| change(&|p| p.haptics = haptics);
     let layouts = vec![
@@ -120,15 +111,6 @@ pub fn keyboard_card() -> View {
     let layout_choice =
         crate::ui::choice(layouts, move || Some(chosen.get().layout), set_layout, "", tr("Layout"), tr("Layout"));
     let content = view! {
-        div(class="space-y-1/2") {
-            div(class="flex flex-wrap items-center justify-between gap-1") {
-                span(class="label mb-0") { (tr("Polybius keyboard (phones)")) }
-                (crate::ui::switch(move || chosen.get().on, set_on, tr("Polybius keyboard (phones)")))
-            }
-            p(class="hint") {
-                (tr("In the message box, on a phone, in place of the system's keyboard: the same on every phone, in the theme. Sign-in and password fields keep the system's. With VoiceOver or TalkBack, keep it off: they work with the system's keyboard."))
-            }
-        }
         div {
             span(class="label") { (tr("Layout")) }
             (layout_choice)
@@ -142,7 +124,7 @@ pub fn keyboard_card() -> View {
             p(class="hint") { (tr("A light tap at each key, where the phone allows it (an iPhone does not let a page do it).")) }
         }
     };
-    crate::settings::card(tr("Keyboard"), tr("On this device."), content)
+    crate::settings::card(tr("Keyboard"), tr("Polybius's keyboard, in the message box on a phone. On this device."), content)
 }
 
 #[cfg(test)]
@@ -154,18 +136,18 @@ mod tests {
     #[test]
     fn the_choices_read_back() {
         assert_eq!(Prefs::parse(None), Prefs::default());
-        assert!(!Prefs::default().on, "off until chosen");
         assert!(Prefs::default().haptics);
-        let chosen = Prefs { on: true, layout: Layout::Azerty, haptics: false };
+        let chosen = Prefs { layout: Layout::Azerty, haptics: false };
         assert_eq!(Prefs::parse(Some(&chosen.kept())), chosen);
         // What cannot be read is the default, field by field.
         assert_eq!(Prefs::parse(Some("not json")), Prefs::default());
         assert_eq!(Prefs::parse(Some("[1, 2]")), Prefs::default());
-        let partly = Prefs::parse(Some(r#"{"on": true, "layout": "dvorak", "haptics": 3}"#));
-        assert_eq!(partly, Prefs { on: true, ..Prefs::default() });
-        // (What an earlier version kept, its suggestions, is passed over.)
-        assert_eq!(Prefs::parse(Some(r#"{"on": true, "suggestions": "smart"}"#)), Prefs { on: true, ..Prefs::default() });
-        assert!(!Prefs::default().kept().contains("suggest"));
+        let partly = Prefs::parse(Some(r#"{"layout": "dvorak", "haptics": 3}"#));
+        assert_eq!(partly, Prefs::default());
+        // (What earlier versions kept, its suggestions and whether it was on, is passed over: it always is, on a phone.)
+        let earlier = Prefs::parse(Some(r#"{"on": false, "suggestions": "smart", "layout": "azerty"}"#));
+        assert_eq!(earlier, Prefs { layout: Layout::Azerty, ..Prefs::default() });
+        assert!(!Prefs::default().kept().contains("suggest") && !Prefs::default().kept().contains("\"on\""));
     }
 
     #[test]
@@ -177,11 +159,12 @@ mod tests {
         assert!(ISLAND.contains(&format!("const LAYOUT_CHOICES = [{layouts}]")), "{layouts}");
         let d = Prefs::default();
         assert!(ISLAND.contains(&format!(
-            "const DEFAULTS = {{on: {}, layout: \"{}\", haptics: {}}}",
-            d.on,
+            "const DEFAULTS = {{layout: \"{}\", haptics: {}}}",
             d.layout.id(),
             d.haptics
         )));
+        // The only keyboard in the message box, on a phone.
+        assert!(ISLAND.contains("const wanted = () => onPhone()\n"));
         // Nothing suggested: no words asked of the conversation or of the server.
         assert!(!ISLAND.contains("suggestions") && !ISLAND.contains("corpus"));
     }
