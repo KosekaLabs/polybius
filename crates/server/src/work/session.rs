@@ -1131,7 +1131,9 @@ pub(super) fn places_of(agent: Id) -> Vec<Place> {
 /// if it is idle. Kept for its `notices` tool. Answers whether it went in.
 pub(super) async fn message(at: Seat, text: &str, kind: &str, from: Option<Place>) -> bool {
     let Some(handle) = handle(at) else { return false };
-    if !resident::is_live(at) {
+    // (A session rolling over or retiring takes no more work, Polybius's words included: they wait for it to close, and
+    // go to a fresh one, see `resident_told`. Otherwise a wake-up every half hour kept a full session going for ever.)
+    if !resident::is_live(at) || resident::ending(at) {
         return false;
     }
     if let Some(asker) = resident::asker(at) {
