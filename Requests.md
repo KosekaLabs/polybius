@@ -8,8 +8,6 @@ Open requests for Polybius, newest batch first. From 2026-11-18 they are **Monda
 
 5. **The caret** in the message box sometimes jumps and disappears when moved to the box's edge.
 6. **The send bar** (phones only) shows only while the keyboard is up; tapping it sends the message. Some words hide in the box and sentences show cut, until one writes on.
-7. **Changing the theme on a phone:** the header's blur vanishes for a second and the screen freezes meanwhile (maybe on a computer too).
-9. **An attachment's preview** on a phone does not always open next to it.
 
 ## 2026-11-19, from Amon (00:36–01:11 UTC), first of all
 

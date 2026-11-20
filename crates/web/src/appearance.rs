@@ -63,9 +63,25 @@ pub fn set_screen_top(top: ScreenTop) {
 }
 
 /// Runs `change` as a view transition where the browser has them (the page cross-fades into the new theme), else at
-/// once (`transition.rs`).
+/// once (`transition.rs`). Never in WebKit (Safari, and every browser on an iPhone): its transition pictures the page
+/// without the blurs behind the glass (the headers' went for the whole fade) and shows that still picture
+/// meanwhile, so the page froze for the fade's length (Amon, 2026-11-20). There, the new theme comes at once.
 fn with_transition(change: impl FnOnce() + 'static) {
+    if is_webkit() {
+        change();
+        return;
+    }
     crate::transition::run(crate::transition::Kind::Theme, change);
+}
+
+/// Whether the page runs in WebKit: Safari, or any browser on an iPhone or an iPad (Chrome's there says `CriOS`, not
+/// `Chrome/`). The browsers built on Chromium say `Chrome/` beside `AppleWebKit`.
+fn is_webkit() -> bool {
+    web_sys::window().and_then(|w| w.navigator().user_agent().ok()).is_some_and(|agent| webkit_agent(&agent))
+}
+
+fn webkit_agent(agent: &str) -> bool {
+    agent.contains("AppleWebKit") && !agent.contains("Chrome/") && !agent.contains("Chromium/")
 }
 const DARK_QUERY: &str = "(prefers-color-scheme: dark)";
 
@@ -225,6 +241,23 @@ pub fn register_service_worker() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn webkit_is_safari_and_every_iphone_browser_never_chromium() {
+        assert!(super::webkit_agent(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1"
+        ));
+        assert!(super::webkit_agent(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0.6778.73 Mobile/15E148 Safari/604.1"
+        ));
+        assert!(super::webkit_agent(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15"
+        ));
+        assert!(!super::webkit_agent(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ));
+        assert!(!super::webkit_agent("Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0"));
+    }
+
     use super::*;
     use std::collections::BTreeMap;
 
