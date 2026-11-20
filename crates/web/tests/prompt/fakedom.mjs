@@ -188,17 +188,24 @@ export class FakeElement extends FakeNode {
 		else this.removeAttribute(name)
 		return on
 	}
+	// Simple selectors, alone or listed with commas: a tag, classes and attributes (`[name]`, `[name="value"]`), the
+	// `data-` ones read from `dataset` too (which here is no view of the attributes).
 	matches(selector) {
 		return selector
 			.split(",")
 			.map((part) => part.trim())
 			.some((part) => {
-				if (part.startsWith("."))
-					return part
-						.slice(1)
-						.split(".")
-						.every((name) => this.classList.contains(name))
-				return this.tagName === part.toUpperCase()
+				const parsed = /^([a-zA-Z]*)((?:\.[\w-]+)*)((?:\[[\w-]+(?:="[^"]*")?\])*)$/.exec(part)
+				if (!parsed) return false
+				const [, tag, classes, attrs] = parsed
+				if (tag && this.tagName !== tag.toUpperCase()) return false
+				for (const name of classes.split(".").filter(Boolean)) if (!this.classList.contains(name)) return false
+				for (const [, name, value] of attrs.matchAll(/\[([\w-]+)(?:="([^"]*)")?\]/g)) {
+					const key = name.startsWith("data-") ? name.slice(5).replace(/-(\w)/g, (_, c) => c.toUpperCase()) : null
+					const has = this.hasAttribute(name) ? this.getAttribute(name) : key && key in this.dataset ? String(this.dataset[key]) : null
+					if (has === null || (value !== undefined && has !== value)) return false
+				}
+				return true
 			})
 	}
 	closest(selector) {
@@ -206,12 +213,11 @@ export class FakeElement extends FakeNode {
 		return null
 	}
 	_all(selector) {
-		const [, cls, attr] = /^\.([\w-]+)(?:\[([\w-]+)\])?$/.exec(selector) || []
 		const out = []
 		const walk = (node) => {
 			for (const kid of node.childNodes) {
 				if (kid.nodeType !== 1) continue
-				if (cls && kid.classList.contains(cls) && (!attr || kid.hasAttribute(attr))) out.push(kid)
+				if (kid.matches(selector)) out.push(kid)
 				walk(kid)
 			}
 		}

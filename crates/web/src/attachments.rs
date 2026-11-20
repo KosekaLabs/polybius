@@ -19,7 +19,7 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 use crate::{
     api,
     i18n::{decimal, tr, trf},
-    player::{Loaded, Player},
+    player::Player,
     store::{DraftKey, Store},
 };
 
@@ -47,12 +47,12 @@ pub fn size_text(bytes: i64) -> String {
     }
 }
 
-fn clock_text(seconds: f64) -> String {
+pub(crate) fn clock_text(seconds: f64) -> String {
     let s = if seconds.is_finite() && seconds > 0.0 { seconds.round() as i64 } else { 0 };
     format!("{}:{:02}", s / 60, s % 60)
 }
 
-fn speed_text(speed: f64) -> String {
+pub(crate) fn speed_text(speed: f64) -> String {
     // (In the language's decimal mark: 1,5× in French.)
     let places = if (speed - speed.round()).abs() < f64::EPSILON {
         0
@@ -173,30 +173,65 @@ pub fn chip_html(attachment: &Attachment) -> String {
     )
 }
 
-/// A voice message placed in a message's text, where it was recorded: a small pill (play, its bars, its length) that
-/// a tap plays or pauses in the app's one player (`listen_for_voice_chips`), its bars filling as it plays; `from`, its
-/// message's conversation and author (none in a live draft, where it does not play). Its transcript shows in its
-/// preview: a mouse resting on it, or a tap that plays it (`listen_for_chips`); its sender corrects it from there.
+/// A voice message's element, the same wherever it shows (alone in its message, placed in its text where it was
+/// recorded, in notes to self; the message box draws its own alike): a pill with what is left to hear, play (pause
+/// while it plays), its bars (pressed and dragged, they go to that point; what has played shows full, the rest
+/// faint, `--played` from 0 to 1), its length, its speed, and its transcript's button, which opens the transcript in
+/// a menu (`listen_for_chips`), where its sender corrects it. It plays in the app's one player
+/// (`player::listen_for_voice_chips`), which keeps it showing as it goes; `from`: its message's conversation and
+/// author (none in a live draft, where it does not play). Each part says what it is (`data-part`).
 pub fn voice_chip_html(attachment: &Attachment, from: Option<(Id, Id)>) -> String {
+    use crate::markdown::escape;
     #[allow(clippy::cast_precision_loss)]
-    let seconds = attachment.duration_ms.map_or(0.0, |ms| ms as f64 / 1000.0);
+    let seconds = attachment.duration_ms.map_or(0.0, |ms| ms as f64 / 1000.0).max(0.0);
+    let (playing, at, speed) = crate::player::state_for(attachment.id);
+    let at = if seconds > 0.0 { at.clamp(0.0, seconds) } else { 0.0 };
+    let played = if seconds > 0.0 { at / seconds } else { 0.0 };
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let heights = bar_heights(seconds.max(0.0).round() as u64);
-    let bars: String =
-        heights.iter().step_by(2).map(|h| format!(r#"<span style="height:{:.0}%"></span>"#, h * 100.0)).collect();
+    let heights = bar_heights(seconds.round() as u64);
+    let bars: String = heights.iter().map(|h| format!(r#"<span style="height:{:.0}%"></span>"#, h * 100.0)).collect();
     let time = clock_text(seconds);
-    let label = crate::markdown::escape(&trf("Voice message, {time}", &[("time", &time)]));
+    let label = escape(&trf("Voice message, {time}", &[("time", &time)]));
     let from =
         from.map_or_else(String::new, |(channel, author)| format!(r#" data-channel="{channel}" data-author="{author}""#));
     let transcript = attachment
         .transcript
         .as_deref()
         .filter(|t| !t.trim().is_empty())
-        .map_or_else(String::new, |t| format!(r#" data-transcript="{}""#, crate::markdown::escape(t)));
+        .map_or_else(String::new, |t| format!(r#" data-transcript="{}""#, escape(t)));
+    let play = escape(if playing { tr("Pause") } else { tr("Play") });
+    let speed_label = escape(tr("Playback speed"));
+    let said = escape(tr("Transcript"));
     format!(
-        r#"<span class="voice-chip" role="button" tabindex="0" data-voice="{id}" data-ms="{ms}"{from}{transcript} data-length="{time}" aria-label="{label}"><span class="voice-chip-play" aria-hidden="true"></span><span class="voice-chip-bars" aria-hidden="true"><span class="voice-chip-line faint">{bars}</span><span class="voice-chip-line full">{bars}</span></span><span class="voice-chip-time">{time}</span></span>"#,
+        concat!(
+            r#"<span class="voice-chip" role="group" data-voice="{id}" data-ms="{ms}"{from}{transcript}{playing} data-length="{time}" aria-label="{label}" style="--played:{played:.3}">"#,
+            r#"<span class="voice-chip-left" data-part="left">{left}</span>"#,
+            r#"<button type="button" class="voice-chip-play" data-part="play" aria-label="{play}" title="{play}"></button>"#,
+            r#"<span class="voice-chip-bars" data-part="bars" role="slider" tabindex="0" aria-label="{position}" aria-valuemin="0" aria-valuemax="{max:.0}" aria-valuenow="{at:.0}" aria-valuetext="{at_text}">"#,
+            r#"<span class="voice-chip-line faint" aria-hidden="true">{bars}</span><span class="voice-chip-line full" aria-hidden="true">{bars}</span></span>"#,
+            r#"<span class="voice-chip-time" data-part="length">{time}</span>"#,
+            r#"<button type="button" class="voice-chip-speed" data-part="speed" aria-label="{speed_label}" title="{speed_label}">{speed}</button>"#,
+            r#"<button type="button" class="voice-chip-text" data-part="text" aria-haspopup="dialog" aria-label="{said}" title="{said}"></button>"#,
+            r#"</span>"#,
+        ),
         id = attachment.id,
         ms = attachment.duration_ms.unwrap_or(0),
+        from = from,
+        transcript = transcript,
+        time = time,
+        label = label,
+        played = played,
+        play = play,
+        at = at,
+        bars = bars,
+        speed_label = speed_label,
+        said = said,
+        playing = if playing { " data-playing" } else { "" },
+        left = clock_text(seconds - at),
+        position = escape(tr("Position in the voice message")),
+        max = seconds,
+        at_text = clock_text(at),
+        speed = speed_text(VOICE_SPEEDS[speed.min(VOICE_SPEEDS.len() - 1)]),
     )
 }
 
@@ -305,6 +340,9 @@ fn show_preview(store: Store, chip: &web_sys::Element, tapped: bool) {
         let _ = element.remove_attribute("aria-label");
         element.set_hidden(false);
         let _ = chip.set_attribute("data-previewed", "");
+        if let Ok(Some(button)) = chip.query_selector("[data-part=\"text\"]") {
+            let _ = button.set_attribute("aria-expanded", "true");
+        }
         PREVIEW.with_borrow_mut(|(_, shown)| *shown = Some(chip.clone()));
         place_preview();
         return;
@@ -368,6 +406,9 @@ fn hide_preview() {
     let (element, chip) = PREVIEW.with_borrow_mut(|(element, chip)| (element.clone(), chip.take()));
     if let Some(chip) = chip {
         let _ = chip.remove_attribute("data-previewed");
+        if let Ok(Some(button)) = chip.query_selector("[data-part=\"text\"]") {
+            let _ = button.remove_attribute("aria-expanded");
+        }
     }
     if let Some(element) = element.filter(|e| !e.hidden()) {
         element.set_hidden(true);
@@ -493,13 +534,21 @@ pub fn listen_for_chips(store: Store) {
         }
         let Some(chip) = chip_at(e.target()) else { return };
         let mouse = LAST_POINTER.with_borrow(|p| p == "mouse");
-        // A voice message's plays (`player::listen_for_voice_chips`); a tap shows its transcript while it plays, and
-        // the next one, which pauses it, hides it.
+        // A voice message's transcript's button opens its menu, or closes it; the rest of it plays
+        // (`player::listen_for_voice_chips`).
         if chip.has_attribute("data-voice") {
-            if mouse || is_shown(&chip) {
-                hide_preview();
-            } else {
-                show_preview(store, &chip, false);
+            let on_text = e
+                .target()
+                .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                .and_then(|t| t.closest("[data-part=\"text\"]").ok().flatten())
+                .is_some();
+            if on_text {
+                e.prevent_default();
+                if is_shown(&chip) {
+                    hide_preview();
+                } else {
+                    show_preview(store, &chip, false);
+                }
             }
             return;
         }
@@ -531,6 +580,10 @@ pub fn listen_for_chips(store: Store) {
             PREVIEW_WAIT.set(PREVIEW_WAIT.get().wrapping_add(1));
             return;
         }
+        // (A voice message's transcript shows from its button, as a menu.)
+        if chip.has_attribute("data-voice") {
+            return;
+        }
         let wait = PREVIEW_WAIT.get().wrapping_add(1);
         PREVIEW_WAIT.set(wait);
         gloo_timers::callback::Timeout::new(HOVER_MS, move || {
@@ -544,6 +597,10 @@ pub fn listen_for_chips(store: Store) {
     on_over.forget(); // lives as long as the page
     let on_out = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(|e: web_sys::PointerEvent| {
         if e.pointer_type() != "mouse" {
+            return;
+        }
+        // A voice message's transcript, a menu, stays until a press elsewhere (or Escape) closes it.
+        if shown_chip().is_some_and(|chip| chip.has_attribute("data-voice")) {
             return;
         }
         let into = e.related_target().and_then(|t| t.dyn_into::<web_sys::Node>().ok());
@@ -576,6 +633,10 @@ pub fn listen_for_chips(store: Store) {
     on_out.forget(); // lives as long as the page
     // What moves the chip away hides its preview: a scroll anywhere, the window resized, Escape.
     let on_away = Closure::<dyn FnMut(web_sys::Event)>::new(|e: web_sys::Event| {
+        // (A long transcript scrolls in its menu.)
+        if e.type_() == "scroll" && in_preview(e.target()) {
+            return;
+        }
         let escape = e.dyn_ref::<web_sys::KeyboardEvent>().is_some_and(|k| k.key() == "Escape");
         if e.type_() != "keydown" || escape {
             hide_preview();
@@ -591,17 +652,10 @@ pub fn listen_for_chips(store: Store) {
 /// message from before files had places, or from a tool that places none), as chips after it, then its voice messages
 /// not placed (as their full players).
 /// `placed` says which files its text shows, as it is now.
-pub fn attachments_view(
-    store: Store,
-    message: &Message,
-    current: ReadSignal<Option<Message>>,
-    placed: ReadSignal<Vec<Id>>,
-) -> View {
+pub fn attachments_view(message: &Message, current: ReadSignal<Option<Message>>, placed: ReadSignal<Vec<Id>>) -> View {
     if message.attachments.is_empty() {
         return view! {};
     }
-    let sender_or_admin = message.author_id == store.me_id()
-        || untrack(|| store.may_in(polybius_protocol::access::Act::Moderate, message.channel_id));
     let place = (message.channel_id, message.author_id);
     let files: Vec<Attachment> = message.attachments.iter().filter(|a| a.kind != AttachmentKind::Voice).cloned().collect();
     let left = create_selector(move || {
@@ -623,7 +677,7 @@ pub fn attachments_view(
                     m.as_ref().filter(|m| m.id == message_id).and_then(|m| m.attachments.iter().find(|a| a.id == id).cloned())
                 });
                 match attachment {
-                    Some(attachment) => voice_player(store, attachment, place, sender_or_admin, current),
+                    Some(attachment) => voice_player(attachment, place, current),
                     None => view! {},
                 }
             },
@@ -654,227 +708,22 @@ fn bar_heights(seed: u64) -> Vec<f64> {
         .collect()
 }
 
-/// A voice message's face, in its message (`voice_player`): a pill with what is left to hear, play and pause, its bars (pressed anywhere and dragged,
-/// or moved with the arrow keys, they scrub to that point; what has played shows full, the rest faint), its length,
-/// and `trailing` (its speed). `seek` takes seconds.
-pub(crate) fn voice_face(
-    playing: ReadSignal<bool>,
-    position: ReadSignal<f64>,
-    duration: ReadSignal<f64>,
-    toggle: impl Fn() + Copy + 'static,
-    seek: impl Fn(f64) + Copy + 'static,
-    trailing: View,
-) -> View {
-    let dragging = create_signal(false);
-    let seek_to = move |seconds: f64| {
-        let total = duration.get_untracked();
-        if total > 0.0 {
-            seek(seconds.clamp(0.0, total));
-        }
-    };
-    let seek_at = move |e: &web_sys::PointerEvent| {
-        let Some(bar) = e.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) else { return };
-        let rect = bar.get_bounding_client_rect();
-        let fraction = ((f64::from(e.client_x()) - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
-        seek_to(fraction * duration.get_untracked());
-    };
-    let grab = move |e: web_sys::PointerEvent| {
-        if e.button() != 0 {
-            return;
-        }
-        if let Some(bar) = e.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) {
-            let _ = bar.set_pointer_capture(e.pointer_id());
-        }
-        dragging.set(true);
-        seek_at(&e);
-    };
-    let drag = move |e: web_sys::PointerEvent| {
-        if dragging.get_untracked() {
-            seek_at(&e);
-        }
-    };
-    let release = move |_: web_sys::PointerEvent| dragging.set(false);
-    let step = move |e: web_sys::KeyboardEvent| {
-        let now = position.get_untracked();
-        let to = match e.key().as_str() {
-            "ArrowLeft" | "ArrowDown" => now - 5.0,
-            "ArrowRight" | "ArrowUp" => now + 5.0,
-            "Home" => 0.0,
-            "End" => duration.get_untracked(),
-            _ => return,
-        };
-        e.prevent_default();
-        seek_to(to);
-    };
-    let fraction = move || {
-        let total = duration.get();
-        if total > 0.0 { (position.get() / total).clamp(0.0, 1.0) } else { 0.0 }
-    };
-    let played = move || format!("clip-path: inset(0 {:.2}% 0 0)", (1.0 - fraction()) * 100.0);
-    let bars = |heights: &[f64]| {
-        heights
-            .iter()
-            .map(|h| {
-                let style = format!("height: {:.0}%", h * 100.0);
-                view! { span(style=style) }
-            })
-            .collect::<Vec<_>>()
-    };
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let heights = bar_heights(duration.get_untracked().max(0.0).round() as u64);
-    let (faint, full) = (bars(&heights), bars(&heights));
-    // Left of play, what is left to hear (counting down as it plays); right of the bars, its whole length.
-    let left = move || clock_text((duration.get() - position.get()).max(0.0));
-    let length = move || clock_text(duration.get());
-    view! {
-        div(class="voice-face") {
-            span(class="voice-time voice-left", aria-label=tr("Time left")) { (left()) }
-            button(
-                r#type="button",
-                class="voice-play",
-                aria-label=move || if playing.get() { tr("Pause") } else { tr("Play") },
-                title=move || if playing.get() { tr("Pause") } else { tr("Play") },
-                on:click=move |_| toggle(),
-            ) { (if playing.get() { crate::ui::icon("bold/pause", "h-3 w-3") } else { crate::ui::icon("bold/play", "h-3 w-3") }) }
-            div(
-                class=move || if dragging.get() { "voice-bars dragging" } else { "voice-bars" },
-                role="slider",
-                tabindex="0",
-                aria-label=tr("Position in the voice message"),
-                aria-valuemin="0",
-                aria-valuemax=move || format!("{:.0}", duration.get()),
-                aria-valuenow=move || format!("{:.0}", position.get()),
-                aria-valuetext=move || clock_text(position.get()),
-                on:pointerdown=grab,
-                on:pointermove=drag,
-                on:pointerup=release,
-                on:pointercancel=release,
-                on:keydown=step,
-            ) {
-                span(class="voice-bars-line faint", aria-hidden="true") { (faint) }
-                span(class="voice-bars-line full", aria-hidden="true", style=played) { (full) }
-            }
-            span(class="voice-time", aria-label=tr("Length")) { (length()) }
-            (trailing)
-        }
-    }
-}
-
-/// A voice message: its face (`voice_face`: play and pause, its bars to scrub, its time), the speed (1× to 3×), and
-/// the transcript. It
-/// plays in the app's one player (`player.rs`), so it goes on while the person looks elsewhere, and it starts where they
-/// last stopped (`channel` and `author` are its message's).
-pub(crate) fn voice_player(
-    store: Store,
-    attachment: Attachment,
-    (channel, author): (Id, Id),
-    can_edit: bool,
-    current: ReadSignal<Option<Message>>,
-) -> View {
+/// A voice message shown apart from its message's text (alone in its message, or in notes to self): its element
+/// (`voice_chip_html`), the same as one placed in a text, on a line of its own. It plays in the app's one player
+/// (`player.rs`), so it goes on while the person looks elsewhere, and it starts where they last stopped (`channel`
+/// and `author` are its message's). A transcript that arrives (or is corrected) shows in it as it comes.
+pub(crate) fn voice_player(attachment: Attachment, (channel, author): (Id, Id), current: ReadSignal<Option<Message>>) -> View {
     let player = use_context::<Player>();
     let id = attachment.id;
     player.shown(id, channel);
-    #[allow(clippy::cast_precision_loss)]
-    let recorded = attachment.duration_ms.map_or(0.0, |ms| ms as f64 / 1000.0);
-    // While the player holds it, what it says; else where the person stopped.
-    let held = create_selector(move || player.holds(id));
-    let playing = create_selector(move || held.get() && player.playing.get());
-    let position = create_selector(move || if held.get() { player.position.get() } else { player.place(id) });
-    // The length the server measured from its sound is the length: a recording made in pieces (or a WebM from
-    // MediaRecorder) may tell the browser a wrong one (its first piece's, or none at all), though it plays to its end.
-    // The browser's own length serves only when the server has none.
-    let duration = create_selector(move || {
-        if recorded > 0.0 {
-            return recorded;
-        }
-        let read = if held.get() { player.duration.get() } else { 0.0 };
-        if read.is_finite() { read } else { 0.0 }
-    });
-    let chosen_speed = create_signal(player.speed_for(id));
-    let speed = create_selector(move || if held.get() { player.speed.get() } else { chosen_speed.get() });
-    let show_text = create_signal(false);
-    let editing = create_signal(false);
-    let attachment_id = attachment.id;
-    // Live: a transcript that arrives (or is corrected) shows without rebuilding the player, which keeps playing.
-    let transcript = create_selector(move || {
-        current.with(|m| {
-            m.as_ref().and_then(|m| m.attachments.iter().find(|a| a.id == attachment_id)).and_then(|a| a.transcript.clone())
-        })
-    });
-    let draft = create_signal(String::new());
-
-    let toggle = move |(): ()| {
-        if playing.get_untracked() {
-            player.pause();
-        } else {
-            player.play(Loaded { attachment: id, channel, author }, duration.get_untracked(), speed.get_untracked());
-        }
+    let shown =
+        create_selector(move || current.with(|m| m.as_ref().and_then(|m| m.attachments.iter().find(|a| a.id == id).cloned())));
+    let html = move || {
+        let file = shown.get_clone().unwrap_or_else(|| attachment.clone());
+        let html = voice_chip_html(&file, Some((channel, author)));
+        view! { div(class="voice-message", dangerously_set_inner_html=html) }
     };
-    let next_speed = move |_: web_sys::MouseEvent| {
-        let next = (speed.get_untracked() + 1) % VOICE_SPEEDS.len();
-        chosen_speed.set(next);
-        if held.get_untracked() {
-            player.set_speed(next);
-        }
-    };
-    let seek = move |seconds: f64| player.seek(id, seconds);
-    let speed_button = view! {
-        button(r#type="button", class="voice-speed", title=tr("Playback speed"), on:click=next_speed) {
-            (speed_text(VOICE_SPEEDS[speed.get()]))
-        }
-    };
-    let save = move |_| {
-        let form = EditTranscript { transcript: draft.get_clone() };
-        editing.set(false);
-        spawn_local(async move {
-            if let Err(e) = api::patch::<Message>(&format!("/api/attachments/{id}"), &form).await {
-                store.fail(e);
-            }
-        });
-    };
-    let face = voice_face(playing, position, duration, move || toggle(()), seek, speed_button);
-    let small = "btn btn-small";
-
-    view! {
-        div(class="voice-message") {
-            (face)
-            div(class="mt-1/3 flex gap-1/3 pl-1/3") {
-                button(r#type="button", class=small, on:click=move |_| show_text.set(!show_text.get())) {
-                    (if show_text.get() { tr("Hide transcript") } else { tr("Transcript") })
-                }
-            }
-            (if show_text.get() {
-                if editing.get() {
-                    view! {
-                        div(class="mt-1/3 space-y-1") {
-                            textarea(class="field text-sm", rows="4", bind:value=draft)
-                            div(class="flex gap-1/3") {
-                                button(r#type="button", class=small, on:click=save) { (tr("Save")) }
-                                button(r#type="button", class=small, on:click=move |_| editing.set(false)) { (tr("Cancel")) }
-                            }
-                        }
-                    }
-                } else {
-                    let shown = transcript.get_clone();
-                    view! {
-                        div(class="mt-1/3 space-y-1/3") {
-                            (match shown.clone() {
-                                Some(text) if !text.is_empty() => view! { p(class="whitespace-pre-wrap text-sm text-text") { (text) } },
-                                _ => view! { p(class="text-sm text-faint") { (tr("No transcript yet.")) } },
-                            })
-                            (if can_edit {
-                                view! { button(r#type="button", class=small, on:click=move |_| { draft.set(transcript.get_clone_untracked().unwrap_or_default()); editing.set(true); }) { (tr("Correct it")) } }
-                            } else {
-                                view! {}
-                            })
-                        }
-                    }
-                }
-            } else {
-                view! {}
-            })
-        }
-    }
+    view! { (html()) }
 }
 
 /// The callbacks the recorder calls, kept alive as long as the recording.
@@ -1236,6 +1085,50 @@ fn microphone_problem(problem: &JsValue) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn voice(transcript: Option<&str>) -> Attachment {
+        Attachment {
+            id: 9,
+            name: "voice.webm".into(),
+            mime: "audio/webm".into(),
+            size: 1,
+            kind: AttachmentKind::Voice,
+            duration_ms: Some(76_000),
+            transcript: transcript.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn a_voice_message_has_one_element_wherever_it_shows() {
+        let html = voice_chip_html(&voice(Some("Say <b>\"hi\"</b>")), Some((7, 8)));
+        assert!(
+            html.starts_with(
+                r#"<span class="voice-chip" role="group" data-voice="9" data-ms="76000" data-channel="7" data-author="8""#
+            ),
+            "{html}"
+        );
+        // Every part, in order: what is left, play, the bars, the length, the speed, the transcript's button.
+        let parts: Vec<&str> = html
+            .match_indices("data-part=\"")
+            .map(|(i, _)| &html[i + 11..])
+            .map(|rest| &rest[..rest.find('"').unwrap()])
+            .collect();
+        assert_eq!(parts, ["left", "play", "bars", "length", "speed", "text"]);
+        assert!(html.contains(r#"data-part="left">1:16<"#) && html.contains(r#"data-part="length">1:16<"#), "{html}");
+        assert!(html.contains(">1×</button>"), "{html}");
+        assert!(html.contains(r#"<button type="button" class="voice-chip-play" data-part="play" aria-label="Play""#), "{html}");
+        assert!(html.contains(r#"aria-haspopup="dialog""#));
+        // Its bars: two lines of all of them, the same rhythm as its message's before.
+        assert_eq!(html.matches(r#"<span style="height:"#).count(), 2 * VOICE_BARS);
+        // Nothing played yet, and not playing (no player on this page).
+        assert!(html.contains("--played:0.000") && !html.contains("data-playing"), "{html}");
+        // The transcript, escaped, for its menu.
+        assert!(html.contains(r#"data-transcript="Say &lt;b&gt;&quot;hi&quot;&lt;/b&gt;""#) && !html.contains("<b>"), "{html}");
+        // In a live draft (no message yet): the same element, which does not play.
+        let draft = voice_chip_html(&voice(None), None);
+        assert!(!draft.contains("data-channel") && !draft.contains("data-transcript"), "{draft}");
+        assert_eq!(draft.matches("data-part=").count(), 6);
+    }
 
     #[test]
     fn a_voice_message_keeps_its_bars_once_sent() {

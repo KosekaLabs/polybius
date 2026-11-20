@@ -664,7 +664,6 @@ fn fit(node: NodeRef) {
 /// A note's files then its voice recordings, under its text, those deleted from it (`gone`) left out: one to a line,
 /// each with a button at its end that deletes it from the note (`delete`).
 fn note_files(
-    store: Store,
     message: &Message,
     current: ReadSignal<Option<Message>>,
     gone: &[Id],
@@ -679,7 +678,7 @@ fn note_files(
         .map(|file| {
             let voice = file.kind == AttachmentKind::Voice;
             let shown = if voice {
-                crate::attachments::voice_player(store, file.clone(), place, true, current)
+                crate::attachments::voice_player(file.clone(), place, current)
             } else {
                 crate::attachments::chips_view(std::slice::from_ref(&file))
             };
@@ -859,7 +858,7 @@ fn editor(store: Store, channel_id: Id, opened: Opened, open: Signal<Option<Open
         let gone = deleted.get_clone();
         let Some(message) = current.get_clone_untracked() else { return view! {} };
         let delete = delete.clone();
-        untrack(|| note_files(store, &message, current, &gone, delete))
+        untrack(|| note_files(&message, current, &gone, delete))
     };
     let when = create_selector(move || current.with(|m| m.as_ref().map(changed_at)));
     // What the bar says: that it saves, else when it last changed (nothing for a new note not yet saved).

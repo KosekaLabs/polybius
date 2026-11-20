@@ -1,9 +1,10 @@
 //! The composer: an editable bubble, the last of a conversation or a thread, on its background like every message, with
 //! its writer's picture and name. In it, the message box (`public/prompt/prompt.js`, a self-contained script, in its
-//! bubble look), with Markdown written live and files added inside the text as miniatures, and the voice recorder
-//! (a recording ends into the text at the caret, as a pill, or is sent or thrown away). Files can be attached and words
-//! written while a voice message records: Send then sends them all as one message. Sending archives the draft in the
-//! conversation.
+//! bubble look), with Markdown written live and files added inside the text as miniatures, and the voice recorder: a
+//! recording shows in the text where the caret was (its time running, stop, throw it away), the box staying to write
+//! beside it; stopped, it becomes the voice message there, playable as its message will show it. Files can be attached
+//! and words written while a voice message records: Send then sends them all as one message, the voice message where it
+//! was recording. Sending archives the draft in the conversation.
 //!
 //! The island keeps what is being written; this side keeps it in the store's drafts (the text, with one U+FFFC object
 //! character where each file sits, and the uploaded files in that order), which the server keeps too and shows live to
@@ -33,7 +34,6 @@ use crate::{
     attachments::Recorder,
     i18n::{tr, trf},
     store::{Draft, DraftFile, DraftKey, Store, Upload},
-    ui::icon,
 };
 
 /// Where a file sits in the text.
@@ -149,11 +149,14 @@ impl FileRef {
     }
 }
 
-/// What the prompt holds.
+/// What the prompt holds. While a voice message records in it, `voiceAt` says where (in characters of the text): sent
+/// meanwhile, it goes there once it is in.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Content {
     text: String,
     files: Vec<FileRef>,
+    #[serde(default, rename = "voiceAt", skip_serializing_if = "Option::is_none")]
+    voice_at: Option<usize>,
 }
 
 impl Content {
@@ -177,6 +180,34 @@ impl Content {
 
     fn is_empty(&self) -> bool {
         self.text.trim().is_empty() && self.files.is_empty()
+    }
+
+    /// With the voice message that was recording in it, where it was (`voice_at`; nowhere, if it said no place).
+    fn with_voice(&self, voice: &Attachment) -> Self {
+        let Some(at) = self.voice_at else { return Self { voice_at: None, ..self.clone() } };
+        let mut text = String::with_capacity(self.text.len() + 3);
+        let mut files = Vec::with_capacity(self.files.len() + 1);
+        let mut placed = false;
+        let mut before = self.files.iter();
+        for (index, c) in self.text.chars().enumerate() {
+            if index == at {
+                text.push(OBJECT);
+                files.push(FileRef::of(voice));
+                placed = true;
+            }
+            text.push(c);
+            if c == OBJECT
+                && let Some(file) = before.next()
+            {
+                files.push(file.clone());
+            }
+        }
+        if !placed {
+            text.push(OBJECT);
+            files.push(FileRef::of(voice));
+        }
+        files.extend(before.cloned());
+        Self { text, files, voice_at: None }
     }
 
     /// The text as a message keeps it: a mark where each file sits (a voice message too, where it was recorded), each
@@ -203,7 +234,7 @@ impl Content {
                 }
             }
         }
-        Self { text, files: shown }
+        Self { text, files: shown, voice_at: None }
     }
 }
 
@@ -215,7 +246,7 @@ fn content_of(draft: &Draft) -> Content {
     for _ in places..draft.files.len() {
         text.push(OBJECT);
     }
-    Content { text, files: draft.files.iter().map(FileRef::of_file).collect() }
+    Content { text, files: draft.files.iter().map(FileRef::of_file).collect(), voice_at: None }
 }
 
 /// A party the island offers when an `@` starts a word: the handle a mention writes, the name, the role, and the face
@@ -518,7 +549,7 @@ fn restore(store: Store, key: DraftKey, written: Content) {
             } else {
                 let mut files = written.files;
                 files.extend(now.files);
-                Content { text: format!("{}\n{}", written.text, now.text), files }
+                Content { text: format!("{}\n{}", written.text, now.text), files, voice_at: None }
             };
             call(&prompt, "setContent", &[to_js(&merged)]);
             keep_content(store, key, &merged);
@@ -659,10 +690,24 @@ pub fn edit_box(
                     play_in_box(player, channel_id, store.me_id(), &value);
                 }
             });
+            let on_speed = Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
+                if let Some(id) = from_js::<FileRef>(&value).and_then(|f| f.id).filter(|_| handle.is_alive()) {
+                    player.next_speed(id);
+                }
+            });
+            let on_seek = Closure::<dyn FnMut(JsValue, f64)>::new(move |value: JsValue, fraction: f64| {
+                let Some(file) = from_js::<FileRef>(&value).filter(|_| handle.is_alive()) else { return };
+                if let (Some(id), Some(ms)) = (file.id, file.voice_ms) {
+                    #[allow(clippy::cast_precision_loss)]
+                    player.seek(id, fraction.clamp(0.0, 1.0) * ms as f64 / 1000.0);
+                }
+            });
             set("onChange", &on_change.into_js_value());
             set("onSubmit", &on_submit.into_js_value());
             set("onEscape", &on_escape.into_js_value());
             set("onPlay", &on_play.into_js_value());
+            set("onSpeed", &on_speed.into_js_value());
+            set("onSeek", &on_seek.into_js_value());
             match mount.call2(&api_object, &element, &options) {
                 Ok(prompt) if handle.is_alive() => {
                     call(&prompt, "setParties", &[to_js(&parties(store, channel_id))]);
@@ -798,10 +843,11 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                 } else {
                     tr("The message could not be sent. It waits in the message box: send it again.")
                 };
-                let body = written.marked();
                 let files: Vec<Id> = written.files.iter().filter_map(|f| f.id).collect();
                 match api::upload(&blob, voice_name(&blob.type_()), Some(ms)).await {
                     Ok(voice) => {
+                        // (Where it was recording in the text, there it goes.)
+                        let body = written.with_voice(&voice).marked();
                         let attachments = std::iter::once(voice.id).chain(files).collect();
                         if let Err(e) = post(store, channel_id, thread_root, body, attachments).await {
                             restore(store, key, written);
@@ -896,12 +942,33 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                     play_in_box(player, channel_id, store.me_id(), &value);
                 }
             });
+            let on_speed = Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
+                if let Some(id) = from_js::<FileRef>(&value).and_then(|f| f.id).filter(|_| handle.is_alive()) {
+                    player.next_speed(id);
+                }
+            });
+            let on_seek = Closure::<dyn FnMut(JsValue, f64)>::new(move |value: JsValue, fraction: f64| {
+                let Some(file) = from_js::<FileRef>(&value).filter(|_| handle.is_alive()) else { return };
+                if let (Some(id), Some(ms)) = (file.id, file.voice_ms) {
+                    #[allow(clippy::cast_precision_loss)]
+                    player.seek(id, fraction.clamp(0.0, 1.0) * ms as f64 / 1000.0);
+                }
+            });
+            // The recording's × in the box throws it away.
+            let on_discard = Closure::<dyn FnMut()>::new(move || {
+                if handle.is_alive() {
+                    recorder.stop(true);
+                }
+            });
             set("onSubmit", &on_submit.into_js_value());
             set("onChange", &on_change.into_js_value());
             set("onAttach", &on_attach.into_js_value());
             set("onFiles", &on_files.into_js_value());
             set("onRecord", &on_record.into_js_value());
             set("onPlay", &on_play.into_js_value());
+            set("onSpeed", &on_speed.into_js_value());
+            set("onSeek", &on_seek.into_js_value());
+            set("onDiscard", &on_discard.into_js_value());
             match mount.call2(&api_object, &element, &options) {
                 Ok(prompt) if handle.is_alive() => {
                     PROMPTS.with(|p| p.borrow_mut().insert(key, prompt.clone()));
@@ -982,9 +1049,6 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
 
     // No picture, name or role: one knows who is writing.
 
-    // Recording now: the controls take the box's place.
-    let recording_now = move || recorder.busy();
-
     view! {
         div(
             class="composer-zone absolute inset-x-0 bottom-0 z-10 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
@@ -993,36 +1057,9 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             div(class="mx-auto w-full max-w-[60rem]") {
                 (here)
                 div(class="draft-bubble px-1 pt-1") {
-                    // While a voice message records, its controls take the message box's place (the box, its + and its
-                    // record button hide; what is written in it stays). The box's own send sends it all together.
-                    div(class=move || if recording_now() { "min-w-0 recording" } else { "min-w-0" }) {
-                        // A voice message being recorded, its controls centred in the box's place, on its line: throw it
-                        // away, and its sound bars and length (a tap ends it into the text). No send of its own: the box's.
-                        (if recording_now() {
-                            view! {
-                                div(class="rec-row", role="group", aria-label=move || trf("Recording {time}", &[("time", &recorder.elapsed_text())])) {
-                                    button(
-                                        r#type="button",
-                                        class="rec-round rec-cancel",
-                                        aria-label=tr("Throw the recording away"),
-                                        title=tr("Throw the recording away"),
-                                        on:click=move |_| recorder.stop(true),
-                                    ) { (icon("close", "h-5 w-5")) }
-                                    button(
-                                        r#type="button",
-                                        class="rec-pill",
-                                        aria-label=tr("Put it in the message"),
-                                        title=tr("Put it in the message"),
-                                        on:click=move |_| recorder.keep(),
-                                    ) {
-                                        span(class="rec-bars", aria-hidden="true") { span {} span {} span {} span {} span {} }
-                                        span(class="rec-time") { (recorder.elapsed_text()) }
-                                    }
-                                }
-                            }
-                        } else {
-                            view! {}
-                        })
+                    // (A voice message being recorded shows in the message box, where the caret was: its time, stop,
+                    // and throw it away. The box stays, to write beside it; its send sends it all together.)
+                    div(class="min-w-0") {
                         input(r#ref=picker, r#type="file", multiple=true, class="hidden", on:change=on_picked)
                         div(r#ref=host, class="prompt-host")
                     }
@@ -1054,9 +1091,41 @@ mod tests {
     fn a_message_keeps_its_files_where_they_were_written() {
         let picture = FileRef::of(&file(4, AttachmentKind::Image));
         let voice = FileRef::of(&file(5, AttachmentKind::Voice));
-        let written = Content { text: " Look at \u{FFFC} and tell me \u{FFFC}\n".into(), files: vec![picture, voice] };
+        let written =
+            Content { text: " Look at \u{FFFC} and tell me \u{FFFC}\n".into(), files: vec![picture, voice], voice_at: None };
         // (A voice message too, where it was recorded.)
         assert_eq!(written.marked(), format!("Look at {} and tell me {}", mark(4), mark(5)));
+    }
+
+    #[test]
+    fn a_voice_message_sent_while_it_records_goes_where_it_was_recording() {
+        let picture = FileRef::of(&file(4, AttachmentKind::Image));
+        let voice = file(5, AttachmentKind::Voice);
+        // As the box says it: the text without the recording, and where it sits (in characters).
+        let written: Content = serde_json::from_str(r#"{"text":"Look é \uFFFC then","files":[],"voiceAt":7}"#)
+            .map(|mut c: Content| {
+                c.files.push(picture.clone());
+                c
+            })
+            .unwrap();
+        assert_eq!(written.voice_at, Some(7));
+        let sent = written.with_voice(&voice);
+        assert_eq!(sent.marked(), format!("Look é {}{} then", mark(5), mark(4)));
+        assert_eq!(sent.voice_at, None);
+        // After everything written.
+        let at_end = Content { text: "Hi \u{FFFC}".into(), files: vec![picture.clone()], voice_at: Some(4) };
+        assert_eq!(at_end.with_voice(&voice).marked(), format!("Hi {}{}", mark(4), mark(5)));
+        // Past the end (the text changed meanwhile), at the end.
+        let past = Content { text: "Hi".into(), files: vec![], voice_at: Some(40) };
+        assert_eq!(past.with_voice(&voice).marked(), format!("Hi{}", mark(5)));
+        // At the start.
+        let first = Content { text: "Hi".into(), files: vec![], voice_at: Some(0) };
+        assert_eq!(first.with_voice(&voice).marked(), format!("{}Hi", mark(5)));
+        // With no place said (its chip was undone away), not placed: it shows apart, as a voice message does.
+        let nowhere = Content { text: "Hi".into(), files: vec![], voice_at: None };
+        assert_eq!(nowhere.with_voice(&voice).marked(), "Hi");
+        // Kept as a draft, the place goes: a draft holds no recording.
+        assert_eq!(written.draft().files.len(), 1);
     }
 
     #[test]

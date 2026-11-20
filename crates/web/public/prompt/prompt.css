@@ -400,60 +400,171 @@
 	line-height: 0;
 }
 
-/* A voice message: play (pause while it plays), its bars, filling as it plays (`--played`, 0 to 1), and its length,
- * as its message will show it once sent. */
-.pbx-chip.pbx-voice {
-	padding: 0 0.55em 0 0.2em;
-	color: var(--pbx-text);
-	cursor: pointer;
-}
-
-.pbx-voice .pbx-chip-face {
-	margin-right: 0.3em;
-	overflow: visible;
-}
-
-.pbx-voice-play {
-	display: block;
-	width: 100%;
-	height: 100%;
-	background-color: currentColor;
-	-webkit-mask: url("../icons/solar/bold/play-circle.svg") center / contain no-repeat;
-	mask: url("../icons/solar/bold/play-circle.svg") center / contain no-repeat;
-}
-
-.pbx-voice[data-playing] .pbx-voice-play {
-	-webkit-mask-image: url("../icons/solar/bold/pause-circle.svg");
-	mask-image: url("../icons/solar/bold/pause-circle.svg");
-}
-
-.pbx-voice .pbx-chip-type {
+/* A voice message, as its message shows it (`attachments::voice_chip_html` and its styles in Polybius): a pill with
+ * what is left to hear, play (pause while it plays, `data-playing`), its bars (filling as it plays, `--played`, 0 to 1;
+ * pressed and dragged, they go to that point), its length, its speed and its transcript's button. It stands in the
+ * line like a picture in a document, the line as tall as it. */
+.pbx-chip.pbx-voice,
+.pbx-chip.pbx-rec-chip {
 	display: inline-flex;
 	align-items: center;
-	gap: 0.32em;
-	height: 1.36em;
+	gap: 0.35em;
+	max-width: 100%;
+	height: 2.75em;
+	margin: 0.2em 0.1em;
+	padding: 0 0.3em 0 0.5em;
+	background-color: var(--pbx-hover);
+	background-image: none;
+	box-shadow: none;
+	color: var(--pbx-text);
+	font-size: 0.8125em;
+	line-height: 1;
+	vertical-align: middle;
+	-webkit-user-select: none;
+	user-select: none;
+}
+
+.pbx-voice .pbx-chip-face,
+.pbx-rec-chip .pbx-chip-face {
+	display: inline-flex;
+	flex: none;
+	align-items: center;
+	gap: 0.35em;
+	width: auto;
+	height: auto;
+	margin: 0;
+	overflow: visible;
+	border-radius: 0;
+}
+
+.pbx-voice .pbx-chip-type,
+.pbx-rec-chip .pbx-chip-type {
+	display: inline-flex;
+	flex: 0 1 auto;
+	align-items: center;
+	gap: 0.35em;
+	min-width: 0;
+	height: 100%;
 	font-size: 1em;
 	font-weight: 400;
 	letter-spacing: 0;
-	vertical-align: top;
+	line-height: 1;
 }
 
+.pbx-voice-left,
+.pbx-voice-time,
+.pbx-rec-time {
+	flex: none;
+	min-width: 2.4em;
+	color: var(--pbx-muted);
+	font-variant-numeric: tabular-nums;
+}
+
+.pbx-voice-left {
+	text-align: right;
+}
+
+.pbx-voice-play,
+.pbx-voice-speed,
+.pbx-voice-text,
+.pbx-rec-stop,
+.pbx-rec-discard {
+	display: grid;
+	flex: none;
+	place-items: center;
+	height: 2.15em;
+	border-radius: 9999px;
+	cursor: pointer;
+	transition:
+		background-color 0.2s var(--pbx-ease),
+		color 0.2s var(--pbx-ease),
+		transform 0.2s var(--pbx-ease);
+}
+
+.pbx-voice-play {
+	width: 2.15em;
+	background-color: var(--pbx-text);
+}
+
+.pbx-voice-play::before,
+.pbx-rec-stop::before {
+	content: "";
+	width: 0.95em;
+	height: 0.95em;
+	background-color: var(--pbx-bg);
+	-webkit-mask: url("../icons/solar/bold/play.svg") center / contain no-repeat;
+	mask: url("../icons/solar/bold/play.svg") center / contain no-repeat;
+}
+
+.pbx-voice[data-playing] .pbx-voice-play::before {
+	-webkit-mask-image: url("../icons/solar/bold/pause.svg");
+	mask-image: url("../icons/solar/bold/pause.svg");
+}
+
+.pbx-voice-play:active,
+.pbx-rec-stop:active,
+.pbx-rec-discard:active {
+	transform: scale(0.92);
+}
+
+.pbx-voice-speed {
+	min-width: 2.6em;
+	padding: 0 0.45em;
+	color: var(--pbx-muted);
+	font-variant-numeric: tabular-nums;
+}
+
+.pbx-voice-text,
+.pbx-rec-discard {
+	width: 2.15em;
+	color: var(--pbx-muted);
+}
+
+.pbx-voice-text .pbx-icon,
+.pbx-rec-discard .pbx-icon {
+	width: 1.25em;
+	height: 1.25em;
+}
+
+.pbx-voice-text[aria-expanded="true"] {
+	background-color: var(--pbx-hover);
+	color: var(--pbx-text);
+}
+
+@media (hover: hover) {
+	.pbx-voice-speed:hover,
+	.pbx-voice-text:hover,
+	.pbx-rec-discard:hover {
+		background-color: var(--pbx-hover);
+		color: var(--pbx-text);
+	}
+}
+
+/* The bars: two lines of the same bars, the full one over the faint one, cut where it has played. */
 .pbx-voice-bars {
 	position: relative;
-	display: inline-block;
-	height: 0.9em;
+	display: flex;
+	flex: 0 1 auto;
+	align-items: center;
+	min-width: 2.5em;
+	height: 100%;
+	overflow: hidden;
+	cursor: pointer;
+	touch-action: none;
 }
 
 .pbx-voice-line {
 	display: flex;
 	align-items: center;
-	gap: 1.5px;
-	height: 100%;
+	gap: 2px;
+	height: 1.3em;
+	pointer-events: none;
 }
 
 .pbx-voice-line.full {
 	position: absolute;
-	inset: 0;
+	top: calc(50% - 0.65em);
+	left: 0;
 	clip-path: inset(0 calc((1 - var(--played, 0)) * 100%) 0 0);
 }
 
@@ -462,16 +573,108 @@
 	width: 2px;
 	border-radius: 9999px;
 	background-color: currentColor;
+	transition: transform 0.2s var(--pbx-ease);
 }
 
 .pbx-voice-line.faint > span {
 	opacity: 0.35;
 }
 
-.pbx-voice-time {
-	color: var(--pbx-muted);
-	font-size: 0.8em;
-	font-variant-numeric: tabular-nums;
+.pbx-voice[data-dragging] .pbx-voice-line > span {
+	transform: scaleY(1.15);
+}
+
+/* The voice message being recorded, where it goes in the text: a red dot, its sound bars moving, its time, stop (a
+ * red round button: it goes into the text) and throw it away. Stopped, it waits for its voice message, still. */
+.pbx-chip.pbx-rec-chip {
+	padding-left: 0.8em;
+	background-color: rgb(var(--pbx-record-rgb) / 0.1);
+}
+
+.pbx-rec-chip .pbx-rec-dot {
+	color: rgb(var(--pbx-record-rgb));
+}
+
+.pbx-rec-bars {
+	display: inline-flex;
+	align-items: center;
+	gap: 2.5px;
+	height: 1.3em;
+	color: rgb(var(--pbx-record-rgb));
+}
+
+.pbx-rec-bars > span {
+	width: 3px;
+	height: 100%;
+	border-radius: 9999px;
+	background-color: currentColor;
+	animation: pbx-rec-bar 0.9s var(--pbx-ease-soft) infinite alternate;
+}
+
+.pbx-rec-bars > span:nth-child(1) {
+	animation-delay: -0.45s;
+}
+
+.pbx-rec-bars > span:nth-child(2) {
+	animation-delay: -0.15s;
+}
+
+.pbx-rec-bars > span:nth-child(3) {
+	animation-delay: -0.6s;
+}
+
+.pbx-rec-bars > span:nth-child(4) {
+	animation-delay: -0.3s;
+}
+
+.pbx-rec-bars > span:nth-child(5) {
+	animation-delay: -0.75s;
+}
+
+@keyframes pbx-rec-bar {
+	0% {
+		transform: scaleY(0.25);
+	}
+
+	100% {
+		transform: scaleY(1);
+	}
+}
+
+.pbx-rec-time {
+	min-width: 2.6em;
+	color: var(--pbx-text);
+}
+
+.pbx-rec-stop {
+	width: 2.15em;
+	background-color: rgb(var(--pbx-record-rgb));
+}
+
+.pbx-rec-stop::before {
+	width: 0.8em;
+	height: 0.8em;
+	background-color: #fff;
+	-webkit-mask-image: url("../icons/solar/bold/stop.svg");
+	mask-image: url("../icons/solar/bold/stop.svg");
+}
+
+.pbx-rec-chip[data-finishing] .pbx-rec-dot,
+.pbx-rec-chip[data-finishing] .pbx-rec-bars > span {
+	animation: none;
+	opacity: 0.45;
+}
+
+.pbx-rec-chip[data-finishing] .pbx-rec-stop,
+.pbx-rec-chip[data-finishing] .pbx-rec-discard {
+	opacity: 0.4;
+	pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.pbx-rec-bars > span {
+		animation: none;
+	}
 }
 
 /* A voice message's transcript, in its preview. */
@@ -1071,7 +1274,7 @@
 	display: none;
 }
 
-/* (In a conversation, a voice message under way has its own centred controls above the box: no pill here.) */
+/* (In a conversation, a voice message under way shows in the text, as a chip: no pill among the buttons.) */
 .pbx[data-look="bubble"] .pbx-rec {
 	display: none;
 }

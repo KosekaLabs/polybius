@@ -425,7 +425,7 @@ await test("in a conversation, a recording paused keeps the record button, which
 	const box = linux.window.polybiusPrompt.mount(host, {look: "bubble", labels: {record: "Record", resume: "Resume"}})
 	const record = host.querySelector(".pbx-record")
 	box.setRecording({state: "recording", label: "0:03"})
-	assert.equal(record.hidden, true, "hidden while it records: its controls take the box's place")
+	assert.equal(record.hidden, true, "hidden while it records: send takes its place")
 	box.setRecording({state: "paused", label: "0:04"})
 	assert.equal(record.hidden, false)
 	assert.equal(record.getAttribute("aria-label"), "Resume")
@@ -439,6 +439,235 @@ await test("in a conversation, a recording paused keeps the record button, which
 	plain.setRecording({state: "paused", label: "0:04"})
 	assert.equal(other.querySelector(".pbx-record").hidden, true)
 	plain.destroy()
+})
+
+// ---- A voice message in the box, and one being recorded --------------------------------------------------------
+
+// (Objects from the box's own realm, compared as plain data.)
+const plain = (value) => JSON.parse(JSON.stringify(value))
+
+const voiceOf = (id, ms = 76000) => ({key: `v${id}`, id, name: "voice.webm", mime: "audio/webm", size: 9, kind: "file", voice_ms: ms, transcript: "hello there"})
+
+// A box in a conversation's look, its callbacks heard: `heard` lists [name, ...arguments] as they come.
+function mountVoice(P, text, files, extra = {}) {
+	const host = new FakeElement("div")
+	const heard = []
+	const hear = (name) => (...args) => heard.push([name, ...args])
+	const options = {look: "bubble", initial: {text: text.replaceAll("@F", P.OBJECT), files}, ...extra}
+	for (const name of ["onChange", "onSubmit", "onPlay", "onSpeed", "onSeek", "onRecord", "onDiscard"]) options[name] = hear(name)
+	const box = P.window.polybiusPrompt.mount(host, options)
+	const editor = host.querySelector(".pbx-editor")
+	box.focus()
+	const flush = () => {
+		for (const frame of P.frames.splice(0)) frame()
+	}
+	const place = (offset) => {
+		const point = P.pointIn(editor, P.scanEditor(editor), offset)
+		selection.collapse(point.node, point.offset)
+		document.dispatch("selectionchange")
+		flush()
+	}
+	const named = (name) => heard.filter(([n]) => n === name)
+	const parts = (chip) => chip.querySelectorAll("[data-part]").map((node) => node.dataset.part)
+	const part = (chip, name) => chip.querySelector(`[data-part="${name}"]`)
+	const click = (target) => editor.dispatch("click", {target, ctrlKey: false, metaKey: false})
+	const tap = (target) => {
+		editor.dispatch("pointerdown", {target, pointerType: "touch", button: 0, pointerId: 7, isPrimary: true, clientX: 0, clientY: 0})
+		editor.dispatch("touchstart", {target, touches: [{clientX: 5, clientY: 5}]})
+		return editor.dispatch("touchend", {target, touches: []})
+	}
+	const shown = () => box.getContent().text.replaceAll(P.OBJECT, "@F")
+	return {box, host, editor, heard, named, parts, part, click, tap, place, flush, shown}
+}
+
+await test("a voice message in the box is the element its message shows: time left, play, bars, length, speed, transcript", () => {
+	const b = mountVoice(linux, "hi @F", [voiceOf(5)])
+	const chip = b.editor.querySelector(".pbx-chip")
+	assert.ok(chip.classList.contains("pbx-voice"))
+	assert.equal(chip.getAttribute("data-voice") ?? chip.dataset.voice, "5")
+	assert.deepEqual(b.parts(chip), ["left", "play", "bars", "length", "speed", "text"])
+	assert.equal(b.part(chip, "left").textContent, "1:16")
+	assert.equal(b.part(chip, "length").textContent, "1:16")
+	assert.equal(b.part(chip, "speed").textContent, "1×")
+	// Its bars: all 28 of them, as its message draws them, in two lines (faint, and full as it plays).
+	const lines = b.part(chip, "bars").querySelectorAll(".pbx-voice-line")
+	assert.equal(lines.length, 2)
+	for (const line of lines) assert.equal(line.children.length, 28)
+	// Still one character of the text, a file of the content.
+	assert.equal(b.shown(), "hi @F")
+	assert.equal(b.box.getContent().files[0].id, 5)
+	b.box.destroy()
+})
+
+await test("a voice message's parts act in the box: play, speed, its transcript as a menu, its bars dragged", async () => {
+	const b = mountVoice(linux, "hi @F", [voiceOf(5)])
+	const chip = b.editor.querySelector(".pbx-chip")
+	const preview = b.host.querySelector(".pbx-preview")
+	b.click(b.part(chip, "play"))
+	assert.deepEqual(b.named("onPlay").map(([, file]) => file.id), [5])
+	b.click(b.part(chip, "speed"))
+	assert.deepEqual(b.named("onSpeed").map(([, file]) => file.id), [5])
+	assert.equal(b.named("onPlay").length, 1, "the speed plays nothing")
+	// The transcript's button opens its menu, and closes it.
+	b.click(b.part(chip, "text"))
+	assert.equal(preview.hidden, false)
+	assert.equal(b.part(chip, "text").getAttribute("aria-expanded"), "true")
+	assert.ok(preview.textContent.includes("hello there"), preview.textContent)
+	b.click(b.part(chip, "text"))
+	assert.equal(preview.hidden, true)
+	assert.equal(b.part(chip, "text").getAttribute("aria-expanded"), null)
+	// A finger on it: the same.
+	assert.ok(b.tap(b.part(chip, "text")).defaultPrevented)
+	assert.equal(preview.hidden, false)
+	b.tap(b.part(chip, "text"))
+	assert.equal(preview.hidden, true)
+	b.tap(chip)
+	assert.equal(b.named("onPlay").length, 2, "a tap elsewhere on it plays")
+	// A mouse resting on it shows nothing: its transcript is its button's.
+	b.editor.dispatch("pointerover", {target: chip, pointerType: "mouse", buttons: 0})
+	await new Promise((done) => setTimeout(done, 350))
+	assert.equal(preview.hidden, true)
+	// Its bars, pressed then dragged: where the pointer is, as a fraction of them.
+	const bars = b.part(chip, "bars")
+	bars.getBoundingClientRect = () => ({left: 100, top: 0, right: 300, bottom: 30, width: 200, height: 30})
+	const down = b.editor.dispatch("pointerdown", {target: bars, pointerType: "mouse", button: 0, pointerId: 3, isPrimary: true, clientX: 150, clientY: 10})
+	assert.ok(down.defaultPrevented, "no caret moved")
+	assert.ok(chip.hasAttribute("data-dragging"))
+	document.dispatch("pointermove", {pointerId: 3, clientX: 350, clientY: 10, preventDefault() {}})
+	document.dispatch("pointermove", {pointerId: 4, clientX: 200, clientY: 10, preventDefault() {}})
+	document.dispatch("pointerup", {pointerId: 3})
+	document.dispatch("pointermove", {pointerId: 3, clientX: 200, clientY: 10, preventDefault() {}})
+	assert.deepEqual(b.named("onSeek").map(([, file, fraction]) => [file.id, fraction]), [[5, 0.25], [5, 1]])
+	assert.ok(!chip.hasAttribute("data-dragging"))
+	b.click(bars)
+	assert.equal(b.named("onPlay").length, 2, "the bars' click plays nothing")
+	// Not uploaded yet: nothing to play, speed up or move in.
+	b.box.updateFile("v5", {id: null, pending: true})
+	b.click(b.part(chip, "play"))
+	b.click(b.part(chip, "speed"))
+	assert.equal(b.named("onPlay").length, 2)
+	assert.equal(b.named("onSpeed").length, 1)
+	b.box.destroy()
+})
+
+await test("a recording shows in the text where the caret was, the box staying to write beside it", () => {
+	const b = mountVoice(linux, "hello world", [])
+	b.place(5)
+	b.box.setRecording({state: "recording", label: "0:00"})
+	const chip = b.editor.querySelector(".pbx-rec-chip")
+	assert.ok(chip, "its chip is in the text")
+	assert.deepEqual(b.parts(chip), ["time", "stop", "discard"])
+	assert.equal(b.host.querySelector(".pbx-rec").hidden, true, "no pill of its own among the buttons")
+	assert.ok(b.host.querySelector(".pbx").hasAttribute("data-ready"), "something to send")
+	// What is written is unchanged; where it records is said.
+	assert.deepEqual(plain(b.box.getContent()), {text: "hello  world", files: [], voiceAt: 6})
+	// Its time runs.
+	b.box.setRecording({state: "recording", label: "0:05"})
+	assert.equal(chip.querySelector(".pbx-rec-time").textContent, "0:05")
+	assert.equal(chip.getAttribute("aria-label"), "Recording 0:05")
+	// No draft ever holds it.
+	for (const [, content] of b.named("onChange")) assert.ok(content.files.every((file) => !file.recording), JSON.stringify(content))
+	// A second start while it records adds no other.
+	b.box.setRecording({state: "recording", label: "0:06"})
+	assert.equal(b.editor.querySelectorAll(".pbx-rec-chip").length, 1)
+	b.box.destroy()
+})
+
+await test("stopped, a recording becomes its voice message in its place; undo never brings the recording back", () => {
+	const b = mountVoice(linux, "hello world", [])
+	b.place(5)
+	b.box.setRecording({state: "recording", label: "0:03"})
+	const chip = b.editor.querySelector(".pbx-rec-chip")
+	b.click(b.part(chip, "stop"))
+	assert.equal(b.named("onRecord").length, 1, "stop ends it, as the record button does")
+	b.box.setRecording({state: "idle", label: ""})
+	assert.ok(chip.hasAttribute("data-finishing"), "it waits for its voice message")
+	b.click(b.part(chip, "stop"))
+	b.click(b.part(chip, "discard"))
+	assert.equal(b.named("onRecord").length, 1, "waiting, it does nothing")
+	assert.equal(b.named("onDiscard").length, 0)
+	// Its voice message comes (uploading), and takes its place.
+	b.box.insertFile({key: "u1", name: "voice.webm", mime: "audio/webm", size: 9, kind: "file", voice_ms: 3000, pending: true})
+	assert.equal(b.editor.querySelector(".pbx-rec-chip"), null)
+	assert.equal(b.editor.querySelectorAll(".pbx-voice").length, 1)
+	assert.equal(b.shown(), "hello @F world")
+	assert.equal(b.box.getContent().files[0].key, "u1")
+	assert.equal(b.box.getContent().voiceAt, undefined)
+	// Uploaded: the same chip, now playable.
+	b.box.updateFile("u1", {id: 12, pending: false})
+	b.click(b.part(b.editor.querySelector(".pbx-voice"), "play"))
+	assert.deepEqual(b.named("onPlay").map(([, file]) => file.id), [12])
+	// Undone and redone: the voice message, never the recording.
+	const undo = () => b.editor.dispatch("keydown", {key: "z", ctrlKey: true, shiftKey: false, metaKey: false, altKey: false, isComposing: false, keyCode: 0})
+	const redo = () => b.editor.dispatch("keydown", {key: "z", ctrlKey: true, shiftKey: true, metaKey: false, altKey: false, isComposing: false, keyCode: 0})
+	undo()
+	assert.equal(b.shown(), "hello world")
+	redo()
+	assert.equal(b.shown(), "hello @F world")
+	assert.equal(b.editor.querySelector(".pbx-rec-chip"), null)
+	assert.equal(b.box.getContent().files[0].id, 12)
+	// Another voice message after it goes where the caret is, as files do.
+	b.box.insertFile(voiceOf(13, 2000))
+	assert.equal(b.editor.querySelectorAll(".pbx-voice").length, 2)
+	b.box.destroy()
+})
+
+await test("a recording thrown away goes with its chip, for good", () => {
+	const b = mountVoice(linux, "hello world", [])
+	b.place(11)
+	b.box.setRecording({state: "recording", label: "0:02"})
+	assert.equal(b.shown(), "hello world ")
+	b.tap(b.part(b.editor.querySelector(".pbx-rec-chip"), "discard"))
+	assert.equal(b.named("onDiscard").length, 1)
+	assert.equal(b.editor.querySelector(".pbx-rec-chip"), null)
+	b.box.setRecording({state: "idle", label: ""})
+	b.editor.dispatch("keydown", {key: "z", ctrlKey: true, shiftKey: false, metaKey: false, altKey: false, isComposing: false, keyCode: 0})
+	assert.equal(b.editor.querySelector(".pbx-rec-chip"), null, "undo brings back no recording")
+	// A voice message coming later (it was not thrown away elsewhere) goes where the caret is.
+	b.box.insertFile(voiceOf(14, 2000))
+	assert.equal(b.editor.querySelectorAll(".pbx-voice").length, 1)
+	b.box.destroy()
+})
+
+await test("sent while it records: the content says where it was, counted in the text sent", async () => {
+	const b = mountVoice(linux, "  hi there", [])
+	b.place(4)
+	b.box.setRecording({state: "recording", label: "0:01"})
+	assert.equal(b.shown(), "  hi  there")
+	b.editor.dispatch("keydown", {key: "Enter", ctrlKey: false, shiftKey: false, metaKey: false, altKey: false, isComposing: false, keyCode: 0})
+	const sent = b.named("onSubmit").map(([, content]) => content)
+	assert.deepEqual(plain(sent), [{text: "hi  there", files: [], voiceAt: 3}])
+	// Sent, the box empties, its recording with it; nothing comes back once it stops.
+	b.box.clear()
+	b.box.setRecording({state: "idle", label: ""})
+	// (Once the text sent has lifted away.)
+	await new Promise((done) => setTimeout(done, 220))
+	assert.equal(b.editor.querySelector(".pbx-rec-chip"), null)
+	assert.equal(b.box.getContent().voiceAt, undefined)
+	// Only a recording in the box: sent alone, at the start.
+	const alone = mountVoice(linux, "", [])
+	alone.box.setRecording({state: "recording", label: "0:01"})
+	alone.editor.dispatch("keydown", {key: "Enter", ctrlKey: false, shiftKey: false, metaKey: false, altKey: false, isComposing: false, keyCode: 0})
+	assert.deepEqual(plain(alone.named("onSubmit").map(([, content]) => content)), [{text: "", files: [], voiceAt: 0}])
+	b.box.destroy()
+	alone.box.destroy()
+})
+
+await test("put back while it records (a draft restored), the recording stays", () => {
+	const b = mountVoice(linux, "", [])
+	b.box.setRecording({state: "recording", label: "0:01"})
+	b.box.setContent({text: "restored", files: []})
+	assert.equal(b.editor.querySelectorAll(".pbx-rec-chip").length, 1)
+	assert.deepEqual(plain(b.box.getContent()), {text: "restored", files: [], voiceAt: 8})
+	b.box.destroy()
+})
+
+await test("a message edited (no tools) never takes a recording", () => {
+	const host = new FakeElement("div")
+	const box = linux.window.polybiusPrompt.mount(host, {tools: false, initial: {text: "x", files: []}})
+	box.setRecording({state: "recording", label: "0:01"})
+	assert.equal(host.querySelector(".pbx-rec-chip"), null)
+	box.destroy()
 })
 
 console.log(`${checks} passed, ${failures} failed`)

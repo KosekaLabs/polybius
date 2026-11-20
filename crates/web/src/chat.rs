@@ -628,7 +628,7 @@ fn message_view(
             release();
         }
     };
-    let attachments = untrack(|| crate::attachments::attachments_view(store, &initial, current, placed));
+    let attachments = untrack(|| crate::attachments::attachments_view(&initial, current, placed));
     let channel_id = initial.channel_id;
     // A comment on a line of a pull request's changes shows the lines it quotes, and leads to them.
     let quote = match &initial.anchor {
