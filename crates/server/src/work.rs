@@ -1164,6 +1164,8 @@ async fn prepare_in(
         reset(state, &copy, &repo, &copy.base).await?;
         lanes::restore(state, &copy).await;
     }
+    // What lanes it begins with, so that those it deletes are kept no more, and those it never had are (see `lanes`).
+    lanes::began(state, &copy).await;
     Ok(Some(copy))
 }
 
@@ -3901,6 +3903,65 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(third.path.join(".git/worktrees")).unwrap();
         lanes::keep(&state, &third).await;
         assert!(!state.layout.agent().join("lanes").join(channel.id.to_string()).exists());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_session_without_lanes_never_drops_those_another_kept() {
+        let (state, data) = landing_workspace("lanes-two").await;
+        let (channel, _, _, _) = channel_with(&state, "lanes-two", &[("a.rs", "fn a() {}\n")]).await;
+        let claude = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
+        let made = async |thread: Id| {
+            prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(thread)))).await.unwrap().unwrap()
+        };
+        let lanes_of = async |copy: &Copy| {
+            let listed = copy_git(&state, &copy.path, None, &["for-each-ref", "--format=%(refname:short)", "refs/heads"], &[])
+                .await
+                .unwrap();
+            listed.lines().map(str::to_owned).collect::<Vec<_>>()
+        };
+        // (Only where the chores' container runs: not inside a container that allows no user namespaces.)
+        if let Err(problem) = prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(5)))).await {
+            assert!(problem.contains("namespace"), "{problem}");
+            eprintln!("Skipped: the chores' container cannot run here ({problem}).");
+            return;
+        }
+        // Its conversation's session and a wake-up's run at once, each in its own copy. The first works on a lane, with a
+        // worktree's records, and closes.
+        let talk = made(7).await;
+        let wake = made(9).await;
+        copy_git(&state, &talk.path, None, &["branch", "ws-kernels"], &[]).await.unwrap();
+        let records = talk.path.join(".git/worktrees/wt-eps");
+        std::fs::create_dir_all(&records).unwrap();
+        std::fs::write(records.join("HEAD"), "ref: refs/heads/ws-kernels\n").unwrap();
+        lanes::keep(&state, &talk).await;
+        std::fs::remove_dir_all(&talk.path).unwrap();
+        // The wake-up's session (which began before, so got nothing back) made a lane of its own, and closes after it:
+        // both lanes are kept, and the worktree's records.
+        copy_git(&state, &wake.path, None, &["branch", "ws-wake"], &[]).await.unwrap();
+        lanes::keep(&state, &wake).await;
+        std::fs::remove_dir_all(&wake.path).unwrap();
+        let quiet = made(11).await;
+        assert_eq!(lanes_of(&quiet).await, ["dev", "ws-kernels", "ws-wake"]);
+        assert!(quiet.path.join(".git/worktrees/wt-eps/HEAD").is_file());
+        assert!(lanes::told(std::slice::from_ref(&quiet)).is_some());
+        copy_git(&state, &quiet.path, None, &["branch", "-D", "ws-kernels", "ws-wake"], &[]).await.unwrap();
+        std::fs::remove_dir_all(quiet.path.join(".git/worktrees")).unwrap();
+        // (That one began with them, came back, and deleted them: they go. Its note says so.)
+        lanes::keep(&state, &quiet).await;
+        std::fs::remove_dir_all(&quiet.path).unwrap();
+        let after = made(13).await;
+        assert_eq!(lanes_of(&after).await, ["dev"], "deleted where they had come back: gone");
+        // Again, the other way: kept lanes, and a session that never had them closes with none.
+        copy_git(&state, &after.path, None, &["branch", "ws-metarl"], &[]).await.unwrap();
+        let blank = made(15).await;
+        lanes::keep(&state, &after).await;
+        std::fs::remove_dir_all(&after.path).unwrap();
+        lanes::keep(&state, &blank).await;
+        std::fs::remove_dir_all(&blank.path).unwrap();
+        let last = made(17).await;
+        assert_eq!(lanes_of(&last).await, ["dev", "ws-metarl"], "a session that never had a lane drops none");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
