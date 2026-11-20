@@ -621,6 +621,13 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
         ),
         crate::context_window::window_menu(store, id),
     );
+    let idle = right(
+        tr("Rollover once idle"),
+        tr(
+            "Past this context, a session whose turn ends with nothing left running rolls over by itself: each turn reads the whole context again, so a smaller one costs less. From 100K to 1M; 250K until set.",
+        ),
+        crate::context_window::idle_stepper(store, id),
+    );
     let gpu = if may_give_server {
         right(
             tr("Graphics cards"),
@@ -742,7 +749,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
             }
             div {
                 span(class="label mb-0") { (tr("Rights")) }
-                ul(class="divide-y divide-border text-sm") { (updates) (monitors) (subagents) (session) (context) (gpu) (reading_rights) }
+                ul(class="divide-y divide-border text-sm") { (updates) (monitors) (subagents) (session) (context) (idle) (gpu) (reading_rights) }
             }
             div {
                 span(class="label") { (tr("Wake-ups")) }

@@ -723,6 +723,19 @@ pub const MIN_CONTEXT_WINDOW: u64 = 100_000;
 pub const MAX_CONTEXT_WINDOW: u64 = 1_000_000;
 pub const CONTEXT_WINDOW_STEP: u64 = 50_000;
 
+/// Where an agent's sessions roll over once idle (`GET` and `PUT /api/agents/{id}/idle-rollover`, the heads only): past
+/// this many tokens of context, a session whose turn ends with nothing left running rolls over by itself (each turn
+/// reads the whole context again, so a smaller one costs less). From `MIN_IDLE_ROLLOVER` to `MAX_IDLE_ROLLOVER`, by
+/// thousands of tokens; `DEFAULT_IDLE_ROLLOVER` until a head sets it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdleRollover {
+    pub tokens: u64,
+}
+
+pub const MIN_IDLE_ROLLOVER: u64 = 100_000;
+pub const MAX_IDLE_ROLLOVER: u64 = 1_000_000;
+pub const DEFAULT_IDLE_ROLLOVER: u64 = 250_000;
+
 /// The speech-to-text model that transcribes voice messages on the server (Whisper, its multilingual sizes), or none.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

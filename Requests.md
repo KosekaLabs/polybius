@@ -11,10 +11,8 @@ Open requests for Polybius, newest batch first. From 2026-11-18 they are **Monda
 7. **Changing the theme on a phone:** the header's blur vanishes for a second and the screen freezes meanwhile (maybe on a computer too).
 8. **The terminal's plus button** (his IMG_2702): like the code blocks' Copy and Run buttons; as far from the right edge as from the top.
 9. **An attachment's preview** on a phone does not always open next to it.
-10. **Agents see people's devices** through their tools.
 11. **Everything put into an agent's context is timestamped**, in the server's local time: every notice, every tool result.
 12. **A message read by an agent** carries its content, its time (when sent) and the device it was sent from; a message's notice too.
-13. **The idle rollover, a setting per agent** (1K steps, 100K–1000K, 250K by default), as the context window.
 14. **Tables on a phone** (his IMG_2706): made for swiping sideways.
 15. **Scrolling stays in its element:** at its edge it never carries on into the parent or a neighbour.
 16. **Controls never resize as their value changes** (the settings' choice buttons): a size fitting every value, or another clean design.

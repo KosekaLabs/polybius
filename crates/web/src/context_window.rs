@@ -2,8 +2,14 @@
 //! says for its model, else what the model's name says), or chosen: any number of thousands of tokens from 100K to 1M,
 //! typed, or 50K less or more a press away (said shortly, `i18n::compact`). Saved at once. The server rolls the
 //! agent's sessions over before the window is full, and applies a change at once.
+//!
+//! Beside it, where its sessions roll over once idle (`idle_stepper`): any number of thousands of tokens from 100K to
+//! 1M (250K until a head sets it), typed, or 50K less or more a press away.
 
-use polybius_protocol::{CONTEXT_WINDOW_STEP, ContextWindow, Id, MAX_CONTEXT_WINDOW, MIN_CONTEXT_WINDOW};
+use polybius_protocol::{
+    CONTEXT_WINDOW_STEP, ContextWindow, Id, IdleRollover, MAX_CONTEXT_WINDOW, MAX_IDLE_ROLLOVER, MIN_CONTEXT_WINDOW,
+    MIN_IDLE_ROLLOVER,
+};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -146,6 +152,73 @@ pub fn window_menu(store: Store, agent: Id) -> View {
             } else {
                 view! {}
             })
+        }
+    }
+}
+
+/// Where the agent `agent`'s sessions roll over once idle, in thousands of tokens: a field between 50K less and more.
+pub fn idle_stepper(store: Store, agent: Id) -> View {
+    let mark = create_signal(None::<u64>);
+    // What the field shows: the mark, or what is being typed until it is saved.
+    let typed = create_signal(String::new());
+    let path = move || format!("/api/agents/{agent}/idle-rollover");
+    let within = |tokens: u64| tokens.clamp(MIN_IDLE_ROLLOVER, MAX_IDLE_ROLLOVER);
+    spawn_local(async move {
+        match api::get::<IdleRollover>(&path()).await {
+            Ok(got) if mark.is_alive() => {
+                mark.set(Some(got.tokens));
+                typed.set(in_thousands(got.tokens));
+            }
+            Ok(_) => {}
+            Err(e) => store.fail(e),
+        }
+    });
+    // Shown at once, saved; the server's answer (or, if it refuses, what it keeps) follows.
+    let set = move |tokens: u64| {
+        let before = mark.get_untracked();
+        typed.set(in_thousands(tokens));
+        if before == Some(tokens) {
+            return;
+        }
+        mark.set(Some(tokens));
+        spawn_local(async move {
+            match api::put::<IdleRollover>(&path(), &IdleRollover { tokens }).await {
+                Ok(saved) if mark.is_alive() => {
+                    mark.set(Some(saved.tokens));
+                    typed.set(in_thousands(saved.tokens));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    store.fail(e);
+                    if mark.is_alive() {
+                        mark.set(before);
+                        typed.set(before.map(in_thousands).unwrap_or_default());
+                    }
+                }
+            }
+        });
+    };
+    let step = move |up: bool| {
+        if let Some(tokens) = mark.get_untracked() {
+            set(within(stepped(tokens, up)));
+        }
+    };
+    // A mark typed is saved when the field is left or Enter is pressed; anything else puts the mark back.
+    let typed_in = move |_| match typed_window(&typed.get_clone_untracked()) {
+        Some(tokens) => set(within(tokens)),
+        None => typed.set(mark.get_untracked().map(in_thousands).unwrap_or_default()),
+    };
+    let label = tr("Rolls over once idle, in thousands of tokens");
+    view! {
+        div(class="flex shrink-0 items-center gap-1/2", role="group", aria-label=label) {
+            button(r#type="button", class="btn btn-small btn-icon btn-glass", aria-label=tr("50K less"), title=tr("50K less"), disabled=move || mark.get().is_none_or(|t| t <= MIN_IDLE_ROLLOVER), on:click=move |_| step(false)) {
+                (icon("minus-circle", "h-4 w-4"))
+            }
+            input(class="field w-16 px-1 text-center tabular-nums", r#type="text", inputmode="numeric", aria-label=label, title=trf("From {min} to {max}", &[("min", &compact(MIN_IDLE_ROLLOVER)), ("max", &compact(MAX_IDLE_ROLLOVER))]), disabled=move || mark.get().is_none(), bind:value=typed, on:change=typed_in)
+            span(class="text-sm text-muted") { (tr("K")) }
+            button(r#type="button", class="btn btn-small btn-icon btn-glass", aria-label=tr("50K more"), title=tr("50K more"), disabled=move || mark.get().is_none_or(|t| t >= MAX_IDLE_ROLLOVER), on:click=move |_| step(true)) {
+                (icon("add-circle", "h-4 w-4"))
+            }
         }
     }
 }

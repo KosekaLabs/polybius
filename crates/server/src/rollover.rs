@@ -17,8 +17,9 @@
 //!   with it), and the place's kept session is forgotten. The next input there starts a fresh session, seeded with the
 //!   memory's core (written for every session) and the handoff (`seed`); or at once, when the agent said work is in
 //!   progress (`go_on`), as a piece of work of its own that carries it on.
-//! - **Idle, past `IDLE_AT`** (each turn reads the whole context again,
-//!   so a long one costs on every message): once the context passes 250,000 tokens (or the notice, if that comes first),
+//! - **Idle, past its agent's mark** (each turn reads the whole context again, so a long one costs on every message):
+//!   once the context passes the mark a head set for the agent (`idle_setting`, 100,000 to 1,000,000 tokens by
+//!   thousands, 250,000 until set; or the notice, if that comes first),
 //!   the session is told once to keep its handoff current, and the first turn that then ends with nothing left running
 //!   (no message waiting, no background task, no subagent) rolls it over by itself (`Rolling::Idle`): the next message
 //!   there starts a fresh session from the memory's core and the handoff. A session at work keeps its whole window.
@@ -43,7 +44,8 @@ use axum::{
     extract::{Path, State},
 };
 use polybius_protocol::{
-    Channel, ContextWindow, Id, MAX_CONTEXT_WINDOW, MIN_CONTEXT_WINDOW, User,
+    Channel, ContextWindow, DEFAULT_IDLE_ROLLOVER, Id, IdleRollover, MAX_CONTEXT_WINDOW, MAX_IDLE_ROLLOVER, MIN_CONTEXT_WINDOW,
+    MIN_IDLE_ROLLOVER, User,
     memory::{Memory, MemoryKind, MemoryStatus},
 };
 use serde_json::{Value, json};
@@ -66,12 +68,14 @@ const LARGE_WINDOW: u64 = 400_000;
 pub const NOTICE_MARGIN: u64 = 128_000;
 /// How long before the window is full Polybius rolls over by itself, in tokens.
 pub const SAFETY_MARGIN: u64 = 16_000;
-/// Past this context, a session rolls over by itself once a turn ends with nothing left running (`Rolling::Idle`).
-pub const IDLE_AT: u64 = 250_000;
+/// Past this context, a session rolls over by itself once a turn ends with nothing left running (`Rolling::Idle`),
+/// unless a head set another for its agent (`idle_setting`).
+#[cfg(test)]
+const IDLE_AT: u64 = DEFAULT_IDLE_ROLLOVER;
 
-/// Where a session idle at a turn's end rolls over: `IDLE_AT`, or the notice if it comes first (a small window).
-pub fn idle_at(window: u64) -> u64 {
-    IDLE_AT.min(notice_at(window))
+/// Where a session idle at a turn's end rolls over: its agent's mark (`idle`), or the notice if it comes first.
+pub fn idle_at(window: u64, idle: u64) -> u64 {
+    idle.min(notice_at(window))
 }
 
 /// Where the context is noticed: the window less `NOTICE_MARGIN` for large windows, less a fifth for the others.
@@ -183,6 +187,55 @@ pub async fn setting(state: &AppState, agent: Id) -> Option<u64> {
     kept.and_then(|k| k.trim().parse::<u64>().ok()).filter(|t| (MIN_CONTEXT_WINDOW..=MAX_CONTEXT_WINDOW).contains(t))
 }
 
+fn idle_key(agent: Id) -> String {
+    format!("agent_idle_rollover_{agent}")
+}
+
+/// Where the agent `agent`'s sessions roll over once idle: the heads' setting, else `DEFAULT_IDLE_ROLLOVER`.
+pub async fn idle_setting(state: &AppState, agent: Id) -> u64 {
+    let kept = crate::db::setting(&state.db, &idle_key(agent)).await.ok().flatten();
+    kept.and_then(|k| k.trim().parse::<u64>().ok())
+        .filter(|t| (MIN_IDLE_ROLLOVER..=MAX_IDLE_ROLLOVER).contains(t))
+        .unwrap_or(DEFAULT_IDLE_ROLLOVER)
+}
+
+/// `GET /api/agents/{id}/idle-rollover`: where an agent's sessions roll over once idle (a head only).
+pub async fn view_idle(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+) -> ApiResult<Json<IdleRollover>> {
+    let agent = agent_for(&state, &me, id).await?;
+    Ok(Json(IdleRollover { tokens: idle_setting(&state, agent.id).await }))
+}
+
+/// `PUT /api/agents/{id}/idle-rollover`: a head sets where an agent's sessions roll over once idle, in thousands of
+/// tokens. It applies at once, to the sessions running too.
+pub async fn edit_idle(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+    Json(form): Json<IdleRollover>,
+) -> ApiResult<Json<IdleRollover>> {
+    let agent = agent_for(&state, &me, id).await?;
+    if !(MIN_IDLE_ROLLOVER..=MAX_IDLE_ROLLOVER).contains(&form.tokens) || form.tokens % 1_000 != 0 {
+        return Err(ApiError::BadRequest(
+            format!(
+                "Sessions roll over once idle from {} to {} tokens, by thousands.",
+                tokens_in_words(MIN_IDLE_ROLLOVER),
+                tokens_in_words(MAX_IDLE_ROLLOVER)
+            )
+            .into(),
+        ));
+    }
+    crate::db::set_setting(&state.db, &idle_key(agent.id), Some(&form.tokens.to_string())).await?;
+    for tracker in trackers().values_mut().filter(|t| t.agent == agent.id) {
+        tracker.idle = form.tokens;
+    }
+    tracing::info!("{} set where {}'s sessions roll over once idle to {} tokens", me.username, agent.username, form.tokens);
+    Ok(Json(IdleRollover { tokens: form.tokens }))
+}
+
 /// What automatic means for the agent `agent` now: what its harness said last for a session of its, else what the
 /// model it is configured with says.
 async fn automatic(state: &AppState, agent: &User) -> u64 {
@@ -288,6 +341,8 @@ struct Tracker {
     session: String,
     agent: Id,
     setting: Option<u64>,
+    /// Where it rolls over once idle (its agent's, see `idle_setting`).
+    idle: u64,
     model: Option<String>,
     /// The window the harness said.
     reported: Option<u64>,
@@ -341,12 +396,14 @@ fn notes() -> MutexGuard<'static, HashMap<Seat, String>> {
 pub async fn begin(state: &AppState, seat: Seat, session: &str, model: Option<&str>) {
     let agent = seat.agent;
     let setting = setting(state, agent).await;
+    let idle = idle_setting(state, agent).await;
     let polybius_memory = crate::memory::session::polybius(state, agent).await;
     let mut all = trackers();
     match all.get_mut(&seat) {
         Some(kept) if kept.session == session => {
             kept.agent = agent;
             kept.setting = setting;
+            kept.idle = idle;
             kept.model = model.map(str::to_owned);
             kept.polybius_memory = polybius_memory;
         }
@@ -357,6 +414,7 @@ pub async fn begin(state: &AppState, seat: Seat, session: &str, model: Option<&s
                     session: session.to_owned(),
                     agent,
                     setting,
+                    idle,
                     model: model.map(str::to_owned),
                     reported: None,
                     polybius_memory,
@@ -402,7 +460,7 @@ pub fn measured(seat: Seat, tokens: u64) -> Due {
         tracker.idle_noticed = true;
         return Due::Notice(notice_words(tokens, window, tracker.polybius_memory));
     }
-    if tokens >= idle_at(window) && !tracker.idle_noticed {
+    if tokens >= idle_at(window, tracker.idle) && !tracker.idle_noticed {
         tracker.idle_noticed = true;
         return Due::Notice(idle_words(tokens, tracker.polybius_memory));
     }
@@ -414,7 +472,7 @@ pub fn measured(seat: Seat, tokens: u64) -> Due {
 pub fn idle(seat: Seat) -> bool {
     let mut all = trackers();
     let Some(tracker) = all.get_mut(&seat) else { return false };
-    let past = tracker.idle_noticed && tracker.tokens.is_some_and(|tokens| tokens >= idle_at(tracker.window().0));
+    let past = tracker.idle_noticed && tracker.tokens.is_some_and(|tokens| tokens >= idle_at(tracker.window().0, tracker.idle));
     if !past {
         return false;
     }
@@ -556,7 +614,7 @@ pub fn status(seat: Seat) -> Option<Value> {
         "window": window,
         "window_from": source.id(),
         "notice_at": notice_at(window),
-        "rolls_over_when_idle_at": idle_at(window),
+        "rolls_over_when_idle_at": idle_at(window, tracker.idle),
         "rolls_over_at": safety_at(window),
         "notice": if tracker.noticed { "given" } else { "not yet" },
         "compaction": "Claude Code's own compaction is off: Polybius rolls your session over instead.",
@@ -787,7 +845,7 @@ mod tests {
         let agent = 77_014;
         let place = Seat::new((77_011, None), agent);
         begin(&state, place, "s1", Some("claude-opus-5-5")).await;
-        assert_eq!(idle_at(1_000_000), IDLE_AT);
+        assert_eq!(idle_at(1_000_000, IDLE_AT), IDLE_AT);
         // Below its mark: nothing said, and idle it goes on.
         assert_eq!(measured(place, 150_000), Due::Nothing);
         assert!(!idle(place) && rolling(place).is_none());
@@ -803,7 +861,7 @@ mod tests {
         // A small window: its mark is its notice, said once as the notice.
         let small = Seat::new((77_012, None), agent);
         begin(&state, small, "h1", Some("claude-haiku-4-5")).await;
-        assert_eq!(idle_at(200_000), 160_000);
+        assert_eq!(idle_at(200_000, IDLE_AT), 160_000);
         assert!(matches!(measured(small, 170_000), Due::Notice(words) if words.contains("of 200,000 tokens")));
         assert_eq!(measured(small, 175_000), Due::Nothing);
         assert!(idle(small));
@@ -889,6 +947,31 @@ mod tests {
         assert_eq!(setting(&state, agent.id).await, Some(500_000));
         assert_eq!(set(head, None).await.unwrap().0.tokens, None);
         assert_eq!(setting(&state, agent.id).await, None);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_head_sets_where_an_agent_rolls_over_once_idle() {
+        let (state, data, users) = crate::agent_tools::tests::workspace("rollover-idle-setting").await;
+        let (head, member, agent) = (&users[0], &users[1], &users[3]);
+        let get = |who: &User| view_idle(State(state.clone()), CurrentUser(who.clone()), Path(agent.id));
+        assert_eq!(get(head).await.unwrap().0.tokens, DEFAULT_IDLE_ROLLOVER);
+        assert!(matches!(get(member).await, Err(ApiError::Forbidden(_))));
+        let set = |who: &User, tokens: u64| {
+            edit_idle(State(state.clone()), CurrentUser(who.clone()), Path(agent.id), Json(IdleRollover { tokens }))
+        };
+        assert!(matches!(set(member, 300_000).await, Err(ApiError::Forbidden(_))));
+        for wrong in [99_000, 1_001_000, 300_500] {
+            assert!(matches!(set(head, wrong).await, Err(ApiError::BadRequest(_))), "{wrong}");
+        }
+        // A session running takes it at once.
+        let place = Seat::new((77_031, None), agent.id);
+        begin(&state, place, "s1", Some("claude-opus-5-5")).await;
+        assert_eq!(set(head, 123_000).await.unwrap().0.tokens, 123_000);
+        assert_eq!(idle_setting(&state, agent.id).await, 123_000);
+        assert!(matches!(measured(place, 124_000), Due::Notice(_)));
+        assert!(idle(place));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
