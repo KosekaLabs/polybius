@@ -4,7 +4,7 @@
 		<meta charset="utf-8" />
 		<meta
 			name="viewport"
-			content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content"
+			content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content"
 		/>
 		<meta
 			name="description"
@@ -67,6 +67,20 @@
 				const width = Number.parseFloat(sidebar)
 				if (Number.isFinite(width) && width > 0)
 					document.documentElement.style.setProperty("--sidebar-chosen", `${Math.round(width)}px`)
+			})()
+			// The page never zooms, on a phone or a computer (Amon, 2026-11-20): no double tap (styles.css, `touch-action`
+			// on the root, which also holds a pinch where the browser honours it), no pinch on an iPhone (its gestures,
+			// which ignore the viewport's `user-scalable`), and no Ctrl (or ⌘) with the wheel, a trackpad's pinch or
+			// + - 0. What draws its own zoom (a whiteboard) still gets those events, and zooms itself.
+			;(() => {
+				const hold = (event) => event.preventDefault()
+				for (const gesture of ["gesturestart", "gesturechange", "gestureend"])
+					document.addEventListener(gesture, hold, {passive: false})
+				window.addEventListener("wheel", (event) => event.ctrlKey && event.preventDefault(), {passive: false})
+				window.addEventListener("keydown", (event) => {
+					if ((event.ctrlKey || event.metaKey) && !event.altKey && ["+", "=", "-", "_", "0"].includes(event.key))
+						event.preventDefault()
+				})
 			})()
 			// The app fills the part of the screen that can be seen, above a phone's keyboard (styles.css, .app-root; the
 			// dialogs' frame and the notices follow it).

@@ -237,7 +237,10 @@ const SLIDE_START = 12
 const SLIDE_STEP = 9
 // A finger going down the keyboard (more down than sideways, past this many pixels) takes it with it instead of typing;
 // let go past this far (or past a quarter of its height), or flicked down this fast (pixels a millisecond), it goes.
-const SWIPE_START = 14
+const SWIPE_START = 18
+// (A flick takes it away only past this much: a quick tap that rolls down a little, as a finger on an end key does, is
+// no flick.)
+const SWIPE_FLICK_MIN = 32
 const SWIPE_AWAY = 64
 const SWIPE_FLICK = 0.45
 // How long the keyboard takes to come and go, unless the page says (`--keyboard-slide`, themes.css).
@@ -921,7 +924,7 @@ function endDrag(event) {
 	const first = trail[0]
 	const last = trail[trail.length - 1]
 	const speed = last.time > first.time ? (last.y - first.y) / (last.time - first.time) : 0
-	const away = offset >= Math.max(SWIPE_AWAY, panel.offsetHeight / 4) || (offset > 0 && speed >= SWIPE_FLICK)
+	const away = offset >= Math.max(SWIPE_AWAY, panel.offsetHeight / 4) || (offset >= SWIPE_FLICK_MIN && speed >= SWIPE_FLICK)
 	const hooks = shown
 	if (!away || !hooks) {
 		settleBack()
@@ -1159,11 +1162,33 @@ function hide(hooks, now = false) {
 	else requestAnimationFrame(go)
 }
 
+// Whether a point is in the keyboard's band: from its top to the screen's bottom, edge to edge, its margins beside and
+// under it included (a finger that misses a key by a little lands there).
+function inBand(x, y) {
+	if (!shown || !panel || panel.hidden) return false
+	return y >= panel.getBoundingClientRect().top
+}
+
+// A finger down in the keyboard's band, outside it: it takes no focus from the box (the keyboard stays), and does
+// nothing else.
+function onBandDown(event) {
+	if (!event.cancelable || panel?.contains(event.target)) return
+	const point = event.touches?.[0] ?? event
+	if (inBand(point.clientX, point.clientY)) event.preventDefault()
+}
+
 // A tap outside the keyboard and the box, on what takes no focus of its own (a message's text, the background), puts
-// the keyboard away, as the system's goes; a finger that scrolls, or holds, leaves it.
+// the keyboard away, as the system's goes; a finger that scrolls, or holds, leaves it. Never in the keyboard's band
+// (`inBand`): a finger beside or under the keyboard missed a key.
 function onOutsideDown(event) {
 	// (The sidebar's veil only closes the sidebar: the keyboard stays.)
-	if (!shown || panel.contains(event.target) || shown.root.contains(event.target) || event.target.closest?.(".sidebar-veil")) {
+	if (
+		!shown ||
+		panel.contains(event.target) ||
+		shown.root.contains(event.target) ||
+		event.target.closest?.(".sidebar-veil") ||
+		inBand(event.clientX, event.clientY)
+	) {
 		tap = null
 		return
 	}
@@ -1186,6 +1211,7 @@ function watchOutside(on) {
 	const method = on ? "addEventListener" : "removeEventListener"
 	document[method]("pointerdown", onOutsideDown, true)
 	document[method]("pointerup", onOutsideUp, true)
+	for (const type of ["pointerdown", "mousedown", "touchstart"]) document[method](type, onBandDown, {capture: true, passive: false})
 	document[method]("selectionchange", afterEdit)
 	window[method]("resize", onResize)
 }
