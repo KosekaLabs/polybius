@@ -277,6 +277,12 @@ pub fn MakePasskey() -> View {
                                 button(r#type="button", class="btn btn-primary h-11 w-full", disabled=move || busy.get(), on:click=make_one) {
                                     (crate::ui::icon("key", "h-[18px] w-[18px]")) (if busy.get() { tr("One moment…") } else { tr("Make my passkey") })
                                 }
+                                // (Should it fail here, the person is not locked out of their workspace meanwhile.)
+                                (if problem.with(Option::is_some) {
+                                    view! { button(r#type="button", class="btn w-full", on:click=move |_| needed.set(false)) { (tr("Not now")) } }
+                                } else {
+                                    view! {}
+                                })
                             }
                         } else {
                             view! {
