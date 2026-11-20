@@ -461,6 +461,40 @@ test("the bar above the keys: swiped up far enough it sends, not far enough or w
 	assert.equal(state.text, "")
 })
 
+test("a gesture whose lift never came never leaves the keyboard stuck", () => {
+	const bar = panel.childNodes.find((node) => node.className === "pkb-grip")
+	const typed = () => state.text
+	// The bar held, its lift lost: the next first finger on a key types all the same.
+	panel.dispatch("pointerdown", {target: bar, pointerId: 200, isPrimary: true, clientX: 100, clientY: 500})
+	assert.ok(bar.hasAttribute("data-active"))
+	const before = typed()
+	const key = keyOf("q")
+	panel.dispatch("pointerdown", {target: key, pointerId: 201, isPrimary: true, clientX: 0, clientY: 0})
+	panel.dispatch("pointerup", {target: panel, pointerId: 201, clientX: 0, clientY: 0})
+	flush()
+	assert.ok(!bar.hasAttribute("data-active"), "the bar let go of")
+	assert.equal(typed().length, before.length + 1, "the key typed")
+	// The keyboard dragged down, its lift lost: the same, and it settles back.
+	panel.dispatch("pointerdown", {target: key, pointerId: 202, isPrimary: true, clientX: 100, clientY: 500})
+	panel.dispatch("pointermove", {target: panel, pointerId: 202, clientX: 100, clientY: 560})
+	assert.ok(panel.hasAttribute("data-dragging"))
+	panel.dispatch("pointerdown", {target: key, pointerId: 203, isPrimary: true, clientX: 0, clientY: 0})
+	panel.dispatch("pointerup", {target: panel, pointerId: 203, clientX: 0, clientY: 0})
+	flush()
+	assert.ok(!panel.hasAttribute("data-dragging"), "settled back")
+	assert.equal(typed().length, before.length + 2)
+	// A lift that went to another element ends the gesture as the keyboard's own would.
+	panel.dispatch("pointerdown", {target: bar, pointerId: 204, isPrimary: true, clientX: 100, clientY: 500})
+	fakeDocument.dispatch("pointerup", {target: new FakeElement("div"), pointerId: 204, clientX: 100, clientY: 500})
+	assert.ok(!bar.hasAttribute("data-active"), "ended by the page's lift")
+	// The last finger off the screen: nothing held any more.
+	panel.dispatch("pointerdown", {target: bar, pointerId: 205, isPrimary: true, clientX: 100, clientY: 500})
+	fakeDocument.dispatch("touchend", {target: new FakeElement("div"), touches: [], changedTouches: [{clientX: 100, clientY: 500}]})
+	assert.ok(!bar.hasAttribute("data-active"), "ended when no finger is left")
+	for (const timer of timers.splice(0)) timer()
+	for (const timer of timers.splice(0)) timer()
+})
+
 // A finger down on the page, as the browser sends it: pointer, mouse and touch, each asking whether it was refused.
 function fingerDown(target, x, y) {
 	return ["pointerdown", "mousedown", "touchstart"].map((type) => {

@@ -527,7 +527,11 @@ function keyFor(event) {
 }
 
 function onKeyDown(event) {
-	if (!shown || drag || grip) return
+	if (!shown) return
+	// A first finger down (none other on the screen) while a gesture is still held: that gesture's lift never came (it
+	// went elsewhere, or the browser dropped it). It is let go of, so the keyboard never stays stuck on it.
+	if (event.isPrimary && (drag || grip || presses.size)) unstick(event.pointerId)
+	if (drag || grip) return
 	if (event.target?.closest?.(".pkb-grip")) {
 		startGrip(event)
 		return
@@ -665,6 +669,43 @@ function onKeyUp(event) {
 		case "layer":
 			pressLayer(press.key.to)
 			break
+	}
+}
+
+// Lets go of every gesture held but the finger `except`'s: a bar pulled (its tint fades), a keyboard dragged (it
+// settles back), keys pressed (they type nothing more).
+function unstick(except) {
+	if (grip && grip.id !== except) endGrip(false)
+	if (drag && drag.id !== except) {
+		drag = null
+		settleBack()
+	}
+	for (const [id, press] of presses) {
+		if (id === except) continue
+		presses.delete(id)
+		release(press)
+	}
+}
+
+// A finger lifted or taken anywhere on the page: if it held a gesture of the keyboard's whose lift the keyboard did not
+// get (it went to another element), the gesture ends as if the keyboard had.
+function onPageUp(event) {
+	if (!panel || panel.contains(event.target)) return
+	const id = event.pointerId
+	if (!(grip?.id === id || drag?.id === id || presses.has(id))) return
+	if (event.type === "pointerup") onKeyUp(event)
+	else onKeyCancel(event)
+}
+
+// The last finger left the screen: nothing of the keyboard's is held any more.
+function onTouchEnd(event) {
+	if (event.touches && event.touches.length === 0 && (drag || grip || presses.size)) {
+		const lifted = event.changedTouches?.[0]
+		if (grip && lifted) {
+			// (The bar's own lift, should its pointer's have been lost: it ends as a lift, so a pull far enough sends.)
+			endGrip(true)
+		}
+		unstick(null)
 	}
 }
 
@@ -1226,6 +1267,10 @@ function watchOutside(on) {
 	document[method]("pointerdown", onOutsideDown, true)
 	document[method]("pointerup", onOutsideUp, true)
 	for (const type of ["pointerdown", "mousedown", "touchstart"]) document[method](type, onBandDown, {capture: true, passive: false})
+	document[method]("pointerup", onPageUp, true)
+	document[method]("pointercancel", onPageUp, true)
+	document[method]("touchend", onTouchEnd, true)
+	document[method]("touchcancel", onTouchEnd, true)
 	document[method]("selectionchange", afterEdit)
 	window[method]("resize", onResize)
 }
