@@ -145,7 +145,7 @@
 
 /* Its text fades at its top and bottom edges only while it scrolls (`data-overflows`, prompt.js): WebKit leaves parts
    of a masked text it is editing unpainted (words gone, a sentence cut, until the next keystroke paints them), so a
-   text that fits takes no mask at all (Amon, 2026-11-20). */
+   text that fits takes no mask at all. */
 .pbx[data-overflows] .pbx-editor {
 	-webkit-mask-image: linear-gradient(
 		to bottom,
@@ -967,7 +967,7 @@
 /* Polybius's own keyboard types here (keyboard.js): while it is up (the box has the focus), a box with its tools has
    no send button at its end, only its + at the start and its record button at the end, and the bar above the
    keyboard sends, swiped up (keyboard.js, keyboard.css). Once the keyboard is down, the box sends as ever, with its
-   own button (Amon, 2026-11-20: the bar alone left no way to send then). A message edited, without tools, keeps its
+   own button (the bar alone left no way to send then). A message edited, without tools, keeps its
    own button, which saves. */
 .pbx[data-own-keyboard][data-focus]:not([data-tools="none"]) .pbx-send {
 	display: none;

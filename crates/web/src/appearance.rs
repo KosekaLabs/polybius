@@ -65,7 +65,7 @@ pub fn set_screen_top(top: ScreenTop) {
 /// Runs `change` as a view transition where the browser has them (the page cross-fades into the new theme), else at
 /// once (`transition.rs`). Never in WebKit (Safari, and every browser on an iPhone): its transition pictures the page
 /// without the blurs behind the glass (the headers' went for the whole fade) and shows that still picture
-/// meanwhile, so the page froze for the fade's length (Amon, 2026-11-20). There, the new theme comes at once.
+/// meanwhile, so the page froze for the fade's length. There, the new theme comes at once.
 fn with_transition(change: impl FnOnce() + 'static) {
     if is_webkit() {
         change();

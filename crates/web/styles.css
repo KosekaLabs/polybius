@@ -36,7 +36,7 @@
 		overscroll-behavior: none;
 	}
 
-	/* Scrolling stays in its element (Amon, 2026-11-20): at the edge of anything that scrolls (a list, a pane, a menu,
+	/* Scrolling stays in its element: at the edge of anything that scrolls (a list, a pane, a menu,
 	   a code block, a table), the gesture stops there and never carries on into what is around it or beside it. It
 	   takes only where an element scrolls, on the axis it scrolls along: anything else lets the gesture pass. */
 	body * {
