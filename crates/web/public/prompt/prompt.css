@@ -401,10 +401,11 @@
 }
 
 /* A voice message, as its message shows it (`attachments::voice_chip_html` and its styles in Polybius): a pill with
- * play (pause while it plays, `data-playing`), its bars (filling as it plays, `--played`, 0 to 1; pressed and dragged,
- * they go to that point), what is left to hear (its length before it plays), its speed and its transcript's button,
- * the same distance apart as seen (`--voice-gap`). It stands in the line like a picture in a document, the line as
- * tall as it. */
+ * play (pause while it plays, `data-playing`) holding what is left to hear (its length before it plays), its bars
+ * (filling as it plays, `--played`, 0 to 1; pressed and dragged, they go to that point), its speed and its
+ * transcript's button, the same distance apart as seen (`--voice-gap`). No part changes size with what it shows: play
+ * is as wide as its length needs (`--length-chars`), the speed as wide for every speed. It stands in the line like a
+ * picture in a document, the line as tall as it. */
 .pbx-chip.pbx-voice,
 .pbx-chip.pbx-rec-chip {
 	display: inline-flex;
@@ -480,17 +481,21 @@
 }
 
 .pbx-voice-bars {
-	margin-right: var(--voice-gap);
+	margin-right: calc(var(--voice-gap) - 0.35em);
 }
 
-.pbx-voice-time {
-	margin-right: calc(var(--voice-gap) - 0.35em);
+/* What is left to hear, in play, after its glyph: an indicator, never pressed itself (a press is play's). */
+.pbx-voice-play .pbx-voice-time {
+	min-width: calc(var(--length-chars, 4) * 1ch);
+	color: var(--pbx-bg);
+	font-weight: 500;
+	text-align: left;
+	pointer-events: none;
 }
 
 .pbx-voice-play,
 .pbx-voice-speed,
 .pbx-voice-text,
-.pbx-rec-stop,
 .pbx-rec-discard {
 	display: grid;
 	flex: none;
@@ -505,13 +510,17 @@
 }
 
 .pbx-voice-play {
-	width: 2.15em;
+	display: inline-flex;
+	align-items: center;
+	gap: 0.4em;
+	width: calc(2.65em + var(--length-chars, 4) * 1ch);
+	padding: 0 0.7em 0 0.6em;
 	background-color: var(--pbx-text);
 }
 
-.pbx-voice-play::before,
-.pbx-rec-stop::before {
+.pbx-voice-play::before {
 	content: "";
+	flex: none;
 	width: 0.95em;
 	height: 0.95em;
 	background-color: var(--pbx-bg);
@@ -525,15 +534,16 @@
 }
 
 .pbx-voice-play:active,
-.pbx-rec-stop:active,
 .pbx-rec-discard:active {
 	transform: scale(0.92);
 }
 
+/* As wide for every speed (1× to 2.5×): it never moves what is around it. */
 .pbx-voice-speed {
-	padding: 0 0.35em;
+	width: 2.9em;
 	color: var(--pbx-muted);
 	font-variant-numeric: tabular-nums;
+	text-align: center;
 }
 
 .pbx-voice-text,
@@ -672,26 +682,12 @@
 	color: var(--pbx-text);
 }
 
-.pbx-rec-stop {
-	width: 2.15em;
-	background-color: rgb(var(--pbx-record-rgb));
-}
-
-.pbx-rec-stop::before {
-	width: 0.8em;
-	height: 0.8em;
-	background-color: #fff;
-	-webkit-mask-image: url("../icons/solar/bold/stop.svg");
-	mask-image: url("../icons/solar/bold/stop.svg");
-}
-
 .pbx-rec-chip[data-finishing] .pbx-rec-dot,
 .pbx-rec-chip[data-finishing] .pbx-rec-bars > span {
 	animation: none;
 	opacity: 0.45;
 }
 
-.pbx-rec-chip[data-finishing] .pbx-rec-stop,
 .pbx-rec-chip[data-finishing] .pbx-rec-discard {
 	opacity: 0.4;
 	pointer-events: none;
@@ -703,20 +699,10 @@
 	}
 }
 
-/* A voice message's transcript, in its preview. */
-.pbx-preview-transcript {
-	max-width: 22rem;
-	max-height: 12rem;
-	margin: 0.35em 0 0;
-	overflow-y: auto;
-	color: var(--pbx-text);
-	font-size: 0.8125rem;
-	line-height: 1.45;
-	white-space: pre-wrap;
-}
-
-.pbx-preview-transcript[data-none] {
-	color: var(--pbx-faint);
+/* A voice message's transcript, in its preview: `.voice-said` (Polybius's styles.css), reaching over the preview's
+ * padding. */
+.pbx-preview {
+	--said-inset: calc(var(--pbx-s) / 2);
 }
 
 /* Uploading: the face dims and a band of light sweeps across. */
