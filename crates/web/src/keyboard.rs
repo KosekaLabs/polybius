@@ -158,11 +158,7 @@ mod tests {
         let layouts = Layout::ALL.map(|l| format!("\"{}\"", l.id())).join(", ");
         assert!(ISLAND.contains(&format!("const LAYOUT_CHOICES = [{layouts}]")), "{layouts}");
         let d = Prefs::default();
-        assert!(ISLAND.contains(&format!(
-            "const DEFAULTS = {{layout: \"{}\", haptics: {}}}",
-            d.layout.id(),
-            d.haptics
-        )));
+        assert!(ISLAND.contains(&format!("const DEFAULTS = {{layout: \"{}\", haptics: {}}}", d.layout.id(), d.haptics)));
         // The only keyboard in the message box, on a phone.
         assert!(ISLAND.contains("const wanted = () => onPhone()\n"));
         // Nothing suggested: no words asked of the conversation or of the server.
