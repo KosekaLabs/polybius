@@ -255,6 +255,7 @@ where
         permission: None,
         by_polybius: false,
         notice: None,
+        sent_from: None,
     };
     let place = (channel.id, thread_root);
     let job = Job::unseen(state, place, agent.id, person.id);

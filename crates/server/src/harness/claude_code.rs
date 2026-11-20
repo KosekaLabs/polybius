@@ -14,7 +14,7 @@
 //!   (`background_tasks_changed`, `task_started`, `task_notification`, `task_updated`); the context of each request in
 //!   its `usage`, and its model's window in the `result`'s `modelUsage`.
 //! - **Its settings**, the server's, read only in the container, hold only the hook that asks Polybius before each
-//!   subagent (`settings`, see `subagents`).
+//!   subagent (`settings`, see `subagents`), and the one that stamps each tool's result with the server's time.
 
 use std::{
     ffi::OsString,
@@ -190,11 +190,17 @@ pub fn allowed_tools() -> String {
 }
 
 /// The settings Polybius gives Claude Code (over the agent's own, read only): the hook that asks before each subagent
-/// (`polybius subagent-gate SOCKET`, see `subagents::gate`).
+/// (`polybius subagent-gate SOCKET`, see `subagents::gate`), and the one that stamps each tool's result with the
+/// server's time (`polybius tool-time`, see `whereabouts::tool_time`).
 pub fn settings() -> String {
     let command = format!("{} subagent-gate {}", crate::approvals::RELAY_IN_CONTAINER, crate::agent_tools::SOCKET_IN_CONTAINER);
     let hook = json!({ "type": "command", "command": command, "timeout": 30 });
-    let settings = json!({ "hooks": { "PreToolUse": [{ "matcher": SUBAGENT_TOOLS.join("|"), "hooks": [hook] }] } });
+    let time =
+        json!({ "type": "command", "command": format!("{} tool-time", crate::approvals::RELAY_IN_CONTAINER), "timeout": 5 });
+    let settings = json!({ "hooks": {
+        "PreToolUse": [{ "matcher": SUBAGENT_TOOLS.join("|"), "hooks": [hook] }],
+        "PostToolUse": [{ "matcher": "*", "hooks": [time] }],
+    } });
     format!("{settings}\n")
 }
 

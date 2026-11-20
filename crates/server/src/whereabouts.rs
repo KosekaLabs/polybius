@@ -120,6 +120,37 @@ pub fn offset_words(seconds: i32) -> String {
     if m == 0 { format!("UTC{sign}{h}") } else { format!("UTC{sign}{h}:{m:02}") }
 }
 
+/// The server's own time now, as everything put into an agent's context is stamped with it (in the server's time
+/// zone, which may not be its people's): `2026-11-20 14:31:05 (Friday), UTC+1`.
+pub fn server_now() -> String {
+    let now = jiff::Timestamp::now().to_zoned_datetime(TimeZone::system());
+    format!("{} ({}), {}", now.strftime("%Y-%m-%d %H:%M:%S"), now.strftime("%A"), offset_words(now.offset().seconds()))
+}
+
+/// What Polybius writes into an agent's session, stamped with the server's time (see `server_now`).
+pub fn stamped(text: &str) -> String {
+    format!("[{}, the server's time]\n{text}", server_now())
+}
+
+/// What Polybius writes into an agent's session, as it writes it: stamped (`stamped`), but in the tests, whose fake
+/// agents say back exactly what they were given.
+pub fn as_written(text: &str) -> String {
+    if cfg!(test) { text.to_owned() } else { stamped(text) }
+}
+
+/// `polybius tool-time`: the hook Claude Code runs after each tool, in the agent's container (whose clock and time zone
+/// are the server's): the server's time, added to the context after the tool's result.
+pub fn tool_time() -> mabe::Result<()> {
+    let said = serde_json::json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PostToolUse",
+            "additionalContext": format!("{}, the server's time", server_now()),
+        }
+    });
+    println!("{said}");
+    Ok(())
+}
+
 /// A moment in a time zone, as the tools say it: `2026-11-19 19:05 (Thursday), UTC+1`.
 pub fn in_zone(at: Timestamp, zone: &TimeZone) -> String {
     let Ok(moment) = jiff::Timestamp::from_millisecond(at) else { return String::new() };
@@ -170,6 +201,17 @@ pub async fn place_of(state: &AppState, user: Id) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_reaches_an_agent_is_stamped_with_the_servers_time() {
+        let stamped = stamped("Ada wrote to you.");
+        let (stamp, text) = stamped.split_once('\n').unwrap();
+        assert_eq!(text, "Ada wrote to you.");
+        // `[2026-11-20 14:31:05 (Friday), UTC+1, the server's time]`
+        assert!(stamp.starts_with("[20") && stamp.ends_with(", the server's time]"), "{stamp}");
+        assert_eq!(stamp.as_bytes()[11], b' ');
+        assert!(stamp.contains("day), UTC"), "{stamp}");
+    }
 
     #[test]
     fn a_moment_is_said_in_its_zone() {

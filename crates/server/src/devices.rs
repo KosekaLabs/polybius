@@ -202,6 +202,24 @@ async fn twin_of(conn: &turso::Connection, user: Id, signature: &Signature) -> A
     Ok(twin.map(|(id, ..)| id))
 }
 
+/// The device `user`'s browser `key` is on, as its record says now (none for a key not known, or none given).
+pub async fn sent_from(db: &Db, user: Id, key: &str) -> Option<polybius_protocol::SentFrom> {
+    if !valid_key(key) {
+        return None;
+    }
+    let conn = db.conn().await;
+    let mut rows = conn
+        .query(
+            "SELECT d.kind, d.name FROM device_keys k JOIN devices d ON d.id = k.device_id WHERE k.user_id = ?1 AND k.key = ?2",
+            (user, key),
+        )
+        .await
+        .ok()?;
+    let row = rows.next().await.ok()??;
+    let kind: String = row.get(0).ok()?;
+    Some(polybius_protocol::SentFrom { kind: Device::named(Some(&kind)), name: row.get(1).ok()? })
+}
+
 /// A page of `user`'s opened on the device it describes: a browser already known is on its device; a new one whose
 /// device looks like one of the person's (see `signature`) is noted as one of its browsers; else a record is made for
 /// it (with the kind and the name it says). A device keeps the name and the kind it has, and takes how the page shows

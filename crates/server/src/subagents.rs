@@ -461,6 +461,10 @@ mod tests {
             hook["hooks"][0]["command"],
             format!("{} subagent-gate {}", crate::approvals::RELAY_IN_CONTAINER, crate::agent_tools::SOCKET_IN_CONTAINER)
         );
+        // And after each tool, its result stamped with the server's time.
+        let after = &settings["hooks"]["PostToolUse"][0];
+        assert_eq!(after["matcher"], "*");
+        assert_eq!(after["hooks"][0]["command"], format!("{} tool-time", crate::approvals::RELAY_IN_CONTAINER));
     }
 
     #[tokio::test]

@@ -604,7 +604,8 @@ pub async fn follow(
         });
     }
     let mut first = protocol.opening();
-    first.extend(protocol.input(input));
+    // (Stamped with the server's time, as everything put into an agent's context.)
+    first.extend(protocol.input(&crate::whereabouts::as_written(input)));
     let _ = write.send(first);
     let duplex = protocol.duplex();
     let mut write = duplex.then_some(write);

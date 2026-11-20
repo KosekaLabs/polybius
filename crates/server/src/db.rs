@@ -689,6 +689,10 @@ Expired: nobody answered in time.'
     "
     ALTER TABLE attachments ADD COLUMN length_measured INTEGER NOT NULL DEFAULT 0;
     ",
+    // 41: the device a message was sent from, as it was known then (JSON: its kind and its name; see `SentFrom`).
+    "
+    ALTER TABLE messages ADD COLUMN sent_from TEXT;
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:

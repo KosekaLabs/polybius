@@ -322,6 +322,18 @@ impl Device {
     }
 }
 
+/// The device a message was sent from, as it was known then: its kind and its name. None for an agent's, and for
+/// messages from before it was kept or from a page too old to say.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentFrom {
+    pub kind: Device,
+    #[serde(default)]
+    pub name: String,
+}
+
+/// The header a page names its device in (its browser's id for it, see the server's `devices`), on every request.
+pub const DEVICE_HEADER: &str = "x-polybius-device";
+
 /// A device a person is on, as their status tells it: its kind and its name (empty for a page too old to say).
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct OnDevice {
@@ -1375,6 +1387,9 @@ pub struct Message {
     /// what people and agents write, and for notices from before it was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<words::Notice>,
+    /// The device it was sent from (see `SentFrom`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_from: Option<SentFrom>,
 }
 
 impl Message {

@@ -325,7 +325,8 @@ pub fn repository(store: Store) -> View {
     };
     view! {
         div(class="flex min-h-0 flex-1 flex-col") {
-            button(r#type="button", class="btn btn-small m-1 mb-0 w-fit md:hidden", on:click=move |_| store.files_repo.set(false)) {
+            // (Browsing, the way back is in the browser's own bar, which would cover this one.)
+            button(r#type="button", class=move || if shape.with(|s| matches!(s, Shape::Browse)) { "hidden" } else { "btn btn-small m-1 mb-0 w-fit md:hidden" }, on:click=move |_| store.files_repo.set(false)) {
                 (icon("alt-arrow-left", "h-4 w-4")) (tr("Files"))
             }
             (body())
@@ -626,6 +627,10 @@ fn browser(store: Store, channel: Id, info: Signal<Load<RepositoryView>>) -> Vie
     // What is shown scrolls under the toolbar, through its blur.
     view! {
         div(class="code-toolbar pane-bar top flex items-center gap-1 p-1 sm:px-2", data-size-var="--bar-top") {
+            // On a phone, the way back to the files, in the bar (what is shown scrolls under it).
+            button(r#type="button", class="btn btn-small btn-icon shrink-0 md:hidden", aria-label=tr("Files"), title=tr("Files"), on:click=move |_| store.files_repo.set(false)) {
+                (icon("alt-arrow-left", "h-4 w-4"))
+            }
             (picker())
             (sections())
         }

@@ -1013,6 +1013,13 @@ pub(crate) fn time(at: i64, seconds: bool) -> String {
     format!("{} UTC", &time[..if seconds { 19 } else { 16 }])
 }
 
+/// The device a message was sent from, in words: its name and its kind ("iPhone, a phone"), or its kind alone.
+pub(crate) fn device_words(device: &polybius_protocol::SentFrom) -> String {
+    let kind = device.kind.as_str();
+    let article = format!("a {kind}");
+    if device.name.trim().is_empty() { article } else { format!("{}, {article}", device.name.trim()) }
+}
+
 /// A message as `read` shows it: who wrote it (with their role), when, what it says (with `[attached: name, at path]`
 /// where it placed a file, the path in `inbox`, if given), and what it carries (each file by name and where it is, each
 /// voice message by its transcript).
@@ -1037,6 +1044,9 @@ fn message(m: &Message, users: &[User], inbox: Option<&crate::inbox::Inbox>) -> 
             m.attachments.iter().find(|a| a.id == id).map(|a| format!("[attached: {}]", crate::inbox::given(inbox, a)))
         }),
     });
+    if let Some(device) = &m.sent_from {
+        shown["sent_from"] = json!(device_words(device));
+    }
     if !attachments.is_empty() {
         shown["attachments"] = json!(attachments);
     }
