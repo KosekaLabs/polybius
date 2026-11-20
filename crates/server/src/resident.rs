@@ -417,11 +417,7 @@ impl Session {
     /// else once its overtime is over (its background tasks end with it then).
     fn rolled(&self, state: &State, now: Instant) -> Option<Why> {
         let mut wrapped = self.wrapped.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if wrapped.is_none() && !state.running && state.pending == 0 {
-            *wrapped = Some(now);
-        }
-        let over = wrapped.is_some_and(|since| now.saturating_duration_since(since) >= self.limits().overtime);
-        (state.idle() || over).then_some(Why::Rolled)
+        rolled(state, &mut wrapped, now, self.limits().overtime)
     }
 
     /// Whether a ping to keep its context warm is due now (see `warm_due`): marked as asked for if so. Never while it
@@ -789,6 +785,12 @@ pub fn cool(seat: Seat) {
     }
 }
 
+/// Whether a place's session is ending (rolling over, or retiring): it takes no more work, and closes once it has
+/// finished what it was doing.
+pub fn ending(seat: Seat) -> bool {
+    find(seat).is_some_and(|session| session.rolling.load(Ordering::SeqCst) || session.retiring.load(Ordering::SeqCst))
+}
+
 /// Asks a place's session to roll over (see `rollover`): it takes no more messages, and closes once its turn ends (its
 /// background tasks have its overtime). Returns whether one was live.
 pub fn roll(seat: Seat) -> bool {
@@ -1018,6 +1020,18 @@ pub fn closing(state: &State, now: Instant, limits: &Limits, working: bool) -> O
         return Some(Why::Silent);
     }
     None
+}
+
+/// Whether a session asked to roll over closes now (see `Session::rolled`): at once if it has nothing to do, else once
+/// `overtime` has passed since it was first seen with no turn under way (`wrapped`, set then). A message counted as
+/// waiting does not hold that clock back: one its harness never said it took would otherwise keep a session with
+/// background tasks from ever rolling over (it takes no more messages meanwhile, so none should be waiting).
+fn rolled(state: &State, wrapped: &mut Option<Instant>, now: Instant, overtime: Duration) -> Option<Why> {
+    if wrapped.is_none() && !state.running {
+        *wrapped = Some(now);
+    }
+    let over = wrapped.is_some_and(|since| now.saturating_duration_since(since) >= overtime);
+    (state.idle() || over).then_some(Why::Rolled)
 }
 
 /// What a session's limit asks of it.
@@ -1437,6 +1451,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_session_rolling_over_closes_after_its_overtime_even_with_a_message_counted_as_waiting() {
+        let start = Instant::now();
+        let overtime = LIMITS.overtime;
+        let mut wrapped = None;
+        // Its turn under way: it waits for it, its overtime not yet begun.
+        let turn = State { running: true, background: true, ..State::new(start) };
+        assert_eq!(rolled(&turn, &mut wrapped, start, overtime), None);
+        assert_eq!(wrapped, None);
+        // Its turn over, its background tasks running and a message counted as waiting that it never said it took (as
+        // Claude's wake-ups' session had): its overtime runs all the same, and it closes at its end.
+        let waiting = State { pending: 1, background: true, ..State::new(start) };
+        let ended = start + Duration::from_secs(60);
+        assert_eq!(rolled(&waiting, &mut wrapped, ended, overtime), None);
+        assert_eq!(wrapped, Some(ended));
+        assert_eq!(rolled(&waiting, &mut wrapped, ended + overtime / 2, overtime), None);
+        assert_eq!(rolled(&waiting, &mut wrapped, ended + overtime, overtime), Some(Why::Rolled));
+        // With nothing to do, at once.
+        assert_eq!(rolled(&State::new(start), &mut None, start, overtime), Some(Why::Rolled));
+    }
+
+    #[test]
     fn when_sessions_close() {
         let start = Instant::now();
         let limits = LIMITS;
@@ -1788,7 +1823,9 @@ pub(crate) mod tests {
         send(place, "hold").await.unwrap();
         while !matches!(next(&mut events).await, Happening::Result { .. }) {}
         assert!(in_background(place));
+        assert!(!ending(place));
         assert!(roll(place));
+        assert!(ending(place), "it takes no more work, wake-ups included (see `session::message`)");
         assert_eq!(send(place, "anyone?").await, Err(Refused::Ending));
         assert!(tell(place, "Polybius's own word still goes in.").await.is_ok());
         let closed = loop {
