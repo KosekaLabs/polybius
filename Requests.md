@@ -10,10 +10,6 @@ Open requests for Polybius, newest batch first. From 2026-11-18 they are **Monda
 6. **The send bar** (phones only) shows only while the keyboard is up; tapping it sends the message. Some words hide in the box and sentences show cut, until one writes on.
 7. **Changing the theme on a phone:** the header's blur vanishes for a second and the screen freezes meanwhile (maybe on a computer too).
 9. **An attachment's preview** on a phone does not always open next to it.
-14. **Tables on a phone** (his IMG_2706): made for swiping sideways.
-15. **Scrolling stays in its element:** at its edge it never carries on into the parent or a neighbour.
-16. **Controls never resize as their value changes** (the settings' choice buttons): a size fitting every value, or another clean design.
-17. **Pages in a channel's Files** have no header and fill their pane; on a phone, pulled down from the pane's top to put them away.
 
 ## 2026-11-19, from Amon (00:36–01:11 UTC), first of all
 

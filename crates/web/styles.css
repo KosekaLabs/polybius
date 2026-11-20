@@ -36,6 +36,13 @@
 		overscroll-behavior: none;
 	}
 
+	/* Scrolling stays in its element (Amon, 2026-11-20): at the edge of anything that scrolls (a list, a pane, a menu,
+	   a code block, a table), the gesture stops there and never carries on into what is around it or beside it. It
+	   takes only where an element scrolls, on the axis it scrolls along: anything else lets the gesture pass. */
+	body * {
+		overscroll-behavior: contain;
+	}
+
 	/* The page never zooms (index.html): a double tap or a pinch only scrolls, whatever is under the finger (an element
 	   handling its touches itself, `touch-action: none`, still gets them). */
 	html {
@@ -277,6 +284,46 @@
 
 	.pane-bar.bottom {
 		bottom: 0;
+	}
+
+	/* A page in Files (notes.rs, `page_view`) fills its pane: no header over it, only its status and the switch to its
+	   code, floating over its top corner, which take the clicks there and let the rest through to the page. On a
+	   phone, a grabber at its top centre pulls it down to put it away; let go, it slides back or away. */
+	.page-sheet {
+		transition:
+			transform 0.24s var(--ease-out),
+			opacity 0.24s var(--ease-out);
+	}
+
+	.pane-bar.over-page,
+	.pane-bar.over-page > div {
+		pointer-events: none;
+	}
+
+	.pane-bar.over-page > div > * {
+		pointer-events: auto;
+	}
+
+	.page-grabber {
+		position: absolute;
+		top: 0;
+		left: 50%;
+		z-index: 31;
+		display: grid;
+		width: 7rem;
+		height: 1.75rem;
+		place-items: center;
+		transform: translateX(-50%);
+		touch-action: none;
+		cursor: grab;
+	}
+
+	.page-grabber-bar {
+		width: 2.25rem;
+		height: 5px;
+		border-radius: 9999px;
+		background-color: rgb(var(--muted) / 0.45);
+		box-shadow: 0 0 0 1px var(--glass-edge);
 	}
 
 	.pane-blur {
@@ -3026,17 +3073,46 @@
 	}
 
 	/* A table as wide as its columns, and never wider than its message or note: a wide one scrolls sideways in its own
-	   place (a phone), rather than push the conversation sideways. */
+	   place (a phone), rather than push the conversation sideways. In a message, it scrolls out to the message's edge
+	   (`--table-bleed`), and on a phone to the screen's, so its columns pass out of sight at the edge, never at a line
+	   inside the message. */
 	.message-body table,
 	.note-body table {
+		--table-bleed: 0px;
 		display: block;
 		width: max-content;
-		max-width: 100%;
+		max-width: calc(100% + var(--table-bleed));
+		margin-right: calc(-1 * var(--table-bleed));
+		padding-right: var(--table-bleed);
 		overflow-x: auto;
 		overscroll-behavior-x: contain;
 		border-collapse: separate;
 		border-spacing: 0;
 		font-size: 0.875rem;
+	}
+
+	.msg-text > .message-body > table {
+		--table-bleed: var(--msg-inset);
+	}
+
+	/* On a phone, a table is made for swiping sideways: each column keeps a readable width rather than squeeze to a
+	   word a line, the headings and inline code stay on one line, and the table runs out to the screen's edge. */
+	@media (max-width: 767px) {
+		.msg-text > .message-body > table {
+			--table-bleed: calc(var(--msg-inset) + var(--edge-right, var(--space)));
+		}
+
+		.message-body :is(th, td),
+		.note-body :is(th, td) {
+			min-width: min(9rem, 40vw);
+		}
+
+		.message-body th,
+		.note-body th,
+		.message-body td > code,
+		.note-body td > code {
+			white-space: nowrap;
+		}
 	}
 
 	.message-body th,
@@ -3218,6 +3294,17 @@
 			background-color var(--fast) var(--ease),
 			box-shadow var(--fast) var(--ease),
 			transform var(--fast) var(--ease);
+	}
+
+	/* The pill's words: every choice's in one cell of a grid, the others unseen, so the pill keeps the width of the
+	   longest and never changes size with the choice. */
+	.menu-pill-words {
+		display: grid;
+	}
+
+	.menu-pill-words > * {
+		grid-area: 1 / 1;
+		min-width: 0;
 	}
 
 	.menu-pill:hover,

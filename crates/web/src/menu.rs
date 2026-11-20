@@ -496,6 +496,7 @@ pub fn menu<T: Clone + PartialEq + 'static>(
         let index = selected.get();
         choices.with(|all| index.and_then(|i| all.get(i)).map(|c| c.label.clone()))
     };
+    let words: Vec<String> = choices.with_untracked(|all| all.iter().map(|c| c.label.clone()).collect());
     let pill_label = move || match current() {
         Some(label) => trf("{name}: {choice}", &[("name", &look.name), ("choice", &label)]),
         None => look.name.to_owned(),
@@ -533,8 +534,22 @@ pub fn menu<T: Clone + PartialEq + 'static>(
             on:keydown=on_pill_key,
         ) {
             (lead())
-            span(class=move || if selected.get().is_some() { "min-w-0 flex-1 truncate text-left" } else { "min-w-0 flex-1 truncate text-left text-faint" }) {
-                (current().unwrap_or_else(|| look.placeholder.to_owned()))
+            // Every choice's words lie in one place, only the chosen one seen: the pill is as wide as its longest
+            // choice, and never changes size as the choice does (styles.css, `.menu-pill-words`).
+            span(class="menu-pill-words min-w-0 flex-1 text-left") {
+                (words.iter().enumerate().map(|(i, label)| {
+                    let label = label.clone();
+                    view! {
+                        span(
+                            class=move || if selected.get() == Some(i) { "truncate" } else { "truncate invisible" },
+                            aria-hidden=move || (selected.get() != Some(i)).to_string(),
+                        ) { (label) }
+                    }
+                }).collect::<Vec<_>>())
+                span(
+                    class=move || if selected.get().is_none() { "truncate text-faint" } else { "truncate invisible" },
+                    aria-hidden=move || selected.get().is_some().to_string(),
+                ) { (look.placeholder) }
             }
             span(class=move || if open.state.get() == State::Open { "menu-chevron open" } else { "menu-chevron" }) {
                 (icon("alt-arrow-down", "h-3.5 w-3.5"))

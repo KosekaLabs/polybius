@@ -2088,5 +2088,6 @@
 	"Length": "Durée",
 	"Rolls over once idle, in thousands of tokens": "Renouvelée une fois inactive, en milliers de jetons",
 	"Rollover once idle": "Renouvellement une fois inactive",
-	"Past this context, a session whose turn ends with nothing left running rolls over by itself: each turn reads the whole context again, so a smaller one costs less. From 100K to 1M; 250K until set.": "Au-delà de ce contexte, une session dont le tour se termine sans rien en cours est renouvelée d’elle-même : chaque tour relit tout le contexte, donc un plus petit coûte moins. De 100K à 1M ; 250K tant qu’il n’est pas réglé."
+	"Past this context, a session whose turn ends with nothing left running rolls over by itself: each turn reads the whole context again, so a smaller one costs less. From 100K to 1M; 250K until set.": "Au-delà de ce contexte, une session dont le tour se termine sans rien en cours est renouvelée d’elle-même : chaque tour relit tout le contexte, donc un plus petit coûte moins. De 100K à 1M ; 250K tant qu’il n’est pas réglé.",
+	"Pull down to close": "Tirer vers le bas pour fermer"
 }

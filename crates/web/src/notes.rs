@@ -1207,54 +1207,123 @@ fn page_view(store: Store, channel_id: Id, path: String) -> View {
         tr("Show"),
     );
 
-    // The page fills the pane below its header; the code scrolls under the header, through its blur.
+    // On a phone, the page is put away by pulling it down from the pane's top (`pull_to_close`).
+    let (pulled, grabber) = pull_to_close(store, code);
+
+    // The page fills the whole pane, with no header: only its status and the switch to its code float over its
+    // top corner (and the warning of a conflict under them). Its code shows under a header with its name, scrolling
+    // under it through its blur.
     view! {
-        header(class="pane-bar top pb-1", data-size-var="--bar-top") {
-            div(class="flex items-center gap-1 px-2 pt-1") {
-                button(r#type="button", class="btn btn-small md:hidden", on:click=move |_| store.open_path.set(None)) { (crate::ui::icon("alt-arrow-left", "h-4 w-4")) (tr("Files")) }
-                h2(class="min-w-0 flex-1 truncate text-base font-semibold") { (title) }
-                (status)
-                (switch)
+        div(class="page-sheet absolute inset-0", style=move || pulled.get_clone()) {
+            header(class=move || if code.get() { "pane-bar top pb-1" } else { "pane-bar top over-page pb-1" }, data-size-var="--bar-top") {
+                div(class="flex items-center gap-1 px-2 pt-1") {
+                    button(r#type="button", class=move || if code.get() { "btn btn-small md:hidden" } else { "hidden" }, on:click=move |_| store.open_path.set(None)) { (crate::ui::icon("alt-arrow-left", "h-4 w-4")) (tr("Files")) }
+                    h2(class=move || if code.get() { "min-w-0 flex-1 truncate text-base font-semibold" } else { "min-w-0 flex-1 truncate text-base font-semibold invisible" }, aria-hidden=move || (!code.get()).to_string()) { (title) }
+                    (status)
+                    (switch)
+                }
+                (warning)
             }
-            (warning)
-        }
-        div(class=move || if code.get() { "pane-blur upper" } else { "hidden" }, data-blur="to top", aria-hidden="true")
-        (if loaded.get() { view! {} } else { view! { p(class="under-bars from-top px-2 pb-2 text-sm text-faint") { (tr("Loading…")) } } })
-        // A frame of its own for each code it is given, made with it: a frame given another page in place would add a
-        // step to the browser's history, which a phone's edge swipe goes back through.
-        (if given.with(Option::is_some) {
-            let (frame_title, html) = (frame_title.clone(), srcdoc());
-            view! {
-                iframe(
-                    r#ref=frame,
-                    class=move || if code.get() || !loaded.get() { "hidden" } else { "absolute left-0 w-full" },
-                    // (A frame is no box that stretches between its top and bottom: its height is said.)
-                    style="top: var(--bar-top, 0px); height: calc(100% - var(--bar-top, 0px))",
-                    title=frame_title,
-                    // (Popups only for its web links, opened apart from it: see `page.rs`.)
-                    "sandbox"="allow-scripts allow-popups allow-popups-to-escape-sandbox",
-                    referrerpolicy="no-referrer",
-                    srcdoc=html,
-                )
-            }
-        } else {
-            view! {}
-        })
-        textarea(
-            class=move || if code.get() && loaded.get() {
-                "under-bars from-top absolute inset-0 resize-none bg-transparent px-2 pb-2 font-mono text-sm leading-relaxed text-[var(--prompt-text)] focus:outline-none"
+            div(class=move || if code.get() { "pane-blur upper" } else { "hidden" }, data-blur="to top", aria-hidden="true")
+            (grabber)
+            (if loaded.get() { view! {} } else { view! { p(class="under-bars from-top px-2 pb-2 text-sm text-faint") { (tr("Loading…")) } } })
+            // A frame of its own for each code it is given, made with it: a frame given another page in place would add a
+            // step to the browser's history, which a phone's edge swipe goes back through.
+            (if given.with(Option::is_some) {
+                let (frame_title, html) = (frame_title.clone(), srcdoc());
+                view! {
+                    iframe(
+                        r#ref=frame,
+                        class=move || if code.get() || !loaded.get() { "hidden" } else { "absolute inset-0 h-full w-full" },
+                        title=frame_title,
+                        // (Popups only for its web links, opened apart from it: see `page.rs`.)
+                        "sandbox"="allow-scripts allow-popups allow-popups-to-escape-sandbox",
+                        referrerpolicy="no-referrer",
+                        srcdoc=html,
+                    )
+                }
             } else {
-                "hidden"
-            },
-            aria-label=tr("The page's code"),
-            "spellcheck"="false",
-            autocapitalize="off",
-            autocomplete="off",
-            "autocorrect"="off",
-            bind:value=content,
-            on:input=move |e| typing.typed(store, e),
-        )
+                view! {}
+            })
+            textarea(
+                class=move || if code.get() && loaded.get() {
+                    "under-bars from-top absolute inset-0 resize-none bg-transparent px-2 pb-2 font-mono text-sm leading-relaxed text-[var(--prompt-text)] focus:outline-none"
+                } else {
+                    "hidden"
+                },
+                aria-label=tr("The page's code"),
+                "spellcheck"="false",
+                autocapitalize="off",
+                autocomplete="off",
+                "autocorrect"="off",
+                bind:value=content,
+                on:input=move |e| typing.typed(store, e),
+            )
+        }
     }
+}
+
+/// How far the pane has been pulled down so far, as its style, and the grabber pulling it (a phone only: a bar at
+/// the pane's top, over the page, which a page's frame could not tell of, since a frame keeps its touches). Let go
+/// past a fifth of the pane's height (or a quick flick down), the pane slides away and the file closes; short of it,
+/// it slides back. Shown only while the page shows, not its `code`.
+fn pull_to_close(store: Store, code: Signal<bool>) -> (Signal<String>, View) {
+    let style = create_signal(String::new());
+    // Where the finger went down, and when and where it last moved (for the flick's speed).
+    let start = create_signal(None::<(f64, f64)>);
+    let last = create_signal((0.0_f64, 0.0_f64));
+    let height = |e: &web_sys::PointerEvent| {
+        e.current_target()
+            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+            .and_then(|el| el.closest(".page-sheet").ok().flatten())
+            .map_or(600.0, |sheet| f64::from(sheet.client_height()))
+    };
+    let down = move |e: web_sys::PointerEvent| {
+        if let Some(target) = e.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) {
+            let _ = target.set_pointer_capture(e.pointer_id());
+        }
+        let now = js_sys::Date::now();
+        start.set(Some((f64::from(e.client_y()), now)));
+        last.set((0.0, now));
+    };
+    let moved = move |e: web_sys::PointerEvent| {
+        let Some((y0, _)) = start.get_untracked() else { return };
+        let dy = (f64::from(e.client_y()) - y0).max(0.0);
+        last.set((dy, js_sys::Date::now()));
+        style.set(format!("transform: translateY({dy}px); transition: none"));
+    };
+    let up = move |e: web_sys::PointerEvent| {
+        let Some((y0, _)) = start.get_untracked() else { return };
+        start.set(None);
+        let dy = (f64::from(e.client_y()) - y0).max(0.0);
+        let (before, at) = last.get_untracked();
+        let speed = (dy - before) / (js_sys::Date::now() - at).max(1.0);
+        if dy > height(&e) / 5.0 || (dy > 24.0 && speed > 0.6) {
+            style.set("transform: translateY(100%); opacity: 0".to_owned());
+            Timeout::new(240, move || store.open_path.set(None)).forget();
+        } else {
+            style.set(String::new());
+        }
+    };
+    let cancel = move |_: web_sys::PointerEvent| {
+        start.set(None);
+        style.set(String::new());
+    };
+    let grabber = view! {
+        div(
+            class=move || if code.get() { "hidden" } else { "page-grabber md:hidden" },
+            role="button",
+            aria-label=tr("Pull down to close"),
+            title=tr("Pull down to close"),
+            on:pointerdown=down,
+            on:pointermove=moved,
+            on:pointerup=up,
+            on:pointercancel=cancel,
+        ) {
+            span(class="page-grabber-bar", aria-hidden="true")
+        }
+    };
+    (style, grabber)
 }
 
 thread_local! {
