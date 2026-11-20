@@ -104,6 +104,9 @@ thread_local! {
     /// The places to save, one request at a time so they reach the server in order; and whether one is on its way.
     static QUEUE: RefCell<VecDeque<(Id, i64)>> = const { RefCell::new(VecDeque::new()) };
     static SAVING: Cell<bool> = const { Cell::new(false) };
+    /// Whether the microphone is open (a recording asked for or under way): the audio session then stays one that
+    /// records (`microphone`).
+    static MICROPHONE: Cell<bool> = const { Cell::new(false) };
     static PRELOADED: RefCell<Preloaded> = RefCell::new(Preloaded::default());
 }
 
@@ -176,20 +179,37 @@ async fn fetch_file(attachment: Id) -> Option<String> {
     web_sys::Url::create_object_url_with_blob(&blob).ok()
 }
 
+/// Sets the page's audio session (`navigator.audioSession`, Safari's): `playback` while a voice message plays, so it
+/// is heard with the ringer silenced too; `play-and-record` while the microphone is open, since a `playback` session
+/// refuses it (on an iPhone, recording after a voice message played failed until the app was reopened); `auto` after.
+fn audio_session(kind: &str) {
+    if let Some(navigator) = web_sys::window().map(|w| w.navigator())
+        && let Ok(session) = js_sys::Reflect::get(&navigator, &JsValue::from_str("audioSession"))
+        && session.is_object()
+    {
+        let _ = js_sys::Reflect::set(&session, &JsValue::from_str("type"), &JsValue::from_str(kind));
+    }
+}
+
+/// The microphone opens (before it is asked for) or closes (the recording ended, or never started). Opening it pauses
+/// what plays (it would be recorded too) and makes the audio session one that records.
+pub(crate) fn microphone(open: bool) {
+    if MICROPHONE.replace(open) == open {
+        return;
+    }
+    if open && let Some(audio) = audio() {
+        let _ = audio.pause();
+    }
+    audio_session(if open { "play-and-record" } else { "auto" });
+}
+
 /// The gain the audio element's sound goes through, made once, at the first play (from a press). Where it cannot be
-/// made, the audio plays directly. (On an iPhone, the sound is a player's, as an audio element's alone is: heard with
-/// the ringer silenced too.)
+/// made, the audio plays directly.
 fn gain() -> Option<(web_sys::AudioContext, web_sys::GainNode)> {
     ENGINE.with_borrow_mut(|engine| {
         let engine = engine.as_mut()?;
         if !engine.gain_tried {
             engine.gain_tried = true;
-            if let Some(navigator) = web_sys::window().map(|w| w.navigator())
-                && let Ok(session) = js_sys::Reflect::get(&navigator, &JsValue::from_str("audioSession"))
-                && session.is_object()
-            {
-                let _ = js_sys::Reflect::set(&session, &JsValue::from_str("type"), &JsValue::from_str("playback"));
-            }
             engine.gain = (|| {
                 let context = web_sys::AudioContext::new().ok()?;
                 let source = context.create_media_element_source(&engine.audio).ok()?;
@@ -500,6 +520,9 @@ impl Player {
             }
         });
         self.set_speed(speed);
+        if !MICROPHONE.get() {
+            audio_session("playback");
+        }
         hush();
         if let Ok(promise) = audio.play() {
             spawn_local(async move {

@@ -975,6 +975,7 @@ impl Recording {
                 track.stop();
             }
         }
+        crate::player::microphone(false);
     }
 }
 
@@ -1056,14 +1057,25 @@ impl Recorder {
         let devices = window.navigator().media_devices()?;
         let constraints = web_sys::MediaStreamConstraints::new();
         constraints.set_audio(&JsValue::TRUE);
-        let stream: web_sys::MediaStream =
-            JsFuture::from(devices.get_user_media_with_constraints(&constraints)?).await?.dyn_into()?;
+        // (The audio session made one that records first: once a voice message has played, Safari's refuses it.)
+        crate::player::microphone(true);
+        let asked = async {
+            JsFuture::from(devices.get_user_media_with_constraints(&constraints)?).await?.dyn_into::<web_sys::MediaStream>()
+        };
+        let stream: web_sys::MediaStream = match asked.await {
+            Ok(stream) => stream,
+            Err(e) => {
+                crate::player::microphone(false);
+                return Err(e);
+            }
+        };
         let release = |stream: &web_sys::MediaStream| {
             for track in stream.get_tracks().iter() {
                 if let Ok(track) = track.dyn_into::<web_sys::MediaStreamTrack>() {
                     track.stop();
                 }
             }
+            crate::player::microphone(false);
         };
         let recorder = match web_sys::MediaRecorder::new_with_media_stream(&stream) {
             Ok(recorder) => recorder,
