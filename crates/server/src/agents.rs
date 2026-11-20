@@ -1812,6 +1812,7 @@ mod tests {
             permission: None,
             by_polybius: false,
             notice: None,
+            sent_from: None,
         };
         // The placed one in the text, the others after it.
         assert_eq!(
@@ -1953,6 +1954,7 @@ mod tests {
             permission: None,
             by_polybius: false,
             notice: None,
+            sent_from: None,
         };
         // Read up to message 5 at the time 2,000.
         assert!(edited(&message(5, Some(2_001)), 5, 2_000));

@@ -1220,17 +1220,26 @@ fn page_view(store: Store, channel_id: Id, path: String) -> View {
         }
         div(class=move || if code.get() { "pane-blur upper" } else { "hidden" }, data-blur="to top", aria-hidden="true")
         (if loaded.get() { view! {} } else { view! { p(class="under-bars from-top px-2 pb-2 text-sm text-faint") { (tr("Loading…")) } } })
-        iframe(
-            r#ref=frame,
-            class=move || if code.get() || !loaded.get() { "hidden" } else { "absolute left-0 w-full" },
-            // (A frame is no box that stretches between its top and bottom: its height is said.)
-            style="top: var(--bar-top, 0px); height: calc(100% - var(--bar-top, 0px))",
-            title=frame_title,
-            // (Popups only for its web links, opened apart from it: see `page.rs`.)
-            "sandbox"="allow-scripts allow-popups allow-popups-to-escape-sandbox",
-            referrerpolicy="no-referrer",
-            srcdoc=srcdoc,
-        )
+        // A frame of its own for each code it is given, made with it: a frame given another page in place would add a
+        // step to the browser's history, which a phone's edge swipe goes back through.
+        (if given.with(Option::is_some) {
+            let (frame_title, html) = (frame_title.clone(), srcdoc());
+            view! {
+                iframe(
+                    r#ref=frame,
+                    class=move || if code.get() || !loaded.get() { "hidden" } else { "absolute left-0 w-full" },
+                    // (A frame is no box that stretches between its top and bottom: its height is said.)
+                    style="top: var(--bar-top, 0px); height: calc(100% - var(--bar-top, 0px))",
+                    title=frame_title,
+                    // (Popups only for its web links, opened apart from it: see `page.rs`.)
+                    "sandbox"="allow-scripts allow-popups allow-popups-to-escape-sandbox",
+                    referrerpolicy="no-referrer",
+                    srcdoc=html,
+                )
+            }
+        } else {
+            view! {}
+        })
         textarea(
             class=move || if code.get() && loaded.get() {
                 "under-bars from-top absolute inset-0 resize-none bg-transparent px-2 pb-2 font-mono text-sm leading-relaxed text-[var(--prompt-text)] focus:outline-none"

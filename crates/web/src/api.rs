@@ -156,6 +156,11 @@ pub fn ws_path(path: &str) -> String {
 async fn send<T: DeserializeOwned>(request: RequestBuilder, body: Option<&impl Serialize>) -> ApiResult<T> {
     // (The path was put in the workspace by the functions below.)
     let request = request.header(FROM_POLYBIUS.0, FROM_POLYBIUS.1);
+    // The device it comes from (what a message is sent from, see `SentFrom`).
+    let request = match crate::live::device_key() {
+        Some(key) => request.header(polybius_protocol::DEVICE_HEADER, &key),
+        None => request,
+    };
     let request = match body {
         Some(body) => request.json(body).map_err(|_| ApiError::offline())?,
         None => request.build().map_err(|_| ApiError::offline())?,

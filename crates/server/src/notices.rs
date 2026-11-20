@@ -63,6 +63,8 @@ struct Summary {
     authors: Vec<String>,
     /// When the newest of them was posted.
     newest_at: Option<i64>,
+    /// The device the newest of them was sent from, in words (see `agent_tools::device_words`), if known.
+    newest_from: Option<String>,
     /// The others' messages it had read, edited since.
     edited: usize,
     /// It had read the place before.
@@ -120,11 +122,19 @@ async fn summary(state: &AppState, reader: Id, (channel_id, thread_root): Place)
     let read = crate::reads::last_read(&state.db, reader, channel_id, thread_root).await.map_err(failed)?;
     let (mark, read_at) = read.unwrap_or((0, 0));
     let senders = crate::chat::senders_after(&state.db, channel_id, thread_root, mark).await.map_err(failed)?;
-    let others: Vec<(Id, i64)> = senders
+    let others: Vec<(Id, Id, i64)> = senders
         .into_iter()
         .filter(|(_, author, _, notice)| *author != reader && !notice)
-        .map(|(_, a, at, _)| (a, at))
+        .map(|(id, a, at, _)| (id, a, at))
         .collect();
+    let newest_from = match others.last() {
+        Some((id, ..)) => crate::chat::message_by_id(&state.db, *id)
+            .await
+            .map_err(failed)?
+            .and_then(|m| m.sent_from)
+            .map(|d| crate::agent_tools::device_words(&d)),
+        None => None,
+    };
     let edited = match read {
         Some(_) => crate::chat::edited_after(&state.db, channel_id, thread_root, mark, read_at).await.map_err(failed)?,
         None => Vec::new(),
@@ -132,7 +142,7 @@ async fn summary(state: &AppState, reader: Id, (channel_id, thread_root): Place)
     let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
     let name = |id: Id| users.iter().find(|u| u.id == id).map_or("Someone".to_owned(), |u| u.display_name.clone());
     let mut authors: Vec<String> = Vec::new();
-    for (author, _) in &others {
+    for (_, author, _) in &others {
         let author = name(*author);
         if !authors.contains(&author) {
             authors.push(author);
@@ -141,7 +151,8 @@ async fn summary(state: &AppState, reader: Id, (channel_id, thread_root): Place)
     Ok(Summary {
         count: others.len(),
         authors,
-        newest_at: others.last().map(|(_, at)| *at),
+        newest_at: others.last().map(|(_, _, at)| *at),
+        newest_from,
         edited: edited.iter().filter(|m| m.author_id != reader && m.push.is_none()).count(),
         read_before: read.is_some(),
     })
@@ -179,6 +190,9 @@ impl Notice<'_> {
         }
         if let (true, Some(at)) = (summary.count > 0, summary.newest_at) {
             what.push_str(&format!(", the last at {}", clock(at)));
+            if let Some(device) = &summary.newest_from {
+                what.push_str(&format!(" from {device}"));
+            }
         }
         let thread = self.thread.map(|t| format!(", \"thread\": {t}")).unwrap_or_default();
         let from = serde_json::to_string(self.from).unwrap_or_default();
@@ -228,6 +242,7 @@ mod tests {
             count,
             authors: authors.iter().map(|a| (*a).to_owned()).collect(),
             newest_at: (count > 0).then_some(18),
+            newest_from: None,
             edited,
             read_before: true,
         }
@@ -270,6 +285,9 @@ mod tests {
              \"thread\": 123, \"new\": true}. Your session there is new: if you need what came before, read it too \
              (`new` false, and `before` to page back)."
         );
+        // The device the last was sent from, when known.
+        let from_phone = Summary { newest_from: Some("iPhone, a phone".into()), ..summary(2, &["Ada"], 0) };
+        assert!(said(&direct, &from_phone).contains("(2 new messages, the last at 18:00 UTC from iPhone, a phone)"));
         // Only an edit; or nothing new left (it read it already, with `read`).
         assert_eq!(
             said(&thread, &summary(0, &[], 2)),

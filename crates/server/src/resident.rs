@@ -830,7 +830,8 @@ async fn write_as(seat: Seat, text: &str, kind: Kind) -> Result<(), Refused> {
     let turn_only = kind == Kind::IntoTurn;
     let Some(session) = find(seat) else { return Err(Refused::Gone) };
     let limits = session.limits();
-    let line = session.protocol().input(text);
+    // (Stamped with the server's time, as everything put into an agent's context.)
+    let line = session.protocol().input(&crate::whereabouts::as_written(text));
     // (A write that hangs, its session no longer reading, is cut off in time, so neither waits for long.)
     let Ok(mut stdin) = tokio::time::timeout(limits.write, session.stdin.lock()).await else {
         return Err(Refused::Failed("another message is still being written".into()));

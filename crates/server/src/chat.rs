@@ -9,7 +9,7 @@ use axum::{
 use polybius_protocol::words::words;
 use polybius_protocol::{
     AddMember, Attachment, AttachmentKind, Channel, ChannelKind, EditChannel, EditMessage, Event, Id, LineAnchor, Message,
-    NewChannel, NewDirect, NewMessage, Push, Role, Thread, User, Workspace,
+    NewChannel, NewDirect, NewMessage, Push, Role, SentFrom, Thread, User, Workspace,
     access::{self, Act, Standing},
     words::Notice,
 };
@@ -32,7 +32,7 @@ const ICON_STYLES: &[&str] = &["linear", "bold", "bold-duotone", "line-duotone",
 /// The columns `message_from` reads, in order, with the thread's reply count and how many edits are kept.
 const MESSAGE_COLUMNS: &str = "m.id, m.channel_id, m.author_id, m.thread_root, m.body, m.created_at, m.edited_at,
      (SELECT COUNT(*) FROM messages r WHERE r.thread_root = m.id), m.push,
-     (SELECT COUNT(*) FROM message_edits e WHERE e.message_id = m.id AND e.n > 0)";
+     (SELECT COUNT(*) FROM message_edits e WHERE e.message_id = m.id AND e.n > 0), m.sent_from";
 
 /// What the `push` column of a notice of Polybius's own holds (see `post_notice`) when it keeps no words, instead of a
 /// push.
@@ -87,6 +87,7 @@ fn message_from(row: &turso::Row) -> turso::Result<Message> {
         permission: None,
         by_polybius,
         notice,
+        sent_from: row.get::<Option<String>>(10)?.and_then(|json| serde_json::from_str(&json).ok()),
     })
 }
 
@@ -854,10 +855,14 @@ pub async fn post_message(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
     Path(id): Path<Id>,
+    headers: axum::http::HeaderMap,
     Json(form): Json<NewMessage>,
 ) -> ApiResult<(StatusCode, Json<Message>)> {
+    // The device it is sent from, as the page names it.
+    let key = headers.get(polybius_protocol::DEVICE_HEADER).and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
     to_completion(async move {
-        let (message, channel) = post_as(&state, id, &me, form).await?;
+        let sent_from = crate::devices::sent_from(&state.accounts, me.id, &key).await;
+        let (message, channel) = post_as_from(&state, id, &me, form, sent_from).await?;
         crate::agents::consider(&state, &channel, &message, &me);
         Ok((StatusCode::CREATED, Json(message)))
     })
@@ -865,7 +870,19 @@ pub async fn post_message(
 }
 
 /// Posts a message as `me` (a person, or an agent) in the conversation `id`, and tells everyone concerned.
+#[cfg(test)]
 pub async fn post_as(state: &AppState, id: Id, me: &User, form: NewMessage) -> ApiResult<(Message, Channel)> {
+    post_as_from(state, id, me, form, None).await
+}
+
+/// As `post_as`, sent from the device `sent_from`.
+async fn post_as_from(
+    state: &AppState,
+    id: Id,
+    me: &User,
+    form: NewMessage,
+    sent_from: Option<SentFrom>,
+) -> ApiResult<(Message, Channel)> {
     let anchor = match &form.anchor {
         Some(new) => {
             // What costs nothing is checked before the repository is read.
@@ -875,7 +892,7 @@ pub async fn post_as(state: &AppState, id: Id, me: &User, form: NewMessage) -> A
         }
         None => None,
     };
-    post_anchored(state, id, me, form, anchor).await
+    post_anchored_from(state, id, me, form, anchor, sent_from).await
 }
 
 /// A message's attachments (each once, at most 20) and its text (none, if it is only its attachments).
@@ -924,6 +941,18 @@ pub async fn post_anchored(
     form: NewMessage,
     anchor: Option<LineAnchor>,
 ) -> ApiResult<(Message, Channel)> {
+    post_anchored_from(state, id, me, form, anchor, None).await
+}
+
+/// As `post_anchored`, sent from the device `sent_from` (kept with the message).
+async fn post_anchored_from(
+    state: &AppState,
+    id: Id,
+    me: &User,
+    form: NewMessage,
+    anchor: Option<LineAnchor>,
+    sent_from: Option<SentFrom>,
+) -> ApiResult<(Message, Channel)> {
     let (attachments, body) = clean_form(&form)?;
     let elsewhere = || ApiError::BadRequest("A line is commented on in its pull request's thread.".into());
     if anchor.is_some() && form.thread_root.is_none() {
@@ -957,9 +986,11 @@ pub async fn post_anchored(
     let body = place_files(&state.db, me.id, &attachments, body).await?;
     let message_id = {
         let conn = state.db.conn().await;
+        let sent_from = sent_from.and_then(|d| serde_json::to_string(&d).ok());
         conn.execute(
-            "INSERT INTO messages (channel_id, author_id, thread_root, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            (id, me.id, thread_root, body.as_str(), now()),
+            "INSERT INTO messages (channel_id, author_id, thread_root, body, created_at, sent_from)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            (id, me.id, thread_root, body.as_str(), now(), sent_from),
         )
         .await?;
         conn.last_insert_rowid()
@@ -1795,6 +1826,26 @@ mod tests {
         // With words left, its last file may go.
         let edited = edit(ada, "# Groceries".into(), Vec::new(), vec![3]).await.unwrap().0;
         assert_eq!((edited.body.as_str(), edited.attachments.len()), ("# Groceries", 0));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_message_keeps_the_device_it_was_sent_from() {
+        let (state, data, users) = crate::deploy::tests::people("sent-from").await;
+        let (ada, bo) = (&users[0], &users[1]);
+        let channel = make_channel(&state, ada, "Design", "", None, vec![bo.id]).await.unwrap();
+        let form = |body: &str| NewMessage { body: body.into(), thread_root: None, attachments: Vec::new(), anchor: None };
+        let phone = SentFrom { kind: polybius_protocol::Device::Phone, name: "iPhone".into() };
+        let (sent, _) = post_as_from(&state, channel.id, ada, form("From my phone."), Some(phone.clone())).await.unwrap();
+        assert_eq!(sent.sent_from.as_ref(), Some(&phone));
+        assert_eq!(message_by_id(&state.db, sent.id).await.unwrap().unwrap().sent_from, Some(phone));
+        // None known (an agent's, a page too old to say).
+        let (plain, _) = post_as(&state, channel.id, bo, form("Hi.")).await.unwrap();
+        assert_eq!(plain.sent_from, None);
+        // A browser's id the person never connected with names no device.
+        assert_eq!(crate::devices::sent_from(&state.accounts, ada.id, "unknown-browser-key").await, None);
+        assert_eq!(crate::devices::sent_from(&state.accounts, ada.id, "").await, None);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
