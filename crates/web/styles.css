@@ -45,9 +45,9 @@
 
 	/* What only clips (overflow hidden) is a scroll container too, which a finger never scrolls; but Chromium (Chrome,
 	   Brave, Android's browsers) holds the gesture at it all the same when it is marked `contain`, so a swipe that
-	   starts on it scrolled nothing (a note's card, in its grid). Those let the gesture pass to what scrolls around
-	   them. */
-	body :where(.overflow-hidden, .truncate, .note-card, .note-card *) {
+	   starts on it scrolled nothing (a note's card, in its grid; an open note's text, as tall as its text). Those let
+	   the gesture pass to what scrolls around them. */
+	body :where(.overflow-hidden, .truncate, .note-card, .note-card *, .note-sheet, .note-sheet *) {
 		overscroll-behavior: auto;
 	}
 
