@@ -40,6 +40,7 @@ polybius-protocol = { workspace = true }
 # The texts a channel's published copy replaces (already built for the database's engine).
 # The speech-to-text model's own threads (two, so the server's processor stays shared).
 rayon = "1"
+ring = "0.17.14"
 regex = "1.13.1"
 reqwest = { version = "0.13.5", default-features = false, features = [
   "json",

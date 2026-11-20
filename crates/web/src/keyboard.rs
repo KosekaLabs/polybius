@@ -93,6 +93,12 @@ fn keep(prefs: Prefs) {
 
 /// The keyboard's card in the settings, for this device.
 pub fn keyboard_card() -> View {
+    crate::settings::card(tr("Keyboard"), tr("Polybius's keyboard, in the message box on a phone. On this device."), keyboard_controls())
+}
+
+/// The keyboard's choices for this device (its layout and its haptics), each applied at once: in its card in the
+/// settings, and at sign-up.
+pub fn keyboard_controls() -> View {
     let chosen = create_signal(prefs());
     let change = move |f: &dyn Fn(&mut Prefs)| {
         let mut next = chosen.get_untracked();
@@ -112,7 +118,7 @@ pub fn keyboard_card() -> View {
         crate::ui::choice(layouts, move || Some(chosen.get().layout), set_layout, "", tr("Layout"), tr("Layout"));
     let content = view! {
         div {
-            span(class="label") { (tr("Layout")) }
+            span(class="label") { (tr("Keyboard layout")) }
             (layout_choice)
             p(class="hint") { (tr("Automatic follows the language of the interface: AZERTY in French, QWERTY in English. Hold a letter for its accents.")) }
         }
@@ -124,7 +130,7 @@ pub fn keyboard_card() -> View {
             p(class="hint") { (tr("A light tap at each key, where the phone allows it (an iPhone does not let a page do it).")) }
         }
     };
-    crate::settings::card(tr("Keyboard"), tr("Polybius's keyboard, in the message box on a phone. On this device."), content)
+    content
 }
 
 #[cfg(test)]

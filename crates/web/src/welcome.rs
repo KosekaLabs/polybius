@@ -1,16 +1,18 @@
-//! The screen before signing in: sign in, or create an account with an invite (a link `/?invite=...` opens the
-//! sign-up form). Signing up asks the account (name, username, password) and how the agents' commits for the person
-//! are made (the name and address on them, signed or not, in their name or the agent's: see `commits.rs`); and, if they
-//! like, their language, theme, picture and GitHub account, each with what it would be anyway. All of it changes in
-//! the settings later.
+//! The screen before signing in: sign in with a passkey (or, for an account from before passkeys, with its password,
+//! once: it makes its passkey then), create an account with an invite (a link `/?invite=...` opens the sign-up form),
+//! or make a new passkey with a recovery link (`/?recover=...`). Signing up asks the account (name, username), how the
+//! agents' commits for the person are made (the name and address on them, signed or not, in their name or the
+//! agent's: see `commits.rs`), and, if they like, their language, theme, keyboard, picture and GitHub account, each
+//! with what it would be anyway, and shows the time zone found; then it makes their passkey, and the account with it.
+//! All of it changes in the settings later.
 
-use polybius_protocol::{LinkGithub, SignIn, SignUp, Theme, User};
+use polybius_protocol::{LinkGithub, PasskeyStart, Recover, RecoveryInfo, SignIn, SignUp, Theme, User};
 use sycamore::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::{
-    api, appearance,
+    api, appearance, passkeys,
     i18n::{self, Choice, Language, tr, trf},
     store::Store,
 };
@@ -88,11 +90,37 @@ async fn after_sign_up(store: Store, picture: Option<web_sys::File>, github: Str
     }
 }
 
+/// The recovery link in the address (`?recover=...`), if any.
+fn recovery_in_url() -> Option<String> {
+    let search = web_sys::window()?.location().search().ok()?;
+    web_sys::UrlSearchParams::new_with_str(&search).ok()?.get("recover").filter(|t| !t.is_empty())
+}
+
+/// What the screen asks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// Signing in with a passkey.
+    SignIn,
+    /// Signing in with a password: an account from before, which makes its passkey once in.
+    Password,
+    /// Making an account with an invite (and its passkey).
+    SignUp,
+    /// Making a new passkey with a recovery link.
+    Recover,
+}
+
 #[component]
 pub fn Welcome() -> View {
     let store = use_context::<Store>();
     let invite = invite_in_url();
-    let signing_up = create_signal(invite.is_some());
+    let recovery = recovery_in_url();
+    let step = create_signal(if recovery.is_some() {
+        Step::Recover
+    } else if invite.is_some() {
+        Step::SignUp
+    } else {
+        Step::SignIn
+    });
     let username = create_signal(String::new());
     let display_name = create_signal(String::new());
     let password = create_signal(String::new());
@@ -108,6 +136,19 @@ pub fn Welcome() -> View {
     let github = create_signal(String::new());
     let busy = create_signal(false);
     let problem = create_signal(None::<String>);
+    // Whose account a recovery link is for.
+    let recovering = create_signal(None::<RecoveryInfo>);
+    if let Some(token) = recovery.clone() {
+        spawn_local(async move {
+            let found = api::get::<RecoveryInfo>(&format!("/api/passkeys/recover/{}", crate::markdown::encode(&token))).await;
+            if recovering.is_alive() {
+                match found {
+                    Ok(info) => recovering.set(Some(info)),
+                    Err(e) => problem.set(Some(e.message)),
+                }
+            }
+        });
+    }
 
     let submit = move |e: web_sys::SubmitEvent| {
         e.prevent_default();
@@ -117,40 +158,71 @@ pub fn Welcome() -> View {
         busy.set(true);
         problem.set(None);
         let invite = invite.clone();
+        let recovery = recovery.clone();
         // (Whoever signs in lands in their own workspace, not the one this device showed someone before.)
         api::unset_workspace();
         spawn_local(async move {
-            let signing_in = !signing_up.get();
-            let result = match (signing_up.get(), invite) {
-                (true, Some(invite)) => {
-                    let form = SignUp {
+            let now = step.get();
+            let result = match (now, invite, recovery) {
+                (Step::SignUp, Some(invite), _) => {
+                    let mut form = SignUp {
                         invite,
                         username: username.get_clone(),
                         display_name: display_name.get_clone(),
-                        password: password.get_clone(),
+                        password: String::new(),
                         commit_name: commit_name.get_clone(),
                         commit_email: commit_email.get_clone(),
                         sign_commits: sign_commits.get(),
                         agents_commit: agents_commit.get(),
                         language: language.get().code().to_owned(),
+                        passkey: None,
                     };
-                    let made = api::post::<User>("/api/users", &form).await;
-                    if made.is_ok() {
-                        i18n::keep(language.get());
-                        after_sign_up(store, picture.get_clone(), github.get_clone()).await;
+                    // The passkey first (what the form asks is checked before it is asked for), then the account.
+                    let made = match api::post::<PasskeyStart>("/api/passkeys/sign-up/start", &form).await {
+                        Ok(started) => passkeys::make(started).await,
+                        Err(e) => Err(e),
+                    };
+                    match made {
+                        Ok(answer) => {
+                            form.passkey = Some(answer);
+                            let made = api::post::<User>("/api/users", &form).await;
+                            if made.is_ok() {
+                                i18n::keep(language.get());
+                                after_sign_up(store, picture.get_clone(), github.get_clone()).await;
+                            }
+                            made
+                        }
+                        Err(e) => Err(e),
                     }
-                    made
                 }
-                _ => {
+                (Step::Recover, _, Some(token)) => {
+                    let started =
+                        api::post::<PasskeyStart>("/api/passkeys/recover/start", &Recover { token: token.clone(), answer: None }).await;
+                    match started {
+                        Ok(started) => match passkeys::make(started).await {
+                            Ok(answer) => {
+                                let form = Recover { token, answer: Some(answer) };
+                                api::post::<User>("/api/passkeys/recover/finish", &form).await
+                            }
+                            Err(e) => Err(e),
+                        },
+                        Err(e) => Err(e),
+                    }
+                }
+                (Step::Password, _, _) => {
                     let form = SignIn { username: username.get_clone(), password: password.get_clone() };
                     api::post::<User>("/api/session", &form).await.map_err(|e| {
                         if e.status == 401 {
-                            api::ApiError { status: 401, message: tr("The username or the password is wrong.").into() }
+                            api::ApiError {
+                                status: 401,
+                                message: tr("The username or the password is wrong, or the account signs in with a passkey now.").into(),
+                            }
                         } else {
                             e
                         }
                     })
                 }
+                _ => passkeys::sign_in().await,
             };
             // The screen may be gone (an earlier sign-in already loaded the workspace).
             if !busy.is_alive() {
@@ -163,7 +235,7 @@ pub fn Welcome() -> View {
                         Ok(_) => {
                             // Someone with an account who opened an invite joins its workspace, and it opens; else the
                             // workspace replaces this screen.
-                            if signing_in
+                            if matches!(now, Step::SignIn | Step::Password)
                                 && let Some(invite) = invite_in_url()
                                 && crate::workspaces::accept(invite).await.is_ok()
                             {
@@ -191,6 +263,10 @@ pub fn Welcome() -> View {
         });
     };
     let has_invite = invite_in_url().is_some();
+    let go = move |to: Step| {
+        problem.set(None);
+        step.set(to);
+    };
 
     view! {
         div(class="app-root flex overflow-y-auto p-[var(--space)]") {
@@ -200,39 +276,51 @@ pub fn Welcome() -> View {
                 div(class="space-y-1") {
                     span(class="glass-chip grid h-12 w-12 place-items-center rounded-full") { img(src="/icons/icon.svg", alt="", class="h-6 w-6") }
                     h1(class="text-2xl font-semibold tracking-tight") {
-                        (if signing_up.get() { tr("Join the workspace") } else { tr("Sign in to Polybius") })
+                        (match step.get() {
+                            Step::SignUp => tr("Join the workspace"),
+                            Step::Recover => tr("Make a new passkey"),
+                            Step::SignIn | Step::Password => tr("Sign in to Polybius"),
+                        })
                     }
-                    (if signing_up.get() {
-                        view! { p(class="text-sm text-muted") { (tr("You were invited. Choose how you'll appear and sign in.")) } }
-                    } else {
-                        view! {}
+                    (match step.get() {
+                        Step::SignUp => view! { p(class="text-sm text-muted") { (tr("You were invited. Choose how you'll appear, then make your passkey: your face, your fingerprint or your device's code opens Polybius, with no password.")) } },
+                        Step::SignIn => view! { p(class="text-sm text-muted") { (tr("With your passkey: your face, your fingerprint or your device's code. On a computer without one, your phone can sign in for it.")) } },
+                        Step::Password => view! { p(class="text-sm text-muted") { (tr("For an account made before passkeys. Once in, you make your passkey, and the password goes.")) } },
+                        Step::Recover => view! {
+                            p(class="text-sm text-muted") {
+                                (match recovering.get_clone() {
+                                    Some(info) if info.valid => trf(
+                                        "This link makes a new passkey for {name} (@{username}). Your other devices will be signed out.",
+                                        &[("name", &info.display_name), ("username", &info.username)],
+                                    ),
+                                    Some(_) => tr("This recovery link is not valid: it was used, or it expired. Ask a head of your workspace for another.").to_owned(),
+                                    None => tr("One moment…").to_owned(),
+                                })
+                            }
+                        },
                     })
                 }
-                div(class="space-y-2") {
-                    (if signing_up.get() {
-                        field(tr("Your name"), "text", display_name, "name")
-                    } else {
-                        view! {}
-                    })
-                    (field(tr("Username"), "text", username, "username"))
-                    (field(
-                        tr("Password"),
-                        "password",
-                        password,
-                        if signing_up.get_untracked() { "new-password" } else { "current-password" },
-                    ))
-                    (if signing_up.get() {
-                        view! { p(class="hint") { (tr("At least 10 characters.")) } }
-                    } else {
-                        view! {}
-                    })
-                }
-                (if signing_up.get() {
+                (match step.get() {
+                    Step::SignUp => view! {
+                        div(class="space-y-2") {
+                            (field(tr("Your name"), "text", display_name, "name"))
+                            (field(tr("Username"), "text", username, "username"))
+                        }
+                    },
+                    Step::Password => view! {
+                        div(class="space-y-2") {
+                            (field(tr("Username"), "text", username, "username"))
+                            (field(tr("Password"), "password", password, "current-password"))
+                        }
+                    },
+                    Step::SignIn | Step::Recover => view! {},
+                })
+                (if step.get() == Step::SignUp {
                     commits_part(display_name, username, commit_name, commit_email, sign_commits, agents_commit)
                 } else {
                     view! {}
                 })
-                (if signing_up.get() { more_part(language, theme, picture, github) } else { view! {} })
+                (if step.get() == Step::SignUp { more_part(language, theme, picture, github) } else { view! {} })
                 (match problem.get_clone() {
                     Some(text) => view! { p(class="rounded bg-[var(--record-soft)] px-2 py-1 text-sm text-record") { (text) } },
                     None => view! {},
@@ -240,18 +328,39 @@ pub fn Welcome() -> View {
                 button(
                     r#type="submit",
                     class="btn btn-primary h-11 w-full",
-                    disabled=move || busy.get(),
+                    disabled=move || busy.get() || (step.get() == Step::Recover && !recovering.with(|r| r.as_ref().is_some_and(|i| i.valid))),
                 ) {
-                    (if busy.get() { tr("One moment…") } else if signing_up.get() { tr("Create my account") } else { tr("Sign in") })
+                    (if step.get() != Step::Password { crate::ui::icon("key", "h-[18px] w-[18px]") } else { view! {} })
+                    (if busy.get() {
+                        tr("One moment…")
+                    } else {
+                        match step.get() {
+                            Step::SignUp => tr("Make my passkey and join"),
+                            Step::Recover => tr("Make my new passkey"),
+                            Step::SignIn => tr("Sign in with a passkey"),
+                            Step::Password => tr("Sign in"),
+                        }
+                    })
                 }
+                (match step.get() {
+                    Step::SignIn => view! {
+                        button(r#type="button", class="btn w-full", on:click=move |_| go(Step::Password)) {
+                            (tr("My account has a password still"))
+                        }
+                    },
+                    Step::Password => view! {
+                        button(r#type="button", class="btn w-full", on:click=move |_| go(Step::SignIn)) { (tr("Sign in with a passkey")) }
+                    },
+                    Step::SignUp | Step::Recover => view! {},
+                })
                 (if has_invite {
                     view! {
                         button(
                             r#type="button",
                             class="btn w-full",
-                            on:click=move |_| { problem.set(None); signing_up.set(!signing_up.get()) },
+                            on:click=move |_| go(if step.get() == Step::SignUp { Step::SignIn } else { Step::SignUp }),
                         ) {
-                            (if signing_up.get() { tr("I already have an account") } else { tr("Use my invite instead") })
+                            (if step.get() == Step::SignUp { tr("I already have an account") } else { tr("Use my invite instead") })
                         }
                     }
                 } else {
@@ -332,23 +441,39 @@ fn more_part(
         }
     };
     let browser = i18n::browser_language().name();
+    let keyboard = crate::keyboard::keyboard_controls();
+    let zone = crate::whereabouts::time_zone().unwrap_or_else(|| tr("Unknown").to_owned());
     view! {
+        div(class="space-y-2") {
+            div(class="space-y-1/3") {
+                h2(class="text-base font-semibold tracking-tight") { (tr("Your settings")) }
+                p(class="text-sm text-muted") { (tr("Each applies at once, and changes in the settings later.")) }
+            }
+            div(class="space-y-1/2") {
+                div(class="flex flex-wrap items-center justify-between gap-1") {
+                    span(class="label mb-0") { (tr("Language")) }
+                    (language_control)
+                }
+                p(class="hint") {
+                    (trf("Automatic follows the browser's language ({language} here).", &[("language", &browser)]))
+                }
+            }
+            div(class="flex flex-wrap items-center justify-between gap-1") {
+                span(class="label mb-0") { (tr("Theme")) }
+                (theme_control)
+            }
+            (keyboard)
+            div(class="space-y-1/2") {
+                div(class="flex flex-wrap items-center justify-between gap-1") {
+                    span(class="label mb-0") { (tr("Time zone")) }
+                    span(class="text-sm") { (zone) }
+                }
+                p(class="hint") { (tr("Found on this device, and kept current as you travel: every time is shown to you in it, and the agents give theirs in it too.")) }
+            }
+        }
         details(class="group space-y-2") {
             summary(class="cursor-pointer select-none text-sm text-muted hover:text-text") { (tr("More, if you like")) }
             div(class="space-y-2 pt-1") {
-                div(class="space-y-1/2") {
-                    div(class="flex flex-wrap items-center justify-between gap-1") {
-                        span(class="label mb-0") { (tr("Language")) }
-                        (language_control)
-                    }
-                    p(class="hint") {
-                        (trf("Automatic follows the browser's language ({language} here).", &[("language", &browser)]))
-                    }
-                }
-                div(class="flex flex-wrap items-center justify-between gap-1") {
-                    span(class="label mb-0") { (tr("Theme")) }
-                    (theme_control)
-                }
                 div(class="flex flex-wrap items-center justify-between gap-1") {
                     span(class="label mb-0") { (tr("Picture")) }
                     div(class="flex flex-wrap items-center gap-1") {

@@ -524,17 +524,19 @@ pub(crate) mod tests {
         let second = create(&install, Some(&ada), "second", "Second").await.unwrap();
         // Cy signs up with an invite to the second workspace (through the first's router, as an old page would).
         let invite = crate::auth::create_invite(&second, Some(ada.id)).await.unwrap();
-        let form = polybius_protocol::SignUp {
+        let mut form = polybius_protocol::SignUp {
             invite: invite.token,
             username: "cy".into(),
             display_name: "Cy".into(),
-            password: "a long password".into(),
+            password: String::new(),
             commit_name: String::new(),
             commit_email: String::new(),
             sign_commits: false,
             agents_commit: true,
             language: String::new(),
+            passkey: None,
         };
+        crate::passkeys::device::passkey_for(&first, &mut form, &crate::passkeys::device::Device::new(9)).await;
         let jar = axum_extra::extract::cookie::CookieJar::new();
         let (_, Json(cy)) = crate::auth::sign_up(State(first.clone()), jar, Json(form)).await.unwrap();
         let ada = crate::auth::user_by_id(&second.db, ada.id).await.unwrap().unwrap();

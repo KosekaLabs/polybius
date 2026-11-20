@@ -1049,11 +1049,64 @@ pub struct EditSpace {
     pub agent_reads_own_channels: Option<bool>,
 }
 
-/// What `POST /api/session` takes to sign in.
+/// What `POST /api/session` takes to sign in with a password: only an account that has no passkey yet, which then
+/// makes one (Polybius signs in with passkeys, and the password goes once there is one).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SignIn {
     pub username: String,
     pub password: String,
+}
+
+/// A passkey ceremony begun (`POST /api/passkeys/.../start`): its id, to give back with the answer, and the options for
+/// the browser (`navigator.credentials.create` or `.get`), as WebAuthn's JSON (byte strings in base64url), as text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyStart {
+    pub ceremony: String,
+    pub options: String,
+}
+
+/// The browser's answer to a passkey ceremony: its id, the credential as WebAuthn's JSON (byte strings in base64url), as
+/// text, and, for a passkey made, the name it is shown by (the device it was made on, as the page says it).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyAnswer {
+    pub ceremony: String,
+    pub credential: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+/// What `POST /api/passkeys/recover/start` and `.../finish` take: the recovery link's token, and, to finish, the answer.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Recover {
+    pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<PasskeyAnswer>,
+}
+
+/// A passkey of the person's (`GET /api/me/passkeys`): its id, the name it is shown by, when it was made and last used.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Passkey {
+    pub id: String,
+    pub name: String,
+    pub created_at: Timestamp,
+    pub last_used_at: Option<Timestamp>,
+}
+
+/// A recovery link a head made for someone who lost their passkeys (`POST /api/users/{id}/recovery`): whoever opens it
+/// (`/?recover=<token>`) makes a new passkey for that account, once, until it expires; every other session of theirs
+/// then ends.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Recovery {
+    pub token: String,
+    pub expires_at: Timestamp,
+}
+
+/// What `GET /api/passkeys/recover/{token}` answers: whose account the link is for, and whether it can still be used.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryInfo {
+    pub username: String,
+    pub display_name: String,
+    pub valid: bool,
 }
 
 /// What `POST /api/users` takes to create an account with an invite: the account, and how the commits made for the
@@ -1080,6 +1133,10 @@ pub struct SignUp {
     /// The language of their interface (`EditProfile::language`; empty: the browser's).
     #[serde(default)]
     pub language: String,
+    /// The passkey made for the account (`POST /api/passkeys/sign-up/start` began it): an account is made only with
+    /// one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passkey: Option<PasskeyAnswer>,
 }
 
 /// A switch that is on unless said otherwise.
@@ -1730,12 +1787,17 @@ pub struct MonitorHolder {
     pub granted_by: Option<Id>,
 }
 
-/// What `PUT /api/admins/{user_id}` takes (an admin): whether that person is an admin, and the password of the one
-/// deciding, typed again.
+/// What `PUT /api/admins/{user_id}` takes (an admin): whether that person is an admin, and the one deciding confirming
+/// it is them: with one of their passkeys, or their password typed again.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AdminGrant {
     pub admin: bool,
+    /// The password of the one deciding, if their account still has one.
+    #[serde(default)]
     pub password: String,
+    /// Else one of their passkeys, signing a confirmation (`POST /api/me/passkeys/confirm` began it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passkey: Option<PasskeyAnswer>,
 }
 
 /// What `PUT /api/parties/{user_id}/head` takes (a head): whether that person is a head of the workspace.

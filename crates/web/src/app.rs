@@ -482,6 +482,8 @@ pub fn App() -> View {
             },
             Phase::SignedOut => view! { Welcome() },
             Phase::Ready => view! {
+                // (An account from before passkeys makes its passkey first.)
+                crate::passkeys::MakePasskey()
                 div(class="app-root") {
                     // On a phone the sidebar slides in over the conversation, over a blur that follows it in and out
                     // (a finger dragging it included); from md up it stays.

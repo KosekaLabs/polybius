@@ -7,7 +7,7 @@
 //! address, only the address on one's commits, which it suggests.
 
 use polybius_protocol::{
-    Address, AgentCode, AgentSetup, AgentSignIn, Backup, Backups, ChangePassword, EditAddress, EditAgent, EditBackups,
+    Address, AgentCode, AgentSetup, AgentSignIn, Backup, Backups, EditAddress, EditAgent, EditBackups,
     EditProfile, EditSpace, Invite, LinkGithub, Mode, Space, Theme, User, access::Act,
 };
 use sycamore::prelude::*;
@@ -495,64 +495,6 @@ fn notifications_card(store: Store) -> View {
         }
     };
     card(tr("Notifications"), "", content)
-}
-
-fn password(store: Store) -> View {
-    let current = create_signal(String::new());
-    let new = create_signal(String::new());
-    let again = create_signal(String::new());
-    let busy = create_signal(false);
-    let change = move |e: web_sys::SubmitEvent| {
-        e.prevent_default();
-        if new.with(|n| again.with(|a| n != a)) {
-            store.notice.set(Some(tr("The two new passwords differ.").into()));
-            return;
-        }
-        busy.set(true);
-        let form = ChangePassword { current: current.get_clone(), new: new.get_clone() };
-        spawn_local(async move {
-            let result = api::post::<()>("/api/me/password", &form).await;
-            if busy.is_alive() {
-                busy.set(false);
-            }
-            match result {
-                Ok(()) => {
-                    if current.is_alive() {
-                        current.set(String::new());
-                        new.set(String::new());
-                        again.set(String::new());
-                    }
-                    store.notice.set(Some(tr("Your password is changed. Your other devices were signed out.").into()));
-                }
-                Err(e) => store.fail(e),
-            }
-        });
-    };
-    let ready = move || !busy.get() && current.with(|c| !c.is_empty()) && new.with(|n| n.chars().count() >= 10);
-    let content = view! {
-        form(class="space-y-2", on:submit=change) {
-            input(r#type="text", autocomplete="username", class="hidden", value=store.me.with_untracked(|m| m.as_ref().map(|u| u.username.clone()).unwrap_or_default()))
-            label(class="block") {
-                span(class="label") { (tr("Current password")) }
-                input(class="field", r#type="password", autocomplete="current-password", bind:value=current)
-            }
-            div(class="grid gap-2 sm:grid-cols-2") {
-                label(class="block") {
-                    span(class="label") { (tr("New password")) }
-                    input(class="field", r#type="password", autocomplete="new-password", bind:value=new)
-                }
-                label(class="block") {
-                    span(class="label") { (tr("Once more")) }
-                    input(class="field", r#type="password", autocomplete="new-password", bind:value=again)
-                }
-            }
-            div(class="setting-row") {
-                p(class="hint mt-0") { (tr("At least 10 characters. Your other devices will be signed out.")) }
-                button(r#type="submit", class="btn btn-primary", disabled=move || !ready()) { (tr("Change it")) }
-            }
-        }
-    };
-    card(tr("Password"), "", content)
 }
 
 fn appearance_card() -> View {
@@ -1452,7 +1394,7 @@ pub fn Settings() -> View {
     let keyboard = crate::keyboard::keyboard_card();
     let devices = crate::devices::devices_card(store);
     let notifications = notifications_card(store);
-    let password_card = password(store);
+    let password_card = crate::passkeys::passkeys_card(store);
     // The workspace's, for its heads; the server's, for its admins.
     let shown = |on: bool, card: &dyn Fn() -> View| {
         if on {

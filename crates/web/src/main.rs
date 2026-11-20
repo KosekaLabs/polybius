@@ -43,6 +43,7 @@ mod notify;
 mod open_folders;
 mod page;
 mod parties;
+mod passkeys;
 mod player;
 mod profile;
 mod providers;
