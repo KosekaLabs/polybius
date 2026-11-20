@@ -874,5 +874,206 @@ await test("a message edited keeps its own button and has no send bar", () => {
 	box.destroy()
 })
 
+// ---- Files moved in the text, as pictures in a document ----------------------------------------------------------
+
+// The screen, for the moves: a point at x is over the offset x / 10 of the text (as `caretRangeFromPoint` says).
+function screenOf(P, editor) {
+	document.caretRangeFromPoint = (x) => {
+		const point = P.pointIn(editor, P.scanEditor(editor), Math.floor(x / 10))
+		return {startContainer: point.node, startOffset: point.offset}
+	}
+	return () => delete document.caretRangeFromPoint
+}
+
+const imageOf = (n) => ({key: `i${n}`, name: `p${n}.png`, mime: "image/png", size: 10, kind: "image", url: `blob:p${n}`})
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const keyOf = (key, mods = {}) => ({key, shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, isComposing: false, keyCode: 0, ...mods})
+
+await test("a picture in the text stands as a miniature, another file as a pill", () => {
+	const b = mountVoice(linux, "a @F b @F", [imageOf(1), {key: "d", name: "notes.pdf", mime: "application/pdf", size: 9, kind: "file"}])
+	const [picture, other] = b.editor.querySelectorAll(".pbx-chip")
+	assert.ok(picture.classList.contains("pbx-shot"))
+	assert.equal(picture.querySelector("img").src, "blob:p1")
+	assert.ok(!other.classList.contains("pbx-shot"))
+	b.box.destroy()
+})
+
+await test("a mouse moves a file in the text: pressed, dragged, let go; the text makes way for it as it goes", () => {
+	const b = mountVoice(linux, "ab @F cd ef", [imageOf(1)])
+	const forget = screenOf(linux, b.editor)
+	try {
+		const chip = b.editor.querySelector(".pbx-chip")
+		const down = b.editor.dispatch("pointerdown", {target: chip, pointerType: "mouse", button: 0, pointerId: 3, isPrimary: true, clientX: 35, clientY: 0})
+		assert.ok(down.defaultPrevented, "no text selected, nothing dragged by the browser")
+		// Within the slop: a press, nothing moves.
+		document.dispatch("pointermove", {pointerId: 3, clientX: 39, clientY: 0})
+		assert.equal(b.shown(), "ab @F cd ef")
+		assert.ok(!chip.hasAttribute("data-moving"))
+		// Dragged: it goes where the pointer is, at once.
+		document.dispatch("pointermove", {pointerId: 3, clientX: 85, clientY: 0})
+		assert.ok(chip.hasAttribute("data-moving"))
+		assert.equal(b.shown(), "ab  cd @Fef")
+		const changes = b.named("onChange").length
+		document.dispatch("pointermove", {pointerId: 3, clientX: 15, clientY: 0})
+		assert.equal(b.shown(), "a@Fb  cd ef")
+		// The same node goes along (a picture is not drawn again, a voice message keeps playing).
+		assert.equal(b.editor.querySelector(".pbx-chip"), chip)
+		assert.equal(b.named("onChange").length, changes, "said once it is let go, not at every step")
+		document.dispatch("pointerup", {pointerId: 3, clientX: 15, clientY: 0})
+		assert.ok(!chip.hasAttribute("data-moving"))
+		assert.equal(b.shown(), "a@Fb  cd ef")
+		const [, content] = b.named("onChange").at(-1)
+		assert.equal(content.text.replaceAll(linux.OBJECT, "@F"), "a@Fb  cd ef")
+		assert.equal(content.files[0].key, "i1")
+		// One step to undo.
+		b.editor.dispatch("keydown", keyOf("z", {ctrlKey: true}))
+		assert.equal(b.shown(), "ab @F cd ef")
+	} finally {
+		forget()
+		b.box.destroy()
+	}
+})
+
+await test("files keep their order among themselves as one moves past another", () => {
+	const b = mountVoice(linux, "@F x @F", [imageOf(1), imageOf(2)])
+	const forget = screenOf(linux, b.editor)
+	try {
+		const first = b.editor.querySelectorAll(".pbx-chip")[0]
+		b.editor.dispatch("pointerdown", {target: first, pointerType: "mouse", button: 0, pointerId: 1, isPrimary: true, clientX: 5, clientY: 0})
+		document.dispatch("pointermove", {pointerId: 1, clientX: 55, clientY: 0})
+		document.dispatch("pointerup", {pointerId: 1, clientX: 55, clientY: 0})
+		assert.equal(b.shown(), " x @F@F")
+		assert.deepEqual(plain(b.box.getContent().files.map((file) => file.key)), ["i2", "i1"])
+	} finally {
+		forget()
+		b.box.destroy()
+	}
+})
+
+await test("Escape puts a file being moved back where it was, and nothing is said", () => {
+	const b = mountVoice(linux, "ab @F cd", [imageOf(1)])
+	const forget = screenOf(linux, b.editor)
+	try {
+		const chip = b.editor.querySelector(".pbx-chip")
+		const changes = b.named("onChange").length
+		b.editor.dispatch("pointerdown", {target: chip, pointerType: "mouse", button: 0, pointerId: 2, isPrimary: true, clientX: 35, clientY: 0})
+		document.dispatch("pointermove", {pointerId: 2, clientX: 5, clientY: 0})
+		assert.equal(b.shown(), "@Fab  cd")
+		const escape = b.editor.dispatch("keydown", keyOf("Escape"))
+		assert.ok(escape.defaultPrevented)
+		assert.equal(b.shown(), "ab @F cd")
+		document.dispatch("pointerup", {pointerId: 2, clientX: 5, clientY: 0})
+		assert.equal(b.shown(), "ab @F cd")
+		assert.equal(b.named("onChange").length, changes)
+		// A pointer the browser takes back does the same.
+		b.editor.dispatch("pointerdown", {target: chip, pointerType: "mouse", button: 0, pointerId: 4, isPrimary: true, clientX: 35, clientY: 0})
+		document.dispatch("pointermove", {pointerId: 4, clientX: 85, clientY: 0})
+		document.dispatch("pointercancel", {pointerId: 4})
+		assert.equal(b.shown(), "ab @F cd")
+	} finally {
+		forget()
+		b.box.destroy()
+	}
+})
+
+await test("a voice message moves too, and its lift does not play it; its bars seek and never move it", () => {
+	const b = mountVoice(linux, "hi @F there", [voiceOf(5)])
+	const forget = screenOf(linux, b.editor)
+	try {
+		const chip = b.editor.querySelector(".pbx-chip")
+		const play = b.part(chip, "play")
+		b.editor.dispatch("pointerdown", {target: play, pointerType: "mouse", button: 0, pointerId: 1, isPrimary: true, clientX: 35, clientY: 0})
+		document.dispatch("pointermove", {pointerId: 1, clientX: 115, clientY: 0})
+		document.dispatch("pointerup", {pointerId: 1, clientX: 115, clientY: 0})
+		assert.equal(b.shown(), "hi  there@F")
+		b.click(play)
+		assert.equal(b.named("onPlay").length, 0, "the click its lift brings plays nothing")
+		// Pressed on its bars: it seeks, where it is.
+		const bars = b.part(chip, "bars")
+		b.editor.dispatch("pointerdown", {target: bars, pointerType: "mouse", button: 0, pointerId: 2, isPrimary: true, clientX: 5, clientY: 0})
+		document.dispatch("pointermove", {pointerId: 2, clientX: 25, clientY: 0})
+		document.dispatch("pointerup", {pointerId: 2, clientX: 25, clientY: 0})
+		assert.equal(b.shown(), "hi  there@F")
+		assert.ok(!chip.hasAttribute("data-moving"))
+	} finally {
+		forget()
+		b.box.destroy()
+	}
+})
+
+await test("a mouse pressed on a voice message's play and let go without moving plays it", () => {
+	const b = mountVoice(linux, "hi @F", [voiceOf(5)])
+	try {
+		const chip = b.editor.querySelector(".pbx-chip")
+		const play = b.part(chip, "play")
+		// (The last move's click guard has long passed: a fresh box.)
+		b.editor.dispatch("pointerdown", {target: play, pointerType: "mouse", button: 0, pointerId: 1, isPrimary: true, clientX: 35, clientY: 0})
+		document.dispatch("pointerup", {pointerId: 1, clientX: 35, clientY: 0})
+		b.click(play)
+		assert.equal(b.named("onPlay").length, 1)
+		assert.equal(b.shown(), "hi @F")
+	} finally {
+		b.box.destroy()
+	}
+})
+
+await test("a finger held on a file lifts it, then moves it; a finger that moves first scrolls, and a tap stays a tap", async () => {
+	const b = mountVoice(linux, "ab @F cd ef", [imageOf(1)])
+	const forget = screenOf(linux, b.editor)
+	try {
+		const chip = b.editor.querySelector(".pbx-chip")
+		const down = (id, x) => {
+			b.editor.dispatch("pointerdown", {target: chip, pointerType: "touch", button: 0, pointerId: id, isPrimary: true, clientX: x * 10 + 5, clientY: 0})
+			b.editor.dispatch("touchstart", {target: chip, touches: [{clientX: x * 10 + 5, clientY: 0}]})
+		}
+		// Moved at once: a scroll; nothing moves, and the text is let scroll.
+		down(1, 3)
+		const scroll = b.editor.dispatch("touchmove", {target: chip, touches: [{clientX: 35, clientY: 40}]})
+		assert.ok(!scroll.defaultPrevented)
+		await sleep(400)
+		assert.ok(!chip.hasAttribute("data-moving"))
+		b.editor.dispatch("touchend", {target: chip, touches: []})
+		assert.equal(b.shown(), "ab @F cd ef")
+		// Held: lifted; then it follows the finger, the text kept from scrolling.
+		down(2, 3)
+		await sleep(400)
+		assert.ok(chip.hasAttribute("data-moving"))
+		const moved = b.editor.dispatch("touchmove", {target: chip, touches: [{clientX: 105, clientY: 0}]})
+		assert.ok(moved.defaultPrevented)
+		assert.equal(b.shown(), "ab  cd ef@F")
+		const lift = b.editor.dispatch("touchend", {target: chip, touches: []})
+		assert.ok(lift.defaultPrevented, "its lift brings no click")
+		assert.ok(!chip.hasAttribute("data-moving"))
+		assert.equal(b.shown(), "ab  cd ef@F")
+		assert.equal(b.host.querySelector(".pbx-preview[data-shown]"), null, "no preview from its lift")
+		// A short tap: its preview, and nothing moves.
+		await sleep(450)
+		down(3, 3)
+		b.editor.dispatch("touchend", {target: chip, touches: []})
+		assert.equal(b.shown(), "ab  cd ef@F")
+	} finally {
+		forget()
+		b.box.destroy()
+	}
+})
+
+await test("a recording stays where it records", () => {
+	const b = mountVoice(linux, "hello world", [])
+	const forget = screenOf(linux, b.editor)
+	try {
+		b.place(5)
+		b.box.setRecording({state: "recording", label: "0:01"})
+		const chip = b.editor.querySelector(".pbx-rec-chip")
+		b.editor.dispatch("pointerdown", {target: chip, pointerType: "mouse", button: 0, pointerId: 1, isPrimary: true, clientX: 55, clientY: 0})
+		document.dispatch("pointermove", {pointerId: 1, clientX: 5, clientY: 0})
+		document.dispatch("pointerup", {pointerId: 1, clientX: 5, clientY: 0})
+		assert.ok(!chip.hasAttribute("data-moving"))
+		assert.equal(plain(b.box.getContent()).voiceAt, 6)
+	} finally {
+		forget()
+		b.box.destroy()
+	}
+})
+
 console.log(`${checks} passed, ${failures} failed`)
 process.exit(failures ? 1 : 0)
