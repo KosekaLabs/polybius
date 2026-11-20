@@ -4,11 +4,6 @@ Open requests for Polybius, newest batch first. From 2026-11-18 they are **Monda
 
 **Before any change:** read `AGENTS.md` (its rules, among them "Content flows behind, never cut"), `Base.md`, `Blueprint.md` and the end of `Log.md`, and understand the parts of the code a request touches before writing any (Amon's wish: a thorough understanding first).
 
-## 2026-11-20, from Amon (12:58 UTC, msg 2566, from his phone; screenshots in Monday's inbox 2566)
-
-5. **The caret** in the message box sometimes jumps and disappears when moved to the box's edge.
-6. **The send bar** (phones only) shows only while the keyboard is up; tapping it sends the message. Some words hide in the box and sentences show cut, until one writes on.
-
 ## 2026-11-19, from Amon (00:36–01:11 UTC), first of all
 
 2. **Notices and tools, everywhere (Amon, 00:49 and 01:11, a principle for every agent):** whatever Polybius can tell an agent, it tells as a very small notice in its context, and the agent can also ask for the same thing with a tool (as a message's notice and `read`; someone writing to it and `presence`). His three ideas are built (`Log.md`, 14:35: its sessions' ends across sessions, a branch of its merged by someone, a card it waits on decided). Keep expanding it, and build any other tool that makes agents more capable.
