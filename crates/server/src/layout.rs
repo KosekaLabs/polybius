@@ -445,6 +445,12 @@ impl Layout {
         name.into()
     }
 
+    /// Where the installation keeps the models it runs itself (the speech-to-text model's files, `whisper-base/`): the
+    /// program's folder in the new layout, the data folder in the legacy one.
+    pub fn models(&self) -> PathBuf {
+        self.home().unwrap_or_else(|| self.data()).join("models")
+    }
+
     /// Where attachments are kept, each named by its id.
     pub fn files(&self) -> PathBuf {
         self.root().join("files")
