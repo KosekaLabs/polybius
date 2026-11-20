@@ -697,7 +697,12 @@ mod tests {
         assert_eq!(placed, vec![3, 1]);
         assert!(html.contains("<code>notes.pdf</code>"), "{html}");
         assert_eq!(html.matches(r#"class="file-chip""#).count(), 1);
-        assert!(html.contains(r#"<span class="voice-chip" role="button" tabindex="0" data-voice="3" data-ms="0" data-channel="7" data-author="8""#), "{html}");
+        assert!(
+            html.contains(
+                r#"<span class="voice-chip" role="group" data-voice="3" data-ms="0" data-channel="7" data-author="8""#
+            ),
+            "{html}"
+        );
         assert!(!html.contains('\u{FFFC}'));
         // A message that is one voice message alone places none: its full player shows.
         let (html, placed) = render_message(&format!(" {} ", mark(3)), &[], &files, None);

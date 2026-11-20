@@ -1896,21 +1896,8 @@
 		animation: blink 1.1s ease-in-out infinite;
 	}
 
-	/* A voice message being recorded (`composer.rs`): its controls centred, opening out from the middle, on the line
-	   the box's buttons stand on: throw it away on the left, its sound bars and length in a pill (a tap ends it into the
-	   text). They take the message box's place while it records: the box (its +, its words, its record button) hides. */
-	.recording > .prompt-host {
-		display: none;
-	}
-
-	.rec-row {
-		display: flex;
-		align-items: center;
-		justify-content: center;
-		gap: var(--space-1-2);
-		height: var(--prompt-line);
-	}
-
+	/* A voice message being recorded in notes to self (`self_notes.rs`): throw it away, its sound bars and length in a
+	   pill, and send. */
 	.rec-round,
 	.rec-pill {
 		display: inline-flex;
@@ -2018,124 +2005,6 @@
 
 	.rec-bars.still > span:nth-child(3) {
 		transform: scaleY(1);
-	}
-
-	/* A voice message's face, in its message (attachments.rs): a pill holding what is left to hear, play and pause,
-	   its bars (pressed and dragged, they scrub; what has played shows full, the rest faint), its length, and its
-	   speed. */
-	.voice-face {
-		display: inline-flex;
-		align-items: center;
-		gap: var(--space-1-2);
-		max-width: 100%;
-		height: 2.25rem;
-		padding: 0 var(--space-1-3);
-		border-radius: 9999px;
-		background-color: var(--hover);
-		color: rgb(var(--text));
-		font-size: 0.8125rem;
-	}
-
-	.voice-play {
-		display: grid;
-		flex: none;
-		place-items: center;
-		width: 1.75rem;
-		height: 1.75rem;
-		border-radius: 9999px;
-		background-color: rgb(var(--text));
-		color: rgb(var(--bg));
-		transition: transform var(--fast) var(--ease);
-	}
-
-	.voice-play:active {
-		transform: scale(0.92);
-	}
-
-	.voice-play:focus-visible,
-	.voice-bars:focus-visible {
-		outline: none;
-		box-shadow: 0 0 0 1.5px rgb(var(--accent) / 0.55);
-	}
-
-	/* The bars: two lines of the same bars, the full one over the faint one, cut where it has played (clip-path, set
-	   as it plays). The whole height is the bars' to press. */
-	.voice-bars {
-		position: relative;
-		flex: 0 1 auto;
-		min-width: 4rem;
-		height: 100%;
-		border-radius: 6px;
-		cursor: pointer;
-		touch-action: none;
-		user-select: none;
-		-webkit-user-select: none;
-	}
-
-	.voice-bars-line {
-		display: flex;
-		align-items: center;
-		gap: 2px;
-		height: 100%;
-		pointer-events: none;
-	}
-
-	.voice-bars-line.full {
-		position: absolute;
-		inset: 0;
-	}
-
-	.voice-bars-line > span {
-		flex: none;
-		width: 2px;
-		max-height: 16px;
-		border-radius: 9999px;
-		background-color: currentColor;
-		transition: transform var(--fast) var(--ease);
-	}
-
-	.voice-bars-line.faint > span {
-		opacity: 0.35;
-	}
-
-	.voice-bars.dragging .voice-bars-line > span {
-		transform: scaleY(1.15);
-	}
-
-	.voice-time {
-		flex: none;
-		min-width: 2.25rem;
-		color: rgb(var(--muted));
-		font-variant-numeric: tabular-nums;
-	}
-
-	/* What is left to hear, left of play, its figures against the button. */
-	.voice-left {
-		text-align: right;
-	}
-
-	.voice-speed {
-		min-width: 2.5rem;
-		height: 1.75rem;
-		padding: 0 var(--space-1-3);
-		border-radius: 9999px;
-		color: rgb(var(--muted));
-		font-variant-numeric: tabular-nums;
-		transition:
-			background-color var(--fast) var(--ease),
-			color var(--fast) var(--ease);
-	}
-
-	.voice-speed:hover,
-	.voice-speed:focus-visible {
-		outline: none;
-		background-color: var(--hover);
-		color: rgb(var(--text));
-	}
-
-	/* A voice message in its message: the face, then its transcript's buttons under it. */
-	.voice-message {
-		max-width: 28rem;
 	}
 
 	.rec-pill.paused .rec-time {
@@ -2717,68 +2586,156 @@
 		-webkit-tap-highlight-color: transparent;
 	}
 
-	/* A voice message placed in a message's text, where it was recorded (`attachments::voice_chip_html`): a pill like
-	   a file's, wrapping like a word, with play (pause while it plays), its bars and its length. A tap plays or pauses
-	   it in the one player (`player::listen_for_voice_chips`); the bars fill as it plays (`--played`, from 0 to 1). */
+	/* A voice message's element, the same wherever it shows: alone in its message, placed in its text where it was
+	   recorded, in notes to self (`attachments::voice_chip_html`; the message box draws its own alike, `prompt.css`).
+	   A pill holding what is left to hear, play (pause while it plays), its bars (pressed and dragged, they go to that
+	   point; what has played shows full, the rest faint, `--played` from 0 to 1), its length, its speed, and the
+	   button that opens its transcript in a menu. In a text, it stands in the line like a picture in a document. */
 	.voice-chip {
 		display: inline-flex;
 		align-items: center;
-		gap: 0.32em;
-		height: 1.36em;
-		margin: 0 0.14em;
-		padding: 0 0.55em 0 0.2em;
+		gap: 0.35em;
+		max-width: 100%;
+		height: 2.75em;
+		margin: 0.2em 0.1em;
+		padding: 0 0.3em 0 0.5em;
 		border-radius: 9999px;
-		background-color: color-mix(in srgb, rgb(var(--muted)) 16%, var(--glass));
-		background-image: var(--glass-sheen);
-		box-shadow:
-			inset 0 1px 0 var(--glass-rim),
-			inset 0 -1px 0 var(--glass-shade);
+		background-color: var(--hover);
 		color: rgb(var(--text));
+		font-size: 0.8125rem;
 		line-height: 1;
 		white-space: nowrap;
-		vertical-align: -0.32em;
-		cursor: pointer;
+		vertical-align: middle;
 		-webkit-touch-callout: none;
 		-webkit-user-select: none;
 		user-select: none;
 		-webkit-tap-highlight-color: transparent;
 	}
 
-	.voice-chip:focus-visible {
+	/* What is left to hear, its figures against play; and its length, after the bars. */
+	.voice-chip-left,
+	.voice-chip-time {
+		flex: none;
+		min-width: 2.4em;
+		color: rgb(var(--muted));
+		font-variant-numeric: tabular-nums;
+	}
+
+	.voice-chip-left {
+		text-align: right;
+	}
+
+	.voice-chip-play,
+	.voice-chip-speed,
+	.voice-chip-text {
+		display: grid;
+		flex: none;
+		place-items: center;
+		height: 2.15em;
+		padding: 0;
+		border: 0;
+		border-radius: 9999px;
+		background: none;
+		font: inherit;
+		cursor: pointer;
+		transition:
+			background-color var(--fast) var(--ease),
+			color var(--fast) var(--ease),
+			transform var(--fast) var(--ease);
+	}
+
+	.voice-chip-play {
+		width: 2.15em;
+		background-color: rgb(var(--text));
+	}
+
+	.voice-chip-play::before {
+		content: "";
+		width: 0.95em;
+		height: 0.95em;
+		background-color: rgb(var(--bg));
+		-webkit-mask: url("/icons/solar/bold/play.svg") center / contain no-repeat;
+		mask: url("/icons/solar/bold/play.svg") center / contain no-repeat;
+	}
+
+	.voice-chip[data-playing] .voice-chip-play::before {
+		-webkit-mask-image: url("/icons/solar/bold/pause.svg");
+		mask-image: url("/icons/solar/bold/pause.svg");
+	}
+
+	.voice-chip-play:active {
+		transform: scale(0.92);
+	}
+
+	.voice-chip-speed {
+		min-width: 2.6em;
+		padding: 0 0.45em;
+		color: rgb(var(--muted));
+		font-variant-numeric: tabular-nums;
+	}
+
+	.voice-chip-text {
+		width: 2.15em;
+		color: rgb(var(--muted));
+	}
+
+	.voice-chip-text::before {
+		content: "";
+		width: 1.25em;
+		height: 1.25em;
+		background-color: currentColor;
+		-webkit-mask: url("/icons/solar/linear/subtitles.svg") center / contain no-repeat;
+		mask: url("/icons/solar/linear/subtitles.svg") center / contain no-repeat;
+	}
+
+	.voice-chip-text[aria-expanded="true"] {
+		background-color: var(--hover);
+		color: rgb(var(--text));
+	}
+
+	@media (hover: hover) {
+		.voice-chip-speed:hover,
+		.voice-chip-text:hover {
+			background-color: var(--hover);
+			color: rgb(var(--text));
+		}
+	}
+
+	.voice-chip-play:focus-visible,
+	.voice-chip-speed:focus-visible,
+	.voice-chip-text:focus-visible,
+	.voice-chip-bars:focus-visible {
 		outline: none;
 		box-shadow: 0 0 0 1.5px rgb(var(--accent) / 0.55);
 	}
 
-	.voice-chip-play {
-		flex: none;
-		width: 1.05em;
-		height: 1.05em;
-		border-radius: 9999px;
-		background-color: rgb(var(--text));
-		-webkit-mask: url("/icons/solar/bold/play-circle.svg") center / contain no-repeat;
-		mask: url("/icons/solar/bold/play-circle.svg") center / contain no-repeat;
-	}
-
-	.voice-chip[data-playing] .voice-chip-play {
-		-webkit-mask-image: url("/icons/solar/bold/pause-circle.svg");
-		mask-image: url("/icons/solar/bold/pause-circle.svg");
-	}
-
+	/* The bars: two lines of the same bars, the full one over the faint one, cut where it has played. The whole
+	   height is the bars' to press, and they shrink (cut at their end) where the line is too narrow for them. */
 	.voice-chip-bars {
 		position: relative;
-		height: 0.9em;
+		display: flex;
+		flex: 0 1 auto;
+		align-items: center;
+		min-width: 2.5em;
+		height: 100%;
+		overflow: hidden;
+		border-radius: 6px;
+		cursor: pointer;
+		touch-action: none;
 	}
 
 	.voice-chip-line {
 		display: flex;
 		align-items: center;
-		gap: 1.5px;
-		height: 100%;
+		gap: 2px;
+		height: 1.3em;
+		pointer-events: none;
 	}
 
 	.voice-chip-line.full {
 		position: absolute;
-		inset: 0;
+		top: calc(50% - 0.65em);
+		left: 0;
 		clip-path: inset(0 calc((1 - var(--played, 0)) * 100%) 0 0);
 	}
 
@@ -2787,16 +2744,24 @@
 		width: 2px;
 		border-radius: 9999px;
 		background-color: currentColor;
+		transition: transform var(--fast) var(--ease);
 	}
 
 	.voice-chip-line.faint > span {
 		opacity: 0.35;
 	}
 
-	.voice-chip-time {
-		color: rgb(var(--muted));
-		font-size: 0.8em;
-		font-variant-numeric: tabular-nums;
+	.voice-chip[data-dragging] .voice-chip-line > span {
+		transform: scaleY(1.15);
+	}
+
+	/* Alone in its message (or a note to self), on a line of its own. */
+	.voice-message {
+		max-width: 100%;
+	}
+
+	.voice-message > .voice-chip {
+		margin: 0;
 	}
 
 	/* The accent over the whole pill, while it is pointed at or its preview shows. */
