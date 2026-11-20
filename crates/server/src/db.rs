@@ -684,6 +684,11 @@ Expired: nobody answered in time.'
         PRIMARY KEY (agent_id, channel_id, thread_root)
     );
     ",
+    // 40: whether a voice message's length was measured from its sound on the server (see `voice::measure_all`): those
+    // from before kept the length the recording browser counted, wrong at times.
+    "
+    ALTER TABLE attachments ADD COLUMN length_measured INTEGER NOT NULL DEFAULT 0;
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:

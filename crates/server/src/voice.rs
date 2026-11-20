@@ -52,6 +52,79 @@ pub fn transcribe_later(state: AppState, id: Id) {
     });
 }
 
+/// How long the recording at `path` lasts, in milliseconds, measured from its sound (none if it cannot be read).
+pub async fn measured(path: &std::path::Path) -> Option<i64> {
+    let path = path.to_owned();
+    match tokio::task::spawn_blocking(move || crate::transcribe::measure(&path)).await {
+        Ok(Ok(ms)) if ms > 0 => Some(ms),
+        Ok(Ok(_)) => None,
+        Ok(Err(problem)) => {
+            tracing::warn!("A voice message could not be measured: {problem}");
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+/// Measures, in the background, the voice messages whose length was never measured from their sound (those from
+/// before it was, which kept what the recording browser counted), one after another: each length that was wrong is
+/// corrected, and its message shown again to those who see it. Each is measured once, readable or not.
+pub fn measure_all(state: &AppState) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        if let Err(e) = measure_unmeasured(&state).await {
+            tracing::error!("Could not measure the voice messages: {e}");
+        }
+    });
+}
+
+async fn measure_unmeasured(state: &AppState) -> ApiResult<()> {
+    let unmeasured: Vec<(Id, Option<i64>)> = {
+        let conn = state.db.conn().await;
+        let mut rows = conn
+            .query("SELECT id, duration_ms FROM attachments WHERE kind = 'voice' AND length_measured = 0 ORDER BY id", ())
+            .await?;
+        let mut list = Vec::new();
+        while let Some(row) = rows.next().await? {
+            list.push((row.get(0)?, row.get(1)?));
+        }
+        list
+    };
+    let mut corrected = 0;
+    for (id, kept) in unmeasured {
+        let measured = measured(&file_path(&state.layout.files(), id)).await;
+        let changed = measured.is_some_and(|ms| kept.is_none_or(|kept| (kept - ms).abs() >= 100));
+        state
+            .db
+            .conn()
+            .await
+            .execute(
+                "UPDATE attachments SET duration_ms = COALESCE(?1, duration_ms), length_measured = 1 WHERE id = ?2",
+                (measured, id),
+            )
+            .await?;
+        if changed {
+            corrected += 1;
+            show_again(state, id).await?;
+        }
+    }
+    if corrected > 0 {
+        tracing::info!("Corrected the length of {corrected} voice messages, measured from their sound.");
+    }
+    Ok(())
+}
+
+/// Shows the message the attachment `id` was sent with again to those who see it (none if it was not sent).
+async fn show_again(state: &AppState, id: Id) -> ApiResult<()> {
+    if let Some((_, _, Some(message_id))) = crate::files::attachment_by_id(&state.db, id).await?
+        && let Some(message) = crate::chat::message_by_id(&state.db, message_id).await?
+        && let Some(channel) = crate::chat::channel_by_id(&state.db, message.channel_id).await?
+    {
+        state.live.send(crate::chat::audience(&channel), polybius_protocol::Event::MessageEdited(message));
+    }
+    Ok(())
+}
+
 /// The transcript the server's command (`POLYBIUS_TRANSCRIBE`) prints for the recording at `path` (empty if it fails).
 async fn by_command(id: Id, path: &std::path::Path) -> String {
     let command = std::env::var("POLYBIUS_TRANSCRIBE").unwrap_or_default();
@@ -239,6 +312,46 @@ mod tests {
         let mut rows = state.db.conn().await.query("SELECT COUNT(*) FROM voice_positions", ()).await.unwrap();
         let count: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();
         assert_eq!(count, 1);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[tokio::test]
+    async fn the_lengths_kept_before_are_measured_once_from_the_sound() {
+        let (state, data, _) = workspace("measured").await;
+        // Ada's voice message (kept as 2:00) is 1.5 s of sound, a WAV at 8 kHz; the others' files are not there.
+        let samples = 12_000_u32;
+        let mut wav = Vec::new();
+        for part in [&b"RIFF"[..], &(36 + samples * 2).to_le_bytes(), b"WAVEfmt ", &16_u32.to_le_bytes(), &1_u16.to_le_bytes()]
+        {
+            wav.extend_from_slice(part);
+        }
+        for part in [&1_u16.to_le_bytes()[..], &8_000_u32.to_le_bytes(), &16_000_u32.to_le_bytes(), &2_u16.to_le_bytes()] {
+            wav.extend_from_slice(part);
+        }
+        wav.extend_from_slice(&16_u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(samples * 2).to_le_bytes());
+        wav.extend((0..samples).flat_map(|i| if i % 2 == 0 { 100_i16 } else { -100 }.to_le_bytes()));
+        std::fs::write(file_path(&state.layout.files(), 1), wav).unwrap();
+
+        measure_unmeasured(&state).await.unwrap();
+        let lengths = || async {
+            let conn = state.db.conn().await;
+            let mut rows = conn
+                .query("SELECT id, duration_ms, length_measured FROM attachments WHERE kind = 'voice' ORDER BY id", ())
+                .await
+                .unwrap();
+            let mut all = Vec::new();
+            while let Some(row) = rows.next().await.unwrap() {
+                all.push((row.get::<Id>(0).unwrap(), row.get::<Option<i64>>(1).unwrap(), row.get::<i64>(2).unwrap()));
+            }
+            all
+        };
+        // Measured, corrected; unreadable, kept as it was; each measured once.
+        assert_eq!(lengths().await, [(1, Some(1_500), 1), (3, Some(5_000), 1), (4, Some(8_000), 1)]);
+        state.db.conn().await.execute("UPDATE attachments SET duration_ms = 7 WHERE id = 1", ()).await.unwrap();
+        measure_unmeasured(&state).await.unwrap();
+        assert_eq!(lengths().await[0], (1, Some(7), 1));
         let _ = std::fs::remove_dir_all(data);
     }
 }
