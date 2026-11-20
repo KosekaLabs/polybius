@@ -68,7 +68,7 @@
 				if (Number.isFinite(width) && width > 0)
 					document.documentElement.style.setProperty("--sidebar-chosen", `${Math.round(width)}px`)
 			})()
-			// The page never zooms, on a phone or a computer (Amon, 2026-11-20): no double tap (styles.css, `touch-action`
+			// The page never zooms, on a phone or a computer: no double tap (styles.css, `touch-action`
 			// on the root, which also holds a pinch where the browser honours it), no pinch on an iPhone (its gestures,
 			// which ignore the viewport's `user-scalable`), and no Ctrl (or ⌘) with the wheel, a trackpad's pinch or
 			// + - 0. What draws its own zoom (a whiteboard) still gets those events, and zooms itself.

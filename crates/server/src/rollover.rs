@@ -17,6 +17,11 @@
 //!   with it), and the place's kept session is forgotten. The next input there starts a fresh session, seeded with the
 //!   memory's core (written for every session) and the handoff (`seed`); or at once, when the agent said work is in
 //!   progress (`go_on`), as a piece of work of its own that carries it on.
+//! - **Idle, past `IDLE_AT`** (each turn reads the whole context again,
+//!   so a long one costs on every message): once the context passes 200,000 tokens (or the notice, if that comes first),
+//!   the session is told once to keep its handoff current, and the first turn that then ends with nothing left running
+//!   (no message waiting, no background task, no subagent) rolls it over by itself (`Rolling::Idle`): the next message
+//!   there starts a fresh session from the memory's core and the handoff. A session at work keeps its whole window.
 //! - **The safety net.** At `safety_at` (the window less 16,000 tokens) Polybius rolls the session over by itself, once
 //!   the turn ends, with whatever handoff there is: the turn under way is told so at once.
 //! - **A turn that failed for want of room** (its harness said the prompt is too long, `overflowed`; or it failed with
@@ -61,6 +66,13 @@ const LARGE_WINDOW: u64 = 400_000;
 pub const NOTICE_MARGIN: u64 = 128_000;
 /// How long before the window is full Polybius rolls over by itself, in tokens.
 pub const SAFETY_MARGIN: u64 = 16_000;
+/// Past this context, a session rolls over by itself once a turn ends with nothing left running (`Rolling::Idle`).
+pub const IDLE_AT: u64 = 200_000;
+
+/// Where a session idle at a turn's end rolls over: `IDLE_AT`, or the notice if it comes first (a small window).
+pub fn idle_at(window: u64) -> u64 {
+    IDLE_AT.min(notice_at(window))
+}
 
 /// Where the context is noticed: the window less `NOTICE_MARGIN` for large windows, less a fifth for the others.
 pub fn notice_at(window: u64) -> u64 {
@@ -134,6 +146,19 @@ pub fn notice_words(tokens: u64, window: u64, polybius_memory: bool) -> String {
              `rollover` with a short handoff. Polybius rolls over by itself at {at} tokens, once a turn ends."
         )
     }
+}
+
+/// What a session is told once its context passes `idle_at`, below its notice (`polybius_memory`: as `notice_words`).
+pub fn idle_words(tokens: u64, polybius_memory: bool) -> String {
+    let holds = tokens_in_words(tokens);
+    let save = if polybius_memory {
+        "keep your handoff current (`remember` kind `episode`, key `handoff`)"
+    } else {
+        "keep your memory file and a handoff current (the handoff goes in `rollover`'s `handoff`, or is the last you gave)"
+    };
+    format!(
+        "Your context holds about {holds} tokens, and every turn reads it all again. From now on, {save}: the first time a          turn of yours here ends with nothing left running (no background task, no subagent), Polybius rolls this          session over by itself, and the next message here starts a fresh one from your memory and that handoff. Work          under way goes on as it is."
+    )
 }
 
 /// What the turn under way is told when the safety net comes.
@@ -234,6 +259,8 @@ pub enum Rolling {
     Asked { go_on: bool },
     /// The safety net.
     Forced,
+    /// Its context past `idle_at`, a turn ended with nothing left running.
+    Idle,
 }
 
 /// Where the window comes from.
@@ -270,6 +297,8 @@ struct Tracker {
     tokens: Option<u64>,
     measured_at: Option<i64>,
     began_at: i64,
+    /// Told it rolls over once idle (see `idle_words`).
+    idle_noticed: bool,
     noticed: bool,
     urgent: bool,
     rolling: Option<Rolling>,
@@ -334,6 +363,7 @@ pub async fn begin(state: &AppState, seat: Seat, session: &str, model: Option<&s
                     tokens: None,
                     measured_at: None,
                     began_at: crate::db::now(),
+                    idle_noticed: false,
                     noticed: false,
                     urgent: false,
                     rolling: None,
@@ -369,9 +399,27 @@ pub fn measured(seat: Seat, tokens: u64) -> Due {
     }
     if tokens >= notice_at(window) && !tracker.noticed {
         tracker.noticed = true;
+        tracker.idle_noticed = true;
         return Due::Notice(notice_words(tokens, window, tracker.polybius_memory));
     }
+    if tokens >= idle_at(window) && !tracker.idle_noticed {
+        tracker.idle_noticed = true;
+        return Due::Notice(idle_words(tokens, tracker.polybius_memory));
+    }
     Due::Nothing
+}
+
+/// A turn of `seat`'s session ended with nothing left running: if its context is past `idle_at` (and it was told so),
+/// it is to roll over now (`Rolling::Idle`, unless it rolls over already). Answers whether it is.
+pub fn idle(seat: Seat) -> bool {
+    let mut all = trackers();
+    let Some(tracker) = all.get_mut(&seat) else { return false };
+    let past = tracker.idle_noticed && tracker.tokens.is_some_and(|tokens| tokens >= idle_at(tracker.window().0));
+    if !past {
+        return false;
+    }
+    tracker.rolling.get_or_insert(Rolling::Idle);
+    true
 }
 
 /// Whether `seat`'s session was last measured at its notice or past it (its context near full). Claude Code's own
@@ -455,6 +503,21 @@ pub async fn rolled(state: &AppState, seat: Seat) -> Option<Rolling> {
     rolling
 }
 
+/// The next session in `seat` starts fresh, with the handoff, rather than resume the one kept there (a scheduled
+/// wake-up's: each a short session of its own, so none grows from one wake-up to the next). Only when one is kept and
+/// none lives there: a live one (waiting on its background tasks) takes the next input as it is. Answers whether it
+/// does.
+pub async fn fresh(state: &AppState, seat: Seat) -> bool {
+    if crate::resident::is_live(seat) || crate::jobs::session(&state.db, seat.place, seat.agent).await.is_none() {
+        return false;
+    }
+    trackers().remove(&seat);
+    notes().remove(&seat);
+    crate::jobs::forget(&state.db, seat.place, seat.agent).await;
+    seeds().insert(seat);
+    true
+}
+
 /// Whether the next fresh session in `seat` gets the handoff; it is taken then (see `put_seed` if it could not be
 /// given).
 pub fn take_seed(seat: Seat) -> bool {
@@ -493,6 +556,7 @@ pub fn status(seat: Seat) -> Option<Value> {
         "window": window,
         "window_from": source.id(),
         "notice_at": notice_at(window),
+        "rolls_over_when_idle_at": idle_at(window),
         "rolls_over_at": safety_at(window),
         "notice": if tracker.noticed { "given" } else { "not yet" },
         "compaction": "Claude Code's own compaction is off: Polybius rolls your session over instead.",
@@ -510,6 +574,7 @@ pub fn status(seat: Seat) -> Option<Value> {
             Rolling::Asked { go_on: true } => "asked: once this turn ends, then a fresh session carries on at once",
             Rolling::Asked { go_on: false } => "asked: once this turn ends; a fresh session starts with the next input",
             Rolling::Forced => "due (the safety net): once this turn ends",
+            Rolling::Idle => "due (idle past its mark): now; a fresh session starts with the next input",
         });
     }
     Some(shown)
@@ -712,6 +777,53 @@ mod tests {
         begin(&state, place, "s2", None).await;
         assert_eq!(status(place).unwrap()["window"], 300_000);
         assert_eq!(status(place).unwrap()["notice"], "given");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn past_its_mark_a_session_rolls_over_once_a_turn_leaves_nothing_running() {
+        let (state, data, _users) = crate::agent_tools::tests::workspace("rollover-idle").await;
+        let agent = 77_014;
+        let place = Seat::new((77_011, None), agent);
+        begin(&state, place, "s1", Some("claude-opus-5-5")).await;
+        assert_eq!(idle_at(1_000_000), IDLE_AT);
+        // Below its mark: nothing said, and idle it goes on.
+        assert_eq!(measured(place, 150_000), Due::Nothing);
+        assert!(!idle(place) && rolling(place).is_none());
+        // Past it: told once to keep its handoff current, then rolled over at the first idle turn's end.
+        let Due::Notice(words) = measured(place, 210_000) else { panic!("the idle notice") };
+        assert!(words.starts_with("Your context holds about 210,000 tokens") && words.contains("key `handoff`"), "{words}");
+        assert_eq!(measured(place, 230_000), Due::Nothing, "told once");
+        assert!(idle(place));
+        assert_eq!(rolling(place), Some(Rolling::Idle));
+        // (One rolling over already for another reason keeps that reason.)
+        assert!(ask(place, true) && idle(place));
+        assert_eq!(rolling(place), Some(Rolling::Asked { go_on: true }));
+        // A small window: its mark is its notice, said once as the notice.
+        let small = Seat::new((77_012, None), agent);
+        begin(&state, small, "h1", Some("claude-haiku-4-5")).await;
+        assert_eq!(idle_at(200_000), 160_000);
+        assert!(matches!(measured(small, 170_000), Due::Notice(words) if words.contains("of 200,000 tokens")));
+        assert_eq!(measured(small, 175_000), Due::Nothing);
+        assert!(idle(small));
+        // An agent whose memory is a file keeps its handoff in `rollover`.
+        assert!(idle_words(210_000, false).contains("`rollover`'s `handoff`"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_wake_up_starts_fresh_from_the_handoff_unless_its_session_lives() {
+        let (state, data, _users) = crate::agent_tools::tests::workspace("rollover-fresh").await;
+        let seat = Seat::new((77_021, Some(5)), 77_024);
+        // None kept: nothing to start afresh.
+        assert!(!fresh(&state, seat).await);
+        crate::jobs::keep(&state.db, seat.place, seat.agent, "w1", 0, 0).await;
+        begin(&state, seat, "w1", None).await;
+        assert!(fresh(&state, seat).await);
+        assert!(crate::jobs::session(&state.db, seat.place, seat.agent).await.is_none(), "not resumed");
+        assert!(status(seat).is_none() && take_seed(seat), "measured anew, given the handoff");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

@@ -1,4 +1,4 @@
-// Polybius's own keyboard, for the message box (prompt.js) on a phone: the only one there (Amon, 2026-11-20), its
+// Polybius's own keyboard, for the message box (prompt.js) on a phone: the only one there, its
 // layout and haptics as this device's person chose (Settings, Keyboard; kept on this device as `polybius-keyboard`,
 // keyboard.rs). The box asks the browser for no keyboard of
 // its own (`inputmode="none"`), and this one shows instead while the box has the focus: a pane of glass at the
