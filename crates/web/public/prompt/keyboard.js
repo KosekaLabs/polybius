@@ -1163,10 +1163,24 @@ function hide(hooks, now = false) {
 }
 
 // Whether a point is in the keyboard's band: from its top to the screen's bottom, edge to edge, its margins beside and
-// under it included (a finger that misses a key by a little lands there).
+// under it included (a finger that misses a key by a little lands there). Only where the keyboard shows: what lies
+// over it (the sidebar, which comes in over it at its whole height, a dialog, a menu) takes its own taps, so that its
+// controls (the settings' button at the sidebar's foot) always answer.
 function inBand(x, y) {
 	if (!shown || !panel || panel.hidden) return false
-	return y >= panel.getBoundingClientRect().top
+	const rect = panel.getBoundingClientRect()
+	if (y < rect.top) return false
+	return !covered(x, y, rect)
+}
+
+// Whether something lies over the keyboard where a finger came down beside or on it: what is on top at the keyboard's
+// nearest point is not the keyboard.
+function covered(x, y, rect = panel.getBoundingClientRect()) {
+	if (typeof document.elementFromPoint !== "function") return false
+	const nearX = Math.min(Math.max(x, rect.left + 1), Math.max(rect.left + 1, rect.right - 1))
+	const nearY = Math.min(Math.max(y, rect.top + 1), Math.max(rect.top + 1, rect.bottom - 1))
+	const top = document.elementFromPoint(nearX, nearY)
+	return Boolean(top) && !panel.contains(top) && !parts.pull?.contains(top)
 }
 
 // A finger down in the keyboard's band, outside it: it takes no focus from the box (the keyboard stays), and does
