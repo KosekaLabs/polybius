@@ -469,9 +469,9 @@ fn bar_heights(seed: u64) -> Vec<f64> {
 }
 
 /// A voice message's face, one look before it is sent (paused in the message box, `composer.rs`) and after (in its
-/// message, `voice_player`): a pill with play and pause, its bars (pressed anywhere and dragged, or moved with the
-/// arrow keys, they scrub to that point; what has played shows full, the rest faint), its time, and `trailing` (the
-/// speed once sent; its × in the box). `seek` takes seconds.
+/// message, `voice_player`): a pill with what is left to hear, play and pause, its bars (pressed anywhere and dragged,
+/// or moved with the arrow keys, they scrub to that point; what has played shows full, the rest faint), its length,
+/// and `trailing` (the speed once sent; its × in the box). `seek` takes seconds.
 pub(crate) fn voice_face(
     playing: ReadSignal<bool>,
     position: ReadSignal<f64>,
@@ -538,12 +538,12 @@ pub(crate) fn voice_face(
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let heights = bar_heights(duration.get_untracked().max(0.0).round() as u64);
     let (faint, full) = (bars(&heights), bars(&heights));
-    // While it plays, or once moved, how far it is; else its length.
-    let time = move || {
-        if playing.get() || position.get() > 0.0 { clock_text(position.get()) } else { clock_text(duration.get()) }
-    };
+    // Left of play, what is left to hear (counting down as it plays); right of the bars, its whole length.
+    let left = move || clock_text((duration.get() - position.get()).max(0.0));
+    let length = move || clock_text(duration.get());
     view! {
         div(class="voice-face") {
+            span(class="voice-time voice-left", aria-label=tr("Time left")) { (left()) }
             button(
                 r#type="button",
                 class="voice-play",
@@ -569,7 +569,7 @@ pub(crate) fn voice_face(
                 span(class="voice-bars-line faint", aria-hidden="true") { (faint) }
                 span(class="voice-bars-line full", aria-hidden="true", style=played) { (full) }
             }
-            span(class="voice-time") { (time()) }
+            span(class="voice-time", aria-label=tr("Length")) { (length()) }
             (trailing)
         }
     }
@@ -595,13 +595,15 @@ pub(crate) fn voice_player(
     let held = create_selector(move || player.holds(id));
     let playing = create_selector(move || held.get() && player.playing.get());
     let position = create_selector(move || if held.get() { player.position.get() } else { player.place(id) });
-    // The length measured while recording comes first: a recording made in pieces (or a WebM from MediaRecorder) may
-    // tell the browser a wrong length (its first piece's, or none at all), though it plays to its end. The browser's
-    // own length serves only when nothing was measured, or when it is longer (a file whose recorder stopped early).
+    // The length the server measured from its sound is the length: a recording made in pieces (or a WebM from
+    // MediaRecorder) may tell the browser a wrong one (its first piece's, or none at all), though it plays to its end.
+    // The browser's own length serves only when the server has none.
     let duration = create_selector(move || {
+        if recorded > 0.0 {
+            return recorded;
+        }
         let read = if held.get() { player.duration.get() } else { 0.0 };
-        let read = if read.is_finite() { read } else { 0.0 };
-        if recorded > 0.0 { recorded.max(read) } else { read }
+        if read.is_finite() { read } else { 0.0 }
     });
     let chosen_speed = create_signal(player.speed_for(id));
     let speed = create_selector(move || if held.get() { player.speed.get() } else { chosen_speed.get() });

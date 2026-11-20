@@ -241,6 +241,29 @@ fn decode(path: &Path) -> Result<Vec<f32>, String> {
 
 /// Decodes any recording Symphonia reads (Opus too), its channels mixed down. Answers the samples and their rate.
 fn decode_from(source: Box<dyn symphonia::core::io::MediaSource>) -> Result<(Vec<f32>, u32), String> {
+    let mut mono = Vec::new();
+    let rate = walk(source, |frames: &[f32], channels| {
+        mono.extend(frames.chunks(channels).map(|c| c.iter().sum::<f32>() / channels as f32));
+    })?;
+    Ok((mono, rate))
+}
+
+/// How long the recording at `path` truly lasts, in milliseconds: its sound decoded and counted, whatever its file
+/// says of itself (a recording made in pieces, as a browser's recorder makes it, may say a wrong length, or none).
+pub fn measure(path: &Path) -> Result<i64, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("Could not open the recording: {e}"))?;
+    measure_from(Box::new(file)).map_err(|e| format!("Could not decode the recording: {e}"))
+}
+
+fn measure_from(source: Box<dyn symphonia::core::io::MediaSource>) -> Result<i64, String> {
+    let mut count: u64 = 0;
+    let rate = walk(source, |frames: &[f32], channels| count += (frames.len() / channels) as u64)?;
+    Ok(i64::try_from(count * 1000 / u64::from(rate)).unwrap_or(i64::MAX))
+}
+
+/// Decodes a recording, handing each decoded stretch to `each` (its samples interleaved, and its channels' count).
+/// Answers the sample rate.
+fn walk(source: Box<dyn symphonia::core::io::MediaSource>, mut each: impl FnMut(&[f32], usize)) -> Result<u32, String> {
     use symphonia::core::{
         codecs::{audio::AudioDecoderOptions, registry::CodecRegistry},
         common::Tier,
@@ -260,7 +283,7 @@ fn decode_from(source: Box<dyn symphonia::core::io::MediaSource>) -> Result<(Vec
     let params = track.codec_params.as_ref().and_then(|p| p.audio()).ok_or("it has no sound")?.clone();
     let id = track.id;
     let mut decoder = codecs.make_audio_decoder(&params, &AudioDecoderOptions::default()).map_err(|e| e.to_string())?;
-    let (mut mono, mut frame) = (Vec::new(), Vec::<f32>::new());
+    let mut frame = Vec::<f32>::new();
     let mut rate = params.sample_rate.unwrap_or(0);
     loop {
         let packet = match format.next_packet() {
@@ -278,7 +301,7 @@ fn decode_from(source: Box<dyn symphonia::core::io::MediaSource>) -> Result<(Vec
                 let channels = buffer.spec().channels().count().max(1);
                 frame.resize(buffer.samples_interleaved(), 0.0);
                 buffer.copy_to_slice_interleaved(&mut frame);
-                mono.extend(frame.chunks(channels).map(|c| c.iter().sum::<f32>() / channels as f32));
+                each(&frame, channels);
             }
             Err(Error::DecodeError(_)) => {}
             Err(e) => return Err(e.to_string()),
@@ -287,7 +310,7 @@ fn decode_from(source: Box<dyn symphonia::core::io::MediaSource>) -> Result<(Vec
     if rate == 0 {
         return Err("it has no sample rate".into());
     }
-    Ok((mono, rate))
+    Ok(rate)
 }
 
 /// Resamples from `from` Hz to `to` Hz, with a windowed sinc that cuts what the lower rate cannot hold.
@@ -591,6 +614,14 @@ mod tests {
         assert_eq!((mono.len(), rate), (4_000, 8_000));
         assert!(mono.iter().all(|v| (v - 0.25).abs() < 1e-3), "{}", mono[0]);
         assert!(decode_from(Box::new(std::io::Cursor::new(b"not a recording".to_vec()))).is_err());
+    }
+
+    #[test]
+    fn a_recording_is_measured_by_its_sound() {
+        // 1.5 s at 8 kHz, stereo: 1500 ms, whatever the channels.
+        let samples: Vec<i16> = (0..12_000).flat_map(|_| [100, -100]).collect();
+        assert_eq!(measure_from(Box::new(std::io::Cursor::new(wav(8_000, 2, &samples)))).unwrap(), 1_500);
+        assert!(measure_from(Box::new(std::io::Cursor::new(b"not a recording".to_vec()))).is_err());
     }
 
     #[test]

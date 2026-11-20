@@ -2635,14 +2635,11 @@ function mount(host, options) {
 	listen(attachButton, "click", () => {
 		if (!disabled) notify("onAttach")
 	})
-	// A recording starts (or carries on) as its button is pressed, with a finger, a pen or a mouse's main button, not
-	// as it is let go; a key still clicks it (a click from a key has no pointer: `detail` 0).
+	// A recording starts (or pauses, or carries on) on a click, as every button acts: a phone grants the microphone
+	// only to a tap whose finger has lifted, never to a finger coming down.
 	for (const control of [recordButton, recording]) {
-		listen(control, "pointerdown", (event) => {
-			if (event.button === 0 && !disabled) notify("onRecord")
-		})
-		listen(control, "click", (event) => {
-			if (event.detail === 0 && !disabled) notify("onRecord")
+		listen(control, "click", () => {
+			if (!disabled) notify("onRecord")
 		})
 	}
 

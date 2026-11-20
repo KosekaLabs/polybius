@@ -1976,15 +1976,15 @@
 	}
 
 	/* A voice message's face, the same before it is sent (paused in the message box) and after (in its message,
-	   attachments.rs): a pill holding play and pause, its bars (pressed and dragged, they scrub; what has played shows
-	   full, the rest faint), its time, and the speed once sent (its × before). */
+	   attachments.rs): a pill holding what is left to hear, play and pause, its bars (pressed and dragged, they scrub;
+	   what has played shows full, the rest faint), its length, and the speed once sent (its × before). */
 	.voice-face {
 		display: inline-flex;
 		align-items: center;
 		gap: var(--space-1-2);
 		max-width: 100%;
 		height: 2.25rem;
-		padding: 0 var(--space-1-3) 0 4px;
+		padding: 0 var(--space-1-3);
 		border-radius: 9999px;
 		background-color: var(--hover);
 		color: rgb(var(--text));
@@ -2058,9 +2058,15 @@
 	}
 
 	.voice-time {
+		flex: none;
 		min-width: 2.25rem;
 		color: rgb(var(--muted));
 		font-variant-numeric: tabular-nums;
+	}
+
+	/* What is left to hear, left of play, its figures against the button. */
+	.voice-left {
+		text-align: right;
 	}
 
 	.voice-speed {

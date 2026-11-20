@@ -6,6 +6,10 @@
 //! Each voice message remembers, for its listener alone, where they stopped (`voice_positions` on the server): saved
 //! when it is paused or stopped, every few seconds while it plays, when the knob is dragged, and as the page is hidden
 //! or goes; read again with its conversation's as it shows. Played to its end, it starts over.
+//!
+//! A voice message shown is fetched at once, before anyone presses play (`preload`): play then starts from the file
+//! already here, without waiting for the network. And it never starts with a click: its sound goes through a gain
+//! that rises from silence over its first few milliseconds each time it starts (`fade_in`).
 
 use std::{
     cell::{Cell, RefCell},
@@ -33,6 +37,12 @@ const SAVE_AFTER_MS: u32 = 800;
 const FRESH_MS: f64 = 5_000.0;
 /// Within this many seconds of its end, a voice message starts over instead.
 const NEAR_END: f64 = 0.25;
+/// How many voice messages are kept here, fetched ahead (the latest shown).
+const KEPT_FILES: usize = 40;
+/// How many are fetched at once.
+const FETCHING_AT_ONCE: usize = 2;
+/// How long the sound takes to rise from silence as it starts, in seconds (a click is shorter).
+const FADE_IN: f64 = 0.06;
 
 /// The voice message the player holds: its attachment, its conversation, and who sent it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +75,20 @@ struct Engine {
     start_at: Option<f64>,
     /// When the place of what plays was last saved, by the page's clock.
     saved_at: f64,
+    /// The gain its sound goes through, made at the first play (browsers make sound only after a press); none where
+    /// the browser has no Web Audio, which then plays it directly.
+    gain: Option<(web_sys::AudioContext, web_sys::GainNode)>,
+    /// Whether making it was tried (once).
+    gain_tried: bool,
+}
+
+/// The voice messages fetched ahead: each one's file, here (an object URL), the latest shown last.
+#[derive(Default)]
+struct Preloaded {
+    files: VecDeque<(Id, String)>,
+    /// Those waiting to be fetched, and those on their way.
+    waiting: VecDeque<Id>,
+    fetching: Vec<Id>,
 }
 
 thread_local! {
@@ -80,6 +104,125 @@ thread_local! {
     /// The places to save, one request at a time so they reach the server in order; and whether one is on its way.
     static QUEUE: RefCell<VecDeque<(Id, i64)>> = const { RefCell::new(VecDeque::new()) };
     static SAVING: Cell<bool> = const { Cell::new(false) };
+    static PRELOADED: RefCell<Preloaded> = RefCell::new(Preloaded::default());
+}
+
+/// The file of a voice message fetched ahead, if it is here.
+fn preloaded(attachment: Id) -> Option<String> {
+    PRELOADED.with_borrow(|p| p.files.iter().find(|(id, _)| *id == attachment).map(|(_, url)| url.clone()))
+}
+
+/// Fetches a voice message's file ahead, unless it is here or on its way; the oldest kept goes past `KEPT_FILES`.
+fn preload(attachment: Id) {
+    let known = PRELOADED.with_borrow_mut(|p| {
+        if let Some(index) = p.files.iter().position(|(id, _)| *id == attachment) {
+            // (Shown again: it is kept the longest.)
+            if let Some(entry) = p.files.remove(index) {
+                p.files.push_back(entry);
+            }
+            return true;
+        }
+        if p.waiting.contains(&attachment) || p.fetching.contains(&attachment) {
+            return true;
+        }
+        p.waiting.push_back(attachment);
+        false
+    });
+    if !known {
+        fetch_next();
+    }
+}
+
+/// Starts the next fetches waiting, `FETCHING_AT_ONCE` at most.
+fn fetch_next() {
+    while let Some(attachment) = PRELOADED.with_borrow_mut(|p| {
+        if p.fetching.len() >= FETCHING_AT_ONCE {
+            return None;
+        }
+        let next = p.waiting.pop_front()?;
+        p.fetching.push(next);
+        Some(next)
+    }) {
+        spawn_local(async move {
+            let url = fetch_file(attachment).await;
+            PRELOADED.with_borrow_mut(|p| {
+                p.fetching.retain(|id| *id != attachment);
+                if let Some(url) = url {
+                    p.files.push_back((attachment, url));
+                    while p.files.len() > KEPT_FILES {
+                        // (One still the audio's source is let go of without being revoked: the audio may need it.)
+                        if let Some((_, old)) = p.files.pop_front()
+                            && audio().is_none_or(|a| a.src() != old)
+                        {
+                            let _ = web_sys::Url::revoke_object_url(&old);
+                        }
+                    }
+                }
+            });
+            fetch_next();
+        });
+    }
+}
+
+/// A voice message's file, fetched whole and kept here as an object URL (none if it could not be).
+async fn fetch_file(attachment: Id) -> Option<String> {
+    let window = web_sys::window()?;
+    let path = crate::api::ws_path(&format!("/api/files/{attachment}"));
+    let response: web_sys::Response = JsFuture::from(window.fetch_with_str(&path)).await.ok()?.dyn_into().ok()?;
+    if !response.ok() {
+        return None;
+    }
+    let blob: web_sys::Blob = JsFuture::from(response.blob().ok()?).await.ok()?.dyn_into().ok()?;
+    web_sys::Url::create_object_url_with_blob(&blob).ok()
+}
+
+/// The gain the audio element's sound goes through, made once, at the first play (from a press). Where it cannot be
+/// made, the audio plays directly. (On an iPhone, the sound is a player's, as an audio element's alone is: heard with
+/// the ringer silenced too.)
+fn gain() -> Option<(web_sys::AudioContext, web_sys::GainNode)> {
+    ENGINE.with_borrow_mut(|engine| {
+        let engine = engine.as_mut()?;
+        if !engine.gain_tried {
+            engine.gain_tried = true;
+            if let Some(navigator) = web_sys::window().map(|w| w.navigator())
+                && let Ok(session) = js_sys::Reflect::get(&navigator, &JsValue::from_str("audioSession"))
+                && session.is_object()
+            {
+                let _ = js_sys::Reflect::set(&session, &JsValue::from_str("type"), &JsValue::from_str("playback"));
+            }
+            engine.gain = (|| {
+                let context = web_sys::AudioContext::new().ok()?;
+                let source = context.create_media_element_source(&engine.audio).ok()?;
+                let gain = context.create_gain().ok()?;
+                source.connect_with_audio_node(&gain).ok()?;
+                gain.connect_with_audio_node(&context.destination()).ok()?;
+                Some((context, gain))
+            })();
+        }
+        engine.gain.clone()
+    })
+}
+
+/// Silences the sound until it starts (`fade_in`), and wakes the audio's context (asleep after the page was hidden).
+fn hush() {
+    if let Some((context, gain)) = gain() {
+        let _ = context.resume();
+        let at = context.current_time();
+        let _ = gain.gain().cancel_scheduled_values(at);
+        let _ = gain.gain().set_value_at_time(0.0, at);
+    }
+}
+
+/// Raises the sound from silence over `FADE_IN`, as playback really starts: a recording's first instant, or the
+/// speaker waking, never clicks.
+fn fade_in() {
+    let made = ENGINE.with_borrow(|engine| engine.as_ref().and_then(|e| e.gain.clone()));
+    if let Some((context, gain)) = made {
+        let at = context.current_time();
+        let _ = gain.gain().cancel_scheduled_values(at);
+        let _ = gain.gain().set_value_at_time(0.0, at);
+        let _ = gain.gain().linear_ramp_to_value_at_time(1.0, at + FADE_IN);
+    }
 }
 
 fn audio() -> Option<web_sys::HtmlAudioElement> {
@@ -159,7 +302,9 @@ impl Player {
         if let Ok(audio) = web_sys::HtmlAudioElement::new() {
             audio.set_preload("auto");
             player.wire(store, &audio);
-            ENGINE.with_borrow_mut(|engine| *engine = Some(Engine { audio, start_at: None, saved_at: 0.0 }));
+            ENGINE.with_borrow_mut(|engine| {
+                *engine = Some(Engine { audio, start_at: None, saved_at: 0.0, gain: None, gain_tried: false });
+            });
         }
         // Signed out, or its conversation gone (left, archived, deleted): what played from it stops.
         create_effect(move || {
@@ -182,6 +327,8 @@ impl Player {
                 self.playing.set(true);
             }
         });
+        // (Its sound really starts now, after loading or seeking: it rises from silence from here.)
+        listen(audio, "playing", fade_in);
         let element_paused = element.clone();
         listen(audio, "pause", move || {
             let element = &element_paused;
@@ -339,7 +486,10 @@ impl Player {
                     engine.start_at = Some(from);
                 }
             });
-            audio.set_src(&crate::api::ws_path(&format!("/api/files/{}", voice.attachment)));
+            // The file fetched ahead if it is here (it starts at once), else from the server.
+            let source =
+                preloaded(voice.attachment).unwrap_or_else(|| crate::api::ws_path(&format!("/api/files/{}", voice.attachment)));
+            audio.set_src(&source);
             if from > 0.0 {
                 audio.set_current_time(from);
             }
@@ -350,6 +500,7 @@ impl Player {
             }
         });
         self.set_speed(speed);
+        hush();
         if let Ok(promise) = audio.play() {
             spawn_local(async move {
                 // Refused (no press to allow it), or cut short by another file: it is not playing.
@@ -416,10 +567,12 @@ impl Player {
         WAITING.with_borrow_mut(|w| w.insert(attachment, (ms, timeout)));
     }
 
-    /// A voice message shows, in a conversation: its place is read with the conversation's (unless they were read a
-    /// moment ago), and again whenever the page comes back in front while it shows.
+    /// A voice message shows, in a conversation: its file is fetched ahead (`preload`), and its place is read with the
+    /// conversation's (unless they were read a moment ago), and again whenever the page comes back in front while it
+    /// shows.
     pub fn shown(self, attachment: Id, channel: Id) {
         SHOWN.with_borrow_mut(|shown| shown.entry(attachment).or_insert((channel, 0)).1 += 1);
+        preload(attachment);
         self.read_places(channel, false);
         on_cleanup(move || {
             SHOWN.with_borrow_mut(|shown| {

@@ -262,6 +262,7 @@ pub async fn start(state: &AppState) {
     crate::presence::start(state).await;
     crate::screentime::start(state).await;
     crate::drafts::start(state).await;
+    crate::voice::measure_all(state);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

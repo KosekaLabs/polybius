@@ -6,11 +6,6 @@ Open requests for Polybius, newest batch first. From 2026-11-18 they are **Monda
 
 ## 2026-11-20, from Amon (12:58 UTC, msg 2566, from his phone; screenshots in Monday's inbox 2566)
 
-0. **Writing apart from executing** in the live activity: writing or creating a file (with content) is writing, never executing.
-1. **Voice messages' times:** the countdown on the play button's left, the length on its right. The length measured right (it went wrong before), and kept from the recording's creation; the lengths kept wrong before, corrected.
-2. **A loud click at the start, and 1–2 s before it plays:** preload the audio (or its beginning) when it comes into view, or earlier.
-3. **No voice message plays on his phone:** an error right after play (his IMG_2708).
-4. **Actions on press, undone:** the record button (and anything else) acts on a click again, not as the finger goes down; remove the press mechanism everywhere.
 5. **The caret** in the message box sometimes jumps and disappears when moved to the box's edge.
 6. **The send bar** (phones only) shows only while the keyboard is up; tapping it sends the message. Some words hide in the box and sentences show cut, until one writes on.
 7. **Changing the theme on a phone:** the header's blur vanishes for a second and the screen freezes meanwhile (maybe on a computer too).

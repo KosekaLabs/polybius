@@ -448,15 +448,19 @@ pub async fn upload(
         _ => (AttachmentKind::File, "application/octet-stream".to_owned()),
     };
     let size = i64::try_from(stored).unwrap_or(i64::MAX);
-    let duration_ms = if kind == AttachmentKind::Voice { query.duration_ms.map(|ms| ms.clamp(0, 86_400_000)) } else { None };
+    // A voice message's length is its sound's, measured here; the length the browser counted serves only when its
+    // sound cannot be read.
+    let measured = if kind == AttachmentKind::Voice { crate::voice::measured(temporary.path()).await } else { None };
+    let duration_ms =
+        if kind == AttachmentKind::Voice { measured.or(query.duration_ms).map(|ms| ms.clamp(0, 86_400_000)) } else { None };
 
     let inserted = {
         let conn = state.db.conn().await;
         match conn
             .execute(
-                "INSERT INTO attachments (uploader_id, name, mime, size, kind, duration_ms, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                (me.id, name.as_str(), mime.as_str(), size, kind_name(kind), duration_ms, now()),
+                "INSERT INTO attachments (uploader_id, name, mime, size, kind, duration_ms, length_measured, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                (me.id, name.as_str(), mime.as_str(), size, kind_name(kind), duration_ms, i64::from(measured.is_some()), now()),
             )
             .await
         {
