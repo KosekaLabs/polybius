@@ -18,6 +18,10 @@ argon2 = "0.6.0"
 axum = { version = "0.8.9", features = ["ws", "macros"] }
 axum-extra = { version = "0.12.6", features = ["cookie"] }
 base64 = "0.23.1"
+# Whisper, the speech-to-text model that transcribes voice messages, run in Rust on the processor (`transcribe.rs`).
+candle-core = "0.11.1"
+candle-nn = "0.11.1"
+candle-transformers = "0.11.1"
 cookie = "0.18"
 futures-util = "0.3.34"
 getrandom = "0.4.3"
@@ -34,6 +38,8 @@ p256 = { version = "0.13.2", default-features = false, features = [
 ] }
 polybius-protocol = { workspace = true }
 # The texts a channel's published copy replaces (already built for the database's engine).
+# The speech-to-text model's own threads (two, so the server's processor stays shared).
+rayon = "1"
 regex = "1.13.1"
 reqwest = { version = "0.13.5", default-features = false, features = [
   "json",
@@ -42,6 +48,10 @@ reqwest = { version = "0.13.5", default-features = false, features = [
 serde = { workspace = true }
 serde_json = "1.0.154"
 sha2 = "0.11.1"
+# Voice messages decoded for their transcripts: WebM and Ogg with Opus (a computer's, an Android phone's recordings), MP4
+# with AAC (an iPhone's), WAV.
+symphonia = { version = "0.6.1", default-features = false, features = ["mkv", "ogg", "isomp4", "wav", "pcm", "aac"] }
+symphonia-opus = "0.1.3"
 # The SHA-256 of the RustCrypto generation that hkdf and p256 use (Web Push's key derivation).
 sha2-hkdf = { package = "sha2", version = "0.10.9" }
 tokio = { version = "1.54.1", features = [
