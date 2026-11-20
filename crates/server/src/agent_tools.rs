@@ -813,8 +813,9 @@ async fn update(state: &AppState, caller: &Caller) -> Result<Value, String> {
     tracing::info!("The agent updates Polybius to {commit}, for {}", asker.username);
     Ok(json!({
         "updating_to": commit.chars().take(7).collect::<String>(),
-        "next": "It builds now, then Polybius restarts into it once your work ends: say that it started, end your turn \
-                 now, and do not wait for it.",
+        "next": "It builds now, then Polybius restarts into it once your work ends: say that it started, keep your \
+                 handoff current, end your turn now, and do not wait for it. Once it is back, Polybius wakes you to see \
+                 that it is live and carry on your work.",
     }))
 }
 
@@ -1252,7 +1253,7 @@ fn workspace_listing() -> Value {
                 may the person you work for (an admin, or someone an admin lets), and not while your own subagents or \
                 background commands run. It starts in the background and answers at once; Polybius restarts only once \
                 your work ends, so after calling it, say that it started and end your turn at once (do not wait for it \
-                or check on it). Its notice says how it goes.",
+                or check on it): once it is back, Polybius wakes you to carry on. Its notice says how it goes.",
             "inputSchema": { "type": "object", "properties": {} },
         },
         {
