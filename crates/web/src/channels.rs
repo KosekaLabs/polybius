@@ -631,6 +631,9 @@ pub fn Dialogs() -> View {
                 Dialog::BrowserTab(id) => {
                     crate::ui::dialog_sized(close, tr("Browser tab"), "max-w-5xl", crate::browser_tabs::tab_view(store, id))
                 }
+                Dialog::Transcript(id) => {
+                    dialog(close, tr("Transcript"), false, crate::attachments::transcript_editor(store, id))
+                }
             }),
         })
         }

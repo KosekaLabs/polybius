@@ -176,7 +176,7 @@ pub fn chip_html(attachment: &Attachment) -> String {
 /// A voice message placed in a message's text, where it was recorded: a small pill (play, its bars, its length) that
 /// a tap plays or pauses in the app's one player (`listen_for_voice_chips`), its bars filling as it plays; `from`, its
 /// message's conversation and author (none in a live draft, where it does not play). Its transcript shows in its
-/// preview: a mouse resting on it, or a tap that plays it (`listen_for_chips`).
+/// preview: a mouse resting on it, or a tap that plays it (`listen_for_chips`); its sender corrects it from there.
 pub fn voice_chip_html(attachment: &Attachment, from: Option<(Id, Id)>) -> String {
     #[allow(clippy::cast_precision_loss)]
     let seconds = attachment.duration_ms.map_or(0.0, |ms| ms as f64 / 1000.0);
@@ -221,10 +221,16 @@ thread_local! {
     static PREVIEW_WAIT: Cell<u32> = const { Cell::new(0) };
     /// What the last press was made with (`mouse`, `touch`, `pen`).
     static LAST_POINTER: RefCell<String> = RefCell::new("mouse".to_owned());
+    /// The transcript a pill's preview hands to its correction (`transcript_editor`), as it was then.
+    static TO_CORRECT: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 /// How long a mouse rests on a chip before its preview shows, in milliseconds (as in the message box).
 const HOVER_MS: u32 = 300;
+
+/// How long a preview one may act in stays once the mouse leaves its chip, to be reached across the gap, in
+/// milliseconds.
+const LEAVE_MS: u32 = 250;
 
 /// The chip of a file an event happened on, if it did on one.
 fn chip_at(target: Option<web_sys::EventTarget>) -> Option<web_sys::Element> {
@@ -247,7 +253,7 @@ fn is_shown(chip: &web_sys::Element) -> bool {
 
 /// Shows a chip's preview over it (under it, without the room above): the file's name and size, then the picture or a
 /// card with the file's icon and type. Shown by a tap, a tap on it opens the file.
-fn show_preview(chip: &web_sys::Element, tapped: bool) {
+fn show_preview(store: Store, chip: &web_sys::Element, tapped: bool) {
     use crate::markdown::escape;
     let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
     let Some(body) = document.body() else { return };
@@ -274,16 +280,25 @@ fn show_preview(chip: &web_sys::Element, tapped: bool) {
     };
     hide_preview();
     let read = |name: &str| escape(&chip.get_attribute(name).unwrap_or_default());
-    // A voice message's: its length, and its transcript.
+    // A voice message's: its length, and its transcript, which its sender (or whoever moderates there) may correct.
     if chip.has_attribute("data-voice") {
         let said = if chip.has_attribute("data-transcript") {
             format!(r#"<p class="file-preview-transcript">{}</p>"#, read("data-transcript"))
         } else {
             format!(r#"<p class="file-preview-transcript faint">{}</p>"#, escape(tr("No transcript yet.")))
         };
+        let correct = if may_correct(store, chip) {
+            let _ = element.set_attribute("data-correctable", "");
+            format!(
+                r#"<button type="button" class="btn btn-small file-preview-correct" data-correct>{}</button>"#,
+                escape(tr("Correct it"))
+            )
+        } else {
+            String::new()
+        };
         let name = escape(tr("Voice message"));
         element.set_inner_html(&format!(
-            r#"<div class="file-preview-name"><span>{name}</span><span class="file-preview-size">{}</span></div>{said}"#,
+            r#"<div class="file-preview-name"><span>{name}</span><span class="file-preview-size">{}</span></div>{said}{correct}"#,
             read("data-length")
         ));
         let _ = element.remove_attribute("data-tapped");
@@ -357,6 +372,58 @@ fn hide_preview() {
     if let Some(element) = element.filter(|e| !e.hidden()) {
         element.set_hidden(true);
         element.set_inner_html("");
+        let _ = element.remove_attribute("data-correctable");
+    }
+}
+
+/// Whether the preview shown is one to act in (a transcript to correct): a mouse may go from its chip into it.
+fn preview_correctable() -> bool {
+    PREVIEW.with_borrow(|(element, _)| element.as_ref().is_some_and(|e| !e.hidden() && e.has_attribute("data-correctable")))
+}
+
+/// Hides the preview a moment from now, unless the mouse comes back to it or its chip first (`PREVIEW_WAIT`).
+fn hide_preview_soon() {
+    let wait = PREVIEW_WAIT.get().wrapping_add(1);
+    PREVIEW_WAIT.set(wait);
+    gloo_timers::callback::Timeout::new(LEAVE_MS, move || {
+        if PREVIEW_WAIT.get() == wait {
+            hide_preview();
+        }
+    })
+    .forget();
+}
+
+/// Whether the person here may correct the transcript of the voice message `chip` (placed in a sent message): its
+/// sender, or whoever moderates its conversation, as the server allows.
+fn may_correct(store: Store, chip: &web_sys::Element) -> bool {
+    let number = |name: &str| chip.get_attribute(name).and_then(|v| v.parse::<Id>().ok());
+    let (Some(channel), Some(author)) = (number("data-channel"), number("data-author")) else { return false };
+    author == store.me_id() || untrack(|| store.may_in(polybius_protocol::access::Act::Moderate, channel))
+}
+
+/// The transcript of the voice message `id`, as its pill's preview showed it, to correct: saved, every message holding
+/// it shows the new one.
+pub fn transcript_editor(store: Store, id: Id) -> View {
+    let draft = create_signal(TO_CORRECT.with_borrow(Clone::clone));
+    let close = move || store.dialog.set(None);
+    let save = move |_| {
+        let form = EditTranscript { transcript: draft.get_clone_untracked() };
+        close();
+        spawn_local(async move {
+            if let Err(e) = api::patch::<Message>(&format!("/api/attachments/{id}"), &form).await {
+                store.fail(e);
+            }
+        });
+    };
+    let small = "btn btn-small";
+    view! {
+        div(class="space-y-1") {
+            textarea(class="field text-sm", rows="6", aria-label=tr("Transcript"), bind:value=draft)
+            div(class="flex justify-end gap-1/3") {
+                button(r#type="button", class=small, on:click=move |_| close()) { (tr("Cancel")) }
+                button(r#type="button", class=small, on:click=save) { (tr("Save")) }
+            }
+        }
     }
 }
 
@@ -383,7 +450,7 @@ fn open_chip(chip: &web_sys::Element) {
 /// The previews of the files' chips in messages and live drafts, for the whole page: a mouse resting on a chip shows
 /// its preview, and a click opens the file; on a touch screen a tap shows the preview (a tap on it opens the file,
 /// elsewhere hides it). One set of listeners for the page's life.
-pub fn listen_for_chips() {
+pub fn listen_for_chips(store: Store) {
     let Some(window) = web_sys::window() else { return };
     let Some(document) = window.document() else { return };
     let on_press = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(|e: web_sys::PointerEvent| {
@@ -396,11 +463,27 @@ pub fn listen_for_chips() {
     let _ = document.add_event_listener_with_callback_and_bool("pointerdown", on_press.as_ref().unchecked_ref(), true);
     on_press.forget(); // lives as long as the page
     // (After the conversation's own: a press that held a message, or a tap that closed its actions, comes no further.)
-    let on_click = Closure::<dyn FnMut(web_sys::MouseEvent)>::new(|e: web_sys::MouseEvent| {
+    let on_click = Closure::<dyn FnMut(web_sys::MouseEvent)>::new(move |e: web_sys::MouseEvent| {
         if e.default_prevented() {
             return;
         }
         if in_preview(e.target()) {
+            // A voice message's: its transcript, to correct in a dialog of its own.
+            if let Some(chip) = shown_chip().filter(|chip| chip.has_attribute("data-voice")) {
+                let correct = e
+                    .target()
+                    .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                    .and_then(|t| t.closest("[data-correct]").ok().flatten())
+                    .is_some();
+                let id = chip.get_attribute("data-voice").and_then(|v| v.parse::<Id>().ok());
+                if let Some(id) = id.filter(|_| correct) {
+                    e.prevent_default();
+                    TO_CORRECT.with_borrow_mut(|t| *t = chip.get_attribute("data-transcript").unwrap_or_default());
+                    hide_preview();
+                    store.dialog.set(Some(crate::store::Dialog::Transcript(id)));
+                }
+                return;
+            }
             if let Some(chip) = shown_chip() {
                 e.prevent_default();
                 hide_preview();
@@ -416,7 +499,7 @@ pub fn listen_for_chips() {
             if mouse || is_shown(&chip) {
                 hide_preview();
             } else {
-                show_preview(&chip, false);
+                show_preview(store, &chip, false);
             }
             return;
         }
@@ -429,24 +512,30 @@ pub fn listen_for_chips() {
         if is_shown(&chip) {
             hide_preview();
         } else {
-            show_preview(&chip, true);
+            show_preview(store, &chip, true);
         }
     });
     let _ = document.add_event_listener_with_callback("click", on_click.as_ref().unchecked_ref());
     on_click.forget(); // lives as long as the page
-    let on_over = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(|e: web_sys::PointerEvent| {
+    let on_over = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(move |e: web_sys::PointerEvent| {
         if e.pointer_type() != "mouse" || e.buttons() != 0 {
+            return;
+        }
+        // Back on the preview one acts in, or on its chip: it stays.
+        if in_preview(e.target()) {
+            PREVIEW_WAIT.set(PREVIEW_WAIT.get().wrapping_add(1));
             return;
         }
         let Some(chip) = chip_at(e.target()) else { return };
         if is_shown(&chip) {
+            PREVIEW_WAIT.set(PREVIEW_WAIT.get().wrapping_add(1));
             return;
         }
         let wait = PREVIEW_WAIT.get().wrapping_add(1);
         PREVIEW_WAIT.set(wait);
         gloo_timers::callback::Timeout::new(HOVER_MS, move || {
             if PREVIEW_WAIT.get() == wait && chip.is_connected() {
-                show_preview(&chip, false);
+                show_preview(store, &chip, false);
             }
         })
         .forget();
@@ -457,14 +546,30 @@ pub fn listen_for_chips() {
         if e.pointer_type() != "mouse" {
             return;
         }
-        let Some(chip) = chip_at(e.target()) else { return };
         let into = e.related_target().and_then(|t| t.dyn_into::<web_sys::Node>().ok());
+        let into_preview = in_preview(e.related_target());
+        // Out of a preview one acts in, elsewhere than its chip: it goes a moment later.
+        if in_preview(e.target()) {
+            let to_chip = shown_chip().is_some_and(|chip| into.as_ref().is_some_and(|node| chip.contains(Some(node))));
+            if !into_preview && !to_chip {
+                hide_preview_soon();
+            }
+            return;
+        }
+        let Some(chip) = chip_at(e.target()) else { return };
         if into.is_some_and(|node| chip.contains(Some(&node))) {
             return;
         }
         PREVIEW_WAIT.set(PREVIEW_WAIT.get().wrapping_add(1));
         if is_shown(&chip) {
-            hide_preview();
+            // (One it can be acted in stays a moment, for the mouse to reach it.)
+            if preview_correctable() {
+                if !into_preview {
+                    hide_preview_soon();
+                }
+            } else {
+                hide_preview();
+            }
         }
     });
     let _ = document.add_event_listener_with_callback("pointerout", on_out.as_ref().unchecked_ref());
