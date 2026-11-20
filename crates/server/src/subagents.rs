@@ -25,7 +25,7 @@ use crate::{
     AppState,
     auth::CurrentUser,
     error::ApiResult,
-    harness::{HarnessEvent, SubagentEvent, ToolKind},
+    harness::{BackgroundTask, HarnessEvent, SubagentEvent, ToolKind},
     jobs::{Place, Seat},
 };
 
@@ -120,7 +120,37 @@ impl Ledger {
 
 /// Takes one event of what the harness says as it works in `seat`.
 pub fn took(seat: Seat, event: &HarnessEvent) {
+    if let HarnessEvent::Tasks(listed) = event {
+        let mut all = tasks();
+        let before = all.remove(&seat).unwrap_or_default();
+        let now = crate::db::now();
+        let kept: Vec<(BackgroundTask, i64)> = listed
+            .iter()
+            .map(|task| {
+                let since = before.iter().find(|(t, _)| t.id == task.id).map_or(now, |(_, since)| *since);
+                (task.clone(), since)
+            })
+            .collect();
+        if !kept.is_empty() {
+            all.insert(seat, kept);
+        }
+        return;
+    }
     ledger().took(seat, event);
+}
+
+/// Each session's background tasks, as its harness last listed them, with when each was first seen (ms).
+type Tasks = HashMap<Seat, Vec<(BackgroundTask, i64)>>;
+static TASKS: LazyLock<Mutex<Tasks>> = LazyLock::new(Mutex::default);
+
+fn tasks() -> std::sync::MutexGuard<'static, Tasks> {
+    TASKS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The background tasks of the session in `seat` (its commands and its subagents), with when each was first seen: for
+/// the agent's `sessions` tool, which shows them from any of its sessions.
+pub fn tasks_in(seat: Seat) -> Vec<(BackgroundTask, i64)> {
+    tasks().get(&seat).cloned().unwrap_or_default()
 }
 
 /// The subagents at work in `seat`, as the ledger has them, for a session its keeper holds through a restart (see
@@ -167,6 +197,7 @@ pub fn restore(seat: Seat, kept: &Value) {
 
 /// The harness stopped in `seat`: its subagents went with it.
 pub fn ended(seat: Seat) {
+    tasks().remove(&seat);
     let mut ledger = ledger();
     let gone: Vec<String> = ledger.uses.iter().filter(|(_, (at, _))| *at == seat).map(|(id, _)| id.clone()).collect();
     for id in gone {
@@ -322,6 +353,25 @@ pub async fn edit(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_session_s_background_tasks_are_kept_with_when_each_began() {
+        use crate::harness::BackgroundTask;
+        let seat = Seat::new((88_001, None), 88_002);
+        let task = |id: &str, kind: &str| BackgroundTask { id: id.into(), kind: kind.into(), description: id.into() };
+        took(seat, &HarnessEvent::Tasks(vec![task("b1", "local_bash")]));
+        let first = tasks_in(seat);
+        assert_eq!(first.len(), 1);
+        took(seat, &HarnessEvent::Tasks(vec![task("b1", "local_bash"), task("a1", "local_agent")]));
+        let both = tasks_in(seat);
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0].1, first[0].1, "the first keeps when it began");
+        took(seat, &HarnessEvent::Tasks(Vec::new()));
+        assert!(tasks_in(seat).is_empty());
+        took(seat, &HarnessEvent::Tasks(vec![task("b2", "local_bash")]));
+        ended(seat);
+        assert!(tasks_in(seat).is_empty(), "gone with the session");
+    }
+
     use super::*;
     use crate::error::ApiError;
 

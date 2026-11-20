@@ -97,6 +97,19 @@ pub(super) async fn sessions(state: &AppState, caller: &Caller) -> Result<Value,
         if !subagents.is_empty() {
             shown["subagents"] = json!(subagents);
         }
+        // Its commands running in the background (its subagents are listed above), since when.
+        let commands: Vec<Value> = crate::subagents::tasks_in(seat)
+            .into_iter()
+            .filter(|(task, _)| task.kind != "local_agent")
+            .map(|(task, since)| {
+                let what = if task.description.is_empty() { "a command".to_owned() } else { task.description };
+                let kind = if task.kind == "local_bash" { "command".to_owned() } else { task.kind };
+                json!({ "for": what, "kind": kind, "since": time(since, false) })
+            })
+            .collect();
+        if !commands.is_empty() {
+            shown["background_tasks"] = json!(commands);
+        }
         listed.push(shown);
     }
     let note = if listed.len() > 1 {
@@ -194,6 +207,18 @@ pub(super) async fn tell(state: &AppState, caller: &Caller, arguments: &Value) -
     };
     let said = words(&from, from_thread, &caller.asker, text);
     let shown = place_name(state, &channel, agent.id).await.unwrap_or_else(|| format!("#{}", channel.id));
+    // Quietly (`wake` false): into its turn under way, else with its next input, never a turn of its own; with no
+    // session of its there, kept for its `notices` tool (see `work::note_for`).
+    if arguments["wake"].as_bool() == Some(false) {
+        let live = crate::work::live_sessions_of(agent.id).contains(&place);
+        crate::work::note_for(state, place, agent.id, caller.asker.id, &said).await;
+        let how = if live {
+            "quietly: into its turn under way, else with its next input (it was not woken)"
+        } else {
+            "quietly: no session of yours lives there, so it is kept for that place's `notices` (none was started)"
+        };
+        return Ok(json!({ "told": shown, "thread": thread, "how": how }));
+    }
     if crate::work::message_session(place, agent.id, &said, caller.place).await {
         tracing::info!("{} told its session in channel {} something from another", agent.username, channel.id);
         return Ok(json!({ "told": shown, "thread": thread, "how": "into that session, now (woken if it was idle)" }));
@@ -268,6 +293,13 @@ mod tests {
         assert!(kept.iter().all(|n| n.place == (3, Some(1)) && n.asker == bo.id && n.kind == "told"));
         assert!(kept[0].words.starts_with("Your session in #team ended, at "), "{}", kept[0].words);
         assert!(kept[1].words.starts_with("Your session in #team closed, at "), "{}", kept[1].words);
+        // Quietly (`wake` false), it starts nothing: with no session of its there, it is kept for that place's
+        // `notices`.
+        let quiet = told(json!({ "to": "@bo", "text": "No answer needed.", "wake": false })).await.unwrap();
+        assert!(quiet["how"].as_str().unwrap().starts_with("quietly: no session"), "{quiet}");
+        let kept = crate::told::logged(&state, agent.id, None, None, 10).await;
+        assert_eq!(kept.len(), 3);
+        assert!(kept.iter().any(|n| n.words.contains("\n\nNo answer needed.\n\n") && n.place.1.is_none()));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

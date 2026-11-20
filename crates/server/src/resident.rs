@@ -1066,6 +1066,8 @@ pub fn due(state: &State, now: Instant, limits: &Limits) -> Option<Due> {
 pub fn happenings(events: Vec<HarnessEvent>, layout: &Layout) -> Vec<Happening> {
     events
         .into_iter()
+        // (Its background tasks' list is the ledger's: `subagents::took`.)
+        .filter(|event| !matches!(event, HarnessEvent::Tasks(_)))
         .map(|event| match event {
             HarnessEvent::Began => Happening::Turn,
             HarnessEvent::Taken => Happening::Taken,
@@ -1076,9 +1078,11 @@ pub fn happenings(events: Vec<HarnessEvent>, layout: &Layout) -> Vec<Happening> 
             HarnessEvent::Spent(spent) => Happening::Spent(spent),
             HarnessEvent::Result { text, is_error } => Happening::Result { text: text.trim().to_owned(), is_error },
             HarnessEvent::Ask(ask) => Happening::Ask(ask),
-            HarnessEvent::ToolDone { .. } | HarnessEvent::Subagent(_) | HarnessEvent::Thinking | HarnessEvent::Other => {
-                Happening::Other
-            }
+            HarnessEvent::ToolDone { .. }
+            | HarnessEvent::Subagent(_)
+            | HarnessEvent::Tasks(_)
+            | HarnessEvent::Thinking
+            | HarnessEvent::Other => Happening::Other,
         })
         .collect()
 }

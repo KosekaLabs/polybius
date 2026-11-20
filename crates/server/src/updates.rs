@@ -27,7 +27,7 @@ use std::{
     collections::BTreeMap,
     path::Path,
     sync::{
-        Mutex, PoisonError,
+        LazyLock, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -769,6 +769,47 @@ pub async fn apply(state: &AppState, who: &User, asker: Option<&User>) -> ApiRes
     }
     let target = Target { source, reference: follow.reference(), followed: follow.name(), commit };
     deploy::start(state, who, asker, target).await
+}
+
+/// The updates asked for once a turn ends (`update` with `after_turn`), by the agent's seat: the agent, and whom it
+/// asked for. Its commits come in when its turn ends; the update then starts from them, so an agent updates to its own
+/// fresh work without a second session waiting for it to land.
+static AFTER_TURN: LazyLock<Mutex<BTreeMap<crate::jobs::Seat, (User, User)>>> = LazyLock::new(Mutex::default);
+
+/// Asks for an update once the turn at `seat` ends and its changes are in.
+pub fn after_turn(seat: crate::jobs::Seat, agent: User, asker: User) {
+    AFTER_TURN.lock().unwrap_or_else(PoisonError::into_inner).insert(seat, (agent, asker));
+}
+
+/// Whether an update waits for the turn at `seat` to end.
+pub fn after_turn_pending(seat: crate::jobs::Seat) -> bool {
+    AFTER_TURN.lock().unwrap_or_else(PoisonError::into_inner).contains_key(&seat)
+}
+
+/// The update asked for once the turn at `seat` ends, if any (taken: it starts once).
+pub fn take_after_turn(seat: crate::jobs::Seat) -> Option<(User, User)> {
+    AFTER_TURN.lock().unwrap_or_else(PoisonError::into_inner).remove(&seat)
+}
+
+/// Starts the update asked for once the turn at `seat` ended (its changes now in), unless the turn failed or was
+/// stopped: then it is dropped, and the session is told so with its next input.
+pub async fn start_after_turn(state: &AppState, seat: crate::jobs::Seat, failed: bool) -> Option<String> {
+    let (agent, asker) = take_after_turn(seat)?;
+    if failed {
+        let said = "The update you asked for once your turn ended did not start: the turn failed or was stopped. Call \
+                    `update` again if it is still wanted.";
+        return Some(said.to_owned());
+    }
+    match apply(state, &agent, Some(&asker)).await {
+        Ok(commit) => {
+            tracing::info!("The agent updates Polybius to {commit} once its turn ended, for {}", asker.username);
+            None
+        }
+        Err(problem) => {
+            tracing::warn!("The update the agent asked for once its turn ended could not start: {problem}");
+            Some(format!("The update you asked for once your turn ended could not start: {problem}"))
+        }
+    }
 }
 
 /// The updates in words, for the command line.
