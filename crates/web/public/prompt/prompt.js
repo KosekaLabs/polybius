@@ -774,6 +774,8 @@ function drawChip(chip, file) {
 		return
 	}
 	chip.classList.remove("pbx-voice", "pbx-rec-chip")
+	// (A picture stands as a miniature, taller than a line; another file as a pill with its icon and type.)
+	chip.classList.toggle("pbx-shot", isImage(file))
 	chip.removeAttribute("data-finishing")
 	chip.setAttribute("role", "img")
 	delete chip.dataset.voice
@@ -809,7 +811,7 @@ function drawVoice(chip, face, type, file) {
 	const seconds = file.voice_ms / 1000
 	const time = clockText(seconds)
 	chip.classList.add("pbx-voice")
-	chip.classList.remove("pbx-rec-chip")
+	chip.classList.remove("pbx-rec-chip", "pbx-shot")
 	chip.removeAttribute("data-finishing")
 	chip.setAttribute("role", "group")
 	chip.setAttribute("aria-label", tr("Voice message, {time}").replace("{time}", time))
@@ -858,7 +860,7 @@ function drawVoice(chip, face, type, file) {
 // (`finishing`).
 function drawRecording(chip, face, type, file) {
 	chip.classList.add("pbx-rec-chip")
-	chip.classList.remove("pbx-voice")
+	chip.classList.remove("pbx-voice", "pbx-shot")
 	delete chip.dataset.voice
 	delete chip.dataset.ms
 	chip.toggleAttribute("data-finishing", !!file.finishing)
@@ -1436,6 +1438,19 @@ function mount(host, options) {
 	const scan = () => scanEditor(editor)
 	const offsetOf = (state, node, offset) => offsetIn(editor, state, node, offset)
 	const pointAt = (state, offset) => pointIn(editor, state, offset)
+
+	// The DOM position under a point of the screen, if it is in the text.
+	function pointFromScreen(x, y) {
+		let point = null
+		if (document.caretPositionFromPoint) {
+			const position = document.caretPositionFromPoint(x, y)
+			if (position) point = {node: position.offsetNode, offset: position.offset}
+		} else if (document.caretRangeFromPoint) {
+			const range = document.caretRangeFromPoint(x, y)
+			if (range) point = {node: range.startContainer, offset: range.startOffset}
+		}
+		return point && point.node && (point.node === editor || editor.contains(point.node)) ? point : null
+	}
 
 	function selectionInEditor() {
 		const selection = getSelection()
@@ -2466,6 +2481,12 @@ function mount(host, options) {
 	// ---- Events: the editor ----------------------------------------------------------------------------------------
 
 	listen(editor, "keydown", (event) => {
+		// A file being moved goes back where it was on Escape; nothing else is typed meanwhile.
+		if (move?.lifted) {
+			event.preventDefault()
+			if (event.key === "Escape") endMove(false)
+			return
+		}
 		hidePreview()
 		// (Where the caret showed: at the end of a wrapped line's upper part after End.)
 		const wasUpper = preferUpper
@@ -2671,6 +2692,11 @@ function mount(host, options) {
 	listen(editor, "cut", (event) => copyOut(event, true))
 
 	listen(editor, "dragstart", (event) => {
+		// (A file pressed is moved by the box, not dragged by the browser.)
+		if (move) {
+			event.preventDefault()
+			return
+		}
 		// Chips would arrive as bare characters.
 		const state = scan()
 		const range = readSelection(state)
@@ -2697,7 +2723,177 @@ function mount(host, options) {
 			} catch {}
 			chip.setAttribute("data-dragging", "")
 			scrubTo(event.clientX)
+		} else if (event.button === 0 && event.isPrimary !== false && movable(chip, event.target)) {
+			// (A mouse pressed on a chip selects no text and drags nothing of the browser's: it may move it.)
+			if (lastPointer === "mouse") event.preventDefault()
+			beginMove(chip, event.pointerId, event.clientX, event.clientY, lastPointer !== "mouse")
 		}
+	})
+
+	// ---- Events: a file moved in the text --------------------------------------------------------------------------
+
+	// A file in the text (a picture, a voice message, any other) moves as a picture in a document does: with a mouse,
+	// pressed and dragged past `MOVE_SLOP` pixels; with a finger, held still for `MOVE_HOLD` ms, then dragged (a finger
+	// that moves first scrolls, and a short tap stays a tap). It goes where the pointer is as it moves, the text making
+	// way for it at once; let go, it stays there, as one step to undo; Escape (or a pointer the browser takes back) puts
+	// it back where it was. A voice message's bars are pressed to seek, never to move it; a recording stays where it
+	// records. Near the text's top or bottom edge (`MOVE_EDGE`), the text scrolls.
+	const MOVE_SLOP = 6
+	const MOVE_HOLD = 350
+	const MOVE_EDGE = 28
+	let move = null // {chip, pointer, touch, x, y, lifted, timer, start: {text, files}, before}
+	let movedAt = -Infinity // when a move ended: the click its lift brings does nothing
+
+	function movable(chip, target) {
+		if (disabled || !chip || !editor.contains(chip)) return false
+		const file = chip[FILE]
+		if (!file || isRecording(file)) return false
+		return partAt(target, chip) !== "bars"
+	}
+
+	function beginMove(chip, pointer, x, y, byTouch) {
+		endMove(false)
+		move = {chip, pointer, touch: byTouch, x, y, lifted: false, timer: 0, start: null, before: null}
+		if (byTouch) move.timer = setTimeout(liftMove, MOVE_HOLD)
+	}
+
+	function liftMove() {
+		if (!move || move.lifted || destroyed) return
+		clearTimeout(move.timer)
+		move.lifted = true
+		move.start = {text: model.text, files: model.files.slice()}
+		move.before = (focused() && readSelection()) || remembered || atEnd()
+		// (Its lift is no tap: no preview, no play.)
+		touch = null
+		clearTimeout(previewTimer)
+		hidePreview()
+		move.chip.setAttribute("data-moving", "")
+		editor.setAttribute("data-moving", "")
+		if (move.touch) navigator.vibrate?.(8)
+	}
+
+	function followMove(x, y) {
+		if (!move) return
+		if (!move.lifted) {
+			if (Math.hypot(x - move.x, y - move.y) <= (move.touch ? TAP_SLOP : MOVE_SLOP)) return
+			// A finger that moves before its hold is a scroll.
+			if (move.touch) {
+				clearTimeout(move.timer)
+				move = null
+				return
+			}
+			liftMove()
+		}
+		const box = editor.getBoundingClientRect()
+		if (box.height > 0) {
+			if (y < box.top + MOVE_EDGE) editor.scrollTop -= 8
+			else if (y > box.bottom - MOVE_EDGE) editor.scrollTop += 8
+		}
+		const to = moveTarget(x, y)
+		if (to !== null) placeMoved(to)
+	}
+
+	// Where the file being moved would go for a point of the screen: an offset of the text as it is, or null (outside
+	// the text, or over the file itself). Over another file, before it on its left half, after it on its right one.
+	function moveTarget(x, y) {
+		const point = pointFromScreen(x, y)
+		if (!point) return null
+		const element = point.node.nodeType === Node.ELEMENT_NODE ? point.node : point.node.parentElement
+		const over = element?.closest?.(".pbx-chip")
+		if (over === move.chip) return null
+		const state = scan()
+		if (over && editor.contains(over)) {
+			const item = state.items.find((candidate) => candidate.kind === "chip" && candidate.node === over)
+			if (!item) return null
+			const rect = over.getBoundingClientRect()
+			return x < rect.left + rect.width / 2 ? item.from : item.from + 1
+		}
+		return offsetOf(state, point.node, point.offset)
+	}
+
+	// Puts the file being moved at `to` (an offset of the text as it is now): the text makes way for it at once.
+	function placeMoved(to) {
+		const state = scan()
+		const item = state.items.find((candidate) => candidate.kind === "chip" && candidate.node === move.chip)
+		if (!item) return
+		const from = item.from
+		if (to === from || to === from + 1) return
+		const text = model.text
+		const files = model.files.slice()
+		const [file] = files.splice(countObjects(text, 0, from), 1)
+		const without = text.slice(0, from) + text.slice(from + 1)
+		const at = to > from ? to - 1 : to
+		files.splice(countObjects(without, 0, at), 0, file)
+		model = {text: without.slice(0, at) + OBJECT + without.slice(at), files}
+		remembered = collapsed(at + 1)
+		render(true, remembered)
+	}
+
+	// Ends the move: the file stays where it went (`keep`), or goes back where it was.
+	function endMove(keep) {
+		if (!move) return
+		clearTimeout(move.timer)
+		const ended = move
+		move = null
+		if (!ended.lifted) return
+		movedAt = Date.now()
+		ended.chip.removeAttribute("data-moving")
+		editor.removeAttribute("data-moving")
+		const {start} = ended
+		const changed =
+			model.text !== start.text ||
+			model.files.length !== start.files.length ||
+			model.files.some((file, index) => file !== start.files[index])
+		if (!changed) return
+		if (!keep) {
+			model = {text: start.text, files: start.files.slice()}
+			remembered = ended.before
+			render(true, ended.before)
+			return
+		}
+		record("move", ended.before)
+		emit()
+	}
+
+	listen(document, "pointermove", (event) => {
+		if (!move || move.touch || event.pointerId !== move.pointer) return
+		followMove(event.clientX, event.clientY)
+		if (move?.lifted) event.preventDefault()
+	})
+	listen(document, "pointerup", (event) => {
+		if (move && !move.touch && event.pointerId === move.pointer) endMove(true)
+	})
+	listen(document, "pointercancel", (event) => {
+		if (move && !move.touch && event.pointerId === move.pointer) endMove(false)
+	})
+	// A finger's move goes by its touches: once lifted, the text does not scroll under it.
+	listen(
+		editor,
+		"touchmove",
+		(event) => {
+			if (!move || !move.touch) return
+			const point = event.touches[0]
+			if (!point || event.touches.length > 1) {
+				endMove(false)
+				return
+			}
+			followMove(point.clientX, point.clientY)
+			if (move?.lifted && event.cancelable !== false) event.preventDefault()
+		},
+		{passive: false}
+	)
+	listen(editor, "touchend", (event) => {
+		if (!move || !move.touch) return
+		const lifted = move.lifted
+		endMove(lifted)
+		// (Its lift brings no click.)
+		if (lifted) event.preventDefault()
+	})
+	listen(editor, "touchcancel", () => {
+		if (move?.touch) endMove(false)
+	})
+	listen(document, "selectstart", (event) => {
+		if (move?.lifted) event.preventDefault()
 	})
 
 	function scrubTo(x) {
@@ -2797,6 +2993,11 @@ function mount(host, options) {
 		}
 		const chip = event.target.closest?.(".pbx-chip")
 		if (!chip || !editor.contains(chip)) return
+		// (The click a move's lift brings: it was moved, not pressed.)
+		if (Date.now() - movedAt < 400) {
+			event.preventDefault()
+			return
+		}
 		// A voice message's parts act on a click (or a tap the browser turned into one), as on a tap.
 		if (isVoice(chip[FILE]) || isRecording(chip[FILE])) {
 			event.preventDefault()
@@ -2923,16 +3124,8 @@ function mount(host, options) {
 		event.preventDefault()
 		if (disabled || !takesFiles) return
 		// Where the files were dropped in the text, there their chips go.
-		let point = null
-		if (document.caretPositionFromPoint) {
-			const position = document.caretPositionFromPoint(event.clientX, event.clientY)
-			if (position) point = {node: position.offsetNode, offset: position.offset}
-		} else if (document.caretRangeFromPoint) {
-			const range = document.caretRangeFromPoint(event.clientX, event.clientY)
-			if (range) point = {node: range.startContainer, offset: range.startOffset}
-		}
-		if (point && (point.node === editor || editor.contains(point.node)))
-			remembered = collapsed(offsetOf(scan(), point.node, point.offset))
+		const point = pointFromScreen(event.clientX, event.clientY)
+		if (point) remembered = collapsed(offsetOf(scan(), point.node, point.offset))
 		notify("onFiles", Array.from(event.dataTransfer.files || []))
 	})
 
@@ -3378,6 +3571,8 @@ function mount(host, options) {
 		if (destroyed) return
 		ownKeyboard()?.hide?.(keyboardHooks, true)
 		destroyed = true
+		if (move) clearTimeout(move.timer)
+		move = null
 		hideMentions()
 		hidePreview()
 		endLift()

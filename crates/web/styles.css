@@ -2938,6 +2938,47 @@
 		height: 100%;
 	}
 
+	/* A picture in a message's text stands as its miniature, as in the message box (`prompt.css`, `.pbx-shot`): taller
+	   than a line, as tall on every picture (less on a phone), as wide as the picture is, between three quarters of
+	   its height and twice it. */
+	a.file-chip[data-image] {
+		--shot: 76px;
+		height: var(--shot);
+		margin: 0.15em 0.12em;
+		padding: 0;
+		border-radius: 0.7em;
+		background-image: none;
+		line-height: normal;
+		vertical-align: bottom;
+	}
+
+	@media (max-width: 640px) {
+		a.file-chip[data-image] {
+			--shot: 56px;
+		}
+	}
+
+	a.file-chip[data-image] .file-chip-face {
+		display: block;
+		width: auto;
+		min-width: calc(var(--shot) * 0.75);
+		height: 100%;
+		margin: 0;
+		border-radius: 0;
+	}
+
+	.message-body a.file-chip[data-image] .file-chip-face img,
+	a.file-chip[data-image] .file-chip-face img {
+		width: auto;
+		min-width: calc(var(--shot) * 0.75);
+		max-width: calc(var(--shot) * 2);
+		height: 100%;
+	}
+
+	a.file-chip[data-image] .file-chip-type {
+		display: none;
+	}
+
 	/* A document's chip says its name (a file's says its type): in the text's colour, cut short with an ellipsis (its
 	   margins counted, so that a long one stays within its line). */
 	a.doc-chip {
