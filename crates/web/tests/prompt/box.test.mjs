@@ -420,12 +420,20 @@ await test("Polybius's own keyboard types in place: the same text node, the care
 	}
 })
 
-await test("in a conversation, a recording paused keeps the record button, which carries it on", async () => {
+await test("in a conversation, the record button is always there: it stops a recording, and carries a paused one on", async () => {
 	const host = new FakeElement("div")
-	const box = linux.window.polybiusPrompt.mount(host, {look: "bubble", labels: {record: "Record", resume: "Resume"}})
+	const heard = []
+	const box = linux.window.polybiusPrompt.mount(host, {
+		look: "bubble",
+		labels: {record: "Record", resume: "Resume"},
+		onRecord: () => heard.push("record"),
+	})
 	const record = host.querySelector(".pbx-record")
 	box.setRecording({state: "recording", label: "0:03"})
-	assert.equal(record.hidden, true, "hidden while it records: send takes its place")
+	assert.equal(record.hidden, false, "it stays while it records")
+	assert.equal(record.getAttribute("aria-label"), "Put it in the message")
+	record.dispatch("click")
+	assert.deepEqual(heard, ["record"])
 	box.setRecording({state: "paused", label: "0:04"})
 	assert.equal(record.hidden, false)
 	assert.equal(record.getAttribute("aria-label"), "Resume")
@@ -667,6 +675,97 @@ await test("a message edited (no tools) never takes a recording", () => {
 	const box = linux.window.polybiusPrompt.mount(host, {tools: false, initial: {text: "x", files: []}})
 	box.setRecording({state: "recording", label: "0:01"})
 	assert.equal(host.querySelector(".pbx-rec-chip"), null)
+	box.destroy()
+})
+
+// ---- Sending in a conversation: no send button; Enter on a computer, a bar on a touch screen -------------------
+
+await test("in a conversation, no send button: Enter sends on a computer, Shift+Enter breaks the line", () => {
+	const b = mountVoice(linux, "hello", [])
+	const send = b.host.querySelector(".pbx-send")
+	assert.ok(send, "(its element is there, unseen: prompt.css hides it in a conversation)")
+	b.place(5)
+	b.editor.dispatch("keydown", {key: "Enter", ctrlKey: false, shiftKey: true, metaKey: false, altKey: false, isComposing: false, keyCode: 0})
+	assert.equal(b.named("onSubmit").length, 0)
+	assert.equal(b.shown(), "hello\n")
+	b.editor.dispatch("keydown", {key: "Enter", ctrlKey: false, shiftKey: false, metaKey: false, altKey: false, isComposing: false, keyCode: 0})
+	assert.deepEqual(plain(b.named("onSubmit").map(([, content]) => content)), [{text: "hello", files: []}])
+	b.box.destroy()
+})
+
+await test("the send bar: a swipe up far enough, or two quick taps, send; anything less does not", async () => {
+	const b = mountVoice(linux, "hello", [])
+	const bar = b.host.querySelector(".pbx-sendbar")
+	assert.ok(bar, "a conversation's box has its send bar")
+	assert.equal(bar.getAttribute("aria-label"), "Send")
+	const sent = () => b.named("onSubmit").length
+	let pointer = 20
+	const down = (y) => {
+		pointer++
+		return bar.dispatch("pointerdown", {pointerId: pointer, clientY: y, pointerType: "touch"})
+	}
+	const move = (y) => bar.dispatch("pointermove", {pointerId: pointer, clientY: y})
+	const up = (y) => bar.dispatch("pointerup", {pointerId: pointer, clientY: y})
+	// A finger on it takes no focus from the text.
+	assert.ok(down(500).defaultPrevented)
+	move(490)
+	assert.ok(!bar.hasAttribute("data-armed"), "not far enough yet")
+	move(470)
+	assert.ok(bar.hasAttribute("data-armed"), "far enough: it shows it will send")
+	move(490)
+	assert.ok(!bar.hasAttribute("data-armed"), "back down: it will not")
+	up(490)
+	assert.equal(sent(), 0)
+	// Up past the distance, let go: it goes, even reported in one move at the lift (a flick).
+	down(500)
+	up(470)
+	assert.equal(sent(), 1)
+	// One tap does nothing; a second soon after sends.
+	down(500)
+	up(501)
+	assert.equal(sent(), 1)
+	down(500)
+	up(500)
+	assert.equal(sent(), 2)
+	// Two taps far apart in time: nothing.
+	down(500)
+	up(500)
+	await new Promise((done) => setTimeout(done, 450))
+	down(500)
+	up(500)
+	assert.equal(sent(), 2)
+	// A gesture the browser takes (cancelled): nothing, even far up.
+	down(500)
+	move(400)
+	bar.dispatch("pointercancel", {pointerId: pointer, clientY: 400})
+	assert.equal(sent(), 2)
+	assert.ok(!bar.hasAttribute("data-armed"))
+	// A screen reader's activation sends; a finger's click (after its own lift) does not again.
+	bar.dispatch("click", {detail: 0})
+	assert.equal(sent(), 3)
+	bar.dispatch("click", {detail: 1})
+	assert.equal(sent(), 3)
+	b.box.destroy()
+})
+
+await test("the send bar sends nothing while there is nothing to send, and a recording is something to send", () => {
+	const b = mountVoice(linux, "", [])
+	const bar = b.host.querySelector(".pbx-sendbar")
+	bar.dispatch("pointerdown", {pointerId: 1, clientY: 500})
+	bar.dispatch("pointerup", {pointerId: 1, clientY: 400})
+	assert.equal(b.named("onSubmit").length, 0)
+	b.box.setRecording({state: "recording", label: "0:01"})
+	bar.dispatch("pointerdown", {pointerId: 2, clientY: 500})
+	bar.dispatch("pointerup", {pointerId: 2, clientY: 400})
+	assert.deepEqual(plain(b.named("onSubmit").map(([, content]) => content)), [{text: "", files: [], voiceAt: 0}])
+	b.box.destroy()
+})
+
+await test("a message edited keeps its own button and has no send bar", () => {
+	const host = new FakeElement("div")
+	const box = linux.window.polybiusPrompt.mount(host, {look: "bubble", tools: false, initial: {text: "x", files: []}})
+	assert.equal(host.querySelector(".pbx-sendbar"), null)
+	assert.ok(host.querySelector(".pbx-send"))
 	box.destroy()
 })
 

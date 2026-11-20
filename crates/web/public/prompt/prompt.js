@@ -2,8 +2,8 @@
 // element. Markdown is styled as it is typed while every character stays where it was written, so what is sent is what
 // is shown. Files sit inside the text as small pills, one character each, with a miniature and their type (PNG, PDF…),
 // taken out only as a character is (Backspace after one, Delete before it); a mouse resting on one, or a tap on it,
-// shows its preview with its name. Two round buttons attach a file and record a voice message, and a third sends
-// (while a voice message records, files can still be attached, and sending sends them with it). An @ starting a word
+// shows its preview with its name. Round buttons attach a file and record a voice message (while one records, files
+// can still be attached and words written, and sending sends them with it). An @ starting a word
 // lists the parties who may be mentioned, narrowed as the word grows.
 //
 //   const box = window.polybiusPrompt.mount(host, {placeholder, labels, look, tools, submitIcon, initial, onSubmit,
@@ -13,19 +13,21 @@
 //   box.clear()  box.focus()  box.setRecording({state, label})  box.setDisabled(flag)  box.setParties(parties)
 //   box.destroy()
 //
-// `look` is "glass" (the default: a pill of glass, the attach and record buttons at its start) or "bubble" (no glass of
-// its own, the attach button at its start and the record button at its end, which the send button replaces while there
-// is something to send), for a box that is a bubble of a conversation. `tools: false` leaves out the attach and record
+// `look` is "glass" (the default: a pill of glass, the attach and record buttons at its start, the send button at its
+// end) or "bubble", for a box that is a bubble of a conversation: no glass of its own, the attach button always at its
+// start and the record button always at its end, and no send button. There, Enter sends on a computer (Shift+Enter
+// breaks the line); on a touch screen, the bar above Polybius's keyboard sends while it is up, else a thin bar under
+// the text, while there is something to send (swiped up, or tapped twice). `tools: false` leaves out the attach and record
 // buttons and takes no files (a message being edited: its send button saves); `submitIcon` names the send button's
 // icon (an arrow pointing up by default; a message being edited takes a check); `onEscape`, if given, hears Escape.
 //
 // On a phone where its person turned it on, the box types with Polybius's own keyboard (keyboard.js) instead of the
 // system's, which it then never calls up (`inputmode="none"`): the keyboard types, deletes, breaks lines and writes
 // tabs through the box's own editing, so undo, files and mentions work as ever. The box then draws its own caret and
-// marks no spelling (nothing is suggested, anywhere). The keyboard has no send key, and a box with its tools no send
-// button at its end (only its + and its microphone): while the keyboard is up, the bar above the keyboard sends,
-// swiped up (keyboard.js, through `ready()` and `send()`), the same whatever the message holds (words, a recording,
-// files). A box without tools (a message edited) keeps its own button at its end.
+// marks no spelling (nothing is suggested, anywhere). The keyboard has no send key: while it is up, the bar above it
+// sends, swiped up (keyboard.js, through `ready()` and `send()`), the same whatever the message holds (words, a
+// recording, files); once it is down, the box's own bar does. A box without tools (a message edited) keeps its own
+// button at its end.
 //
 // Content is {text, files}: the text holds one U+FFFC OBJECT REPLACEMENT CHARACTER where each file sits, and `files`
 // lists the files' descriptions ({key, name, mime, size, kind, url, pending, …}) in the order of those characters. A
@@ -1288,6 +1290,12 @@ function mount(host, options) {
 	const send = roundButton("pbx-send", labels.send, typeof options.submitIcon === "string" ? options.submitIcon : "arrow-up")
 	const mentions = element("div", "pbx-mentions")
 	const preview = element("div", "pbx-preview")
+	// In a conversation, on a touch screen, a thin bar under the text sends while there is something to send and
+	// Polybius's keyboard is not up (its own bar sends then): swiped up, or tapped twice. There is no send button.
+	const sendBar = element("div", "pbx-sendbar")
+	sendBar.setAttribute("role", "button")
+	sendBar.setAttribute("aria-label", labels.send)
+	sendBar.append(element("span", "pbx-sendbar-line"))
 
 	placeholder.textContent = placeholderText
 	for (const decoration of [placeholder, bandTop, bandBottom, caret]) decoration.setAttribute("aria-hidden", "true")
@@ -1314,7 +1322,19 @@ function mount(host, options) {
 	editor.setAttribute("aria-autocomplete", "list")
 	editor.spellcheck = true
 
-	root.append(glass, editor, placeholder, bandTop, bandBottom, caret, tools, ...(bubble ? [recordButton] : []), send)
+	root.append(
+		glass,
+		editor,
+		placeholder,
+		bandTop,
+		bandBottom,
+		caret,
+		tools,
+		...(bubble ? [recordButton] : []),
+		send,
+		...(bubble && takesFiles ? [sendBar] : [])
+	)
+	root.toggleAttribute("data-touch", isTouch())
 	root.append(mentions, preview)
 
 	// ---- State -----------------------------------------------------------------------------------------------------
@@ -2883,6 +2903,56 @@ function mount(host, options) {
 
 	// ---- Events: the buttons, which never take the focus from the text ---------------------------------------------
 
+	// The send bar: a swipe up past `BAR_SEND` pixels sends, as two taps within `BAR_TAPS` ms do (a tap moves less
+	// than `BAR_SLOP`); a screen reader's activation (a click with no finger) sends at once.
+	const BAR_SEND = 24
+	const BAR_SLOP = 8
+	const BAR_TAPS = 400
+	let barHold = null // {pointer, y, armed}
+	let barTapped = 0
+	const barSend = () => {
+		barTapped = 0
+		if (canSend()) submit()
+	}
+	listen(sendBar, "pointerdown", (event) => {
+		event.preventDefault()
+		barHold = {pointer: event.pointerId, y: event.clientY, armed: false}
+		try {
+			sendBar.setPointerCapture(event.pointerId)
+		} catch {}
+	})
+	listen(sendBar, "pointermove", (event) => {
+		if (!barHold || event.pointerId !== barHold.pointer) return
+		const armed = barHold.y - event.clientY >= BAR_SEND
+		if (armed !== barHold.armed) {
+			barHold.armed = armed
+			sendBar.toggleAttribute("data-armed", armed)
+		}
+	})
+	const barLift = (event, cancelled) => {
+		if (!barHold || event.pointerId !== barHold.pointer) return
+		const hold = barHold
+		barHold = null
+		sendBar.removeAttribute("data-armed")
+		if (cancelled) return
+		const up = hold.y - (Number.isFinite(event.clientY) ? event.clientY : hold.y)
+		if (up >= BAR_SEND) {
+			barSend()
+			return
+		}
+		if (Math.abs(up) > BAR_SLOP) return
+		const now = Date.now()
+		if (barTapped && now - barTapped <= BAR_TAPS) barSend()
+		else barTapped = now
+	}
+	listen(sendBar, "pointerup", (event) => barLift(event, false))
+	listen(sendBar, "pointercancel", (event) => barLift(event, true))
+	listen(sendBar, "click", (event) => {
+		event.preventDefault()
+		if (event.detail === 0) barSend()
+	})
+	listen(sendBar, "mousedown", (event) => event.preventDefault())
+
 	for (const control of [attachButton, recordButton, recording, send, mentions]) {
 		listen(control, "pointerdown", (event) => event.preventDefault())
 		listen(control, "mousedown", (event) => event.preventDefault())
@@ -3170,10 +3240,10 @@ function mount(host, options) {
 				finishRecording()
 			} else {
 				root.setAttribute("data-rec", state)
-				// In a conversation, the recording shows in the text, as a chip (`startRecording`); the record button
-				// steps aside for send. In the glass look, its pill stands among the buttons too.
+				// In a conversation, the recording shows in the text, as a chip (`startRecording`), and the record
+				// button stays, to stop it. In the glass look, its pill takes the record button's place.
 				recording.hidden = bubble
-				recordButton.hidden = !(bubble && state === "paused")
+				recordButton.hidden = !bubble
 				// The glyph changes with the state only, so the dot's pulse never starts over on a tick.
 				recordingGlyph.replaceChildren(state === "recording" ? element("span", "pbx-rec-dot") : icon("pause"))
 				if (was === "idle" && takesFiles) startRecording(label)
@@ -3183,7 +3253,8 @@ function mount(host, options) {
 		}
 		if (state !== "idle") showRecordingTime(label)
 		const action = state === "recording" ? labels.pause : labels.resume
-		const recordLabel = state === "paused" ? labels.resume : labels.record
+		const recordLabel =
+			state === "paused" ? labels.resume : state === "recording" && bubble ? tr("Put it in the message") : labels.record
 		recordButton.title = recordLabel
 		recordButton.setAttribute("aria-label", recordLabel)
 		recording.title = action
