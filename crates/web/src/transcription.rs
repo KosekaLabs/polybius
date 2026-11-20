@@ -20,6 +20,8 @@ fn model_name(model: SpeechModel) -> &'static str {
         SpeechModel::Tiny => tr("Tiny"),
         SpeechModel::Base => tr("Base"),
         SpeechModel::Small => tr("Small"),
+        SpeechModel::Medium => tr("Medium"),
+        SpeechModel::Turbo => tr("Large (Turbo)"),
     }
 }
 
@@ -94,7 +96,7 @@ pub fn transcription_card(store: Store) -> View {
         div(class="space-y-1") {
             (crate::ui::choice(options.clone(), move || info.with(|i| i.as_ref().map(|i| i.model)), pick, "", tr("Model"), tr("Model")))
             p(class="hint") {
-                (tr("Whisper, run on the server's processor, so no recording leaves it. Tiny is the fastest, Small the most accurate (French included); Base is between them. A model is downloaded once from Hugging Face, then kept in memory."))
+                (tr("Whisper, run on the server's processor, so no recording leaves it. Tiny is the fastest; each size after it is slower and more accurate, Large (Turbo) the most accurate (French included), Medium slower than it and less accurate. A model is downloaded once from Hugging Face, then kept in memory while voice messages come, and let go of after a quarter of an hour without one."))
             }
             (move || match info.get_clone() {
                 None => view! { p(class="hint") { (tr("Looking…")) } },
