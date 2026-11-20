@@ -174,12 +174,13 @@ pub fn chip_html(attachment: &Attachment) -> String {
 }
 
 /// A voice message's element, the same wherever it shows (alone in its message, placed in its text where it was
-/// recorded, in notes to self; the message box draws its own alike): a pill with what is left to hear, play (pause
-/// while it plays), its bars (pressed and dragged, they go to that point; what has played shows full, the rest
-/// faint, `--played` from 0 to 1), its length, its speed, and its transcript's button, which opens the transcript in
-/// a menu (`listen_for_chips`), where its sender corrects it. It plays in the app's one player
-/// (`player::listen_for_voice_chips`), which keeps it showing as it goes; `from`: its message's conversation and
-/// author (none in a live draft, where it does not play). Each part says what it is (`data-part`).
+/// recorded, in notes to self; the message box draws its own alike): a pill with play (pause while it plays), its
+/// bars (pressed and dragged, they go to that point; what has played shows full, the rest faint, `--played` from 0 to
+/// 1), what is left to hear (its length before it plays), its speed, and its transcript's button, which opens the
+/// transcript in a menu (`listen_for_chips`), to read: it is corrected only before it is sent, in the message box.
+/// It plays in the app's one player (`player::listen_for_voice_chips`), which keeps it showing as it goes; `from`:
+/// its message's conversation and author (none in a live draft, where it does not play). Each part says what it is
+/// (`data-part`).
 pub fn voice_chip_html(attachment: &Attachment, from: Option<(Id, Id)>) -> String {
     use crate::markdown::escape;
     #[allow(clippy::cast_precision_loss)]
@@ -205,11 +206,10 @@ pub fn voice_chip_html(attachment: &Attachment, from: Option<(Id, Id)>) -> Strin
     format!(
         concat!(
             r#"<span class="voice-chip" role="group" data-voice="{id}" data-ms="{ms}"{from}{transcript}{playing} data-length="{time}" aria-label="{label}" style="--played:{played:.3}">"#,
-            r#"<span class="voice-chip-left" data-part="left">{left}</span>"#,
             r#"<button type="button" class="voice-chip-play" data-part="play" aria-label="{play}" title="{play}"></button>"#,
             r#"<span class="voice-chip-bars" data-part="bars" role="slider" tabindex="0" aria-label="{position}" aria-valuemin="0" aria-valuemax="{max:.0}" aria-valuenow="{at:.0}" aria-valuetext="{at_text}">"#,
             r#"<span class="voice-chip-line faint" aria-hidden="true">{bars}</span><span class="voice-chip-line full" aria-hidden="true">{bars}</span></span>"#,
-            r#"<span class="voice-chip-time" data-part="length">{time}</span>"#,
+            r#"<span class="voice-chip-time" data-part="left">{left}</span>"#,
             r#"<button type="button" class="voice-chip-speed" data-part="speed" aria-label="{speed_label}" title="{speed_label}">{speed}</button>"#,
             r#"<button type="button" class="voice-chip-text" data-part="text" aria-haspopup="dialog" aria-label="{said}" title="{said}"></button>"#,
             r#"</span>"#,
@@ -256,8 +256,9 @@ thread_local! {
     static PREVIEW_WAIT: Cell<u32> = const { Cell::new(0) };
     /// What the last press was made with (`mouse`, `touch`, `pen`).
     static LAST_POINTER: RefCell<String> = RefCell::new("mouse".to_owned());
-    /// The transcript a pill's preview hands to its correction (`transcript_editor`), as it was then.
-    static TO_CORRECT: RefCell<String> = const { RefCell::new(String::new()) };
+    /// The transcript a voice message in a message box hands to its correction (`transcript_editor`), as it was then,
+    /// and the box's place.
+    static TO_CORRECT: RefCell<(String, Option<crate::store::DraftKey>)> = const { RefCell::new((String::new(), None)) };
 }
 
 /// How long a mouse rests on a chip before its preview shows, in milliseconds (as in the message box).
@@ -288,7 +289,7 @@ fn is_shown(chip: &web_sys::Element) -> bool {
 
 /// Shows a chip's preview over it (under it, without the room above): the file's name and size, then the picture or a
 /// card with the file's icon and type. Shown by a tap, a tap on it opens the file.
-fn show_preview(store: Store, chip: &web_sys::Element, tapped: bool) {
+fn show_preview(chip: &web_sys::Element, tapped: bool) {
     use crate::markdown::escape;
     let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
     let Some(body) = document.body() else { return };
@@ -315,25 +316,17 @@ fn show_preview(store: Store, chip: &web_sys::Element, tapped: bool) {
     };
     hide_preview();
     let read = |name: &str| escape(&chip.get_attribute(name).unwrap_or_default());
-    // A voice message's: its length, and its transcript, which its sender (or whoever moderates there) may correct.
+    // A voice message's: its length, and its transcript, to read (sent, it is no longer corrected). A long one
+    // scrolls, fading softly at its edges as it goes under them (`data-scroll-edges="soft"`, blur.js).
     if chip.has_attribute("data-voice") {
         let said = if chip.has_attribute("data-transcript") {
-            format!(r#"<p class="file-preview-transcript">{}</p>"#, read("data-transcript"))
+            format!(r#"<p class="file-preview-transcript" data-scroll-edges="soft">{}</p>"#, read("data-transcript"))
         } else {
             format!(r#"<p class="file-preview-transcript faint">{}</p>"#, escape(tr("No transcript yet.")))
         };
-        let correct = if may_correct(store, chip) {
-            let _ = element.set_attribute("data-correctable", "");
-            format!(
-                r#"<button type="button" class="btn btn-small file-preview-correct" data-correct>{}</button>"#,
-                escape(tr("Correct it"))
-            )
-        } else {
-            String::new()
-        };
         let name = escape(tr("Voice message"));
         element.set_inner_html(&format!(
-            r#"<div class="file-preview-name"><span>{name}</span><span class="file-preview-size">{}</span></div>{said}{correct}"#,
+            r#"<div class="file-preview-name"><span>{name}</span><span class="file-preview-size">{}</span></div>{said}"#,
             read("data-length")
         ));
         let _ = element.remove_attribute("data-tapped");
@@ -413,13 +406,7 @@ fn hide_preview() {
     if let Some(element) = element.filter(|e| !e.hidden()) {
         element.set_hidden(true);
         element.set_inner_html("");
-        let _ = element.remove_attribute("data-correctable");
     }
-}
-
-/// Whether the preview shown is one to act in (a transcript to correct): a mouse may go from its chip into it.
-fn preview_correctable() -> bool {
-    PREVIEW.with_borrow(|(element, _)| element.as_ref().is_some_and(|e| !e.hidden() && e.has_attribute("data-correctable")))
 }
 
 /// Hides the preview a moment from now, unless the mouse comes back to it or its chip first (`PREVIEW_WAIT`).
@@ -434,25 +421,29 @@ fn hide_preview_soon() {
     .forget();
 }
 
-/// Whether the person here may correct the transcript of the voice message `chip` (placed in a sent message): its
-/// sender, or whoever moderates its conversation, as the server allows.
-fn may_correct(store: Store, chip: &web_sys::Element) -> bool {
-    let number = |name: &str| chip.get_attribute(name).and_then(|v| v.parse::<Id>().ok());
-    let (Some(channel), Some(author)) = (number("data-channel"), number("data-author")) else { return false };
-    author == store.me_id() || untrack(|| store.may_in(polybius_protocol::access::Act::Moderate, channel))
+/// Opens the correction of the transcript of the voice message `id` in the message box of `place`, as it is now.
+pub fn correct_transcript(store: Store, place: crate::store::DraftKey, id: Id, transcript: String) {
+    TO_CORRECT.with_borrow_mut(|t| *t = (transcript, Some(place)));
+    store.dialog.set(Some(crate::store::Dialog::Transcript(id)));
 }
 
-/// The transcript of the voice message `id`, as its pill's preview showed it, to correct: saved, every message holding
-/// it shows the new one.
+/// The transcript of the voice message `id`, still in a message box (`correct_transcript`), to correct: saved, its
+/// element in the box shows the new one, and it is sent with it. (Sent, a transcript is no longer corrected.)
 pub fn transcript_editor(store: Store, id: Id) -> View {
-    let draft = create_signal(TO_CORRECT.with_borrow(Clone::clone));
+    let (said, place) = TO_CORRECT.with_borrow(Clone::clone);
+    let draft = create_signal(said);
     let close = move || store.dialog.set(None);
     let save = move |_| {
         let form = EditTranscript { transcript: draft.get_clone_untracked() };
         close();
         spawn_local(async move {
-            if let Err(e) = api::patch::<Message>(&format!("/api/attachments/{id}"), &form).await {
-                store.fail(e);
+            match api::patch::<Attachment>(&format!("/api/attachments/{id}"), &form).await {
+                Ok(attachment) => {
+                    if let Some(place) = place {
+                        crate::composer::transcript_corrected(store, place, &attachment);
+                    }
+                }
+                Err(e) => store.fail(e),
             }
         });
     };
@@ -491,7 +482,7 @@ fn open_chip(chip: &web_sys::Element) {
 /// The previews of the files' chips in messages and live drafts, for the whole page: a mouse resting on a chip shows
 /// its preview, and a click opens the file; on a touch screen a tap shows the preview (a tap on it opens the file,
 /// elsewhere hides it). One set of listeners for the page's life.
-pub fn listen_for_chips(store: Store) {
+pub fn listen_for_chips() {
     let Some(window) = web_sys::window() else { return };
     let Some(document) = window.document() else { return };
     let on_press = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(|e: web_sys::PointerEvent| {
@@ -509,20 +500,8 @@ pub fn listen_for_chips(store: Store) {
             return;
         }
         if in_preview(e.target()) {
-            // A voice message's: its transcript, to correct in a dialog of its own.
-            if let Some(chip) = shown_chip().filter(|chip| chip.has_attribute("data-voice")) {
-                let correct = e
-                    .target()
-                    .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
-                    .and_then(|t| t.closest("[data-correct]").ok().flatten())
-                    .is_some();
-                let id = chip.get_attribute("data-voice").and_then(|v| v.parse::<Id>().ok());
-                if let Some(id) = id.filter(|_| correct) {
-                    e.prevent_default();
-                    TO_CORRECT.with_borrow_mut(|t| *t = chip.get_attribute("data-transcript").unwrap_or_default());
-                    hide_preview();
-                    store.dialog.set(Some(crate::store::Dialog::Transcript(id)));
-                }
+            // A voice message's: its transcript, to read (and scroll).
+            if shown_chip().is_some_and(|chip| chip.has_attribute("data-voice")) {
                 return;
             }
             if let Some(chip) = shown_chip() {
@@ -547,7 +526,7 @@ pub fn listen_for_chips(store: Store) {
                 if is_shown(&chip) {
                     hide_preview();
                 } else {
-                    show_preview(store, &chip, false);
+                    show_preview(&chip, false);
                 }
             }
             return;
@@ -561,7 +540,7 @@ pub fn listen_for_chips(store: Store) {
         if is_shown(&chip) {
             hide_preview();
         } else {
-            show_preview(store, &chip, true);
+            show_preview(&chip, true);
         }
     });
     let _ = document.add_event_listener_with_callback("click", on_click.as_ref().unchecked_ref());
@@ -588,7 +567,7 @@ pub fn listen_for_chips(store: Store) {
         PREVIEW_WAIT.set(wait);
         gloo_timers::callback::Timeout::new(HOVER_MS, move || {
             if PREVIEW_WAIT.get() == wait && chip.is_connected() {
-                show_preview(store, &chip, false);
+                show_preview(&chip, false);
             }
         })
         .forget();
@@ -618,15 +597,8 @@ pub fn listen_for_chips(store: Store) {
             return;
         }
         PREVIEW_WAIT.set(PREVIEW_WAIT.get().wrapping_add(1));
-        if is_shown(&chip) {
-            // (One it can be acted in stays a moment, for the mouse to reach it.)
-            if preview_correctable() {
-                if !into_preview {
-                    hide_preview_soon();
-                }
-            } else {
-                hide_preview();
-            }
+        if is_shown(&chip) && !into_preview {
+            hide_preview();
         }
     });
     let _ = document.add_event_listener_with_callback("pointerout", on_out.as_ref().unchecked_ref());
@@ -883,16 +855,24 @@ impl Recorder {
                 }
                 return;
             }
-            self.starting.set(false);
+            // (The session is set before `starting` is let go of: between the two, the recorder would say it is not
+            // busy, and the message box would take its recording for stopped.)
             match result {
                 // Discarded while the microphone was asked for: it stops at once, nothing recorded.
-                Ok(recording) if self.abandoned.get_untracked() => recording.stop(End::Discard),
+                Ok(recording) if self.abandoned.get_untracked() => {
+                    self.starting.set(false);
+                    recording.stop(End::Discard);
+                }
                 Ok(recording) => {
                     self.elapsed.set(0.0);
                     self.paused.set(false);
                     self.session.set(Some(recording));
+                    self.starting.set(false);
                 }
-                Err(problem) => store.notice.set(Some(microphone_problem(&problem))),
+                Err(problem) => {
+                    self.starting.set(false);
+                    store.notice.set(Some(microphone_problem(&problem)));
+                }
             }
         });
     }
@@ -1107,14 +1087,15 @@ mod tests {
             ),
             "{html}"
         );
-        // Every part, in order: what is left, play, the bars, the length, the speed, the transcript's button.
+        // Every part, in order: play, the bars, what is left (its length, before it plays), the speed, the
+        // transcript's button.
         let parts: Vec<&str> = html
             .match_indices("data-part=\"")
             .map(|(i, _)| &html[i + 11..])
             .map(|rest| &rest[..rest.find('"').unwrap()])
             .collect();
-        assert_eq!(parts, ["left", "play", "bars", "length", "speed", "text"]);
-        assert!(html.contains(r#"data-part="left">1:16<"#) && html.contains(r#"data-part="length">1:16<"#), "{html}");
+        assert_eq!(parts, ["play", "bars", "left", "speed", "text"]);
+        assert!(html.contains(r#"data-part="left">1:16<"#), "{html}");
         assert!(html.contains(">1×</button>"), "{html}");
         assert!(html.contains(r#"<button type="button" class="voice-chip-play" data-part="play" aria-label="Play""#), "{html}");
         assert!(html.contains(r#"aria-haspopup="dialog""#));
@@ -1127,7 +1108,7 @@ mod tests {
         // In a live draft (no message yet): the same element, which does not play.
         let draft = voice_chip_html(&voice(None), None);
         assert!(!draft.contains("data-channel") && !draft.contains("data-transcript"), "{draft}");
-        assert_eq!(draft.matches("data-part=").count(), 6);
+        assert_eq!(draft.matches("data-part=").count(), 5);
     }
 
     #[test]

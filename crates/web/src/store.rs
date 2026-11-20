@@ -950,7 +950,19 @@ impl Store {
                 }
                 self.refresh(&message);
             }
-            Event::MessageDeleted { id, root, .. } => {
+            Event::MessageDeleted { id, root, channel_id } => {
+                // A voice message of it playing stops at once.
+                let mut gone: Vec<Id> = self.messages.with_untracked(|list| {
+                    list.iter().filter(|m| m.id == id).flat_map(|m| m.attachments.iter().map(|a| a.id)).collect()
+                });
+                self.thread.with_untracked(|thread| {
+                    if let Some(t) = thread {
+                        for m in std::iter::once(&t.root).chain(t.replies.iter()).filter(|m| m.id == id) {
+                            gone.extend(m.attachments.iter().map(|a| a.id));
+                        }
+                    }
+                });
+                crate::player::message_gone(channel_id, &gone);
                 self.messages.update(|list| list.retain(|m| m.id != id));
                 if self.thread.with_untracked(|t| t.as_ref().is_some_and(|t| t.root.id == id)) {
                     self.thread.set(None);

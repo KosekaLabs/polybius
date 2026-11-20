@@ -362,6 +362,27 @@ fn listen(audio: &Voice, event: &str, handler: impl FnMut() + 'static) {
     closure.forget(); // lives as long as the page
 }
 
+/// A message was deleted in a conversation (its attachments, as far as this page knew them): if the voice message the
+/// player holds was in it, it stops at once (nothing left to hear, and no place to keep). Held from a conversation
+/// whose messages this page does not hold, the server says whether it is still there.
+pub fn message_gone(channel: Id, attachments: &[Id]) {
+    let Some(player) = PLAYER.get() else { return };
+    let Some(loaded) = player.loaded.get_untracked() else { return };
+    if attachments.contains(&loaded.attachment) {
+        player.let_go(loaded.attachment);
+        return;
+    }
+    if loaded.channel != channel {
+        return;
+    }
+    spawn_local(async move {
+        let asked = api::get::<polybius_protocol::Attachment>(&format!("/api/attachments/{}", loaded.attachment)).await;
+        if asked.is_err_and(|e| e.status == 404) {
+            player.let_go(loaded.attachment);
+        }
+    });
+}
+
 impl Player {
     /// The player, with its audio element (once, at the app's start).
     pub fn new(store: Store) -> Self {
@@ -621,6 +642,18 @@ impl Player {
         let Some(loaded) = self.loaded.get_untracked() else { return };
         // (Kept for it: stopped, its element still says its speed, and it starts at it again.)
         CHOSEN.with_borrow_mut(|c| c.insert(loaded.attachment, speed));
+    }
+
+    /// Stops the voice message `attachment` if the player holds it, keeping no place: it is gone.
+    fn let_go(self, attachment: Id) {
+        if !self.holds_untracked(attachment) {
+            return;
+        }
+        self.loaded.set(None);
+        self.playing.set(false);
+        if let Some(audio) = audio() {
+            audio.pause();
+        }
     }
 
     /// Pauses what plays, its place kept (its `pause` event keeps it).
