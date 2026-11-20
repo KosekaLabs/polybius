@@ -819,11 +819,14 @@ impl Recording {
     }
 }
 
-/// The recorder's state, shared between the composer's buttons. When the composer goes away (another conversation is
-/// opened, the thread is closed), the recording stops and waits in the place's draft, and the microphone is released.
+/// The recorder's state. The page's one (`App`, in context) records in one place at a time (`place`), whatever is
+/// shown: the person may look at other conversations while it records, and find it in its message box when they come
+/// back. Notes to self have their own, which stops when the note is left (its recording ends in the note).
 #[derive(Clone, Copy)]
 pub struct Recorder {
     session: Signal<Option<Rc<Recording>>>,
+    /// Where it records (from the microphone's asking until it stopped).
+    place: Signal<Option<DraftKey>>,
     /// Whether the microphone is being asked for (a second click then does nothing).
     starting: Signal<bool>,
     /// Seconds recorded so far (paused stretches not counted).
@@ -838,6 +841,7 @@ impl Recorder {
     pub fn new() -> Self {
         let recorder = Self {
             session: create_signal(None),
+            place: create_signal(None),
             starting: create_signal(false),
             elapsed: create_signal(0.0),
             paused: create_signal(false),
@@ -862,6 +866,7 @@ impl Recorder {
             return;
         }
         self.starting.set(true);
+        self.place.set(Some(place));
         self.elapsed.set(0.0);
         self.paused.set(false);
         self.abandoned.set(false);
@@ -880,6 +885,7 @@ impl Recorder {
                 // Discarded while the microphone was asked for: it stops at once, nothing recorded.
                 Ok(recording) if self.abandoned.get_untracked() => {
                     self.starting.set(false);
+                    self.place.set(None);
                     recording.stop(End::Discard);
                 }
                 Ok(recording) => {
@@ -890,6 +896,7 @@ impl Recorder {
                 }
                 Err(problem) => {
                     self.starting.set(false);
+                    self.place.set(None);
                     store.notice.set(Some(microphone_problem(&problem)));
                 }
             }
@@ -959,6 +966,7 @@ impl Recorder {
             let clock = Rc::clone(&clock);
             let recorder = recorder.clone();
             let session = self.session;
+            let place_now = self.place;
             Closure::<dyn FnMut()>::new(move || {
                 // This closure belongs to the recording being cleared: it is dropped after it returns, not now.
                 let finished = ENDING.with(|ending| {
@@ -968,6 +976,7 @@ impl Recorder {
                 let current = if session.is_alive() {
                     let current = session.get_clone_untracked();
                     session.set(None);
+                    place_now.set(None);
                     current
                 } else {
                     None
@@ -1040,6 +1049,21 @@ impl Recorder {
         (self.starting.get() && !self.abandoned.get()) || self.session.with(Option::is_some)
     }
 
+    /// Where a recording is starting or under way, if one is.
+    pub fn recording_in(&self) -> Option<DraftKey> {
+        if self.busy() { self.place.get() } else { None }
+    }
+
+    /// Whether a recording is starting or under way in `place`.
+    pub fn busy_in(&self, place: DraftKey) -> bool {
+        self.recording_in() == Some(place)
+    }
+
+    /// Whether a recording is under way (paused or not) in `place`, past the microphone's asking. Not tracked.
+    pub fn started_in(&self, place: DraftKey) -> bool {
+        self.started() && self.place.get_untracked() == Some(place)
+    }
+
     /// Stops and sends (or, with `cancel`, throws the recording away). Before the recording has started (the
     /// microphone still being asked for), there is nothing to send: it will not start.
     /// Ends the recording, kept in its place's draft: in the message box, where the caret is, as its pill.
@@ -1060,6 +1084,14 @@ impl Recorder {
     pub fn elapsed_text(&self) -> String {
         clock_text(self.elapsed.get())
     }
+}
+
+/// Over a sidebar entry's picture, a red dot while the page's recorder records in its conversation (`channel`, or a
+/// thread in it): it goes on while the person looks elsewhere, and this says where (styles.css, `.rec-mark`).
+pub fn recording_mark(channel: impl Fn() -> Option<Id> + 'static) -> View {
+    let Some(recorder) = try_use_context::<Recorder>() else { return view! {} };
+    let on = create_selector(move || recorder.recording_in().is_some_and(|(id, _)| Some(id) == channel()));
+    view! { span(class=move || if on.get() { "rec-mark on" } else { "rec-mark" }, aria-hidden="true") }
 }
 
 /// What the person is told when recording cannot start, by what the browser said (`problem`, a `DOMException` or

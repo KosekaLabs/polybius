@@ -539,7 +539,11 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
         format!("row-pill side-row{state}")
     };
     let picture =
-        ring_frame(view! { (face(store, user_id, "h-9 w-9 text-xs")) (crate::player::stop_veil(move || direct.get())) });
+        ring_frame(view! {
+            (face(store, user_id, "h-9 w-9 text-xs"))
+            (crate::player::stop_veil(move || direct.get()))
+            (crate::attachments::recording_mark(move || direct.get()))
+        });
     // While a voice message from one's conversation with them plays, a stop over the picture (a button of its own).
     let stop_voice = crate::player::stop_over_picture(store, move || direct.get());
     let lines = party_lines(store, user_id, now, Lines::Entry);

@@ -194,7 +194,9 @@ fn sidebar_row(store: Store, id: Id) -> View {
             (match shown.get_clone() {
                 Some((title, picture, channel_icon)) => {
                     let face = channel_face(id, picture, channel_icon, "h-9 w-9", "h-[18px] w-[18px]");
-                    let lead = ring_frame(view! { (face) (crate::player::stop_veil(move || Some(id))) });
+                    let lead = ring_frame(view! {
+                        (face) (crate::player::stop_veil(move || Some(id))) (crate::attachments::recording_mark(move || Some(id)))
+                    });
                     view! {
                         (lead)
                         span(class="min-w-0 flex-1 leading-tight") {

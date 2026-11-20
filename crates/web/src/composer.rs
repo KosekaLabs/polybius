@@ -1,8 +1,10 @@
 //! The composer: an editable bubble, the last of a conversation or a thread, on its background like every message, with
 //! its writer's picture and name. In it, the message box (`public/prompt/prompt.js`, a self-contained script, in its
 //! bubble look), with Markdown written live and files added inside the text as miniatures, and the voice recorder: a
-//! recording shows in the text where the caret was (its time running, stop, throw it away), the box staying to write
-//! beside it; stopped, it becomes the voice message there, playable as its message will show it. Files can be attached
+//! recording shows in the text where the caret was (its time running, throw it away; the record button stops it), the
+//! box staying to write beside it; stopped, it becomes the voice message there, playable as its message will show it.
+//! It goes on while the person looks at other conversations (the page's one recorder, one place at a time), and shows
+//! in its box again when they come back. Files can be attached
 //! and words written while a voice message records: Send then sends them all as one message, the voice message where it
 //! was recording. Sending archives the draft in the conversation.
 //!
@@ -789,7 +791,8 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
     let host = create_node_ref();
     let picker = create_node_ref();
     let handle = create_signal(None::<JsValue>);
-    let recorder = Recorder::new();
+    // (The page's one: a recording goes on while the person looks elsewhere, and shows here again when they come back.)
+    let recorder = use_context::<Recorder>();
     let player = use_context::<crate::player::Player>();
     // Keeps the draft as the prompt changes (the server hears of it, and reads typing from it).
     let keep = move |content: &Content| keep_content(store, key, content);
@@ -807,7 +810,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
     // With a voice message recording, they go together: the recording stops, and the message leaves once
     // it is uploaded.
     let send = move |written: Content| {
-        let with_voice = recorder.started();
+        let with_voice = recorder.started_in(key);
         if written.is_empty() && !with_voice {
             return;
         }
@@ -847,8 +850,19 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
     // A recording sent goes in a message of its own, or with what was written beside it (`send`); if it cannot (the
     // server restarting), or if the composer goes away first, it waits in the draft, to be sent with it.
     let record = move || {
-        if recorder.busy() {
-            recorder.keep();
+        if let Some(place) = untrack(|| recorder.recording_in()) {
+            if place == key {
+                recorder.keep();
+            } else {
+                // (One recording at a time: the one under way elsewhere is stopped there.)
+                let name = store.channel(place.0).map(|c| store.title(&c)).unwrap_or_default();
+                let said = if place.1.is_some() {
+                    trf("A voice message is being recorded in a thread of {place}. Stop it there first.", &[("place", &name)])
+                } else {
+                    trf("A voice message is being recorded in {place}. Stop it there first.", &[("place", &name)])
+                };
+                store.notice.set(Some(said));
+            }
             return;
         }
         recorder.start(store, key, move |blob, ms, send, pieces| {
@@ -984,7 +998,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             });
             // The recording's × in the box throws it away.
             let on_discard = Closure::<dyn FnMut()>::new(move || {
-                if handle.is_alive() {
+                if handle.is_alive() && untrack(|| recorder.busy_in(key)) {
                     recorder.stop(true);
                 }
             });
@@ -1020,9 +1034,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             });
             call(&prompt, "destroy", &[]);
         }
-        // (A file still uploading goes on, and says when it is in.)
-        crate::activity::recording(key, false);
-        crate::drafts::recording(key, false);
+        // (A file still uploading goes on, and says when it is in; a recording too, the page's: `App`.)
     });
 
     // What reaches the draft from elsewhere shows here: a message whose sending failed after this composer was closed
@@ -1057,17 +1069,13 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         }
     });
 
-    // The conversation's members hear while a voice message is recorded here, and see it in the live draft.
-    create_effect(move || {
-        let busy = recorder.busy();
-        crate::activity::recording(key, busy);
-        crate::drafts::recording(key, busy);
-    });
+    // (The conversation's members hear while a voice message is recorded here, wherever the person is: `App`.)
 
-    // The recording's pill shows its state.
+    // The recording's pill shows its state: a recording here, under way or back to (it went on meanwhile).
     create_effect(move || {
-        let state = if recorder.busy() { "recording" } else { "idle" };
-        let label = recorder.elapsed_text();
+        let here = recorder.busy_in(key);
+        let state = if here { "recording" } else { "idle" };
+        let label = if here { recorder.elapsed_text() } else { String::new() };
         if let Some(prompt) = handle.get_clone() {
             call(&prompt, "setRecording", &[to_js(&serde_json::json!({ "state": state, "label": label }))]);
         }
@@ -1086,8 +1094,9 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             div(class="mx-auto w-full max-w-[60rem]") {
                 (here)
                 div(class="draft-bubble px-1 pt-1") {
-                    // (A voice message being recorded shows in the message box, where the caret was: its time, stop,
-                    // and throw it away. The box stays, to write beside it; its send sends it all together.)
+                    // (A voice message being recorded shows in the message box, where the caret was: its time and
+                    // throw it away; the record button stops it. The box stays, to write beside it; its send sends it
+                    // all together.)
                     div(class="min-w-0") {
                         input(r#ref=picker, r#type="file", multiple=true, class="hidden", on:change=on_picked)
                         div(r#ref=host, class="prompt-host")

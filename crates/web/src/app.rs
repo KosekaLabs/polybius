@@ -362,6 +362,26 @@ pub fn App() -> View {
     provide_context(crate::monitor::Monitor::new(store));
     // The voice messages' one player, above every view.
     provide_context(crate::player::Player::new(store));
+    // The voice recorder, above every view too: a recording goes on while the person looks elsewhere.
+    let recorder = crate::attachments::Recorder::new();
+    provide_context(recorder);
+    // The members of the place where it records hear of it, and see it in its live draft, wherever the person is.
+    let told = std::rc::Rc::new(std::cell::Cell::new(None::<crate::store::DraftKey>));
+    create_effect(move || {
+        let now = recorder.recording_in();
+        let before = told.replace(now);
+        if before == now {
+            return;
+        }
+        if let Some(place) = before {
+            crate::activity::recording(place, false);
+            crate::drafts::recording(place, false);
+        }
+        if let Some(place) = now {
+            crate::activity::recording(place, true);
+            crate::drafts::recording(place, true);
+        }
+    });
     crate::terminal::listen_for_code_buttons(store, terminals);
     crate::chat::listen_for_held(store);
     crate::chat::listen_for_reorder(store);

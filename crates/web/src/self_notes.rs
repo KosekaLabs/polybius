@@ -890,12 +890,19 @@ fn editor(store: Store, channel_id: Id, opened: Opened, open: Signal<Option<Open
 
     // The recorder: a recording ends in the note (sent, or when the note is left while it records).
     let recorder = Recorder::new();
+    // (The page's, which records in conversations.)
+    let page_recorder = try_use_context::<Recorder>();
     let key: DraftKey = (channel_id, None);
     let record = {
         let doc = Rc::clone(&doc);
         move || {
             if recorder.busy() {
                 recorder.toggle_pause();
+                return;
+            }
+            // (One microphone: a voice message recording in a conversation is stopped there first.)
+            if page_recorder.is_some_and(|page| untrack(|| page.busy())) {
+                store.notice.set(Some(tr("A voice message is being recorded in a conversation. Stop it there first.").into()));
                 return;
             }
             let doc = Rc::clone(&doc);
