@@ -474,7 +474,7 @@ fn message_view(
     let at = initial.created_at;
     let usernames: Vec<String> = store.users.with_untracked(|users| users.iter().map(|u| u.username.clone()).collect());
     // Its text rendered, each file it placed there as a chip where it sits, and which files those are (the others show
-    // after it). A transcript arriving changes neither.
+    // after it). A transcript arriving, or corrected, shows in its pill's preview.
     let rendered = create_selector(move || {
         current.with(|m| match m {
             Some(m) if !m.body.trim().is_empty() => crate::markdown::render_message(

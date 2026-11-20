@@ -2915,6 +2915,15 @@
 		pointer-events: auto;
 	}
 
+	/* A voice message's whose transcript one may correct: its button can be reached. */
+	.file-preview[data-correctable] {
+		pointer-events: auto;
+	}
+
+	.file-preview-correct {
+		align-self: flex-start;
+	}
+
 	.file-preview-name {
 		padding: 0 var(--space-1-2);
 		color: rgb(var(--text));
