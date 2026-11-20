@@ -1897,9 +1897,8 @@
 	}
 
 	/* A voice message being recorded (`composer.rs`): its controls centred, opening out from the middle, on the line
-	   the box's buttons stand on: throw it away on the left, its sound bars and length in a pill (a tap pauses it). They
-	   take the message box's place while it records: the box (its +, its words, its record button) hides. Paused, the
-	   box comes back with the recording in it as a chip (`.rec-chip`), and the box's own send sends everything. */
+	   the box's buttons stand on: throw it away on the left, its sound bars and length in a pill (a tap ends it into the
+	   text). They take the message box's place while it records: the box (its +, its words, its record button) hides. */
 	.recording > .prompt-host {
 		display: none;
 	}
@@ -2021,18 +2020,9 @@
 		transform: scaleY(1);
 	}
 
-	/* A recording paused, in the message box as a chip above its words, on the column of the + (the "Writing…" line's):
-	   its face (below), as it will look once sent, with its × to throw it away. One per message. */
-	.rec-chip {
-		display: flex;
-		margin: var(--space-1-3) 0 0 var(--space);
-		animation: rec-open var(--spawn) var(--ease-out) backwards;
-		transform-origin: left center;
-	}
-
-	/* A voice message's face, the same before it is sent (paused in the message box) and after (in its message,
-	   attachments.rs): a pill holding what is left to hear, play and pause, its bars (pressed and dragged, they scrub;
-	   what has played shows full, the rest faint), its length, and the speed once sent (its × before). */
+	/* A voice message's face, in its message (attachments.rs): a pill holding what is left to hear, play and pause,
+	   its bars (pressed and dragged, they scrub; what has played shows full, the rest faint), its length, and its
+	   speed. */
 	.voice-face {
 		display: inline-flex;
 		align-items: center;
@@ -2136,24 +2126,8 @@
 			color var(--fast) var(--ease);
 	}
 
-	.voice-remove {
-		display: grid;
-		flex: none;
-		place-items: center;
-		width: 1.5rem;
-		height: 1.5rem;
-		margin-left: calc(-1 * var(--space-1-3));
-		border-radius: 9999px;
-		color: rgb(var(--muted));
-		transition:
-			background-color var(--fast) var(--ease),
-			color var(--fast) var(--ease);
-	}
-
 	.voice-speed:hover,
-	.voice-speed:focus-visible,
-	.voice-remove:hover,
-	.voice-remove:focus-visible {
+	.voice-speed:focus-visible {
 		outline: none;
 		background-color: var(--hover);
 		color: rgb(var(--text));
