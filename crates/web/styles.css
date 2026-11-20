@@ -2841,6 +2841,11 @@
 		display: none;
 	}
 
+	/* Under its chip, it grows from its top. */
+	.file-preview[data-below] {
+		transform-origin: top center;
+	}
+
 	.file-preview[data-tapped] {
 		cursor: pointer;
 		pointer-events: auto;

@@ -70,6 +70,8 @@ function defaultLabels() {
 // Where a chip keeps the description of its file.
 const FILE = Symbol("file")
 
+// How far a chip's preview stands above it (px).
+const PREVIEW_GAP = 5
 // How long a mouse rests on a chip before its preview shows (milliseconds).
 const HOVER_DELAY = 300
 // How far a finger may move on a chip for its lift to still be a tap (pixels).
@@ -1822,14 +1824,17 @@ function mount(host, options) {
 		else if (previewed[FILE] !== previewedFile) showPreview(previewed)
 	}
 
-	// The preview stands over the box, centred on its chip, as far as the box's width allows.
+	// The preview stands right over its chip's line (over the box's top when the chip is scrolled above it), centred
+	// on the chip, as far as the box's width allows: in a box of several lines, never far above the chip.
 	function placePreview() {
 		if (!previewed || preview.hidden) return
 		const box = root.getBoundingClientRect()
 		const chip = previewed.getBoundingClientRect()
 		const room = Math.max(0, box.width - preview.offsetWidth)
 		const left = clamp(chip.left + chip.width / 2 - box.left - preview.offsetWidth / 2, 0, room)
+		const top = clamp(chip.top, box.top, box.bottom)
 		preview.style.left = `${Math.round(left)}px`
+		preview.style.bottom = `${Math.round(box.bottom - top + PREVIEW_GAP)}px`
 	}
 
 

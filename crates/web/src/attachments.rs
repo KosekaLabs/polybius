@@ -234,6 +234,13 @@ fn show_preview(chip: &web_sys::Element, tapped: bool) {
             let _ = made.set_attribute("role", "tooltip");
             made.set_hidden(true);
             let _ = body.append_child(&made);
+            // Placed again whenever its size changes (its picture in, its words wrapping), whatever changed it, so
+            // it never stays where a smaller preview stood.
+            let resized = Closure::<dyn FnMut()>::new(place_preview);
+            if let Ok(observer) = web_sys::ResizeObserver::new(resized.as_ref().unchecked_ref()) {
+                observer.observe(&made);
+            }
+            resized.forget(); // lives as long as the page, as the preview does
             PREVIEW.with_borrow_mut(|(element, _)| *element = Some(made.clone()));
             made
         }
@@ -263,14 +270,10 @@ fn show_preview(chip: &web_sys::Element, tapped: bool) {
     let _ = chip.set_attribute("data-previewed", "");
     PREVIEW.with_borrow_mut(|(_, shown)| *shown = Some(chip.clone()));
     place_preview();
-    // A picture moves the preview once it is in.
-    if let Ok(Some(picture)) = element.query_selector("img") {
-        let placed = Closure::once_into_js(place_preview);
-        let _ = picture.add_event_listener_with_callback("load", placed.unchecked_ref());
-    }
 }
 
-/// Puts the preview over its chip, centred on it as far as the window allows.
+/// Puts the preview over its chip, centred on it as far as the window allows; under it when the room above, in the
+/// part of the page one sees (on a phone, above the keyboard), is too small for it.
 fn place_preview() {
     let Some(window) = web_sys::window() else { return };
     let (Some(element), Some(chip)) = PREVIEW.with_borrow(|(e, c)| (e.clone(), c.clone())) else { return };
@@ -282,12 +285,20 @@ fn place_preview() {
     let rect = chip.get_bounding_client_rect();
     let width = f64::from(element.offset_width());
     let height = f64::from(element.offset_height());
-    let room_x = window.inner_width().ok().and_then(|w| w.as_f64()).unwrap_or(0.0);
-    let left = (rect.left() + rect.width() / 2.0 - width / 2.0).min(room_x - width - margin).max(margin);
+    // The part of the page one sees, in the page's own coordinates (a phone's keyboard takes the rest).
+    let (seen_top, seen_left, seen_width) = match window.visual_viewport() {
+        Some(seen) => (seen.offset_top(), seen.offset_left(), seen.width()),
+        None => (0.0, 0.0, window.inner_width().ok().and_then(|w| w.as_f64()).unwrap_or(0.0)),
+    };
+    let left =
+        (rect.left() + rect.width() / 2.0 - width / 2.0).min(seen_left + seen_width - width - margin).max(seen_left + margin);
     let above = rect.top() - height - gap;
-    let top = if above >= margin { above } else { rect.bottom() + gap };
-    let _ = element.style().set_property("left", &format!("{left:.0}px"));
-    let _ = element.style().set_property("top", &format!("{top:.0}px"));
+    let below = above < seen_top + margin;
+    let top = if below { rect.bottom() + gap } else { above };
+    let style = element.style();
+    let _ = style.set_property("left", &format!("{left:.0}px"));
+    let _ = style.set_property("top", &format!("{top:.0}px"));
+    let _ = if below { element.set_attribute("data-below", "") } else { element.remove_attribute("data-below") };
 }
 
 fn hide_preview() {
