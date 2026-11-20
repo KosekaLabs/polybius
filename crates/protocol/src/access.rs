@@ -42,6 +42,7 @@
 //! | `mirror.rs` turning publishing on or off, the deploy key, what the scan lets through, the host key, a first publication; `cli.rs` `mirror` | `AllowMirror` | admins (the command line: the server's holder) |
 //! | `workspaces.rs` make a workspace; `cli.rs` `workspace create` | `CreateWorkspace` | admins (the command line: the server's holder) |
 //! | `providers.rs` adding, changing or removing a provider every workspace shares | `ShareProviders` | admins |
+//! | `transcribe.rs` view, choose the speech-to-text model | `SetTranscription` | admins |
 //! | `space.rs` edit, icon | `EditWorkspace` | heads |
 //! | `auth.rs` `invite` | `Invite` | heads |
 //! | `parties.rs` `list` | `SeeParties` | heads |
@@ -188,6 +189,7 @@ pub enum Act {
     AllowMirror,
     CreateWorkspace,
     ShareProviders,
+    SetTranscription,
     // The workspace's.
     EditWorkspace,
     Invite,
@@ -233,7 +235,8 @@ impl Act {
             | SetAgentConduct
             | AllowMirror
             | CreateWorkspace
-            | ShareProviders => Scope::Installation,
+            | ShareProviders
+            | SetTranscription => Scope::Installation,
             EditWorkspace | Invite | SeeParties | MakeHead | CreateChannel | OrderChannels | SeeArchived | UnarchiveChannel
             | DeleteChannel | ManageAgent | StopAgentWork | DecideForHeads | ReachEveryChannel | SetMirror
             | ManageProviders => Scope::Workspace,
@@ -262,6 +265,7 @@ impl Act {
             AllowMirror => words("turn publishing a channel's code on or off, hold its key, or publish it for the first time"),
             CreateWorkspace => words("make a workspace"),
             ShareProviders => words("add or change the model providers every workspace shares"),
+            SetTranscription => words("choose how voice messages are transcribed"),
             EditWorkspace => words("change the workspace"),
             Invite => words("invite people"),
             SeeParties => words("see everyone's channels"),
@@ -390,7 +394,7 @@ mod tests {
         }
     }
 
-    const INSTALLATION: [Act; 17] = [
+    const INSTALLATION: [Act; 18] = [
         Act::UseTerminal,
         Act::ChangeUpdateSource,
         Act::Update,
@@ -408,6 +412,7 @@ mod tests {
         Act::AllowMirror,
         Act::CreateWorkspace,
         Act::ShareProviders,
+        Act::SetTranscription,
     ];
     const WORKSPACE: [Act; 15] = [
         Act::EditWorkspace,

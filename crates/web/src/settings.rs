@@ -1472,7 +1472,15 @@ pub fn Settings() -> View {
     let workspace_title = group(tr("Workspace"), &[Act::EditWorkspace, Act::ManageAgent, Act::SeeParties, Act::SeeArchived]);
     let installation_title = group(
         tr("Installation"),
-        &[Act::GrantAdmin, Act::SetBackups, Act::CleanBuilds, Act::SetAgentConduct, Act::SetAddress, Act::CreateWorkspace],
+        &[
+            Act::GrantAdmin,
+            Act::SetBackups,
+            Act::CleanBuilds,
+            Act::SetAgentConduct,
+            Act::SetTranscription,
+            Act::SetAddress,
+            Act::CreateWorkspace,
+        ],
     );
     let space = view! {
         (workspace_title)
@@ -1487,6 +1495,7 @@ pub fn Settings() -> View {
         (shown(may(Act::SetBackups), &|| backups_card(store)))
         (shown(may(Act::CleanBuilds), &|| crate::builds::builds_card(store)))
         (shown(may(Act::SetAgentConduct), &|| crate::conduct::conduct_card(store)))
+        (shown(may(Act::SetTranscription), &|| crate::transcription::transcription_card(store)))
         (shown(may(Act::SetAddress), &|| address_card(store)))
     };
     // One's handle, as it reads in a message: kept current when the username changes.

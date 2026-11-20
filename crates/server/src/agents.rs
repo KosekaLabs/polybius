@@ -1411,13 +1411,13 @@ pub(crate) fn quiet(answer: &str) -> bool {
     words.is_empty() || words.eq_ignore_ascii_case("quiet")
 }
 
-/// The message once its voice recordings are transcribed, when a transcription command is configured (it runs in the
-/// background after the upload); after two minutes the agent reads it as it is.
+/// The message once its voice recordings are transcribed, when transcription is on (it runs in the background after
+/// the upload, see `voice`); after two minutes the agent reads it as it is.
 async fn with_transcripts(state: &AppState, message: Message) -> Message {
     let waiting = |m: &Message| {
         m.attachments.iter().any(|a| a.kind == polybius_protocol::AttachmentKind::Voice && a.transcript.is_none())
     };
-    if !waiting(&message) || std::env::var("POLYBIUS_TRANSCRIBE").is_err() {
+    if !waiting(&message) || !crate::transcribe::on(state).await {
         return message;
     }
     for _ in 0..40 {

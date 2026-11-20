@@ -72,6 +72,7 @@ mod speaking;
 mod subagents;
 mod terminal;
 mod told;
+mod transcribe;
 mod under_way;
 mod updates;
 mod usage;
@@ -342,6 +343,7 @@ fn api() -> Router<AppState> {
         .route("/pulls/{id}", get(pulls::view).patch(pulls::edit))
         .route("/pulls/{id}/reviews", post(pulls::review))
         .route("/backups", get(backups::view).put(backups::edit).post(backups::backup_now))
+        .route("/transcription", get(transcribe::view).put(transcribe::edit))
         .route("/builds", get(builds::view).put(builds::edit).post(builds::clean_now))
         .route("/conduct", get(conduct::view).put(conduct::edit).delete(conduct::reset_to_default))
         .route("/address", get(address::view).put(address::edit))
