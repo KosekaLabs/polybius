@@ -3,7 +3,8 @@
 //! `send`, see `drafting`), or at once (`post`), to answer, to pass a message on ("tell Sam I liked the demo") or to
 //! tell someone what needs them. It also checks what a party may see and change (`may`), reaches its other sessions
 //! (`sessions`, `tell`), updates Polybius (`update`), and
-//! asks to read one of the server's terminals (`terminal`). It looks up for itself whatever Polybius tells it on its
+//! asks to read one of the server's terminals (`terminal`), and browses the web in tabs of its own (`browser_open` and
+//! the rest, see `browsing`). It looks up for itself whatever Polybius tells it on its
 //! own (see `lookups`): who read a message (`seen`), who downloaded a file it sent (`downloads`), who is here
 //! (`presence`), where its session stands (`session`), its branches not merged yet (`unmerged`), what its commits
 //! became in a channel (`commits`), what Polybius told
@@ -52,12 +53,15 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 use crate::{AppState, db::now, jobs::Place};
 
+mod browsing;
 mod drafting;
 mod history;
 mod lookups;
 mod sessions;
 mod terminal_read;
 
+#[cfg(test)]
+pub use browsing::TOOLS as BROWSER_TOOLS;
 pub use drafting::{Folders, unsent};
 pub use sessions::{Told, told_back};
 pub use terminal_read::LONGEST_WAIT;
@@ -533,6 +537,7 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "time" => lookups::time_now(state, caller, arguments).await,
         "location" => Ok(crate::whereabouts::place_of(state, caller.asker.id).await),
         "edits" => history::edits(state, caller, arguments).await,
+        tool if browsing::TOOLS.contains(&tool) => browsing::call(state, caller, tool, arguments).await,
         "terminal" => terminal_read::terminal(state, caller, calls, arguments, &crate::terminal::shared()).await,
         tool if crate::server_read::TOOLS.contains(&tool) => crate::server_read::call(state, caller, tool, arguments).await,
         _ => Err(format!("There is no tool called {tool}.")),
@@ -1081,6 +1086,7 @@ fn listing(reads_server: bool, offered: Offered) -> Value {
     }
     let mut listed = workspace_listing();
     if let Some(tools) = listed["tools"].as_array_mut() {
+        tools.extend(browsing::listing());
         if reads_server {
             tools.extend(crate::server_read::listing());
         }
@@ -1518,7 +1524,7 @@ pub fn relay(socket: Option<&String>, flags: &[String]) -> mabe::Result<()> {
                 let (out, socket, params) = (out.clone(), socket.clone(), message["params"].clone());
                 std::thread::spawn(move || {
                     let (ok, text) = call_through(&socket, &params);
-                    let result = json!({ "content": [{ "type": "text", "text": text }], "isError": !ok });
+                    let result = json!({ "content": content(ok, text), "isError": !ok });
                     say(&out, json!({ "jsonrpc": "2.0", "id": id, "result": result }));
                 });
                 continue;
@@ -1532,6 +1538,23 @@ pub fn relay(socket: Option<&String>, flags: &[String]) -> mabe::Result<()> {
         say(&out, json!({ "jsonrpc": "2.0", "id": id, "result": result }));
     }
     Ok(())
+}
+
+/// What a tool answered, as MCP gives it: its text; or, when it answered a picture (`image`, see `browsing`), the
+/// picture as an image, with the rest as text.
+fn content(ok: bool, text: String) -> Value {
+    if ok
+        && text.starts_with('{')
+        && text.contains("\"image\"")
+        && let Ok(Value::Object(mut answer)) = serde_json::from_str::<Value>(&text)
+        && let Some(image) = answer.remove("image").filter(|i| i["data"].is_string())
+    {
+        return json!([
+            { "type": "image", "data": image["data"], "mimeType": image["mimeType"].as_str().unwrap_or("image/jpeg") },
+            { "type": "text", "text": Value::Object(answer).to_string() },
+        ]);
+    }
+    json!([{ "type": "text", "text": text }])
 }
 
 /// Calls a tool through the socket: whether it went, and what it answered.
@@ -1630,6 +1653,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_picture_answered_reaches_the_agent_as_an_image() {
+        let answer = json!({ "tab": 2, "image": { "data": "AAAA", "mimeType": "image/jpeg" } }).to_string();
+        assert_eq!(
+            content(true, answer),
+            json!([{ "type": "image", "data": "AAAA", "mimeType": "image/jpeg" }, { "type": "text", "text": "{\"tab\":2}" }])
+        );
+        // Anything else is text, a refusal too.
+        assert_eq!(content(true, "{\"a\":1}".into()), json!([{ "type": "text", "text": "{\"a\":1}" }]));
+        assert_eq!(content(false, "No \"image\".".into()), json!([{ "type": "text", "text": "No \"image\"." }]));
+    }
+
+    #[test]
     fn the_tools_are_listed() {
         let listed = listing(false, Offered::Workspace);
         let names: Vec<&str> = listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -1660,7 +1695,20 @@ pub(crate) mod tests {
                 "edits",
                 "requests",
                 "time",
-                "location"
+                "location",
+                "browser_tabs",
+                "browser_open",
+                "browser_read",
+                "browser_click",
+                "browser_type",
+                "browser_press",
+                "browser_scroll",
+                "browser_go",
+                "browser_screenshot",
+                "browser_image",
+                "browser_rename",
+                "browser_close",
+                "browser_share"
             ]
         );
         assert_eq!(listed["tools"][21]["inputSchema"]["required"], json!(["message"]));
@@ -1669,12 +1717,12 @@ pub(crate) mod tests {
         // The tools that read the server, only when offered.
         let with = listing(true, Offered::Workspace);
         let names: Vec<&str> = with["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names[25..], ["server_list", "server_read", "server_run"]);
+        assert_eq!(names[38..], ["server_list", "server_read", "server_run"]);
         // The memory tools, when its memory is Polybius's; alone, in an import.
         let named = |listed: Value| -> Vec<String> {
             listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
         };
-        assert_eq!(named(listing(true, Offered::WithMemory))[28..], ["remember", "recall", "forget", "memory_core"]);
+        assert_eq!(named(listing(true, Offered::WithMemory))[41..], ["remember", "recall", "forget", "memory_core"]);
         // `rollover` speaks of the memory tools only to an agent that has them.
         let rollover = |listed: Value| -> String {
             let tools = listed["tools"].as_array().unwrap().clone();
@@ -1693,7 +1741,7 @@ pub(crate) mod tests {
             server_with(true, Offered::MemoryOnly).1["args"],
             json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server", "--memory-only"])
         );
-        assert_eq!(with["tools"][27]["inputSchema"]["required"], json!(["command"]));
+        assert_eq!(with["tools"][40]["inputSchema"]["required"], json!(["command"]));
         assert_eq!(server_with(true, Offered::Workspace).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server"]));
         assert_eq!(server_with(false, Offered::Workspace).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER]));
         assert_eq!(listed["tools"][5]["inputSchema"]["required"], json!(["to", "path"]));

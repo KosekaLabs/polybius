@@ -13,6 +13,7 @@ mod approvals;
 mod archive;
 mod auth;
 mod backups;
+mod browser;
 mod builds;
 mod channel_data;
 mod chat;

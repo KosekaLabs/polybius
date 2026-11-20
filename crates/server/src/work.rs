@@ -514,6 +514,22 @@ fn jail(bwrap: &FsPath, network: bool) -> tokio::process::Command {
     command
 }
 
+/// The headless browser the agents browse with (`chrome`, in its own folder; see `browser`), contained: the system read
+/// only, the network, and its profile (`profile`) the one folder it may write, nothing else of the server's. (The
+/// container is its sandbox: the browser's own needs namespaces of its own, which a container does not nest.)
+pub(crate) fn browser(chrome: &FsPath, profile: &FsPath) -> Result<tokio::process::Command, String> {
+    let bwrap = bubblewrap().ok_or("the server has no bubblewrap")?;
+    let mut command = jail(&bwrap, true);
+    if let Some(folder) = chrome.parent() {
+        command.arg("--ro-bind").arg(folder.as_os_str()).arg(folder.as_os_str());
+    }
+    command.arg("--bind").arg(profile.as_os_str()).arg(profile.as_os_str());
+    command.args(["--clearenv", "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin", "--setenv", "LANG", "C.UTF-8"]);
+    command.arg("--setenv").arg("HOME").arg(profile.as_os_str());
+    command.arg(chrome.as_os_str());
+    Ok(command)
+}
+
 /// Claude Code, contained, with the agent `agent`'s home (its username; `layout` is for it, see `agents::state_for`) as
 /// its container shows it (see `view::signing_in`), and the server's settings for Claude Code over its own, read only:
 /// for `auth status` and `auth login`.
