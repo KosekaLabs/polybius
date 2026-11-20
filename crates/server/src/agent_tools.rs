@@ -1067,8 +1067,23 @@ pub(crate) fn device_words(device: &polybius_protocol::SentFrom) -> String {
     if device.name.trim().is_empty() { article } else { format!("{}, {article}", device.name.trim()) }
 }
 
+/// A file placed in a message's text, as `read` shows it there: `[attached: name, at path]`, or a voice message by its
+/// length and transcript (`[voice 0:12: "…"]`).
+fn placed(attachment: &polybius_protocol::Attachment, inbox: Option<&crate::inbox::Inbox>) -> String {
+    if attachment.kind != AttachmentKind::Voice {
+        return format!("[attached: {}]", crate::inbox::given(inbox, attachment));
+    }
+    let seconds = attachment.duration_ms.unwrap_or(0).max(0).div_euclid(1000);
+    let length = format!("{}:{:02}", seconds / 60, seconds % 60);
+    match attachment.transcript.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        Some(said) => format!("[voice {length}: \"{said}\"]"),
+        None => format!("[voice {length}, no transcript yet]"),
+    }
+}
+
 /// A message as `read` shows it: who wrote it (with their role), when, what it says (with `[attached: name, at path]`
-/// where it placed a file, the path in `inbox`, if given), and what it carries (each file by name and where it is, each
+/// where it placed a file, the path in `inbox`, if given; `[voice 0:12: "…"]` where it placed a voice message), and
+/// what it carries (each file by name and where it is, each
 /// voice message by its transcript).
 fn message(m: &Message, users: &[User], inbox: Option<&crate::inbox::Inbox>) -> Value {
     let author = users.iter().find(|u| u.id == m.author_id);
@@ -1087,9 +1102,7 @@ fn message(m: &Message, users: &[User], inbox: Option<&crate::inbox::Inbox>) -> 
         "username": author.map(|u| u.username.as_str()),
         "role": author.map(|a| access::workspace_role(a).id()),
         "time": time(m.created_at, false),
-        "text": polybius_protocol::marks::replace(&m.body, |id| {
-            m.attachments.iter().find(|a| a.id == id).map(|a| format!("[attached: {}]", crate::inbox::given(inbox, a)))
-        }),
+        "text": polybius_protocol::marks::replace(&m.body, |id| m.attachments.iter().find(|a| a.id == id).map(|a| placed(a, inbox))),
     });
     if let Some(device) = &m.sent_from {
         shown["sent_from"] = json!(device_words(device));
@@ -1802,6 +1815,23 @@ pub(crate) mod tests {
         // Anything else is text, a refusal too.
         assert_eq!(content(true, "{\"a\":1}".into()), json!([{ "type": "text", "text": "{\"a\":1}" }]));
         assert_eq!(content(false, "No \"image\".".into()), json!([{ "type": "text", "text": "No \"image\"." }]));
+    }
+
+    #[test]
+    fn a_voice_message_placed_reads_in_place() {
+        let voice = |transcript: Option<&str>| polybius_protocol::Attachment {
+            id: 3,
+            name: "voice.webm".into(),
+            mime: "audio/webm".into(),
+            size: 1,
+            kind: AttachmentKind::Voice,
+            duration_ms: Some(72_400),
+            transcript: transcript.map(str::to_owned),
+        };
+        let body = format!("Listen {} please.", polybius_protocol::marks::mark(3));
+        let shown = |a| polybius_protocol::marks::replace(&body, |_| Some(placed(&a, None)));
+        assert_eq!(shown(voice(Some(" Call Bo. "))), "Listen [voice 1:12: \"Call Bo.\"] please.");
+        assert_eq!(shown(voice(None)), "Listen [voice 1:12, no transcript yet] please.");
     }
 
     #[test]

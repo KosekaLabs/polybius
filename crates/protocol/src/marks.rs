@@ -2,8 +2,8 @@
 //! tell me…") leaves a mark there in the message's body: U+FFFC (the object replacement character), the attachment's
 //! id in ASCII digits, and U+FFFC again (`\u{FFFC}42\u{FFFC}`). Markdown gives the character no meaning, nobody types
 //! it (the message box drops it from what is typed or pasted), and a mark names its file, so the server checks every
-//! mark against the message's own attachments and keeps each placeable one once (a voice message is the message's
-//! voice, never placed). Clients show a file where its mark is; a message without marks (older ones, and those posted
+//! mark against the message's own attachments and keeps each one once (a voice message too, where it was recorded:
+//! its pill plays there). Clients show a file where its mark is; a message without marks (older ones, and those posted
 //! by tools that place nothing) has its files after its text. A U+FFFC that starts no mark is no character of the text.
 //!
 //! A draft is kept otherwise while it is written: one bare U+FFFC where each file sits, its files in that order
@@ -112,7 +112,7 @@ pub fn clean(body: &str, placeable: impl Fn(Id) -> bool) -> String {
 }
 
 /// A draft's text (one bare U+FFFC where each file sits) with marks instead: the n-th character becomes the mark of
-/// the n-th file when it has an id to place (`None`: a voice message, or a file not uploaded), else it goes. Each file
+/// the n-th file when it has an id to place (`None`: a file not uploaded), else it goes. Each file
 /// is placed once.
 pub fn marks_from_places(text: &str, files: &[Option<Id>]) -> String {
     let mut files = files.iter();

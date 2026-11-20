@@ -208,6 +208,10 @@ fn autolinks(text: &str, usernames: &[String], chips: bool, out: &mut Vec<Event<
 struct Files<'a> {
     list: Option<&'a [Attachment]>,
     placed: Vec<Id>,
+    /// The message's conversation and author, for its voice messages to play (none in a live draft).
+    from: Option<(Id, Id)>,
+    /// Its voice messages are not placed: it is one voice message alone, which shows as its full player.
+    voice_apart: bool,
 }
 
 impl Files<'_> {
@@ -221,8 +225,8 @@ impl Files<'_> {
         }
     }
 
-    /// Text of a paragraph: each file placed in it as its chip (a voice message, a file the message does not carry,
-    /// or one placed already, as nothing), the rest on to the links and mentions (in a message, the channels'
+    /// Text of a paragraph: each file placed in it as its chip (a voice message as its pill; a file the message does
+    /// not carry, or one placed already, as nothing), the rest on to the links and mentions (in a message, the channels'
     /// documents it names as their chips first).
     fn text(&mut self, text: &str, usernames: &[String], out: &mut Vec<Event<'static>>) {
         let linked = |text: &str, out: &mut Vec<Event<'static>>| match self.list {
@@ -237,10 +241,14 @@ impl Files<'_> {
             match part {
                 marks::Part::Text(text) => linked(text, out),
                 marks::Part::File(id) => {
-                    let file = list.iter().find(|a| a.id == id && a.kind != AttachmentKind::Voice);
+                    let file = list.iter().find(|a| a.id == id && !(self.voice_apart && a.kind == AttachmentKind::Voice));
                     if let Some(file) = file.filter(|_| !self.placed.contains(&id)) {
                         self.placed.push(id);
-                        out.push(Event::InlineHtml(CowStr::from(crate::attachments::chip_html(file))));
+                        let chip = match file.kind {
+                            AttachmentKind::Voice => crate::attachments::voice_chip_html(file, self.from),
+                            _ => crate::attachments::chip_html(file),
+                        };
+                        out.push(Event::InlineHtml(CowStr::from(chip)));
                     }
                 }
             }
@@ -483,22 +491,38 @@ pub fn commands(lang: &str, code: &str) -> String {
 
 /// Renders Markdown to HTML that is safe to put in the page.
 pub fn render(source: &str, usernames: &[String], note: Option<&NoteContext>) -> String {
-    let mut files = Files { list: None, placed: Vec::new() };
+    let mut files = Files { list: None, placed: Vec::new(), from: None, voice_apart: false };
     render_in(source, usernames, note.map_or(Context::Message, Context::Note), &mut files)
 }
 
 /// Renders a message's text to HTML that is safe to put in the page, each of its `files` placed in it as a chip where
 /// its mark is (in a paragraph: in code, a link's words or a picture's description, by its name). Also says which
-/// files it placed: the others show after the text.
-pub fn render_message(source: &str, usernames: &[String], files: &[Attachment]) -> (String, Vec<Id>) {
-    let mut files = Files { list: Some(files), placed: Vec::new() };
+/// files it placed: the others show after the text. A voice message placed shows as its pill, which plays (`from`: the
+/// message's conversation and author); a message that is one voice message alone places none (its full player shows).
+pub fn render_message(source: &str, usernames: &[String], files: &[Attachment], from: Option<(Id, Id)>) -> (String, Vec<Id>) {
+    let voice_apart = only_voice(source, files);
+    let mut files = Files { list: Some(files), placed: Vec::new(), from, voice_apart };
     let html = render_in(source, usernames, Context::Message, &mut files);
     (html, files.placed)
 }
 
+/// Whether a message's text is one voice message's mark alone (and space).
+fn only_voice(source: &str, files: &[Attachment]) -> bool {
+    let parts = marks::parts(source);
+    let mut voices = 0;
+    for part in parts {
+        match part {
+            marks::Part::Text(text) if text.trim().is_empty() => {}
+            marks::Part::File(id) if files.iter().any(|a| a.id == id && a.kind == AttachmentKind::Voice) => voices += 1,
+            _ => return false,
+        }
+    }
+    voices == 1
+}
+
 /// Renders a repository's Markdown document (its README, say) to HTML that is safe to put in the page.
 pub fn render_repo(source: &str, repo: &RepoContext) -> String {
-    let mut files = Files { list: None, placed: Vec::new() };
+    let mut files = Files { list: None, placed: Vec::new(), from: None, voice_apart: false };
     render_in(source, &[], Context::Repo(repo), &mut files)
 }
 
@@ -662,20 +686,24 @@ mod tests {
             file(3, "voice.webm", AttachmentKind::Voice),
             file(4, "\"><b>x.txt", AttachmentKind::File),
         ];
-        let (html, placed) = render_message(&format!("Look at {} and tell me.", mark(1)), &[], &files);
+        let (html, placed) = render_message(&format!("Look at {} and tell me.", mark(1)), &[], &files, None);
         assert_eq!(placed, vec![1]);
         assert!(html.starts_with(r#"<p>Look at <a class="file-chip" href="/api/files/1" target="_blank""#), "{html}");
         assert!(html.contains(r#"data-type="PNG""#) && html.ends_with("</a> and tell me.</p>\n"), "{html}");
-        // In code, by its name and not placed; a voice message's mark, and one of a file it does not carry, show
-        // nothing; placed twice, a file shows once.
+        // In code, by its name and not placed; a voice message as its pill, which plays from its message; one of a
+        // file it does not carry shows nothing; placed twice, a file shows once.
         let body = format!("`{}` {} {} {} {}", mark(2), mark(3), mark(9), mark(1), mark(1));
-        let (html, placed) = render_message(&body, &[], &files);
-        assert_eq!(placed, vec![1]);
+        let (html, placed) = render_message(&body, &[], &files, Some((7, 8)));
+        assert_eq!(placed, vec![3, 1]);
         assert!(html.contains("<code>notes.pdf</code>"), "{html}");
         assert_eq!(html.matches(r#"class="file-chip""#).count(), 1);
+        assert!(html.contains(r#"<span class="voice-chip" role="button" tabindex="0" data-voice="3" data-ms="0" data-channel="7" data-author="8""#), "{html}");
         assert!(!html.contains('\u{FFFC}'));
+        // A message that is one voice message alone places none: its full player shows.
+        let (html, placed) = render_message(&format!(" {} ", mark(3)), &[], &files, None);
+        assert!(placed.is_empty() && !html.contains("voice-chip"), "{html}");
         // A file to download says so, and its name is escaped.
-        let (html, _) = render_message(&mark(4), &[], &files);
+        let (html, _) = render_message(&mark(4), &[], &files, None);
         assert!(html.contains(r#"download="&quot;&gt;&lt;b&gt;x.txt""#) && !html.contains("<b>"), "{html}");
         assert!(html.contains(r#"href="/api/files/4?download=1""#), "{html}");
         // Outside a message, the text is left as it is.
@@ -689,6 +717,7 @@ mod tests {
             "See [[#garden/Base.md]] and [[#hq/Log.md#Today|the log]], `[[#hq/Log.md]]`, [[Plain]] and [[#hq/../x.md]].",
             &[],
             &[],
+            None,
         );
         assert_eq!(html.matches(r#"<a class="doc-chip""#).count(), 2, "{html}");
         assert!(html.contains(r#"href="/?c=garden&amp;file=Base.md""#), "{html}");
@@ -700,6 +729,7 @@ mod tests {
             "Open https://chat.example.com/?w=team&c=hq&file=Plans%2FNext.md, or https://example.com/?c=hq&file=x.md.",
             &[],
             &[],
+            None,
         );
         assert!(html.contains(r#"<a class="doc-chip" href="/?w=team&amp;c=hq&amp;file=Plans/Next.md""#), "{html}");
         assert!(html.contains(r#"<a href="https://example.com/?c=hq&amp;file=x.md">"#), "{html}");

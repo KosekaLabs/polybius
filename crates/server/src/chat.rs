@@ -8,8 +8,8 @@ use axum::{
 };
 use polybius_protocol::words::words;
 use polybius_protocol::{
-    AddMember, Attachment, AttachmentKind, Channel, ChannelKind, EditChannel, EditMessage, Event, Id, LineAnchor, Message,
-    NewChannel, NewDirect, NewMessage, Push, Role, SentFrom, Thread, User, Workspace,
+    AddMember, Attachment, Channel, ChannelKind, EditChannel, EditMessage, Event, Id, LineAnchor, Message, NewChannel,
+    NewDirect, NewMessage, Push, Role, SentFrom, Thread, User, Workspace,
     access::{self, Act, Standing},
     words::Notice,
 };
@@ -908,8 +908,7 @@ fn clean_form(form: &NewMessage) -> ApiResult<(Vec<Id>, String)> {
     Ok((attachments, body))
 }
 
-/// A message's text with only the marks of its own files that may be placed in it (not a voice message), each once
-/// (`marks`): the files about to be sent with it, `attachments`, which are `uploader`'s own and unsent.
+/// A message's text with only the marks of its own files, each once (`marks`): the files about to be sent with it, `attachments`, which are `uploader`'s own and unsent.
 async fn place_files(db: &Db, uploader: Id, attachments: &[Id], body: String) -> ApiResult<String> {
     if !polybius_protocol::marks::has_marks(&body) {
         return Ok(body);
@@ -918,10 +917,10 @@ async fn place_files(db: &Db, uploader: Id, attachments: &[Id], body: String) ->
     kept_marks(&body, &files, attachments.is_empty())
 }
 
-/// A text with only the marks of `files` that may be placed (not a voice message), each once; empty, it is refused
-/// when the message would carry nothing else (`bare`).
+/// A text with only the marks of `files` (a voice message's too: it sits where it was recorded), each once; empty, it is
+/// refused when the message would carry nothing else (`bare`).
 fn kept_marks(body: &str, files: &[Attachment], bare: bool) -> ApiResult<String> {
-    let placeable = |id: Id| files.iter().any(|a| a.id == id && a.kind != AttachmentKind::Voice);
+    let placeable = |id: Id| files.iter().any(|a| a.id == id);
     let kept = polybius_protocol::marks::clean(body, placeable);
     let kept = kept.trim_end();
     if kept.trim().is_empty() {
@@ -1634,10 +1633,11 @@ mod tests {
             post_as(&state, channel.id, ada, NewMessage { body, thread_root: None, attachments, anchor: None })
         };
 
-        // Each of its files placed once; a voice message's mark, a file it does not carry and a stray character go.
+        // Each of its files placed once, a voice message too (where it was recorded); a file it does not carry and a
+        // stray character go.
         let body = format!("Look at {} and {}, {} {} {}\u{FFFC}", mark(1), mark(2), mark(1), mark(3), mark(4));
         let (message, _) = post(body, vec![1, 2, 3]).await.unwrap();
-        assert_eq!(message.body, format!("Look at {} and {},", mark(1), mark(2)));
+        assert_eq!(message.body, format!("Look at {} and {},  {}", mark(1), mark(2), mark(3)));
         assert_eq!(message.attachments.len(), 3);
 
         // Marks alone, of nothing it carries, leave nothing to send.

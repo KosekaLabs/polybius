@@ -78,7 +78,7 @@ fn versions_list(history: &MessageHistory, files: &[Attachment], usernames: &[St
         .rev()
         .map(|(index, version)| {
             let label = label(index, version, history.from_posting);
-            let (html, _) = crate::markdown::render_message(&version.body, usernames, files);
+            let (html, _) = crate::markdown::render_message(&version.body, usernames, files, None);
             let now = index == newest;
             let look = if now {
                 "message-body break-words text-[15px] leading-relaxed text-text"

@@ -406,7 +406,7 @@ fn api() -> Router<AppState> {
         .route("/messages/{id}/edits", get(message_edits::versions))
         .route("/uploads", post(files::upload).layer(DefaultBodyLimit::max(files::MAX_UPLOAD)))
         .route("/files/{id}", get(files::serve))
-        .route("/attachments/{id}", patch(files::edit_transcript))
+        .route("/attachments/{id}", get(files::attachment).patch(files::edit_transcript))
         .route("/attachments/{id}/position", put(voice::set_position))
         .route("/channels/{id}/tree", get(folders::tree))
         .route(

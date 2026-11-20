@@ -477,9 +477,12 @@ fn message_view(
     // after it). A transcript arriving changes neither.
     let rendered = create_selector(move || {
         current.with(|m| match m {
-            Some(m) if !m.body.trim().is_empty() => {
-                crate::markdown::render_message(&crate::i18n::body_of(m), &usernames, &m.attachments)
-            }
+            Some(m) if !m.body.trim().is_empty() => crate::markdown::render_message(
+                &crate::i18n::body_of(m),
+                &usernames,
+                &m.attachments,
+                Some((m.channel_id, m.author_id)),
+            ),
             _ => (String::new(), Vec::new()),
         })
     });

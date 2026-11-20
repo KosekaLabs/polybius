@@ -511,6 +511,17 @@ impl Player {
         }
     }
 
+    /// Plays a voice message, or pauses it if it plays (a pill's press: in a message's text, or in the message box).
+    /// `recorded`: its length as recorded, in milliseconds.
+    pub fn toggle(self, voice: Loaded, recorded: i64) {
+        if self.holds_untracked(voice.attachment) && self.playing.get_untracked() {
+            self.pause();
+        } else {
+            #[allow(clippy::cast_precision_loss)]
+            self.play(voice, recorded as f64 / 1000.0, self.speed_for(voice.attachment));
+        }
+    }
+
     fn holds_untracked(self, attachment: Id) -> bool {
         self.loaded.with_untracked(|l| l.is_some_and(|l| l.attachment == attachment))
     }
@@ -681,6 +692,81 @@ pub fn stop_over_picture(store: Store, channel: impl Fn() -> Option<Id> + 'stati
             },
         )
     }
+}
+
+/// The voice messages placed in messages' text, as their pills (`attachments::voice_chip_html`), play in the one
+/// player: a tap (or Enter, Space) plays or pauses one, from where the person stopped; the one the player holds shows
+/// it plays, its bars filling as it goes. Set once, for the page.
+pub fn listen_for_voice_chips(player: Player) {
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
+    let press = move |target: Option<web_sys::EventTarget>| -> bool {
+        let Some(chip) = target
+            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+            .and_then(|e| e.closest(".voice-chip[data-voice]").ok().flatten())
+        else {
+            return false;
+        };
+        let number = |name: &str| chip.get_attribute(name).and_then(|v| v.parse::<i64>().ok());
+        let (Some(attachment), Some(channel), Some(author)) =
+            (number("data-voice"), number("data-channel"), number("data-author"))
+        else {
+            // (In a live draft: it does not play.)
+            return true;
+        };
+        player.toggle(Loaded { attachment, channel, author }, number("data-ms").unwrap_or(0));
+        true
+    };
+    let on_click = Closure::<dyn FnMut(web_sys::MouseEvent)>::new(move |e: web_sys::MouseEvent| {
+        if !e.default_prevented() && press(e.target()) {
+            e.prevent_default();
+            e.stop_propagation();
+        }
+    });
+    let _ = document.add_event_listener_with_callback("click", on_click.as_ref().unchecked_ref());
+    on_click.forget(); // lives as long as the page
+    let on_key = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(move |e: web_sys::KeyboardEvent| {
+        if matches!(e.key().as_str(), "Enter" | " ") && press(e.target()) {
+            e.prevent_default();
+        }
+    });
+    let _ = document.add_event_listener_with_callback("keydown", on_key.as_ref().unchecked_ref());
+    on_key.forget(); // lives as long as the page
+    // The pills of what the player holds show it: playing or not, and how much has played.
+    let shown = std::rc::Rc::new(Cell::new(None::<Id>));
+    create_effect(move || {
+        let loaded = player.loaded.get().map(|l| l.attachment);
+        let playing = player.playing.get();
+        let position = player.position.get();
+        let duration = player.duration.get();
+        let chips = |id: Id| -> Vec<web_sys::HtmlElement> {
+            let Ok(list) =
+                document.query_selector_all(&format!(".voice-chip[data-voice=\"{id}\"], .pbx-voice[data-voice=\"{id}\"]"))
+            else {
+                return Vec::new();
+            };
+            (0..list.length()).filter_map(|i| list.item(i)?.dyn_into::<web_sys::HtmlElement>().ok()).collect()
+        };
+        if let Some(before) = shown.get().filter(|before| Some(*before) != loaded) {
+            for chip in chips(before) {
+                let _ = chip.remove_attribute("data-playing");
+                let _ = chip.style().remove_property("--played");
+            }
+        }
+        shown.set(loaded);
+        let Some(id) = loaded else { return };
+        for chip in chips(id) {
+            #[allow(clippy::cast_precision_loss)]
+            let recorded = chip.get_attribute("data-ms").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) as f64 / 1000.0;
+            let total = if recorded > 0.0 { recorded } else { duration };
+            let fraction = if total > 0.0 { (position / total).clamp(0.0, 1.0) } else { 0.0 };
+            let _ = chip.style().set_property("--played", &format!("{fraction:.3}"));
+            if playing {
+                let _ = chip.set_attribute("data-playing", "");
+            } else {
+                let _ = chip.remove_attribute("data-playing");
+            }
+        }
+    });
 }
 
 #[cfg(test)]

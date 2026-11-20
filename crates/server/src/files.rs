@@ -591,6 +591,25 @@ pub async fn edit_transcript(
     Ok(Json(message))
 }
 
+/// `GET /api/attachments/{id}`: a file as its uploader has it before sending it (a voice message's transcript, once
+/// made, for its pill in the message box), or as a message carrying it shows it to who may read that message.
+pub async fn attachment(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+) -> ApiResult<Json<Attachment>> {
+    let not_found = || ApiError::NotFound("This file does not exist.".into());
+    let (attachment, uploader, message) = attachment_by_id(&state.db, id).await?.ok_or_else(not_found)?;
+    match message {
+        Some(message_id) => {
+            crate::chat::accessible_message(&state.db, message_id, &me).await?;
+        }
+        None if uploader == me.id => {}
+        None => return Err(not_found()),
+    }
+    Ok(Json(attachment))
+}
+
 /// Sets a transcript produced by the server (the transcription), and tells the people concerned.
 pub async fn set_transcript(state: &AppState, id: Id, transcript: &str) -> ApiResult<()> {
     let Some((_, _, message)) = attachment_by_id(&state.db, id).await? else {

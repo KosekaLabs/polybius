@@ -392,6 +392,96 @@
 	line-height: 0;
 }
 
+/* A voice message: play (pause while it plays), its bars, filling as it plays (`--played`, 0 to 1), and its length,
+ * as its message will show it once sent. */
+.pbx-chip.pbx-voice {
+	padding: 0 0.55em 0 0.2em;
+	color: var(--pbx-text);
+	cursor: pointer;
+}
+
+.pbx-voice .pbx-chip-face {
+	margin-right: 0.3em;
+	overflow: visible;
+}
+
+.pbx-voice-play {
+	display: block;
+	width: 100%;
+	height: 100%;
+	background-color: currentColor;
+	-webkit-mask: url("../icons/solar/bold/play-circle.svg") center / contain no-repeat;
+	mask: url("../icons/solar/bold/play-circle.svg") center / contain no-repeat;
+}
+
+.pbx-voice[data-playing] .pbx-voice-play {
+	-webkit-mask-image: url("../icons/solar/bold/pause-circle.svg");
+	mask-image: url("../icons/solar/bold/pause-circle.svg");
+}
+
+.pbx-voice .pbx-chip-type {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.32em;
+	height: 1.36em;
+	font-size: 1em;
+	font-weight: 400;
+	letter-spacing: 0;
+	vertical-align: top;
+}
+
+.pbx-voice-bars {
+	position: relative;
+	display: inline-block;
+	height: 0.9em;
+}
+
+.pbx-voice-line {
+	display: flex;
+	align-items: center;
+	gap: 1.5px;
+	height: 100%;
+}
+
+.pbx-voice-line.full {
+	position: absolute;
+	inset: 0;
+	clip-path: inset(0 calc((1 - var(--played, 0)) * 100%) 0 0);
+}
+
+.pbx-voice-line > span {
+	flex: none;
+	width: 2px;
+	border-radius: 9999px;
+	background-color: currentColor;
+}
+
+.pbx-voice-line.faint > span {
+	opacity: 0.35;
+}
+
+.pbx-voice-time {
+	color: var(--pbx-muted);
+	font-size: 0.8em;
+	font-variant-numeric: tabular-nums;
+}
+
+/* A voice message's transcript, in its preview. */
+.pbx-preview-transcript {
+	max-width: 22rem;
+	max-height: 12rem;
+	margin: 0.35em 0 0;
+	overflow-y: auto;
+	color: var(--pbx-text);
+	font-size: 0.8125rem;
+	line-height: 1.45;
+	white-space: pre-wrap;
+}
+
+.pbx-preview-transcript[data-none] {
+	color: var(--pbx-faint);
+}
+
 /* Uploading: the face dims and a band of light sweeps across. */
 .pbx-chip[data-pending] .pbx-chip-face {
 	opacity: 0.5;

@@ -173,6 +173,33 @@ pub fn chip_html(attachment: &Attachment) -> String {
     )
 }
 
+/// A voice message placed in a message's text, where it was recorded: a small pill (play, its bars, its length) that
+/// a tap plays or pauses in the app's one player (`listen_for_voice_chips`), its bars filling as it plays; `from`, its
+/// message's conversation and author (none in a live draft, where it does not play). Its transcript shows in its
+/// preview: a mouse resting on it, or a tap that plays it (`listen_for_chips`).
+pub fn voice_chip_html(attachment: &Attachment, from: Option<(Id, Id)>) -> String {
+    #[allow(clippy::cast_precision_loss)]
+    let seconds = attachment.duration_ms.map_or(0.0, |ms| ms as f64 / 1000.0);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let heights = bar_heights(seconds.max(0.0).round() as u64);
+    let bars: String =
+        heights.iter().step_by(2).map(|h| format!(r#"<span style="height:{:.0}%"></span>"#, h * 100.0)).collect();
+    let time = clock_text(seconds);
+    let label = crate::markdown::escape(&trf("Voice message, {time}", &[("time", &time)]));
+    let from =
+        from.map_or_else(String::new, |(channel, author)| format!(r#" data-channel="{channel}" data-author="{author}""#));
+    let transcript = attachment
+        .transcript
+        .as_deref()
+        .filter(|t| !t.trim().is_empty())
+        .map_or_else(String::new, |t| format!(r#" data-transcript="{}""#, crate::markdown::escape(t)));
+    format!(
+        r#"<span class="voice-chip" role="button" tabindex="0" data-voice="{id}" data-ms="{ms}"{from}{transcript} data-length="{time}" aria-label="{label}"><span class="voice-chip-play" aria-hidden="true"></span><span class="voice-chip-bars" aria-hidden="true"><span class="voice-chip-line faint">{bars}</span><span class="voice-chip-line full">{bars}</span></span><span class="voice-chip-time">{time}</span></span>"#,
+        id = attachment.id,
+        ms = attachment.duration_ms.unwrap_or(0),
+    )
+}
+
 /// Files as chips side by side, wrapping like words.
 pub fn chips_html(files: &[Attachment]) -> String {
     files.iter().map(chip_html).collect::<Vec<_>>().join(" ")
@@ -201,7 +228,7 @@ const HOVER_MS: u32 = 300;
 
 /// The chip of a file an event happened on, if it did on one.
 fn chip_at(target: Option<web_sys::EventTarget>) -> Option<web_sys::Element> {
-    target?.dyn_into::<web_sys::Element>().ok()?.closest("a.file-chip").ok().flatten()
+    target?.dyn_into::<web_sys::Element>().ok()?.closest("a.file-chip, .voice-chip").ok().flatten()
 }
 
 /// Whether an event happened in the preview.
@@ -247,6 +274,26 @@ fn show_preview(chip: &web_sys::Element, tapped: bool) {
     };
     hide_preview();
     let read = |name: &str| escape(&chip.get_attribute(name).unwrap_or_default());
+    // A voice message's: its length, and its transcript.
+    if chip.has_attribute("data-voice") {
+        let said = if chip.has_attribute("data-transcript") {
+            format!(r#"<p class="file-preview-transcript">{}</p>"#, read("data-transcript"))
+        } else {
+            format!(r#"<p class="file-preview-transcript faint">{}</p>"#, escape(tr("No transcript yet.")))
+        };
+        let name = escape(tr("Voice message"));
+        element.set_inner_html(&format!(
+            r#"<div class="file-preview-name"><span>{name}</span><span class="file-preview-size">{}</span></div>{said}"#,
+            read("data-length")
+        ));
+        let _ = element.remove_attribute("data-tapped");
+        let _ = element.remove_attribute("aria-label");
+        element.set_hidden(false);
+        let _ = chip.set_attribute("data-previewed", "");
+        PREVIEW.with_borrow_mut(|(_, shown)| *shown = Some(chip.clone()));
+        place_preview();
+        return;
+    }
     let size = read("data-size");
     let size = if size.is_empty() { String::new() } else { format!(r#"<span class="file-preview-size">{size}</span>"#) };
     let shown = if chip.has_attribute("data-image") {
@@ -362,8 +409,18 @@ pub fn listen_for_chips() {
             return;
         }
         let Some(chip) = chip_at(e.target()) else { return };
-        // A click with a mouse, or from the keyboard, opens the file as a link does.
         let mouse = LAST_POINTER.with_borrow(|p| p == "mouse");
+        // A voice message's plays (`player::listen_for_voice_chips`); a tap shows its transcript while it plays, and
+        // the next one, which pauses it, hides it.
+        if chip.has_attribute("data-voice") {
+            if mouse || is_shown(&chip) {
+                hide_preview();
+            } else {
+                show_preview(&chip, false);
+            }
+            return;
+        }
+        // A click with a mouse, or from the keyboard, opens the file as a link does.
         if mouse || e.detail() == 0 {
             hide_preview();
             return;
@@ -426,7 +483,8 @@ pub fn listen_for_chips() {
 }
 
 /// What a message carries besides what its text shows: the files it did not place in its text (all of them, for a
-/// message from before files had places, or from a tool that places none), as chips after it, then its voice messages.
+/// message from before files had places, or from a tool that places none), as chips after it, then its voice messages
+/// not placed (as their full players).
 /// `placed` says which files its text shows, as it is now.
 pub fn attachments_view(
     store: Store,
@@ -444,16 +502,28 @@ pub fn attachments_view(
     let left = create_selector(move || {
         placed.with(|placed| files.iter().filter(|a| !placed.contains(&a.id)).cloned().collect::<Vec<_>>())
     });
-    let voices = message
-        .attachments
-        .iter()
-        .filter(|a| a.kind == AttachmentKind::Voice)
-        .cloned()
-        .map(|attachment| voice_player(store, attachment, place, sender_or_admin, current))
-        .collect::<Vec<_>>();
+    // (The voice messages its text does not place, as their full players: one alone, or one from before they had
+    // places.)
+    let message_id = message.id;
+    let all_voices: Vec<Attachment> = message.attachments.iter().filter(|a| a.kind == AttachmentKind::Voice).cloned().collect();
+    let apart = create_selector(move || {
+        placed.with(|placed| all_voices.iter().filter(|a| !placed.contains(&a.id)).map(|a| a.id).collect::<Vec<_>>())
+    });
     view! {
         (chips_view(&left.get_clone()))
-        (voices)
+        Keyed(
+            list=apart,
+            view=move |id| {
+                let attachment = current.with_untracked(|m| {
+                    m.as_ref().filter(|m| m.id == message_id).and_then(|m| m.attachments.iter().find(|a| a.id == id).cloned())
+                });
+                match attachment {
+                    Some(attachment) => voice_player(store, attachment, place, sender_or_admin, current),
+                    None => view! {},
+                }
+            },
+            key=|id| *id,
+        )
     }
 }
 
@@ -1028,6 +1098,13 @@ impl Recorder {
 
     /// Stops and sends (or, with `cancel`, throws the recording away). Before the recording has started (the
     /// microphone still being asked for), there is nothing to send: it will not start.
+    /// Ends the recording, kept in its place's draft: in the message box, where the caret is, as its pill.
+    pub fn keep(&self) {
+        if let Some(recording) = self.session.get_clone_untracked() {
+            recording.stop(End::Keep);
+        }
+    }
+
     pub fn stop(&self, cancel: bool) {
         match self.session.get_clone_untracked() {
             Some(recording) => recording.stop(if cancel { End::Discard } else { End::Send }),

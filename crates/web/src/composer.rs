@@ -61,6 +61,9 @@ struct FileRef {
     /// A voice message's length.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     voice_ms: Option<i64>,
+    /// A voice message's transcript, once known (shown in its chip's preview).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transcript: Option<String>,
 }
 
 impl FileRef {
@@ -76,6 +79,7 @@ impl FileRef {
             url: image.then(|| crate::attachments::file_url(attachment)),
             pending: false,
             voice_ms: if attachment.kind == AttachmentKind::Voice { attachment.duration_ms } else { None },
+            transcript: attachment.transcript.clone(),
         }
     }
 
@@ -92,6 +96,7 @@ impl FileRef {
             url: PREVIEWS.with(|p| p.borrow().get(&upload.key).cloned()),
             pending: true,
             voice_ms: upload.voice_ms,
+            transcript: None,
         }
     }
 
@@ -117,7 +122,7 @@ impl FileRef {
             size: self.size,
             kind,
             duration_ms: self.voice_ms,
-            transcript: None,
+            transcript: self.transcript.clone(),
         })
     }
 
@@ -174,10 +179,10 @@ impl Content {
         self.text.trim().is_empty() && self.files.is_empty()
     }
 
-    /// The text as a message keeps it: a mark where each file sits, never a voice message's (it is the message's voice,
-    /// sent with it), each file once.
+    /// The text as a message keeps it: a mark where each file sits (a voice message too, where it was recorded), each
+    /// file once.
     fn marked(&self) -> String {
-        let ids: Vec<Option<Id>> = self.files.iter().map(|f| f.id.filter(|_| f.voice_ms.is_none())).collect();
+        let ids: Vec<Option<Id>> = self.files.iter().map(|f| f.id).collect();
         marks::marks_from_places(&self.text, &ids).trim().to_owned()
     }
 
@@ -190,7 +195,7 @@ impl Content {
             match part {
                 marks::Part::Text(words) => text.push_str(words),
                 marks::Part::File(id) => {
-                    let file = files.iter().find(|a| a.id == id && a.kind != AttachmentKind::Voice);
+                    let file = files.iter().find(|a| a.id == id);
                     if let Some(file) = file.filter(|_| !shown.iter().any(|f| f.id == Some(id))) {
                         text.push(OBJECT);
                         shown.push(FileRef::of(file));
@@ -419,7 +424,14 @@ pub fn upload_into(store: Store, key: DraftKey, upload: Upload, blob: web_sys::B
             .forget();
         }
         match result {
-            Some(Ok(attachment)) => settle(store, key, &upload.key, Some(attachment)),
+            Some(Ok(attachment)) => {
+                let voice = attachment.kind == AttachmentKind::Voice && attachment.transcript.is_none();
+                let id = attachment.id;
+                settle(store, key, &upload.key, Some(attachment));
+                if voice {
+                    await_transcript(store, key, id).await;
+                }
+            }
             Some(Err(e)) => {
                 settle(store, key, &upload.key, None);
                 store.fail(e);
@@ -427,6 +439,46 @@ pub fn upload_into(store: Store, key: DraftKey, upload: Upload, blob: web_sys::B
             None => {}
         }
     });
+}
+
+/// How long a voice message in a message box waits for its transcript (the server makes it as it is uploaded), and how
+/// often it asks, in milliseconds.
+const TRANSCRIPT_WAIT_MS: u32 = 120_000;
+const TRANSCRIPT_EVERY_MS: u32 = 2_000;
+
+/// Asks for the transcript of the voice message `id` in a place's draft until it is made, then gives it to its chip
+/// (shown in its preview) and to the draft: while it is still there, a couple of minutes at most.
+async fn await_transcript(store: Store, key: DraftKey, id: Id) {
+    let mut waited = 0;
+    while waited < TRANSCRIPT_WAIT_MS {
+        TimeoutFuture::new(TRANSCRIPT_EVERY_MS).await;
+        waited += TRANSCRIPT_EVERY_MS;
+        let held = store.draft(key).files.iter().any(|f| matches!(f, DraftFile::Uploaded(a) if a.id == id));
+        if !held && prompt_of(key).is_none_or(|prompt| !content(&prompt).files.iter().any(|f| f.id == Some(id))) {
+            return;
+        }
+        let Ok(attachment) = api::get::<Attachment>(&format!("/api/attachments/{id}")).await else { continue };
+        if attachment.transcript.is_none() {
+            continue;
+        }
+        match prompt_of(key) {
+            Some(prompt) => {
+                let file = FileRef::of(&attachment);
+                call(&prompt, "updateFile", &[JsValue::from_str(&file.key), to_js(&file)]);
+                keep_content(store, key, &content(&prompt));
+            }
+            None => store.update_draft(key, |d| {
+                for file in &mut d.files {
+                    if let DraftFile::Uploaded(a) = file
+                        && a.id == id
+                    {
+                        a.transcript = attachment.transcript.clone();
+                    }
+                }
+            }),
+        }
+        return;
+    }
 }
 
 /// Keeps a voice recording in a place's draft, as a file uploading into it (sent with the message, as a voice message).
@@ -558,6 +610,7 @@ pub fn edit_box(
     let handle = create_signal(None::<JsValue>);
     let initial = Content::of_message(body, files);
     let callbacks = std::rc::Rc::new((changed, save, cancel));
+    let player = use_context::<crate::player::Player>();
     on_mount(move || {
         let Some(element) = host.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) else { return };
         spawn_local(async move {
@@ -601,9 +654,15 @@ pub fn edit_box(
                     }
                 });
             });
+            let on_play = Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
+                if handle.is_alive() {
+                    play_in_box(player, channel_id, store.me_id(), &value);
+                }
+            });
             set("onChange", &on_change.into_js_value());
             set("onSubmit", &on_submit.into_js_value());
             set("onEscape", &on_escape.into_js_value());
+            set("onPlay", &on_play.into_js_value());
             match mount.call2(&api_object, &element, &options) {
                 Ok(prompt) if handle.is_alive() => {
                     call(&prompt, "setParties", &[to_js(&parties(store, channel_id))]);
@@ -624,6 +683,15 @@ pub fn edit_box(
     });
     // (In the message's own type size.)
     view! { div(r#ref=host, class="prompt-host text-[15px]") }
+}
+
+/// A voice message's chip pressed in a message box (`value`, its file as the island describes it): it plays, or pauses,
+/// in the one player, once it is uploaded (`channel` and `author`: where it is written, and by whom).
+fn play_in_box(player: crate::player::Player, channel: Id, author: Id, value: &JsValue) {
+    let Some(file) = from_js::<FileRef>(value) else { return };
+    if let (Some(attachment), Some(ms)) = (file.id, file.voice_ms) {
+        player.toggle(crate::player::Loaded { attachment, channel, author }, ms);
+    }
 }
 
 /// Posts a message (text, attachments, or both) and shows it at once.
@@ -656,6 +724,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
     let picker = create_node_ref();
     let handle = create_signal(None::<JsValue>);
     let recorder = Recorder::new();
+    let player = use_context::<crate::player::Player>();
     // A recording paused, heard back before it is sent; let go once recording carries on, or it ends.
     let hearing = Hearing::new();
     create_effect(move || {
@@ -715,12 +784,13 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         });
     };
 
-    // The record button starts a recording; while one runs, the recording's pill in its place pauses and resumes it.
+    // The record button starts a recording; while one runs, the recording's pill in its place ends it, and it goes into
+    // the text where the caret is, as its own pill (several in a message, among words and files).
     // A recording sent goes in a message of its own, or with what was written beside it (`send`); if it cannot (the
     // server restarting), or if the composer goes away first, it waits in the draft, to be sent with it.
     let record = move || {
         if recorder.busy() {
-            recorder.toggle_pause();
+            recorder.keep();
             return;
         }
         recorder.start(store, key, move |blob, ms, send, pieces| {
@@ -829,11 +899,17 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                     record();
                 }
             });
+            let on_play = Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
+                if handle.is_alive() {
+                    play_in_box(player, channel_id, store.me_id(), &value);
+                }
+            });
             set("onSubmit", &on_submit.into_js_value());
             set("onChange", &on_change.into_js_value());
             set("onAttach", &on_attach.into_js_value());
             set("onFiles", &on_files.into_js_value());
             set("onRecord", &on_record.into_js_value());
+            set("onPlay", &on_play.into_js_value());
             match mount.call2(&api_object, &element, &options) {
                 Ok(prompt) if handle.is_alive() => {
                     PROMPTS.with(|p| p.borrow_mut().insert(key, prompt.clone()));
@@ -949,11 +1025,10 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                                     ) { (icon("close", "h-5 w-5")) }
                                     button(
                                         r#type="button",
-                                        class=move || if recorder.paused.get() { "rec-pill paused" } else { "rec-pill" },
-                                        aria-pressed=move || if recorder.paused.get() { "true" } else { "false" },
-                                        aria-label=move || if recorder.paused.get() { tr("Resume") } else { tr("Pause") },
-                                        title=move || if recorder.paused.get() { tr("Resume") } else { tr("Pause") },
-                                        on:click=move |_| recorder.toggle_pause(),
+                                        class="rec-pill",
+                                        aria-label=tr("Put it in the message"),
+                                        title=tr("Put it in the message"),
+                                        on:click=move |_| recorder.keep(),
                                     ) {
                                         span(class="rec-bars", aria-hidden="true") { span {} span {} span {} span {} span {} }
                                         span(class="rec-time") { (recorder.elapsed_text()) }
@@ -1022,8 +1097,8 @@ mod tests {
         let picture = FileRef::of(&file(4, AttachmentKind::Image));
         let voice = FileRef::of(&file(5, AttachmentKind::Voice));
         let written = Content { text: " Look at \u{FFFC} and tell me \u{FFFC}\n".into(), files: vec![picture, voice] };
-        // (A voice message is the message's voice, sent with it but never placed.)
-        assert_eq!(written.marked(), format!("Look at {} and tell me", mark(4)));
+        // (A voice message too, where it was recorded.)
+        assert_eq!(written.marked(), format!("Look at {} and tell me {}", mark(4), mark(5)));
     }
 
     #[test]
@@ -1031,9 +1106,9 @@ mod tests {
         let files = [file(4, AttachmentKind::Image), file(5, AttachmentKind::Voice), file(6, AttachmentKind::File)];
         let body = format!("{} first, {} then {} and {}", mark(6), mark(5), mark(4), mark(9));
         let content = Content::of_message(&body, &files);
-        assert_eq!(content.text, "\u{FFFC} first,  then \u{FFFC} and ");
-        assert_eq!(content.files.iter().map(|f| f.id).collect::<Vec<_>>(), vec![Some(6), Some(4)]);
+        assert_eq!(content.text, "\u{FFFC} first, \u{FFFC} then \u{FFFC} and ");
+        assert_eq!(content.files.iter().map(|f| f.id).collect::<Vec<_>>(), vec![Some(6), Some(5), Some(4)]);
         // Saved as it was, its marks come back.
-        assert_eq!(content.marked(), format!("{} first,  then {} and", mark(6), mark(4)));
+        assert_eq!(content.marked(), format!("{} first, {} then {} and", mark(6), mark(5), mark(4)));
     }
 }
