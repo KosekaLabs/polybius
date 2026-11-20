@@ -1,5 +1,6 @@
-// Polybius's own keyboard, for the message box (prompt.js) on a phone, when its person turned it on (Settings,
-// Keyboard; kept on this device as `polybius-keyboard`, keyboard.rs). The box then asks the browser for no keyboard of
+// Polybius's own keyboard, for the message box (prompt.js) on a phone: the only one there (Amon, 2026-11-20), its
+// layout and haptics as this device's person chose (Settings, Keyboard; kept on this device as `polybius-keyboard`,
+// keyboard.rs). The box asks the browser for no keyboard of
 // its own (`inputmode="none"`), and this one shows instead while the box has the focus: a pane of glass at the
 // screen's bottom, in the theme, the same on every phone, with no bar of the system's above it.
 //
@@ -49,7 +50,7 @@ const tr = (words) => window.polybiusStrings?.[words] ?? words
 // The choices, as this device keeps them.
 // ====================================================================================================================
 
-const DEFAULTS = {on: false, layout: "auto", haptics: true}
+const DEFAULTS = {layout: "auto", haptics: true}
 const LAYOUT_CHOICES = ["auto", "qwerty", "azerty"]
 
 // The choices kept as `text` (JSON), each one that is missing or unknown at its default.
@@ -60,7 +61,6 @@ function readPrefs(text) {
 	} catch {}
 	const prefs = {...DEFAULTS}
 	if (!given || typeof given !== "object") return prefs
-	if (typeof given.on === "boolean") prefs.on = given.on
 	if (LAYOUT_CHOICES.includes(given.layout)) prefs.layout = given.layout
 	if (typeof given.haptics === "boolean") prefs.haptics = given.haptics
 	return prefs
@@ -79,8 +79,8 @@ function prefs() {
 const fingers = matchMedia("(pointer: coarse) and (hover: none)")
 const onPhone = () => fingers.matches && Math.min(screen.width || 0, screen.height || 0) < 600
 
-// Whether the message box should ask for this keyboard rather than the system's.
-const wanted = () => onPhone() && prefs().on
+// Whether the message box asks for this keyboard rather than the system's: always, on a phone.
+const wanted = () => onPhone()
 
 // ====================================================================================================================
 // The layouts. Each row is ten units wide; a key is a unit unless it says otherwise (`w`), and may leave part of its

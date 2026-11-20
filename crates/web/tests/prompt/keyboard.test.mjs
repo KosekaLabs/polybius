@@ -84,12 +84,13 @@ test("the choices read back, each unknown one at its default", () => {
 	assert.deepEqual(plain(K.readPrefs(null)), plain(K.DEFAULTS))
 	assert.deepEqual(plain(K.readPrefs("oops")), plain(K.DEFAULTS))
 	assert.deepEqual(plain(K.readPrefs('{"on": true, "layout": "azerty", "haptics": false}')), {
-		on: true,
 		layout: "azerty",
 		haptics: false,
 	})
 	// (A choice of suggestions kept from before is passed over: it suggests nothing.)
 	assert.equal(plain(K.readPrefs('{"on": true, "suggestions": "smart"}')).suggestions, undefined)
+	// (Whether it was on, kept from when it could be off, is passed over too: it always is, on a phone.)
+	assert.equal(plain(K.readPrefs('{"on": false}')).on, undefined)
 	assert.deepEqual(plain(K.readPrefs('{"on": "yes", "layout": "dvorak"}')), plain(K.DEFAULTS))
 })
 
@@ -248,7 +249,7 @@ function phone() {
 	const context = vm.createContext({
 		window,
 		document: Object.assign(fakeDocument, {documentElement: Object.assign(new FakeElement("html"), {lang: "en"}), elementFromPoint: () => null}),
-		localStorage: {getItem: () => JSON.stringify({on: true, layout: "auto", haptics: true})},
+		localStorage: {getItem: () => JSON.stringify({on: false, layout: "auto", haptics: true})},
 		matchMedia: (query) => ({matches: /coarse|reduce/.test(query), addEventListener() {}}),
 		screen: {width: 390, height: 844},
 		navigator: {vibrate: (ms) => buzzes.push(ms)},
