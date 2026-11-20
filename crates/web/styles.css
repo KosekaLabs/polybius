@@ -1646,6 +1646,44 @@
 		opacity: 1;
 	}
 
+	/* A voice message recording in the entry's conversation (attachments.rs, `recording_mark`): a red dot on the
+	   picture's lower left, beating softly, while it goes on and the person looks elsewhere. */
+	.rec-mark {
+		position: absolute;
+		left: -1px;
+		bottom: -1px;
+		z-index: 1;
+		width: 11px;
+		height: 11px;
+		border: 2px solid rgb(var(--bg));
+		border-radius: 9999px;
+		background-color: rgb(var(--record, 208 85 78));
+		opacity: 0;
+		transform: scale(0.5);
+		pointer-events: none;
+		transition:
+			opacity 0.2s var(--ease-out),
+			transform 0.2s var(--ease-out);
+	}
+
+	.rec-mark.on {
+		opacity: 1;
+		transform: none;
+		animation: rec-mark-beat 1.4s ease-in-out infinite;
+	}
+
+	@keyframes rec-mark-beat {
+		50% {
+			transform: scale(0.82);
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.rec-mark.on {
+			animation: none;
+		}
+	}
+
 	.voice-veil > .icon {
 		transition: transform 0.2s var(--ease-out);
 	}
