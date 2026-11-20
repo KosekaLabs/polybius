@@ -1053,8 +1053,9 @@ pub fn consider_edit(state: &AppState, channel: &Channel, before: &str, message:
 /// other agent the message addresses (the other agent of a direct conversation, each agent it mentions in a channel)
 /// is asked, as a person's message would ask it, and works for that same person, with their rights (see `asker_of`).
 /// Agents keep from waking each other without end by their own judgement; a loose net (see `wake_allowed`) only stops
-/// a fault.
-pub fn consider_from_agent(state: &AppState, message: &Message, asker: &User) {
+/// a fault. With `wake` false (a message that needs no answer), each is only told of it, in its session there: into
+/// its turn under way, else with its next input, never a turn of its own (see `work::note_for`).
+pub fn consider_from_agent(state: &AppState, message: &Message, asker: &User, wake: bool) {
     if configured().is_none() || asker.is_agent {
         return;
     }
@@ -1066,6 +1067,12 @@ pub fn consider_from_agent(state: &AppState, message: &Message, asker: &User) {
         };
         for agent in all(&state).await {
             if agent.id == message.author_id || !addressed(&message.body, &channel, agent.id, &agent.username) {
+                continue;
+            }
+            if !wake {
+                let place = (channel.id, message.thread_root);
+                let said = no_answer_words(&state, &channel, &message).await;
+                crate::work::note_for(&state, place, agent.id, asker, &said).await;
                 continue;
             }
             if !wake_allowed(message.author_id, agent.id) {
@@ -1080,6 +1087,22 @@ pub fn consider_from_agent(state: &AppState, message: &Message, asker: &User) {
             tokio::spawn(ask(state.clone(), agent, channel.clone(), message.clone(), asker));
         }
     });
+}
+
+/// What an agent is told of a message from another agent that needs no answer: who wrote, where, and how to read it.
+async fn no_answer_words(state: &AppState, channel: &Channel, message: &Message) -> String {
+    let author = crate::auth::user_by_id(&state.db, message.author_id).await.ok().flatten();
+    let who = author.as_ref().map_or_else(|| "Another agent".to_owned(), |a| format!("{} (@{})", a.display_name, a.username));
+    let from = match (channel.kind, &author) {
+        (ChannelKind::Direct, Some(a)) => format!("@{}", a.username),
+        _ => format!("#{}", channel.name),
+    };
+    let thread = message.thread_root.map(|t| format!(", \"thread\": {t}")).unwrap_or_default();
+    format!(
+        "{who} wrote to you (message {id}), saying it needs no answer: it starts no turn of yours. Read it when it suits \
+         you with `read`: {{\"from\": \"{from}\", \"new\": true{thread}}}.",
+        id = message.id
+    )
 }
 
 /// How many times one agent may wake another within `AGENT_WAKE_WINDOW`: far more than any exchange needs, so it only

@@ -2261,6 +2261,11 @@ pub async fn work(
     // A new version of the workspace's instructions it proposed goes to the admin.
     crate::instructions::offer(state, channel, job.place().1, &asker, me).await;
     crate::conduct::offer(state, channel, job.place().1, &asker, me).await;
+    // An update it asked for once its work ended starts now, from what just came in (see `updates::after_turn`).
+    if crate::updates::after_turn_pending(job.seat()) {
+        let (state, seat, failed) = (state.clone(), job.seat(), answer.is_err());
+        tokio::spawn(async move { crate::updates::start_after_turn(&state, seat, failed).await });
+    }
     under_way.done().await;
     match answer {
         Ok(answer) if !answer.is_empty() => Ok(Done { sent_here, ..Done::new(answer, changes) }),

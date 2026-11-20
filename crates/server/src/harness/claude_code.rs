@@ -24,7 +24,7 @@ use std::{
 
 use serde_json::{Value, json};
 
-use super::{Harness, HarnessEvent, Kind, Launch, Protocol, SessionSpec, SubagentEvent, ToolKind};
+use super::{BackgroundTask, Harness, HarnessEvent, Kind, Launch, Protocol, SessionSpec, SubagentEvent, ToolKind};
 
 /// The names Claude Code has given its subagent tool.
 const SUBAGENT_TOOLS: [&str; 2] = ["Agent", "Task"];
@@ -54,6 +54,11 @@ impl ClaudeCode {
         ClaudeCode { program: program.to_path_buf() }
     }
 
+    /// What Claude Code's reminder says when a turn has gone long without a word (see `container`).
+    pub const SILENT_TURN_REMINDER: &str = "No one has heard from you in a while. If there is something to tell (what you \
+        are doing, a finding, a change of plan), tell them with your workspace tools: a short `post` where you were \
+        asked. Text you write outside a tool call reaches no one.";
+
     /// What Claude Code adds to the container, beside its command line: its program's folder, read only, and its
     /// environment (its folder in the agent's home, no updates, no compaction of its own, and how long a tool's call may
     /// wait for a person: a request to approve, or a terminal's read).
@@ -73,6 +78,11 @@ impl ClaudeCode {
         };
         if let Some(longest) = longest {
             env.push(("MCP_TOOL_TIMEOUT", (longest + Duration::from_secs(60)).as_millis().to_string().into()));
+        }
+        // Claude Code reminds a long turn that "the user" has not heard from it; with its workspace tools, the agent
+        // speaks only through them, and text it writes otherwise reaches no one: the reminder says so.
+        if tools {
+            env.push(("CLAUDE_CODE_SILENT_TURN_REMINDER_TEXT", Self::SILENT_TURN_REMINDER.into()));
         }
         Launch {
             binds: self.program.parent().map(Path::to_path_buf).into_iter().collect(),
@@ -279,7 +289,21 @@ pub fn events(event: &Value) -> Vec<HarnessEvent> {
             Some("init") => vec![HarnessEvent::Began],
             // It lists the tasks that run: an empty list means none.
             Some("background_tasks_changed") => {
-                vec![HarnessEvent::Background { running: event["tasks"].as_array().is_some_and(|t| !t.is_empty()) }]
+                let tasks: Vec<BackgroundTask> = event["tasks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|task| BackgroundTask {
+                        id: task["task_id"].as_str().unwrap_or_default().to_owned(),
+                        kind: task["task_type"].as_str().unwrap_or_default().to_owned(),
+                        description: task["description"]
+                            .as_str()
+                            .or_else(|| task["command"].as_str())
+                            .unwrap_or_default()
+                            .to_owned(),
+                    })
+                    .collect();
+                vec![HarnessEvent::Background { running: !tasks.is_empty() }, HarnessEvent::Tasks(tasks)]
             }
             Some("task_started") if event["task_type"] == "local_agent" && event["tool_use_id"].is_string() => {
                 vec![HarnessEvent::Subagent(SubagentEvent::Started {
@@ -508,10 +532,11 @@ pub(crate) mod tests {
     #[test]
     fn background_tasks_and_subagents_in_events() {
         let running = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a1","task_type":"local_agent","description":"List"}]}"#;
-        assert_eq!(read(running), [HarnessEvent::Background { running: true }]);
+        let task = BackgroundTask { id: "a1".into(), kind: "local_agent".into(), description: "List".into() };
+        assert_eq!(read(running), [HarnessEvent::Background { running: true }, HarnessEvent::Tasks(vec![task])]);
         assert_eq!(
             read(r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#),
-            [HarnessEvent::Background { running: false }]
+            [HarnessEvent::Background { running: false }, HarnessEvent::Tasks(Vec::new())]
         );
         let agent = r#"{"type":"system","subtype":"task_started","task_id":"a1","tool_use_id":"toolu_a1","task_type":"local_agent","is_backgrounded":true}"#;
         assert_eq!(

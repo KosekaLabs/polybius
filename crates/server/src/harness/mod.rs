@@ -192,6 +192,9 @@ pub enum HarnessEvent {
     Subagent(SubagentEvent),
     /// Its background tasks changed: whether any still runs.
     Background { running: bool },
+    /// Its background tasks, as its harness lists them when they change (its subagents' and its commands'), for its
+    /// `sessions` tool (see `subagents::tasks_in`).
+    Tasks(Vec<BackgroundTask>),
     /// A request of its own (never a subagent's) reported the context it held, in tokens (see `rollover`).
     Usage { context: u64 },
     /// A request to the model, its own or a subagent's, and the tokens it took (see `usage`).
@@ -202,6 +205,15 @@ pub enum HarnessEvent {
     Result { text: String, is_error: bool },
     /// Anything else it said: it shows it alive, and means nothing more.
     Other,
+}
+
+/// A background task of a session's, as its harness lists it: its id, its kind (`local_bash` for a command,
+/// `local_agent` for a subagent…) and what it was started for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundTask {
+    pub id: String,
+    pub kind: String,
+    pub description: String,
 }
 
 /// What one request to the model took, as the harness reports it (see `usage`).

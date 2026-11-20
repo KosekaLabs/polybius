@@ -364,7 +364,7 @@ pub(super) async fn send(state: &AppState, caller: &Caller, calls: &Calls, argum
         }
     };
     held(&calls.typing).remove(&(channel.id, thread_root));
-    record(state, calls, asker, &posted, &said).await;
+    record(state, calls, asker, &posted, &said, super::wakes(arguments)).await;
     Ok(json!({ "id": posted.id, "to": said, "thread": posted.thread_root, "files": draft.attachments.len() }))
 }
 

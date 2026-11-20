@@ -520,7 +520,7 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "draft" => drafting::draft(state, caller, calls, arguments).await,
         "attach" => drafting::attach(state, caller, calls, arguments).await,
         "send" => drafting::send(state, caller, calls, arguments).await,
-        "update" => update(state, caller).await,
+        "update" => update(state, caller, arguments).await,
         "seen" => lookups::seen(state, caller, arguments).await,
         "downloads" => lookups::downloads(state, caller, arguments).await,
         "presence" => lookups::presence(state, caller, arguments).await,
@@ -744,8 +744,13 @@ async fn enter(
     Ok((channel, said, thread_root))
 }
 
+/// Whether a message the agent posts or sends asks the other agents it addresses (`wake`, true unless said false).
+fn wakes(arguments: &Value) -> bool {
+    arguments["wake"].as_bool() != Some(false)
+}
+
 /// Keeps who asked for a message the agent posted or sent, and where it wrote it, for its turn's answer.
-async fn record(state: &AppState, calls: &Calls, asker: &User, posted: &Message, said: &str) {
+async fn record(state: &AppState, calls: &Calls, asker: &User, posted: &Message, said: &str, wake: bool) {
     held(&calls.wrote).push((posted.channel_id, posted.thread_root));
     let recorded = state
         .db
@@ -760,8 +765,9 @@ async fn record(state: &AppState, calls: &Calls, asker: &User, posted: &Message,
         tracing::error!("The agent's message {} could not be recorded: {e}", posted.id);
     }
     tracing::info!("The agent wrote message {} to {said}, for {}", posted.id, asker.username);
-    // Another agent it writes to is asked, as by a person, and works for the same person.
-    crate::agents::consider_from_agent(state, posted, asker);
+    // Another agent it writes to is asked, as by a person, and works for the same person; or only told, with no turn
+    // of its own, when the message needs no answer (`wake` false).
+    crate::agents::consider_from_agent(state, posted, asker, wake);
 }
 
 /// `post`: a message from the agent at once, to a party or in a channel, recorded with who asked. Answers its id.
@@ -785,7 +791,7 @@ async fn post(state: &AppState, caller: &Caller, calls: &Calls, arguments: &Valu
         Ok::<_, String>((posted, said))
     };
     let (posted, said) = made.await.inspect_err(|_| calls.uncount(counted))?;
-    record(state, calls, asker, &posted, &said).await;
+    record(state, calls, asker, &posted, &said, wakes(arguments)).await;
     Ok(json!({ "id": posted.id, "to": said, "thread": posted.thread_root }))
 }
 
@@ -801,7 +807,7 @@ async fn as_now(state: &AppState, user: &User) -> Result<User, String> {
 /// session has no background task running (the restart would wait for it). Whether someone who asks for it may have it
 /// is the agent's to check (`may`). It starts in the background and answers at once; the restart waits for the agent's
 /// work to end, which the answer says.
-async fn update(state: &AppState, caller: &Caller) -> Result<Value, String> {
+async fn update(state: &AppState, caller: &Caller, args: &Value) -> Result<Value, String> {
     let (agent, asker) = (as_now(state, &caller.agent).await?, caller.asker.clone());
     if !crate::updates::may_update(&agent) {
         return Err("You may not update Polybius: no admin has let you (Settings, Updates).".into());
@@ -812,6 +818,18 @@ async fn update(state: &AppState, caller: &Caller) -> Result<Value, String> {
              Wait until they finish, or say so to {}.",
             asker.display_name
         ));
+    }
+    if args.get("after_turn").and_then(Value::as_bool).unwrap_or(false) {
+        let Some(seat) = caller.seat() else {
+            return Err("`after_turn` works only for work in a place: call `update` without it.".into());
+        };
+        crate::updates::after_turn(seat, agent, asker);
+        return Ok(json!({
+            "updating": "once this turn ends",
+            "next": "Once this turn ends, your commits of it come in and the update starts from them; then Polybius \
+                     restarts into it. Say that it is coming, keep your handoff current, and end your turn now. If it \
+                     cannot start, your next input here says why; once Polybius is back, it wakes you to carry on.",
+        }));
     }
     let commit =
         crate::updates::apply(state, &agent, Some(&asker)).await.map_err(|e| format!("The update could not start: {e}"))?;
@@ -1128,6 +1146,9 @@ fn workspace_listing() -> Value {
     let place = "`@username` for your direct conversation with that party, or `#channel` (its fixed name, or its \
                  display name when no other channel has it, or `#ID`)";
     let thread = json!({ "type": "integer", "description": "A thread's first message id, for that thread." });
+    let wake = json!({ "type": "boolean", "description": "false: another agent it addresses is only told of it, \
+        with its next input or into its turn under way, and starts no turn for it (for what needs no answer). true if \
+        not given: it is asked, as by a person." });
     json!({ "tools": [
         {
             "name": "parties",
@@ -1186,6 +1207,7 @@ fn workspace_listing() -> Value {
                     "to": { "type": "string", "description": format!("Where to post: {place}.") },
                     "text": { "type": "string", "description": "The message, in Markdown." },
                     "thread": { "type": "integer", "description": "A thread's first message id, to answer in that thread." },
+                    "wake": wake,
                 },
                 "required": ["to", "text"],
             },
@@ -1233,6 +1255,7 @@ fn workspace_listing() -> Value {
                 "properties": {
                     "to": { "type": "string", "description": format!("Where: {place}.") },
                     "thread": thread,
+                    "wake": wake,
                 },
                 "required": ["to"],
             },
@@ -1269,8 +1292,16 @@ fn workspace_listing() -> Value {
                 may the person you work for (an admin, or someone an admin lets), and not while your own subagents or \
                 background commands run. It starts in the background and answers at once; Polybius restarts only once \
                 your work ends, so after calling it, say that it started and end your turn at once (do not wait for it \
-                or check on it): once it is back, Polybius wakes you to carry on. Its notice says how it goes.",
-            "inputSchema": { "type": "object", "properties": {} },
+                or check on it): once it is back, Polybius wakes you to carry on. Its notice says how it goes. With \
+                `after_turn`, it starts only once this turn ends and your commits of it are in, so that it takes them: \
+                call it last, then end your turn.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "after_turn": { "type": "boolean", "description": "true: start it once this turn ends and its \
+                        commits are in (they come in only then), rather than now, from what is in already." },
+                },
+            },
         },
         {
             "name": "seen",
@@ -1361,8 +1392,9 @@ fn workspace_listing() -> Value {
             "name": "sessions",
             "description": "Your sessions under way, this one first: each place where a session of yours lives between \
                 messages, or a piece of work of yours runs once; for each, whom it last worked for, whether it is at \
-                work (and its step) or idle, and its subagents (what each was started for, and whether it runs in the \
-                background). Reach one with `tell`, and through it the subagents it holds.",
+                work (and its step) or idle, its subagents (what each was started for, and whether it runs in the \
+                background) and its commands running in the background (what each is for, since when). Reach one with \
+                `tell`, and through it the subagents it holds.",
             "inputSchema": { "type": "object", "properties": {} },
         },
         {
@@ -1372,13 +1404,17 @@ fn workspace_listing() -> Value {
                 there for it. For your sessions to work together: to ask one to save its subagents' state before an \
                 update, to pass something on to the subagents it holds, to hand work over. It reads it as Polybius's \
                 notice, saying which session sent it, and answers with `tell` if it needs to. You are told when the \
-                turn that takes your message ends (and whether that session is idle then), or if it closes before.",
+                turn that takes your message ends (and whether that session is idle then), or if it closes before. \
+                With `wake` false, it goes quietly: into its turn under way, else with its next input, starting no \
+                turn (for what needs no answer now).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "to": { "type": "string", "description": format!("Where the session is: {place}.") },
                     "thread": thread,
                     "text": { "type": "string", "description": "The message, plainly." },
+                    "wake": { "type": "boolean", "description": "false: start no turn for it (it waits for that \
+                        session's next input, or goes into its turn under way). true if not given." },
                 },
                 "required": ["to", "text"],
             },
@@ -1812,6 +1848,20 @@ pub(crate) mod tests {
         assert!(update(&elsewhere).await.starts_with(stops_at_the_source));
         crate::resident::close(place).await;
         let _ = std::fs::remove_dir_all(folder("update"));
+        // Asked for once its turn ends, it waits for it: nothing starts now, and the turn's end starts it (here, it
+        // stops at the source, which the session hears with its next input). A turn that failed drops it.
+        let later = Caller { place: Some((9303, None)), ..ada.clone() };
+        let seat = later.seat().unwrap();
+        let waits = call(&state, &later, &calls, "update", &json!({ "after_turn": true })).await.unwrap();
+        assert_eq!(waits["updating"], "once this turn ends");
+        assert!(crate::updates::after_turn_pending(seat));
+        let said = crate::updates::start_after_turn(&state, seat, false).await.unwrap();
+        assert!(said.contains("could not start: The source could not be reached"), "{said}");
+        assert!(!crate::updates::after_turn_pending(seat));
+        call(&state, &later, &calls, "update", &json!({ "after_turn": true })).await.unwrap();
+        let dropped = crate::updates::start_after_turn(&state, seat, true).await.unwrap();
+        assert!(dropped.contains("did not start"), "{dropped}");
+        assert!(crate::updates::start_after_turn(&state, seat, false).await.is_none());
         // Taken back from the agent: no more, for anyone.
         crate::updates::grant(&state, users[3].id, false, None).await.unwrap();
         assert!(update(&ada).await.starts_with("You may not update Polybius"));
