@@ -289,17 +289,9 @@ pub fn Sidebar() -> View {
             // one's workspaces when there are others (see `workspaces`).
             (crate::workspaces::switcher(store))
             // The server (its view, for whoever may watch it or has terminals on it), with whether the page's connection
-            // to it is up: at the end of the line on a computer, where the sidebar always stays; just before the button
-            // that puts it away on a phone.
+            // to it is up, at the end of the line. (Nothing puts the sidebar away: on a computer it always stays; on a
+            // phone a swipe, or a tap on the conversation beside it, does.)
             (crate::server::header_button(store))
-            // Puts the sidebar away, on a phone (a swipe brings it back), on the line of the controls below it.
-            button(
-                r#type="button",
-                class="btn btn-icon side-end md:hidden",
-                aria-label=tr("Hide the menu"),
-                title=tr("Hide the menu"),
-                on:click=move |_| store.hide_sidebar(),
-            ) { (icon("alt-arrow-left", "h-5 w-5")) }
         }
         nav(class="under-bars from-top to-bottom absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain px-1", data-scroll-edges="fade") {
             div(class="side-heading") {

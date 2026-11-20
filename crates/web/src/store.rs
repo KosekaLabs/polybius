@@ -526,11 +526,6 @@ impl Store {
         channel.members.iter().copied().find(|id| *id != me)
     }
 
-    /// Puts the sidebar away, on a phone (it slides off the conversation). On a computer it always stays.
-    pub fn hide_sidebar(&self) {
-        self.sidebar_open.set(false);
-    }
-
     /// Where the person signed in stands: their role in the workspace and their powers (tracked), if anyone is.
     pub fn me_standing(&self) -> Option<Standing> {
         let powers = self.powers.get();

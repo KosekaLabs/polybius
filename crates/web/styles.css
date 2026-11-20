@@ -36,6 +36,12 @@
 		overscroll-behavior: none;
 	}
 
+	/* The page never zooms (index.html): a double tap or a pinch only scrolls, whatever is under the finger (an element
+	   handling its touches itself, `touch-action: none`, still gets them). */
+	html {
+		touch-action: pan-x pan-y;
+	}
+
 	/* An iPhone's home-screen app since iOS 26 (WebKit bug 301108): with the status bar over the app, iOS makes the
 	   window shorter than the screen by the bar's height, and draws nothing of the page's in that strip at the screen's
 	   bottom, so the app stopped a bar's height above it, over a flat band of the page's background. iOS gives the page
@@ -476,12 +482,21 @@
 			padding-left: 0;
 		}
 
-		/* The sidebar always stays on a computer: the server's button ends its header's line, centred on the axis of
-		 * the controls below it, where the button that puts it away stands on a phone. */
-		.pane-head > .server-button,
-		.pane-head > .server-link-only {
-			margin-left: auto;
-			margin-right: calc(var(--side-axis) - 1.125rem);
+	}
+
+	/* The server's button ends the sidebar header's line, centred on the axis of the controls below it. */
+	.pane-head > .server-button,
+	.pane-head > .server-link-only {
+		margin-left: auto;
+		margin-right: calc(var(--side-axis) - 1.125rem);
+	}
+
+	/* (On a phone, at least 44 pixels across, as every target of the sidebar.) */
+	@media (max-width: 767px) {
+		.pane-head > .server-button {
+			width: 2.75rem;
+			height: 2.75rem;
+			margin-right: calc(var(--side-axis) - 1.375rem);
 		}
 	}
 
@@ -1299,9 +1314,8 @@
 		padding-bottom: var(--space-1-2);
 	}
 
-	/* What ends a line of the sidebar on the right (a section's +, the header's buttons), centred on the axis. */
-	.side-add,
-	.side-end {
+	/* What ends a line of the sidebar on the right (a section's +), centred on the axis. */
+	.side-add {
 		margin-right: calc(var(--side-axis) - 1.125rem);
 	}
 
@@ -1603,7 +1617,6 @@
 	/* On a phone, every target of the sidebar is at least 44 pixels across. */
 	@media (max-width: 767px) {
 		.side-add,
-		.side-end,
 		.side-action {
 			width: 2.75rem;
 			height: 2.75rem;
@@ -1613,8 +1626,7 @@
 			right: calc(var(--side-axis) - 1.375rem);
 		}
 
-		.side-add,
-		.side-end {
+		.side-add {
 			margin-right: calc(var(--side-axis) - 1.375rem);
 		}
 
