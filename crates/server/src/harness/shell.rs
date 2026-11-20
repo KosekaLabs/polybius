@@ -2,8 +2,10 @@
 //! through their harness's own tools, and a command that only looks something up should read as such beside their
 //! name (`Searching…`, not `Executing…`). A command only searching files and folders (`grep`, `rg`, `find`, `ls`…,
 //! piped through filters) is searching; one fetching a page off the web (`curl`, `wget` to a host that is not this
-//! machine) is browsing; one only reading (`cat`, `head`, `sed -n`, `git log`…) is reading; anything else (a build, a
-//! write to a file, a loop, a heredoc) is executing. A guess from the words alone, never run: when in doubt, executing.
+//! machine) is browsing; one only reading (`cat`, `head`, `sed -n`, `git log`…) is reading; one writing files (its
+//! output into a file, `tee`, `sed -i`, `cp`, `mv`, `mkdir`, a heredoc into a file, a script given to Python, Node, Perl
+//! or Ruby that writes files and runs nothing) is editing, as the harness's own tools that write a file are; anything
+//! else (a build, a test, a loop) is executing. A guess from the words alone, never run: when in doubt, executing.
 
 use polybius_protocol::ToolUse;
 
@@ -18,23 +20,61 @@ enum Part {
     Searching,
     /// Fetches from the web.
     Browsing,
+    /// Writes files (and does nothing else).
+    Writing,
     /// Anything else.
     Other,
 }
 
 /// The kind of use a shell command is (see the module).
 pub fn used(command: &str) -> ToolUse {
-    // A heredoc's body is not commands, and is most often a file being written.
-    if command.contains("<<") {
-        return ToolUse::Executing;
-    }
-    let parts: Vec<Part> = commands(command).iter().map(|words| part(words)).collect();
+    // A heredoc's body is no commands: what it says counts only as a script given to an interpreter.
+    let (line, script) = heredocs(command);
+    let parts: Vec<Part> = commands(&line).iter().map(|words| part(words, &script)).collect();
     match parts.iter().max() {
-        Some(Part::Browsing) if !parts.contains(&Part::Other) => ToolUse::Browsing,
+        Some(Part::Writing) => ToolUse::Editing,
+        Some(Part::Browsing) => ToolUse::Browsing,
         Some(Part::Searching) => ToolUse::Searching,
         Some(Part::Reading) => ToolUse::Reading,
         _ => ToolUse::Executing,
     }
+}
+
+/// The command without its heredocs' bodies, and those bodies (one after the other).
+fn heredocs(command: &str) -> (String, String) {
+    static OPENS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"<<-?[ \t]*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?"#).expect("a valid pattern")
+    });
+    let (mut line, mut bodies) = (String::new(), String::new());
+    let mut until: Vec<String> = vec![];
+    for row in command.lines() {
+        if let Some(end) = until.first() {
+            if row.trim() == end {
+                until.remove(0);
+            } else {
+                bodies.push_str(row);
+                bodies.push('\n');
+            }
+            continue;
+        }
+        // (`<<<` is a string given as input, not a heredoc.)
+        let row_without_strings = row.replace("<<<", "   ");
+        until.extend(OPENS.captures_iter(&row_without_strings).map(|c| c[1].to_owned()));
+        line.push_str(row);
+        line.push('\n');
+    }
+    (line, bodies)
+}
+
+/// What a script given to an interpreter does: writes files and runs nothing (writing), or anything else.
+fn script_part(script: &str) -> Part {
+    const RUNS: [&str; 8] = ["subprocess", "os.system", "os.popen", "child_process", "system(", "exec(", "spawn(", "Popen"];
+    const WRITES: [&str; 8] =
+        [".write(", "write_text(", "write_bytes(", "writeFileSync", "writeFile(", "File.write", "open(F, '>", "print {"];
+    if RUNS.iter().any(|r| script.contains(r)) {
+        return Part::Other;
+    }
+    if WRITES.iter().any(|w| script.contains(w)) { Part::Writing } else { Part::Other }
 }
 
 /// The line's commands, each as its words: split at `|`, `||`, `&&`, `;`, `&` and new lines outside quotes, quotes
@@ -96,8 +136,9 @@ fn commands(line: &str) -> Vec<Vec<String>> {
 }
 
 /// What one command does (see `Part`), by its program and, for a few, its arguments.
-fn part(words: &[String]) -> Part {
-    // Its output written to a file (not thrown away, nor sent to the other stream) changes something.
+fn part(words: &[String], script: &str) -> Part {
+    // Its output written to a file (not thrown away, nor sent to the other stream) writes that file.
+    let mut writes = false;
     let mut rest = vec![];
     let mut iter = words.iter();
     while let Some(word) = iter.next() {
@@ -105,7 +146,7 @@ fn part(words: &[String]) -> Part {
         if let Some(target) = redirect.strip_prefix(">>").or_else(|| redirect.strip_prefix('>')) {
             let target = if target.is_empty() { iter.next().map(String::as_str).unwrap_or_default() } else { target };
             if !(target == "/dev/null" || target.starts_with('&')) {
-                return Part::Other;
+                writes = true;
             }
         } else if let Some(source) = redirect.strip_prefix('<') {
             // (Input from a file only reads.)
@@ -116,7 +157,17 @@ fn part(words: &[String]) -> Part {
             rest.push(word.as_str());
         }
     }
-    let words = unwrapped(&rest);
+    let found = program_part(unwrapped(&rest), script);
+    match found {
+        Part::Neutral | Part::Reading | Part::Searching | Part::Writing if writes => Part::Writing,
+        _ if writes => Part::Other,
+        found => found,
+    }
+}
+
+/// What a command's program does (see `Part`), by its name and, for a few, its arguments (`script`: the line's
+/// heredocs, which an interpreter may be given).
+fn program_part(words: &[&str], script: &str) -> Part {
     let Some((&program, args)) = words.split_first() else {
         return Part::Neutral;
     };
@@ -129,7 +180,7 @@ fn part(words: &[String]) -> Part {
             if program == "find" && args.iter().any(|a| matches!(*a, "-delete" | "-exec" | "-execdir" | "-ok")) {
                 let execs = args.iter().position(|a| a.starts_with("-exec") || *a == "-ok");
                 return match execs.and_then(|i| args.get(i + 1)) {
-                    Some(command) if !args.contains(&"-delete") => match part(&[command.to_string()]) {
+                    Some(command) if !args.contains(&"-delete") => match part(&[command.to_string()], "") {
                         Part::Searching | Part::Reading | Part::Neutral => Part::Searching,
                         _ => Part::Other,
                     },
@@ -143,9 +194,24 @@ fn part(words: &[String]) -> Part {
         | "which" | "type" | "xxd" | "od" | "strings" => Part::Reading,
         // (Not `sed -i`, which edits in place, nor `awk` writing with `>` inside its program: a guess.)
         "sed" => match args.iter().any(|a| a.starts_with("-i") || *a == "--in-place") {
-            true => Part::Other,
+            true => Part::Writing,
             false => Part::Reading,
         },
+        "tee" => match args.iter().any(|a| !a.starts_with('-') && *a != "/dev/null") {
+            true => Part::Writing,
+            false => Part::Reading,
+        },
+        "cp" | "mv" | "touch" | "mkdir" | "ln" => Part::Writing,
+        "python" | "python3" | "node" | "perl" | "ruby" => {
+            // Its script: given inline (`-c`, `-e`), else read from its input (a heredoc, `-`); a file it runs is
+            // anything.
+            let inline = args.iter().position(|a| matches!(*a, "-c" | "-e")).and_then(|i| args.get(i + 1));
+            match inline {
+                Some(code) => script_part(code),
+                None if args.iter().all(|a| a.starts_with('-')) && !script.is_empty() => script_part(script),
+                None => Part::Other,
+            }
+        }
         "awk" | "gawk" | "mawk" => match args.iter().any(|a| a.contains('>') || a.contains("system(")) {
             true => Part::Other,
             false => Part::Reading,
@@ -158,7 +224,7 @@ fn part(words: &[String]) -> Part {
                 i += if matches!(*arg, "-n" | "-P" | "-I" | "-L" | "-d" | "-s" | "-E") { 2 } else { 1 };
             }
             match args.get(i..).filter(|run| !run.is_empty()) {
-                Some(run) => part(&run.iter().map(|a| a.to_string()).collect::<Vec<_>>()),
+                Some(run) => part(&run.iter().map(|a| a.to_string()).collect::<Vec<_>>(), script),
                 // (`xargs` alone echoes.)
                 None => Part::Neutral,
             }
@@ -315,14 +381,15 @@ mod tests {
             "date -u",
             "nice -n 19 cargo test -p server",
             "cargo build && grep -rn warning target/log",
-            "grep -rn x src > found.txt",
-            "sed -i 's/a/b/' file.rs",
             "find . -name '*.tmp' -delete",
             "find . -name '*.o' -exec rm {} \\;",
             "curl -s http://localhost:3500/api/health",
             "curl http://127.0.0.1:8080/",
             "curl -X POST https://example.com/api && cargo run",
-            "cat > notes.md <<'EOF'\ngrep x\nEOF",
+            "cargo build > build.log 2>&1",
+            "python3 - <<'EOF'\nimport subprocess\nsubprocess.run(['ls'])\nopen('a','w').write('x')\nEOF",
+            "python3 build.py",
+            "python3 - <<'EOF'\nprint(sum(range(10)))\nEOF",
             "for f in *.rs; do grep -l x $f; done",
             "git commit -m 'grep'",
             "git branch -D old",
@@ -330,6 +397,27 @@ mod tests {
         ] {
             assert_eq!(used(command), ToolUse::Executing, "{command:?}");
         }
+    }
+
+    #[test]
+    fn writing_files_reads_as_editing() {
+        for command in [
+            "grep -rn x src > found.txt",
+            "echo done >> Log.md",
+            "sed -i 's/a/b/' file.rs",
+            "cat > notes.md <<'EOF'\ngrep x\nrm -rf /\nEOF",
+            "cat <<EOF > notes.md\nhello\nEOF",
+            "mkdir -p out && cp a.txt out/ && mv b c",
+            "printf 'x' | tee out.txt",
+            "cd app && python3 - <<'EOF'\np = 'a.rs'\ns = open(p).read()\nopen(p, 'w').write(s.replace('a', 'b'))\nEOF",
+            "python3 -c \"open('a','w').write('x')\"",
+            "node -e \"require('fs').writeFileSync('a', 'x')\"",
+        ] {
+            assert_eq!(used(command), ToolUse::Editing, "{command:?}");
+        }
+        // A heredoc's lines are no commands, and a string given as input opens none.
+        assert_eq!(heredocs("cat > a <<'EOF'\nls\nEOF\nls"), ("cat > a <<'EOF'\nls\n".to_owned(), "ls\n".to_owned()));
+        assert_eq!(used("grep x <<< \"$text\""), ToolUse::Searching);
     }
 
     #[test]
