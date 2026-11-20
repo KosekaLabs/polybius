@@ -22,6 +22,7 @@ pub mod acp;
 pub mod claude_code;
 pub mod opencode;
 pub mod setting;
+pub mod shell;
 
 use std::{ffi::OsString, path::PathBuf};
 
@@ -296,7 +297,9 @@ impl ToolKind {
             // (A skill is instructions it reads.)
             ToolKind::Read { .. } | ToolKind::Skill { .. } => ToolUse::Reading,
             ToolKind::Edit { .. } | ToolKind::Write { .. } => ToolUse::Editing,
-            ToolKind::Shell { .. } | ToolKind::Watch | ToolKind::StopCommand => ToolUse::Executing,
+            // (A command by the programs it runs: a search through the shell is a search.)
+            ToolKind::Shell { command } => shell::used(command),
+            ToolKind::Watch | ToolKind::StopCommand => ToolUse::Executing,
             ToolKind::Search { .. } | ToolKind::Find { .. } | ToolKind::ToolSearch => ToolUse::Searching,
             ToolKind::Fetch { .. } | ToolKind::WebSearch { .. } => ToolUse::Browsing,
             ToolKind::Subagent { .. } => ToolUse::Delegating,
