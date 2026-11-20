@@ -1597,17 +1597,48 @@ pub struct ReadMark {
     pub at: Timestamp,
 }
 
-/// Where the person stands in one of their conversations, outside threads (`GET /api/reads`, and with the workspace):
+/// Where the person stands in one of their conversations (`GET /api/reads`, and with the workspace): outside threads,
 /// the newest message they have read there, and the newest someone else wrote there that is new to them (none: none
-/// is). The conversation is unread while that one is past the one read. It is the person's, kept on the server, so
-/// each of their devices shows the same: their read marks move live on all of them (`Event::Read`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// is); and the threads there that are theirs with replies new to them. The conversation is unread while that one is
+/// past the one read, or one of those threads has new replies. It is the person's, kept on the server, so each of
+/// their devices shows the same: their read marks move live on all of them (`Event::Read`).
+///
+/// A thread is the person's when it is in a direct conversation, they wrote its first message, they have read in it
+/// (opened it, or replied), or the reply mentions them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadState {
     pub channel_id: Id,
     #[serde(default)]
     pub read: Option<Id>,
     #[serde(default)]
     pub newest: Option<Id>,
+    /// The person's threads there with replies new to them.
+    #[serde(default)]
+    pub threads: Vec<ThreadReadState>,
+    /// The threads there the person has read in (each one's first message): new replies there are theirs.
+    #[serde(default)]
+    pub read_threads: Vec<Id>,
+    /// The newest message in the workspace when this was said: a thread it does not list, the page knew nothing newer
+    /// of, has nothing new for the person.
+    #[serde(default)]
+    pub upto: Option<Id>,
+}
+
+impl ReadState {
+    /// Whether something there is new to the person, outside threads or in one of their threads.
+    pub fn is_unread(&self) -> bool {
+        self.newest.is_some() || !self.threads.is_empty()
+    }
+}
+
+/// One of the person's threads with replies new to them: its first message, the newest reply they read there (none
+/// yet), and the newest reply there not their own doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadReadState {
+    pub root: Id,
+    #[serde(default)]
+    pub read: Option<Id>,
+    pub newest: Id,
 }
 
 /// What `POST /api/channels/{id}/reads` takes: the person has read the place (the conversation, or the thread in it)
