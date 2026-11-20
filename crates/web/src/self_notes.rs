@@ -784,12 +784,32 @@ fn editor(store: Store, channel_id: Id, opened: Opened, open: Signal<Option<Open
             doc.save();
         }
     };
+    // The text area is fitted to its text again when the window changes width (a phone turned, a window resized), so
+    // no line of a long note ends up cut off under its foot. Only then: a phone's keyboard coming or going changes
+    // the window's height alone, and fitting while it comes would move what scrolls under the caret.
+    let width = || web_sys::window().and_then(|w| w.inner_width().ok()).and_then(|w| w.as_f64());
+    let mut fitted_at = width();
+    let on_resized = Closure::<dyn FnMut()>::new(move || {
+        let now = width();
+        if now != fitted_at {
+            fitted_at = now;
+            fit(area);
+        }
+    });
+    if let Some(window) = web_sys::window() {
+        let _ = window.add_event_listener_with_callback("resize", on_resized.as_ref().unchecked_ref());
+    }
     on_cleanup({
         let finish = finish.clone();
         move || {
-            if let Some(document) = web_sys::window().and_then(|w| w.document()) {
-                let _ = document.remove_event_listener_with_callback("visibilitychange", on_hidden.as_ref().unchecked_ref());
+            if let Some(window) = web_sys::window() {
+                let _ = window.remove_event_listener_with_callback("resize", on_resized.as_ref().unchecked_ref());
+                if let Some(document) = window.document() {
+                    let _ =
+                        document.remove_event_listener_with_callback("visibilitychange", on_hidden.as_ref().unchecked_ref());
+                }
             }
+            drop(on_resized);
             drop(on_hidden);
             finish();
         }
