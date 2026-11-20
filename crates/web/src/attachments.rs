@@ -549,10 +549,9 @@ fn bar_heights(seed: u64) -> Vec<f64> {
         .collect()
 }
 
-/// A voice message's face, one look before it is sent (paused in the message box, `composer.rs`) and after (in its
-/// message, `voice_player`): a pill with what is left to hear, play and pause, its bars (pressed anywhere and dragged,
+/// A voice message's face, in its message (`voice_player`): a pill with what is left to hear, play and pause, its bars (pressed anywhere and dragged,
 /// or moved with the arrow keys, they scrub to that point; what has played shows full, the rest faint), its length,
-/// and `trailing` (the speed once sent; its × in the box). `seek` takes seconds.
+/// and `trailing` (its speed). `seek` takes seconds.
 pub(crate) fn voice_face(
     playing: ReadSignal<bool>,
     position: ReadSignal<f64>,
@@ -836,8 +835,6 @@ struct Recording {
     stream: web_sys::MediaStream,
     end: Rc<Cell<End>>,
     clock: Rc<RefCell<Clock>>,
-    /// Its pieces so far, in order (to hear it back while paused).
-    chunks: Rc<RefCell<Vec<web_sys::Blob>>>,
     _ticker: Interval,
     _closures: RecorderCallbacks,
 }
@@ -1043,7 +1040,7 @@ impl Recorder {
                 elapsed.set(ticking.borrow().total_ms() / 1000.0);
             }
         });
-        Ok(Recording { id, recorder, stream, end, clock, chunks, _ticker: ticker, _closures: (on_data, on_stop) })
+        Ok(Recording { id, recorder, stream, end, clock, _ticker: ticker, _closures: (on_data, on_stop) })
     }
 
     /// Pauses the recording (the microphone stays open), or resumes it.
@@ -1058,24 +1055,6 @@ impl Recorder {
             self.elapsed.set(recording.clock.borrow().total_ms() / 1000.0);
             self.paused.set(true);
         }
-    }
-
-    /// What has been recorded so far, as one file, to hear back while paused (none before it started).
-    pub fn so_far(&self) -> Option<web_sys::Blob> {
-        let recording = self.session.get_clone_untracked()?;
-        let chunks = recording.chunks.borrow();
-        let parts = js_sys::Array::new();
-        for chunk in chunks.iter() {
-            parts.push(chunk);
-        }
-        let options = web_sys::BlobPropertyBag::new();
-        options.set_type(&recorded_type(&recording.recorder, chunks.first()));
-        web_sys::Blob::new_with_blob_sequence_and_options(&parts, &options).ok()
-    }
-
-    /// Which recording is under way (none before it started): tracked, so what heard it back starts over with another.
-    pub fn id(&self) -> Option<u64> {
-        self.session.with(|s| s.as_ref().map(|r| r.id))
     }
 
     /// Whether a recording is under way (paused or not), past the microphone's asking. Not tracked.
@@ -1115,118 +1094,6 @@ impl Recorder {
 
     pub fn elapsed_text(&self) -> String {
         clock_text(self.elapsed.get())
-    }
-}
-
-/// A recording paused in the message box, heard back before it is sent (`composer.rs`): what has been recorded so far
-/// (`Recorder::so_far`), in an audio element of its own, apart from the app's player (paused as this one plays). It
-/// plays, pauses and scrubs as a voice message sent does; once recording carries on, or the recording ends, what was
-/// heard is let go (`reset`), and the next play hears it all again.
-#[derive(Clone, Copy)]
-pub struct Hearing {
-    pub playing: Signal<bool>,
-    /// Where it is, in seconds.
-    pub position: Signal<f64>,
-    heard: Signal<Option<Rc<Heard>>>,
-    /// The app's player, paused as this one plays.
-    player: Option<Player>,
-}
-
-/// The audio element hearing a recording back, and the address of its file on this page.
-struct Heard {
-    audio: web_sys::HtmlAudioElement,
-    url: String,
-    ticker: RefCell<Option<Interval>>,
-    _ended: Closure<dyn FnMut()>,
-}
-
-impl Drop for Heard {
-    fn drop(&mut self) {
-        let _ = self.audio.pause();
-        self.audio.set_src("");
-        let _ = web_sys::Url::revoke_object_url(&self.url);
-    }
-}
-
-impl Hearing {
-    pub fn new() -> Self {
-        let hearing = Self {
-            playing: create_signal(false),
-            position: create_signal(0.0),
-            heard: create_signal(None),
-            player: try_use_context::<Player>(),
-        };
-        let heard = hearing.heard;
-        on_cleanup(move || {
-            if heard.is_alive() {
-                heard.set(None);
-            }
-        });
-        hearing
-    }
-
-    /// What `recorder` has recorded, ready to play (made once, until `reset`).
-    fn heard(self, recorder: Recorder) -> Option<Rc<Heard>> {
-        if let Some(heard) = self.heard.get_clone_untracked() {
-            return Some(heard);
-        }
-        let blob = recorder.so_far()?;
-        let url = web_sys::Url::create_object_url_with_blob(&blob).ok()?;
-        let audio = web_sys::HtmlAudioElement::new_with_src(&url).ok()?;
-        audio.set_preload("auto");
-        let (playing, position) = (self.playing, self.position);
-        let ended = Closure::<dyn FnMut()>::new(move || {
-            if playing.is_alive() {
-                playing.set(false);
-                position.set(0.0);
-            }
-        });
-        let _ = audio.add_event_listener_with_callback("ended", ended.as_ref().unchecked_ref());
-        let heard = Rc::new(Heard { audio, url, ticker: RefCell::new(None), _ended: ended });
-        self.heard.set(Some(Rc::clone(&heard)));
-        Some(heard)
-    }
-
-    /// Plays from where it is (from the start, once at the end), or pauses.
-    pub fn toggle(self, recorder: Recorder, length: f64) {
-        let Some(heard) = self.heard(recorder) else { return };
-        if self.playing.get_untracked() {
-            let _ = heard.audio.pause();
-            heard.ticker.borrow_mut().take();
-            self.playing.set(false);
-            return;
-        }
-        if let Some(player) = self.player {
-            player.pause();
-        }
-        if self.position.get_untracked() >= length - 0.05 {
-            heard.audio.set_current_time(0.0);
-            self.position.set(0.0);
-        }
-        let _ = heard.audio.play();
-        self.playing.set(true);
-        let (audio, position) = (heard.audio.clone(), self.position);
-        *heard.ticker.borrow_mut() = Some(Interval::new(50, move || {
-            if position.is_alive() {
-                position.set(audio.current_time().min(length));
-            }
-        }));
-    }
-
-    /// Moves to `seconds` in it.
-    pub fn seek(self, recorder: Recorder, seconds: f64) {
-        let Some(heard) = self.heard(recorder) else { return };
-        heard.audio.set_current_time(seconds);
-        self.position.set(seconds);
-    }
-
-    /// Lets go of what was heard: it stops, back at the start.
-    pub fn reset(self) {
-        if self.heard.with_untracked(Option::is_some) {
-            self.heard.set(None);
-        }
-        self.playing.set(false);
-        self.position.set(0.0);
     }
 }
 

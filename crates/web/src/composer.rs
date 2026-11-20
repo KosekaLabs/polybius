@@ -1,8 +1,8 @@
 //! The composer: an editable bubble, the last of a conversation or a thread, on its background like every message, with
 //! its writer's picture and name. In it, the message box (`public/prompt/prompt.js`, a self-contained script, in its
 //! bubble look), with Markdown written live and files added inside the text as miniatures, and the voice recorder
-//! (paused and resumed as often as needed, then sent or thrown away). Files can be attached and words written while a
-//! voice message records or is paused: Send then sends them all as one message. Sending archives the draft in the
+//! (a recording ends into the text at the caret, as a pill, or is sent or thrown away). Files can be attached and words
+//! written while a voice message records: Send then sends them all as one message. Sending archives the draft in the
 //! conversation.
 //!
 //! The island keeps what is being written; this side keeps it in the store's drafts (the text, with one U+FFFC object
@@ -30,7 +30,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     api,
-    attachments::{Hearing, Recorder, voice_face},
+    attachments::Recorder,
     i18n::{tr, trf},
     store::{Draft, DraftFile, DraftKey, Store, Upload},
     ui::icon,
@@ -725,14 +725,6 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
     let handle = create_signal(None::<JsValue>);
     let recorder = Recorder::new();
     let player = use_context::<crate::player::Player>();
-    // A recording paused, heard back before it is sent; let go once recording carries on, or it ends.
-    let hearing = Hearing::new();
-    create_effect(move || {
-        if recorder.id().is_none() || !recorder.paused.get() {
-            hearing.reset();
-        }
-    });
-
     // Keeps the draft as the prompt changes (the server hears of it, and reads typing from it).
     let keep = move |content: &Content| keep_content(store, key, content);
 
@@ -746,7 +738,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
 
     // Sends what the prompt holds: it empties at once, so the next message can be written while this one is on its
     // way; if sending fails, what was written comes back (into the prompt if it is still empty, else into the draft).
-    // With a voice message recording (or paused), they go together: the recording stops, and the message leaves once
+    // With a voice message recording, they go together: the recording stops, and the message leaves once
     // it is uploaded.
     let send = move |written: Content| {
         let with_voice = recorder.started();
@@ -978,13 +970,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
 
     // The recording's pill shows its state.
     create_effect(move || {
-        let state = if !recorder.busy() {
-            "idle"
-        } else if recorder.paused.get() {
-            "paused"
-        } else {
-            "recording"
-        };
+        let state = if recorder.busy() { "recording" } else { "idle" };
         let label = recorder.elapsed_text();
         if let Some(prompt) = handle.get_clone() {
             call(&prompt, "setRecording", &[to_js(&serde_json::json!({ "state": state, "label": label }))]);
@@ -996,8 +982,8 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
 
     // No picture, name or role: one knows who is writing.
 
-    // Recording now (not paused): the controls take the box's place.
-    let recording_now = move || recorder.busy() && !recorder.paused.get();
+    // Recording now: the controls take the box's place.
+    let recording_now = move || recorder.busy();
 
     view! {
         div(
@@ -1008,11 +994,10 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                 (here)
                 div(class="draft-bubble px-1 pt-1") {
                     // While a voice message records, its controls take the message box's place (the box, its + and its
-                    // record button hide; what is written in it stays). Paused, the box comes back, the recording in it
-                    // as a chip: one types, adds files, and the box's own send sends it all together.
+                    // record button hide; what is written in it stays). The box's own send sends it all together.
                     div(class=move || if recording_now() { "min-w-0 recording" } else { "min-w-0" }) {
                         // A voice message being recorded, its controls centred in the box's place, on its line: throw it
-                        // away, and its sound bars and length (a tap pauses it). No send of its own: paused, the box's.
+                        // away, and its sound bars and length (a tap ends it into the text). No send of its own: the box's.
                         (if recording_now() {
                             view! {
                                 div(class="rec-row", role="group", aria-label=move || trf("Recording {time}", &[("time", &recorder.elapsed_text())])) {
@@ -1033,33 +1018,6 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                                         span(class="rec-bars", aria-hidden="true") { span {} span {} span {} span {} span {} }
                                         span(class="rec-time") { (recorder.elapsed_text()) }
                                     }
-                                }
-                            }
-                        } else if recorder.busy() {
-                            // Paused: the recording, in the box as a chip (one per message), as it will look once sent:
-                            // play it back, scrub along its bars, its length, and its × to throw it away. The record
-                            // button beside the box carries on recording, into the same audio.
-                            let remove = view! {
-                                button(
-                                    r#type="button",
-                                    class="voice-remove",
-                                    aria-label=tr("Throw the recording away"),
-                                    title=tr("Throw the recording away"),
-                                    on:click=move |_| recorder.stop(true),
-                                ) { (icon("close-circle", "h-4 w-4")) }
-                            };
-                            let length = create_selector(move || recorder.elapsed.get());
-                            let face = voice_face(
-                                *hearing.playing,
-                                *hearing.position,
-                                length,
-                                move || hearing.toggle(recorder, length.get_untracked()),
-                                move |seconds| hearing.seek(recorder, seconds),
-                                remove,
-                            );
-                            view! {
-                                div(class="rec-chip", role="group", aria-label=move || trf("Voice message, {time}", &[("time", &recorder.elapsed_text())])) {
-                                    (face)
                                 }
                             }
                         } else {
