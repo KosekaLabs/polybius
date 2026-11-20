@@ -517,7 +517,12 @@ fn comment_view(review: Review, id: Id, quoted: bool) -> View {
         let at = when(message.created_at);
         let at = if message.edited_at.is_some() { trf("{time} (edited)", &[("time", &at)]) } else { at };
         // (Its files show as chips, those it placed where they sit and the others after its text.)
-        let (mut html, placed) = crate::markdown::render_message(&message.body, &usernames, &message.attachments);
+        let (mut html, placed) = crate::markdown::render_message(
+            &message.body,
+            &usernames,
+            &message.attachments,
+            Some((message.channel_id, message.author_id)),
+        );
         let left: Vec<_> = message
             .attachments
             .iter()

@@ -336,10 +336,9 @@ fn restore(
 }
 
 /// A draft's text as it will read once sent: each file it holds (`files`, in the order of their places) marked where it
-/// sits (`marks`), a voice message left out (it is sent as the message's voice).
+/// sits (`marks`), a voice message too (as its pill, where it was recorded).
 pub fn readable(body: &str, files: &[Attachment]) -> String {
-    let ids: Vec<Option<Id>> =
-        files.iter().map(|a| (a.kind != polybius_protocol::AttachmentKind::Voice).then_some(a.id)).collect();
+    let ids: Vec<Option<Id>> = files.iter().map(|a| Some(a.id)).collect();
     polybius_protocol::marks::marks_from_places(body, &ids).trim().to_owned()
 }
 
@@ -369,7 +368,7 @@ fn bubble(store: Store, channel_id: Id, thread_root: Option<Id>, user_id: Id) ->
                 (String::new(), Vec::new())
             } else {
                 let usernames: Vec<String> = store.users.with_untracked(|us| us.iter().map(|u| u.username.clone()).collect());
-                crate::markdown::render_message(&body, &usernames, &d.attachments)
+                crate::markdown::render_message(&body, &usernames, &d.attachments, None)
             };
             let left: Vec<Attachment> = d.attachments.iter().filter(|a| !placed.contains(&a.id)).cloned().collect();
             (html, left)
@@ -573,7 +572,7 @@ mod tests {
             transcript: None,
         };
         let files = [file(4, AttachmentKind::Image), file(5, AttachmentKind::Voice)];
-        assert_eq!(readable(" Look \u{FFFC} here \u{FFFC}\n", &files), format!("Look {} here", mark(4)));
+        assert_eq!(readable(" Look \u{FFFC} here \u{FFFC}\n", &files), format!("Look {} here {}", mark(4), mark(5)));
         assert_eq!(readable("\u{FFFC}", &[]), "");
     }
 }

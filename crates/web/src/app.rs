@@ -366,6 +366,7 @@ pub fn App() -> View {
     crate::chat::listen_for_held(store);
     crate::chat::listen_for_reorder(store);
     crate::attachments::listen_for_chips();
+    crate::player::listen_for_voice_chips(use_context::<crate::player::Player>());
     crate::notes::listen_for_note_links(store);
     crate::doc_links::listen(store);
     crate::notify::listen_for_taps(store);

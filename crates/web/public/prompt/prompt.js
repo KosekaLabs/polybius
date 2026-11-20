@@ -7,7 +7,7 @@
 // lists the parties who may be mentioned, narrowed as the word grows.
 //
 //   const box = window.polybiusPrompt.mount(host, {placeholder, labels, look, tools, submitIcon, initial, onSubmit,
-//                                                  onChange, onAttach, onFiles, onRecord, onEscape})
+//                                                  onChange, onAttach, onFiles, onRecord, onPlay, onEscape})
 //   box.insertFile(file)  box.updateFile(key, patch)  box.removeFile(key)  box.getContent()  box.setContent(content)
 //   box.clear()  box.focus()  box.setRecording({state, label})  box.setDisabled(flag)  box.setParties(parties)
 //   box.destroy()
@@ -27,7 +27,10 @@
 // files). A box without tools (a message edited) keeps its own button at its end.
 //
 // Content is {text, files}: the text holds one U+FFFC OBJECT REPLACEMENT CHARACTER where each file sits, and `files`
-// lists the files' descriptions ({key, name, mime, size, kind, url, pending, …}) in the order of those characters.
+// lists the files' descriptions ({key, name, mime, size, kind, url, pending, …}) in the order of those characters. A
+// voice message's has its length (`voice_ms`, and `transcript` once known): its chip is a pill (play, its bars, its
+// length) that `onPlay` plays or pauses (once uploaded, with its `id`), its transcript in its preview; the host shows it
+// playing by `data-playing` and `--played` on the chips with its `data-voice`.
 //
 // Parties are [{username, name, role, picture, initials, tone, agent}]: the handle a mention writes, the name shown,
 // the role in small text, and the face (the picture's address; else an agent's star; else the initials on gradient
@@ -683,6 +686,32 @@ function roundButton(cls, label, iconName) {
 	return button
 }
 
+// Whether a file is a voice message (its length known): its chip is a pill that plays.
+const isVoice = (file) => !!file && typeof file.voice_ms === "number"
+
+// A length in seconds, as a voice message shows it (`0:12`).
+function clockText(seconds) {
+	const s = Number.isFinite(seconds) && seconds > 0 ? Math.round(seconds) : 0
+	return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`
+}
+
+// The heights of a voice message's bars, every other of the 28 its message's player draws from its length in whole
+// seconds (`attachments::bar_heights`), so its pill looks the same before it is sent and after.
+function barHeights(seconds) {
+	const mask = (1n << 64n) - 1n
+	let state = ((BigInt(seconds) * 0x9e3779b97f4a7c15n) & mask) | 1n
+	const heights = []
+	for (let i = 0; i < 28; i++) {
+		state ^= (state << 13n) & mask
+		state ^= state >> 7n
+		state ^= (state << 17n) & mask
+		const noise = Number(state % 1000n) / 1000
+		const swell = Math.sin((i / 28) * Math.PI)
+		if (i % 2 === 0) heights.push(Math.min(1, Math.max(0.25, 0.3 + 0.35 * swell + 0.35 * noise)))
+	}
+	return heights
+}
+
 function makeChip(file) {
 	const chip = element("span", "pbx-chip")
 	chip.contentEditable = "false"
@@ -701,6 +730,13 @@ function drawChip(chip, file) {
 	const label = typeof file.name === "string" ? file.name : ""
 	chip.dataset.key = String(file.key ?? "")
 	chip.setAttribute("aria-label", label || tr("File"))
+	chip.toggleAttribute("data-pending", !!file.pending)
+	if (isVoice(file)) {
+		drawVoice(chip, face, type, file)
+		return
+	}
+	chip.classList.remove("pbx-voice")
+	delete chip.dataset.voice
 	type.setAttribute("data-type", typeOf(file))
 	chip.toggleAttribute("data-pending", !!file.pending)
 	if (file.pending) chip.setAttribute("aria-busy", "true")
@@ -723,9 +759,53 @@ function drawChip(chip, file) {
 	}
 }
 
+// Draws a voice message's chip: play (pause while it plays, `data-playing`), its bars (filling as it plays, `--played`,
+// both set by the host as its player goes) and its length. `data-voice` names it once it is uploaded.
+function drawVoice(chip, face, type, file) {
+	const seconds = file.voice_ms / 1000
+	const time = clockText(seconds)
+	chip.classList.add("pbx-voice")
+	chip.setAttribute("aria-label", tr("Voice message, {time}").replace("{time}", time))
+	if (file.id != null) chip.dataset.voice = String(file.id)
+	else delete chip.dataset.voice
+	chip.dataset.ms = String(file.voice_ms)
+	if (face.dataset.drawn === time) return
+	face.dataset.drawn = time
+	face.replaceChildren(element("span", "pbx-voice-play"))
+	type.removeAttribute("data-type")
+	const line = (cls) => {
+		const bars = element("span", `pbx-voice-line ${cls}`)
+		for (const height of barHeights(Math.round(seconds))) {
+			const bar = element("span")
+			bar.style.height = `${Math.round(height * 100)}%`
+			bars.append(bar)
+		}
+		return bars
+	}
+	const bars = element("span", "pbx-voice-bars")
+	bars.append(line("faint"), line("full"))
+	const length = element("span", "pbx-voice-time")
+	length.textContent = time
+	type.replaceChildren(bars, length)
+}
+
 // Draws the preview of a file: its name and size above, then the picture, or a card with its icon and type. `placed`
 // is called once a picture is in, since its size moves the preview.
 function drawPreview(preview, file, placed) {
+	if (isVoice(file)) {
+		const name = element("div", "pbx-preview-name")
+		const label = element("span")
+		label.textContent = tr("Voice message")
+		const length = element("span", "pbx-preview-size")
+		length.textContent = clockText(file.voice_ms / 1000)
+		name.append(label, length)
+		const said = element("p", "pbx-preview-transcript")
+		const transcript = typeof file.transcript === "string" ? file.transcript.trim() : ""
+		said.textContent = transcript || tr("No transcript yet.")
+		said.toggleAttribute("data-none", !transcript)
+		preview.replaceChildren(name, said)
+		return
+	}
 	const name = element("div", "pbx-preview-name")
 	const label = element("span")
 	label.textContent = typeof file.name === "string" && file.name ? file.name : tr("File")
@@ -1091,6 +1171,10 @@ function mount(host, options) {
 		} catch (error) {
 			console.error(error)
 		}
+	}
+	// A voice message's chip, pressed: the host plays or pauses it (once it is uploaded).
+	const play = (file) => {
+		if (file && file.id != null) notify("onPlay", copyFile(file))
 	}
 
 	// ---- The parts -------------------------------------------------------------------------------------------------
@@ -2484,6 +2568,8 @@ function mount(host, options) {
 		touch = null
 		if (!tapped || !editor.contains(tapped.chip) || event.touches.length) return
 		event.preventDefault()
+		// (A voice message's plays, or pauses, its transcript showing meanwhile.)
+		if (isVoice(tapped.chip[FILE])) play(tapped.chip[FILE])
 		if (tapped.shown) hidePreview()
 		else showPreview(tapped.chip)
 	})
@@ -2501,8 +2587,15 @@ function mount(host, options) {
 		}
 		const chip = event.target.closest?.(".pbx-chip")
 		if (!chip || !editor.contains(chip)) return
+		// A voice message's plays, or pauses, with a click.
+		if (lastPointer === "mouse" && isVoice(chip[FILE])) {
+			event.preventDefault()
+			play(chip[FILE])
+			return
+		}
 		// A tap whose lift the browser still turned into a click (a pen, say): the preview, as for a finger.
 		if (lastPointer !== "mouse") {
+			if (isVoice(chip[FILE])) play(chip[FILE])
 			event.preventDefault()
 			if (previewed === chip) hidePreview()
 			else showPreview(chip)
