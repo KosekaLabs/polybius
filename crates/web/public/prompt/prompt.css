@@ -1259,17 +1259,74 @@
 	animation: pbx-swap 0.22s var(--pbx-ease-out);
 }
 
+/* In a conversation, no send button: + always at the start, the record button always at the end (Enter sends on a
+   computer, a bar on a touch screen). A message edited (no tools) keeps its button, which saves. */
 .pbx[data-look="bubble"] .pbx-record[hidden],
-.pbx[data-look="bubble"][data-ready]:not([data-own-keyboard][data-focus]) .pbx-record,
-.pbx[data-look="bubble"]:not([data-ready]) .pbx-send {
+.pbx[data-look="bubble"]:not([data-tools="none"]) .pbx-send,
+.pbx[data-look="bubble"][data-tools="none"]:not([data-ready]) .pbx-send {
 	display: none;
 }
 
+/* While it records, the record button stops it, in the recording's red. */
+.pbx[data-look="bubble"][data-rec="recording"] .pbx-record {
+	background-color: rgb(var(--pbx-record-rgb) / 0.12);
+	color: rgb(var(--pbx-record-rgb));
+}
+
+/* The send bar, on a touch screen, under the text: shown while there is something to send and Polybius's keyboard is
+   not up (its own bar sends then). A thin line, as a phone's home indicator; swiped up it rises (`data-armed`) and the
+   message goes as it is let go. The round buttons stay on the text's last line, above it. */
+.pbx-sendbar {
+	display: none;
+}
+
+.pbx[data-look="bubble"][data-touch][data-ready]:not([data-tools="none"]):not([data-own-keyboard][data-focus]) {
+	--pbx-bar: 22px;
+	padding-bottom: var(--pbx-bar);
+}
+
+.pbx[data-look="bubble"][data-touch][data-ready]:not([data-tools="none"]):not([data-own-keyboard][data-focus]) .pbx-round {
+	bottom: calc(var(--pbx-inset) + var(--pbx-bar));
+}
+
+.pbx[data-look="bubble"][data-touch][data-ready]:not([data-tools="none"]):not([data-own-keyboard][data-focus]) .pbx-sendbar {
+	position: absolute;
+	z-index: 4;
+	right: 0;
+	bottom: 0;
+	left: 0;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	height: var(--pbx-bar);
+	cursor: pointer;
+	touch-action: none;
+	-webkit-tap-highlight-color: transparent;
+	-webkit-user-select: none;
+	user-select: none;
+	animation: pbx-swap 0.22s var(--pbx-ease-out);
+}
+
+.pbx-sendbar-line {
+	width: 34%;
+	max-width: 140px;
+	height: 5px;
+	border-radius: 9999px;
+	background-color: var(--pbx-text);
+	opacity: 0.32;
+	transition:
+		opacity 0.2s var(--pbx-ease),
+		transform 0.2s var(--pbx-ease);
+}
+
+.pbx-sendbar[data-armed] .pbx-sendbar-line {
+	opacity: 0.85;
+	transform: translateY(-4px) scaleX(1.12);
+}
+
 /* Polybius's own keyboard types here (keyboard.js): while it is up (the box has the focus), a box with its tools has
-   no send button at its end, only its + at the start and its record button at the end, and the bar above the
-   keyboard sends, swiped up (keyboard.js, keyboard.css). Once the keyboard is down, the box sends as ever, with its
-   own button (the bar alone left no way to send then). A message edited, without tools, keeps its
-   own button, which saves. */
+   no send button, and the bar above the keyboard sends, swiped up (keyboard.js, keyboard.css); in a conversation, once
+   it is down, the box's own bar does (above). A message edited, without tools, keeps its own button, which saves. */
 .pbx[data-own-keyboard][data-focus]:not([data-tools="none"]) .pbx-send {
 	display: none;
 }

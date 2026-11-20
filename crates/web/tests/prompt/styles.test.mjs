@@ -33,5 +33,18 @@ test("the text draws each character as itself: no ligature, no contextual altern
 	for (const feature of ["liga", "calt", "clig"]) assert.match(editor, new RegExp(`"${feature}"\\s+0`), feature)
 })
 
+test("in a conversation, no send button but for a message edited; the record button never steps aside", () => {
+	assert.match(rule('.pbx[data-look="bubble"] .pbx-record[hidden],\n.pbx[data-look="bubble"]:not([data-tools="none"]) .pbx-send,\n.pbx[data-look="bubble"][data-tools="none"]:not([data-ready]) .pbx-send'), /display:\s*none/)
+	assert.ok(!/\[data-ready\][^{,]*\.pbx-record\s*[,{]/.test(css), "no rule hides the record button once there is something to send")
+})
+
+test("the send bar shows on a touch screen, with something to send, unless Polybius's keyboard is up", () => {
+	const shown = '.pbx[data-look="bubble"][data-touch][data-ready]:not([data-tools="none"]):not([data-own-keyboard][data-focus])'
+	assert.match(rule(".pbx-sendbar"), /display:\s*none/)
+	assert.match(rule(`${shown} .pbx-sendbar`), /display:\s*flex/)
+	assert.match(rule(`${shown} .pbx-round`), /bottom:\s*calc\(var\(--pbx-inset\) \+ var\(--pbx-bar\)\)/)
+	assert.match(rule(shown), /padding-bottom:\s*var\(--pbx-bar\)/)
+})
+
 console.log(`styles: ${checks} passed, ${failures} failed`)
 if (failures) process.exit(1)
