@@ -282,6 +282,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_transcript_is_corrected_only_by_its_sender_before_it_is_sent() {
+        let (state, data, users) = workspace("transcript").await;
+        let (ada, bo) = (&users[0], &users[1]);
+        // Bo's voice message still in his message box (no message yet): attachment 5.
+        state
+            .db
+            .conn()
+            .await
+            .execute_batch(
+                "INSERT INTO attachments (message_id, uploader_id, name, mime, size, kind, duration_ms, transcript, created_at)
+                 VALUES (NULL, 2, 'voice.webm', 'audio/webm', 9, 'voice', 3000, 'helo there', 0);",
+            )
+            .await
+            .unwrap();
+        let correct = |who: &User, id: Id, text: &str| {
+            let form = polybius_protocol::EditTranscript { transcript: text.to_owned() };
+            crate::files::edit_transcript(State(state.clone()), CurrentUser(who.clone()), Path(id), Json(form))
+        };
+        let Json(corrected) = correct(bo, 5, "  hello there ").await.unwrap();
+        assert_eq!(corrected.id, 5);
+        assert_eq!(corrected.transcript.as_deref(), Some("hello there"));
+        // Nobody else's, not even a head's.
+        assert!(matches!(correct(ada, 5, "x").await, Err(ApiError::NotFound(_))));
+        // Sent, it stays as it was sent: its sender's (Ada's 1), whoever asks.
+        assert!(matches!(correct(ada, 1, "x").await, Err(ApiError::Forbidden(_))));
+        assert!(matches!(correct(bo, 4, "x").await, Err(ApiError::Forbidden(_))));
+        // A file has none.
+        assert!(matches!(correct(bo, 2, "x").await, Err(ApiError::BadRequest(_))));
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[tokio::test]
     async fn only_voice_messages_one_may_hear_keep_a_place() {
         let (state, data, users) = workspace("access").await;
         let (bo, cy) = (&users[1], &users[2]);

@@ -4,7 +4,7 @@
 //! Polybius for its person's profile (`live.rs`). The fonts are Polybius's own (themes.css), the same for everyone.
 
 use polybius_protocol::{Appearance, Mode, Theme};
-use wasm_bindgen::{JsCast, closure::Closure};
+use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 
 const THEME_KEY: &str = "polybius-theme";
 const MODE_KEY: &str = "polybius-mode";
@@ -62,13 +62,28 @@ pub fn set_screen_top(top: ScreenTop) {
     paint_browser_bar(&root, shows_dark(remembered().1));
 }
 
+/// How long a new theme takes to fade in, in milliseconds (themes.css, `--theme-change`).
+const THEME_FADE_MS: f64 = 800.0;
+
 /// Runs `change` as a view transition where the browser has them (the page cross-fades into the new theme), else at
-/// once (`transition.rs`). Never in WebKit (Safari, and every browser on an iPhone): its transition pictures the page
-/// without the blurs behind the glass (the headers' went for the whole fade) and shows that still picture
-/// meanwhile, so the page froze for the fade's length. There, the new theme comes at once.
+/// once (`transition.rs`). In WebKit (Safari, and every browser on an iPhone), a view transition pictures the page
+/// without the blurs behind the glass and shows that still picture meanwhile, so the page froze for the fade's length
+/// and its headers' blur went: there, the page stays live and its colours themselves fade into the new theme's
+/// (`public/ui/theme.js`), the blurs and all.
 fn with_transition(change: impl FnOnce() + 'static) {
     if is_webkit() {
-        change();
+        let fade = web_sys::window()
+            .and_then(|w| js_sys::Reflect::get(&w, &JsValue::from_str("polybiusTheme")).ok())
+            .filter(JsValue::is_object)
+            .and_then(|api| js_sys::Reflect::get(&api, &JsValue::from_str("fade")).ok())
+            .and_then(|fade| fade.dyn_into::<js_sys::Function>().ok());
+        match fade {
+            Some(fade) => {
+                let apply = wasm_bindgen::closure::Closure::once_into_js(change);
+                let _ = fade.call2(&JsValue::NULL, &apply, &JsValue::from_f64(THEME_FADE_MS));
+            }
+            None => change(),
+        }
         return;
     }
     crate::transition::run(crate::transition::Kind::Theme, change);

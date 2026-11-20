@@ -279,6 +279,7 @@ pub fn Sidebar() -> View {
     let notes = create_selector(move || crate::parties::direct_with(store, me));
     let notes_open =
         move || notes.get().is_some_and(|id| store.current.get() == Some(id) && store.screen.get() == Screen::Chat);
+    let own_held = hold_to_open(store, Dialog::Profile(me));
 
     // The list scrolls under the header and the footer, through their blur gradients.
     view! {
@@ -336,7 +337,8 @@ pub fn Sidebar() -> View {
         }
         div(class="pane-blur upper", data-blur="to top", aria-hidden="true")
         div(class="pane-blur lower", data-blur="to bottom", aria-hidden="true")
-        // Oneself: the element opens one's notes to self, and its gear, a target of its own, the settings.
+        // Oneself: the element opens one's notes to self (held, one's profile), and its gear, a target of its own, the
+        // settings.
         div(class="pane-bar bottom side-foot px-1", data-size-var="--bar-bottom") {
             div(class="side-entry") {
                 (crate::player::stop_over_picture(store, move || notes.get()))
@@ -346,6 +348,12 @@ pub fn Sidebar() -> View {
                     title=tr("Your notes to self"),
                     aria-current=move || if notes_open() { "page" } else { "false" },
                     on:click=move |_| crate::parties::open_direct(store, me),
+                    // Held, one's own profile, as another's entry held opens theirs.
+                    on:pointerdown=own_held,
+                    on:pointermove=own_held,
+                    on:pointerup=own_held,
+                    on:pointercancel=own_held,
+                    on:contextmenu=move |e: web_sys::MouseEvent| if crate::chat::held_press() { e.prevent_default() },
                 ) {
                     span(class="relative inline-flex flex-none") {
                         (avatar(store, me, "h-9 w-9 text-xs"))
@@ -1177,6 +1185,8 @@ fn conversation_header(store: Store) -> View {
                         // (`parties::party_lines`): their name, their role and tags, then what they are doing, else their handle
                         // and whether they are here.
                         let profile_of = other.filter(|u| *u != store.me_id()).filter(|u| store.user(*u).is_some());
+                        // Whose profile the header opens: the other party's, or one's own in one's notes to self.
+                        let profile_target = other.filter(|u| store.user(*u).is_some());
                         let lines = match profile_of {
                             Some(user) => {
                                 crate::parties::party_lines(store, user, crate::parties::clock(), crate::parties::Lines::Header)
@@ -1196,10 +1206,15 @@ fn conversation_header(store: Store) -> View {
                                 }
                             }
                         };
-                        // Their profile, from a button at the header's end too, as from their entry's.
-                        let profile_button = match profile_of {
+                        // Their profile (one's own, in one's notes to self), from a button at the header's end too, as
+                        // from their entry's.
+                        let profile_button = match profile_target {
                             Some(user) => {
-                                let label = trf("{name}'s profile", &[("name", &title)]);
+                                let label = if Some(user) == profile_of {
+                                    trf("{name}'s profile", &[("name", &title)])
+                                } else {
+                                    tr("Your profile").to_owned()
+                                };
                                 view! {
                                     button(
                                         r#type="button",
@@ -1221,9 +1236,13 @@ fn conversation_header(store: Store) -> View {
                             button(
                                 r#type="button",
                                 class="min-w-0 flex-1 rounded-full px-1/3 text-left",
-                                disabled=kind == ChannelKind::Direct && profile_of.is_none(),
-                                title=if profile_of.is_some() { tr("Their profile") } else { "" },
-                                on:click=move |_| match profile_of {
+                                disabled=kind == ChannelKind::Direct && profile_target.is_none(),
+                                title=match (profile_of, profile_target) {
+                                    (Some(_), _) => tr("Their profile"),
+                                    (None, Some(_)) => tr("Your profile"),
+                                    _ => "",
+                                },
+                                on:click=move |_| match profile_target {
                                     Some(user) => store.dialog.set(Some(Dialog::Profile(user))),
                                     None => store.dialog.set(Some(Dialog::Channel(id))),
                                 },
