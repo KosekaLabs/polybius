@@ -1,0 +1,1110 @@
+//! The agents' browser: one headless browser on the server (Chrome for Testing's `chrome-headless-shell`, downloaded on
+//! first use beside the models, or the one `POLYBIUS_BROWSER` names), contained (see `work::browser`), driven over the
+//! DevTools protocol through a pipe (no port anyone else could reach). Each agent browses in a profile of its own (a
+//! browser context: its cookies and logins apart from every other agent's), in tabs of its own, as people have
+//! terminals: it lists them (only its own, and those shared with it), names them, closes them, and shares one with
+//! another agent, the very tab, as it is (its page, its logins, where it is in it). A page reaches the agent as the text
+//! people see on it, each element one can act on given an id (`page.js`); the agent clicks, types, presses a key,
+//! scrolls, goes back or forward, and looks at the page (a screenshot) or at one image by its id, loaded only when
+//! asked so its context stays light.
+//!
+//! The tabs are kept (`tabs.json`, see `Layout::browser`): the browser stops when no agent used it for a while, and
+//! with a restart; a tab kept is opened again at its address the next time it is used (what was typed in it, and the
+//! logins, are gone with the browser).
+
+use std::{
+    collections::HashMap,
+    io::{Read, Write},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    path::PathBuf,
+    sync::{
+        Arc, LazyLock, Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use polybius_protocol::Id;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::{broadcast, oneshot};
+
+use crate::layout::Layout;
+
+/// Where Chrome for Testing says which version is the latest good one, with where to download it.
+const VERSIONS: &str = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
+
+/// The browser's program, inside the folder its archive unpacks to.
+const PROGRAM: &str = "chrome-headless-shell-linux64/chrome-headless-shell";
+
+/// The most tabs an agent keeps open of its own.
+pub const MOST_TABS: usize = 12;
+
+/// How long the browser runs unused before it stops (its tabs kept, to open again).
+const IDLE: Duration = Duration::from_secs(15 * 60);
+
+/// The size of a tab's window.
+const WIDTH: u32 = 1280;
+const HEIGHT: u32 = 800;
+
+/// The most characters of a page's text given at once (the agent asks for the rest from where it stopped).
+pub const PAGE_CHARS: usize = 12_000;
+
+/// How long a page may take to load before what is there is read all the same.
+const LOAD_WAIT: Duration = Duration::from_secs(20);
+
+/// How long the browser may take to answer one command.
+const ANSWER_WAIT: Duration = Duration::from_secs(40);
+
+/// The script that reads a page (see its own words).
+const PAGE_SCRIPT: &str = include_str!("browser/page.js");
+
+/// A tab, as kept: whose it is, its name if its agent gave it one, where it was last, and the agents it is shared with.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Tab {
+    pub id: u32,
+    pub owner: Id,
+    #[serde(default)]
+    pub name: Option<String>,
+    pub url: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub shared: Vec<Id>,
+    /// When it was opened and last used (Unix milliseconds).
+    #[serde(default)]
+    pub opened: i64,
+    #[serde(default)]
+    pub used: i64,
+    /// The browser's target and session for it while it is open there, in which run of the browser.
+    #[serde(skip)]
+    live: Option<Live>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Live {
+    run: u64,
+    target: String,
+    session: String,
+}
+
+impl Tab {
+    /// Whether `agent` may use it: its own, or shared with it.
+    pub fn reaches(&self, agent: Id) -> bool {
+        self.owner == agent || self.shared.contains(&agent)
+    }
+
+    /// Its name as the agent reads it: the one given, else the page's title, else its address.
+    pub fn shown_name(&self) -> &str {
+        self.name
+            .as_deref()
+            .filter(|n| !n.is_empty())
+            .or(Some(self.title.as_str()).filter(|t| !t.is_empty()))
+            .unwrap_or(&self.url)
+    }
+}
+
+/// The tabs, kept between runs of the browser (and restarts).
+#[derive(Default, Serialize, Deserialize)]
+struct Kept {
+    next: u32,
+    tabs: Vec<Tab>,
+}
+
+/// The browser's state: the browser itself while it runs, each agent's profile in it, the tabs.
+#[derive(Default)]
+struct Browser {
+    engine: Option<Arc<Engine>>,
+    /// Each agent's browser context in the running browser.
+    contexts: HashMap<Id, String>,
+    kept: Option<Kept>,
+    used: Option<Instant>,
+}
+
+static BROWSER: LazyLock<tokio::sync::Mutex<Browser>> = LazyLock::new(Default::default);
+
+/// One download of the browser at a time.
+static DOWNLOADING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
+
+/// Each run of the browser, numbered.
+static RUNS: AtomicU64 = AtomicU64::new(1);
+
+/// The commands sent to the browser, by id, each with where its answer goes.
+type Waiting = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+
+/// The running browser: the pipe Polybius writes its commands to, the answers awaited, the events it tells.
+struct Engine {
+    run: u64,
+    _child: tokio::process::Child,
+    to: Mutex<std::fs::File>,
+    waiting: Waiting,
+    next: AtomicU64,
+    events: broadcast::Sender<Value>,
+    alive: Arc<AtomicBool>,
+}
+
+impl Engine {
+    /// Sends a command (to a tab's session, if given) and waits for its answer.
+    async fn send(&self, session: Option<&str>, method: &str, params: Value) -> Result<Value, String> {
+        if !self.alive.load(Ordering::SeqCst) {
+            return Err("the browser stopped".into());
+        }
+        let id = self.next.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        held(&self.waiting).insert(id, tx);
+        let mut message = json!({ "id": id, "method": method, "params": params });
+        if let Some(session) = session {
+            message["sessionId"] = json!(session);
+        }
+        let mut bytes = message.to_string().into_bytes();
+        bytes.push(0);
+        if let Err(e) = held(&self.to).write_all(&bytes) {
+            held(&self.waiting).remove(&id);
+            return Err(format!("the browser could not be reached ({e})"));
+        }
+        match tokio::time::timeout(ANSWER_WAIT, rx).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) => Err("the browser stopped".into()),
+            Err(_) => {
+                held(&self.waiting).remove(&id);
+                Err(format!("the browser did not answer {method} in time"))
+            }
+        }
+    }
+}
+
+fn held<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A pipe's two ends (read, write), closed on exec.
+fn pipe() -> Result<(OwnedFd, OwnedFd), String> {
+    let mut fds = [0; 2];
+    // SAFETY: `fds` is two ints for the call to fill; each end is owned once made.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(format!("no pipe ({})", std::io::Error::last_os_error()));
+    }
+    // SAFETY: both were just opened, and nothing else owns them.
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+/// A file descriptor moved to a number above the three standard ones and the two the browser reads its pipe on, so
+/// putting those in place cannot overwrite it.
+fn above_pipe(fd: OwnedFd) -> Result<OwnedFd, String> {
+    // SAFETY: duplicating an open descriptor; the new one is owned once made.
+    let moved = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) };
+    if moved < 0 {
+        return Err(format!("no descriptor ({})", std::io::Error::last_os_error()));
+    }
+    // SAFETY: just made.
+    Ok(unsafe { OwnedFd::from_raw_fd(moved) })
+}
+
+/// The browser's program: `POLYBIUS_BROWSER`, else Chrome for Testing's headless shell, downloaded on first use.
+async fn program(layout: &Layout) -> Result<PathBuf, String> {
+    if let Some(configured) = std::env::var_os("POLYBIUS_BROWSER").filter(|p| !p.is_empty()) {
+        return Ok(PathBuf::from(configured));
+    }
+    let folder = layout.browser().join("engine");
+    let program = folder.join(PROGRAM);
+    if program.is_file() {
+        return Ok(program);
+    }
+    let _one = DOWNLOADING.lock().await;
+    if program.is_file() {
+        return Ok(program);
+    }
+    if !(cfg!(target_os = "linux") && cfg!(target_arch = "x86_64")) {
+        return Err("there is no headless browser to download for this server's system: name one with POLYBIUS_BROWSER".into());
+    }
+    tracing::info!("Downloading the agents' browser");
+    let client = reqwest::Client::new();
+    let versions: Value = client
+        .get(VERSIONS)
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+    let url = versions["channels"]["Stable"]["downloads"]["chrome-headless-shell"]
+        .as_array()
+        .and_then(|all| all.iter().find(|d| d["platform"] == "linux64"))
+        .and_then(|d| d["url"].as_str())
+        .ok_or("Chrome for Testing names no headless browser for Linux")?
+        .to_owned();
+    tokio::fs::create_dir_all(&folder).await.map_err(|e| format!("could not make {}: {e}", folder.display()))?;
+    let archive = folder.join("download.zip.part");
+    let mut response = client.get(&url).send().await.and_then(|r| r.error_for_status()).map_err(|e| e.to_string())?;
+    let mut file = tokio::fs::File::create(&archive).await.map_err(|e| e.to_string())?;
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await.map_err(|e| e.to_string())?;
+    }
+    tokio::io::AsyncWriteExt::flush(&mut file).await.map_err(|e| e.to_string())?;
+    drop(file);
+    // Unpacked aside, then put in place whole.
+    let (unpacking, into) = (folder.join("unpacking"), folder.clone());
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let _ = std::fs::remove_dir_all(&unpacking);
+        let zip = std::fs::File::open(&archive).map_err(|e| e.to_string())?;
+        zip::ZipArchive::new(zip).and_then(|mut zip| zip.extract(&unpacking)).map_err(|e| e.to_string())?;
+        for entry in std::fs::read_dir(&unpacking).map_err(|e| e.to_string())?.flatten() {
+            let target = into.join(entry.file_name());
+            let _ = std::fs::remove_dir_all(&target);
+            std::fs::rename(entry.path(), target).map_err(|e| e.to_string())?;
+        }
+        let _ = std::fs::remove_dir_all(&unpacking);
+        let _ = std::fs::remove_file(&archive);
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    if !program.is_file() {
+        return Err("the browser's archive held no program where it should".into());
+    }
+    tracing::info!("The agents' browser is downloaded");
+    Ok(program)
+}
+
+/// Starts the browser, contained (it needs bubblewrap; `POLYBIUS_BROWSER_UNCONTAINED` runs it without, on a computer
+/// for trying Polybius, its own sandbox off: never on a server).
+async fn launch(layout: &Layout) -> Result<Engine, String> {
+    let program = program(layout).await?;
+    let profile = layout.browser().join("profile");
+    let _ = tokio::fs::remove_dir_all(&profile).await;
+    tokio::fs::create_dir_all(&profile).await.map_err(|e| format!("could not make {}: {e}", profile.display()))?;
+    let uncontained = std::env::var_os("POLYBIUS_BROWSER_UNCONTAINED").is_some_and(|v| !v.is_empty());
+    let mut command = if uncontained {
+        let mut command = tokio::process::Command::new(&program);
+        command.kill_on_drop(true);
+        command
+    } else {
+        crate::work::browser(&program, &profile).map_err(|e| format!("the browser cannot run contained: {e}"))?
+    };
+    command.args([
+        "--headless",
+        "--remote-debugging-pipe",
+        "--no-sandbox",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-dev-shm-usage",
+        "--disable-gpu",
+        "--disable-extensions",
+        "--disable-sync",
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--mute-audio",
+        "--hide-scrollbars",
+        "--lang=en-US",
+    ]);
+    command.arg(format!("--window-size={WIDTH},{HEIGHT}"));
+    command.arg(format!("--user-data-dir={}", profile.display()));
+    command.arg("about:blank");
+    command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    // The browser reads its commands on descriptor 3 and writes its answers on 4.
+    let (theirs_in, ours_out) = pipe()?;
+    let (ours_in, theirs_out) = pipe()?;
+    let (theirs_in, theirs_out) = (above_pipe(theirs_in)?, above_pipe(theirs_out)?);
+    let (read_fd, write_fd) = (theirs_in.as_raw_fd(), theirs_out.as_raw_fd());
+    // SAFETY: only async-signal-safe calls (dup2, prctl) between fork and exec.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::dup2(read_fd, 3) < 0 || libc::dup2(write_fd, 4) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // (It ends with Polybius.)
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            Ok(())
+        });
+    }
+    let child = command.spawn().map_err(|e| format!("the browser could not start ({e})"))?;
+    drop((theirs_in, theirs_out));
+    let run = RUNS.fetch_add(1, Ordering::SeqCst);
+    let (events, _) = broadcast::channel(256);
+    let waiting: Waiting = Arc::default();
+    let alive = Arc::new(AtomicBool::new(true));
+    {
+        let (waiting, events, alive) = (waiting.clone(), events.clone(), alive.clone());
+        let mut from = std::fs::File::from(ours_in);
+        std::thread::Builder::new()
+            .name("browser".into())
+            .spawn(move || {
+                let mut buffer = Vec::new();
+                let mut chunk = vec![0; 64 * 1024];
+                loop {
+                    let n = match from.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    buffer.extend_from_slice(&chunk[..n]);
+                    while let Some(end) = buffer.iter().position(|b| *b == 0) {
+                        let message: Vec<u8> = buffer.drain(..=end).collect();
+                        let Ok(message) = serde_json::from_slice::<Value>(&message[..end]) else { continue };
+                        match message["id"].as_u64() {
+                            Some(id) => {
+                                if let Some(waiter) = held(&waiting).remove(&id) {
+                                    let answer = match message.get("error") {
+                                        Some(error) => {
+                                            Err(error["message"].as_str().unwrap_or("the browser refused").to_owned())
+                                        }
+                                        None => Ok(message["result"].clone()),
+                                    };
+                                    let _ = waiter.send(answer);
+                                }
+                            }
+                            None => {
+                                let _ = events.send(message);
+                            }
+                        }
+                    }
+                }
+                alive.store(false, Ordering::SeqCst);
+                held(&waiting).clear();
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    let engine = Engine {
+        run,
+        _child: child,
+        to: Mutex::new(std::fs::File::from(ours_out)),
+        waiting,
+        next: AtomicU64::new(1),
+        events,
+        alive,
+    };
+    engine.send(None, "Browser.getVersion", json!({})).await.map_err(|e| format!("the browser did not start: {e}"))?;
+    tracing::info!("The agents' browser started");
+    Ok(engine)
+}
+
+/// Stops the browser once no agent used it for a while (checked every minute while it runs).
+fn watch_idle() {
+    tokio::spawn(async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let mut browser = BROWSER.lock().await;
+            let running = browser.engine.as_ref().is_some_and(|e| e.alive.load(Ordering::SeqCst));
+            if !running {
+                browser.engine = None;
+                browser.contexts.clear();
+                return;
+            }
+            if browser.used.is_some_and(|used| used.elapsed() >= IDLE) {
+                tracing::info!("The agents' browser stops, unused");
+                browser.engine = None;
+                browser.contexts.clear();
+                return;
+            }
+        }
+    });
+}
+
+/// The tabs kept, read from the disk the first time.
+fn kept<'a>(browser: &'a mut Browser, layout: &Layout) -> &'a mut Kept {
+    browser.kept.get_or_insert_with(|| {
+        std::fs::read(layout.browser().join("tabs.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    })
+}
+
+/// Writes the tabs kept (to a file aside, then in place).
+fn save(browser: &Browser, layout: &Layout) {
+    let Some(kept) = &browser.kept else { return };
+    let folder = layout.browser();
+    let _ = std::fs::create_dir_all(&folder);
+    let (part, file) = (folder.join("tabs.json.part"), folder.join("tabs.json"));
+    if let Ok(bytes) = serde_json::to_vec_pretty(kept)
+        && std::fs::write(&part, bytes).is_ok()
+    {
+        let _ = std::fs::rename(part, file);
+    }
+}
+
+fn now_ms() -> i64 {
+    crate::db::now()
+}
+
+/// What an agent may do to a tab: its own, or one shared with it.
+pub enum Reach {
+    Own,
+    Shared,
+}
+
+/// A tab the agent reaches, made live in the browser (started if need be): the browser, and the tab's session in it.
+async fn live_tab(layout: &Layout, agent: Id, id: u32) -> Result<(Arc<Engine>, String, Tab), String> {
+    let mut browser = BROWSER.lock().await;
+    let tab = kept(&mut browser, layout).tabs.iter().find(|t| t.id == id && t.reaches(agent)).cloned();
+    let Some(tab) = tab else {
+        return Err(format!("You have no tab {id}: `browser_tabs` lists yours."));
+    };
+    let engine = engine(&mut browser, layout).await?;
+    browser.used = Some(Instant::now());
+    if let Some(live) = tab.live.as_ref().filter(|l| l.run == engine.run) {
+        return Ok((engine.clone(), live.session.clone(), tab.clone()));
+    }
+    // Opened again where it was, in its owner's profile.
+    let context = context(&mut browser, &engine, tab.owner).await?;
+    let live = open_target(&engine, &context, &tab.url).await?;
+    let session = live.session.clone();
+    if let Some(kept) = kept(&mut browser, layout).tabs.iter_mut().find(|t| t.id == id) {
+        kept.live = Some(live);
+    }
+    drop(browser);
+    wait_loaded(&engine, &session, None).await;
+    Ok((engine, session, tab))
+}
+
+/// The running browser, started if it is not.
+async fn engine(browser: &mut Browser, layout: &Layout) -> Result<Arc<Engine>, String> {
+    if let Some(engine) = browser.engine.as_ref().filter(|e| e.alive.load(Ordering::SeqCst)) {
+        return Ok(engine.clone());
+    }
+    browser.contexts.clear();
+    let engine = Arc::new(launch(layout).await?);
+    browser.engine = Some(engine.clone());
+    browser.used = Some(Instant::now());
+    watch_idle();
+    Ok(engine)
+}
+
+/// The agent's profile in the running browser, made if need be.
+async fn context(browser: &mut Browser, engine: &Engine, agent: Id) -> Result<String, String> {
+    if let Some(context) = browser.contexts.get(&agent) {
+        return Ok(context.clone());
+    }
+    let made = engine.send(None, "Target.createBrowserContext", json!({ "disposeOnDetach": false })).await?;
+    let context = made["browserContextId"].as_str().ok_or("the browser made no profile")?.to_owned();
+    browser.contexts.insert(agent, context.clone());
+    Ok(context)
+}
+
+/// A new page in a profile, at `url`, with its session (its events on).
+async fn open_target(engine: &Engine, context: &str, url: &str) -> Result<Live, String> {
+    let made = engine
+        .send(
+            None,
+            "Target.createTarget",
+            json!({ "url": "about:blank", "browserContextId": context, "width": WIDTH, "height": HEIGHT }),
+        )
+        .await?;
+    let target = made["targetId"].as_str().ok_or("the browser opened no tab")?.to_owned();
+    let attached = engine.send(None, "Target.attachToTarget", json!({ "targetId": target, "flatten": true })).await?;
+    let session = attached["sessionId"].as_str().ok_or("the browser gave no session")?.to_owned();
+    engine.send(Some(&session), "Page.enable", json!({})).await?;
+    engine
+        .send(
+            Some(&session),
+            "Emulation.setDeviceMetricsOverride",
+            json!({ "width": WIDTH, "height": HEIGHT, "deviceScaleFactor": 1, "mobile": false }),
+        )
+        .await?;
+    if !url.is_empty() && url != "about:blank" {
+        let mut events = engine.events.subscribe();
+        let went = engine.send(Some(&session), "Page.navigate", json!({ "url": url })).await?;
+        if let Some(problem) = went["errorText"].as_str().filter(|p| !p.is_empty()) {
+            return Err(format!("{url} could not be opened ({problem})"));
+        }
+        wait_for(&mut events, &session, "Page.loadEventFired", LOAD_WAIT).await;
+    }
+    Ok(Live { run: engine.run, target, session })
+}
+
+/// Waits (at most `wait`) for an event of a tab's session.
+async fn wait_for(events: &mut broadcast::Receiver<Value>, session: &str, method: &str, wait: Duration) -> bool {
+    let until = tokio::time::Instant::now() + wait;
+    loop {
+        match tokio::time::timeout_at(until, events.recv()).await {
+            Ok(Ok(event)) if event["sessionId"] == session && event["method"] == method => return true,
+            Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
+            _ => return false,
+        }
+    }
+}
+
+/// After an action: if the page begins loading soon after (a link followed, a form sent), waits for it to load, then a
+/// moment more for what it fetches.
+async fn wait_loaded(engine: &Engine, session: &str, events: Option<broadcast::Receiver<Value>>) {
+    let mut events = events.unwrap_or_else(|| engine.events.subscribe());
+    if wait_for(&mut events, session, "Page.frameStartedLoading", Duration::from_millis(800)).await {
+        wait_for(&mut events, session, "Page.loadEventFired", LOAD_WAIT).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+/// Runs a script in a tab's page: its value.
+async fn evaluate(engine: &Engine, session: &str, expression: &str) -> Result<Value, String> {
+    let answer = engine
+        .send(
+            Some(session),
+            "Runtime.evaluate",
+            json!({ "expression": expression, "returnByValue": true, "awaitPromise": true }),
+        )
+        .await?;
+    if let Some(problem) = answer.get("exceptionDetails") {
+        let said = problem["exception"]["description"].as_str().or(problem["text"].as_str()).unwrap_or("it failed");
+        return Err(format!("the page refused the script ({said})"));
+    }
+    Ok(answer["result"]["value"].clone())
+}
+
+/// Notes where a tab is now (its address and title), as the page says it.
+async fn note(layout: &Layout, id: u32, page: &Value) {
+    let mut browser = BROWSER.lock().await;
+    if let Some(tab) = kept(&mut browser, layout).tabs.iter_mut().find(|t| t.id == id) {
+        if let Some(url) = page["url"].as_str() {
+            tab.url = url.to_owned();
+        }
+        if let Some(title) = page["title"].as_str() {
+            tab.title = title.to_owned();
+        }
+        tab.used = now_ms();
+    }
+    save(&browser, layout);
+}
+
+/// The page in a tab as text (from character `from`), with where it is.
+async fn page_of(layout: &Layout, engine: &Engine, session: &str, id: u32, from: usize) -> Result<Value, String> {
+    let page = evaluate(engine, session, &format!("{PAGE_SCRIPT}({from}, {PAGE_CHARS})")).await?;
+    note(layout, id, &page).await;
+    let mut shown = json!({
+        "tab": id,
+        "title": page["title"],
+        "url": page["url"],
+        "text": page["text"],
+    });
+    let (length, given) = (page["length"].as_u64().unwrap_or(0), page["text"].as_str().map_or(0, |t| t.chars().count()));
+    let next = from as u64 + given as u64;
+    if next < length {
+        shown["more"] = json!(format!(
+            "The page's text goes on: {} more characters (call `browser_read` with `from` {next}).",
+            length - next
+        ));
+    }
+    Ok(shown)
+}
+
+/// The agent's tabs and those shared with it, newest used first, each with its id, name, title, address, and who it
+/// is shared with or by (`name_of` names a party).
+pub async fn tabs(layout: &Layout, agent: Id) -> Vec<Tab> {
+    let mut browser = BROWSER.lock().await;
+    let mut tabs: Vec<Tab> = kept(&mut browser, layout).tabs.iter().filter(|t| t.reaches(agent)).cloned().collect();
+    tabs.sort_by_key(|t| std::cmp::Reverse(t.used));
+    tabs
+}
+
+/// Opens a page: in a new tab of the agent's (named `name` if given), or in one it reaches. The page as text.
+pub async fn open(layout: &Layout, agent: Id, url: &str, tab: Option<u32>, name: Option<String>) -> Result<Value, String> {
+    let url = address(url)?;
+    if let Some(id) = tab {
+        let (engine, session, _) = live_tab(layout, agent, id).await?;
+        let mut events = engine.events.subscribe();
+        let went = engine.send(Some(&session), "Page.navigate", json!({ "url": url })).await?;
+        if let Some(problem) = went["errorText"].as_str().filter(|p| !p.is_empty()) {
+            return Err(format!("{url} could not be opened ({problem})."));
+        }
+        wait_for(&mut events, &session, "Page.loadEventFired", LOAD_WAIT).await;
+        return page_of(layout, &engine, &session, id, 0).await;
+    }
+    let (engine, context, id) = {
+        let mut browser = BROWSER.lock().await;
+        let own = kept(&mut browser, layout).tabs.iter().filter(|t| t.owner == agent).count();
+        if own >= MOST_TABS {
+            return Err(format!(
+                "You have {own} tabs open, the most you may: close one first (`browser_close`), or open the page in one of yours (`tab`)."
+            ));
+        }
+        let engine = engine(&mut browser, layout).await?;
+        browser.used = Some(Instant::now());
+        let context = context(&mut browser, &engine, agent).await?;
+        let kept = kept(&mut browser, layout);
+        kept.next = kept.next.max(1);
+        let id = kept.next;
+        kept.next += 1;
+        let at = now_ms();
+        kept.tabs.push(Tab {
+            id,
+            owner: agent,
+            name,
+            url: url.clone(),
+            title: String::new(),
+            shared: vec![],
+            opened: at,
+            used: at,
+            live: None,
+        });
+        save(&browser, layout);
+        (engine, context, id)
+    };
+    let live = match open_target(&engine, &context, &url).await {
+        Ok(live) => live,
+        Err(e) => {
+            close_kept(layout, id).await;
+            return Err(e);
+        }
+    };
+    let session = live.session.clone();
+    {
+        let mut browser = BROWSER.lock().await;
+        if let Some(tab) = kept(&mut browser, layout).tabs.iter_mut().find(|t| t.id == id) {
+            tab.live = Some(live);
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    page_of(layout, &engine, &session, id, 0).await
+}
+
+/// An address to open: as given if it has a scheme the browser should open (`http`, `https`; `about:blank`), else
+/// taken as a web address (`example.com` → `https://example.com`).
+fn address(url: &str) -> Result<String, String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err("Give the address to open (`url`).".into());
+    }
+    if url == "about:blank" || url.starts_with("http://") || url.starts_with("https://") {
+        return Ok(url.to_owned());
+    }
+    if let Some((scheme, _)) = url.split_once("://").or_else(|| url.split_once(':').filter(|(s, _)| !s.contains('.')))
+        && !scheme.chars().all(|c| c.is_ascii_digit())
+    {
+        return Err(format!("The browser opens only web pages (http, https), not {scheme}: addresses."));
+    }
+    Ok(format!("https://{url}"))
+}
+
+/// The page in a tab as text, from character `from`.
+pub async fn read(layout: &Layout, agent: Id, id: u32, from: usize) -> Result<Value, String> {
+    let (engine, session, _) = live_tab(layout, agent, id).await?;
+    page_of(layout, &engine, &session, id, from).await
+}
+
+/// Where an element is (its middle, in the window), brought into view: none if the page has no element of that id.
+async fn locate(engine: &Engine, session: &str, element: u32) -> Result<Option<(f64, f64)>, String> {
+    let script = format!(
+        "(() => {{ const el = document.querySelector('[data-polybius=\"{element}\"]'); if (!el) return null; \
+         el.scrollIntoView({{ block: 'center', inline: 'center' }}); const r = el.getBoundingClientRect(); \
+         return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }}; }})()"
+    );
+    let at = evaluate(engine, session, &script).await?;
+    if at.is_null() {
+        return Ok(None);
+    }
+    let (w, h) = (at["w"].as_f64().unwrap_or(0.0), at["h"].as_f64().unwrap_or(0.0));
+    if w <= 0.0 || h <= 0.0 {
+        return Ok(Some((-1.0, -1.0)));
+    }
+    Ok(Some((at["x"].as_f64().unwrap_or(0.0), at["y"].as_f64().unwrap_or(0.0))))
+}
+
+fn no_element(element: u32) -> String {
+    format!("The page has no element {element} now (it may have changed): read it again with `browser_read`.")
+}
+
+/// Clicks an element of the page, as a person would: the page as text after.
+pub async fn click(layout: &Layout, agent: Id, id: u32, element: u32) -> Result<Value, String> {
+    let (engine, session, _) = live_tab(layout, agent, id).await?;
+    let Some((x, y)) = locate(&engine, &session, element).await? else {
+        return Err(no_element(element));
+    };
+    let events = engine.events.subscribe();
+    if x < 0.0 {
+        // (Nothing to aim at on the screen: clicked by the page itself.)
+        evaluate(&engine, &session, &format!("document.querySelector('[data-polybius=\"{element}\"]').click()")).await?;
+    } else {
+        for kind in ["mouseMoved", "mousePressed", "mouseReleased"] {
+            engine
+                .send(
+                    Some(&session),
+                    "Input.dispatchMouseEvent",
+                    json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": 1 }),
+                )
+                .await?;
+        }
+    }
+    wait_loaded(&engine, &session, Some(events)).await;
+    page_of(layout, &engine, &session, id, 0).await
+}
+
+/// Types into a field of the page (what was in it replaced, unless `keep`), then presses Enter if `submit`. The page
+/// as text after.
+pub async fn type_in(
+    layout: &Layout,
+    agent: Id,
+    id: u32,
+    element: u32,
+    text: &str,
+    keep: bool,
+    submit: bool,
+) -> Result<Value, String> {
+    let (engine, session, _) = live_tab(layout, agent, id).await?;
+    let script = format!(
+        "(() => {{ const el = document.querySelector('[data-polybius=\"{element}\"]'); if (!el) return false; \
+         el.scrollIntoView({{ block: 'center' }}); el.focus(); \
+         if ({clear}) {{ if (typeof el.select === 'function') el.select(); else document.execCommand('selectAll'); }} \
+         else if (typeof el.setSelectionRange === 'function') {{ try {{ el.setSelectionRange(el.value.length, el.value.length); }} catch (_) {{}} }} \
+         return true; }})()",
+        clear = !keep
+    );
+    if evaluate(&engine, &session, &script).await? != json!(true) {
+        return Err(no_element(element));
+    }
+    engine.send(Some(&session), "Input.insertText", json!({ "text": text })).await?;
+    if submit {
+        let events = engine.events.subscribe();
+        press_key(&engine, &session, "Enter").await?;
+        wait_loaded(&engine, &session, Some(events)).await;
+    } else {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    page_of(layout, &engine, &session, id, 0).await
+}
+
+/// The keys an agent may press, as the browser names them: its key, code, and key code.
+const KEYS: [(&str, &str, i64); 14] = [
+    ("Enter", "Enter", 13),
+    ("Escape", "Escape", 27),
+    ("Tab", "Tab", 9),
+    ("Backspace", "Backspace", 8),
+    ("Delete", "Delete", 46),
+    ("ArrowUp", "ArrowUp", 38),
+    ("ArrowDown", "ArrowDown", 40),
+    ("ArrowLeft", "ArrowLeft", 37),
+    ("ArrowRight", "ArrowRight", 39),
+    ("PageUp", "PageUp", 33),
+    ("PageDown", "PageDown", 34),
+    ("Home", "Home", 36),
+    ("End", "End", 35),
+    (" ", "Space", 32),
+];
+
+/// The names of the keys an agent may press.
+pub fn key_names() -> Vec<&'static str> {
+    KEYS.iter().map(|(key, code, _)| if *key == " " { *code } else { *key }).collect()
+}
+
+async fn press_key(engine: &Engine, session: &str, key: &str) -> Result<(), String> {
+    let found = KEYS.iter().find(|(k, code, _)| k.eq_ignore_ascii_case(key) || code.eq_ignore_ascii_case(key));
+    let Some(&(key, code, number)) = found else {
+        return Err(format!("There is no key {key} to press: {}.", key_names().join(", ")));
+    };
+    let text = match key {
+        "Enter" => Some("\r"),
+        " " => Some(" "),
+        _ => None,
+    };
+    let mut down = json!({ "type": "keyDown", "key": key, "code": code, "windowsVirtualKeyCode": number });
+    if let Some(text) = text {
+        down["text"] = json!(text);
+    }
+    engine.send(Some(session), "Input.dispatchKeyEvent", down).await?;
+    engine
+        .send(
+            Some(session),
+            "Input.dispatchKeyEvent",
+            json!({ "type": "keyUp", "key": key, "code": code, "windowsVirtualKeyCode": number }),
+        )
+        .await?;
+    Ok(())
+}
+
+/// Presses a key in the page (in the field it is in, if any). The page as text after.
+pub async fn press(layout: &Layout, agent: Id, id: u32, key: &str) -> Result<Value, String> {
+    let (engine, session, _) = live_tab(layout, agent, id).await?;
+    let events = engine.events.subscribe();
+    press_key(&engine, &session, key).await?;
+    wait_loaded(&engine, &session, Some(events)).await;
+    page_of(layout, &engine, &session, id, 0).await
+}
+
+/// Scrolls the page (`down`, `up`, `top`, `bottom`: a window's height at a time) or brings an element into view.
+/// Where it is after.
+pub async fn scroll(layout: &Layout, agent: Id, id: u32, to: &str, element: Option<u32>) -> Result<Value, String> {
+    let (engine, session, _) = live_tab(layout, agent, id).await?;
+    let action = match (element, to) {
+        (Some(element), _) => format!(
+            "(() => {{ const el = document.querySelector('[data-polybius=\"{element}\"]'); if (!el) return false; \
+             el.scrollIntoView({{ block: 'center' }}); return true; }})()"
+        ),
+        (None, "down") => "(scrollBy(0, innerHeight * 0.85), true)".to_owned(),
+        (None, "up") => "(scrollBy(0, -innerHeight * 0.85), true)".to_owned(),
+        (None, "top") => "(scrollTo(0, 0), true)".to_owned(),
+        (None, "bottom") => "(scrollTo(0, document.documentElement.scrollHeight), true)".to_owned(),
+        (None, other) => return Err(format!("Scroll `down`, `up`, `top` or `bottom`, or to an `element`, not {other}.")),
+    };
+    if evaluate(&engine, &session, &action).await? != json!(true) {
+        return Err(no_element(element.unwrap_or_default()));
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let at = evaluate(
+        &engine,
+        &session,
+        "({ y: Math.round(scrollY), height: document.documentElement.scrollHeight, view: innerHeight })",
+    )
+    .await?;
+    Ok(json!({
+        "tab": id,
+        "scrolled": format!("{} to {} of {} pixels", at["y"], at["y"].as_i64().unwrap_or(0) + at["view"].as_i64().unwrap_or(0), at["height"]),
+    }))
+}
+
+/// Goes back, forward, or loads the page again. The page as text after.
+pub async fn go(layout: &Layout, agent: Id, id: u32, way: &str) -> Result<Value, String> {
+    let (engine, session, _) = live_tab(layout, agent, id).await?;
+    let mut events = engine.events.subscribe();
+    match way {
+        "reload" => {
+            engine.send(Some(&session), "Page.reload", json!({})).await?;
+        }
+        "back" | "forward" => {
+            let history = engine.send(Some(&session), "Page.getNavigationHistory", json!({})).await?;
+            let at = history["currentIndex"].as_i64().unwrap_or(0);
+            let to = if way == "back" { at - 1 } else { at + 1 };
+            let entry = usize::try_from(to).ok().and_then(|to| history["entries"].get(to)).cloned();
+            let Some(entry) = entry else {
+                return Err(format!("There is no page to go {way} to in this tab."));
+            };
+            engine.send(Some(&session), "Page.navigateToHistoryEntry", json!({ "entryId": entry["id"] })).await?;
+        }
+        other => return Err(format!("Go `back`, `forward` or `reload`, not {other}.")),
+    }
+    wait_for(&mut events, &session, "Page.loadEventFired", LOAD_WAIT).await;
+    page_of(layout, &engine, &session, id, 0).await
+}
+
+/// A picture, as a tool gives it: JPEG, in Base64.
+pub struct Picture {
+    pub data: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The tab's window as a picture (the whole page, if `whole`, up to 4,000 pixels high).
+pub async fn screenshot(layout: &Layout, agent: Id, id: u32, whole: bool) -> Result<Picture, String> {
+    let (engine, session, _) = live_tab(layout, agent, id).await?;
+    let mut params = json!({ "format": "jpeg", "quality": 70 });
+    let (mut width, mut height) = (WIDTH, HEIGHT);
+    if whole {
+        let size = evaluate(
+            &engine,
+            &session,
+            "({ w: document.documentElement.scrollWidth, h: document.documentElement.scrollHeight })",
+        )
+        .await?;
+        width = (size["w"].as_u64().unwrap_or(WIDTH as u64) as u32).clamp(1, WIDTH);
+        height = (size["h"].as_u64().unwrap_or(HEIGHT as u64) as u32).clamp(1, 4000);
+        params["clip"] = json!({ "x": 0, "y": 0, "width": width, "height": height, "scale": 1 });
+        params["captureBeyondViewport"] = json!(true);
+    }
+    let shot = engine.send(Some(&session), "Page.captureScreenshot", params).await?;
+    let data = shot["data"].as_str().ok_or("the browser gave no picture")?.to_owned();
+    Ok(Picture { data, width, height })
+}
+
+/// One element of the page (an image, by its id) as a picture, as it shows on the page.
+pub async fn image(layout: &Layout, agent: Id, id: u32, element: u32) -> Result<Picture, String> {
+    let (engine, session, _) = live_tab(layout, agent, id).await?;
+    let script = format!(
+        "(() => {{ const el = document.querySelector('[data-polybius=\"{element}\"]'); if (!el) return null; \
+         el.scrollIntoView({{ block: 'center' }}); const r = el.getBoundingClientRect(); \
+         return {{ x: r.left + scrollX, y: r.top + scrollY, w: r.width, h: r.height }}; }})()"
+    );
+    let at = evaluate(&engine, &session, &script).await?;
+    if at.is_null() {
+        return Err(no_element(element));
+    }
+    let (w, h) = (at["w"].as_f64().unwrap_or(0.0).min(4000.0), at["h"].as_f64().unwrap_or(0.0).min(4000.0));
+    if w < 1.0 || h < 1.0 {
+        return Err(format!("Element {element} shows nothing on the page (it has no size)."));
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let clip = json!({ "x": at["x"], "y": at["y"], "width": w, "height": h, "scale": 1 });
+    let shot = engine
+        .send(
+            Some(&session),
+            "Page.captureScreenshot",
+            json!({ "format": "jpeg", "quality": 80, "clip": clip, "captureBeyondViewport": true }),
+        )
+        .await?;
+    let data = shot["data"].as_str().ok_or("the browser gave no picture")?.to_owned();
+    Ok(Picture { data, width: w as u32, height: h as u32 })
+}
+
+/// Renames a tab the agent reaches (no name: its page's title again).
+pub async fn rename(layout: &Layout, agent: Id, id: u32, name: Option<String>) -> Result<Tab, String> {
+    let mut browser = BROWSER.lock().await;
+    let Some(tab) = kept(&mut browser, layout).tabs.iter_mut().find(|t| t.id == id && t.reaches(agent)) else {
+        return Err(format!("You have no tab {id}: `browser_tabs` lists yours."));
+    };
+    tab.name = name.map(|n| n.trim().chars().take(80).collect::<String>()).filter(|n| !n.is_empty());
+    let tab = tab.clone();
+    save(&browser, layout);
+    Ok(tab)
+}
+
+/// Closes a tab: the agent's own, for everyone it was shared with too; one shared with it, for it alone (its owner
+/// keeps it). Whether it was the agent's own.
+pub async fn close(layout: &Layout, agent: Id, id: u32) -> Result<Reach, String> {
+    let reach = {
+        let mut browser = BROWSER.lock().await;
+        let Some(tab) = kept(&mut browser, layout).tabs.iter_mut().find(|t| t.id == id && t.reaches(agent)) else {
+            return Err(format!("You have no tab {id}: `browser_tabs` lists yours."));
+        };
+        if tab.owner != agent {
+            tab.shared.retain(|a| *a != agent);
+            save(&browser, layout);
+            return Ok(Reach::Shared);
+        }
+        Reach::Own
+    };
+    close_kept(layout, id).await;
+    Ok(reach)
+}
+
+/// Closes a tab in the browser (if it is open there) and forgets it.
+async fn close_kept(layout: &Layout, id: u32) {
+    let mut browser = BROWSER.lock().await;
+    let kept = kept(&mut browser, layout);
+    let Some(at) = kept.tabs.iter().position(|t| t.id == id) else { return };
+    let tab = kept.tabs.remove(at);
+    if let (Some(engine), Some(live)) = (browser.engine.clone(), tab.live)
+        && live.run == engine.run
+    {
+        let _ = engine.send(None, "Target.closeTarget", json!({ "targetId": live.target })).await;
+    }
+    save(&browser, layout);
+}
+
+/// Shares one of the agent's own tabs with another agent (or stops sharing it, if `stop`): the very tab, as it is.
+pub async fn share(layout: &Layout, agent: Id, id: u32, with: Id, stop: bool) -> Result<Tab, String> {
+    let mut browser = BROWSER.lock().await;
+    let Some(tab) = kept(&mut browser, layout).tabs.iter_mut().find(|t| t.id == id && t.reaches(agent)) else {
+        return Err(format!("You have no tab {id}: `browser_tabs` lists yours."));
+    };
+    if tab.owner != agent {
+        return Err(format!("Tab {id} was shared with you: only its owner shares it."));
+    }
+    if stop {
+        tab.shared.retain(|a| *a != with);
+    } else if !tab.shared.contains(&with) {
+        tab.shared.push(with);
+    }
+    let tab = tab.clone();
+    save(&browser, layout);
+    Ok(tab)
+}
+
+/// The tab ids kept as a name for a path in tests.
+#[cfg(test)]
+fn reset_for_tests(browser: &mut Browser) {
+    *browser = Browser::default();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_are_web_pages() {
+        assert_eq!(address("https://example.com/a").unwrap(), "https://example.com/a");
+        assert_eq!(address(" example.com ").unwrap(), "https://example.com");
+        assert_eq!(address("example.com:8080/x").unwrap(), "https://example.com:8080/x");
+        assert_eq!(address("about:blank").unwrap(), "about:blank");
+        assert!(address("file:///etc/passwd").unwrap_err().contains("file:"));
+        assert!(address("chrome://settings").is_err());
+        assert!(address("javascript:alert(1)").is_err());
+        assert!(address("").is_err());
+    }
+
+    #[test]
+    fn a_tab_reads_by_its_name_else_its_title_else_its_address() {
+        let mut tab = Tab { id: 1, owner: 7, url: "https://example.com".into(), ..Tab::default() };
+        assert_eq!(tab.shown_name(), "https://example.com");
+        tab.title = "Example".into();
+        assert_eq!(tab.shown_name(), "Example");
+        tab.name = Some("Docs".into());
+        assert_eq!(tab.shown_name(), "Docs");
+        assert!(tab.reaches(7) && !tab.reaches(8));
+        tab.shared.push(8);
+        assert!(tab.reaches(8));
+    }
+
+    #[test]
+    fn every_key_can_be_named() {
+        assert_eq!(key_names().len(), KEYS.len());
+        assert!(key_names().contains(&"Space") && key_names().contains(&"Enter"));
+    }
+
+    /// A real page off the web, printed as an agent reads it (run by hand, with `POLYBIUS_BROWSER` and
+    /// `POLYBIUS_BROWSER_PAGE`).
+    #[tokio::test]
+    #[ignore]
+    async fn a_page_off_the_web() {
+        let url = std::env::var("POLYBIUS_BROWSER_PAGE").unwrap_or_else(|_| "https://example.com".into());
+        let data = std::env::temp_dir().join(format!("polybius-browser-web-{}", std::process::id()));
+        let layout = Layout::legacy(data.clone());
+        let page = open(&layout, 1, &url, None, None).await.unwrap();
+        println!("{}", serde_json::to_string_pretty(&page).unwrap());
+        let shot = screenshot(&layout, 1, page["tab"].as_u64().unwrap() as u32, false).await.unwrap();
+        std::fs::write(
+            std::env::temp_dir().join("polybius-browser-shot.jpg"),
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, shot.data).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// The browser itself, when `POLYBIUS_BROWSER` names one (with `POLYBIUS_BROWSER_UNCONTAINED` where the test runs
+    /// without bubblewrap): a page opened, read, typed in, clicked, looked at, a tab named, shared and closed.
+    #[tokio::test]
+    async fn an_agent_browses() {
+        if std::env::var_os("POLYBIUS_BROWSER").is_none() {
+            return;
+        }
+        let data = std::env::temp_dir().join(format!("polybius-browser-{}", std::process::id()));
+        let layout = Layout::legacy(data.clone());
+        reset_for_tests(&mut *BROWSER.lock().await);
+        let page = "data:text/html,<title>Form</title><h1>Hello</h1><form action='https://example.invalid/'>\
+            <label>Name <input name=n></label><button type=button onclick=\"document.title='clicked '+document.querySelector('input').value\">Go</button></form>\
+            <img alt='a dot' width=40 height=40 src='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='>";
+        // (A `data:` address is no web page: opened through the browser directly for the test.)
+        let opened = open(&layout, 1, "about:blank", None, Some("Test".into())).await.unwrap();
+        let id = opened["tab"].as_u64().unwrap() as u32;
+        let (engine, session, _) = live_tab(&layout, 1, id).await.unwrap();
+        let mut events = engine.events.subscribe();
+        engine.send(Some(&session), "Page.navigate", json!({ "url": page })).await.unwrap();
+        wait_for(&mut events, &session, "Page.loadEventFired", LOAD_WAIT).await;
+        let read = read(&layout, 1, id, 0).await.unwrap();
+        let text = read["text"].as_str().unwrap().to_owned();
+        assert!(text.contains("# Hello"), "{text}");
+        assert!(text.contains("[1 field (text) \"Name\": ]"), "{text}");
+        assert!(text.contains("[2 button: Go]"), "{text}");
+        assert!(text.contains("[image 3: a dot]"), "{text}");
+        let typed = type_in(&layout, 1, id, 1, "Ada", false, false).await.unwrap();
+        assert!(typed["text"].as_str().unwrap().contains("Name\": Ada]"), "{typed}");
+        let clicked = click(&layout, 1, id, 2).await.unwrap();
+        assert_eq!(clicked["title"], "clicked Ada");
+        let shot = screenshot(&layout, 1, id, false).await.unwrap();
+        assert!(shot.data.len() > 1000 && (shot.width, shot.height) == (WIDTH, HEIGHT));
+        assert!(image(&layout, 1, id, 3).await.is_ok());
+        assert!(click(&layout, 1, id, 99).await.unwrap_err().contains("no element 99"));
+        // Its own, named; shared with another agent, who sees it, and closes it for itself only.
+        assert_eq!(tabs(&layout, 1).await[0].shown_name(), "Test");
+        assert!(tabs(&layout, 2).await.is_empty());
+        share(&layout, 1, id, 2, false).await.unwrap();
+        assert_eq!(tabs(&layout, 2).await.len(), 1);
+        assert!(share(&layout, 2, id, 3, false).await.is_err());
+        assert!(matches!(close(&layout, 2, id).await, Ok(Reach::Shared)));
+        assert!(tabs(&layout, 2).await.is_empty() && tabs(&layout, 1).await.len() == 1);
+        rename(&layout, 1, id, None).await.unwrap();
+        assert_eq!(tabs(&layout, 1).await[0].shown_name(), "clicked Ada");
+        // Kept on the disk, with no trace of the browser's run.
+        let kept: Value = serde_json::from_slice(&std::fs::read(layout.browser().join("tabs.json")).unwrap()).unwrap();
+        assert_eq!(kept["tabs"][0]["title"], "clicked Ada");
+        assert!(matches!(close(&layout, 1, id).await, Ok(Reach::Own)));
+        assert!(tabs(&layout, 1).await.is_empty());
+        reset_for_tests(&mut *BROWSER.lock().await);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+}

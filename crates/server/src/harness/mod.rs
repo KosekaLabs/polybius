@@ -316,6 +316,7 @@ fn workspace_tool(tool: &str) -> ToolUse {
         "draft" | "attach" | "send" | "post" | "tell" => ToolUse::Writing,
         tool if crate::memory::tools::TOOLS.contains(&tool) => ToolUse::Remembering,
         "update" | "server_run" => ToolUse::Executing,
+        tool if tool.starts_with("browser_") => ToolUse::Browsing,
         "rollover" => ToolUse::Working,
         // (The rest look something up: who is here, a conversation, the drafts, a party's rights, its sessions, a
         // terminal, the server's files.)
@@ -469,6 +470,9 @@ mod tests {
             assert_eq!(workspace(tool), ToolUse::Reading, "{tool}");
         }
         assert_eq!((workspace("update"), workspace("server_run")), (ToolUse::Executing, ToolUse::Executing));
+        for tool in crate::agent_tools::BROWSER_TOOLS {
+            assert_eq!(workspace(tool), ToolUse::Browsing, "{tool}");
+        }
         // Anything else works.
         assert_eq!(used("mcp__other__read"), ToolUse::Working);
         assert_eq!(used("LSP"), ToolUse::Working);
