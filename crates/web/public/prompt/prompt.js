@@ -800,10 +800,10 @@ function drawChip(chip, file) {
 	}
 }
 
-// Draws a voice message's chip as its message shows it (`attachments::voice_chip_html`): what is left to hear, play
-// (pause while it plays, `data-playing`), its bars (filling as it plays, `--played`; both set by the host as its
-// player goes, which also writes what is left and the speed), its length, its speed and its transcript's button,
-// which shows its preview as a menu. `data-voice` names it once it is uploaded.
+// Draws a voice message's chip as its message shows it (`attachments::voice_chip_html`): play (pause while it plays,
+// `data-playing`), its bars (filling as it plays, `--played`; both set by the host as its player goes, which also
+// writes what is left and the speed), what is left to hear (its length before it plays), its speed and its
+// transcript's button, which shows its preview as a menu, where it can be corrected before it is sent. `data-voice` names it once it is uploaded.
 function drawVoice(chip, face, type, file) {
 	const seconds = file.voice_ms / 1000
 	const time = clockText(seconds)
@@ -817,9 +817,7 @@ function drawVoice(chip, face, type, file) {
 	chip.dataset.ms = String(file.voice_ms)
 	if (face.dataset.drawn === time) return
 	face.dataset.drawn = time
-	const left = part("pbx-voice-left", "left")
-	left.textContent = time
-	face.replaceChildren(left, part("pbx-voice-play", "play", tr("Play")))
+	face.replaceChildren(part("pbx-voice-play", "play", tr("Play")))
 	type.removeAttribute("data-type")
 	const line = (cls) => {
 		const bars = element("span", `pbx-voice-line ${cls}`)
@@ -837,14 +835,15 @@ function drawVoice(chip, face, type, file) {
 	bars.setAttribute("aria-valuemax", String(Math.round(seconds)))
 	bars.setAttribute("aria-valuenow", "0")
 	bars.append(line("faint"), line("full"))
-	const length = part("pbx-voice-time", "length")
-	length.textContent = time
+	// (What is left to hear: its length until it plays, then counting down, written by the host's player.)
+	const left = part("pbx-voice-time", "left")
+	left.textContent = time
 	const speed = part("pbx-voice-speed", "speed", tr("Playback speed"))
 	speed.textContent = "1×"
 	const text = part("pbx-voice-text", "text", tr("Transcript"))
 	text.setAttribute("aria-haspopup", "dialog")
 	text.append(icon("subtitles"))
-	type.replaceChildren(bars, length, speed, text)
+	type.replaceChildren(bars, left, speed, text)
 }
 
 // Draws the voice message being recorded, where it goes in the text: a red dot, its sound bars moving, its time
@@ -876,8 +875,10 @@ function drawRecording(chip, face, type, file) {
 }
 
 // Draws the preview of a file: its name and size above, then the picture, or a card with its icon and type. `placed`
-// is called once a picture is in, since its size moves the preview.
-function drawPreview(preview, file, placed) {
+// is called once a picture is in, since its size moves the preview. A voice message's shows its transcript, which
+// fades softly at its edges as it scrolls under them (`data-scroll-edges="soft"`, blur.js), and, with `correct`
+// (still in the box, its transcript made), "Correct it".
+function drawPreview(preview, file, placed, correct) {
 	if (isVoice(file)) {
 		const name = element("div", "pbx-preview-name")
 		const label = element("span")
@@ -889,7 +890,15 @@ function drawPreview(preview, file, placed) {
 		const transcript = typeof file.transcript === "string" ? file.transcript.trim() : ""
 		said.textContent = transcript || tr("No transcript yet.")
 		said.toggleAttribute("data-none", !transcript)
+		if (transcript) said.setAttribute("data-scroll-edges", "soft")
 		preview.replaceChildren(name, said)
+		if (correct && transcript) {
+			const button = element("button", "pbx-preview-correct")
+			button.type = "button"
+			button.dataset.correct = ""
+			button.textContent = tr("Correct it")
+			preview.append(button)
+		}
 		return
 	}
 	const name = element("div", "pbx-preview-name")
@@ -1258,6 +1267,9 @@ function mount(host, options) {
 			console.error(error)
 		}
 	}
+	// Whether a voice message's transcript may be corrected here: in the box, before it is sent, once it is uploaded
+	// (and the host corrects transcripts).
+	const mayCorrect = (file) => isVoice(file) && file.id != null && !file.pending && typeof options.onCorrect === "function"
 	// A voice message's chip, pressed: the host plays or pauses it (once it is uploaded).
 	const play = (file) => {
 		if (file && file.id != null) notify("onPlay", copyFile(file))
@@ -2001,7 +2013,9 @@ function mount(host, options) {
 		previewedFile = chip[FILE]
 		chip.setAttribute("data-previewed", "")
 		chip.querySelector('[data-part="text"]')?.setAttribute("aria-expanded", "true")
-		drawPreview(preview, previewedFile, placePreview)
+		// (A voice message's is a menu, pressed into: its transcript scrolls, and may be corrected.)
+		preview.toggleAttribute("data-menu", isVoice(previewedFile))
+		drawPreview(preview, previewedFile, placePreview, mayCorrect(previewedFile))
 		preview.hidden = false
 		placePreview()
 	}
@@ -2786,6 +2800,8 @@ function mount(host, options) {
 			// transcript's button of the voice message whose transcript shows (its click closes it).
 			const chip = event.target.closest?.(".pbx-chip")
 			if (chip && chip === previewed && (event.pointerType !== "mouse" || partAt(event.target, chip) === "text")) return
+			// (A press in the preview itself: its transcript scrolled, "Correct it" pressed.)
+			if (preview.contains(event.target)) return
 			hidePreview()
 		},
 		true
@@ -2961,6 +2977,15 @@ function mount(host, options) {
 		const row = event.target.closest?.(".pbx-party")
 		return row && mentions.contains(row) ? Number(row.dataset.index) : -1
 	}
+	// "Correct it", in a voice message's menu: the host opens its transcript to correct.
+	listen(preview, "click", (event) => {
+		if (!event.target.closest?.("[data-correct]")) return
+		event.preventDefault()
+		const file = previewedFile
+		hidePreview()
+		if (file && mayCorrect(file)) notify("onCorrect", copyFile(file))
+	})
+
 	listen(mentions, "click", (event) => {
 		const index = partyIndex(event)
 		if (index >= 0) chooseMention(index)
@@ -3061,7 +3086,19 @@ function mount(host, options) {
 
 	// A recording starts: its chip goes where the caret is, and the caret after it, to write on beside it.
 	function startRecording(label) {
-		if (recordingFile && model.files.includes(recordingFile)) return
+		if (recordingFile && model.files.includes(recordingFile)) {
+			// (Said stopped and recording again in the same moment, a flicker of the state: it never stopped, so its
+			// chip records on, its time running, rather than waiting for a voice message that will not come.)
+			if (recordingFile.finishing && recordingFile.justFinished) {
+				const file = recordingFile
+				clearTimeout(finishTimer)
+				delete file.finishing
+				delete file.justFinished
+				if (label) file.voice_label = label
+				for (const chip of editor.querySelectorAll(".pbx-rec-chip")) if (chip[FILE] === file) drawChip(chip, file)
+			}
+			return
+		}
 		clearTimeout(finishTimer)
 		if (composing) adoptScreen()
 		recordingFile = {key: `recording-${Date.now()}`, name: "", recording: true, voice_label: label || "0:00"}
@@ -3088,6 +3125,9 @@ function mount(host, options) {
 			return
 		}
 		file.finishing = true
+		// (Only for this moment: recording again later is another recording.)
+		file.justFinished = true
+		Promise.resolve().then(() => delete file.justFinished)
 		for (const chip of editor.querySelectorAll(".pbx-rec-chip")) if (chip[FILE] === file) drawChip(chip, file)
 		clearTimeout(finishTimer)
 		finishTimer = setTimeout(() => {
@@ -3121,6 +3161,8 @@ function mount(host, options) {
 		const shown = current().files.some((file) => targets.has(file))
 		for (const file of targets) Object.assign(file, copyFile(patch))
 		for (const chip of editor.querySelectorAll(".pbx-chip")) if (targets.has(chip[FILE])) drawChip(chip, chip[FILE])
+		// (Its menu, if it shows, shows what changed: a transcript made, or corrected.)
+		if (previewed && targets.has(previewed[FILE])) showPreview(previewed)
 		if (shown) emit()
 	}
 

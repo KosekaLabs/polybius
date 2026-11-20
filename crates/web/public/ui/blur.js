@@ -4,6 +4,8 @@
 //   data-blur="to top|to bottom|to left|to right"   the element becomes a field whose blur grows in that direction
 //   data-scroll-edges                                the scroller's content fades at its top and bottom, under two bands
 //   data-scroll-edges="fade"                         the fade alone (inside a pane of glass, a band would show as a strip)
+//   data-scroll-edges="soft"                         a deeper fade (a line and more), only at an edge with more beyond it:
+//                                                    a menu's text, which never stops at a hard edge as it scrolls
 //   data-size-var="--name"                           the element's height, in px, kept in --name on its parent
 //
 // A backdrop filter blurs its whole element evenly, so a blur that varies is a stack of layers, each masked to fade in
@@ -151,6 +153,27 @@ function fadeEdges(element) {
 	return () => element.classList.remove("fog-fade")
 }
 
+// data-scroll-edges="soft": the content fades out softly over a line and more at an edge it goes on beyond, and not at
+// an edge it ends at (its first line, at rest, shows whole): `data-more-above`, `data-more-below`, kept as it scrolls
+// and as its size changes.
+function softEdges(element) {
+	element.classList.add("fog-soft")
+	const mark = () => {
+		const above = element.scrollTop > 1
+		const below = element.scrollTop + element.clientHeight < element.scrollHeight - 1
+		element.toggleAttribute("data-more-above", above)
+		element.toggleAttribute("data-more-below", below)
+	}
+	element.addEventListener("scroll", mark, {passive: true})
+	const unwatch = watchSize(element, mark)
+	mark()
+	return () => {
+		element.removeEventListener("scroll", mark)
+		unwatch()
+		element.classList.remove("fog-soft")
+	}
+}
+
 // data-scroll-edges: the fade, and a band over each edge, placed in the scroller's parent.
 function scrollEdges(scroller) {
 	const undoFade = fadeEdges(scroller)
@@ -219,6 +242,7 @@ function setUp(element) {
 	let teardown = null
 	if (element.hasAttribute("data-blur")) teardown = edgeBlur(element, element.getAttribute("data-blur").trim())
 	else if (element.getAttribute("data-scroll-edges") === "fade") teardown = fadeEdges(element)
+	else if (element.getAttribute("data-scroll-edges") === "soft") teardown = softEdges(element)
 	else if (element.hasAttribute("data-scroll-edges")) teardown = scrollEdges(element)
 	else if (element.hasAttribute("data-size-var")) teardown = sizeVar(element, element.getAttribute("data-size-var").trim())
 	if (teardown) teardowns.set(element, teardown)

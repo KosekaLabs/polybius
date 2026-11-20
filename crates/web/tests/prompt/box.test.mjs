@@ -463,6 +463,7 @@ function mountVoice(P, text, files, extra = {}) {
 	const hear = (name) => (...args) => heard.push([name, ...args])
 	const options = {look: "bubble", initial: {text: text.replaceAll("@F", P.OBJECT), files}, ...extra}
 	for (const name of ["onChange", "onSubmit", "onPlay", "onSpeed", "onSeek", "onRecord", "onDiscard"]) options[name] = hear(name)
+	Object.assign(options, extra)
 	const box = P.window.polybiusPrompt.mount(host, options)
 	const editor = host.querySelector(".pbx-editor")
 	box.focus()
@@ -488,14 +489,15 @@ function mountVoice(P, text, files, extra = {}) {
 	return {box, host, editor, heard, named, parts, part, click, tap, place, flush, shown}
 }
 
-await test("a voice message in the box is the element its message shows: time left, play, bars, length, speed, transcript", () => {
+await test("a voice message in the box is the element its message shows: play, bars, time left, speed, transcript", () => {
 	const b = mountVoice(linux, "hi @F", [voiceOf(5)])
 	const chip = b.editor.querySelector(".pbx-chip")
 	assert.ok(chip.classList.contains("pbx-voice"))
 	assert.equal(chip.getAttribute("data-voice") ?? chip.dataset.voice, "5")
-	assert.deepEqual(b.parts(chip), ["left", "play", "bars", "length", "speed", "text"])
+	assert.deepEqual(b.parts(chip), ["play", "bars", "left", "speed", "text"])
+	// (No total beside it: what is left, its length before it plays, says how long it is.)
 	assert.equal(b.part(chip, "left").textContent, "1:16")
-	assert.equal(b.part(chip, "length").textContent, "1:16")
+	assert.equal(b.part(chip, "length"), null)
 	assert.equal(b.part(chip, "speed").textContent, "1×")
 	// Its bars: all 28 of them, as its message draws them, in two lines (faint, and full as it plays).
 	const lines = b.part(chip, "bars").querySelectorAll(".pbx-voice-line")
@@ -558,6 +560,45 @@ await test("a voice message's parts act in the box: play, speed, its transcript 
 	b.box.destroy()
 })
 
+await test("in the box, before it is sent, a voice message's transcript is corrected from its menu", () => {
+	const b = mountVoice(linux, "hi @F", [voiceOf(5)], {})
+	const corrections = []
+	const box2 = mountVoice(linux, "hi @F", [voiceOf(6)], {onCorrect: (file) => corrections.push(file)})
+	// Without a host that corrects, no "Correct it".
+	b.click(b.part(b.editor.querySelector(".pbx-chip"), "text"))
+	const plainPreview = b.host.querySelector(".pbx-preview")
+	assert.equal(plainPreview.querySelector("[data-correct]"), null)
+	// The menu is pressed into (its transcript scrolls), and fades softly at its edges as it does.
+	assert.ok(plainPreview.hasAttribute("data-menu"))
+	assert.equal(plainPreview.querySelector(".pbx-preview-transcript").getAttribute("data-scroll-edges"), "soft")
+	b.box.destroy()
+	const chip = box2.editor.querySelector(".pbx-chip")
+	const preview = box2.host.querySelector(".pbx-preview")
+	box2.click(box2.part(chip, "text"))
+	const button = preview.querySelector("[data-correct]")
+	assert.ok(button, "Correct it")
+	assert.equal(button.textContent, "Correct it")
+	// A press in the menu keeps it (to scroll it, or to press "Correct it").
+	document.dispatch("pointerdown", {target: button, pointerType: "mouse", button: 0})
+	assert.equal(preview.hidden, false)
+	preview.dispatch("click", {target: button})
+	assert.deepEqual(corrections.map((file) => [file.id, file.transcript]), [[6, "hello there"]])
+	assert.equal(preview.hidden, true, "the menu closes for the correction")
+	// Still uploading, or with no transcript yet: nothing to correct.
+	box2.box.updateFile("v6", {pending: true})
+	box2.click(box2.part(box2.editor.querySelector(".pbx-chip"), "text"))
+	assert.equal(preview.querySelector("[data-correct]"), null)
+	box2.click(box2.part(box2.editor.querySelector(".pbx-chip"), "text"))
+	box2.box.updateFile("v6", {pending: false, transcript: ""})
+	box2.click(box2.part(box2.editor.querySelector(".pbx-chip"), "text"))
+	assert.equal(preview.querySelector("[data-correct]"), null)
+	assert.equal(preview.querySelector(".pbx-preview-transcript").hasAttribute("data-scroll-edges"), false)
+	// Corrected by the host: the menu shows the new one.
+	box2.box.updateFile("v6", {transcript: "hello, there"})
+	assert.ok(preview.textContent.includes("hello, there"), preview.textContent)
+	box2.box.destroy()
+})
+
 await test("a recording shows in the text where the caret was, the box staying to write beside it", () => {
 	const b = mountVoice(linux, "hello world", [])
 	b.place(5)
@@ -578,6 +619,43 @@ await test("a recording shows in the text where the caret was, the box staying t
 	// A second start while it records adds no other.
 	b.box.setRecording({state: "recording", label: "0:06"})
 	assert.equal(b.editor.querySelectorAll(".pbx-rec-chip").length, 1)
+	b.box.destroy()
+})
+
+await test("said stopped and recording again in the same moment, the recording stays, its time running", async () => {
+	// (The recorder said "not busy" for an instant as the microphone came: the chip waited for a voice message that
+	// never came, its time frozen, and went 8 s later, while it still recorded.)
+	const b = mountVoice(linux, "hello", [])
+	b.place(5)
+	b.box.setRecording({state: "recording", label: "0:00"})
+	b.box.setRecording({state: "idle", label: ""})
+	b.box.setRecording({state: "recording", label: "0:00"})
+	const chip = b.editor.querySelector(".pbx-rec-chip")
+	assert.ok(chip, "its chip is in the text")
+	assert.equal(chip.hasAttribute("data-finishing"), false, "it is not waiting for a voice message")
+	assert.equal(b.editor.querySelectorAll(".pbx-rec-chip").length, 1)
+	b.box.setRecording({state: "recording", label: "0:04"})
+	assert.equal(chip.querySelector(".pbx-rec-time").textContent, "0:04", "its time runs")
+	// Long after the 8 s a stopped recording waits, it is still there, recording.
+	await new Promise((done) => setTimeout(done, 8200))
+	assert.ok(b.editor.querySelector(".pbx-rec-chip"), "it went while recording")
+	assert.equal(b.box.getContent().voiceAt, 6)
+	b.box.setRecording({state: "recording", label: "0:12"})
+	assert.equal(b.editor.querySelector(".pbx-rec-time").textContent, "0:12")
+	b.box.destroy()
+})
+
+await test("stopped for real, then recording again later: the new recording is another one", async () => {
+	const b = mountVoice(linux, "hello", [])
+	b.place(5)
+	b.box.setRecording({state: "recording", label: "0:02"})
+	b.box.setRecording({state: "idle", label: ""})
+	const first = b.editor.querySelector(".pbx-rec-chip")
+	assert.ok(first.hasAttribute("data-finishing"))
+	// (A moment later: not a flicker.)
+	await new Promise((done) => setTimeout(done, 5))
+	b.box.setRecording({state: "recording", label: "0:00"})
+	assert.ok(first.hasAttribute("data-finishing"), "the stopped one still waits for its voice message")
 	b.box.destroy()
 })
 

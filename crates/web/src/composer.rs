@@ -512,6 +512,27 @@ async fn await_transcript(store: Store, key: DraftKey, id: Id) {
     }
 }
 
+/// A transcript corrected in a place's message box (`attachments::transcript_editor`): its voice message's element
+/// there shows it, and its draft keeps it.
+pub fn transcript_corrected(store: Store, key: DraftKey, attachment: &Attachment) {
+    match prompt_of(key) {
+        Some(prompt) => {
+            let file = FileRef::of(attachment);
+            call(&prompt, "updateFile", &[JsValue::from_str(&file.key), to_js(&file)]);
+            keep_content(store, key, &content(&prompt));
+        }
+        None => store.update_draft(key, |d| {
+            for file in &mut d.files {
+                if let DraftFile::Uploaded(a) = file
+                    && a.id == attachment.id
+                {
+                    a.transcript.clone_from(&attachment.transcript);
+                }
+            }
+        }),
+    }
+}
+
 /// Keeps a voice recording in a place's draft, as a file uploading into it (sent with the message, as a voice message).
 pub fn keep_clip(store: Store, key: DraftKey, blob: web_sys::Blob, ms: i64) {
     let mime = blob.type_();
@@ -954,6 +975,13 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                     player.seek(id, fraction.clamp(0.0, 1.0) * ms as f64 / 1000.0);
                 }
             });
+            // A voice message's transcript corrected before it is sent ("Correct it", in its menu).
+            let on_correct = Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
+                let Some(file) = from_js::<FileRef>(&value).filter(|_| handle.is_alive()) else { return };
+                if let Some(id) = file.id {
+                    crate::attachments::correct_transcript(store, key, id, file.transcript.unwrap_or_default());
+                }
+            });
             // The recording's × in the box throws it away.
             let on_discard = Closure::<dyn FnMut()>::new(move || {
                 if handle.is_alive() {
@@ -969,6 +997,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             set("onSpeed", &on_speed.into_js_value());
             set("onSeek", &on_seek.into_js_value());
             set("onDiscard", &on_discard.into_js_value());
+            set("onCorrect", &on_correct.into_js_value());
             match mount.call2(&api_object, &element, &options) {
                 Ok(prompt) if handle.is_alive() => {
                     PROMPTS.with(|p| p.borrow_mut().insert(key, prompt.clone()));

@@ -903,6 +903,38 @@
 		display: none;
 	}
 
+	/* data-scroll-edges="soft" (blur.js): a menu's text fades out over a line and more where it goes on beyond an edge,
+	   the fade growing in as it scrolls away from it (never a hard edge, never a fade where it ends). */
+	.fog-soft {
+		--soft-above: 0px;
+		--soft-below: 0px;
+		-webkit-mask-image: linear-gradient(
+			to bottom,
+			transparent 0,
+			#000 var(--soft-above),
+			#000 calc(100% - var(--soft-below)),
+			transparent 100%
+		);
+		mask-image: linear-gradient(
+			to bottom,
+			transparent 0,
+			#000 var(--soft-above),
+			#000 calc(100% - var(--soft-below)),
+			transparent 100%
+		);
+		transition:
+			--soft-above 0.2s var(--ease),
+			--soft-below 0.2s var(--ease);
+	}
+
+	.fog-soft[data-more-above] {
+		--soft-above: 1.75em;
+	}
+
+	.fog-soft[data-more-below] {
+		--soft-below: 1.75em;
+	}
+
 	.fog-fade {
 		-webkit-mask-image: linear-gradient(
 			to bottom,
@@ -2588,17 +2620,20 @@
 
 	/* A voice message's element, the same wherever it shows: alone in its message, placed in its text where it was
 	   recorded, in notes to self (`attachments::voice_chip_html`; the message box draws its own alike, `prompt.css`).
-	   A pill holding what is left to hear, play (pause while it plays), its bars (pressed and dragged, they go to that
-	   point; what has played shows full, the rest faint, `--played` from 0 to 1), its length, its speed, and the
-	   button that opens its transcript in a menu. In a text, it stands in the line like a picture in a document. */
+	   A pill holding play (pause while it plays), its bars (pressed and dragged, they go to that point; what has played
+	   shows full, the rest faint, `--played` from 0 to 1), what is left to hear (its length before it plays), its
+	   speed, and the button that opens its transcript in a menu. In a text, it stands in the line like a picture in a
+	   document. Its parts stand the same distance apart, as seen (`--voice-gap`, from what each shows: a button's
+	   padding counts in it). */
 	.voice-chip {
+		--voice-gap: 0.65em;
 		display: inline-flex;
 		align-items: center;
-		gap: 0.35em;
+		gap: 0;
 		max-width: 100%;
 		height: 2.75em;
 		margin: 0.2em 0.1em;
-		padding: 0 0.3em 0 0.5em;
+		padding: 0 0.1em 0 0.3em;
 		border-radius: 9999px;
 		background-color: var(--hover);
 		color: rgb(var(--text));
@@ -2612,17 +2647,12 @@
 		-webkit-tap-highlight-color: transparent;
 	}
 
-	/* What is left to hear, its figures against play; and its length, after the bars. */
-	.voice-chip-left,
+	/* What is left to hear, after the bars (the speed's own padding makes up the rest of the gap after it). */
 	.voice-chip-time {
 		flex: none;
-		min-width: 2.4em;
+		margin-right: calc(var(--voice-gap) - 0.35em);
 		color: rgb(var(--muted));
 		font-variant-numeric: tabular-nums;
-	}
-
-	.voice-chip-left {
-		text-align: right;
 	}
 
 	.voice-chip-play,
@@ -2646,6 +2676,7 @@
 
 	.voice-chip-play {
 		width: 2.15em;
+		margin-right: var(--voice-gap);
 		background-color: rgb(var(--text));
 	}
 
@@ -2668,14 +2699,14 @@
 	}
 
 	.voice-chip-speed {
-		min-width: 2.6em;
-		padding: 0 0.45em;
+		padding: 0 0.35em;
 		color: rgb(var(--muted));
 		font-variant-numeric: tabular-nums;
 	}
 
+	/* (Its icon's own margin, 0.325em, with the speed's padding, makes the gap.) */
 	.voice-chip-text {
-		width: 2.15em;
+		width: 1.9em;
 		color: rgb(var(--muted));
 	}
 
@@ -2717,6 +2748,7 @@
 		flex: 0 1 auto;
 		align-items: center;
 		min-width: 2.5em;
+		margin-right: var(--voice-gap);
 		height: 100%;
 		overflow: hidden;
 		border-radius: 6px;
@@ -2883,10 +2915,6 @@
 	/* A voice message's whose transcript one may correct: its button can be reached. */
 	.file-preview[data-correctable] {
 		pointer-events: auto;
-	}
-
-	.file-preview-correct {
-		align-self: flex-start;
 	}
 
 	.file-preview-name {
@@ -6420,4 +6448,17 @@
 	overflow: hidden;
 	text-overflow: ellipsis;
 	pointer-events: none;
+}
+
+/* The soft fades' depths (`.fog-soft`) grow and shrink smoothly where the browser can animate them. */
+@property --soft-above {
+	syntax: "<length>";
+	inherits: false;
+	initial-value: 0px;
+}
+
+@property --soft-below {
+	syntax: "<length>";
+	inherits: false;
+	initial-value: 0px;
 }
