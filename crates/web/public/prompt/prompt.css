@@ -141,6 +141,14 @@
 	overflow-wrap: anywhere;
 	-webkit-user-select: text;
 	user-select: text;
+	/* Each character drawn as itself: no ligature and no contextual alternate (the typeface draws "->" as one arrow).
+	   WebKit measures a character's place as if none were made, so past an arrow on its line the drawn caret stood
+	   short of where the text really was, and further off after each arrow. */
+	font-variant-ligatures: none;
+	font-feature-settings:
+		"liga" 0,
+		"calt" 0,
+		"clig" 0;
 }
 
 /* Its text fades at its top and bottom edges only while it scrolls (`data-overflows`, prompt.js): WebKit leaves parts
