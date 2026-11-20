@@ -57,7 +57,6 @@ mod session_limit;
 mod settings;
 mod sidebar_width;
 mod store;
-mod stretch;
 mod subagents;
 mod terminal;
 mod time;
