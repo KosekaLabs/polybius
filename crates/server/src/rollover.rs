@@ -18,7 +18,7 @@
 //!   memory's core (written for every session) and the handoff (`seed`); or at once, when the agent said work is in
 //!   progress (`go_on`), as a piece of work of its own that carries it on.
 //! - **Idle, past `IDLE_AT`** (each turn reads the whole context again,
-//!   so a long one costs on every message): once the context passes 200,000 tokens (or the notice, if that comes first),
+//!   so a long one costs on every message): once the context passes 250,000 tokens (or the notice, if that comes first),
 //!   the session is told once to keep its handoff current, and the first turn that then ends with nothing left running
 //!   (no message waiting, no background task, no subagent) rolls it over by itself (`Rolling::Idle`): the next message
 //!   there starts a fresh session from the memory's core and the handoff. A session at work keeps its whole window.
@@ -67,7 +67,7 @@ pub const NOTICE_MARGIN: u64 = 128_000;
 /// How long before the window is full Polybius rolls over by itself, in tokens.
 pub const SAFETY_MARGIN: u64 = 16_000;
 /// Past this context, a session rolls over by itself once a turn ends with nothing left running (`Rolling::Idle`).
-pub const IDLE_AT: u64 = 200_000;
+pub const IDLE_AT: u64 = 250_000;
 
 /// Where a session idle at a turn's end rolls over: `IDLE_AT`, or the notice if it comes first (a small window).
 pub fn idle_at(window: u64) -> u64 {
@@ -792,9 +792,9 @@ mod tests {
         assert_eq!(measured(place, 150_000), Due::Nothing);
         assert!(!idle(place) && rolling(place).is_none());
         // Past it: told once to keep its handoff current, then rolled over at the first idle turn's end.
-        let Due::Notice(words) = measured(place, 210_000) else { panic!("the idle notice") };
-        assert!(words.starts_with("Your context holds about 210,000 tokens") && words.contains("key `handoff`"), "{words}");
-        assert_eq!(measured(place, 230_000), Due::Nothing, "told once");
+        let Due::Notice(words) = measured(place, 260_000) else { panic!("the idle notice") };
+        assert!(words.starts_with("Your context holds about 260,000 tokens") && words.contains("key `handoff`"), "{words}");
+        assert_eq!(measured(place, 280_000), Due::Nothing, "told once");
         assert!(idle(place));
         assert_eq!(rolling(place), Some(Rolling::Idle));
         // (One rolling over already for another reason keeps that reason.)
@@ -883,6 +883,8 @@ mod tests {
         };
         assert!(matches!(set(member, Some(500_000)).await, Err(ApiError::Forbidden(_))));
         assert!(matches!(set(head, Some(50_000)).await, Err(ApiError::BadRequest(_))));
+        assert!(matches!(set(head, Some(2_000_000)).await, Err(ApiError::BadRequest(_))));
+        assert_eq!(set(head, Some(370_000)).await.unwrap().0.tokens, Some(370_000));
         assert_eq!(set(head, Some(500_000)).await.unwrap().0.tokens, Some(500_000));
         assert_eq!(setting(&state, agent.id).await, Some(500_000));
         assert_eq!(set(head, None).await.unwrap().0.tokens, None);

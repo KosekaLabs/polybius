@@ -718,10 +718,10 @@ pub struct ContextWindow {
     pub automatic: u64,
 }
 
-/// The context windows the settings offer, in tokens (and automatic).
-pub const CONTEXT_WINDOWS: [u64; 3] = [250_000, 500_000, 1_000_000];
+/// The context windows a head may set, in tokens (or automatic), and the step the settings move by.
 pub const MIN_CONTEXT_WINDOW: u64 = 100_000;
-pub const MAX_CONTEXT_WINDOW: u64 = 10_000_000;
+pub const MAX_CONTEXT_WINDOW: u64 = 1_000_000;
+pub const CONTEXT_WINDOW_STEP: u64 = 50_000;
 
 /// Where a person is, for their time (`PUT /api/me/whereabouts`): the time zone their device is set to (its IANA
 /// name, `Europe/Brussels`), and where it is if they let the app know (latitude and longitude in degrees, how sure in
