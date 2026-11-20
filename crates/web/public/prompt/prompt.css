@@ -401,9 +401,10 @@
 }
 
 /* A voice message, as its message shows it (`attachments::voice_chip_html` and its styles in Polybius): a pill with
- * what is left to hear, play (pause while it plays, `data-playing`), its bars (filling as it plays, `--played`, 0 to 1;
- * pressed and dragged, they go to that point), its length, its speed and its transcript's button. It stands in the
- * line like a picture in a document, the line as tall as it. */
+ * play (pause while it plays, `data-playing`), its bars (filling as it plays, `--played`, 0 to 1; pressed and dragged,
+ * they go to that point), what is left to hear (its length before it plays), its speed and its transcript's button,
+ * the same distance apart as seen (`--voice-gap`). It stands in the line like a picture in a document, the line as
+ * tall as it. */
 .pbx-chip.pbx-voice,
 .pbx-chip.pbx-rec-chip {
 	display: inline-flex;
@@ -451,17 +452,39 @@
 	line-height: 1;
 }
 
-.pbx-voice-left,
 .pbx-voice-time,
 .pbx-rec-time {
 	flex: none;
-	min-width: 2.4em;
 	color: var(--pbx-muted);
 	font-variant-numeric: tabular-nums;
 }
 
-.pbx-voice-left {
-	text-align: right;
+.pbx-rec-time {
+	min-width: 2.4em;
+}
+
+/* A voice message's parts, evenly apart as seen: each gap is `--voice-gap`, a button's padding counted in it. */
+.pbx-chip.pbx-voice {
+	--voice-gap: 0.65em;
+	gap: 0;
+	padding: 0 0.1em 0 0.3em;
+}
+
+.pbx-voice .pbx-chip-face,
+.pbx-voice .pbx-chip-type {
+	gap: 0;
+}
+
+.pbx-voice-play {
+	margin-right: var(--voice-gap);
+}
+
+.pbx-voice-bars {
+	margin-right: var(--voice-gap);
+}
+
+.pbx-voice-time {
+	margin-right: calc(var(--voice-gap) - 0.35em);
 }
 
 .pbx-voice-play,
@@ -508,8 +531,7 @@
 }
 
 .pbx-voice-speed {
-	min-width: 2.6em;
-	padding: 0 0.45em;
+	padding: 0 0.35em;
 	color: var(--pbx-muted);
 	font-variant-numeric: tabular-nums;
 }
@@ -518,6 +540,10 @@
 .pbx-rec-discard {
 	width: 2.15em;
 	color: var(--pbx-muted);
+}
+
+.pbx-voice-text {
+	width: 1.9em;
 }
 
 .pbx-voice-text .pbx-icon,
@@ -743,6 +769,33 @@
 
 .pbx-preview[hidden] {
 	display: none;
+}
+
+.pbx-preview[data-menu] {
+	pointer-events: auto;
+}
+
+/* "Correct it", under a voice message's transcript while it is in the box. */
+.pbx-preview-correct {
+	align-self: flex-start;
+	height: 1.875rem;
+	padding: 0 0.75rem;
+	border-radius: 9999px;
+	color: var(--pbx-muted);
+	font: inherit;
+	font-size: 0.8125rem;
+	font-weight: 500;
+	cursor: pointer;
+	transition:
+		background-color 0.2s var(--pbx-ease),
+		color 0.2s var(--pbx-ease);
+}
+
+.pbx-preview-correct:hover,
+.pbx-preview-correct:focus-visible {
+	background-color: var(--pbx-hover);
+	color: var(--pbx-text);
+	outline: none;
 }
 
 .pbx-preview-name {

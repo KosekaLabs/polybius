@@ -560,35 +560,29 @@ pub async fn serve(
     Ok(response.into_response())
 }
 
-/// `PATCH /api/attachments/{id}`: corrects a voice message's transcript. Its sender may, and those who run the channel.
+/// `PATCH /api/attachments/{id}`: corrects a voice message's transcript, while it is still its sender's, in their
+/// message box: once sent, a transcript stays as it was sent (Amon, 2026-11-20).
 pub async fn edit_transcript(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
     Path(id): Path<Id>,
     Json(form): Json<EditTranscript>,
-) -> ApiResult<Json<Message>> {
+) -> ApiResult<Json<Attachment>> {
     let not_found = || ApiError::NotFound("This voice message does not exist.".into());
     let (attachment, uploader, message) = attachment_by_id(&state.db, id).await?.ok_or_else(not_found)?;
-    let message_id = message.ok_or_else(not_found)?;
-    let (_, channel) = crate::chat::accessible_message(&state.db, message_id, &me).await?;
+    if uploader != me.id {
+        return Err(not_found());
+    }
     if attachment.kind != AttachmentKind::Voice {
         return Err(ApiError::BadRequest("Only a voice message has a transcript.".into()));
     }
-    let moderates = polybius_protocol::access::may(
-        &polybius_protocol::access::Standing::of(&me),
-        polybius_protocol::access::Act::Moderate,
-        Some(&channel),
-    );
-    if uploader != me.id && !moderates {
-        return Err(ApiError::Forbidden(
-            "Only its sender, the channel's leads and the workspace's heads can correct a transcript.".into(),
-        ));
+    if message.is_some() {
+        return Err(ApiError::Forbidden("A transcript is corrected only before its voice message is sent.".into()));
     }
     let transcript: String = form.transcript.trim().chars().take(20_000).collect();
     state.db.conn().await.execute("UPDATE attachments SET transcript = ?1 WHERE id = ?2", (transcript.as_str(), id)).await?;
-    let message = crate::chat::message_by_id(&state.db, message_id).await?.ok_or(ApiError::Internal)?;
-    state.live.send(crate::chat::audience(&channel), Event::MessageEdited(message.clone()));
-    Ok(Json(message))
+    let (attachment, _, _) = attachment_by_id(&state.db, id).await?.ok_or_else(not_found)?;
+    Ok(Json(attachment))
 }
 
 /// `GET /api/attachments/{id}`: a file as its uploader has it before sending it (a voice message's transcript, once
