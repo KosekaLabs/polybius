@@ -2696,8 +2696,9 @@
 	   bars (pressed and dragged, they go to that point; what has played shows full, the rest faint, `--played` from 0
 	   to 1), its speed, and the button that opens its transcript in a menu. In a text, it stands in the line like a
 	   picture in a document. Its parts stand the same distance apart, as seen (`--voice-gap`, from what each shows: a
-	   button's padding counts in it). No part ever changes size with what it shows: play is as wide as its length
-	   needs (`--length-chars`; the time left never grows past it), the speed as wide for every speed. */
+	   button's padding counts in it). No part ever changes size with what it shows: the time's figures are all as
+	   wide and a voice message never runs past 9:59, the speed is as wide for every speed. Its round button stands as
+	   far from its right edge as above and below, as play from its left. */
 	.voice-chip {
 		--voice-gap: 0.65em;
 		display: inline-flex;
@@ -2706,7 +2707,7 @@
 		max-width: 100%;
 		height: 2.75em;
 		margin: 0.2em 0.1em;
-		padding: 0 0.1em 0 0.3em;
+		padding: 0 0.3em;
 		border-radius: 9999px;
 		background-color: var(--hover);
 		color: rgb(var(--text));
@@ -2723,7 +2724,6 @@
 	/* What is left to hear, in play, after its glyph: an indicator, never pressed itself (a press is play's). */
 	.voice-chip-time {
 		flex: none;
-		min-width: calc(var(--length-chars, 4) * 1ch);
 		font-weight: 500;
 		font-variant-numeric: tabular-nums;
 		text-align: left;
@@ -2749,11 +2749,12 @@
 			transform var(--fast) var(--ease);
 	}
 
+	/* Its last figure as far from its right edge as its glyph's tip from its left (the glyph's own margin, an eighth
+	   of it, counted: 0.6em + 0.12em). */
 	.voice-chip-play {
 		display: inline-flex;
 		align-items: center;
 		gap: 0.4em;
-		width: calc(2.65em + var(--length-chars, 4) * 1ch);
 		margin-right: var(--voice-gap);
 		padding: 0 0.7em 0 0.6em;
 		background-color: rgb(var(--text));
@@ -2787,9 +2788,10 @@
 		text-align: center;
 	}
 
-	/* (Its icon's own margin, 0.325em, with the speed's own room, makes the gap.) */
+	/* Round, as wide as tall. (It leans into the speed's own room, so the gap between them stays.) */
 	.voice-chip-text {
-		width: 1.9em;
+		width: 2.15em;
+		margin-left: -0.125em;
 		color: rgb(var(--muted));
 	}
 

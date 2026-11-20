@@ -818,8 +818,8 @@ function drawVoice(chip, face, type, file) {
 	chip.dataset.ms = String(file.voice_ms)
 	if (face.dataset.drawn === time) return
 	face.dataset.drawn = time
-	// (Play holds what is left to hear, as wide as its length needs for good: the time left never grows past it.)
-	chip.style.setProperty("--length-chars", String(time.length))
+	// (Play holds what is left to hear: its figures all as wide, and a voice message never past 9:59, it never changes
+	// size.)
 	const play = part("pbx-voice-play", "play", tr("Play"))
 	const left = part("pbx-voice-time", "left")
 	left.setAttribute("aria-hidden", "true")
@@ -851,9 +851,11 @@ function drawVoice(chip, face, type, file) {
 	type.replaceChildren(bars, speed, text)
 }
 
-// Draws the voice message being recorded, where it goes in the text: a red dot, its sound bars moving, its time
-// (`voice_label`, set as it runs) and throw it away. The record button stops it (it then becomes the voice message, in
-// its place): no stop of its own beside it. Once stopped, it waits a moment for its voice message (`finishing`).
+// Draws the voice message being recorded, where it goes in the text: on its left, where its play button will be, a
+// red pill with a dot where play's glyph will be and its time so far (`voice_label`, set as it runs) where what is
+// left to hear will be; then its sound bars moving, and throw it away. The record button stops it (it then becomes the
+// voice message, in its place): no stop of its own beside it. Once stopped, it waits a moment for its voice message
+// (`finishing`).
 function drawRecording(chip, face, type, file) {
 	chip.classList.add("pbx-rec-chip")
 	chip.classList.remove("pbx-voice")
@@ -866,15 +868,17 @@ function drawRecording(chip, face, type, file) {
 	type.removeAttribute("data-type")
 	if (face.dataset.drawn !== "recording") {
 		face.dataset.drawn = "recording"
-		face.replaceChildren(element("span", "pbx-rec-dot"))
+		const clock = element("span", "pbx-rec-clock")
+		clock.append(element("span", "pbx-rec-dot"), part("pbx-rec-time", "time"))
+		face.replaceChildren(clock)
 		const bars = element("span", "pbx-rec-bars")
 		bars.setAttribute("aria-hidden", "true")
 		for (let i = 0; i < 5; i++) bars.append(element("span"))
 		const discard = part("pbx-rec-discard", "discard", tr("Throw the recording away"))
 		discard.append(icon("close"))
-		type.replaceChildren(bars, part("pbx-rec-time", "time"), discard)
+		type.replaceChildren(bars, discard)
 	}
-	const shown = type.querySelector(".pbx-rec-time")
+	const shown = face.querySelector(".pbx-rec-time")
 	if (shown && shown.textContent !== time) shown.textContent = time
 }
 
