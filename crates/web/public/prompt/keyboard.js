@@ -25,7 +25,9 @@
 // lies right above it, across its width, as a phone's home indicator does. Swiped down from the bar, the keyboard
 // follows the finger and goes past a distance, else springs back; swiped up, a tint and a blur rise over everything
 // behind the keyboard, stronger as the finger goes, and let go past a distance the message is sent (the box's
-// `send()`; with nothing to send, the tint stays faint and nothing goes). A screen reader's tap on the bar sends.
+// `send()`; with nothing to send, the tint stays faint and nothing goes). A flick counts where the finger is let go,
+// however few moves the browser reported. Two quick taps on the bar send too (one alone does nothing), and so does a
+// screen reader's tap.
 //
 // The box hands it what it needs while it has the focus (`show(hooks)`, `hide(hooks)`):
 //
@@ -250,6 +252,10 @@ const SLIDE_MS = 420
 const GRIP_START = 6
 const SEND_PULL = 110
 const EMPTY_PULL = 0.3
+// A tap on the bar: a finger down and up within `GRIP_TAP_MS`, moving no more than `GRIP_START`; two within
+// `GRIP_DOUBLE_MS` of each other send.
+const GRIP_TAP_MS = 350
+const GRIP_DOUBLE_MS = 400
 
 let sheet = null
 let panel = null
@@ -265,6 +271,7 @@ let repeatTimer = 0
 let drag = null // a finger taking the keyboard down: {id, from, offset, trail}
 let grip = null // a finger on the bar above it: {id, y, way ("up", or none yet), armed}
 let gripLifted = 0 // when a finger last left the bar (its click sends nothing more)
+let gripTapped = 0 // when a finger last tapped the bar (a second tap soon after sends)
 let gripTouched = 0 // when a finger last came down on the bar, whatever it then did (a tap on it never sends)
 let slide = {up: false, timer: 0, room: 0}
 let tap = null // a finger down outside the keyboard and the box: {x, y, time, target}
@@ -531,8 +538,9 @@ function onKeyDown(event) {
 	if (event.target?.closest?.(".pkb-grip")) gripTouched = Date.now()
 	if (!shown) return
 	// A first finger down (none other on the screen) while a gesture is still held: that gesture's lift never came (it
-	// went elsewhere, or the browser dropped it). It is let go of, so the keyboard never stays stuck on it.
-	if (event.isPrimary && (drag || grip || presses.size)) unstick(event.pointerId)
+	// went elsewhere, or the browser dropped it). It is let go of, so the keyboard never stays stuck on it, even when
+	// the browser gives the new finger the lost one's number (iOS does): a finger cannot come down twice.
+	if (event.isPrimary && (drag || grip || presses.size)) unstick(null)
 	if (drag || grip) return
 	if (event.target?.closest?.(".pkb-grip")) {
 		startGrip(event)
@@ -634,7 +642,7 @@ function onKeyMove(event) {
 
 function onKeyUp(event) {
 	if (grip && grip.id === event.pointerId) {
-		endGrip(true)
+		endGrip(true, event.clientY)
 		return
 	}
 	if (drag && drag.id === event.pointerId) {
@@ -705,7 +713,7 @@ function onTouchEnd(event) {
 		const lifted = event.changedTouches?.[0]
 		if (grip && lifted) {
 			// (The bar's own lift, should its pointer's have been lost: it ends as a lift, so a pull far enough sends.)
-			endGrip(true)
+			endGrip(true, lifted.clientY)
 		}
 		unstick(null)
 	}
@@ -732,8 +740,8 @@ function onKeyCancel(event) {
 let lastPressed = null
 
 function onKeyClick(event) {
-	// (The bar, activated by a screen reader, with no finger on it: it sends. A finger's tap on it never does, only its
-	// swipe up.)
+	// (The bar, activated by a screen reader, with no finger on it: it sends. A finger's taps send through their own
+	// pointers (two quick ones), never through this click.)
 	if (event.target.closest?.(".pkb-grip")) {
 		const fingered = Date.now() - Math.max(gripLifted, gripTouched) < 1000
 		if (!grip && !drag && !presses.size && !fingered && shown?.ready?.()) shown.send()
@@ -988,14 +996,21 @@ function startGrip(event) {
 	try {
 		panel.setPointerCapture(event.pointerId)
 	} catch {}
-	grip = {id: event.pointerId, y: event.clientY, way: null, armed: false}
+	grip = {id: event.pointerId, y: event.clientY, start: event.clientY, at: Date.now(), way: null, armed: false}
 	parts.bar.setAttribute("data-active", "")
 }
 
 function moveGrip(event) {
-	const dy = event.clientY - grip.y
+	pullTo(event.clientY, event)
+}
+
+// The finger on the bar at `y`: down past `GRIP_START`, the keyboard follows it (`event`, a move; at a lift, never);
+// up past it, the tint follows.
+function pullTo(y, event = null) {
+	const dy = y - grip.y
 	if (!grip.way) {
 		if (dy > GRIP_START) {
+			if (!event) return
 			// Down: the keyboard follows the finger, as a swipe on its keys takes it (from where the finger is now).
 			const id = grip.id
 			grip = null
@@ -1007,7 +1022,9 @@ function moveGrip(event) {
 		}
 		if (dy > -GRIP_START) return
 		grip.way = "up"
-		grip.y = event.clientY
+		// (From the start's threshold, wherever the browser first reported the finger past it: a flick reported in one
+		// long move, or only at its lift, counts all the way.)
+		grip.y = grip.start - GRIP_START
 		const pull = parts.pull
 		pull.removeAttribute("data-settling")
 		pull.hidden = false
@@ -1015,7 +1032,7 @@ function moveGrip(event) {
 	}
 	// Up: the tint follows the finger, full at `SEND_PULL` (faint with nothing to send), and a tap says when it is far
 	// enough to send.
-	const amount = Math.min(Math.max(-(event.clientY - grip.y) / SEND_PULL, 0), 1)
+	const amount = Math.min(Math.max(-(y - grip.y) / SEND_PULL, 0), 1)
 	const ready = Boolean(shown?.ready?.())
 	parts.pull.style.opacity = String(ready ? amount : amount * EMPTY_PULL)
 	parts.bar.style.setProperty("--pkb-pull", amount.toFixed(3))
@@ -1026,18 +1043,36 @@ function moveGrip(event) {
 	}
 }
 
-// The finger left the bar (`lifted`; else the browser took it): far enough up, the message goes, the tint flaring then
-// fading; else the tint fades back.
-function endGrip(lifted) {
-	const {way, armed} = grip
+// The finger left the bar (`lifted`, at `y` if known; else the browser took it): far enough up, the message goes, the
+// tint flaring then fading; else the tint fades back. A tap after another one soon before sends too.
+function endGrip(lifted, y = null) {
+	if (lifted && typeof y === "number" && Number.isFinite(y)) pullTo(y)
+	const {way, armed, at, start} = grip
+	const still = typeof y !== "number" || Math.abs(y - start) <= GRIP_START
 	grip = null
-	gripLifted = Date.now()
+	const now = Date.now()
+	gripLifted = now
 	const {bar, pull} = parts
 	bar.removeAttribute("data-active")
 	bar.style.removeProperty("--pkb-pull")
-	if (way !== "up") return
+	let sends = false
+	if (way !== "up") {
+		// A tap (the finger lifted where it came down, soon): the second of two quick ones sends.
+		if (!lifted || !still || now - at > GRIP_TAP_MS) return
+		if (now - gripTapped > GRIP_DOUBLE_MS) {
+			gripTapped = now
+			return
+		}
+		gripTapped = 0
+		if (!shown?.ready?.()) return
+		sends = true
+		buzz()
+		pull.removeAttribute("data-settling")
+		pull.hidden = false
+		document.documentElement.classList.add("own-keyboard-pulling")
+	}
 	pull.setAttribute("data-settling", "")
-	const sends = lifted && armed && shown?.ready?.()
+	sends ||= lifted && armed && shown?.ready?.()
 	if (sends) {
 		pull.style.opacity = "1"
 		pull.setAttribute("data-sent", "")
