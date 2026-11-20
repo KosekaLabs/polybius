@@ -174,9 +174,10 @@ pub fn chip_html(attachment: &Attachment) -> String {
 }
 
 /// A voice message's element, the same wherever it shows (alone in its message, placed in its text where it was
-/// recorded, in notes to self; the message box draws its own alike): a pill with play (pause while it plays), its
-/// bars (pressed and dragged, they go to that point; what has played shows full, the rest faint, `--played` from 0 to
-/// 1), what is left to hear (its length before it plays), its speed, and its transcript's button, which opens the
+/// recorded, in notes to self; the message box draws its own alike): a pill with play (pause while it plays) holding
+/// what is left to hear (its length before it plays; as wide as its length needs, `--length-chars`, so it never
+/// changes size), its bars (pressed and dragged, they go to that point; what has played shows full, the rest faint,
+/// `--played` from 0 to 1), its speed (as wide for every speed), and its transcript's button, which opens the
 /// transcript in a menu (`listen_for_chips`), to read: it is corrected only before it is sent, in the message box.
 /// It plays in the app's one player (`player::listen_for_voice_chips`), which keeps it showing as it goes; `from`:
 /// its message's conversation and author (none in a live draft, where it does not play). Each part says what it is
@@ -205,11 +206,10 @@ pub fn voice_chip_html(attachment: &Attachment, from: Option<(Id, Id)>) -> Strin
     let said = escape(tr("Transcript"));
     format!(
         concat!(
-            r#"<span class="voice-chip" role="group" data-voice="{id}" data-ms="{ms}"{from}{transcript}{playing} data-length="{time}" aria-label="{label}" style="--played:{played:.3}">"#,
-            r#"<button type="button" class="voice-chip-play" data-part="play" aria-label="{play}" title="{play}"></button>"#,
+            r#"<span class="voice-chip" role="group" data-voice="{id}" data-ms="{ms}"{from}{transcript}{playing} data-length="{time}" aria-label="{label}" style="--played:{played:.3};--length-chars:{chars}">"#,
+            r#"<button type="button" class="voice-chip-play" data-part="play" aria-label="{play}" title="{play}"><span class="voice-chip-time" data-part="left" aria-hidden="true">{left}</span></button>"#,
             r#"<span class="voice-chip-bars" data-part="bars" role="slider" tabindex="0" aria-label="{position}" aria-valuemin="0" aria-valuemax="{max:.0}" aria-valuenow="{at:.0}" aria-valuetext="{at_text}">"#,
             r#"<span class="voice-chip-line faint" aria-hidden="true">{bars}</span><span class="voice-chip-line full" aria-hidden="true">{bars}</span></span>"#,
-            r#"<span class="voice-chip-time" data-part="left">{left}</span>"#,
             r#"<button type="button" class="voice-chip-speed" data-part="speed" aria-label="{speed_label}" title="{speed_label}">{speed}</button>"#,
             r#"<button type="button" class="voice-chip-text" data-part="text" aria-haspopup="dialog" aria-label="{said}" title="{said}"></button>"#,
             r#"</span>"#,
@@ -218,6 +218,7 @@ pub fn voice_chip_html(attachment: &Attachment, from: Option<(Id, Id)>) -> Strin
         ms = attachment.duration_ms.unwrap_or(0),
         from = from,
         transcript = transcript,
+        chars = time.chars().count(),
         time = time,
         label = label,
         played = played,
@@ -287,6 +288,27 @@ fn is_shown(chip: &web_sys::Element) -> bool {
     shown_chip().is_some_and(|shown| js_sys::Object::is(&shown, chip))
 }
 
+/// A voice message's transcript in its menu (`said`, its paragraph, escaped), under its header: "Voice message" and its
+/// length (`length`, escaped). The transcript scrolls edge to edge of the menu, under the header and the menu's bottom
+/// edge, each over a blur gradient (`data-blur`, blur.js), as a conversation's messages pass under its header: only
+/// the header's words stay sharp over it. The message box draws the same (prompt.js, `drawPreview`).
+fn voice_said_html(length: &str, said: &str) -> String {
+    let name = crate::markdown::escape(tr("Voice message"));
+    format!(
+        concat!(
+            r#"<div class="voice-said">"#,
+            r#"<div class="voice-said-scroll">{said}</div>"#,
+            r#"<div class="voice-said-blur upper" data-blur="to top" aria-hidden="true"></div>"#,
+            r#"<div class="voice-said-blur lower" data-blur="to bottom" aria-hidden="true"></div>"#,
+            r#"<div class="voice-said-head"><span>{name}</span><span class="voice-said-length">{length}</span></div>"#,
+            r#"</div>"#,
+        ),
+        said = said,
+        name = name,
+        length = length,
+    )
+}
+
 /// Shows a chip's preview over it (under it, without the room above): the file's name and size, then the picture or a
 /// card with the file's icon and type. Shown by a tap, a tap on it opens the file.
 fn show_preview(chip: &web_sys::Element, tapped: bool) {
@@ -317,18 +339,15 @@ fn show_preview(chip: &web_sys::Element, tapped: bool) {
     hide_preview();
     let read = |name: &str| escape(&chip.get_attribute(name).unwrap_or_default());
     // A voice message's: its length, and its transcript, to read (sent, it is no longer corrected). A long one
-    // scrolls, fading softly at its edges as it goes under them (`data-scroll-edges="soft"`, blur.js).
+    // scrolls under its header ("Voice message" and its length) and the menu's bottom edge, through blur gradients as
+    // a conversation's messages pass under its header (`voice_said_html`).
     if chip.has_attribute("data-voice") {
         let said = if chip.has_attribute("data-transcript") {
-            format!(r#"<p class="file-preview-transcript" data-scroll-edges="soft">{}</p>"#, read("data-transcript"))
+            format!(r#"<p class="voice-said-text">{}</p>"#, read("data-transcript"))
         } else {
-            format!(r#"<p class="file-preview-transcript faint">{}</p>"#, escape(tr("No transcript yet.")))
+            format!(r#"<p class="voice-said-text faint">{}</p>"#, escape(tr("No transcript yet.")))
         };
-        let name = escape(tr("Voice message"));
-        element.set_inner_html(&format!(
-            r#"<div class="file-preview-name"><span>{name}</span><span class="file-preview-size">{}</span></div>{said}"#,
-            read("data-length")
-        ));
+        element.set_inner_html(&voice_said_html(&read("data-length"), &said));
         let _ = element.remove_attribute("data-tapped");
         let _ = element.remove_attribute("aria-label");
         element.set_hidden(false);
@@ -1087,17 +1106,18 @@ mod tests {
             ),
             "{html}"
         );
-        // Every part, in order: play, the bars, what is left (its length, before it plays), the speed, the
-        // transcript's button.
+        // Every part, in order: play, holding what is left (its length, before it plays), the bars, the speed, the
+        // transcript's button. Play is as wide as its length needs, for good: the time left never grows past it.
         let parts: Vec<&str> = html
             .match_indices("data-part=\"")
             .map(|(i, _)| &html[i + 11..])
             .map(|rest| &rest[..rest.find('"').unwrap()])
             .collect();
-        assert_eq!(parts, ["play", "bars", "left", "speed", "text"]);
-        assert!(html.contains(r#"data-part="left">1:16<"#), "{html}");
+        assert_eq!(parts, ["play", "left", "bars", "speed", "text"]);
+        assert!(html.contains(r#"data-part="left" aria-hidden="true">1:16</span></button>"#), "{html}");
+        assert!(html.contains("--length-chars:4"), "{html}");
         assert!(html.contains(">1×</button>"), "{html}");
-        assert!(html.contains(r#"<button type="button" class="voice-chip-play" data-part="play" aria-label="Play""#), "{html}");
+        assert!(html.contains(r#"<button type="button" class="voice-chip-play" data-part="play" aria-label="Play" title="Play"><span"#), "{html}");
         assert!(html.contains(r#"aria-haspopup="dialog""#));
         // Its bars: two lines of all of them, the same rhythm as its message's before.
         assert_eq!(html.matches(r#"<span style="height:"#).count(), 2 * VOICE_BARS);

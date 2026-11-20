@@ -38,10 +38,10 @@
 // as its player goes (`data-playing`, `--played`, what is left and the speed) on the chips with its `data-voice`.
 //
 // A voice message being recorded (`setRecording`, from idle to recording) shows in the text where the caret was, as a
-// chip of its own: its time running, stop (`onRecord`, as the record button) and throw it away (`onDiscard`); the box
-// stays, to write beside it. It is no file of the content: while it records, `voiceAt` says where it is (in characters
+// chip of its own: its time running, and throw it away (`onDiscard`); the record button stops it (`onRecord`), and the
+// box stays, to write beside it. It is no file of the content: while it records, `voiceAt` says where it is (in characters
 // of the text, as sent), so that a message sent meanwhile places it there. Stopped, it waits for its voice message,
-// which takes its place as it comes (`insertFile`).
+// which takes its place as it comes (`insertFile`), a space after it unless one follows already (`spaceAfter`).
 //
 // Parties are [{username, name, role, picture, initials, tone, agent}]: the handle a mention writes, the name shown,
 // the role in small text, and the face (the picture's address; else an agent's star; else the initials on gradient
@@ -723,11 +723,12 @@ function barHeights(seconds) {
 	return heights
 }
 
-// Whether a file is the voice message being recorded in the box (`setRecording`): its chip shows its time running,
-// stop and throw away; it is no file of the content (`getContent` says where it is, `voiceAt`).
+// Whether a file is the voice message being recorded in the box (`setRecording`): its chip shows its time running and
+// throw away (the record button stops it); it is no file of the content (`getContent` says where it is, `voiceAt`).
 const isRecording = (file) => !!file && file.recording === true
 
-// A part of a voice message's chip, named by `data-part` (play, bars, speed, text; stop and discard while it records).
+// A part of a voice message's chip, named by `data-part` (play, left, bars, speed, text; time and discard while it
+// records).
 function part(cls, name, label) {
 	const node = element("span", cls)
 	node.dataset.part = name
@@ -801,8 +802,8 @@ function drawChip(chip, file) {
 }
 
 // Draws a voice message's chip as its message shows it (`attachments::voice_chip_html`): play (pause while it plays,
-// `data-playing`), its bars (filling as it plays, `--played`; both set by the host as its player goes, which also
-// writes what is left and the speed), what is left to hear (its length before it plays), its speed and its
+// `data-playing`) holding what is left to hear (its length before it plays), its bars (filling as it plays,
+// `--played`; both set by the host as its player goes, which also writes what is left and the speed), its speed and its
 // transcript's button, which shows its preview as a menu, where it can be corrected before it is sent. `data-voice` names it once it is uploaded.
 function drawVoice(chip, face, type, file) {
 	const seconds = file.voice_ms / 1000
@@ -817,7 +818,14 @@ function drawVoice(chip, face, type, file) {
 	chip.dataset.ms = String(file.voice_ms)
 	if (face.dataset.drawn === time) return
 	face.dataset.drawn = time
-	face.replaceChildren(part("pbx-voice-play", "play", tr("Play")))
+	// (Play holds what is left to hear, as wide as its length needs for good: the time left never grows past it.)
+	chip.style.setProperty("--length-chars", String(time.length))
+	const play = part("pbx-voice-play", "play", tr("Play"))
+	const left = part("pbx-voice-time", "left")
+	left.setAttribute("aria-hidden", "true")
+	left.textContent = time
+	play.append(left)
+	face.replaceChildren(play)
 	type.removeAttribute("data-type")
 	const line = (cls) => {
 		const bars = element("span", `pbx-voice-line ${cls}`)
@@ -835,20 +843,17 @@ function drawVoice(chip, face, type, file) {
 	bars.setAttribute("aria-valuemax", String(Math.round(seconds)))
 	bars.setAttribute("aria-valuenow", "0")
 	bars.append(line("faint"), line("full"))
-	// (What is left to hear: its length until it plays, then counting down, written by the host's player.)
-	const left = part("pbx-voice-time", "left")
-	left.textContent = time
 	const speed = part("pbx-voice-speed", "speed", tr("Playback speed"))
 	speed.textContent = "1×"
 	const text = part("pbx-voice-text", "text", tr("Transcript"))
 	text.setAttribute("aria-haspopup", "dialog")
 	text.append(icon("subtitles"))
-	type.replaceChildren(bars, left, speed, text)
+	type.replaceChildren(bars, speed, text)
 }
 
 // Draws the voice message being recorded, where it goes in the text: a red dot, its sound bars moving, its time
-// (`voice_label`, set as it runs), stop (it then becomes the voice message, in its place) and throw it away. Once
-// stopped, it waits a moment for its voice message (`finishing`).
+// (`voice_label`, set as it runs) and throw it away. The record button stops it (it then becomes the voice message, in
+// its place): no stop of its own beside it. Once stopped, it waits a moment for its voice message (`finishing`).
 function drawRecording(chip, face, type, file) {
 	chip.classList.add("pbx-rec-chip")
 	chip.classList.remove("pbx-voice")
@@ -865,33 +870,44 @@ function drawRecording(chip, face, type, file) {
 		const bars = element("span", "pbx-rec-bars")
 		bars.setAttribute("aria-hidden", "true")
 		for (let i = 0; i < 5; i++) bars.append(element("span"))
-		const stop = part("pbx-rec-stop", "stop", tr("Put it in the message"))
 		const discard = part("pbx-rec-discard", "discard", tr("Throw the recording away"))
 		discard.append(icon("close"))
-		type.replaceChildren(bars, part("pbx-rec-time", "time"), stop, discard)
+		type.replaceChildren(bars, part("pbx-rec-time", "time"), discard)
 	}
 	const shown = type.querySelector(".pbx-rec-time")
 	if (shown && shown.textContent !== time) shown.textContent = time
 }
 
 // Draws the preview of a file: its name and size above, then the picture, or a card with its icon and type. `placed`
-// is called once a picture is in, since its size moves the preview. A voice message's shows its transcript, which
-// fades softly at its edges as it scrolls under them (`data-scroll-edges="soft"`, blur.js), and, with `correct`
-// (still in the box, its transcript made), "Correct it".
+// is called once a picture is in, since its size moves the preview. A voice message's shows its transcript under its
+// header ("Voice message" and its length): it scrolls edge to edge of the menu, under the header and the menu's bottom
+// edge, each over a blur gradient (`data-blur`, blur.js; styled in Polybius's styles.css, `.voice-said`, as a sent
+// message's, `attachments::voice_said_html`); and, with `correct` (still in the box, its transcript made), "Correct
+// it" under it.
 function drawPreview(preview, file, placed, correct) {
 	if (isVoice(file)) {
-		const name = element("div", "pbx-preview-name")
-		const label = element("span")
-		label.textContent = tr("Voice message")
-		const length = element("span", "pbx-preview-size")
-		length.textContent = clockText(file.voice_ms / 1000)
-		name.append(label, length)
-		const said = element("p", "pbx-preview-transcript")
+		const box = element("div", "voice-said")
+		const scroll = element("div", "voice-said-scroll")
+		const said = element("p", "voice-said-text")
 		const transcript = typeof file.transcript === "string" ? file.transcript.trim() : ""
 		said.textContent = transcript || tr("No transcript yet.")
 		said.toggleAttribute("data-none", !transcript)
-		if (transcript) said.setAttribute("data-scroll-edges", "soft")
-		preview.replaceChildren(name, said)
+		if (!transcript) said.classList.add("faint")
+		scroll.append(said)
+		const blur = (where, direction) => {
+			const field = element("div", `voice-said-blur ${where}`)
+			field.setAttribute("data-blur", direction)
+			field.setAttribute("aria-hidden", "true")
+			return field
+		}
+		const head = element("div", "voice-said-head")
+		const label = element("span")
+		label.textContent = tr("Voice message")
+		const length = element("span", "voice-said-length")
+		length.textContent = clockText(file.voice_ms / 1000)
+		head.append(label, length)
+		box.append(scroll, blur("upper", "to top"), blur("lower", "to bottom"), head)
+		preview.replaceChildren(box)
 		if (correct && transcript) {
 			const button = element("button", "pbx-preview-correct")
 			button.type = "button"
@@ -2702,13 +2718,12 @@ function mount(host, options) {
 	listen(document, "pointercancel", endScrub)
 
 	// A part of a voice message's chip pressed (a tap, or a click): play (or anywhere on it but its other parts), its
-	// speed, its transcript (its preview, as a menu); while it records, stop (it goes into the text) or throw it away.
+	// speed, its transcript (its preview, as a menu); while it records, throw it away (the record button stops it).
 	function pressVoice(chip, name) {
 		const file = chip[FILE]
 		if (isRecording(file)) {
 			if (file.finishing || disabled) return
-			if (name === "stop") notify("onRecord")
-			else if (name === "discard") discardRecording()
+			if (name === "discard") discardRecording()
 			return
 		}
 		if (name === "bars") return
@@ -3073,6 +3088,7 @@ function mount(host, options) {
 			for (const chip of editor.querySelectorAll(".pbx-chip")) if (chip[FILE] === file) drawChip(chip, file)
 			refresh()
 			emit()
+			spaceAfter(file)
 			return
 		}
 		const file = copyFile(description)
@@ -3080,6 +3096,29 @@ function mount(host, options) {
 		// On touch, focusing would raise the keyboard unasked.
 		if (!disabled && !isTouch() && !focused()) editor.focus({preventScroll: true})
 		edit(offset, offset, insert, [file], "file", collapsed(offset + insert.length))
+	}
+
+	// A space after a voice message just recorded, unless one follows it already, so that what is typed next stands
+	// apart from it: the caret, if it was against the chip, goes after the space.
+	function spaceAfter(file) {
+		const index = model.files.indexOf(file)
+		if (index < 0) return
+		let at = -1
+		for (let i = 0, seen = -1; i < model.text.length; i++) {
+			if (model.text[i] !== OBJECT || ++seen !== index) continue
+			at = i
+			break
+		}
+		if (at < 0) return
+		const next = model.text[at + 1]
+		if (next === " " || next === "\t" || next === "\u00a0") return
+		const now = (focused() && !lifting && readSelection()) || remembered
+		const moved = (offset) => (offset > at ? offset + 1 : offset)
+		const range =
+			!now || (now.start === at + 1 && now.end === at + 1)
+				? collapsed(at + 2)
+				: {start: moved(now.start), end: moved(now.end), backward: !!now.backward}
+		edit(at + 1, at + 1, " ", [], "file", range)
 	}
 
 	// ---- The voice message being recorded, in the text -------------------------------------------------------------

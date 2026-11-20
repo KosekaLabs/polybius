@@ -561,7 +561,7 @@ pub async fn serve(
 }
 
 /// `PATCH /api/attachments/{id}`: corrects a voice message's transcript, while it is still its sender's, in their
-/// message box: once sent, a transcript stays as it was sent (Amon, 2026-11-20).
+/// message box: once sent, a transcript stays as it was sent.
 pub async fn edit_transcript(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,

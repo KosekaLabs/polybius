@@ -489,14 +489,17 @@ function mountVoice(P, text, files, extra = {}) {
 	return {box, host, editor, heard, named, parts, part, click, tap, place, flush, shown}
 }
 
-await test("a voice message in the box is the element its message shows: play, bars, time left, speed, transcript", () => {
+await test("a voice message in the box is the element its message shows: play with the time left, bars, speed, transcript", () => {
 	const b = mountVoice(linux, "hi @F", [voiceOf(5)])
 	const chip = b.editor.querySelector(".pbx-chip")
 	assert.ok(chip.classList.contains("pbx-voice"))
 	assert.equal(chip.getAttribute("data-voice") ?? chip.dataset.voice, "5")
-	assert.deepEqual(b.parts(chip), ["play", "bars", "left", "speed", "text"])
-	// (No total beside it: what is left, its length before it plays, says how long it is.)
+	assert.deepEqual(b.parts(chip), ["play", "left", "bars", "speed", "text"])
+	// (No total beside it: what is left, its length before it plays, says how long it is, in play, which is as wide as
+	// its length needs for good.)
 	assert.equal(b.part(chip, "left").textContent, "1:16")
+	assert.ok(b.part(chip, "play").contains(b.part(chip, "left")))
+	assert.equal(chip.style.getPropertyValue("--length-chars"), "4")
 	assert.equal(b.part(chip, "length"), null)
 	assert.equal(b.part(chip, "speed").textContent, "1×")
 	// Its bars: all 28 of them, as its message draws them, in two lines (faint, and full as it plays).
@@ -568,9 +571,14 @@ await test("in the box, before it is sent, a voice message's transcript is corre
 	b.click(b.part(b.editor.querySelector(".pbx-chip"), "text"))
 	const plainPreview = b.host.querySelector(".pbx-preview")
 	assert.equal(plainPreview.querySelector("[data-correct]"), null)
-	// The menu is pressed into (its transcript scrolls), and fades softly at its edges as it does.
+	// The menu is pressed into (its transcript scrolls), under its header and its bottom edge, each over a blur
+	// gradient; only the header's words over it.
 	assert.ok(plainPreview.hasAttribute("data-menu"))
-	assert.equal(plainPreview.querySelector(".pbx-preview-transcript").getAttribute("data-scroll-edges"), "soft")
+	const said = plainPreview.querySelector(".voice-said")
+	assert.equal(said.querySelector(".voice-said-blur.upper").getAttribute("data-blur"), "to top")
+	assert.equal(said.querySelector(".voice-said-blur.lower").getAttribute("data-blur"), "to bottom")
+	assert.equal(said.querySelector(".voice-said-head").textContent, "Voice message1:16")
+	assert.equal(said.querySelector(".voice-said-text").textContent, "hello there")
 	b.box.destroy()
 	const chip = box2.editor.querySelector(".pbx-chip")
 	const preview = box2.host.querySelector(".pbx-preview")
@@ -592,7 +600,7 @@ await test("in the box, before it is sent, a voice message's transcript is corre
 	box2.box.updateFile("v6", {pending: false, transcript: ""})
 	box2.click(box2.part(box2.editor.querySelector(".pbx-chip"), "text"))
 	assert.equal(preview.querySelector("[data-correct]"), null)
-	assert.equal(preview.querySelector(".pbx-preview-transcript").hasAttribute("data-scroll-edges"), false)
+	assert.ok(preview.querySelector(".voice-said-text").classList.contains("faint"))
 	// Corrected by the host: the menu shows the new one.
 	box2.box.updateFile("v6", {transcript: "hello, there"})
 	assert.ok(preview.textContent.includes("hello, there"), preview.textContent)
@@ -605,7 +613,8 @@ await test("a recording shows in the text where the caret was, the box staying t
 	b.box.setRecording({state: "recording", label: "0:00"})
 	const chip = b.editor.querySelector(".pbx-rec-chip")
 	assert.ok(chip, "its chip is in the text")
-	assert.deepEqual(b.parts(chip), ["time", "stop", "discard"])
+	// Its time and throw it away: no stop of its own, the record button stops it.
+	assert.deepEqual(b.parts(chip), ["time", "discard"])
 	assert.equal(b.host.querySelector(".pbx-rec").hidden, true, "no pill of its own among the buttons")
 	assert.ok(b.host.querySelector(".pbx").hasAttribute("data-ready"), "something to send")
 	// What is written is unchanged; where it records is said.
@@ -659,19 +668,34 @@ await test("stopped for real, then recording again later: the new recording is a
 	b.box.destroy()
 })
 
+await test("a voice message just recorded is followed by a space, to write on apart from it", () => {
+	const b = mountVoice(linux, "hello", [])
+	b.place(5)
+	b.box.setRecording({state: "recording", label: "0:03"})
+	b.box.setRecording({state: "idle", label: ""})
+	b.box.insertFile({key: "u1", name: "voice.webm", mime: "audio/webm", size: 9, kind: "file", voice_ms: 3000, pending: true})
+	assert.equal(b.shown(), "hello @F ")
+	b.box.destroy()
+	// Where a space follows already, none more.
+	const c = mountVoice(linux, "hello world", [])
+	c.place(5)
+	c.box.setRecording({state: "recording", label: "0:03"})
+	c.box.setRecording({state: "idle", label: ""})
+	c.box.insertFile({key: "u2", name: "voice.webm", mime: "audio/webm", size: 9, kind: "file", voice_ms: 3000, pending: true})
+	assert.equal(c.shown(), "hello @F world")
+	c.box.destroy()
+})
+
 await test("stopped, a recording becomes its voice message in its place; undo never brings the recording back", () => {
 	const b = mountVoice(linux, "hello world", [])
 	b.place(5)
 	b.box.setRecording({state: "recording", label: "0:03"})
 	const chip = b.editor.querySelector(".pbx-rec-chip")
-	b.click(b.part(chip, "stop"))
-	assert.equal(b.named("onRecord").length, 1, "stop ends it, as the record button does")
+	// (The record button stopped it.)
 	b.box.setRecording({state: "idle", label: ""})
 	assert.ok(chip.hasAttribute("data-finishing"), "it waits for its voice message")
-	b.click(b.part(chip, "stop"))
 	b.click(b.part(chip, "discard"))
-	assert.equal(b.named("onRecord").length, 1, "waiting, it does nothing")
-	assert.equal(b.named("onDiscard").length, 0)
+	assert.equal(b.named("onDiscard").length, 0, "waiting, it does nothing")
 	// Its voice message comes (uploading), and takes its place.
 	b.box.insertFile({key: "u1", name: "voice.webm", mime: "audio/webm", size: 9, kind: "file", voice_ms: 3000, pending: true})
 	assert.equal(b.editor.querySelector(".pbx-rec-chip"), null)
