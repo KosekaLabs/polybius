@@ -451,11 +451,15 @@ impl Layout {
         self.home().unwrap_or_else(|| self.data()).join("models")
     }
 
-    /// Where the installation keeps the headless browser its agents browse with (`engine/`, downloaded on first use),
-    /// its profile while it runs (`profile/`, emptied at each start) and the agents' tabs (`tabs.json`): beside the
-    /// models.
+    /// Where the installation keeps the headless browser its agents browse with (`engine/`, downloaded on first use)
+    /// and its profile while it runs (`profile/`, emptied at each start): beside the models, for all its workspaces.
     pub fn browser(&self) -> PathBuf {
         self.home().unwrap_or_else(|| self.data()).join("browser")
+    }
+
+    /// Where the workspace keeps its agents' browser tabs.
+    pub fn browser_tabs(&self) -> PathBuf {
+        self.root().join("browser-tabs.json")
     }
 
     /// Where attachments are kept, each named by its id.

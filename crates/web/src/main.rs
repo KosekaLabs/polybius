@@ -9,6 +9,7 @@ mod approvals;
 mod archive;
 mod archived_reading;
 mod attachments;
+mod browser_tabs;
 mod builds;
 mod channels;
 mod chat;

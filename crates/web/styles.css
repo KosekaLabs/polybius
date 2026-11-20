@@ -6187,3 +6187,54 @@
 	user-select: text;
 	-webkit-touch-callout: default;
 }
+
+/* An agent's browser tab, watched live (`browser_tabs.rs`): the page as the server's browser draws it, in the tab's
+   window's proportions, a ring where the agent clicked and what it typed over it. */
+.browser-screen {
+	position: relative;
+	overflow: hidden;
+	border-radius: 0.75rem;
+	border: 1px solid rgb(var(--border));
+	aspect-ratio: 1280 / 800;
+}
+.browser-frame {
+	display: block;
+	width: 100%;
+	height: 100%;
+	object-fit: contain;
+}
+.browser-ring {
+	position: absolute;
+	width: 2.25rem;
+	height: 2.25rem;
+	margin: -1.125rem 0 0 -1.125rem;
+	border-radius: 9999px;
+	border: 3px solid rgb(var(--accent));
+	background: color-mix(in srgb, rgb(var(--accent)) 18%, transparent);
+	pointer-events: none;
+	animation: browser-ring 1.6s ease-out forwards;
+}
+@keyframes browser-ring {
+	from {
+		transform: scale(0.4);
+		opacity: 1;
+	}
+	to {
+		transform: scale(1.4);
+		opacity: 0;
+	}
+}
+.browser-typed {
+	position: absolute;
+	max-width: 60%;
+	transform: translate(-50%, -130%);
+	padding: 0.125rem 0.5rem;
+	border-radius: 0.5rem;
+	background: rgb(var(--accent));
+	color: rgb(var(--bg));
+	font-size: 0.75rem;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	pointer-events: none;
+}

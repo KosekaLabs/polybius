@@ -74,6 +74,8 @@ pub enum Dialog {
     /// A channel's document whose link was followed by someone not in that channel: they have no access
     /// (`doc_links`).
     NoAccess,
+    /// An agent's browser tab, watched live (`browser_tabs`).
+    BrowserTab(u32),
 }
 
 /// What a conversation shows: its messages, or its files (its notes, and its repository's code, history and branches).
@@ -337,6 +339,8 @@ pub struct Store {
     /// Counts the changes to the terminals on the server (one opened, closed or ended, from any device), so each device
     /// reads their list again.
     pub terminals_version: Signal<u32>,
+    /// Bumped whenever an agent's browser tabs change (`Event::BrowserTabsChanged`): its list, shown, is read again.
+    pub browser_tabs_version: Signal<(Id, u32)>,
     /// The person whose devices changed last, and how many changes there were: what lists their devices reads them again.
     pub devices_changed: Signal<(Id, u32)>,
     /// A comment on a line to show in its pull request's changes, asked for from its thread.
@@ -456,6 +460,7 @@ impl Store {
             comments_version: create_signal(0),
             archived_version: create_signal(0),
             terminals_version: create_signal(0),
+            browser_tabs_version: create_signal((0, 0)),
             devices_changed: create_signal((0, 0)),
             code_focus: create_signal(None),
             review_drafts: create_signal(HashMap::new()),
@@ -1055,6 +1060,7 @@ impl Store {
             }
             Event::ArchivedChanged => self.archived_version.update(|v| *v += 1),
             Event::TerminalsChanged => self.terminals_version.update(|v| *v = v.wrapping_add(1)),
+            Event::BrowserTabsChanged { agent } => self.browser_tabs_version.update(|v| *v = (agent, v.1.wrapping_add(1))),
             Event::UpdateAvailable { available } => self.update_available.set(available),
             Event::UpdateUnderWay => self.updates_started.set(self.updates_started.get_untracked().wrapping_add(1)),
             Event::MonitorHolders(holders) => {

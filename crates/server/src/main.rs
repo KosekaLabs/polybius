@@ -422,6 +422,7 @@ fn api() -> Router<AppState> {
         .route("/live", get(live::connect))
         .merge(terminal::routes(terminal::shared()))
         .merge(monitor::routes())
+        .merge(browser::watching::routes())
 }
 
 /// Held while a process uses a workspace (an exclusive lock on its lock file): never two at once, the server and a

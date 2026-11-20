@@ -4,6 +4,29 @@ Open requests for Polybius, newest batch first. From 2026-11-18 they are **Monda
 
 **Before any change:** read `AGENTS.md` (its rules, among them "Content flows behind, never cut"), `Base.md`, `Blueprint.md` and the end of `Log.md`, and understand the parts of the code a request touches before writing any (Amon's wish: a thorough understanding first).
 
+## 2026-11-20, from Amon (12:58 UTC, msg 2566, from his phone; screenshots in Monday's inbox 2566)
+
+0. **Writing apart from executing** in the live activity: writing or creating a file (with content) is writing, never executing.
+1. **Voice messages' times:** the countdown on the play button's left, the length on its right. The length measured right (it went wrong before), and kept from the recording's creation; the lengths kept wrong before, corrected.
+2. **A loud click at the start, and 1–2 s before it plays:** preload the audio (or its beginning) when it comes into view, or earlier.
+3. **No voice message plays on his phone:** an error right after play (his IMG_2708).
+4. **Actions on press, undone:** the record button (and anything else) acts on a click again, not as the finger goes down; remove the press mechanism everywhere.
+5. **The caret** in the message box sometimes jumps and disappears when moved to the box's edge.
+6. **The send bar** (phones only) shows only while the keyboard is up; tapping it sends the message. Some words hide in the box and sentences show cut, until one writes on.
+7. **Changing the theme on a phone:** the header's blur vanishes for a second and the screen freezes meanwhile (maybe on a computer too).
+8. **The terminal's plus button** (his IMG_2702): like the code blocks' Copy and Run buttons; as far from the right edge as from the top.
+9. **An attachment's preview** on a phone does not always open next to it.
+10. **Agents see people's devices** through their tools.
+11. **Everything put into an agent's context is timestamped**, in the server's local time: every notice, every tool result.
+12. **A message read by an agent** carries its content, its time (when sent) and the device it was sent from; a message's notice too.
+13. **The idle rollover, a setting per agent** (1K steps, 100K–1000K, 250K by default), as the context window.
+14. **Tables on a phone** (his IMG_2706): made for swiping sideways.
+15. **Scrolling stays in its element:** at its edge it never carries on into the parent or a neighbour.
+16. **Controls never resize as their value changes** (the settings' choice buttons): a size fitting every value, or another clean design.
+17. **Pages in a channel's Files** have no header and fill their pane; on a phone, pulled down from the pane's top to put them away.
+18. **Files' history on a phone** has no way back out.
+19. **A swipe from the screen's left edge** still goes back like a browser (his IMG_2704), maybe the right one too.
+
 ## 2026-11-19, from Amon (00:36–01:11 UTC), first of all
 
 2. **Notices and tools, everywhere (Amon, 00:49 and 01:11, a principle for every agent):** whatever Polybius can tell an agent, it tells as a very small notice in its context, and the agent can also ask for the same thing with a tool (as a message's notice and `read`; someone writing to it and `presence`). His three ideas are built (`Log.md`, 14:35: its sessions' ends across sessions, a branch of its merged by someone, a card it waits on decided). Keep expanding it, and build any other tool that makes agents more capable.
