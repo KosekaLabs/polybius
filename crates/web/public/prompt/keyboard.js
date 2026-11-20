@@ -265,6 +265,7 @@ let repeatTimer = 0
 let drag = null // a finger taking the keyboard down: {id, from, offset, trail}
 let grip = null // a finger on the bar above it: {id, y, way ("up", or none yet), armed}
 let gripLifted = 0 // when a finger last left the bar (its click sends nothing more)
+let gripTouched = 0 // when a finger last came down on the bar, whatever it then did (a tap on it never sends)
 let slide = {up: false, timer: 0, room: 0}
 let tap = null // a finger down outside the keyboard and the box: {x, y, time, target}
 let refreshFrame = 0
@@ -527,6 +528,7 @@ function keyFor(event) {
 }
 
 function onKeyDown(event) {
+	if (event.target?.closest?.(".pkb-grip")) gripTouched = Date.now()
 	if (!shown) return
 	// A first finger down (none other on the screen) while a gesture is still held: that gesture's lift never came (it
 	// went elsewhere, or the browser dropped it). It is let go of, so the keyboard never stays stuck on it.
@@ -730,9 +732,11 @@ function onKeyCancel(event) {
 let lastPressed = null
 
 function onKeyClick(event) {
-	// (The bar, tapped by a screen reader: it sends. A finger's lift from it sends nothing more.)
+	// (The bar, activated by a screen reader, with no finger on it: it sends. A finger's tap on it never does, only its
+	// swipe up: Amon, 2026-11-20.)
 	if (event.target.closest?.(".pkb-grip")) {
-		if (!grip && !drag && !presses.size && Date.now() - gripLifted > 800 && shown?.ready?.()) shown.send()
+		const fingered = Date.now() - Math.max(gripLifted, gripTouched) < 1000
+		if (!grip && !drag && !presses.size && !fingered && shown?.ready?.()) shown.send()
 		return
 	}
 	const button = event.target.closest?.(".pkb-key")

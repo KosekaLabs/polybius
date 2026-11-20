@@ -1280,6 +1280,7 @@ function mount(host, options) {
 
 	function refresh() {
 		placeholder.toggleAttribute("data-shown", editor.textContent.length === 0 && !lifting)
+		markOverflow()
 		updateReady()
 		markSelectedChips()
 		refreshPreview()
@@ -2035,6 +2036,11 @@ function mount(host, options) {
 		return start
 	}
 
+	// Whether the text is longer than the box shows, so that it scrolls (its edges fade only then: prompt.css).
+	function markOverflow() {
+		root.toggleAttribute("data-overflows", editor.scrollHeight > editor.clientHeight + 1)
+	}
+
 	// Scrolls the text just enough that the caret is in full view, clear of the faded edges. Whether it scrolled.
 	function keepInView(spot) {
 		if (editor.scrollHeight <= editor.clientHeight) return false
@@ -2063,7 +2069,10 @@ function mount(host, options) {
 		const view = editor.getBoundingClientRect()
 		if (spot.top < view.top - 1 || spot.top + spot.height > view.bottom + 1) return hideCaret()
 		const box = root.getBoundingClientRect()
-		const x = spot.x - box.left - 1
+		// Never past the text's own sides: a space where a line wraps hangs past the right one (and a browser may
+		// measure it there), and the caret after it went out of the box, out of sight.
+		const inner = view.left + (editor.clientLeft || 0)
+		const x = clamp(spot.x, inner, inner + (editor.clientWidth || Infinity)) - box.left - 1
 		const y = spot.top - box.top
 		const glide = caretShown && Math.abs(x - caretX) <= 40 && Math.abs(y - caretY) <= 2
 		caret.style.transition = glide ? "transform 0.09s cubic-bezier(0.16, 1, 0.3, 1)" : "none"
@@ -2565,6 +2574,7 @@ function mount(host, options) {
 	})
 	listen(window, "resize", () => {
 		scrollEdge = null
+		markOverflow()
 		placePreview()
 		scheduleCaret(false)
 	})
@@ -2578,6 +2588,9 @@ function mount(host, options) {
 		}
 		markSelectedChips()
 		scheduleCaret(true)
+		// The system's caret (a phone's own keyboard), moved to the box's edge, is brought clear of its faded edges, as
+		// the drawn one is: under them it went out of sight.
+		if (isTouch() && !drawsCaret && focused() && !composing && !lifting && selectionInEditor()?.isCollapsed) revealCaret()
 		updateMentions(false)
 	})
 
