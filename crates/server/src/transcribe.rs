@@ -1,10 +1,11 @@
 //! Voice messages transcribed on the server itself, so no recording leaves it: Whisper (OpenAI's speech-to-text model,
 //! open weights under the MIT licence), run in Rust (candle) on the processor, on two threads, one recording at a time.
 //!
-//! - **The model** is an admin's choice (Settings → Transcription): off, tiny, base (the default) or small, each the
-//!   multilingual one. Its files (`config.json`, `tokenizer.json`, `model.safetensors`) are downloaded once from its
+//! - **The model** is an admin's choice (Settings → Transcription): off, tiny, base (the default), small, medium or
+//!   large v3 turbo, each the multilingual one (large v3's hears 128 mel bands, the others 80). Its files (`config.json`, `tokenizer.json`, `model.safetensors`) are downloaded once from its
 //!   page on Hugging Face into the installation's `models/whisper-<size>/` (at once when it is chosen, else when a
-//!   voice message first needs it), and the model is kept in memory once loaded, for the next recording.
+//!   voice message first needs it), and the model is kept in memory once loaded, for the next recording, until
+//!   none has come for a quarter of an hour (`IDLE`).
 //! - **A recording** is decoded (WebM or Ogg with Opus: a computer's or an Android phone's; MP4 with AAC: an iPhone's;
 //!   WAV), made mono at 16 kHz, cut into 30-second windows, and each window is transcribed greedily in the language
 //!   Whisper hears in it; a window it hears no speech in gives nothing.
@@ -41,6 +42,13 @@ const THREADS: usize = 2;
 const MOST_TOKENS: usize = 224;
 /// Past this likelihood of no speech in a window, it gives nothing (Whisper's own threshold).
 const NO_SPEECH: f64 = m::NO_SPEECH_THRESHOLD;
+
+/// How long a model stays in memory with no recording to transcribe: the larger ones hold gigabytes of the server's
+/// shared memory, so an idle one is let go of, and loaded again with the next voice message.
+const IDLE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// Each recording transcribed counts here: a model is let go of only if none came during its `IDLE`.
+static USES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// What the admins see of it besides the model chosen: the model in memory, a download under way, the last problem.
 #[derive(Default)]
@@ -176,7 +184,23 @@ pub async fn transcript(state: &AppState, path: &Path) -> Result<String, String>
     if let Err(problem) = &done {
         status().problem = Some(problem.clone());
     }
+    let this = USES.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    tokio::spawn(async move {
+        tokio::time::sleep(IDLE).await;
+        if USES.load(std::sync::atomic::Ordering::SeqCst) == this {
+            let_go();
+        }
+    });
     done
+}
+
+/// Lets go of the model in memory, unless a recording is going through it (it stays: its own idle time comes after).
+fn let_go() {
+    if let Ok(mut engine) = ENGINE.try_lock()
+        && engine.take().is_some()
+    {
+        status().loaded = None;
+    }
 }
 
 /// What the admins see: the model chosen, those downloaded, the one in memory, a download, the last problem.
@@ -416,7 +440,13 @@ impl Tokens {
 
     /// The languages' tokens (`<|en|>`, `<|fr|>`…), between the start and the task tokens.
     fn languages(&self, start: u32, task: u32) -> Vec<u32> {
-        let mut ids: Vec<u32> = self.special.values().copied().filter(|id| *id > start && *id < task).collect();
+        // (Only `<|xx|>` and `<|xxx|>`: `<|translate|>` sits there too.)
+        let mut ids: Vec<u32> = self
+            .special
+            .iter()
+            .filter(|(name, id)| **id > start && **id < task && name.len() <= "<|haw|>".len())
+            .map(|(_, id)| *id)
+            .collect();
         ids.sort_unstable();
         ids
     }
@@ -453,8 +483,11 @@ impl Engine {
         let config: Config = serde_json::from_slice(&read("config.json")?).map_err(|e| e.to_string())?;
         let tokens = Tokens::parse(&String::from_utf8_lossy(&read("tokenizer.json")?))?;
         let device = Device::Cpu;
-        let weights =
-            VarBuilder::from_buffered_safetensors(read("model.safetensors")?, m::DTYPE, &device).map_err(|e| e.to_string())?;
+        // (Mapped rather than read whole: the larger models' files are gigabytes, and the server's memory is shared.)
+        // SAFETY: a model's files are only ever written as `.part` files then renamed (`ensure`), never in place, so the
+        // file mapped does not change while it is read.
+        let weights = unsafe { VarBuilder::from_mmaped_safetensors(&[dir.join("model.safetensors")], m::DTYPE, &device) }
+            .map_err(|e| format!("model.safetensors: {e}"))?;
         let whisper = Whisper::load(&weights, config.clone()).map_err(|e| e.to_string())?;
         let (start, transcribe) = (tokens.id(m::SOT_TOKEN)?, tokens.id(m::TRANSCRIBE_TOKEN)?);
         let no_timestamps = tokens.id(m::NO_TIMESTAMPS_TOKEN)?;
@@ -635,7 +668,8 @@ mod tests {
         assert_eq!(tokens.text(&[0, 1]), "Hello world");
         assert_eq!(tokens.text(&[2, 3]), " café");
         assert_eq!(tokens.id("<|endoftext|>").unwrap(), 10);
-        assert_eq!(tokens.languages(11, 15), [12, 13, 14]);
+        // (The task between them, `<|translate|>`, is no language.)
+        assert_eq!(tokens.languages(11, 15), [12, 13]);
     }
 
     #[test]
@@ -659,7 +693,7 @@ mod tests {
     }
 
     /// A recording transcribed for real, when a model's files are at hand (`POLYBIUS_WHISPER_TEST`: the folder of a
-    /// model's files, with a recording `sample.wav` of known words beside it, `sample.txt`).
+    /// model's files, any size, with a recording `sample.wav` of known words beside it, `sample.txt`).
     #[test]
     #[ignore = "needs a model's files"]
     fn a_recording_is_transcribed() {
@@ -668,6 +702,13 @@ mod tests {
         let audio = decode(&dir.join("sample.wav")).unwrap();
         let text = engine.transcribe(&audio).unwrap();
         let expected = std::fs::read_to_string(dir.join("sample.txt")).unwrap();
-        assert_eq!(text.trim(), expected.trim());
+        // (Word for word; models differ in their commas.)
+        let words = |text: &str| -> Vec<String> {
+            text.split_whitespace()
+                .map(|w| w.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase())
+                .filter(|w| !w.is_empty())
+                .collect()
+        };
+        assert_eq!(words(&text), words(&expected), "{text}");
     }
 }

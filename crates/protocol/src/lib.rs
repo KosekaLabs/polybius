@@ -757,10 +757,14 @@ pub enum SpeechModel {
     #[default]
     Base,
     Small,
+    Medium,
+    /// Large v3 Turbo: large v3's listening with a lighter writing, the most accurate (French included).
+    Turbo,
 }
 
 impl SpeechModel {
-    pub const ALL: [SpeechModel; 4] = [SpeechModel::Off, SpeechModel::Tiny, SpeechModel::Base, SpeechModel::Small];
+    pub const ALL: [SpeechModel; 6] =
+        [SpeechModel::Off, SpeechModel::Tiny, SpeechModel::Base, SpeechModel::Small, SpeechModel::Medium, SpeechModel::Turbo];
 
     /// Its name, as kept and as its files are named (`base`).
     pub fn name(self) -> &'static str {
@@ -769,6 +773,8 @@ impl SpeechModel {
             SpeechModel::Tiny => "tiny",
             SpeechModel::Base => "base",
             SpeechModel::Small => "small",
+            SpeechModel::Medium => "medium",
+            SpeechModel::Turbo => "large-v3-turbo",
         }
     }
 
@@ -783,6 +789,8 @@ impl SpeechModel {
             SpeechModel::Tiny => 151_000_000,
             SpeechModel::Base => 290_000_000,
             SpeechModel::Small => 967_000_000,
+            SpeechModel::Medium => 3_056_000_000,
+            SpeechModel::Turbo => 1_618_000_000,
         }
     }
 }
