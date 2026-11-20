@@ -28,13 +28,22 @@ pub const TOOLS: [&str; 13] = [
 
 /// Does what a browser tool is called for.
 pub async fn call(state: &AppState, caller: &Caller, tool: &str, arguments: &Value) -> Result<Value, String> {
+    let done = act(state, caller, tool, arguments).await;
+    // (Those who may watch its tabs read the list again if they show it: one opened, moved, renamed, shared, closed.)
+    if tool != "browser_tabs" {
+        browser::watching::tell_changed(state, caller.agent.id, caller.asker.id).await;
+    }
+    done
+}
+
+async fn act(state: &AppState, caller: &Caller, tool: &str, arguments: &Value) -> Result<Value, String> {
     let (layout, agent) = (&state.layout, caller.agent.id);
     match tool {
         "browser_tabs" => tabs(state, caller).await,
         "browser_open" => {
             let url = arguments["url"].as_str().unwrap_or_default();
             let name = arguments["name"].as_str().map(str::to_owned).filter(|n| !n.trim().is_empty());
-            browser::open(layout, agent, url, optional_number(arguments, "tab")?, name).await
+            browser::open(layout, agent, Some(caller.asker.id), url, optional_number(arguments, "tab")?, name).await
         }
         "browser_read" => {
             let from = optional_number(arguments, "from")?.unwrap_or(0) as usize;

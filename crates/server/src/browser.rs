@@ -8,12 +8,12 @@
 //! scrolls, goes back or forward, and looks at the page (a screenshot) or at one image by its id, loaded only when
 //! asked so its context stays light.
 //!
-//! The tabs are kept (`tabs.json`, see `Layout::browser`): the browser stops when no agent used it for a while, and
+//! The tabs are kept, each workspace's apart (`Layout::browser_tabs`): the browser stops when no agent used it for a while, and
 //! with a restart; a tab kept is opened again at its address the next time it is used (what was typed in it, and the
 //! logins, are gone with the browser).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::{Read, Write},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     path::PathBuf,
@@ -24,12 +24,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use polybius_protocol::Id;
+use polybius_protocol::{BrowserAction, BrowserActionKind, BrowserWatch, Id};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, oneshot};
 
 use crate::layout::Layout;
+
+pub mod watching;
 
 /// Where Chrome for Testing says which version is the latest good one, with where to download it.
 const VERSIONS: &str = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
@@ -76,6 +78,9 @@ pub struct Tab {
     pub opened: i64,
     #[serde(default)]
     pub used: i64,
+    /// The person the agent opened it for (whose request it was working on): they may watch it, as the heads may.
+    #[serde(default)]
+    pub opened_for: Option<Id>,
     /// The browser's target and session for it while it is open there, in which run of the browser.
     #[serde(skip)]
     live: Option<Live>,
@@ -92,6 +97,20 @@ impl Tab {
     /// Whether `agent` may use it: its own, or shared with it.
     pub fn reaches(&self, agent: Id) -> bool {
         self.owner == agent || self.shared.contains(&agent)
+    }
+
+    /// The tab as people watching it see it.
+    pub fn shown(&self) -> polybius_protocol::BrowserTab {
+        polybius_protocol::BrowserTab {
+            id: self.id,
+            agent: self.owner,
+            name: self.shown_name().to_owned(),
+            title: self.title.clone(),
+            url: self.url.clone(),
+            used: self.used,
+            shared_with: self.shared.clone(),
+            opened_for: self.opened_for,
+        }
     }
 
     /// Its name as the agent reads it: the one given, else the page's title, else its address.
@@ -111,15 +130,44 @@ struct Kept {
     tabs: Vec<Tab>,
 }
 
-/// The browser's state: the browser itself while it runs, each agent's profile in it, the tabs.
+/// The browser's state: the browser itself while it runs (one for the whole server), each agent's profile in it, the
+/// tabs of each workspace (by its root: agents' ids are each workspace's own), and what people watching a tab are sent.
 #[derive(Default)]
 struct Browser {
     engine: Option<Arc<Engine>>,
-    /// Each agent's browser context in the running browser.
-    contexts: HashMap<Id, String>,
-    kept: Option<Kept>,
+    /// Each agent's browser context in the running browser, by its workspace and its id.
+    contexts: HashMap<(PathBuf, Id), String>,
+    kept: HashMap<PathBuf, Kept>,
     used: Option<Instant>,
+    watches: HashMap<(PathBuf, u32), Watch>,
 }
+
+/// What people watching a tab are sent: its latest actions (kept whether anyone watches or not), and the live
+/// connections' channel; how many watch, and whether the browser draws it for them.
+struct Watch {
+    actions: VecDeque<BrowserAction>,
+    sender: broadcast::Sender<Arc<str>>,
+    watchers: usize,
+    /// The latest drawing of the tab started for them (see `draw`).
+    casting: u64,
+}
+
+impl Default for Watch {
+    fn default() -> Self {
+        Self { actions: VecDeque::new(), sender: broadcast::channel(64).0, watchers: 0, casting: 0 }
+    }
+}
+
+impl Watch {
+    fn send(&self, said: &BrowserWatch) {
+        if let Ok(text) = serde_json::to_string(said) {
+            let _ = self.sender.send(text.into());
+        }
+    }
+}
+
+/// How many of a tab's latest actions are kept for whoever starts watching it.
+const ACTIONS_KEPT: usize = 40;
 
 static BROWSER: LazyLock<tokio::sync::Mutex<Browser>> = LazyLock::new(Default::default);
 
@@ -390,7 +438,8 @@ fn watch_idle() {
                 browser.contexts.clear();
                 return;
             }
-            if browser.used.is_some_and(|used| used.elapsed() >= IDLE) {
+            let watched = browser.watches.values().any(|w| w.watchers > 0);
+            if !watched && browser.used.is_some_and(|used| used.elapsed() >= IDLE) {
                 tracing::info!("The agents' browser stops, unused");
                 browser.engine = None;
                 browser.contexts.clear();
@@ -400,22 +449,38 @@ fn watch_idle() {
     });
 }
 
-/// The tabs kept, read from the disk the first time.
+/// The workspace's tabs kept, read from the disk the first time.
 fn kept<'a>(browser: &'a mut Browser, layout: &Layout) -> &'a mut Kept {
-    browser.kept.get_or_insert_with(|| {
-        std::fs::read(layout.browser().join("tabs.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+    browser.kept.entry(layout.root().to_path_buf()).or_insert_with(|| {
+        std::fs::read(layout.browser_tabs()).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
     })
+}
+
+/// What people watching a tab are sent (made if need be).
+fn watch_of<'a>(browser: &'a mut Browser, layout: &Layout, id: u32) -> &'a mut Watch {
+    browser.watches.entry((layout.root().to_path_buf(), id)).or_default()
+}
+
+/// Notes what an agent did in a tab, for whoever watches it.
+async fn record(layout: &Layout, id: u32, kind: BrowserActionKind, at: Option<(f64, f64)>, text: impl Into<String>) {
+    let action = BrowserAction { at: now_ms(), kind, x: at.map(|a| a.0), y: at.map(|a| a.1), text: text.into() };
+    let mut browser = BROWSER.lock().await;
+    let watch = watch_of(&mut browser, layout, id);
+    watch.send(&BrowserWatch::Action { action: action.clone() });
+    watch.actions.push_back(action);
+    while watch.actions.len() > ACTIONS_KEPT {
+        watch.actions.pop_front();
+    }
 }
 
 /// Writes the tabs kept (to a file aside, then in place).
 fn save(browser: &Browser, layout: &Layout) {
-    let Some(kept) = &browser.kept else { return };
-    let folder = layout.browser();
-    let _ = std::fs::create_dir_all(&folder);
-    let (part, file) = (folder.join("tabs.json.part"), folder.join("tabs.json"));
+    let Some(kept) = browser.kept.get(layout.root()) else { return };
+    let file = layout.browser_tabs();
+    if let Some(folder) = file.parent() {
+        let _ = std::fs::create_dir_all(folder);
+    }
+    let part = file.with_extension("json.part");
     if let Ok(bytes) = serde_json::to_vec_pretty(kept)
         && std::fs::write(&part, bytes).is_ok()
     {
@@ -435,8 +500,13 @@ pub enum Reach {
 
 /// A tab the agent reaches, made live in the browser (started if need be): the browser, and the tab's session in it.
 async fn live_tab(layout: &Layout, agent: Id, id: u32) -> Result<(Arc<Engine>, String, Tab), String> {
+    live_tab_for(layout, Some(agent), id).await
+}
+
+/// A tab made live (see `live_tab`): one the agent reaches, or (no agent) any of the workspace's, for people watching.
+async fn live_tab_for(layout: &Layout, agent: Option<Id>, id: u32) -> Result<(Arc<Engine>, String, Tab), String> {
     let mut browser = BROWSER.lock().await;
-    let tab = kept(&mut browser, layout).tabs.iter().find(|t| t.id == id && t.reaches(agent)).cloned();
+    let tab = kept(&mut browser, layout).tabs.iter().find(|t| t.id == id && agent.is_none_or(|a| t.reaches(a))).cloned();
     let Some(tab) = tab else {
         return Err(format!("You have no tab {id}: `browser_tabs` lists yours."));
     };
@@ -446,7 +516,7 @@ async fn live_tab(layout: &Layout, agent: Id, id: u32) -> Result<(Arc<Engine>, S
         return Ok((engine.clone(), live.session.clone(), tab.clone()));
     }
     // Opened again where it was, in its owner's profile.
-    let context = context(&mut browser, &engine, tab.owner).await?;
+    let context = context(&mut browser, &engine, layout, tab.owner).await?;
     let live = open_target(&engine, &context, &tab.url).await?;
     let session = live.session.clone();
     if let Some(kept) = kept(&mut browser, layout).tabs.iter_mut().find(|t| t.id == id) {
@@ -471,13 +541,14 @@ async fn engine(browser: &mut Browser, layout: &Layout) -> Result<Arc<Engine>, S
 }
 
 /// The agent's profile in the running browser, made if need be.
-async fn context(browser: &mut Browser, engine: &Engine, agent: Id) -> Result<String, String> {
-    if let Some(context) = browser.contexts.get(&agent) {
+async fn context(browser: &mut Browser, engine: &Engine, layout: &Layout, agent: Id) -> Result<String, String> {
+    let key = (layout.root().to_path_buf(), agent);
+    if let Some(context) = browser.contexts.get(&key) {
         return Ok(context.clone());
     }
     let made = engine.send(None, "Target.createBrowserContext", json!({ "disposeOnDetach": false })).await?;
     let context = made["browserContextId"].as_str().ok_or("the browser made no profile")?.to_owned();
-    browser.contexts.insert(agent, context.clone());
+    browser.contexts.insert(key, context.clone());
     Ok(context)
 }
 
@@ -553,7 +624,9 @@ async fn evaluate(engine: &Engine, session: &str, expression: &str) -> Result<Va
 /// Notes where a tab is now (its address and title), as the page says it.
 async fn note(layout: &Layout, id: u32, page: &Value) {
     let mut browser = BROWSER.lock().await;
+    let mut moved = None;
     if let Some(tab) = kept(&mut browser, layout).tabs.iter_mut().find(|t| t.id == id) {
+        let before = (tab.url.clone(), tab.title.clone());
         if let Some(url) = page["url"].as_str() {
             tab.url = url.to_owned();
         }
@@ -561,6 +634,12 @@ async fn note(layout: &Layout, id: u32, page: &Value) {
             tab.title = title.to_owned();
         }
         tab.used = now_ms();
+        if before != (tab.url.clone(), tab.title.clone()) {
+            moved = Some(tab.clone());
+        }
+    }
+    if let Some(tab) = moved {
+        watch_of(&mut browser, layout, id).send(&BrowserWatch::Tab { tab: tab.shown() });
     }
     save(&browser, layout);
 }
@@ -596,10 +675,19 @@ pub async fn tabs(layout: &Layout, agent: Id) -> Vec<Tab> {
 }
 
 /// Opens a page: in a new tab of the agent's (named `name` if given), or in one it reaches. The page as text.
-pub async fn open(layout: &Layout, agent: Id, url: &str, tab: Option<u32>, name: Option<String>) -> Result<Value, String> {
+/// `opened_for`: the person whose request the agent works on, who may watch the new tab.
+pub async fn open(
+    layout: &Layout,
+    agent: Id,
+    opened_for: Option<Id>,
+    url: &str,
+    tab: Option<u32>,
+    name: Option<String>,
+) -> Result<Value, String> {
     let url = address(url)?;
     if let Some(id) = tab {
         let (engine, session, _) = live_tab(layout, agent, id).await?;
+        record(layout, id, BrowserActionKind::Opened, None, url.clone()).await;
         let mut events = engine.events.subscribe();
         let went = engine.send(Some(&session), "Page.navigate", json!({ "url": url })).await?;
         if let Some(problem) = went["errorText"].as_str().filter(|p| !p.is_empty()) {
@@ -618,7 +706,7 @@ pub async fn open(layout: &Layout, agent: Id, url: &str, tab: Option<u32>, name:
         }
         let engine = engine(&mut browser, layout).await?;
         browser.used = Some(Instant::now());
-        let context = context(&mut browser, &engine, agent).await?;
+        let context = context(&mut browser, &engine, layout, agent).await?;
         let kept = kept(&mut browser, layout);
         kept.next = kept.next.max(1);
         let id = kept.next;
@@ -633,6 +721,7 @@ pub async fn open(layout: &Layout, agent: Id, url: &str, tab: Option<u32>, name:
             shared: vec![],
             opened: at,
             used: at,
+            opened_for,
             live: None,
         });
         save(&browser, layout);
@@ -646,6 +735,7 @@ pub async fn open(layout: &Layout, agent: Id, url: &str, tab: Option<u32>, name:
         }
     };
     let session = live.session.clone();
+    record(layout, id, BrowserActionKind::Opened, None, url.clone()).await;
     {
         let mut browser = BROWSER.lock().await;
         if let Some(tab) = kept(&mut browser, layout).tabs.iter_mut().find(|t| t.id == id) {
@@ -677,25 +767,38 @@ fn address(url: &str) -> Result<String, String> {
 /// The page in a tab as text, from character `from`.
 pub async fn read(layout: &Layout, agent: Id, id: u32, from: usize) -> Result<Value, String> {
     let (engine, session, _) = live_tab(layout, agent, id).await?;
+    record(layout, id, BrowserActionKind::Read, None, String::new()).await;
     page_of(layout, &engine, &session, id, from).await
 }
 
-/// Where an element is (its middle, in the window), brought into view: none if the page has no element of that id.
-async fn locate(engine: &Engine, session: &str, element: u32) -> Result<Option<(f64, f64)>, String> {
+/// An element of the page, found and brought into view.
+struct Located {
+    /// Its middle, in the window: none if it shows nothing there (no size).
+    at: Option<(f64, f64)>,
+    /// What it says (its text, label or value, shortened), for people watching.
+    label: String,
+    /// Whether it is a password's field.
+    password: bool,
+}
+
+/// Where an element is, brought into view (focused, if `focus`): none if the page has no element of that id.
+async fn locate(engine: &Engine, session: &str, element: u32, focus: bool) -> Result<Option<Located>, String> {
     let script = format!(
         "(() => {{ const el = document.querySelector('[data-polybius=\"{element}\"]'); if (!el) return null; \
-         el.scrollIntoView({{ block: 'center', inline: 'center' }}); const r = el.getBoundingClientRect(); \
-         return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }}; }})()"
+         el.scrollIntoView({{ block: 'center', inline: 'center' }}); if ({focus}) el.focus(); \
+         const r = el.getBoundingClientRect(); \
+         const label = (el.getAttribute('aria-label') || el.innerText || el.value || el.alt || el.title || \
+           el.getAttribute('placeholder') || '').replace(/\\s+/g, ' ').trim().slice(0, 80); \
+         return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height, label, \
+           password: el.type === 'password' }}; }})()"
     );
-    let at = evaluate(engine, session, &script).await?;
-    if at.is_null() {
+    let found = evaluate(engine, session, &script).await?;
+    if found.is_null() {
         return Ok(None);
     }
-    let (w, h) = (at["w"].as_f64().unwrap_or(0.0), at["h"].as_f64().unwrap_or(0.0));
-    if w <= 0.0 || h <= 0.0 {
-        return Ok(Some((-1.0, -1.0)));
-    }
-    Ok(Some((at["x"].as_f64().unwrap_or(0.0), at["y"].as_f64().unwrap_or(0.0))))
+    let (w, h) = (found["w"].as_f64().unwrap_or(0.0), found["h"].as_f64().unwrap_or(0.0));
+    let at = (w > 0.0 && h > 0.0).then(|| (found["x"].as_f64().unwrap_or(0.0), found["y"].as_f64().unwrap_or(0.0)));
+    Ok(Some(Located { at, label: found["label"].as_str().unwrap_or_default().to_owned(), password: found["password"] == true }))
 }
 
 fn no_element(element: u32) -> String {
@@ -705,14 +808,12 @@ fn no_element(element: u32) -> String {
 /// Clicks an element of the page, as a person would: the page as text after.
 pub async fn click(layout: &Layout, agent: Id, id: u32, element: u32) -> Result<Value, String> {
     let (engine, session, _) = live_tab(layout, agent, id).await?;
-    let Some((x, y)) = locate(&engine, &session, element).await? else {
+    let Some(found) = locate(&engine, &session, element, false).await? else {
         return Err(no_element(element));
     };
+    record(layout, id, BrowserActionKind::Clicked, found.at, found.label).await;
     let events = engine.events.subscribe();
-    if x < 0.0 {
-        // (Nothing to aim at on the screen: clicked by the page itself.)
-        evaluate(&engine, &session, &format!("document.querySelector('[data-polybius=\"{element}\"]').click()")).await?;
-    } else {
+    if let Some((x, y)) = found.at {
         for kind in ["mouseMoved", "mousePressed", "mouseReleased"] {
             engine
                 .send(
@@ -722,6 +823,9 @@ pub async fn click(layout: &Layout, agent: Id, id: u32, element: u32) -> Result<
                 )
                 .await?;
         }
+    } else {
+        // (Nothing to aim at on the screen: clicked by the page itself.)
+        evaluate(&engine, &session, &format!("document.querySelector('[data-polybius=\"{element}\"]').click()")).await?;
     }
     wait_loaded(&engine, &session, Some(events)).await;
     page_of(layout, &engine, &session, id, 0).await
@@ -739,9 +843,15 @@ pub async fn type_in(
     submit: bool,
 ) -> Result<Value, String> {
     let (engine, session, _) = live_tab(layout, agent, id).await?;
+    let Some(found) = locate(&engine, &session, element, true).await? else {
+        return Err(no_element(element));
+    };
+    // (A password typed shows to people watching as dots.)
+    let shown = if found.password { "•".repeat(text.chars().count()) } else { text.to_owned() };
+    record(layout, id, BrowserActionKind::Typed, found.at, shown).await;
     let script = format!(
         "(() => {{ const el = document.querySelector('[data-polybius=\"{element}\"]'); if (!el) return false; \
-         el.scrollIntoView({{ block: 'center' }}); el.focus(); \
+         el.focus(); \
          if ({clear}) {{ if (typeof el.select === 'function') el.select(); else document.execCommand('selectAll'); }} \
          else if (typeof el.setSelectionRange === 'function') {{ try {{ el.setSelectionRange(el.value.length, el.value.length); }} catch (_) {{}} }} \
          return true; }})()",
@@ -814,6 +924,7 @@ pub async fn press(layout: &Layout, agent: Id, id: u32, key: &str) -> Result<Val
     let (engine, session, _) = live_tab(layout, agent, id).await?;
     let events = engine.events.subscribe();
     press_key(&engine, &session, key).await?;
+    record(layout, id, BrowserActionKind::Pressed, None, key).await;
     wait_loaded(&engine, &session, Some(events)).await;
     page_of(layout, &engine, &session, id, 0).await
 }
@@ -836,6 +947,8 @@ pub async fn scroll(layout: &Layout, agent: Id, id: u32, to: &str, element: Opti
     if evaluate(&engine, &session, &action).await? != json!(true) {
         return Err(no_element(element.unwrap_or_default()));
     }
+    let said = element.map_or_else(|| to.to_owned(), |e| format!("element {e}"));
+    record(layout, id, BrowserActionKind::Scrolled, None, said).await;
     tokio::time::sleep(Duration::from_millis(400)).await;
     let at = evaluate(
         &engine,
@@ -869,6 +982,7 @@ pub async fn go(layout: &Layout, agent: Id, id: u32, way: &str) -> Result<Value,
         }
         other => return Err(format!("Go `back`, `forward` or `reload`, not {other}.")),
     }
+    record(layout, id, BrowserActionKind::Went, None, way).await;
     wait_for(&mut events, &session, "Page.loadEventFired", LOAD_WAIT).await;
     page_of(layout, &engine, &session, id, 0).await
 }
@@ -898,6 +1012,7 @@ pub async fn screenshot(layout: &Layout, agent: Id, id: u32, whole: bool) -> Res
         params["captureBeyondViewport"] = json!(true);
     }
     let shot = engine.send(Some(&session), "Page.captureScreenshot", params).await?;
+    record(layout, id, BrowserActionKind::Looked, None, if whole { "the whole page" } else { "the page" }).await;
     let data = shot["data"].as_str().ok_or("the browser gave no picture")?.to_owned();
     Ok(Picture { data, width, height })
 }
@@ -919,6 +1034,7 @@ pub async fn image(layout: &Layout, agent: Id, id: u32, element: u32) -> Result<
         return Err(format!("Element {element} shows nothing on the page (it has no size)."));
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
+    record(layout, id, BrowserActionKind::Looked, None, format!("element {element}")).await;
     let clip = json!({ "x": at["x"], "y": at["y"], "width": w, "height": h, "scale": 1 });
     let shot = engine
         .send(
@@ -939,6 +1055,7 @@ pub async fn rename(layout: &Layout, agent: Id, id: u32, name: Option<String>) -
     };
     tab.name = name.map(|n| n.trim().chars().take(80).collect::<String>()).filter(|n| !n.is_empty());
     let tab = tab.clone();
+    watch_of(&mut browser, layout, id).send(&BrowserWatch::Tab { tab: tab.shown() });
     save(&browser, layout);
     Ok(tab)
 }
@@ -968,6 +1085,9 @@ async fn close_kept(layout: &Layout, id: u32) {
     let kept = kept(&mut browser, layout);
     let Some(at) = kept.tabs.iter().position(|t| t.id == id) else { return };
     let tab = kept.tabs.remove(at);
+    if let Some(watch) = browser.watches.remove(&(layout.root().to_path_buf(), id)) {
+        watch.send(&BrowserWatch::Closed);
+    }
     if let (Some(engine), Some(live)) = (browser.engine.clone(), tab.live)
         && live.run == engine.run
     {
@@ -991,8 +1111,131 @@ pub async fn share(layout: &Layout, agent: Id, id: u32, with: Id, stop: bool) ->
         tab.shared.push(with);
     }
     let tab = tab.clone();
+    watch_of(&mut browser, layout, id).send(&BrowserWatch::Tab { tab: tab.shown() });
     save(&browser, layout);
     Ok(tab)
+}
+
+/// The workspace's tabs (an agent's, if given), as people watching see them, most recently used first.
+pub async fn all_tabs(layout: &Layout, agent: Option<Id>) -> Vec<Tab> {
+    let mut browser = BROWSER.lock().await;
+    let mut tabs: Vec<Tab> =
+        kept(&mut browser, layout).tabs.iter().filter(|t| agent.is_none_or(|a| t.owner == a)).cloned().collect();
+    tabs.sort_by_key(|t| std::cmp::Reverse(t.used));
+    tabs
+}
+
+/// One of the workspace's tabs, if it is open.
+pub async fn tab(layout: &Layout, id: u32) -> Option<Tab> {
+    let mut browser = BROWSER.lock().await;
+    kept(&mut browser, layout).tabs.iter().find(|t| t.id == id).cloned()
+}
+
+/// Someone watching a tab: what they are sent first (the tab and its latest actions, then a picture of its page as it
+/// is), then all the rest as it comes. Let go, the browser stops drawing the tab once no one else watches it.
+pub struct Watching {
+    pub opening: Vec<BrowserWatch>,
+    pub said: broadcast::Receiver<Arc<str>>,
+    key: (PathBuf, u32),
+}
+
+impl Drop for Watching {
+    fn drop(&mut self) {
+        let key = self.key.clone();
+        tokio::spawn(async move {
+            let mut browser = BROWSER.lock().await;
+            if let Some(watch) = browser.watches.get_mut(&key) {
+                watch.watchers = watch.watchers.saturating_sub(1);
+            }
+        });
+    }
+}
+
+/// Starts watching a tab, made live in the browser (started if need be), which draws it from then on.
+pub async fn watch(layout: &Layout, id: u32) -> Result<Watching, String> {
+    let (engine, session, tab) = live_tab_for(layout, None, id).await?;
+    let key = (layout.root().to_path_buf(), id);
+    let (said, actions, cast) = {
+        let mut browser = BROWSER.lock().await;
+        browser.used = Some(Instant::now());
+        let watch = watch_of(&mut browser, layout, id);
+        watch.watchers += 1;
+        let cast = (watch.watchers == 1).then(|| {
+            watch.casting += 1;
+            watch.casting
+        });
+        (watch.sender.subscribe(), watch.actions.iter().cloned().collect(), cast)
+    };
+    let watching = Watching { opening: vec![BrowserWatch::Opening { tab: tab.shown(), actions }], said, key: key.clone() };
+    let mut watching = watching;
+    // A picture of the page now, for this one (the browser draws again only as the page changes).
+    let shot = engine.send(Some(&session), "Page.captureScreenshot", json!({ "format": "jpeg", "quality": 60 })).await;
+    if let Some(data) = shot.ok().and_then(|s| s["data"].as_str().map(str::to_owned)) {
+        watching.opening.push(BrowserWatch::Frame { data, width: WIDTH, height: HEIGHT });
+    }
+    if let Some(cast) = cast {
+        draw(key, cast, engine, session);
+    }
+    Ok(watching)
+}
+
+/// Has the browser draw a tab for the people watching it, each picture sent to them, until no one watches it (or
+/// another drawing took over, `cast` being no longer the latest), or the browser stopped.
+fn draw(key: (PathBuf, u32), cast: u64, engine: Arc<Engine>, session: String) {
+    tokio::spawn(async move {
+        let mut events = engine.events.subscribe();
+        let started = engine
+            .send(
+                Some(&session),
+                "Page.startScreencast",
+                json!({ "format": "jpeg", "quality": 60, "maxWidth": WIDTH, "maxHeight": HEIGHT, "everyNthFrame": 1 }),
+            )
+            .await;
+        if started.is_err() {
+            return;
+        }
+        let mut stop = true;
+        loop {
+            let event = match tokio::time::timeout(Duration::from_secs(2), events.recv()).await {
+                Ok(Ok(event)) => Some(event),
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) | Err(_) => None,
+                Ok(Err(broadcast::error::RecvError::Closed)) => break,
+            };
+            let sender = {
+                let browser = BROWSER.lock().await;
+                match browser.watches.get(&key) {
+                    Some(watch) if watch.casting != cast => {
+                        stop = false;
+                        break;
+                    }
+                    Some(watch) if watch.watchers > 0 => watch.sender.clone(),
+                    _ => break,
+                }
+            };
+            if !engine.alive.load(Ordering::SeqCst) {
+                break;
+            }
+            let Some(event) = event.filter(|e| e["method"] == "Page.screencastFrame" && e["sessionId"] == session.as_str())
+            else {
+                continue;
+            };
+            let params = &event["params"];
+            let _ = engine.send(Some(&session), "Page.screencastFrameAck", json!({ "sessionId": params["sessionId"] })).await;
+            let Some(data) = params["data"].as_str() else { continue };
+            let size = |key: &str, or: u32| params["metadata"][key].as_f64().map_or(or, |v| v.round() as u32);
+            let frame = BrowserWatch::Frame {
+                data: data.to_owned(),
+                width: size("deviceWidth", WIDTH),
+                height: size("deviceHeight", HEIGHT),
+            };
+            if let Ok(text) = serde_json::to_string(&frame) {
+                let _ = sender.send(text.into());
+            }
+        }
+        if stop {
+            let _ = engine.send(Some(&session), "Page.stopScreencast", json!({})).await;
+        }
+    });
 }
 
 /// The tab ids kept as a name for a path in tests.
@@ -1044,7 +1287,7 @@ mod tests {
         let url = std::env::var("POLYBIUS_BROWSER_PAGE").unwrap_or_else(|_| "https://example.com".into());
         let data = std::env::temp_dir().join(format!("polybius-browser-web-{}", std::process::id()));
         let layout = Layout::legacy(data.clone());
-        let page = open(&layout, 1, &url, None, None).await.unwrap();
+        let page = open(&layout, 1, None, &url, None, None).await.unwrap();
         println!("{}", serde_json::to_string_pretty(&page).unwrap());
         let shot = screenshot(&layout, 1, page["tab"].as_u64().unwrap() as u32, false).await.unwrap();
         std::fs::write(
@@ -1069,7 +1312,7 @@ mod tests {
             <label>Name <input name=n></label><button type=button onclick=\"document.title='clicked '+document.querySelector('input').value\">Go</button></form>\
             <img alt='a dot' width=40 height=40 src='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='>";
         // (A `data:` address is no web page: opened through the browser directly for the test.)
-        let opened = open(&layout, 1, "about:blank", None, Some("Test".into())).await.unwrap();
+        let opened = open(&layout, 1, Some(9), "about:blank", None, Some("Test".into())).await.unwrap();
         let id = opened["tab"].as_u64().unwrap() as u32;
         let (engine, session, _) = live_tab(&layout, 1, id).await.unwrap();
         let mut events = engine.events.subscribe();
@@ -1089,6 +1332,27 @@ mod tests {
         assert!(shot.data.len() > 1000 && (shot.width, shot.height) == (WIDTH, HEIGHT));
         assert!(image(&layout, 1, id, 3).await.is_ok());
         assert!(click(&layout, 1, id, 99).await.unwrap_err().contains("no element 99"));
+        // Watched: the tab, its latest actions and a picture first, then each action (and picture) as it comes.
+        let mut watching = watch(&layout, id).await.unwrap();
+        match &watching.opening[0] {
+            BrowserWatch::Opening { tab, actions } => {
+                assert_eq!((tab.opened_for, tab.name.as_str()), (Some(9), "Test"));
+                assert!(actions.iter().any(|a| a.kind == BrowserActionKind::Typed && a.text == "Ada" && a.x.is_some()));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(watching.opening.iter().any(|w| matches!(w, BrowserWatch::Frame { .. })));
+        press(&layout, 1, id, "Tab").await.unwrap();
+        let mut heard = String::new();
+        while let Ok(Ok(said)) = tokio::time::timeout(Duration::from_secs(3), watching.said.recv()).await {
+            heard.push_str(&said);
+            if heard.contains("\"kind\":\"pressed\"") && heard.contains("\"type\":\"frame\"") {
+                break;
+            }
+        }
+        assert!(heard.contains("\"kind\":\"pressed\""), "{heard}");
+        assert!(heard.contains("\"type\":\"frame\""), "no picture drawn");
+        drop(watching);
         // Its own, named; shared with another agent, who sees it, and closes it for itself only.
         assert_eq!(tabs(&layout, 1).await[0].shown_name(), "Test");
         assert!(tabs(&layout, 2).await.is_empty());
@@ -1100,7 +1364,7 @@ mod tests {
         rename(&layout, 1, id, None).await.unwrap();
         assert_eq!(tabs(&layout, 1).await[0].shown_name(), "clicked Ada");
         // Kept on the disk, with no trace of the browser's run.
-        let kept: Value = serde_json::from_slice(&std::fs::read(layout.browser().join("tabs.json")).unwrap()).unwrap();
+        let kept: Value = serde_json::from_slice(&std::fs::read(layout.browser_tabs()).unwrap()).unwrap();
         assert_eq!(kept["tabs"][0]["title"], "clicked Ada");
         assert!(matches!(close(&layout, 1, id).await, Ok(Reach::Own)));
         assert!(tabs(&layout, 1).await.is_empty());

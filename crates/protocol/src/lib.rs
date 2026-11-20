@@ -1792,6 +1792,11 @@ pub enum Event {
     },
     /// A terminal on the server opened, or closed or ended (sent to the admins, whose devices read the list again).
     TerminalsChanged,
+    /// An agent's browser tabs changed: one opened, closed, renamed, shared, or went to another page (sent to those who
+    /// may watch them, who read the agent's list again if they show it).
+    BrowserTabsChanged {
+        agent: Id,
+    },
 }
 
 /// A channel's data folder (`GET /api/channels/{id}/data`, its people only): the place for its large, changing files
@@ -3007,6 +3012,86 @@ pub struct TerminalSession {
     /// When it ended (ms), once it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<i64>,
+}
+
+/// An agent's browser tab, as people watching it see it (`GET /api/browser/tabs?agent=ID`: the heads see every agent's,
+/// anyone else those opened for them).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserTab {
+    pub id: u32,
+    /// The agent whose tab it is.
+    pub agent: Id,
+    /// Its name: the one its agent gave it, else its page's title, else its address.
+    pub name: String,
+    pub title: String,
+    pub url: String,
+    /// When it was last used (ms).
+    pub used: i64,
+    /// The agents it is shared with.
+    #[serde(default)]
+    pub shared_with: Vec<Id>,
+    /// The person the agent opened it for (whose request it was working on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened_for: Option<Id>,
+}
+
+/// What an agent did in a tab, as people watching it see it: where on the page (in the tab's 1280×800 window) for a
+/// click or a field typed in, and what (an address, the text typed, a key).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BrowserAction {
+    /// When (ms).
+    pub at: i64,
+    pub kind: BrowserActionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<f64>,
+    /// The address opened, the text typed (a password's as dots), the key pressed, the way gone or scrolled, the
+    /// element clicked.
+    #[serde(default)]
+    pub text: String,
+}
+
+/// The kinds of things an agent does in a tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BrowserActionKind {
+    Opened,
+    Read,
+    Clicked,
+    Typed,
+    Pressed,
+    Scrolled,
+    Went,
+    Looked,
+    #[serde(other)]
+    Other,
+}
+
+/// What the live connection of a tab watched carries (`GET /api/browser/tabs/{id}/live`, a WebSocket): first the tab
+/// and its latest actions, then each picture of its page as the browser draws it, each action as the agent does it, the
+/// tab again as it changes, until it closes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BrowserWatch {
+    Opening {
+        tab: BrowserTab,
+        actions: Vec<BrowserAction>,
+    },
+    /// A picture of the page (JPEG, in Base64), the size of the tab's window.
+    Frame {
+        data: String,
+        width: u32,
+        height: u32,
+    },
+    Action {
+        action: BrowserAction,
+    },
+    Tab {
+        tab: BrowserTab,
+    },
+    /// The tab closed (or may no longer be watched): the connection ends.
+    Closed,
 }
 
 /// What `POST /api/terminal/sessions/{id}/run` takes: a command, typed into the terminal and run as if Enter was pressed.

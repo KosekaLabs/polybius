@@ -620,6 +620,7 @@ pub fn party_profile(store: Store, id: Id) -> View {
             (other_workspaces)
             (known)
             (crate::devices::devices_section(store, id))
+            (if agent { crate::browser_tabs::tabs_section(store, id) } else { view! {} })
             (filter(project, profile))
             div(
                 r#ref=frame,

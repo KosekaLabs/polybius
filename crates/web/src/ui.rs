@@ -105,12 +105,16 @@ pub fn ring_frame(picture: View) -> View {
 /// A dialog floating over the app, over a blur: a pane of glass rising in. Clicking outside it, or Escape, calls
 /// `close` (which takes it away: it is called from events, never from an effect, since closing disposes the dialog).
 pub fn dialog(close: impl Fn() + Copy + 'static, title: &'static str, wide: bool, content: View) -> View {
+    dialog_sized(close, title, if wide { "max-w-2xl" } else { "max-w-md" }, content)
+}
+
+/// A dialog (see `dialog`) as wide as `width` lets it be (a Tailwind `max-w-…` class).
+pub fn dialog_sized(close: impl Fn() + Copy + 'static, title: &'static str, width: &'static str, content: View) -> View {
     let on_key = move |e: web_sys::KeyboardEvent| {
         if e.key() == "Escape" {
             close();
         }
     };
-    let width = if wide { "max-w-2xl" } else { "max-w-md" };
     // Focus moves into the dialog as it opens (its first field, else the dialog itself), and back to where it was when
     // it closes.
     let pane = create_node_ref();
