@@ -10,6 +10,11 @@
 //! A voice message shown is fetched at once, before anyone presses play (`preload`): play then starts from the file
 //! already here, without waiting for the network. And it never starts with a click: its sound goes through a gain
 //! that rises from silence over its first few milliseconds each time it starts (`fade_in`).
+//!
+//! Faster, it never asks the browser for a rate (Safari's smears speech into an echo, and glitches as the rate
+//! changes): at 1.5× and above it plays the file stretched here (`stretch.rs`), its pitch kept, made once a speed is
+//! chosen and kept while the voice message is held. The audio element's times are then the stretched file's: the
+//! player reads and sets them in the recording's own seconds (`heard_at`, `set_heard_at`).
 
 use std::{
     cell::{Cell, RefCell},
@@ -80,7 +85,25 @@ struct Engine {
     gain: Option<(web_sys::AudioContext, web_sys::GainNode)>,
     /// Whether making it was tried (once).
     gain_tried: bool,
+    /// How many of the recording's seconds a second of the audio's source holds: 1 for the file, the speed for a
+    /// version stretched here.
+    scale: f64,
+    /// Which speed the audio's source was made for (an index into `VOICE_SPEEDS`; 0: the file itself).
+    version: usize,
+    /// Whether the source is being swapped for another version: its events meanwhile say nothing of the place.
+    switching: bool,
 }
+
+/// The versions of the voice message the player holds, stretched here for its speeds: its sound decoded (mono, at
+/// `VERSION_RATE`) and each speed's WAV, as an object URL. Let go of when another voice message is loaded.
+struct Versions {
+    attachment: Id,
+    sound: Option<std::rc::Rc<Vec<f32>>>,
+    files: HashMap<usize, String>,
+}
+
+/// The rate the stretched versions are made at (a voice needs no more).
+const VERSION_RATE: u32 = 24_000;
 
 /// The voice messages fetched ahead: each one's file, here (an object URL), the latest shown last.
 #[derive(Default)]
@@ -108,6 +131,114 @@ thread_local! {
     /// records (`microphone`).
     static MICROPHONE: Cell<bool> = const { Cell::new(false) };
     static PRELOADED: RefCell<Preloaded> = RefCell::new(Preloaded::default());
+    static VERSIONS: RefCell<Option<Versions>> = const { RefCell::new(None) };
+}
+
+/// How many of the recording's seconds a second of the audio's source holds (`Engine::scale`).
+fn scale() -> f64 {
+    ENGINE.with_borrow(|engine| engine.as_ref().map_or(1.0, |e| e.scale))
+}
+
+/// Where the audio is, in the recording's own seconds.
+fn heard_at(audio: &web_sys::HtmlAudioElement) -> f64 {
+    audio.current_time() * scale()
+}
+
+/// Moves the audio to a place, in the recording's own seconds.
+fn set_heard_at(audio: &web_sys::HtmlAudioElement, seconds: f64) {
+    audio.set_current_time(seconds / scale());
+}
+
+/// Whether the audio's source is being swapped (`Engine::switching`).
+fn switching() -> bool {
+    ENGINE.with_borrow(|engine| engine.as_ref().is_some_and(|e| e.switching))
+}
+
+/// Lets go of the versions made for a voice message (another one is loaded, and holds the place from then on).
+fn forget_versions() {
+    VERSIONS.with_borrow_mut(forget_versions_in);
+}
+
+/// The version of a voice message for a speed (an index into `VOICE_SPEEDS`, not 0), as an object URL: made here
+/// from its file (`source`), its sound decoded once and kept for its other speeds. None if the browser cannot decode
+/// it.
+async fn version(attachment: Id, source: &str, speed: usize) -> Option<String> {
+    let made =
+        VERSIONS.with_borrow(|v| v.as_ref().filter(|v| v.attachment == attachment).and_then(|v| v.files.get(&speed).cloned()));
+    if made.is_some() {
+        return made;
+    }
+    let kept = VERSIONS.with_borrow(|v| v.as_ref().filter(|v| v.attachment == attachment).and_then(|v| v.sound.clone()));
+    let sound = match kept {
+        Some(sound) => sound,
+        None => {
+            let sound = std::rc::Rc::new(decode(source).await?);
+            // (Kept only for the voice message the player holds: one decoded too late for another is not.)
+            VERSIONS.with_borrow_mut(|v| {
+                if let Some(v) = v.as_mut().filter(|v| v.attachment == attachment) {
+                    v.sound = Some(sound.clone());
+                }
+            });
+            sound
+        }
+    };
+    let stretched = crate::stretch::stretch(&sound, VERSION_RATE, VOICE_SPEEDS[speed]);
+    let file = crate::stretch::wav(&stretched, VERSION_RATE);
+    let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(file.as_slice()));
+    let options = web_sys::BlobPropertyBag::new();
+    options.set_type("audio/wav");
+    let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &options).ok()?;
+    let url = web_sys::Url::create_object_url_with_blob(&blob).ok()?;
+    let kept = VERSIONS.with_borrow_mut(|v| match v.as_mut() {
+        Some(v) if v.attachment == attachment => {
+            v.files.insert(speed, url.clone());
+            true
+        }
+        _ => false,
+    });
+    if !kept {
+        // (Another voice message was loaded meanwhile.)
+        let _ = web_sys::Url::revoke_object_url(&url);
+        return None;
+    }
+    Some(url)
+}
+
+fn forget_versions_in(slot: &mut Option<Versions>) {
+    if let Some(versions) = slot.take() {
+        for url in versions.files.into_values() {
+            let _ = web_sys::Url::revoke_object_url(&url);
+        }
+    }
+}
+
+/// A voice message's sound, decoded by the browser: mono, at `VERSION_RATE`.
+async fn decode(source: &str) -> Option<Vec<f32>> {
+    let window = web_sys::window()?;
+    let response: web_sys::Response = JsFuture::from(window.fetch_with_str(source)).await.ok()?.dyn_into().ok()?;
+    if !response.ok() {
+        return None;
+    }
+    let bytes: js_sys::ArrayBuffer = JsFuture::from(response.array_buffer().ok()?).await.ok()?.dyn_into().ok()?;
+    // (An offline context decodes at its own rate: the sound comes resampled.)
+    #[allow(clippy::cast_precision_loss)]
+    let context =
+        web_sys::OfflineAudioContext::new_with_number_of_channels_and_length_and_sample_rate(1, 1, VERSION_RATE as f32).ok()?;
+    let buffer: web_sys::AudioBuffer = JsFuture::from(context.decode_audio_data(&bytes).ok()?).await.ok()?.dyn_into().ok()?;
+    let channels = buffer.number_of_channels();
+    let mut sound = buffer.get_channel_data(0).ok()?;
+    for channel in 1..channels {
+        let other = buffer.get_channel_data(channel).ok()?;
+        for (sample, more) in sound.iter_mut().zip(other) {
+            *sample += more;
+        }
+    }
+    if channels > 1 {
+        #[allow(clippy::cast_precision_loss)]
+        let share = 1.0 / channels as f32;
+        sound.iter_mut().for_each(|s| *s *= share);
+    }
+    Some(sound)
 }
 
 /// The file of a voice message fetched ahead, if it is here.
@@ -245,6 +376,20 @@ fn fade_in() {
     }
 }
 
+/// The browser's own rate for the audio (only where no version could be made: else always 1).
+fn set_rate(rate: f64) {
+    if let Some(audio) = audio() {
+        // (A file loaded anew starts at the default rate: both are set.)
+        audio.set_default_playback_rate(rate);
+        audio.set_playback_rate(rate);
+    }
+}
+
+/// A voice message's file: fetched ahead if it is here (it starts at once), else from the server.
+fn file_source(attachment: Id) -> String {
+    preloaded(attachment).unwrap_or_else(|| crate::api::ws_path(&format!("/api/files/{attachment}")))
+}
+
 fn audio() -> Option<web_sys::HtmlAudioElement> {
     ENGINE.with_borrow(|engine| engine.as_ref().map(|e| e.audio.clone()))
 }
@@ -323,7 +468,16 @@ impl Player {
             audio.set_preload("auto");
             player.wire(store, &audio);
             ENGINE.with_borrow_mut(|engine| {
-                *engine = Some(Engine { audio, start_at: None, saved_at: 0.0, gain: None, gain_tried: false });
+                *engine = Some(Engine {
+                    audio,
+                    start_at: None,
+                    saved_at: 0.0,
+                    gain: None,
+                    gain_tried: false,
+                    scale: 1.0,
+                    version: 0,
+                    switching: false,
+                });
             });
         }
         // Signed out, or its conversation gone (left, archived, deleted): what played from it stops.
@@ -354,11 +508,11 @@ impl Player {
             let element = &element_paused;
             // (A pause left over from a voice message already replaced, or the end, which says it itself.)
             let Some(loaded) = self.loaded.get_untracked() else { return };
-            if !element.paused() || element.ended() {
+            if !element.paused() || element.ended() || switching() {
                 return;
             }
             self.playing.set(false);
-            self.keep(loaded.attachment, element.current_time());
+            self.keep(loaded.attachment, heard_at(element));
         });
         listen(audio, "ended", move || {
             let Some(loaded) = self.loaded.get_untracked() else { return };
@@ -371,7 +525,10 @@ impl Player {
         let element_time = element.clone();
         listen(audio, "timeupdate", move || {
             let Some(loaded) = self.loaded.get_untracked() else { return };
-            let at = element_time.current_time();
+            if switching() {
+                return;
+            }
+            let at = heard_at(&element_time);
             self.position.set(at);
             // While it plays, its place is saved every few seconds (not on every tick).
             let due = ENGINE.with_borrow_mut(|engine| {
@@ -385,21 +542,27 @@ impl Player {
         });
         let element_length = element.clone();
         let take_length = move || {
-            let length = element_length.duration();
-            if self.loaded.with_untracked(Option::is_some) && length.is_finite() && length > 0.0 {
+            let length = element_length.duration() * scale();
+            if self.loaded.with_untracked(Option::is_some) && !switching() && length.is_finite() && length > 0.0 {
                 self.duration.set(length);
             }
         };
         listen(audio, "durationchange", take_length.clone());
         let element_ready = element.clone();
         listen(audio, "loadedmetadata", move || {
+            // (A source swapped for another version is in place: its events say where it is again.)
+            ENGINE.with_borrow_mut(|engine| {
+                if let Some(engine) = engine.as_mut() {
+                    engine.switching = false;
+                }
+            });
             take_length();
             // Where it starts, now that the browser can seek in it (an early seek may have been ignored).
             let start = ENGINE.with_borrow_mut(|engine| engine.as_mut().and_then(|e| e.start_at.take()));
             if let Some(at) = start.filter(|at| *at > 0.0)
-                && (element_ready.current_time() - at).abs() > NEAR_END
+                && (heard_at(&element_ready) - at).abs() > NEAR_END
             {
-                element_ready.set_current_time(at);
+                set_heard_at(&element_ready, at);
             }
         });
         listen(audio, "error", move || {
@@ -420,7 +583,7 @@ impl Player {
             let hidden = web_sys::window().and_then(|w| w.document()).is_none_or(|d| d.hidden());
             if hidden {
                 if let (Some(loaded), Some(audio)) = (self.loaded.get_untracked(), audio()) {
-                    self.keep(loaded.attachment, audio.current_time());
+                    self.keep(loaded.attachment, heard_at(&audio));
                 }
                 for (attachment, ms) in WAITING.with_borrow_mut(|w| w.drain().map(|(id, (ms, _))| (id, ms)).collect::<Vec<_>>())
                 {
@@ -440,7 +603,7 @@ impl Player {
         });
         let on_leave = Closure::<dyn FnMut()>::new(move || {
             if let (Some(loaded), Some(audio)) = (self.loaded.get_untracked(), audio()) {
-                save_as_page_goes(loaded.attachment, to_ms(audio.current_time()));
+                save_as_page_goes(loaded.attachment, to_ms(heard_at(&audio)));
             }
             for (attachment, ms) in WAITING.with_borrow_mut(|w| w.drain().map(|(id, (ms, _))| (id, ms)).collect::<Vec<_>>()) {
                 save_as_page_goes(attachment, ms);
@@ -492,8 +655,11 @@ impl Player {
         let Some(audio) = audio() else { return };
         if !self.holds_untracked(voice.attachment) {
             if let Some(before) = self.loaded.get_untracked() {
-                self.keep(before.attachment, audio.current_time());
+                self.keep(before.attachment, heard_at(&audio));
             }
+            // (Its versions for other speeds go with it; this one starts as its file, at 1×.)
+            forget_versions();
+            VERSIONS.set(Some(Versions { attachment: voice.attachment, sound: None, files: HashMap::new() }));
             let place = self.places.with_untracked(|p| p.get(&voice.attachment).copied().unwrap_or(0.0));
             let from = if recorded > 0.0 && place >= recorded - NEAR_END { 0.0 } else { place };
             // (Loading another file stops the one before without a pause of its own.)
@@ -504,12 +670,12 @@ impl Player {
             ENGINE.with_borrow_mut(|engine| {
                 if let Some(engine) = engine.as_mut() {
                     engine.start_at = Some(from);
+                    engine.scale = 1.0;
+                    engine.version = 0;
+                    engine.switching = false;
                 }
             });
-            // The file fetched ahead if it is here (it starts at once), else from the server.
-            let source =
-                preloaded(voice.attachment).unwrap_or_else(|| crate::api::ws_path(&format!("/api/files/{}", voice.attachment)));
-            audio.set_src(&source);
+            audio.set_src(&file_source(voice.attachment));
             if from > 0.0 {
                 audio.set_current_time(from);
             }
@@ -554,14 +720,69 @@ impl Player {
         if self.holds_untracked(attachment) { self.speed.get_untracked() } else { 0 }
     }
 
-    /// Changes the speed of what the player holds.
+    /// Changes the speed of what the player holds: at 1×, it plays its file; faster, its version stretched for that
+    /// speed (made now if it was not, while it goes on as it was). Where a version cannot be made (a file the browser
+    /// cannot decode), the browser's own rate takes over.
     pub fn set_speed(self, speed: usize) {
         let speed = speed.min(VOICE_SPEEDS.len() - 1);
         self.speed.set(speed);
-        if let Some(audio) = audio() {
-            // (A file loaded anew starts at the default rate: both are set.)
-            audio.set_default_playback_rate(VOICE_SPEEDS[speed]);
-            audio.set_playback_rate(VOICE_SPEEDS[speed]);
+        let Some(loaded) = self.loaded.get_untracked() else { return };
+        let attachment = loaded.attachment;
+        let on = ENGINE.with_borrow(|engine| engine.as_ref().map_or(0, |e| e.version));
+        if speed == 0 {
+            if on != 0 {
+                self.switch_to(&file_source(attachment), 0);
+            }
+            set_rate(1.0);
+            return;
+        }
+        if on == speed {
+            return;
+        }
+        spawn_local(async move {
+            let made = version(attachment, &file_source(attachment), speed).await;
+            // (Meanwhile, another voice message, or another speed, may have been chosen.)
+            if !self.holds_untracked(attachment) || self.speed.get_untracked() != speed {
+                return;
+            }
+            match made {
+                Some(url) => {
+                    self.switch_to(&url, speed);
+                    set_rate(1.0);
+                }
+                None => {
+                    if ENGINE.with_borrow(|engine| engine.as_ref().map_or(0, |e| e.version)) != 0 {
+                        self.switch_to(&file_source(attachment), 0);
+                    }
+                    set_rate(VOICE_SPEEDS[speed]);
+                }
+            }
+        });
+    }
+
+    /// Swaps the audio's source for a version of what it holds (`version`: the speed it was made for, 0 for the file),
+    /// at the same place in the recording, playing on if it played, its sound rising from silence again.
+    fn switch_to(self, source: &str, version: usize) {
+        let Some(audio) = audio() else { return };
+        let at = heard_at(&audio);
+        let playing = !audio.paused();
+        hush();
+        ENGINE.with_borrow_mut(|engine| {
+            if let Some(engine) = engine.as_mut() {
+                engine.scale = VOICE_SPEEDS[version];
+                engine.version = version;
+                engine.switching = true;
+                engine.start_at = Some(at);
+            }
+        });
+        audio.set_src(source);
+        set_heard_at(&audio, at);
+        if playing && let Ok(promise) = audio.play() {
+            spawn_local(async move {
+                if JsFuture::from(promise).await.is_err() && audio.paused() {
+                    self.playing.set(false);
+                }
+            });
         }
     }
 
@@ -575,7 +796,7 @@ impl Player {
     /// Stops what plays (or is paused), its place kept: the player holds nothing until another voice message plays.
     pub fn stop(self) {
         let Some(loaded) = self.loaded.get_untracked() else { return };
-        let at = audio().map_or(0.0, |a| a.current_time());
+        let at = audio().map_or(0.0, |a| heard_at(&a));
         self.loaded.set(None);
         self.playing.set(false);
         if let Some(audio) = audio() {
@@ -589,7 +810,7 @@ impl Player {
     pub fn seek(self, attachment: Id, seconds: f64) {
         let held = self.holds_untracked(attachment);
         if held && let Some(audio) = audio() {
-            audio.set_current_time(seconds);
+            set_heard_at(&audio, seconds);
             self.position.set(seconds);
             if !audio.paused() {
                 return;
