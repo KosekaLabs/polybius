@@ -1921,18 +1921,18 @@ pub(crate) mod tests {
                 "browser_share"
             ]
         );
-        assert_eq!(listed["tools"][21]["inputSchema"]["required"], json!(["message"]));
-        assert_eq!(listed["tools"][12]["inputSchema"]["required"], json!(["party"]));
+        assert_eq!(listed["tools"][22]["inputSchema"]["required"], json!(["message"]));
         assert_eq!(listed["tools"][13]["inputSchema"]["required"], json!(["party"]));
+        assert_eq!(listed["tools"][14]["inputSchema"]["required"], json!(["party"]));
         // The tools that read the server, only when offered.
         let with = listing(true, Offered::Workspace);
         let names: Vec<&str> = with["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names[42..], ["server_list", "server_read", "server_run"]);
+        assert_eq!(names[43..], ["server_list", "server_read", "server_run"]);
         // The memory tools, when its memory is Polybius's; alone, in an import.
         let named = |listed: Value| -> Vec<String> {
             listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
         };
-        assert_eq!(named(listing(true, Offered::WithMemory))[45..], ["remember", "recall", "forget", "memory_core"]);
+        assert_eq!(named(listing(true, Offered::WithMemory))[46..], ["remember", "recall", "forget", "memory_core"]);
         // `rollover` speaks of the memory tools only to an agent that has them.
         let rollover = |listed: Value| -> String {
             let tools = listed["tools"].as_array().unwrap().clone();
@@ -1951,9 +1951,9 @@ pub(crate) mod tests {
             server_with(true, Offered::MemoryOnly).1["args"],
             json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server", "--memory-only"])
         );
-        assert_eq!(with["tools"][44]["inputSchema"]["required"], json!(["command"]));
-        assert_eq!(listed["tools"][25]["inputSchema"]["required"], json!(["command", "for"]));
-        assert_eq!(listed["tools"][27]["inputSchema"]["required"], json!(["path"]));
+        assert_eq!(with["tools"][45]["inputSchema"]["required"], json!(["command"]));
+        assert_eq!(listed["tools"][26]["inputSchema"]["required"], json!(["command", "for"]));
+        assert_eq!(listed["tools"][28]["inputSchema"]["required"], json!(["path"]));
         assert_eq!(server_with(true, Offered::Workspace).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server"]));
         assert_eq!(server_with(false, Offered::Workspace).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER]));
         assert_eq!(listed["tools"][5]["inputSchema"]["required"], json!(["to", "path"]));
