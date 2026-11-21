@@ -290,42 +290,34 @@ fn shown_name(name: &str) -> &str {
         .map_or(name, |ending| &name[..name.len() - ending.len()])
 }
 
-/// Whether an entry is a document: what a channel's files show at first.
-fn is_document(kind: EntryKind) -> bool {
-    matches!(kind, EntryKind::Note | EntryKind::Drawing | EntryKind::Pdf | EntryKind::Page)
+/// The folder at a repository's top that holds its notes, canvases and pages.
+pub const NOTES: &str = ".polybius";
+
+/// Whether `path` is in the notes' folder (not the folder itself).
+fn in_notes(path: &str) -> bool {
+    path.strip_prefix(NOTES).is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// Whether a file is instructions for agents (`AGENTS.md`, or Claude's own `CLAUDE.md`): hidden like the code, though
-/// written in Markdown.
-fn for_agents(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    name.eq_ignore_ascii_case("AGENTS.md") || name.eq_ignore_ascii_case("CLAUDE.md")
-}
-
-/// The paths shown: everything, or the documents, the folders holding one, and the folders still empty (with the
-/// folders they are in). The entries come depth first, each folder before what it holds.
+/// The paths shown: the whole repository, or what the notes' folder holds.
 fn shown_entries(entries: &[Entry], everything: bool) -> std::collections::HashSet<&str> {
-    if everything {
-        return entries.iter().map(|e| e.path.as_str()).collect();
-    }
-    let mut shown = std::collections::HashSet::new();
-    fn with_folders<'a>(shown: &mut std::collections::HashSet<&'a str>, mut path: &'a str) {
-        while !path.is_empty() && shown.insert(path) {
-            path = parent_of(path);
-        }
-    }
-    for (at, entry) in entries.iter().enumerate() {
-        let empty_folder = entry.kind == EntryKind::Folder
-            && !entries.get(at + 1).is_some_and(|next| {
-                next.path.len() > entry.path.len()
-                    && next.path.starts_with(entry.path.as_str())
-                    && next.path.as_bytes()[entry.path.len()] == b'/'
-            });
-        if (is_document(entry.kind) && !for_agents(&entry.path)) || empty_folder {
-            with_folders(&mut shown, &entry.path);
-        }
-    }
-    shown
+    entries.iter().filter(|e| everything || in_notes(&e.path)).map(|e| e.path.as_str()).collect()
+}
+
+/// Where an entry dragged over a row of the notes would go: before it, after it, or into it (a folder's middle).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    Before,
+    After,
+    Into,
+}
+
+/// The name of the entry after `path` in its folder, `skip` aside (none if it is the last): where an entry dropped
+/// after `path` goes before.
+fn next_beside<'a>(entries: &'a [Entry], path: &str, skip: &str) -> Option<&'a str> {
+    let folder = parent_of(path);
+    let mut beside = entries.iter().filter(|e| parent_of(&e.path) == folder && e.path != skip).map(|e| e.path.as_str());
+    beside.position(|p| p == path)?;
+    beside.next().map(name_of)
 }
 
 /// What a row's ⋯ menu does.
@@ -406,14 +398,16 @@ pub fn Folder() -> View {
     // remembered as they change, `open_folders`.)
     let made_for = store.current.get_untracked();
     let opened = create_signal(made_for.map(crate::open_folders::tree).unwrap_or_default());
-    // Only documents show at first (notes, whiteboards, PDFs, and the folders holding them); the rest (code, images)
-    // is there for whoever asks.
+    // Only the notes' folder shows at first (`.polybius`: notes, canvases, pages, in the order people gave them); the
+    // whole repository is there for whoever asks.
     let show_all = create_signal(false);
     // The row whose ⋯ menu is open, and its button (the menu hangs from it).
     let menu_for = create_signal(None::<(String, web_sys::Element)>);
     // What is being dragged in the tree (its path), and the folder it would go into ("" for the top), lit meanwhile.
     let dragged = create_signal(None::<String>);
     let drop_into = create_signal(None::<String>);
+    // Among the notes, the row it would go beside (or into), and on which side, lit meanwhile.
+    let drop_at = create_signal(None::<(String, Side)>);
     // How many files are on their way in.
     let uploading = create_signal(0usize);
     let picker = create_node_ref();
@@ -480,8 +474,13 @@ pub fn Folder() -> View {
         }
     });
 
-    // Where new entries go: the folder of what is open, or the top.
-    let target_folder = move || store.open_path.with_untracked(|p| p.as_deref().map(parent_of).unwrap_or_default().to_owned());
+    // The top of what shows: the notes' folder, or the repository's.
+    let base = move || if show_all.get_untracked() { String::new() } else { NOTES.to_owned() };
+    // Where new entries go: the folder of what is open (if it shows), or the top of what shows (last there).
+    let target_folder = move || {
+        let open = store.open_path.get_clone_untracked().filter(|p| show_all.get_untracked() || in_notes(p));
+        open.map_or_else(base, |p| parent_of(&p).to_owned())
+    };
     let joined = move |folder: &str, name: &str| if folder.is_empty() { name.to_owned() } else { format!("{folder}/{name}") };
 
     let new_file = move |kind: EntryKind| {
@@ -535,9 +534,6 @@ pub fn Folder() -> View {
         for index in 0..files.length() {
             let Some(file) = files.get(index) else { continue };
             let path = joined(&folder, &file.name());
-            if !is_document(entry_kind_of(&path)) {
-                show_all.set(true);
-            }
             open_folders_of(opened, &path);
             uploading.update(|n| *n += 1);
             spawn_local(async move {
@@ -564,15 +560,16 @@ pub fn Folder() -> View {
         store.note_dirty.get_untracked()
             && store.open_path.with_untracked(|open| open.as_deref().is_some_and(|open| within(open, path)))
     };
-    // Moves (or renames) an entry; the note open and the folders opened follow it.
-    let move_entry = move |path: String, to: String| {
+    // Moves (or renames) an entry, among the notes before the one named `before` beside it there (or last); the note
+    // open and the folders opened follow it.
+    let move_entry = move |path: String, to: String, before: Option<String>| {
         let Some(channel_id) = current.get_untracked() else { return };
         if busy_with(&path) {
             store.notice.set(Some(tr("The note open is still saving. Try again in a moment.").into()));
             return;
         }
         spawn_local(async move {
-            let form = MoveEntry { from: path.clone(), to: to.clone() };
+            let form = MoveEntry { from: path.clone(), to: to.clone(), before };
             match api::post::<()>(&format!("/api/channels/{channel_id}/move"), &form).await {
                 Ok(()) => {
                     // The note open follows its own move, or its folder's.
@@ -595,14 +592,28 @@ pub fn Folder() -> View {
         let Some(name) = prompt(tr("New name"), name_of(&path)) else { return };
         let to = joined(parent_of(&path), &name);
         if to != path {
-            move_entry(path, to);
+            move_entry(path, to, None);
         }
     };
     // Into a folder ("" for the top): never into itself or what it holds, and not where it already is.
     let move_into = move |path: String, folder: String| {
         if can_move_into(&path, &folder) {
-            move_entry(path.clone(), joined(&folder, name_of(&path)));
+            move_entry(path.clone(), joined(&folder, name_of(&path)), None);
         }
+    };
+    // Beside a row of the notes (before or after it), in its folder: its place there changes, and its folder if
+    // another.
+    let move_beside = move |path: String, row: String, side: Side| {
+        let folder = parent_of(&row).to_owned();
+        if path == row || !(parent_of(&path) == folder || can_move_into(&path, &folder)) {
+            return;
+        }
+        let before = match side {
+            Side::Before => Some(name_of(&row).to_owned()),
+            _ => store.tree.with_untracked(|entries| next_beside(entries, &row, &path).map(str::to_owned)),
+        };
+        let to = joined(&folder, name_of(&path));
+        move_entry(path, to, before);
     };
     let delete = move |path: String| {
         let Some(channel_id) = current.get() else { return };
@@ -643,7 +654,6 @@ pub fn Folder() -> View {
                 .collect::<Vec<_>>()
         })
     };
-    let others = create_selector(move || store.tree.with(|entries| entries.len() - shown_entries(entries, false).len()));
     let choose_icon = move |path: String| {
         let Some(channel_id) = current.get_untracked() else { return };
         store.icon_target.set(Some(path));
@@ -652,7 +662,14 @@ pub fn Folder() -> View {
     let row = move |entry: Entry| {
         let path = entry.path.clone();
         let name = name_of(&entry.path).to_owned();
-        let indent = format!("padding-left: {}rem", 0.75 + depth(&entry.path) as f64 * 0.9);
+        // (Among the notes alone, their folder is the top.)
+        let indent = {
+            let at = depth(&entry.path);
+            move || {
+                let shown_depth = if show_all.get() { at } else { at.saturating_sub(1) };
+                format!("padding-left: {}rem", 0.75 + shown_depth as f64 * 0.9)
+            }
+        };
         let kind = entry.kind;
         let is_open = {
             let path = path.clone();
@@ -738,8 +755,39 @@ pub fn Folder() -> View {
             }
         };
         let drag_over = {
-            let into = into.clone();
+            let (into, path) = (into.clone(), path.clone());
             move |e: web_sys::DragEvent| {
+                // Among the notes, an entry dragged goes where it is dropped: before or after a row (into a folder's
+                // middle).
+                if let Some(from) = dragged.get_clone_untracked()
+                    && in_notes(&path)
+                    && from != path
+                    && in_notes(&from)
+                {
+                    let row = e.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok());
+                    let Some(row) = row else { return };
+                    let rect = row.get_bounding_client_rect();
+                    let at = (f64::from(e.client_y()) - rect.top()) / rect.height().max(1.0);
+                    let side = match kind {
+                        EntryKind::Folder if (0.25..0.75).contains(&at) => Side::Into,
+                        _ if at < 0.5 => Side::Before,
+                        _ => Side::After,
+                    };
+                    let folder = if side == Side::Into { path.clone() } else { parent_of(&path).to_owned() };
+                    e.stop_propagation();
+                    if within(&folder, &from) {
+                        drop_at.set(None);
+                        return;
+                    }
+                    e.prevent_default();
+                    if drop_into.with_untracked(Option::is_some) {
+                        drop_into.set(None);
+                    }
+                    if drop_at.with_untracked(|d| d.as_ref() != Some(&(path.clone(), side))) {
+                        drop_at.set(Some((path.clone(), side)));
+                    }
+                    return;
+                }
                 let welcome = match dragged.get_clone_untracked() {
                     Some(from) => can_move_into(&from, &into),
                     None => carries_files(&e),
@@ -763,6 +811,17 @@ pub fn Folder() -> View {
                 e.prevent_default();
                 e.stop_propagation();
                 drop_into.set(None);
+                if let Some((row, side)) = drop_at.get_clone_untracked()
+                    && let Some(from) = dragged.get_clone_untracked()
+                {
+                    drop_at.set(None);
+                    dragged.set(None);
+                    match side {
+                        Side::Into => move_into(from, row),
+                        side => move_beside(from, row, side),
+                    }
+                    return;
+                }
                 match dragged.get_clone_untracked() {
                     Some(from) => {
                         dragged.set(None);
@@ -779,11 +838,15 @@ pub fn Folder() -> View {
         let row_class = {
             let path = path.clone();
             move || {
-                let lit = kind == EntryKind::Folder && drop_into.with(|d| d.as_deref() == Some(path.as_str()));
-                match (is_open(), lit) {
-                    (_, true) => "row-pill drop-target group h-8 gap-0 p-0 pr-1/3",
-                    (true, false) => "row-pill active group h-8 gap-0 p-0 pr-1/3",
-                    (false, false) => "row-pill group h-8 gap-0 p-0 pr-1/3",
+                let side = drop_at.with(|d| d.as_ref().filter(|(p, _)| *p == path).map(|(_, side)| *side));
+                let lit = side == Some(Side::Into)
+                    || kind == EntryKind::Folder && drop_into.with(|d| d.as_deref() == Some(path.as_str()));
+                match (is_open(), lit, side) {
+                    (_, true, _) => "row-pill drop-target group h-8 gap-0 p-0 pr-1/3",
+                    (_, _, Some(Side::Before)) => "row-pill drop-before group h-8 gap-0 p-0 pr-1/3",
+                    (_, _, Some(Side::After)) => "row-pill drop-after group h-8 gap-0 p-0 pr-1/3",
+                    (true, _, _) => "row-pill active group h-8 gap-0 p-0 pr-1/3",
+                    (false, _, _) => "row-pill group h-8 gap-0 p-0 pr-1/3",
                 }
             }
         };
@@ -792,7 +855,7 @@ pub fn Folder() -> View {
                 class=row_class,
                 draggable="true",
                 on:dragstart=drag_start,
-                on:dragend=move |_| { dragged.set(None); drop_into.set(None); },
+                on:dragend=move |_| { dragged.set(None); drop_into.set(None); drop_at.set(None); },
                 on:dragover=drag_over,
                 on:drop=dropped,
             ) {
@@ -814,19 +877,30 @@ pub fn Folder() -> View {
     // The ⋯ menu of the row it was opened from: download, rename, change the icon, delete, or move into another folder.
     let row_menu = move || {
         let Some((path, anchor)) = menu_for.get_clone() else { return view! {} };
+        let everything = show_all.get_untracked();
         let folders: Vec<String> = store.tree.with_untracked(|entries| {
-            entries.iter().filter(|e| e.kind == EntryKind::Folder).map(|e| e.path.clone()).collect()
+            entries
+                .iter()
+                .filter(|e| e.kind == EntryKind::Folder && (everything || in_notes(&e.path)))
+                .map(|e| e.path.clone())
+                .collect()
         });
-        let is_folder = folders.contains(&path);
+        let is_folder =
+            store.tree.with_untracked(|entries| entries.iter().any(|e| e.path == path && e.kind == EntryKind::Folder));
         let mut choices = vec![
             Choice::new(RowAction::Download, tr("Download")).with_icon("download-minimalistic"),
             Choice::new(RowAction::Rename, tr("Rename")).with_icon("pen"),
             Choice::new(RowAction::Icon, tr("Change the icon")).with_icon("palette"),
             Choice::new(RowAction::Delete, tr("Delete")).with_icon("trash-bin-minimalistic"),
         ];
-        let places = std::iter::once(String::new()).chain(folders).filter(|folder| can_move_into(&path, folder));
+        let top = base();
+        let places = std::iter::once(top.clone()).chain(folders).filter(|folder| can_move_into(&path, folder));
         choices.extend(places.map(|folder| {
-            let label = if folder.is_empty() { tr("Top level").to_owned() } else { folder.clone() };
+            let label = if folder == top {
+                tr("Top level").to_owned()
+            } else {
+                folder.strip_prefix(&format!("{top}/")).unwrap_or(&folder).to_owned()
+            };
             Choice::new(RowAction::MoveInto(folder), label).with_icon("folder").under(tr("Move to…"))
         }));
         let pick = move |action: RowAction| match action {
@@ -838,10 +912,13 @@ pub fn Folder() -> View {
         };
         crate::menu::anchored(anchor, tr("Actions on the file"), choices, 0, pick, move || menu_for.set(None))
     };
-    // Dropped on the tree but on no row: to the top.
+    // Dropped on the tree but on no row: to the top of what shows (the notes' folder, or the repository's), last there.
     let list_drag_over = move |e: web_sys::DragEvent| {
+        if drop_at.with_untracked(Option::is_some) {
+            drop_at.set(None);
+        }
         let welcome = match dragged.get_clone_untracked() {
-            Some(from) => can_move_into(&from, ""),
+            Some(from) => can_move_into(&from, &base()) || (!show_all.get_untracked() && parent_of(&from) == NOTES),
             None => carries_files(&e),
         };
         if welcome {
@@ -857,13 +934,18 @@ pub fn Folder() -> View {
         e.prevent_default();
         drop_into.set(None);
         match dragged.get_clone_untracked() {
+            // (Among the notes, one already at the top goes last there.)
+            Some(from) if !show_all.get_untracked() && parent_of(&from) == NOTES => {
+                dragged.set(None);
+                move_entry(from.clone(), from, None);
+            }
             Some(from) => {
                 dragged.set(None);
-                move_into(from, String::new());
+                move_into(from, base());
             }
             None => {
                 if let Some(files) = e.data_transfer().and_then(|d| d.files()) {
-                    upload_files(files, String::new());
+                    upload_files(files, base());
                 }
             }
         }
@@ -874,6 +956,7 @@ pub fn Folder() -> View {
         let to = e.related_target().and_then(|t| t.dyn_into::<web_sys::Node>().ok());
         if list.is_some_and(|list| !list.contains(to.as_ref())) {
             drop_into.set(None);
+            drop_at.set(None);
         }
     };
     let on_way = move || match uploading.get() {
@@ -890,10 +973,7 @@ pub fn Folder() -> View {
         }
     };
     let pressed = |on: bool| if on { "btn btn-icon btn-small bg-[var(--hover)] text-text" } else { "btn btn-icon btn-small" };
-    let others_name = move || match (show_all.get(), others.get()) {
-        (true, _) => tr("Show only the documents").to_owned(),
-        (false, n) => plural(n, "Show {n} other file", "Show {n} other files"),
-    };
+    let others_name = move || if show_all.get() { tr("Show only the notes") } else { tr("Show the whole repository") };
     let upload = move || {
         if let Some(input) = picker.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) {
             input.click();
@@ -907,8 +987,29 @@ pub fn Folder() -> View {
             } else {
                 "glass pane layered relative flex w-full shrink-0 flex-col overflow-hidden md:w-64"
             }) {
-                // The files scroll under the tools, through their blur.
-                div(class="pane-bar top flex items-center gap-1/5 px-1 pt-1 pb-1/3", data-size-var="--bar-top") {
+                // The files scroll under the tools, at the pane's foot, through their blur.
+                div(
+                    class=move || if drop_into.with(|d| d.as_deref() == Some("")) {
+                        "under-bars to-bottom drop-top absolute inset-0 space-y-1/5 overflow-y-auto overflow-x-hidden overscroll-contain px-1 pt-1"
+                    } else {
+                        "under-bars to-bottom absolute inset-0 space-y-1/5 overflow-y-auto overflow-x-hidden overscroll-contain px-1 pt-1"
+                    },
+                    data-scroll-edges="fade",
+                    on:dragover=list_drag_over,
+                    on:drop=list_drop,
+                    on:dragleave=list_drag_leave,
+                ) {
+                    (on_way)
+                    (move || (!show_all.get() && store.tree.with(|entries| !entries.iter().any(|e| in_notes(&e.path)))).then(|| view! {
+                        p(class="px-1 py-1/3 text-sm text-muted") { (tr("No notes yet: make one with the tools below, or see the whole repository with the eye.")) }
+                    }))
+                    Keyed(list=visible, view=row, key=|e| (e.path.clone(), e.kind, e.icon.clone()))
+                    // The channel's data folder, read only, under the whole repository (not among the notes alone). (Made
+                    // again only for another conversation or view, never when the list of channels changes, so it stays
+                    // as it was left.)
+                    (move || if show_all.get() { current.get().map(|id| untrack(|| crate::data_folder::section(store, id))) } else { None })
+                }
+                div(class="pane-bar bottom flex items-center gap-1/5 px-1 pt-1/3 pb-1", data-size-var="--bar-bottom") {
                     (tool(tr("New note"), "document-add", Box::new(move || new_file(EntryKind::Note))))
                     (tool(tr("New canvas"), "palette-2", Box::new(move || new_file(EntryKind::Drawing))))
                     (tool(tr("New page"), "window-frame", Box::new(move || new_file(EntryKind::Page))))
@@ -918,7 +1019,7 @@ pub fn Folder() -> View {
                     span(class="flex-1")
                     button(
                         r#type="button",
-                        class=move || if others.get() == 0 { "hidden" } else { pressed(show_all.get()) },
+                        class=move || pressed(show_all.get()),
                         title=others_name,
                         aria-label=others_name,
                         aria-pressed=move || show_all.get().to_string(),
@@ -940,24 +1041,7 @@ pub fn Folder() -> View {
                         (crate::ui::icon("history", "h-[18px] w-[18px]"))
                     }
                 }
-                div(
-                    class=move || if drop_into.with(|d| d.as_deref() == Some("")) {
-                        "under-bars from-top drop-top absolute inset-0 space-y-1/5 overflow-y-auto overflow-x-hidden overscroll-contain px-1 pb-1"
-                    } else {
-                        "under-bars from-top absolute inset-0 space-y-1/5 overflow-y-auto overflow-x-hidden overscroll-contain px-1 pb-1"
-                    },
-                    data-scroll-edges="fade",
-                    on:dragover=list_drag_over,
-                    on:drop=list_drop,
-                    on:dragleave=list_drag_leave,
-                ) {
-                    (on_way)
-                    Keyed(list=visible, view=row, key=|e| (e.path.clone(), e.kind, e.icon.clone()))
-                    // The channel's data folder, read only, under its documents. (Made again only for another
-                    // conversation, never when the list of channels changes, so it stays as it was left.)
-                    (move || current.get().map(|id| untrack(|| crate::data_folder::section(store, id))))
-                }
-                div(class="pane-blur upper", data-blur="to top", aria-hidden="true")
+                div(class="pane-blur lower", data-blur="to bottom", aria-hidden="true")
                 (row_menu)
             }
             (viewer(store))

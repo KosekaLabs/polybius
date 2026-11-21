@@ -2133,6 +2133,10 @@ pub struct NewFolder {
 pub struct MoveEntry {
     pub from: String,
     pub to: String,
+    /// In the notes' folder (`.polybius`), where it goes among what is beside it there: before the entry of this name,
+    /// or last if none. With `to` the same as `from`, only that changes (a note dragged up or down).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
 }
 
 /// What `GET /api/push` answers: the server's public key, which a device's push subscription is made with.
