@@ -43,6 +43,13 @@ const CARD_CHARS: usize = 600;
 /// How near the grid's end (in pixels) older notes start loading.
 const NEAR_END_PX: i32 = 600;
 
+/// A note asked for from the sidebar's list of notes ("barre-icones" preview): one of them, or a new one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoteWanted {
+    Note(Id),
+    New,
+}
+
 /// What the pane shows over the grid: a note open, or a new one (each new one its own, by number).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Opened {
@@ -181,6 +188,28 @@ pub fn notes(store: Store, channel_id: Id) -> View {
         next_new.set(n);
         crate::ui::cross_fade(move || open.set(Some(Opened::New(n))));
     };
+    // A note asked for from the sidebar opens once its message is here (a new one at once).
+    create_effect(move || {
+        let Some(wanted) = store.note_wanted.get() else { return };
+        let ready = match wanted {
+            NoteWanted::New => true,
+            NoteWanted::Note(id) => store.messages.with(|all| all.iter().any(|m| m.id == id)),
+        };
+        if !ready {
+            return;
+        }
+        untrack(|| {
+            store.note_wanted.set(None);
+            match wanted {
+                NoteWanted::Note(id) => open.set(Some(Opened::Note(id))),
+                NoteWanted::New => {
+                    let n = next_new.get().wrapping_add(1);
+                    next_new.set(n);
+                    open.set(Some(Opened::New(n)));
+                }
+            }
+        });
+    });
     let grid_shown = move || open.with(Option::is_none);
     let grid_view = grid(store, open, new_note);
     let opened_view = move || match open.get() {
@@ -192,6 +221,98 @@ pub fn notes(store: Store, channel_id: Id) -> View {
             (grid_view)
         }
         (opened_view)
+    }
+}
+
+/// The sidebar's list of one's notes to self ("barre-icones" preview: the channels and the parties are in the rail at
+/// the conversation's edge): a heading with a + for a new note, then each note, the latest changed first, its title
+/// (else the start of its text) and the day it last changed. A tap opens it in the notes' pane.
+pub fn sidebar_notes(store: Store) -> View {
+    let me = store.me_id();
+    let notes_id = create_selector(move || crate::parties::direct_with(store, me));
+    // The notes as last fetched, while another conversation is open (the notes' own pane has them live).
+    let fetched = create_signal(Vec::<Message>::new());
+    create_effect(move || {
+        let _ = store.sidebar_open.get();
+        let current = store.current.get();
+        let Some(id) = notes_id.get() else { return };
+        if current == Some(id) {
+            return;
+        }
+        spawn_local(async move {
+            if let Ok(messages) = api::get::<Vec<Message>>(&format!("/api/channels/{id}/messages?limit=50")).await
+                && fetched.is_alive()
+            {
+                fetched.set(messages);
+            }
+        });
+    });
+    let rows = create_selector(move || {
+        let live = notes_id.get().is_some() && store.current.get() == notes_id.get();
+        let list = |all: &Vec<Message>| {
+            note_order(all, me)
+                .into_iter()
+                .filter_map(|id| all.iter().find(|m| m.id == id))
+                .map(|m| {
+                    let shown = Preview::of(m);
+                    let line = match &shown.title {
+                        Some(_) => shown.text.lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_owned),
+                        None => None,
+                    };
+                    (m.id, shown.name(), line, shown.at)
+                })
+                .collect::<Vec<_>>()
+        };
+        if live { store.messages.with(list) } else { fetched.with(list) }
+    });
+    let want = move |wanted: NoteWanted| {
+        store.note_wanted.set(Some(wanted));
+        crate::parties::open_direct(store, me);
+        store.screen.set(crate::store::Screen::Chat);
+        store.sidebar_open.set(false);
+    };
+    view! {
+        div(class="side-heading") {
+            span(class="section-label") { (tr("Notes")) (crate::chat::section_count(move || rows.with(Vec::len))) }
+            button(
+                r#type="button",
+                class="btn btn-icon side-add",
+                aria-label=tr("New note"),
+                title=tr("New note"),
+                on:click=move |_| want(NoteWanted::New),
+            ) { (icon("add-circle", "h-5 w-5")) }
+        }
+        div(class="space-y-1/5", role="list", aria-label=tr("Notes")) {
+            Keyed(
+                list=rows,
+                view=move |(id, name, line, at)| {
+                    let day = time::short_day(at);
+                    let under = match line {
+                        Some(line) => format!("{day} · {line}"),
+                        None => day,
+                    };
+                    view! {
+                        div(class="side-entry", role="listitem") {
+                            button(r#type="button", class="row-pill side-row side-note", on:click=move |_| want(NoteWanted::Note(id))) {
+                                span(class="side-note-badge") { (icon("notes-minimalistic", "h-[18px] w-[18px]")) }
+                                span(class="min-w-0 flex-1 leading-tight") {
+                                    span(class="block truncate") { (name) }
+                                    span(class="side-line") {
+                                        span(class="truncate") { (under) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                key=|(id, _, _, at)| (*id, *at),
+            )
+            (if rows.with(Vec::is_empty) {
+                view! { p(class="px-1 py-1 text-xs text-faint") { (tr("Notes to yourself: only you see them.")) } }
+            } else {
+                view! {}
+            })
+        }
     }
 }
 

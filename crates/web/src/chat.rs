@@ -153,6 +153,7 @@ pub(crate) fn hold_to_open(store: Store, dialog: Dialog) -> impl Fn(web_sys::Poi
 /// from the channel plays. For whoever manages it, a gear on hover at the pill's end opens its settings (a long press
 /// does on a touch screen). A head moves it to another place by holding it and dragging (`public/ui/reorder.js`,
 /// which also opens its settings when a finger holds it and lifts without moving).
+#[allow(dead_code)] // (The "barre-icones" preview lists the channels in its rail instead.)
 fn sidebar_row(store: Store, id: Id) -> View {
     let shown = create_selector(move || store.channel(id).map(|c| (store.title(&c), c.picture, c.icon.clone())));
     let manages = create_selector(move || store.may_in(Act::EditChannel, id));
@@ -235,6 +236,7 @@ fn sidebar_row(store: Store, id: Id) -> View {
 
 /// The channels' section with no channel in it, as everyone starts (no one joins a channel by themselves: the heads
 /// make them, and add people to them): a short line, and for a head a button that makes the first one.
+#[allow(dead_code)]
 fn no_channel(store: Store) -> View {
     if store.may(Act::CreateChannel) {
         view! {
@@ -252,7 +254,7 @@ fn no_channel(store: Store) -> View {
 
 /// The channels the sidebar lists, as its CHANNELS title counts them: the channels among the places the person is
 /// in (those they see; their direct conversations are under Parties), in the workspace's order.
-fn listed_channels(places: &[Channel]) -> Vec<Id> {
+pub(crate) fn listed_channels(places: &[Channel]) -> Vec<Id> {
     places.iter().filter(|c| c.kind == ChannelKind::Channel).map(|c| c.id).collect()
 }
 
@@ -271,7 +273,6 @@ pub fn section_count(count: impl Fn() -> usize + 'static) -> View {
 pub fn Sidebar() -> View {
     let store = use_context::<Store>();
     let me = store.me_id();
-    let channels = create_selector(move || store.channels.with(|cs| listed_channels(cs)));
     let profile = create_selector(move || store.me.with(|m| m.as_ref().map(|u| (u.display_name.clone(), u.username.clone()))));
     // (Cross-faded, unless the sidebar slides away over it on a phone.)
     let open_settings = move |_| {
@@ -300,46 +301,9 @@ pub fn Sidebar() -> View {
             // phone a swipe, or a tap on the conversation beside it, does.)
             (crate::server::header_button(store))
         }
+        // ("barre-icones" preview: one's notes to self here; the channels and the parties in the rail, `rail.rs`.)
         nav(class="under-bars from-top to-bottom absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain px-1", data-scroll-edges="fade") {
-            div(class="side-heading") {
-                span(class="section-label") { (tr("Channels")) (section_count(move || channels.with(Vec::len))) }
-                // Making a channel is a head's.
-                (if store.may(Act::CreateChannel) {
-                    view! {
-                        button(
-                            r#type="button",
-                            class="btn btn-icon side-add",
-                            aria-label=tr("New channel"),
-                            title=tr("New channel"),
-                            on:click=move |_| store.dialog.set(Some(Dialog::NewChannel)),
-                        ) { (icon("add-circle", "h-5 w-5")) }
-                    }
-                } else {
-                    view! {}
-                })
-            }
-            // A head drags a channel to another place, for everyone, and the entries slide to an order heard
-            // (`public/ui/reorder.js`). While one is dragged, a finger moves it: the list neither scrolls nor lets the
-            // sidebar's swipe see the touch.
-            div(
-                class="space-y-1/5",
-                data-reorder="channels",
-                data-reorder-drag=move || store.may(Act::OrderChannels).then_some(""),
-                on:touchmove=move |e: web_sys::TouchEvent| {
-                    let dragging = e
-                        .current_target()
-                        .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
-                        .is_some_and(|list| list.has_attribute("data-reordering"));
-                    if dragging {
-                        e.prevent_default();
-                        e.stop_propagation();
-                    }
-                },
-            ) {
-                Keyed(list=channels, view=move |id| sidebar_row(store, id), key=|id| *id)
-            }
-            (if channels.with(Vec::is_empty) { no_channel(store) } else { view! {} })
-            (crate::parties::parties_section(store))
+            (crate::self_notes::sidebar_notes(store))
         }
         div(class="pane-blur upper", data-blur="to top", aria-hidden="true")
         div(class="pane-blur lower", data-blur="to bottom", aria-hidden="true")
