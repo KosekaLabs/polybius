@@ -593,6 +593,11 @@ async function steps(page) {
 			await page.until(`!!document.querySelector(".pbx-editor")`, "the page again")
 			await sleep(1000)
 			assert.equal(await page.eval(`document.querySelector('[data-e2e="bo"]').classList.contains("unread")`), false, "Bo's conversation unread after a reload")
+		} catch (e) {
+			// (Bo's page too, to see what Bo saw.)
+			const shot = await bo.send("Page.captureScreenshot", {format: "png"}).catch(() => null)
+			if (shot) writeFileSync(join(process.env.POLYBIUS_E2E_OUT || join(repo, "target"), "e2e-failure-bo.png"), Buffer.from(shot.data, "base64"))
+			throw e
 		} finally {
 			await page.send("Target.closeTarget", {targetId: bo.target}, undefined).catch(() => {})
 		}
