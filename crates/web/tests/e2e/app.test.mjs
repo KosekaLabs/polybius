@@ -2,7 +2,7 @@
 // as built, and a headless Chrome driven over its DevTools protocol, as a person would use it: the first account made
 // with its passkey (a virtual one), a channel made, a message written and sent, then edited, a thread replied in, one
 // deleted, a second person invited who sees a mention of them come live and talks in private, a voice message recorded
-// (a fake microphone), sent and played, a picture attached, then moved in the box with a mouse and a finger, a note and
+// (a fake microphone), its transcript corrected in the box, sent and played, a picture attached, then moved in the box with a mouse and a finger, a note and
 // a canvas made and kept, the mode and the language chosen in the settings, and Polybius's own keyboard typing and
 // sending on a phone's screen. Each step fails on any crash of the app ("Polybius stopped" in the console, or the crash
 // notice).
@@ -32,6 +32,8 @@ const STEP_MS = 20_000
 let checks = 0
 let failures = 0
 let picture = ""
+// What the server's transcription hears in a voice message.
+const HEARD = "Hello from the fake microphone"
 // The browser's DevTools address and the site's, for a second person's page.
 let browserAt = ""
 let site = ""
@@ -299,13 +301,17 @@ async function main() {
 		Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==", "base64")
 	)
 	cleanups.push(() => rmSync(data, {recursive: true, force: true}))
+	// The server's transcription: a command that hears the same words in every recording (no model to download).
+	const transcriber = join(data, "transcribe.sh")
+	writeFileSync(transcriber, `#!/bin/sh\necho ${JSON.stringify(HEARD)}\n`)
+	chmodSync(transcriber, 0o755)
 	const port = await freePort()
 	// (`localhost`, not an address: a passkey's domain is a name, never an address.)
 	const origin = `http://localhost:${port}`
 	const server = await run(
 		serverProgram,
 		[],
-		{POLYBIUS_DATA: join(data, "server"), POLYBIUS_ADDR: `127.0.0.1:${port}`, POLYBIUS_URL: origin, POLYBIUS_WEB: web, RUST_LOG: "info"},
+		{POLYBIUS_DATA: join(data, "server"), POLYBIUS_ADDR: `127.0.0.1:${port}`, POLYBIUS_URL: origin, POLYBIUS_WEB: web, POLYBIUS_TRANSCRIBE: transcriber, RUST_LOG: "info"},
 		/\?invite=([A-Za-z0-9_-]+)/,
 		"the server"
 	)
@@ -569,6 +575,36 @@ async function steps(page) {
 		page.healthy()
 		await page.click(".pbx-rec:not([hidden]), .pbx-record")
 		await page.until(`!!document.querySelector(".pbx-editor .pbx-chip")`, "the voice message in the box")
+	})
+
+	await test(page, "the voice message's transcript is corrected in the box, before it is sent", async () => {
+		const chip = ".pbx-editor .pbx-chip[data-voice]"
+		await page.until(`!!document.querySelector(${JSON.stringify(chip)})`, "the voice message uploaded")
+		const id = await page.eval(`document.querySelector(${JSON.stringify(chip)}).dataset.voice`)
+		// Its transcript's button shows its menu; once the transcript is made, it says so, with "Correct it".
+		await page.click(`${chip} .pbx-voice-text`)
+		await page.until(`!!document.querySelector(".pbx-preview-correct")`, "the transcript made, and Correct it", 30_000)
+		assert.equal(await page.eval(`document.querySelector(".voice-said-text").textContent`), HEARD)
+		await page.click(".pbx-preview-correct")
+		const field = 'textarea[aria-label="Transcript"]'
+		await page.until(`document.querySelector(${JSON.stringify(field)})?.value === ${JSON.stringify(HEARD)}`, "the transcript to correct")
+		const corrected = "Hello from a corrected transcript"
+		await page.eval(`(() => { const field = document.querySelector(${JSON.stringify(field)});
+			Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(field, ${JSON.stringify(corrected)});
+			field.dispatchEvent(new Event("input", {bubbles: true})) })()`)
+		await page.eval(`(() => { const save = [...document.querySelector(${JSON.stringify(field)}).parentElement.querySelectorAll("button")]
+			.find((b) => b.textContent.trim() === "Save"); save.setAttribute("data-e2e", "save-transcript"); return true })()`)
+		await page.click('[data-e2e="save-transcript"]')
+		await page.until(`!document.querySelector(${JSON.stringify(field)})`, "the correction closed")
+		// The server keeps it, and the box shows it.
+		await page.until(
+			`fetch("/api/attachments/${id}", {headers: {"x-polybius": "1"}}).then((r) => r.json()).then((a) => a.transcript === ${JSON.stringify(corrected)})`,
+			"the corrected transcript kept"
+		)
+		await page.click(`${chip} .pbx-voice-text`)
+		await page.until(`document.querySelector(".voice-said-text")?.textContent === ${JSON.stringify(corrected)}`, "the corrected transcript in its menu")
+		await page.click(`${chip} .pbx-voice-text`)
+		await page.until(`!document.querySelector(".pbx-preview-correct")`, "its menu closed")
 	})
 
 	// (Outside the message box: what the conversation shows.)
