@@ -1,10 +1,10 @@
 // The whole app in a real browser: a server of its own (a data folder of its own, on a port of its own), the web client
 // as built, and a headless Chrome driven over its DevTools protocol, as a person would use it: the first account made
-// with its passkey (a virtual one), a conversation opened, a message written and sent, a voice message recorded (a fake
-// microphone), sent and played, a picture attached, then moved in the box with a mouse and a finger, a note and a
-// canvas made and kept, the mode and the language chosen in the settings, and Polybius's own keyboard typing and
-// sending on a phone's screen. Each step fails on any crash of the app ("Polybius stopped" in the console, or the crash
-// notice).
+// with its passkey (a virtual one), a conversation opened, a message written and sent, then edited, a thread replied in,
+// a second person invited who sees a mention of them come live, a voice message recorded (a fake microphone), sent and
+// played, a picture attached, then moved in the box with a mouse and a finger, a note and a canvas made and kept, the
+// mode and the language chosen in the settings, and Polybius's own keyboard typing and sending on a phone's screen.
+// Each step fails on any crash of the app ("Polybius stopped" in the console, or the crash notice).
 //
 //   node crates/web/tests/e2e/app.test.mjs
 //
@@ -31,6 +31,9 @@ const STEP_MS = 20_000
 let checks = 0
 let failures = 0
 let picture = ""
+// The browser's DevTools address and the site's, for a second person's page.
+let browserAt = ""
+let site = ""
 // Whether the run could not even begin (nothing built, no browser): it ends with 2 then, a failed step (or a server that
 // does not start) with 1.
 let unready = false
@@ -97,14 +100,17 @@ function run(program, args, env, ready, name) {
 // ---- The browser's protocol -----------------------------------------------------------------------------------------
 
 class Page {
-	static async open(endpoint) {
+	// A new tab; with `alone`, in a browser context of its own (its own cookies: another person's).
+	static async open(endpoint, alone = false) {
 		const socket = new WebSocket(endpoint)
 		await new Promise((done, fail) => {
 			socket.onopen = done
 			socket.onerror = fail
 		})
 		const page = new Page(socket)
-		const {targetId} = await page.send("Target.createTarget", {url: "about:blank"})
+		const {browserContextId} = alone ? await page.send("Target.createBrowserContext") : {}
+		const {targetId} = await page.send("Target.createTarget", {url: "about:blank", browserContextId})
+		page.target = targetId
 		const {sessionId} = await page.send("Target.attachToTarget", {targetId, flatten: true})
 		page.session = sessionId
 		return page
@@ -323,30 +329,47 @@ async function main() {
 		/DevTools listening on (ws:\/\/\S+)/,
 		"the browser"
 	).then(async ({found}) => {
-		const page = await Page.open(found[1])
-		cleanups.unshift(() => page.socket.close())
-		await page.send("Runtime.enable")
-		await page.send("WebAuthn.enable")
-		await page.send("WebAuthn.addVirtualAuthenticator", {
-			options: {protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true},
-		})
-		await page.send("Browser.grantPermissions", {origin, permissions: ["audioCapture"]}, undefined).catch(() => {})
-		await page.send("Page.navigate", {url: `${origin}/?invite=${invite}`})
-		await steps(page)
+		;[browserAt, site] = [found[1], origin]
+		await steps(await person(invite, false, true))
 	})
 }
 
-async function steps(page) {
-	await test(page, "the first account is made with its passkey", async () => {
-		await page.until(`!!document.querySelector('input[autocomplete="username"]')`, "the sign-up form")
-		for (const [field, value] of [["name", "Ada Lovelace"], ["username", "ada"]]) {
-			await page.eval(`(() => { const input = document.querySelector('input[autocomplete="${field}"]');
-				Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, ${JSON.stringify(value)});
-				input.dispatchEvent(new Event("input", {bubbles: true})) })()`)
-		}
-		await page.click('button[type="submit"]')
-		await page.until(`!document.querySelector('input[autocomplete="username"]') && !!document.querySelector("aside, nav")`, "the app, signed in", 30_000)
+// A person's page opened on `invite`: a tab with a passkey of its own (`alone`: in a browser context of its own), and
+// a microphone if it `speaks`.
+async function person(invite, alone = false, speaks = false) {
+	const page = await Page.open(browserAt, alone)
+	cleanups.unshift(() => page.socket.close())
+	await page.send("Runtime.enable")
+	await page.send("WebAuthn.enable")
+	await page.send("WebAuthn.addVirtualAuthenticator", {
+		options: {protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true},
 	})
+	if (speaks) await page.send("Browser.grantPermissions", {origin: site, permissions: ["audioCapture"]}, undefined).catch(() => {})
+	await page.send("Page.navigate", {url: `${site}/?invite=${invite}`})
+	return page
+}
+
+// An account made on `page` (opened on an invite) with its passkey.
+async function signUp(page, name, username) {
+	await page.until(`!!document.querySelector('input[autocomplete="username"]')`, "the sign-up form")
+	for (const [field, value] of [["name", name], ["username", username]]) {
+		await page.eval(`(() => { const input = document.querySelector('input[autocomplete="${field}"]');
+			Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, ${JSON.stringify(value)});
+			input.dispatchEvent(new Event("input", {bubbles: true})) })()`)
+	}
+	await page.click('button[type="submit"]')
+	await page.until(`!document.querySelector('input[autocomplete="username"]') && !!document.querySelector("aside, nav")`, "the app, signed in", 30_000)
+}
+
+// What the server answers `page` for a call of its API (`method` on `path`, with `body`): its status and what it said.
+function api(page, method, path, body) {
+	const sent = body ? `, body: ${JSON.stringify(JSON.stringify(body))}` : ""
+	return page.eval(`fetch(${JSON.stringify(path)}, {method: ${JSON.stringify(method)}, headers: {"content-type": "application/json", "x-polybius": "1"}${sent}})
+		.then(async (r) => ({status: r.status, said: await r.json().catch(() => null)}))`)
+}
+
+async function steps(page) {
+	await test(page, "the first account is made with its passkey", () => signUp(page, "Ada Lovelace", "ada"))
 
 	const channel = "Testing room"
 	let channelId = null
@@ -430,6 +453,48 @@ async function steps(page) {
 		await page.until(`/1 reply/.test(document.querySelector('[data-e2e="root"] .thread-count')?.textContent || "")`, "\"1 reply\" under the message")
 		await page.click('.thread-pane button[aria-label="Close the thread"]')
 		await page.until(`!document.querySelector(".thread-pane")`, "the thread closed")
+	})
+
+	await test(page, "a second person is invited, and sees a mention of them come live", async () => {
+		const invite = await api(page, "POST", "/api/invites")
+		assert.ok(invite.status < 300 && invite.said?.token, `no invite was made (${invite.status})`)
+		const bo = await person(invite.said.token, true)
+		try {
+			await signUp(bo, "Bo Builder", "bo")
+			const {said} = await api(page, "GET", "/api/workspace")
+			const id = said?.users?.find((u) => u.username === "bo")?.id
+			assert.ok(id, "Bo is not in the workspace")
+			const added = await api(page, "POST", `/api/channels/${channelId}/members`, {user_id: id})
+			assert.ok(added.status < 300, `Bo was not added to the conversation (${added.status})`)
+			// Bo opens the conversation.
+			await bo.until(
+				`(() => { const e = [...document.querySelectorAll("a, button, [role=button], li")].find((e) => e.textContent.trim() === ${JSON.stringify(channel)});
+					if (!e) return null; e.setAttribute("data-e2e", "channel"); return true })()`,
+				"the conversation in Bo's sidebar"
+			)
+			await bo.click('[data-e2e="channel"]')
+			await bo.until(`!!document.querySelector(".pbx-editor")`, "the conversation, on Bo's page")
+			// Ada mentions Bo, chosen in the list an @ opens.
+			await page.click(".pbx-editor")
+			await page.send("Input.insertText", {text: "Look at this, @b"})
+			await page.until(
+				`[...document.querySelectorAll(".pbx-mentions:not([hidden]) .pbx-party")].some((p) => p.textContent.includes("@bo"))`,
+				"Bo offered to mention"
+			)
+			await page.key("Enter", "Enter", 13)
+			await page.until(
+				`document.querySelector(".pbx-editor").textContent.includes("@bo") && !document.querySelector(".pbx-mentions:not([hidden])")`,
+				"the mention written"
+			)
+			await page.key("Enter", "Enter", 13)
+			const mention = `[...document.querySelectorAll(".message-body")].some((b) => !b.closest(".pbx") && b.textContent.includes("Look at this")
+				&& b.querySelector(".mention")?.textContent === "@bo")`
+			await page.until(mention, "the message with its mention, on Ada's page")
+			// It reaches Bo at once, the mention marked.
+			await bo.until(mention, "the message with its mention, on Bo's page")
+		} finally {
+			await page.send("Target.closeTarget", {targetId: bo.target}, undefined).catch(() => {})
+		}
 	})
 
 	await test(page, "the record button records a voice message, and stops it", async () => {
