@@ -511,6 +511,13 @@ mod tests {
             hook["hooks"][0]["command"],
             format!("{} subagent-gate {}", crate::approvals::RELAY_IN_CONTAINER, crate::agent_tools::SOCKET_IN_CONTAINER)
         );
+        // Before each shell command, the bash gate.
+        let bash = &settings["hooks"]["PreToolUse"][1];
+        assert_eq!(bash["matcher"], "Bash");
+        assert_eq!(
+            bash["hooks"][0]["command"],
+            format!("{} bash-gate {}", crate::approvals::RELAY_IN_CONTAINER, crate::agent_tools::SOCKET_IN_CONTAINER)
+        );
         // And after each tool, its result stamped with the server's time.
         let after = &settings["hooks"]["PostToolUse"][0];
         assert_eq!(after["matcher"], "*");

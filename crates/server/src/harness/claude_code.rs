@@ -14,7 +14,8 @@
 //!   (`background_tasks_changed`, `task_started`, `task_notification`, `task_updated`); the context of each request in
 //!   its `usage`, and its model's window in the `result`'s `modelUsage`.
 //! - **Its settings**, the server's, read only in the container, hold only the hook that asks Polybius before each
-//!   subagent (`settings`, see `subagents`), and the one that stamps each tool's result with the server's time.
+//!   subagent (`settings`, see `subagents`), the one that sends what would block it to the background (see
+//!   `bash_gate`), and the one that stamps each tool's result with the server's time.
 
 use std::{
     ffi::OsString,
@@ -28,6 +29,9 @@ use super::{BackgroundTask, Harness, HarnessEvent, Kind, Launch, Protocol, Sessi
 
 /// The names Claude Code has given its subagent tool.
 const SUBAGENT_TOOLS: [&str; 2] = ["Agent", "Task"];
+
+/// Claude Code's shell tool, which the bash gate sees to before each command (see `bash_gate`).
+const SHELL_TOOL: &str = "Bash";
 
 /// The permission prompt tool, as Claude Code names it: the `approve` tool of the MCP server `polybius` (see
 /// `approvals::server`).
@@ -200,15 +204,24 @@ pub fn allowed_tools() -> String {
 }
 
 /// The settings Polybius gives Claude Code (over the agent's own, read only): the hook that asks before each subagent
-/// (`polybius subagent-gate SOCKET`, see `subagents::gate`), and the one that stamps each tool's result with the
+/// (`polybius subagent-gate SOCKET`, see `subagents::gate`), the one that sends a shell command that would block the
+/// agent to the background (`polybius bash-gate SOCKET`, see `bash_gate`), and the one that stamps each tool's result with the
 /// server's time (`polybius tool-time`, see `whereabouts::tool_time`).
 pub fn settings() -> String {
     let command = format!("{} subagent-gate {}", crate::approvals::RELAY_IN_CONTAINER, crate::agent_tools::SOCKET_IN_CONTAINER);
     let hook = json!({ "type": "command", "command": command, "timeout": 30 });
     let time =
         json!({ "type": "command", "command": format!("{} tool-time", crate::approvals::RELAY_IN_CONTAINER), "timeout": 5 });
+    let bash = json!({
+        "type": "command",
+        "command": format!("{} bash-gate {}", crate::approvals::RELAY_IN_CONTAINER, crate::agent_tools::SOCKET_IN_CONTAINER),
+        "timeout": 10,
+    });
     let settings = json!({ "hooks": {
-        "PreToolUse": [{ "matcher": SUBAGENT_TOOLS.join("|"), "hooks": [hook] }],
+        "PreToolUse": [
+            { "matcher": SUBAGENT_TOOLS.join("|"), "hooks": [hook] },
+            { "matcher": SHELL_TOOL, "hooks": [bash] },
+        ],
         "PostToolUse": [{ "matcher": "*", "hooks": [time] }],
     } });
     format!("{settings}\n")

@@ -1540,10 +1540,11 @@ pub(crate) async fn ask_for(
     let unsent = crate::agent_tools::unsent(state, me, asker, place, since).await;
     let unmerged = unmerged::told(state, me, asker, place).await;
     let subagents = crate::subagents::told(state, me.id).await;
+    let running = crate::bash_gate::still_running(crate::jobs::Seat::new(place, me.id));
     let first = view::notice(state, &me.username).await;
     let who = crate::notices::writer(state, asker, message).await;
     let ask = asking(&who, me, notified.then_some(message.id), again, None);
-    [first, Some(ask), unmerged, unsent, Some(subagents)].into_iter().flatten().collect::<Vec<_>>().join("\n\n")
+    [first, Some(ask), unmerged, unsent, Some(subagents), running].into_iter().flatten().collect::<Vec<_>>().join("\n\n")
 }
 
 /// What it is given to read: the conversation (or what was said since it last read it, edited messages first), then
@@ -2102,7 +2103,8 @@ pub async fn work(
         let ask = match asked {
             Asked::Standing(standing) | Asked::Told(standing) => {
                 let first = view::notice(state, &me.username).await.map(|notice| format!("{notice}\n\n")).unwrap_or_default();
-                format!("{first}{standing}\n\n{}", crate::subagents::told(state, me.id).await)
+                let running = crate::bash_gate::still_running(job.seat()).map(|r| format!("\n\n{r}")).unwrap_or_default();
+                format!("{first}{standing}\n\n{}{running}", crate::subagents::told(state, me.id).await)
             }
             Asked::Message | Asked::Again => {
                 ask_for(state, &asker, me, job.place(), message, matches!(asked, Asked::Again), notice.is_some()).await

@@ -607,6 +607,13 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
         ),
         crate::subagents::limit_stepper(store, id),
     );
+    let foreground = right(
+        tr("Foreground commands"),
+        tr(
+            "The longest one of its shell commands may keep it waiting. Builds, tests, installs, downloads, servers and every wait go to the background by themselves, so it always answers.",
+        ),
+        crate::bash_ceiling::ceiling_menu(store, id),
+    );
     let session = right(
         tr("Session limit"),
         tr(
@@ -749,7 +756,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
             }
             div {
                 span(class="label mb-0") { (tr("Rights")) }
-                ul(class="divide-y divide-border text-sm") { (updates) (monitors) (subagents) (session) (context) (idle) (gpu) (reading_rights) }
+                ul(class="divide-y divide-border text-sm") { (updates) (monitors) (subagents) (foreground) (session) (context) (idle) (gpu) (reading_rights) }
             }
             div {
                 span(class="label") { (tr("Wake-ups")) }

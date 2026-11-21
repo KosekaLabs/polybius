@@ -53,7 +53,7 @@
 //! | `providers.rs` the list, adding, changing or removing the workspace's own providers, listing a provider's models | `ManageProviders` | heads |
 //! | `archive.rs` list, unarchive | `SeeArchived`, `UnarchiveChannel` | heads |
 //! | `archive.rs` delete | `DeleteChannel` | heads |
-//! | `parties.rs` an agent's name and picture; `agents.rs` view, edit; `looks.rs`; `subagents.rs`; `session_limit.rs`; `archive.rs` archived reading | `ManageAgent` | heads |
+//! | `parties.rs` an agent's name and picture; `agents.rs` view, edit; `looks.rs`; `subagents.rs`; `bash_gate.rs`; `session_limit.rs`; `archive.rs` archived reading | `ManageAgent` | heads |
 //! | `jobs.rs` stop, work, stop an agent | `StopAgentWork` | heads |
 //! | `approvals.rs` decide (instructions, held commits, requests for heads), `post`, `hold_commits`; `work.rs` the prompt | `DecideForHeads` | heads |
 //! | `profiles.rs`; `agent_tools.rs` channels and `read`; `work.rs` copies and the asker's channels; `archive.rs` archived reading; `drafting.rs`; `work/unmerged.rs`; `agent_access.rs` mounts; `approvals.rs` decide outside one's channels; `updates.rs` the announcing channel | `ReachEveryChannel` | heads |

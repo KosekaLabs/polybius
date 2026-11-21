@@ -617,10 +617,11 @@ async fn read_in(
 
 /// What a session is given of Polybius's own words (`words`: a scheduled wake-up, a message from another of its
 /// sessions), as a piece of work run once is given them (see `work`): once, where things are in its container now, then
-/// the words, then its subagents' limit. (`@` written as in a notice, which its tools take as well.)
-async fn told_input(state: &AppState, me: &User, words: &str) -> String {
+/// the words, then its subagents' limit and what still runs in the background there (see `bash_gate::still_running`). (`@` written as in a notice, which its tools take as well.)
+async fn told_input(state: &AppState, me: &User, seat: Seat, words: &str) -> String {
     let first = super::view::notice(state, &me.username).await.map(|notice| format!("{notice}\n\n")).unwrap_or_default();
-    format!("{first}{words}\n\n{}", crate::subagents::told(state, me.id).await).replace('@', "\u{FF20}")
+    let running = crate::bash_gate::still_running(seat).map(|r| format!("\n\n{r}")).unwrap_or_default();
+    format!("{first}{words}\n\n{}{running}", crate::subagents::told(state, me.id).await).replace('@', "\u{FF20}")
 }
 
 /// The agent works on Polybius's own words (`words`, of the kind `kind` as `told` keeps them: a scheduled wake-up, a
@@ -824,7 +825,7 @@ async fn start_with(
             crate::told::log(state, me.id, asker.id, at.place, kind, words).await;
             // (It reads nothing: what it had read, and when, stays as it was.)
             let (seen, seen_at) = session.as_ref().map_or((0, crate::db::now()), |s| (s.seen, s.seen_at));
-            (told_input(state, me, words).await, seen, seen_at)
+            (told_input(state, me, Seat::new(at.place, me.id), words).await, seen, seen_at)
         }
     };
     let (id, resuming) = match &session {

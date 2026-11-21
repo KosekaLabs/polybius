@@ -512,6 +512,12 @@ async fn serve(state: &AppState, caller: &Caller, calls: &Calls, stream: tokio::
         let _ = writer.write_all(format!("{answer}\n").as_bytes()).await;
         return;
     }
+    // (And the hook before each shell command, for the agent's ceiling: see `bash_gate`.)
+    if request.as_ref().is_some_and(|r| r["gate"] == "bash") {
+        let answer = crate::bash_gate::decide(state, caller.agent.id).await;
+        let _ = writer.write_all(format!("{answer}\n").as_bytes()).await;
+        return;
+    }
     let tool = request.as_ref().and_then(|r| r["tool"].as_str()).unwrap_or_default().to_owned();
     let answer = match request {
         Some(request) => call(state, caller, calls, &tool, &request["arguments"]).await,
