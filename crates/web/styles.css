@@ -6691,3 +6691,257 @@
 	inherits: false;
 	initial-value: 0px;
 }
+
+/* -------------------------------------------------------------------------------------------------------------------
+ * The rail ("barre-icones" preview, rail.rs): the channels and the parties, small, down the conversation's right edge.
+ * A finger drawn along it sends a wave through it: the pictures near the finger grow and leave the edge, the nearest
+ * named beside it, over a blur that grows from the edge.
+ * ----------------------------------------------------------------------------------------------------------------- */
+@layer components {
+	.rail {
+		--pitch: clamp(14px, calc((100dvh - 280px) / var(--rows)), 24px);
+		position: absolute;
+		top: 50%;
+		right: calc(env(safe-area-inset-right, 0px) + 2px);
+		z-index: 33;
+		display: flex;
+		flex-direction: column;
+		width: 30px;
+		transform: translateY(-50%);
+		touch-action: none;
+		user-select: none;
+		-webkit-user-select: none;
+		-webkit-touch-callout: none;
+		cursor: ns-resize;
+	}
+
+	.rail-item {
+		position: relative;
+		height: var(--pitch);
+	}
+
+	/* A picture at its size under the finger (40px), drawn smaller at rest: sharp at every size. */
+	.rail-face {
+		position: absolute;
+		top: 50%;
+		left: 50%;
+		display: grid;
+		place-items: center;
+		width: 40px;
+		height: 40px;
+		margin: -20px 0 0 -20px;
+		border-radius: 9999px;
+		background: rgb(var(--surface));
+		box-shadow: 0 2px 10px rgb(0 0 0 / 0.18);
+		transform: scale(0.4);
+		opacity: 0.6;
+		transition:
+			transform 0.42s var(--ease-out),
+			opacity 0.42s var(--ease-out);
+		will-change: transform;
+	}
+
+	.rail-face > * {
+		pointer-events: none;
+	}
+
+	/* Where one is, at rest: whole, a touch larger, with a bar beside it. Something new: whole, with a dot. */
+	.rail-item.current .rail-face {
+		transform: scale(0.5);
+		opacity: 1;
+	}
+
+	.rail-item.unread .rail-face {
+		opacity: 1;
+	}
+
+	.rail-item.current::after,
+	.rail-item.unread::after {
+		content: "";
+		position: absolute;
+		top: 50%;
+		right: -1px;
+		width: 3px;
+		height: 12px;
+		margin-top: -6px;
+		border-radius: 9999px;
+		background: rgb(var(--accent));
+		transition: opacity 0.2s;
+	}
+
+	.rail-item.unread:not(.current)::after {
+		height: 5px;
+		margin-top: -2.5px;
+	}
+
+	.rail.sweeping .rail-item::after {
+		opacity: 0;
+	}
+
+	/* While the finger moves, the wave follows it closely, still eased. */
+	.rail.sweeping .rail-face {
+		transition:
+			transform 0.16s var(--ease-out),
+			opacity 0.16s var(--ease-out);
+	}
+
+	/* The finger's mark on the edge, and the name of the picture picked. */
+	.rail-thumb {
+		position: absolute;
+		top: 0;
+		right: 0;
+		width: 4px;
+		height: 22px;
+		margin-top: -11px;
+		border-radius: 9999px;
+		background: rgb(var(--accent));
+		opacity: 0;
+		transition:
+			opacity 0.2s,
+			transform 0.16s var(--ease-out);
+		pointer-events: none;
+	}
+
+	.rail-label {
+		position: absolute;
+		top: 0;
+		left: 50%;
+		max-width: 60vw;
+		padding: 6px 12px;
+		border-radius: 9999px;
+		background: rgb(var(--surface) / 0.85);
+		box-shadow: 0 4px 18px rgb(0 0 0 / 0.2);
+		color: rgb(var(--text));
+		font-size: 0.9375rem;
+		font-weight: 600;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		opacity: 0;
+		transition:
+			opacity 0.2s,
+			transform 0.16s var(--ease-out);
+		pointer-events: none;
+	}
+
+	.rail.sweeping .rail-thumb,
+	.rail.sweeping .rail-label {
+		opacity: 1;
+	}
+
+	/* Behind the wave, the conversation blurs, the more the nearer the edge (the one blur gradient: data-blur="to
+	 * right", blur.js), sliding in from the edge with the wave. (Moved, never faded: an opacity would cut the blur off
+	 * from what lies behind it.) */
+	.rail-veil {
+		position: absolute;
+		top: 0;
+		right: 0;
+		bottom: 0;
+		z-index: 32;
+		width: min(62%, 280px);
+		transform: translateX(105%);
+		transition: transform 0.42s var(--ease-out);
+		pointer-events: none;
+	}
+
+	.rail-veil.on {
+		transform: none;
+		transition-duration: 0.3s;
+	}
+
+	/* The sidebar's notes: a badge where a channel's picture was. */
+	.side-note-badge {
+		display: grid;
+		flex: none;
+		place-items: center;
+		width: 2.25rem;
+		height: 2.25rem;
+		border-radius: 9999px;
+		background-color: rgb(var(--accent) / 0.12);
+		color: rgb(var(--accent));
+	}
+}
+
+/* -------------------------------------------------------------------------------------------------------------------
+ * The quick search ("barre-icones" preview, quick_search.rs): swiped up from the message box, a field comes down from
+ * the top over a blur, the channels and the parties under it.
+ * ----------------------------------------------------------------------------------------------------------------- */
+@layer components {
+	.quick-search {
+		position: fixed;
+		inset: 0;
+		z-index: 60;
+	}
+
+	.quick-search-veil {
+		position: absolute;
+		inset: 0;
+		animation: quick-search-in 0.32s var(--ease-out) both;
+	}
+
+	/* The conversation's header gives its place to the field. */
+	:root.quick-searching .main-head > * {
+		visibility: hidden;
+	}
+
+	.quick-search-top {
+		position: absolute;
+		top: var(--top-edge);
+		left: calc(env(safe-area-inset-left, 0px) + var(--space));
+		right: calc(env(safe-area-inset-right, 0px) + var(--space));
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-1-2);
+		max-height: calc(var(--app-height, 100dvh) - var(--keyboard-height, 0px) - var(--space-2));
+		pointer-events: none;
+	}
+
+	.quick-search-field {
+		display: flex;
+		align-items: center;
+		gap: var(--space-1-2);
+		height: 3rem;
+		padding: 0 var(--space);
+		border-radius: 9999px;
+		pointer-events: auto;
+		animation: quick-search-drop 0.42s var(--ease-out) both;
+	}
+
+	.quick-search-input {
+		flex: 1;
+		min-width: 0;
+		background: transparent;
+		color: rgb(var(--text));
+		font-size: 1rem;
+		outline: none;
+	}
+
+	.quick-search-input::-webkit-search-cancel-button {
+		display: none;
+	}
+
+	.quick-search-results {
+		overflow-y: auto;
+		overscroll-behavior: contain;
+		pointer-events: auto;
+		animation: quick-search-in 0.42s var(--ease-out) 0.06s both;
+	}
+
+	.quick-search-row {
+		width: 100%;
+		gap: var(--space-1-2);
+		color: rgb(var(--text));
+	}
+
+	@keyframes quick-search-drop {
+		from {
+			transform: translateY(-140%);
+		}
+	}
+
+	@keyframes quick-search-in {
+		from {
+			opacity: 0;
+		}
+	}
+}

@@ -312,6 +312,8 @@ pub struct Store {
     pub notice: Signal<Option<String>>,
     /// The sidebar, on a phone: shown over the conversation, or hidden.
     pub sidebar_open: Signal<bool>,
+    /// A note to self asked for from the sidebar's list (or a new one), for the notes' pane to open once it shows.
+    pub note_wanted: Signal<Option<crate::self_notes::NoteWanted>>,
     /// The conversation's messages, or its project folder.
     pub pane: Signal<Pane>,
     /// The project folder's entries.
@@ -444,6 +446,7 @@ impl Store {
             last_contact: create_signal(None),
             notice: create_signal(None),
             sidebar_open: create_signal(false),
+            note_wanted: create_signal(None),
             pane: create_signal(Pane::Chat),
             tree: create_signal(Vec::new()),
             open_path: create_signal(None),

@@ -524,6 +524,7 @@ pub fn party_lines(store: Store, user_id: Id, now: ReadSignal<f64>, place: Lines
 /// then for a person who is here the devices they are on (for an agent, how many of its subagents run, while any do),
 /// and under them what they are doing, else their presence; a ring around the picture when their conversation with one has something new, and a
 /// stop over it while a voice message from that conversation plays; and the button that opens their profile.
+#[allow(dead_code)]
 fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
     let direct = create_selector(move || direct_with(store, user_id));
     let name = create_selector(move || store.user(user_id).map(|u| u.display_name).unwrap_or_default());
@@ -577,7 +578,7 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
 
 /// The parties the sidebar lists, as its PARTIES title counts them: everyone in the workspace but oneself (whose own
 /// element sits apart, at the sidebar's bottom), the agents first, then people by name.
-fn listed_parties(users: &[polybius_protocol::User], me: Id) -> Vec<Id> {
+pub(crate) fn listed_parties(users: &[polybius_protocol::User], me: Id) -> Vec<Id> {
     let mut list: Vec<(bool, String, Id)> =
         users.iter().filter(|u| u.id != me && !u.removed).map(|u| (!u.is_agent, u.display_name.to_lowercase(), u.id)).collect();
     list.sort();
@@ -586,6 +587,7 @@ fn listed_parties(users: &[polybius_protocol::User], me: Id) -> Vec<Id> {
 
 /// The sidebar's parties, everyone but oneself: the agents first, then the people by name; and a + to start a
 /// conversation from a search.
+#[allow(dead_code)] // (The "barre-icones" preview lists the parties in its rail instead.)
 pub fn parties_section(store: Store) -> View {
     let now = clock();
     let parties = create_selector(move || {

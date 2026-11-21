@@ -1,0 +1,222 @@
+//! The quick search ("barre-icones" preview): a finger swiping up from the message box brings a search field down in
+//! the conversation's header's place (the header gives way while it is open), the keyboard up, and the channels and
+//! the parties under it, narrowed as one types; a tap (or Enter, for the first) opens one. A tap beside them, or
+//! Escape, puts it away.
+
+use std::{cell::RefCell, rc::Rc};
+
+use polybius_protocol::Id;
+use sycamore::prelude::*;
+use wasm_bindgen::{JsCast, JsValue, closure::Closure};
+
+use crate::{
+    i18n::tr,
+    store::{Screen, Store},
+};
+
+/// How far up a finger goes from the message box before the search comes, in px, and how much more up than sideways.
+const SWIPE_PX: f64 = 64.0;
+const UPRIGHT: f64 = 1.4;
+
+/// A result: a channel, or a party.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Found {
+    Channel(Id),
+    Party(Id),
+}
+
+/// Whether `name` answers `query` (lower case): it holds it.
+fn answers(name: &str, query: &str) -> bool {
+    name.to_lowercase().contains(query)
+}
+
+/// Swipes up from the message box open the search.
+fn watch_swipes(open: Signal<bool>) {
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
+    let from: Rc<RefCell<Option<(f64, f64)>>> = Rc::default();
+    // (Read through the event's own fields: where its first finger is, and how many there are.)
+    let field = |of: &JsValue, name: &str| js_sys::Reflect::get(of, &JsValue::from_str(name)).ok();
+    let spot = move |e: &web_sys::TouchEvent| {
+        let first = field(e, "touches").and_then(|t| field(&t, "0")).filter(JsValue::is_object)?;
+        Some((field(&first, "clientX")?.as_f64()?, field(&first, "clientY")?.as_f64()?))
+    };
+    let fingers = move |e: &web_sys::TouchEvent| field(e, "touches").and_then(|t| field(&t, "length")).and_then(|n| n.as_f64());
+    let on_start = {
+        let from = from.clone();
+        Closure::<dyn FnMut(web_sys::TouchEvent)>::new(move |e: web_sys::TouchEvent| {
+            let in_box = e.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()).is_some_and(|el| {
+                el.closest(".composer-zone").ok().flatten().is_some() && el.closest(".pkb").ok().flatten().is_none()
+            });
+            *from.borrow_mut() = if in_box && fingers(&e) == Some(1.0) { spot(&e) } else { None };
+        })
+    };
+    let on_move = {
+        let from = from.clone();
+        Closure::<dyn FnMut(web_sys::TouchEvent)>::new(move |e: web_sys::TouchEvent| {
+            let Some((x0, y0)) = *from.borrow() else { return };
+            let Some((x, y)) = spot(&e) else { return };
+            let (dx, dy) = (x - x0, y0 - y);
+            if dy > SWIPE_PX && dy > UPRIGHT * dx.abs() {
+                *from.borrow_mut() = None;
+                open.set(true);
+            }
+        })
+    };
+    let on_end = Closure::<dyn FnMut(web_sys::TouchEvent)>::new(move |_: web_sys::TouchEvent| {
+        *from.borrow_mut() = None;
+    });
+    let passive = web_sys::AddEventListenerOptions::new();
+    passive.set_passive(true);
+    for (name, listener) in
+        [("touchstart", &on_start), ("touchmove", &on_move), ("touchend", &on_end), ("touchcancel", &on_end)]
+    {
+        let _ = document.add_event_listener_with_callback_and_add_event_listener_options(
+            name,
+            listener.as_ref().unchecked_ref(),
+            &passive,
+        );
+    }
+    on_start.forget();
+    on_move.forget();
+    on_end.forget();
+}
+
+/// The quick search, while it is open.
+#[component]
+pub fn QuickSearch() -> View {
+    let store = use_context::<Store>();
+    let open = create_signal(false);
+    watch_swipes(open);
+    // While it is open, the conversation's header gives its place to the search field.
+    create_effect(move || {
+        let on = open.get();
+        if let Some(root) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.document_element()) {
+            let _ = root.class_list().toggle_with_force("quick-searching", on);
+        }
+    });
+    view! {
+        (if open.get() { untrack(|| search(store, open)) } else { view! {} })
+    }
+}
+
+fn search(store: Store, open: Signal<bool>) -> View {
+    let query = create_signal(String::new());
+    let field = create_node_ref();
+    let found = create_selector(move || {
+        let me = store.me_id();
+        let q = query.with(|q| q.trim().to_lowercase());
+        let mut list: Vec<Found> = store
+            .channels
+            .with(|cs| crate::chat::listed_channels(cs))
+            .into_iter()
+            .filter(|id| q.is_empty() || store.channel(*id).is_some_and(|c| answers(&store.title(&c), &q)))
+            .map(Found::Channel)
+            .collect();
+        list.extend(
+            store
+                .users
+                .with(|us| crate::parties::listed_parties(us, me))
+                .into_iter()
+                .filter(|id| {
+                    q.is_empty() || store.user(*id).is_some_and(|u| answers(&u.display_name, &q) || u.username.starts_with(&q))
+                })
+                .map(Found::Party),
+        );
+        list
+    });
+    let go = move |found: Found| {
+        open.set(false);
+        store.screen.set(Screen::Chat);
+        store.sidebar_open.set(false);
+        match found {
+            Found::Channel(id) => store.open(id),
+            Found::Party(user) => crate::parties::open_direct(store, user),
+        }
+    };
+    // The field takes the focus once it is in the page (and the keyboard comes with it).
+    on_mount(move || {
+        gloo_timers::callback::Timeout::new(20, move || {
+            if let Some(input) = field.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) {
+                let _ = input.focus();
+            }
+        })
+        .forget();
+    });
+    view! {
+        div(class="quick-search", role="dialog", aria-label=tr("Search channels and people")) {
+            div(class="backdrop quick-search-veil", on:click=move |_| open.set(false))
+            div(class="quick-search-top") {
+                label(class="quick-search-field glass") {
+                    (crate::ui::icon("magnifier", "h-5 w-5 flex-none text-muted"))
+                    input(
+                        r#ref=field,
+                        class="quick-search-input",
+                        r#type="search",
+                        enterkeyhint="go",
+                        autocomplete="off",
+                        placeholder=tr("Search channels and people…"),
+                        on:input=move |e: web_sys::Event| {
+                            let value = e.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()).map(|i| i.value()).unwrap_or_default();
+                            query.set(value);
+                        },
+                        on:keydown=move |e: web_sys::KeyboardEvent| match e.key().as_str() {
+                            "Escape" => open.set(false),
+                            "Enter" => {
+                                if let Some(first) = found.with(|f| f.first().copied()) {
+                                    go(first);
+                                }
+                            }
+                            _ => {}
+                        },
+                    )
+                }
+                div(class="quick-search-results", role="list") {
+                    Keyed(
+                        list=found,
+                        view=move |item| {
+                            let (face, name) = match item {
+                                Found::Channel(id) => {
+                                    let shown = store.channel(id);
+                                    let face = match shown.as_ref() {
+                                        Some(c) => crate::ui::channel_face(id, c.picture, c.icon.clone(), "h-9 w-9", "h-[18px] w-[18px]"),
+                                        None => view! {},
+                                    };
+                                    (face, shown.map(|c| store.title(&c)).unwrap_or_default())
+                                }
+                                Found::Party(user) => (
+                                    crate::parties::face(store, user, "h-9 w-9 text-xs"),
+                                    store.user(user).map(|u| u.display_name).unwrap_or_default(),
+                                ),
+                            };
+                            view! {
+                                button(r#type="button", class="row-pill side-row quick-search-row", role="listitem", on:click=move |_| go(item)) {
+                                    (face)
+                                    span(class="min-w-0 flex-1 truncate") { (name) }
+                                }
+                            }
+                        },
+                        key=|item| *item,
+                    )
+                    (if found.with(Vec::is_empty) {
+                        view! { p(class="px-1 py-1 text-sm text-faint") { (tr("Nothing by that name.")) } }
+                    } else {
+                        view! {}
+                    })
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_answers_what_it_holds() {
+        assert!(answers("Koseka Brand", "bra"));
+        assert!(answers("Koseka Brand", "kos"));
+        assert!(answers("Ada Lovelace", "love"));
+        assert!(!answers("Ada Lovelace", "bo"));
+    }
+}

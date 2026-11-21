@@ -514,6 +514,8 @@ pub fn App() -> View {
                         div(class=move || crate::ui::layer_class(screen.get() == Screen::Server), "inert"=move || crate::ui::inert(screen.get() != Screen::Server)) {
                             (move || if server_view.get() { untrack(|| view! { crate::server::ServerView() }) } else { view! {} })
                         }
+                        // ("barre-icones" preview: the channels and the parties, in a rail at the right edge.)
+                        crate::rail::Rail()
                     }
                     // On a phone or a narrow window the thread covers the conversation, over a blur too.
                     (if thread_veil.get().is_some() {
@@ -529,6 +531,8 @@ pub fn App() -> View {
                     ThreadPanel()
                     (if terminal.get() { view! { crate::terminal::RunMenu() } } else { view! {} })
                     Dialogs()
+                    // ("barre-icones" preview: a swipe up from the message box searches the channels and the parties.)
+                    crate::quick_search::QuickSearch()
                 }
             },
         })
