@@ -961,13 +961,11 @@ async fn start_with(
 /// (see `speaking`): only into a session that goes on (`goes_on`; a new one has no such turn behind it, and the note is
 /// dropped). If it cannot be sent, the note waits for the next input.
 async fn send_noted(at: Seat, input: &str, goes_on: bool) -> Result<(), Refused> {
-    let noted = crate::speaking::take(at) && goes_on;
+    let noted = if goes_on { crate::speaking::take(at) } else { crate::speaking::Due::default() };
     let words = take_waiting(at);
-    let sent = resident::send(at, &with_waiting(&words, &crate::speaking::with_note(noted, input))).await;
+    let sent = resident::send(at, &with_waiting(&words, &crate::speaking::with_note(&noted, input))).await;
     if sent.is_err() {
-        if noted {
-            crate::speaking::keep(at);
-        }
+        crate::speaking::keep(at, noted);
         keep_waiting(at, words);
     }
     sent
@@ -1168,12 +1166,10 @@ async fn say(at: Seat, text: &str, ask: Ask, turn_only: bool) -> bool {
     // (After what waits for its next input, and Polybius's note if the last turn ended with text outside a tool call.)
     let noted = crate::speaking::take(at);
     let words = take_waiting(at);
-    let input = with_waiting(&words, &crate::speaking::with_note(noted, text));
+    let input = with_waiting(&words, &crate::speaking::with_note(&noted, text));
     let sent = if turn_only { resident::slip(at, &input).await } else { resident::tell(at, &input).await };
     if sent.is_err() {
-        if noted {
-            crate::speaking::keep(at);
-        }
+        crate::speaking::keep(at, noted);
         keep_waiting(at, words);
     }
     if let (Err(problem), Some(handle)) = (&sent, &handle) {
@@ -2186,6 +2182,10 @@ impl Task {
                     changes.extend(brought.said);
                 }
                 Ok(brought) => {
+                    // (What it left uncommitted, committed for it: its next input says so.)
+                    if brought.swept {
+                        crate::speaking::swept(self.at, &copy.channel.name);
+                    }
                     if brought.branched || marked {
                         self.marked.remove(&copy.channel.id);
                         let repo = self.state.git.path_of(copy.channel.id);
@@ -2475,24 +2475,25 @@ mod tests {
         }
         assert!(!resident::at_work(place));
         // The next input carries the note, and only that one.
-        assert!(crate::speaking::take(place));
-        crate::speaking::keep(place);
+        let due = crate::speaking::take(place);
+        assert!(due.any());
+        crate::speaking::keep(place, due);
         if resident::is_live(place) {
             send_noted(place, "Ada wrote to you.", true).await.unwrap();
-            assert!(!crate::speaking::take(place), "told once");
+            assert!(!crate::speaking::take(place).any(), "told once");
         }
         resident::close(place).await;
         let _ = std::fs::remove_dir_all(folder("free-text"));
         // An input that cannot go in (no session any more) leaves the note for the next one.
         crate::speaking::turn_ended(place, "Again words.");
         assert!(send_noted(place, "Bo wrote to you.", true).await.is_err());
-        assert!(crate::speaking::take(place));
+        assert!(crate::speaking::take(place).any());
         // A turn that ends quiet, or with nothing, leaves no note; one that failed is said by Polybius, and leaves none.
         task.answered(None, "quiet".into(), false, false).await;
         task.answered(None, String::new(), false, false).await;
-        assert!(!crate::speaking::take(place));
+        assert!(!crate::speaking::take(place).any());
         task.answered(None, "it broke".into(), true, false).await;
-        assert!(!crate::speaking::take(place));
+        assert!(!crate::speaking::take(place).any());
         let said = posted().await;
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].by_polybius && said[0].body.contains("could not do it just now"), "{said:?}");
@@ -2501,7 +2502,7 @@ mod tests {
         without.answered(None, "Here it is.".into(), false, false).await;
         let last = posted().await.pop().unwrap();
         assert_eq!((last.author_id, last.by_polybius, last.body.as_str()), (agent.id, false, "Here it is."));
-        assert!(!crate::speaking::take(place));
+        assert!(!crate::speaking::take(place).any());
         drop(state);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -2560,7 +2561,7 @@ mod tests {
         task.handle.shared().taken = 1;
         task.answered(None, "quiet".into(), false, false).await;
         assert!(crate::chat::messages_after(&state.db, direct.id, None, 0, 50).await.unwrap().is_empty());
-        assert!(!crate::speaking::take(place));
+        assert!(!crate::speaking::take(place).any());
         assert!(crate::told::logged(&state, agent.id, None, None, 50).await.is_empty(), "in no one's notices");
         assert!(task.handle.shared().asks.is_empty());
         resident::close(place).await;
