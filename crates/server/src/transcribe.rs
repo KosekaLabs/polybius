@@ -24,6 +24,9 @@ use candle_nn::VarBuilder;
 use candle_transformers::models::whisper::{self as m, Config};
 use polybius_protocol::{SpeechModel, Transcription, access::Act};
 
+mod card;
+pub use card::worker;
+
 use crate::{
     AppState,
     auth::CurrentUser,
@@ -176,6 +179,10 @@ pub async fn transcript_in(state: &AppState, path: &Path, language: Option<&str>
         return Err("transcription is off".into());
     }
     let dir = ensure(&state.layout.models(), model).await?;
+    // (On the graphics card when it may go there, else on the processor.)
+    if let Some(heard) = card::transcribe(state, model, &dir, path, language.as_deref()).await {
+        return Ok(heard);
+    }
     let path = path.to_owned();
     let done = tokio::task::spawn_blocking(move || {
         let audio = decode(&path)?;
@@ -183,8 +190,10 @@ pub async fn transcript_in(state: &AppState, path: &Path, language: Option<&str>
         if engine.as_ref().is_none_or(|e| e.model != model) {
             *engine = None;
             status().loaded = None;
-            *engine =
-                Some(Engine::load(model, &dir).map_err(|e| format!("The model {} could not be loaded: {e}", model.name()))?);
+            *engine = Some(
+                Engine::load(model, &dir, Device::Cpu)
+                    .map_err(|e| format!("The model {} could not be loaded: {e}", model.name()))?,
+            );
             status().loaded = Some(model);
         }
         let engine = engine.as_mut().ok_or("no model")?;
@@ -225,6 +234,8 @@ fn let_go() {
 /// What the admins see: the model chosen, those downloaded, the one in memory, a download, the last problem.
 async fn overview(state: &AppState) -> Transcription {
     let (models, model) = (state.layout.models(), chosen(state).await);
+    let (on, busy_file) = card::chosen(state).await;
+    let card = polybius_protocol::TranscriptionCard { built: card::BUILT, on, busy_file, last: card::last() };
     let status = status();
     Transcription {
         model,
@@ -233,6 +244,7 @@ async fn overview(state: &AppState) -> Transcription {
         downloading: status.downloading,
         problem: status.problem.clone(),
         command: by_command(),
+        card: Some(card),
     }
 }
 
@@ -251,6 +263,9 @@ pub async fn edit(
 ) -> ApiResult<Json<Transcription>> {
     crate::access::require_of(&state.db, &me, Act::SetTranscription).await?;
     set_setting(&state.accounts, SETTING, Some(form.model.name())).await?;
+    if let Some(card) = &form.card {
+        card::choose(&state, card.on, &card.busy_file).await?;
+    }
     tracing::info!("{} chose the speech-to-text model {}", me.username, form.model.name());
     status().problem = None;
     let_go_unless(form.model);
@@ -487,6 +502,8 @@ impl Tokens {
 /// A model loaded, with what it needs to transcribe.
 struct Engine {
     model: SpeechModel,
+    /// Where it runs: the processor, or a graphics card (`gpu`).
+    device: Device,
     encoder: crate::whisper::Encoder,
     decoder: crate::whisper::Decoder,
     config: Config,
@@ -504,11 +521,10 @@ struct Engine {
 }
 
 impl Engine {
-    fn load(model: SpeechModel, dir: &Path) -> Result<Self, String> {
+    fn load(model: SpeechModel, dir: &Path, device: Device) -> Result<Self, String> {
         let read = |name: &str| std::fs::read(dir.join(name)).map_err(|e| format!("{name}: {e}"));
         let config: Config = serde_json::from_slice(&read("config.json")?).map_err(|e| e.to_string())?;
         let tokens = Tokens::parse(&String::from_utf8_lossy(&read("tokenizer.json")?))?;
-        let device = Device::Cpu;
         // (Mapped rather than read whole: the larger models' files are gigabytes, and the server's memory is shared.)
         // SAFETY: a model's files are only ever written as `.part` files then renamed (`ensure`), never in place, so the
         // file mapped does not change while it is read.
@@ -524,12 +540,14 @@ impl Engine {
                 *logit = f32::NEG_INFINITY;
             }
         }
+        let suppress = Tensor::new(suppress.as_slice(), &device).map_err(|e| e.to_string())?;
         Ok(Self {
             model,
+            device,
             languages: tokens.languages(start, transcribe),
             no_speech: m::NO_SPEECH_TOKENS.iter().find_map(|name| tokens.id(name).ok()),
             end: tokens.id(m::EOT_TOKEN)?,
-            suppress: Tensor::new(suppress.as_slice(), &device).map_err(|e| e.to_string())?,
+            suppress,
             filters: mel_filters(config.num_mel_bins, m::N_FFT, m::SAMPLE_RATE as f64),
             encoder,
             decoder,
@@ -555,7 +573,7 @@ impl Engine {
     /// The text of a recording (mono, 16 kHz), window by window, in `forced` if given (a language's token), and the
     /// language its first window was heard in.
     fn transcribe(&mut self, audio: &[f32], forced: Option<u32>) -> candle_core::Result<Heard> {
-        let device = Device::Cpu;
+        let device = self.device.clone();
         let mels = self.config.num_mel_bins;
         let mel = m::audio::pcm_to_mel(&self.config, audio, &self.filters);
         let frames = mel.len() / mels;
@@ -582,7 +600,7 @@ impl Engine {
     /// The text of one 30-second window's mel spectrogram, or nothing if it holds no speech, in `forced` if given (a
     /// language's token), else the language the model hears there, with that language.
     fn window(&mut self, mel: &Tensor, forced: Option<u32>) -> candle_core::Result<(String, Option<u32>)> {
-        let device = Device::Cpu;
+        let device = self.device.clone();
         let features = self.encoder.forward(mel)?;
         // The language: the likeliest after the start; and how likely no speech is there.
         self.decoder.start();
@@ -745,7 +763,7 @@ mod tests {
     #[ignore = "needs a model's files"]
     fn a_recording_is_transcribed() {
         let dir = PathBuf::from(std::env::var("POLYBIUS_WHISPER_TEST").expect("POLYBIUS_WHISPER_TEST"));
-        let mut engine = Engine::load(SpeechModel::Base, &dir).unwrap();
+        let mut engine = Engine::load(SpeechModel::Base, &dir, Device::Cpu).unwrap();
         let audio = decode(&dir.join("sample.wav")).unwrap();
         let heard = engine.transcribe(&audio, None).unwrap();
         let text = heard.text;

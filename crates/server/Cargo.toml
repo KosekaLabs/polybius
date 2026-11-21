@@ -12,6 +12,11 @@ publish.workspace = true
 name = "polybius"
 path = "src/main.rs"
 
+[features]
+# Voice messages transcribed on an NVIDIA graphics card (`transcribe/card.rs`): needs CUDA's toolkit (`nvcc`) to build.
+# An update builds with it when the server has `nvcc` (`deploy.rs`).
+cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
+
 [dependencies]
 aes-gcm = "0.10.3"
 argon2 = "0.6.0"

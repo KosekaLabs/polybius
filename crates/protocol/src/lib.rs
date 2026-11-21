@@ -828,6 +828,48 @@ pub struct Transcription {
     pub problem: Option<String>,
     #[serde(default)]
     pub command: bool,
+    /// The graphics card: what the admins chose for it (taken when given), and where the last voice message was
+    /// transcribed. None in a `PUT` that only chooses the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<TranscriptionCard>,
+}
+
+/// Transcription on the server's graphics card (`Transcription::card`): whether this server's Polybius can (built
+/// with CUDA, the `cuda` feature), whether the admins let it (`on`), the file whose presence keeps it off the card
+/// (`busy_file`: a path on the server, such as a training's marker; empty for none), and where the last voice message
+/// was transcribed. Only `on` and `busy_file` are taken.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptionCard {
+    #[serde(default)]
+    pub built: bool,
+    #[serde(default)]
+    pub on: bool,
+    #[serde(default)]
+    pub busy_file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<CardUse>,
+}
+
+/// Where a voice message was transcribed: on the card, or on the processor, and why not on the card.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "on")]
+pub enum CardUse {
+    Card,
+    /// The admins turned the card off, or this Polybius was built without CUDA.
+    Off,
+    /// The busy file was there (a training timing itself, say).
+    Busy,
+    /// The card had too little memory free (MiB free, MiB needed).
+    Memory {
+        free: u64,
+        need: u64,
+    },
+    /// No card answered (`nvidia-smi`).
+    NoCard,
+    /// The card was tried and failed (what it said): the processor took over.
+    Failed {
+        problem: String,
+    },
 }
 
 /// Where a person is, for their time (`PUT /api/me/whereabouts`): the time zone their device is set to (its IANA

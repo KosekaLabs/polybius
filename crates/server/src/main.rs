@@ -764,6 +764,8 @@ fn main() -> Result<()> {
         Some("tool-time") => return whereabouts::tool_time(),
         // What keeps a resident session apart from the server, through its restarts (see `keeper`).
         Some("session-keeper") => return keeper::main(args.get(1)),
+        // One voice message transcribed on the graphics card, in a process of its own (see `transcribe`).
+        Some("whisper-worker") => return transcribe::worker(args.get(1..).unwrap_or_default()),
         _ => {}
     }
     // The program's environment file, for what the environment does not set (a command typed in a terminal).
