@@ -162,13 +162,25 @@ class Page {
 		if (this.crashes.length) throw new Error(`the app crashed: ${this.crashes.join("\n")}`)
 	}
 
-	// A real click of the mouse at the middle of the element `selector` (as a person's: its events in order).
+	// A real click of the mouse at the middle of the element `selector` (as a person's: its events in order), once it
+	// stays still: none of its own animations or its parents' running (the message box shrinks after a send), and no
+	// view transition (while one runs, its picture of the page takes the clicks), twice in a row a moment apart (a view
+	// transition starts a frame or two after what brings it).
 	async click(selector) {
-		const box = await this.until(
-			`(() => { const e = document.querySelector(${JSON.stringify(selector)}); if (!e) return null;
-				e.scrollIntoView({block: "center", behavior: "instant"}); const r = e.getBoundingClientRect(); return r.width && r.height ? {x: r.x + r.width / 2, y: r.y + r.height / 2} : null })()`,
-			`${selector} to show`
-		)
+		const where = `(() => { const e = document.querySelector(${JSON.stringify(selector)}); if (!e) return null;
+			if (document.getAnimations().some((a) => a.playState === "running" && a.effect?.pseudoElement?.startsWith("::view-transition"))) return null
+			for (let at = e; at; at = at.parentElement) {
+				if (at.getAnimations().some((a) => a.playState === "running" && a.effect?.getComputedTiming().endTime !== Infinity)) return null
+			}
+			e.scrollIntoView({block: "center", behavior: "instant"}); const r = e.getBoundingClientRect(); return r.width && r.height ? {x: r.x + r.width / 2, y: r.y + r.height / 2} : null })()`
+		let box = null
+		for (const end = Date.now() + STEP_MS; ; ) {
+			const before = await this.until(where, `${selector} to show, still`)
+			await sleep(150)
+			box = await this.eval(where).catch(() => null)
+			if (box && box.x === before.x && box.y === before.y) break
+			if (Date.now() > end) throw new Error(`waited ${STEP_MS / 1000} s for ${selector} to stay still`)
+		}
 		for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
 			await this.send("Input.dispatchMouseEvent", {type, x: box.x, y: box.y, button: "left", clickCount: 1})
 		}
@@ -317,10 +329,12 @@ async function steps(page) {
 	})
 
 	const channel = "Testing room"
+	let channelId = null
 	await test(page, "a conversation opens with its message box", async () => {
 		const made = await page.eval(`fetch("/api/channels", {method: "POST", headers: {"content-type": "application/json", "x-polybius": "1"},
-			body: JSON.stringify({display_name: ${JSON.stringify(channel)}, topic: ""})}).then((r) => r.status)`)
-		assert.ok(made < 300, `the channel was not made (${made})`)
+			body: JSON.stringify({display_name: ${JSON.stringify(channel)}, topic: ""})}).then(async (r) => ({status: r.status, id: r.ok ? (await r.json()).id : null}))`)
+		assert.ok(made.status < 300, `the channel was not made (${made.status})`)
+		channelId = made.id
 		const entry = await page.until(
 			`(() => { const e = [...document.querySelectorAll("a, button, [role=button], li")].find((e) => e.textContent.trim() === ${JSON.stringify(channel)});
 				if (!e) return null; e.setAttribute("data-e2e", "channel"); return true })()`,
@@ -414,6 +428,7 @@ async function steps(page) {
 	await test(page, "a file is moved in the box with a mouse, then with a finger", async () => {
 		await page.click(".pbx-editor")
 		await page.send("Input.insertText", {text: "Words first"})
+		await page.until(`document.querySelector(".pbx-editor").textContent.includes("Words first")`, "the words in the box")
 		const {root} = await page.send("DOM.getDocument", {depth: 0})
 		const {nodeId} = await page.send("DOM.querySelector", {nodeId: root.nodeId, selector: 'input[type="file"][multiple]'})
 		await page.send("DOM.setFileInputFiles", {nodeId, files: [picture]})
@@ -431,6 +446,49 @@ async function steps(page) {
 		await page.eval(`document.querySelector(".pbx-editor").focus()`)
 		await page.key("Enter", "Enter", 13)
 		await page.until(`${shown(".file-chip[data-image]")}.length === 2`, "the second picture in the conversation", 30_000)
+	})
+
+	// The element shown whose words are `words` (else whose name is), the first among those `selector` finds, marked
+	// `data-e2e="<name>"` to be clicked.
+	const mark = (selector, words, name) =>
+		page.until(
+			`(() => { const shown = [...document.querySelectorAll(${JSON.stringify(selector)})].filter((e) => e.getClientRects().length > 0);
+				const e = shown.find((e) => e.textContent.trim() === ${JSON.stringify(words)}) || shown.find((e) => e.getAttribute("aria-label") === ${JSON.stringify(words)});
+				if (!e) return null; e.setAttribute("data-e2e", ${JSON.stringify(name)}); return true })()`,
+			`"${words}" to show`
+		)
+
+	await test(page, "a note is made, written and kept", async () => {
+		await mark("button, [role=tab], [role=radio]", "Files", "files")
+		await page.click('[data-e2e="files"]')
+		// (The note's name is asked with the browser's own prompt: answered here. A click while the panes still cross-fade
+		// meets the fade's picture of the page, not the button: tried again once if it asked nothing.)
+		await page.eval(`window.prompt = () => { window.e2eAsked = true; return "Plan" }`)
+		for (let tries = 0; tries < 2; tries++) {
+			await page.click('button[aria-label="New note"]')
+			if (await page.until("window.e2eAsked", "the note's name to be asked", 2_000).catch(() => false)) break
+		}
+		await page.until(`[...document.querySelectorAll(".note-body h1")].some((h) => h.textContent.trim() === "Plan")`, "the new note, open")
+		await mark("button", "Edit", "edit")
+		await page.click('[data-e2e="edit"]')
+		await page.until(`!!document.querySelector("textarea.font-mono")`, "the note's text to edit")
+		await page.eval(`(() => { const t = document.querySelector("textarea.font-mono"); t.focus(); t.setSelectionRange(t.value.length, t.value.length) })()`)
+		await page.send("Input.insertText", {text: "Written in the browser test."})
+		await mark("button", "Done", "done")
+		await page.click('[data-e2e="done"]')
+		await page.until(`[...document.querySelectorAll(".note-body p")].some((p) => p.textContent.includes("Written in the browser test."))`, "the note shown with its words")
+		// Kept on the server.
+		const kept = await page.until(
+			`(async () => { const note = await fetch("/api/channels/${channelId}/note?path=Plan.md");
+				if (!note.ok) return null;
+				const said = await note.json();
+				return said.content && said.content.includes("Written in the browser test.") ? said.content : null })()`,
+			"the note kept on the server"
+		)
+		assert.match(kept, /^# Plan/)
+		await mark("button, [role=tab], [role=radio]", "Chat", "chat")
+		await page.click('[data-e2e="chat"]')
+		await page.until(`!!document.querySelector(".pbx-editor")`, "the conversation again")
 	})
 }
 
