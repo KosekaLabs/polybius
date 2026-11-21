@@ -1551,3 +1551,34 @@
 		transition-duration: 0.01ms !important;
 	}
 }
+
+/* ------------------------------------------------------------------------------------------------------------------
+ * The ghost of the word Polybius's keyboard suggests, right after the caret ("suggestions" preview, keyboard.js): the
+ * rest of the word, faint, never part of the text; faded where the box's side cuts it.
+ * ---------------------------------------------------------------------------------------------------------------- */
+
+.pbx-ghost {
+	position: absolute;
+	z-index: 2;
+	top: 0;
+	left: 0;
+	overflow: hidden;
+	white-space: pre;
+	color: var(--pbx-faint);
+	pointer-events: none;
+	opacity: 0;
+	-webkit-mask-image: linear-gradient(to left, transparent, #000 18px);
+	mask-image: linear-gradient(to left, transparent, #000 18px);
+	transition: opacity 0.14s ease;
+	will-change: transform;
+}
+
+.pbx-ghost[data-shown] {
+	opacity: 0.85;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.pbx-ghost {
+		transition: none;
+	}
+}

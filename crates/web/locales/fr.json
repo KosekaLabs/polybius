@@ -2190,5 +2190,6 @@
 	"There is no branch {branch} in the source.": "Il n’y a pas de branche {branch} dans la source.",
 	"There is no such preview.": "Cet aperçu n’existe pas.",
 	"This device shows the preview {name}.": "Cet appareil affiche l’aperçu {name}.",
-	"This preview is being built: remove it once it is done.": "Cet aperçu est en construction : supprimez-le une fois qu’il est prêt."
+	"This preview is being built: remove it once it is done.": "Cet aperçu est en construction : supprimez-le une fois qu’il est prêt.",
+	"Suggestions": "Suggestions"
 }
